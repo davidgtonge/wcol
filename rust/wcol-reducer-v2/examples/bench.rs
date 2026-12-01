@@ -1,0 +1,478 @@
+//! Native benchmark: the engine's partial reduce (`OP_WCS_PARTIAL_REDUCE` on a stream pool,
+//! driven like `wcol-reducer`) against reducer v2, on the same WCS1 partial streams.
+//!
+//! The engine reducer is in-memory only, so spilling shapes run v2 alone. Inputs are built
+//! before timing; each run's output is decoded and compared after timing.
+//!
+//! `cargo run --release --example bench [scale] [shape]`; `scale` multiplies every shape's
+//! group counts (default 1), and `shape` runs only the shapes whose name contains it. With
+//! `BENCH_PROFILE=1`, the matching shapes run v2 alone in a loop, for a sampling profiler.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use wcol_engine::exec::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+};
+use wcol_engine::ops::query::{
+    PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
+};
+use wcol_engine::program::stream_program::encode_wcs_partial_reduce_program;
+use wcol_engine::stream::partials::{
+    partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
+};
+use wcol_engine::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
+use wcol_reducer_v2::agg::Agg;
+use wcol_reducer_v2::pwcl::{AggSpec, Schema};
+use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Reducer};
+
+// --- Peak heap tracking ----------------------------------------------------------------------
+
+struct Tracking;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Tracking {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
+        PEAK.fetch_max(live, Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Tracking = Tracking;
+
+const RUNS: usize = 3;
+
+/// Run `f` [`RUNS`] times, returning the last result, the fastest wall time and the largest
+/// peak heap above what was live before a run.
+fn measure<T>(mut f: impl FnMut() -> T) -> (T, Duration, usize) {
+    let (mut best, mut peak, mut out) = (Duration::MAX, 0, None);
+    for _ in 0..RUNS {
+        drop(out.take());
+        let base = LIVE.load(Relaxed);
+        PEAK.store(base, Relaxed);
+        let start = Instant::now();
+        out = Some(f());
+        best = best.min(start.elapsed());
+        peak = peak.max(PEAK.load(Relaxed) - base);
+    }
+    (out.expect("RUNS is not zero"), best, peak)
+}
+
+// --- Inputs ----------------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+struct Shape {
+    name: &'static str,
+    inputs: usize,
+    frames_per_input: usize,
+    groups_per_frame: usize,
+    distinct: usize,
+    /// GROUP BY (int) or (int, float).
+    float_key: bool,
+    aggs: Vec<(u8, u32, Agg)>,
+    /// v2's resident group capacity as a fraction of `distinct`; below 1 forces spills.
+    resident: f64,
+}
+
+const INT_FLAGS: u8 = 1 | 4;
+
+fn stat(agg: Agg, count: u64, v: i64) -> PartialStat {
+    let int = matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
+    let v = if agg == Agg::Count { 1 } else { v };
+    PartialStat {
+        count,
+        flags: if count > 0 && int { INT_FLAGS } else { 0 },
+        sum_i: if int {
+            i128::from(v) * i128::from(count)
+        } else {
+            0
+        },
+        sum_f: (v * count as i64) as f64,
+        min_i: v.into(),
+        max_i: v.into(),
+        min_f: v as f64,
+        max_f: v as f64,
+        sketch: None,
+    }
+}
+
+/// One input stream's bytes and how many partial groups it carries.
+fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
+    let (mut bytes, mut rows) = (Vec::new(), 0);
+    let mut frame = vec![0; MAX_FRAME];
+    for _ in 0..shape.frames_per_input {
+        let mut groups = BTreeMap::new();
+        for _ in 0..shape.groups_per_frame {
+            let k = rng.below(shape.distinct);
+            let mut key = vec![PartialKeyPart::Int(k as i128)];
+            if shape.float_key {
+                key.push(PartialKeyPart::Float(((k % 97) as f64 * 0.5).to_bits()));
+            }
+            let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
+            let stats = shape
+                .aggs
+                .iter()
+                .map(|&(_, _, a)| stat(a, count, v))
+                .collect();
+            groups.insert(key.clone(), PartialGroup { key, stats });
+        }
+        rows += groups.len();
+        let snap = PartialSnapshot {
+            grouped: true,
+            order_groups_by_count: false,
+            limit: u32::MAX,
+            offset: 0,
+            passed_rows: 1,
+            aggs: shape
+                .aggs
+                .iter()
+                .map(|&(kind, column, _)| PartialAggSpec { kind, column })
+                .collect(),
+            groups: groups.into_values().collect(),
+            key_len: 1 + u8::from(shape.float_key),
+            key_float_mask: if shape.float_key { 0b10 } else { 0 },
+            key_string_mask: 0,
+        };
+        let state = partial_snapshot_to_wcol(&snap).unwrap();
+        for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
+            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
+            bytes.extend_from_slice(&frame[..n]);
+        }
+    }
+    let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
+    bytes.extend_from_slice(&frame[..n]);
+    (bytes, rows)
+}
+
+// --- The engine's partial reduce, driven like wcol-reducer ------------------------------------
+
+const STEP_WORK: u32 = 100;
+const SCRATCH_BYTES: usize = 1024 * 1024;
+const SLOT_BYTES: usize = 256 * 1024;
+
+fn run_engine(inputs: &[Vec<u8>]) -> Vec<u8> {
+    let n = inputs.len() as u32;
+    let program = encode_wcs_partial_reduce_program(n);
+    let mut s = StreamPoolSession::open_graph(
+        &program,
+        SCRATCH_BYTES,
+        n,
+        1,
+        SLOT_BYTES as u32,
+        SLOT_BYTES as u32,
+        1,
+    )
+    .unwrap();
+    let mut fed = vec![0; inputs.len()];
+    let mut ended = vec![false; inputs.len()];
+    let mut out = Vec::new();
+    loop {
+        for (i, input) in inputs.iter().enumerate() {
+            let port = i as u32;
+            if ended[i] || s.input_free(port) == 0 {
+                continue;
+            }
+            if fed[i] == input.len() {
+                s.input_end(port).unwrap();
+                ended[i] = true;
+                continue;
+            }
+            let take = SLOT_BYTES.min(input.len() - fed[i]);
+            // SAFETY: a free slot has `SLOT_BYTES` writable bytes until `input_commit`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(s.input_ptr(port), take) };
+            dst.copy_from_slice(&input[fed[i]..fed[i] + take]);
+            s.input_commit(port, take as u32).unwrap();
+            fed[i] += take;
+        }
+        let status = s.step(STEP_WORK);
+        assert_eq!(status & STEP_FAILED, 0, "engine failed: {:?}", s.error());
+        let len = s.output_len(0) as usize;
+        if len > 0 {
+            // SAFETY: the slot holds `len` readable bytes until `output_release`.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(s.output_ptr(0), len) });
+            s.output_release(0).unwrap();
+        } else if status & STEP_FINISHED != 0 {
+            return out;
+        } else {
+            assert!(
+                status & STEP_PROGRESS != 0 || ended.iter().any(|e| !e),
+                "engine stalled"
+            );
+        }
+    }
+}
+
+// --- Reducer v2, with spill runs in memory ----------------------------------------------------
+
+#[derive(Default)]
+struct V2Stats {
+    reserved: usize,
+    spilled: usize,
+    writes: usize,
+    reads: usize,
+}
+
+fn run_v2(inputs: &[Vec<u8>], schema: Schema, groups: usize) -> (Vec<u8>, V2Stats) {
+    let config = Config {
+        schema,
+        inputs: inputs.len(),
+        stream_bytes: 2 * MAX_FRAME,
+        groups,
+        io_records: 4096,
+        fan_in: 16,
+        max_runs: 64,
+    };
+    let mut stats = V2Stats {
+        reserved: Reducer::bytes_for(&config).unwrap(),
+        ..V2Stats::default()
+    };
+    let mut r = Reducer::new(config).unwrap();
+    let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
+    let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
+    let mut next = 0;
+    let mut out = Vec::new();
+    let mut event = Event::Poll;
+    loop {
+        event = match step(&mut r, event) {
+            Action::NeedInput => {
+                let (i, input) = (next, &inputs[next]);
+                next = (next + 1) % inputs.len();
+                if ended[i] {
+                    Event::Poll
+                } else if fed[i] == input.len() {
+                    ended[i] = true;
+                    Event::InputEnded { stream: i }
+                } else {
+                    let spare = input_spare(&mut r, i);
+                    let len = spare.len().min(input.len() - fed[i]);
+                    spare[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
+                    fed[i] += len;
+                    Event::Input { stream: i, len }
+                }
+            }
+            Action::Write { op, run, bytes } => {
+                runs.entry(run).or_default().extend_from_slice(bytes);
+                stats.spilled += bytes.len();
+                stats.writes += 1;
+                Event::Done(op)
+            }
+            Action::Seal { op, .. } => Event::Done(op),
+            Action::Read {
+                op,
+                run,
+                offset,
+                buf,
+            } => {
+                let at = offset as usize;
+                buf.copy_from_slice(&runs[&run][at..at + buf.len()]);
+                stats.reads += 1;
+                Event::Done(op)
+            }
+            Action::Discard { op, run } => {
+                runs.remove(&run);
+                Event::Done(op)
+            }
+            Action::Output { op, bytes } => {
+                out.extend_from_slice(bytes);
+                Event::Done(op)
+            }
+            Action::Finished => return (out, stats),
+            Action::Failed(error) => panic!("v2 failed: {error:?}"),
+        };
+    }
+}
+
+// --- Checking ---------------------------------------------------------------------------------
+
+/// Every output group's key and, per aggregate, its count and the field finalisation reads.
+type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, i128)>>;
+
+fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
+    let mut summary = Summary::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+        let payload = &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len];
+        if bytes[at + 5] == FRAME_PARTIAL {
+            for g in partial_snapshot_from_wire(payload).unwrap().groups {
+                let stats = aggs
+                    .iter()
+                    .zip(&g.stats)
+                    .map(|(agg, s)| {
+                        let value = match agg {
+                            Agg::Count => 0,
+                            Agg::SumInt => s.sum_i,
+                            Agg::MinInt => s.min_i,
+                            Agg::MaxInt => s.max_i,
+                            Agg::SumFloat => s.sum_f.to_bits().into(),
+                            Agg::MinFloat => s.min_f.to_bits().into(),
+                            Agg::MaxFloat => s.max_f.to_bits().into(),
+                        };
+                        (s.count, value)
+                    })
+                    .collect();
+                // The engine may split a group's state across frames; v2 never does.
+                assert!(summary.insert(g.key, stats).is_none(), "group sent twice");
+            }
+        }
+        at += HEADER_BYTES + len;
+    }
+    summary
+}
+
+// --- Shapes and report ------------------------------------------------------------------------
+
+fn shapes(scale: usize) -> Vec<Shape> {
+    let narrow = vec![
+        (0, u32::MAX, Agg::Count),
+        (2, 1, Agg::SumInt),
+        (3, 2, Agg::SumFloat),
+        (4, 2, Agg::MinFloat),
+        (5, 1, Agg::MaxInt),
+    ];
+    let wide = (0..24)
+        .map(|i| match i % 3 {
+            0 => (2, i, Agg::SumInt),
+            1 => (4, i, Agg::MinInt),
+            _ => (3, i, Agg::SumFloat),
+        })
+        .collect::<Vec<_>>();
+    let base = |name, distinct: usize, resident| Shape {
+        name,
+        inputs: 8,
+        frames_per_input: 8,
+        groups_per_frame: 4_000 * scale,
+        distinct: distinct * scale,
+        float_key: true,
+        aggs: narrow.clone(),
+        resident,
+    };
+    vec![
+        base("few groups, hot keys", 200, 1.0),
+        base("many groups", 100_000, 1.0),
+        Shape {
+            name: "wide: 24 aggregates",
+            float_key: false,
+            aggs: wide,
+            ..base("", 50_000, 1.0)
+        },
+        base("many groups, 25% resident", 100_000, 0.25),
+        base("many groups, 2% resident", 100_000, 0.02),
+    ]
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn main() {
+    let scale = std::env::args()
+        .nth(1)
+        .map_or(1, |s| s.parse().expect("scale"));
+    println!(
+        "{:<28} {:>8} {:>9} | {:>9} {:>9} {:>9} | {:>9} {:>9} {:>9} {:>9}",
+        "shape",
+        "in rows",
+        "in MiB",
+        "eng ms",
+        "eng Mr/s",
+        "eng peak",
+        "v2 ms",
+        "v2 Mr/s",
+        "v2 peak",
+        "spilled"
+    );
+    let only = std::env::args().nth(2).unwrap_or_default();
+    for shape in shapes(scale).into_iter().filter(|s| s.name.contains(&only)) {
+        let mut rng = Rng(0x5eed);
+        let built: Vec<_> = (0..shape.inputs).map(|_| input(&shape, &mut rng)).collect();
+        let rows: usize = built.iter().map(|(_, r)| r).sum();
+        let inputs: Vec<Vec<u8>> = built.into_iter().map(|(b, _)| b).collect();
+        let bytes: usize = inputs.iter().map(Vec::len).sum();
+        let specs = shape
+            .aggs
+            .iter()
+            .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
+            .collect();
+        let key_parts = 1 + usize::from(shape.float_key);
+        let float_keys = if shape.float_key { 0b10 } else { 0 };
+        let schema = Schema::new(key_parts, float_keys, specs).unwrap();
+        let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
+        let spills = shape.resident < 1.0;
+        if std::env::var_os("BENCH_PROFILE").is_some() {
+            eprintln!("profiling {}", shape.name);
+            loop {
+                run_v2(&inputs, schema.clone(), groups);
+            }
+        }
+
+        let ((v2_out, v2), v2_time, v2_peak) = measure(|| run_v2(&inputs, schema.clone(), groups));
+        let aggs: Vec<Agg> = shape.aggs.iter().map(|a| a.2).collect();
+        let v2_summary = summarize(&aggs, &v2_out);
+        let rate = |t: Duration| rows as f64 / t.as_secs_f64() / 1e6;
+        let engine = (!spills).then(|| {
+            let (out, time, peak) = measure(|| run_engine(&inputs));
+            assert!(
+                summarize(&aggs, &out) == v2_summary,
+                "{}: outputs differ",
+                shape.name
+            );
+            (time, peak, out.len())
+        });
+        let (eng_ms, eng_rate, eng_peak, eng_out) = match engine {
+            Some((t, p, out)) => (
+                format!("{:.1}", t.as_secs_f64() * 1e3),
+                format!("{:.2}", rate(t)),
+                format!("{:.1}M", mib(p)),
+                format!("{:.1} MiB", mib(out)),
+            ),
+            None => ("-".into(), "-".into(), "-".into(), "-".into()),
+        };
+        println!(
+            "{:<28} {:>8} {:>9.1} | {:>9} {:>9} {:>9} | {:>9.1} {:>9.2} {:>8.1}M {:>8.1}M",
+            shape.name,
+            rows,
+            mib(bytes),
+            eng_ms,
+            eng_rate,
+            eng_peak,
+            v2_time.as_secs_f64() * 1e3,
+            rate(v2_time),
+            mib(v2_peak),
+            mib(v2.spilled),
+        );
+        println!(
+            "{:<28} v2 reserved {:.1} MiB, {} resident groups, {} writes, {} reads; {} output groups, engine {}, v2 {:.1} MiB",
+            "",
+            mib(v2.reserved),
+            groups,
+            v2.writes,
+            v2.reads,
+            v2_summary.len(),
+            eng_out,
+            mib(v2_out.len()),
+        );
+    }
+}

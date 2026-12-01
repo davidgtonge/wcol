@@ -1,0 +1,124 @@
+//! Shared by the examples: a heap tracker and an in-memory host for reducer v2.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use wcol_reducer_v2::pwcl::Schema;
+use wcol_reducer_v2::stream::MAX_FRAME;
+use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Reducer};
+
+struct Tracking;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Tracking {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
+        PEAK.fetch_max(live, Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Tracking = Tracking;
+
+/// Bytes the program holds now.
+pub fn live() -> usize {
+    LIVE.load(Relaxed)
+}
+
+/// The most bytes held at once since the last [`reset_peak`].
+pub fn peak() -> usize {
+    PEAK.load(Relaxed)
+}
+
+pub fn reset_peak() {
+    PEAK.store(live(), Relaxed);
+}
+
+#[derive(Default)]
+pub struct V2Stats {
+    pub spilled: usize,
+    pub writes: usize,
+    pub reads: usize,
+}
+
+/// The config every example runs v2 with.
+pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
+    Config {
+        schema,
+        inputs,
+        stream_bytes: 2 * MAX_FRAME,
+        groups,
+        io_records: 4096,
+        fan_in: 16,
+        max_runs: 64,
+    }
+}
+
+/// Run v2 over `inputs` to the end, keeping spill runs in memory.
+pub fn run_v2(inputs: &[Vec<u8>], schema: Schema, groups: usize) -> (Vec<u8>, V2Stats) {
+    let config = config(schema, inputs.len(), groups);
+    let mut stats = V2Stats::default();
+    let mut r = Reducer::new(config).unwrap();
+    let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
+    let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
+    let mut next = 0;
+    let mut out = Vec::new();
+    let mut event = Event::Poll;
+    loop {
+        event = match step(&mut r, event) {
+            Action::NeedInput => {
+                let (i, input) = (next, &inputs[next]);
+                next = (next + 1) % inputs.len();
+                if ended[i] {
+                    Event::Poll
+                } else if fed[i] == input.len() {
+                    ended[i] = true;
+                    Event::InputEnded { stream: i }
+                } else {
+                    let spare = input_spare(&mut r, i);
+                    let len = spare.len().min(input.len() - fed[i]);
+                    spare[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
+                    fed[i] += len;
+                    Event::Input { stream: i, len }
+                }
+            }
+            Action::Write { op, run, bytes } => {
+                runs.entry(run).or_default().extend_from_slice(bytes);
+                stats.spilled += bytes.len();
+                stats.writes += 1;
+                Event::Done(op)
+            }
+            Action::Seal { op, .. } => Event::Done(op),
+            Action::Read {
+                op,
+                run,
+                offset,
+                buf,
+            } => {
+                let at = offset as usize;
+                buf.copy_from_slice(&runs[&run][at..at + buf.len()]);
+                stats.reads += 1;
+                Event::Done(op)
+            }
+            Action::Discard { op, run } => {
+                runs.remove(&run);
+                Event::Done(op)
+            }
+            Action::Output { op, bytes } => {
+                out.extend_from_slice(bytes);
+                Event::Done(op)
+            }
+            Action::Finished => return (out, stats),
+            Action::Failed(error) => panic!("v2 failed: {error:?}"),
+        };
+    }
+}

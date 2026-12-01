@@ -8,9 +8,10 @@
 //! group counts (default 1), and `shape` runs only the shapes whose name contains it. With
 //! `BENCH_PROFILE=1`, the matching shapes run v2 alone in a loop, for a sampling profiler.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+#[path = "common/host.rs"]
+mod host;
+
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use wcol_engine::exec::stream_pool::{
@@ -27,30 +28,9 @@ use wcol_engine::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 use wcol_reducer_v2::agg::Agg;
 use wcol_reducer_v2::pwcl::{AggSpec, Schema};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Reducer};
 
-// --- Peak heap tracking ----------------------------------------------------------------------
-
-struct Tracking;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Tracking {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
-        PEAK.fetch_max(live, Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Tracking = Tracking;
+use host::run_v2;
+use wcol_reducer_v2::Reducer;
 
 const RUNS: usize = 3;
 
@@ -60,12 +40,12 @@ fn measure<T>(mut f: impl FnMut() -> T) -> (T, Duration, usize) {
     let (mut best, mut peak, mut out) = (Duration::MAX, 0, None);
     for _ in 0..RUNS {
         drop(out.take());
-        let base = LIVE.load(Relaxed);
-        PEAK.store(base, Relaxed);
+        let base = host::live();
+        host::reset_peak();
         let start = Instant::now();
         out = Some(f());
         best = best.min(start.elapsed());
-        peak = peak.max(PEAK.load(Relaxed) - base);
+        peak = peak.max(host::peak() - base);
     }
     (out.expect("RUNS is not zero"), best, peak)
 }
@@ -224,86 +204,6 @@ fn run_engine(inputs: &[Vec<u8>]) -> Vec<u8> {
     }
 }
 
-// --- Reducer v2, with spill runs in memory ----------------------------------------------------
-
-#[derive(Default)]
-struct V2Stats {
-    reserved: usize,
-    spilled: usize,
-    writes: usize,
-    reads: usize,
-}
-
-fn run_v2(inputs: &[Vec<u8>], schema: Schema, groups: usize) -> (Vec<u8>, V2Stats) {
-    let config = Config {
-        schema,
-        inputs: inputs.len(),
-        stream_bytes: 2 * MAX_FRAME,
-        groups,
-        io_records: 4096,
-        fan_in: 16,
-        max_runs: 64,
-    };
-    let mut stats = V2Stats {
-        reserved: Reducer::bytes_for(&config).unwrap(),
-        ..V2Stats::default()
-    };
-    let mut r = Reducer::new(config).unwrap();
-    let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
-    let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
-    let mut next = 0;
-    let mut out = Vec::new();
-    let mut event = Event::Poll;
-    loop {
-        event = match step(&mut r, event) {
-            Action::NeedInput => {
-                let (i, input) = (next, &inputs[next]);
-                next = (next + 1) % inputs.len();
-                if ended[i] {
-                    Event::Poll
-                } else if fed[i] == input.len() {
-                    ended[i] = true;
-                    Event::InputEnded { stream: i }
-                } else {
-                    let spare = input_spare(&mut r, i);
-                    let len = spare.len().min(input.len() - fed[i]);
-                    spare[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
-                    fed[i] += len;
-                    Event::Input { stream: i, len }
-                }
-            }
-            Action::Write { op, run, bytes } => {
-                runs.entry(run).or_default().extend_from_slice(bytes);
-                stats.spilled += bytes.len();
-                stats.writes += 1;
-                Event::Done(op)
-            }
-            Action::Seal { op, .. } => Event::Done(op),
-            Action::Read {
-                op,
-                run,
-                offset,
-                buf,
-            } => {
-                let at = offset as usize;
-                buf.copy_from_slice(&runs[&run][at..at + buf.len()]);
-                stats.reads += 1;
-                Event::Done(op)
-            }
-            Action::Discard { op, run } => {
-                runs.remove(&run);
-                Event::Done(op)
-            }
-            Action::Output { op, bytes } => {
-                out.extend_from_slice(bytes);
-                Event::Done(op)
-            }
-            Action::Finished => return (out, stats),
-            Action::Failed(error) => panic!("v2 failed: {error:?}"),
-        };
-    }
-}
-
 // --- Checking ---------------------------------------------------------------------------------
 
 /// Every output group's key and, per aggregate, its count and the field finalisation reads.
@@ -421,6 +321,8 @@ fn main() {
         let schema = Schema::new(key_parts, float_keys, specs).unwrap();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
+        let reserved = Reducer::bytes_for(&host::config(schema.clone(), shape.inputs, groups))
+            .expect("a config that fits");
         if std::env::var_os("BENCH_PROFILE").is_some() {
             eprintln!("profiling {}", shape.name);
             loop {
@@ -466,7 +368,7 @@ fn main() {
         println!(
             "{:<28} v2 reserved {:.1} MiB, {} resident groups, {} writes, {} reads; {} output groups, engine {}, v2 {:.1} MiB",
             "",
-            mib(v2.reserved),
+            mib(reserved),
             groups,
             v2.writes,
             v2.reads,

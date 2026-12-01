@@ -1,0 +1,261 @@
+//! Reducer v2 in Wasm: the linear memory it takes against [`Reducer::bytes_for`], its speed,
+//! and that a config too large for memory fails with `ConfigError::OutOfMemory`.
+//!
+//! ```text
+//! cargo build --release --example wasm_mem --target wasm32-wasip1
+//! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm [scale] [shape]
+//! wasmtime -W max-memory-size=134217728 target/wasm32-wasip1/release/examples/wasm_mem.wasm oom
+//! ```
+//!
+//! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one
+//! shape per instance gives that shape's own high-water mark. Inputs are encoded by v2 itself, so nothing from the engine (which installs its own Wasm
+//! allocator) is linked. Natively it runs too, without the linear-memory figures.
+
+#[path = "common/host.rs"]
+mod host;
+
+use std::time::Instant;
+
+use wcol_reducer_v2::agg::{self, Agg, State};
+use wcol_reducer_v2::pwcl::{self, AggSpec, Schema};
+use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_reducer_v2::Reducer;
+
+/// Linear memory now, in bytes; zero when not running as Wasm.
+fn memory() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    return core::arch::wasm32::memory_size(0) * 65536;
+    #[cfg(not(target_arch = "wasm32"))]
+    0
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+struct Shape {
+    name: &'static str,
+    frames_per_input: usize,
+    groups_per_frame: usize,
+    distinct: usize,
+    /// GROUP BY (int) or (int, float).
+    float_key: bool,
+    aggs: Vec<(u8, u32, Agg)>,
+    /// Resident group capacity as a fraction of `distinct`; below 1 forces spills.
+    resident: f64,
+}
+
+const INPUTS: usize = 8;
+
+fn schema(shape: &Shape) -> Schema {
+    let specs = shape
+        .aggs
+        .iter()
+        .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
+        .collect();
+    let key_parts = 1 + usize::from(shape.float_key);
+    Schema::new(key_parts, u32::from(shape.float_key) << 1, specs).expect("a valid schema")
+}
+
+/// A node's state for `count` rows all holding `v`.
+fn state(agg: Agg, count: u64, v: i64) -> State {
+    match agg {
+        Agg::Count => State::Count(count),
+        Agg::SumInt => State::Int {
+            count,
+            value: i128::from(v) * i128::from(count),
+        },
+        Agg::MinInt | Agg::MaxInt => State::Int {
+            count,
+            value: v.into(),
+        },
+        Agg::SumFloat => State::Float {
+            count,
+            value: (v * count as i64) as f64,
+        },
+        Agg::MinFloat | Agg::MaxFloat => State::Float {
+            count,
+            value: v as f64,
+        },
+    }
+}
+
+/// One input stream of Partial frames, encoded by v2, then End.
+fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
+    let (kw, rw) = (schema.key_words(), schema.row_words());
+    let per_frame = shape.groups_per_frame.min(pwcl::frame_rows(schema));
+    let (mut keys, mut rows) = (vec![0; per_frame * kw], vec![0; per_frame * rw]);
+    let mut cells = vec![0; pwcl::cell_columns(schema) * per_frame];
+    let mut frame = vec![0; MAX_FRAME];
+    let mut out = Vec::new();
+    for _ in 0..shape.frames_per_input {
+        let mut left = shape.groups_per_frame;
+        while left > 0 {
+            let n = left.min(per_frame);
+            left -= n;
+            for (key, row) in keys
+                .chunks_exact_mut(kw)
+                .zip(rows.chunks_exact_mut(rw))
+                .take(n)
+            {
+                let k = rng.below(shape.distinct);
+                key[0] = 0;
+                key[1] = k as u64;
+                if shape.float_key {
+                    key[2] = ((k % 97) as f64 * 0.5).to_bits();
+                }
+                let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
+                for (g, span) in agg::spans(schema.aggs()) {
+                    agg::write(g, &mut row[span], state(g, count, v)).expect("states fit");
+                }
+            }
+            let len = pwcl::encode(&mut frame, &mut cells, schema, 1, &keys, &rows, n);
+            out.extend_from_slice(&frame[..len]);
+        }
+    }
+    write_header(&mut frame, FrameKind::End, 0);
+    out.extend_from_slice(&frame[..HEADER_BYTES]);
+    out
+}
+
+fn shapes(scale: usize) -> Vec<Shape> {
+    let narrow = vec![
+        (0, u32::MAX, Agg::Count),
+        (2, 1, Agg::SumInt),
+        (3, 2, Agg::SumFloat),
+        (4, 2, Agg::MinFloat),
+        (5, 1, Agg::MaxInt),
+    ];
+    let wide = (0..24)
+        .map(|i| match i % 3 {
+            0 => (2, i, Agg::SumInt),
+            1 => (4, i, Agg::MinInt),
+            _ => (3, i, Agg::SumFloat),
+        })
+        .collect::<Vec<_>>();
+    let base = |name, distinct: usize, resident| Shape {
+        name,
+        frames_per_input: 8,
+        groups_per_frame: 4_000 * scale,
+        distinct: distinct * scale,
+        float_key: true,
+        aggs: narrow.clone(),
+        resident,
+    };
+    vec![
+        base("few groups, hot keys", 200, 1.0),
+        base("many groups", 100_000, 1.0),
+        Shape {
+            name: "wide: 24 aggregates",
+            float_key: false,
+            aggs: wide,
+            ..base("", 50_000, 1.0)
+        },
+        base("many groups, 25% resident", 100_000, 0.25),
+        base("many groups, 2% resident", 100_000, 0.02),
+    ]
+}
+
+/// For each shape: what `new` takes against `bytes_for`, then a full run's speed and peaks.
+fn measure_shapes(scale: usize, only: &str) {
+    println!(
+        "{:<27} {:>9} {:>9} {:>9} | {:>8} {:>8} {:>9} {:>9} {:>8} {:>8}",
+        "shape",
+        "bytes_for",
+        "new heap",
+        "new mem",
+        "run ms",
+        "Mrows/s",
+        "run peak",
+        "memory",
+        "output",
+        "spilled"
+    );
+    for shape in shapes(scale).into_iter().filter(|s| s.name.contains(only)) {
+        let mut rng = Rng(0x5eed);
+        let schema = schema(&shape);
+        let inputs: Vec<Vec<u8>> = (0..INPUTS)
+            .map(|_| input(&shape, &schema, &mut rng))
+            .collect();
+        let rows = INPUTS * shape.frames_per_input * shape.groups_per_frame;
+        let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
+
+        let config = host::config(schema.clone(), INPUTS, groups);
+        let expect = Reducer::bytes_for(&config).expect("a config that fits");
+        let (heap, mem) = (host::live(), memory());
+        let r = Reducer::new(config).expect("memory for the reducer");
+        let (new_heap, new_mem) = (host::live() - heap, memory() - mem);
+        assert_eq!(new_heap, expect, "{}: new allocates bytes_for", shape.name);
+        drop(r);
+
+        let base = host::live();
+        host::reset_peak();
+        let start = Instant::now();
+        let (out, stats) = host::run_v2(&inputs, schema, groups);
+        let elapsed = start.elapsed();
+        println!(
+            "{:<27} {:>8.1}M {:>8.1}M {:>8.1}M | {:>8.1} {:>8.2} {:>8.1}M {:>8.1}M {:>7.1}M {:>7.1}M",
+            shape.name,
+            mib(expect),
+            mib(new_heap),
+            mib(new_mem),
+            elapsed.as_secs_f64() * 1e3,
+            rows as f64 / elapsed.as_secs_f64() / 1e6,
+            mib(host::peak() - base),
+            mib(memory()),
+            mib(out.len()),
+            mib(stats.spilled),
+        );
+    }
+}
+
+/// Configs from well inside to far beyond memory: each must fail, if at all, with an error.
+fn out_of_memory() {
+    let shape = &shapes(1)[1];
+    let schema = schema(shape);
+    println!(
+        "{:>12} {:>12} {:>14} {:>10}",
+        "groups", "bytes_for", "new", "memory"
+    );
+    for groups in [
+        100_000,
+        400_000,
+        1_600_000,
+        6_400_000,
+        25_600_000,
+        400_000_000,
+    ] {
+        let config = host::config(schema.clone(), INPUTS, groups);
+        let size = Reducer::bytes_for(&config).map_or("-".into(), |b| format!("{:.1}M", mib(b)));
+        let result = match Reducer::new(config) {
+            Ok(_) => "ok".to_string(),
+            Err(error) => format!("{error:?}"),
+        };
+        println!(
+            "{groups:>12} {size:>12} {result:>14} {:>9.1}M",
+            mib(memory())
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("oom") => out_of_memory(),
+        scale => {
+            let scale = scale.map_or(1, |s| s.parse().expect("scale"));
+            measure_shapes(scale, args.get(2).map_or("", String::as_str));
+        }
+    }
+}

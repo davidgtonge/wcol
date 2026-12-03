@@ -2,6 +2,9 @@
 //! gives every reducer, on a stream pool driven like `wcol-reducer`) against reducer v2, on the
 //! same streams of scan-side combiner partials.
 //!
+//! Ranked shapes (`ORDER BY count DESC LIMIT n`) also time v2 without the cut, and compare the
+//! two reducers modulo the groups tied at the cutoff, which each breaks by its own key order.
+//!
 //! In-memory shapes run the hash reducer with spill off. Spilling shapes give it v2's memory
 //! (its spill target is v2's `bytes_for`, its ceiling twice that), and both keep spill runs in
 //! memory. Inputs are built before timing; each run's output is decoded and compared after.
@@ -37,7 +40,7 @@ use wcol_reducer_v2::pwcl::{AggSpec, Schema};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 
 use host::run_v2;
-use wcol_reducer_v2::Reducer;
+use wcol_reducer_v2::{Limit, Reducer};
 
 const RUNS: usize = 3;
 
@@ -80,6 +83,8 @@ struct Shape {
     aggs: Vec<(u8, u32, Agg)>,
     /// v2's resident group capacity as a fraction of `distinct`; below 1 forces spills.
     resident: f64,
+    /// The reducer spec's LIMIT; a rank names the COUNT, aggregate 0.
+    limit: Limit,
 }
 
 /// The GROUP BY key.
@@ -249,9 +254,9 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
         catalog: &catalog,
         group_by: &group_by,
         aggregates: &aggregates,
-        skip: 0,
-        fetch: None,
-        rank: None,
+        skip: shape.limit.skip,
+        fetch: shape.limit.fetch,
+        rank: shape.limit.rank.map(|agg| agg as u32),
         group_budget: budget.map_or(0, |b| 2 * b),
         group_spill: budget.is_some(),
         spill_combined_budget: budget.unwrap_or(0),
@@ -386,6 +391,32 @@ fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
     summary
 }
 
+/// The two outputs hold the same groups, except that under a rank each may keep different
+/// groups tied at the cutoff: they keep as many groups of each count, the same groups above
+/// the lowest count kept, and the same states for every group both keep.
+fn agree(hash: &Summary, v2: &Summary, rank: Option<usize>) -> bool {
+    let Some(rank) = rank else {
+        return hash == v2;
+    };
+    let counts = |s: &Summary| {
+        let mut counts: Vec<u64> = s.values().map(|stats| stats[rank].0).collect();
+        counts.sort_unstable();
+        counts
+    };
+    let cutoff = counts(v2).first().copied().unwrap_or(0);
+    let above = |s: &Summary| {
+        s.iter()
+            .filter(|(_, stats)| stats[rank].0 > cutoff)
+            .map(|(key, stats)| (key.clone(), stats.clone()))
+            .collect::<Vec<_>>()
+    };
+    counts(hash) == counts(v2)
+        && above(hash) == above(v2)
+        && hash
+            .iter()
+            .all(|(key, stats)| v2.get(key).is_none_or(|s| s == stats))
+}
+
 // --- Shapes and report ------------------------------------------------------------------------
 
 fn shapes(scale: usize) -> Vec<Shape> {
@@ -412,6 +443,12 @@ fn shapes(scale: usize) -> Vec<Shape> {
         key: Key::IntFloat,
         aggs: narrow.clone(),
         resident,
+        limit: Limit::default(),
+    };
+    let top = |skip, fetch| Limit {
+        skip,
+        fetch: Some(fetch),
+        rank: Some(0),
     };
     vec![
         base("few groups, hot keys", 200, 1.0),
@@ -432,6 +469,27 @@ fn shapes(scale: usize) -> Vec<Shape> {
         Shape {
             name: "string keys, 25% resident",
             key: Key::StringInt,
+            ..base("", 100_000, 0.25)
+        },
+        Shape {
+            name: "ranked: top 10",
+            limit: top(0, 10),
+            ..base("", 100_000, 1.0)
+        },
+        Shape {
+            name: "ranked: top 10, 25% res.",
+            limit: top(0, 10),
+            ..base("", 100_000, 0.25)
+        },
+        Shape {
+            name: "ranked: 10 at 1000, 2% res.",
+            limit: top(1000, 10),
+            ..base("", 100_000, 0.02)
+        },
+        Shape {
+            name: "ranked: strings, 25% res.",
+            key: Key::StringInt,
+            limit: top(0, 10),
             ..base("", 100_000, 0.25)
         },
     ]
@@ -477,16 +535,19 @@ fn main() {
         let schema = Schema::new(parts.into(), floats, strings, specs).unwrap();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
-        let reserved = Reducer::bytes_for(&host::config(schema.clone(), shape.inputs, groups))
-            .expect("a config that fits");
+        let config = wcol_reducer_v2::Config {
+            limit: shape.limit,
+            ..host::config(schema.clone(), shape.inputs, groups)
+        };
+        let reserved = Reducer::bytes_for(&config).expect("a config that fits");
         if std::env::var_os("BENCH_PROFILE").is_some() {
             eprintln!("profiling {}", shape.name);
             loop {
-                run_v2(&inputs, schema.clone(), groups);
+                run_v2(&inputs, config.clone());
             }
         }
 
-        let ((v2_out, v2), v2_time, v2_peak) = measure(|| run_v2(&inputs, schema.clone(), groups));
+        let ((v2_out, v2), v2_time, v2_peak) = measure(|| run_v2(&inputs, config.clone()));
         let aggs: Vec<Agg> = shape.aggs.iter().map(|a| a.2).collect();
         let v2_summary = summarize(&aggs, &v2_out);
         let rate = |t: Duration| rows as f64 / t.as_secs_f64() / 1e6;
@@ -494,7 +555,7 @@ fn main() {
         let ((hash_out, hash_spilled), hash_time, hash_peak) =
             measure(|| run_hash(&program, &inputs));
         assert!(
-            summarize(&aggs, &hash_out) == v2_summary,
+            agree(&summarize(&aggs, &hash_out), &v2_summary, shape.limit.rank),
             "{}: outputs differ",
             shape.name
         );
@@ -523,5 +584,23 @@ fn main() {
             v2.reads,
             v2_summary.len(),
         );
+        if shape.limit.rank.is_some() {
+            let uncut = wcol_reducer_v2::Config {
+                limit: Limit {
+                    rank: None,
+                    ..shape.limit
+                },
+                ..config.clone()
+            };
+            let ((out, stats), time, peak) = measure(|| run_v2(&inputs, uncut.clone()));
+            println!(
+                "{:<28} v2 without the cut: {:.1} ms, peak {:.1} MiB, {} reads, output {:.1} MiB",
+                "",
+                time.as_secs_f64() * 1e3,
+                mib(peak),
+                stats.reads,
+                mib(out.len()),
+            );
+        }
     }
 }

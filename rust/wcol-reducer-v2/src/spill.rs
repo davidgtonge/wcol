@@ -23,7 +23,9 @@
 use core::cmp::Ordering;
 
 use crate::agg::merge_row;
-use crate::bytes::be_u64;
+use crate::heap::{sift_down, sift_up};
+use crate::key;
+use crate::rank;
 use crate::run::{self, Next};
 use crate::table::{clear, Batch, GroupTable};
 use crate::{
@@ -106,17 +108,24 @@ pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) {
 /// groups are still to be spilled; otherwise it writes a new run.
 pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
     let inputs = r.runs.len().min(r.config.fan_in);
-    r.ws.inputs[..inputs].fill(run::Cursor::default());
     let last = matches!(then, Then::Finish) && r.table.is_empty() && inputs == r.runs.len();
-    let sink = if last {
-        Sink::Frames
-    } else {
-        Sink::Run {
+    let sink = match (last, r.dims.rank) {
+        (false, _) => Sink::Run {
             run: new_run(r),
             filled: 0,
-        }
+        },
+        (true, Some(_)) => Sink::Counts { len: 0 },
+        (true, None) => Sink::Frames {
+            cut: rank::Cut::All,
+        },
     };
-    r.phase = Phase::Merging(Merge {
+    r.phase = pass(r, inputs, sink, then);
+}
+
+/// A pass over the oldest `inputs` runs from their start.
+fn pass(r: &mut Reducer, inputs: usize, sink: Sink, then: Then) -> Phase {
+    r.ws.inputs[..inputs].fill(run::Cursor::default());
+    Phase::Merging(Merge {
         inputs,
         opened: 0,
         heap_len: 0,
@@ -124,7 +133,7 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         held: None,
         buffered: 0,
         then,
-    });
+    })
 }
 
 /// One merge step: read an input's first block, or take the next record into the held group,
@@ -150,7 +159,7 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
     if m.held.is_some() {
         put_held(r, &mut m)?;
     } else if m.buffered > 0 {
-        flush(r, &m);
+        flush(r, &m)?;
     } else {
         end_pass(r, m);
         return Ok(());
@@ -246,7 +255,12 @@ fn end_pass(r: &mut Reducer, m: Merge) {
             run,
             after: AfterSeal::Pass { inputs, then },
         },
-        Sink::Frames => Phase::Discarding { left: inputs, then },
+        // Pass B merges the same runs again, now knowing which groups to output.
+        Sink::Counts { len } => {
+            let cut = rank::cut(&r.ws.top, len);
+            pass(r, inputs, Sink::Frames { cut }, then)
+        }
+        Sink::Frames { .. } => Phase::Discarding { left: inputs, then },
     };
 }
 
@@ -288,48 +302,25 @@ fn entry(r: &Reducer, c: usize) -> Entry {
 /// Orders heap entries by their key, then by input index (the oldest run first).
 fn less(merge: &[u8]) -> impl Fn(Entry, Entry) -> bool + '_ {
     let key = move |e: Entry| &merge[e.key_start..e.key_end];
-    move |a, b| cmp_keys(key(a), key(b)).then(a.input.cmp(&b.input)) == Ordering::Less
-}
-
-fn sift_up<T: Copy>(heap: &mut [T], mut i: usize, less: impl Fn(T, T) -> bool) {
-    while i > 0 {
-        let parent = (i - 1) / 2;
-        if !less(heap[i], heap[parent]) {
-            break;
-        }
-        heap.swap(i, parent);
-        i = parent;
-    }
-}
-
-fn sift_down<T: Copy>(heap: &mut [T], mut i: usize, less: impl Fn(T, T) -> bool) {
-    loop {
-        let left = 2 * i + 1;
-        if left >= heap.len() {
-            return;
-        }
-        let right = left + 1;
-        let child = if right < heap.len() && less(heap[right], heap[left]) {
-            right
-        } else {
-            left
-        };
-        if !less(heap[child], heap[i]) {
-            return;
-        }
-        heap.swap(i, child);
-        i = child;
-    }
+    move |a, b| key::cmp(key(a), key(b)).then(a.input.cmp(&b.input)) == Ordering::Less
 }
 
 /// Put the held group in the sink's buffer, or, when it does not fit, send the buffer instead.
-/// True when the group was put.
+/// True when the group was put, which includes pass A observing its count and frames dropping
+/// a group the cut does not admit.
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let (d, n) = (r.dims, m.buffered);
     let held = m.held.ok_or(Error::Internal("no held group"))?;
     let ws = &mut r.ws;
     let (key, row) = (&ws.held_key[..held], &ws.held_row[..]);
+    // Without a rank, the sink is a run or frames under `Cut::All`: neither reads the count.
+    let count = d.rank.map_or(0, |rank| row[rank.word]);
     let put = match &mut m.sink {
+        Sink::Counts { len } => {
+            *len = rank::observe(&mut ws.top, *len, count);
+            m.held = None;
+            return Ok(true);
+        }
         Sink::Run { filled, .. } => match run::put(&mut ws.spill[*filled..], key, row) {
             Some(len) => {
                 *filled += len;
@@ -337,7 +328,14 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
             }
             None => false,
         },
-        Sink::Frames => {
+        Sink::Frames { cut } => {
+            // Taken only once the group is put: a group that waits for a flush is admitted
+            // again. A group not admitted leaves the cut as it was.
+            let mut after = *cut;
+            if !rank::admit(&mut after, count) {
+                m.held = None;
+                return Ok(true);
+            }
             let start = ws.key_offsets[n] as usize;
             let end = start + key.len();
             let fits = pwcl::fits_frame(&r.config.schema, n + 1, end);
@@ -348,6 +346,7 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
                 ws.keys[start..end].copy_from_slice(key);
                 ws.key_offsets[n + 1] = end as u32;
                 ws.rows[n * d.row_words..][..d.row_words].copy_from_slice(row);
+                *cut = after;
             }
             fits
         }
@@ -359,14 +358,15 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
         // An empty buffer takes a longest group, so sending it could not make room.
         return Err(Error::Internal("a group does not fit an empty sink"));
     } else {
-        flush(r, m);
+        flush(r, m)?;
     }
     Ok(put)
 }
 
-fn flush(r: &mut Reducer, m: &Merge) {
+fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
     let n = m.buffered;
     match m.sink {
+        Sink::Counts { .. } => return Err(Error::Internal("pass A buffers no groups")),
         Sink::Run { run, filled } => issue(
             r,
             Io::Write {
@@ -375,7 +375,7 @@ fn flush(r: &mut Reducer, m: &Merge) {
                 groups: n,
             },
         ),
-        Sink::Frames => {
+        Sink::Frames { .. } => {
             let rw = r.dims.row_words;
             let passed = unsent_passed_rows(r);
             let ws = &mut r.ws;
@@ -388,12 +388,14 @@ fn flush(r: &mut Reducer, m: &Merge) {
                 &mut ws.frame,
                 &mut ws.cells,
                 &r.config.schema,
+                r.dims.label,
                 passed,
                 batch,
             );
             issue(r, Io::Output { len, rows: n });
         }
     }
+    Ok(())
 }
 
 fn new_run(r: &mut Reducer) -> Run {
@@ -406,70 +408,5 @@ fn sort_groups(t: &GroupTable, order: &mut [u32]) {
     for (id, slot) in order.iter_mut().enumerate() {
         *slot = id as u32;
     }
-    order.sort_unstable_by(|&a, &b| cmp_keys(t.key(a as usize), t.key(b as usize)));
-}
-
-/// The byte order of two keys, as comparing the slices gives, eight bytes at a time: keys are
-/// short, and a library call per comparison costs more than comparing them inline.
-fn cmp_keys(a: &[u8], b: &[u8]) -> Ordering {
-    let n = a.len().min(b.len());
-    let mut at = 0;
-    while at + 8 <= n {
-        match be_u64(a, at).cmp(&be_u64(b, at)) {
-            Ordering::Equal => at += 8,
-            unequal => return unequal,
-        }
-    }
-    for (x, y) in a[at..n].iter().zip(&b[at..n]) {
-        if x != y {
-            return x.cmp(y);
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::Rng;
-
-    #[test]
-    fn keys_compare_as_their_bytes_do() {
-        let mut rng = Rng::new(3);
-        let mut keys: Vec<Vec<u8>> = (0..300)
-            .map(|_| {
-                let x = rng.next();
-                // Short alphabets and lengths, so many keys share prefixes or are prefixes.
-                let len = (x % 21) as usize;
-                (0..len).map(|i| (x >> (i % 8 * 3)) as u8 % 3).collect()
-            })
-            .collect();
-        keys.push(Vec::new());
-        for a in &keys {
-            for b in &keys {
-                assert_eq!(cmp_keys(a, b), a.cmp(b), "{a:?} vs {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_heap_yields_inputs_in_key_then_index_order() {
-        let mut rng = Rng::new(11);
-        let keys: Vec<u64> = (0..40).map(|_| rng.below(7)).collect();
-        let less = |a: u32, b: u32| (keys[a as usize], a) < (keys[b as usize], b);
-        let mut heap = vec![0u32; keys.len()];
-        for (len, c) in (0..keys.len() as u32).enumerate() {
-            heap[len] = c;
-            sift_up(&mut heap[..=len], len, less);
-        }
-        let mut popped = Vec::new();
-        for len in (1..=keys.len()).rev() {
-            popped.push(heap[0]);
-            heap.swap(0, len - 1);
-            sift_down(&mut heap[..len - 1], 0, less);
-        }
-        let mut expect: Vec<u32> = (0..keys.len() as u32).collect();
-        expect.sort_by_key(|&c| (keys[c as usize], c));
-        assert_eq!(popped, expect);
-    }
+    order.sort_unstable_by(|&a, &b| key::cmp(t.key(a as usize), t.key(b as usize)));
 }

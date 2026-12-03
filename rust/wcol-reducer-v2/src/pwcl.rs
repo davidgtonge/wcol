@@ -2,8 +2,12 @@
 //! canonical keys and row-major aggregate rows, and encoded back.
 //!
 //! Supported: integer, float and string key parts with NULLs; COUNT(*), COUNT, SUM, AVG, MIN and
-//! MAX. Rejected as [`DecodeError::Unsupported`]: sketches (approx_count_distinct), LIMIT/OFFSET
-//! and ORDER BY count. COUNT DISTINCT cannot be described by a [`Schema`].
+//! MAX. Rejected as [`DecodeError::Unsupported`]: sketches (approx_count_distinct) and unknown
+//! header flags. COUNT DISTINCT cannot be described by a [`Schema`].
+//!
+//! A header's LIMIT, OFFSET and ranked flag are a [`Label`]: a producer's describes the query,
+//! and a reducer's what it kept. As in the engine, an input's label is read and ignored, and
+//! [`encode`] writes the label it is given.
 //!
 //! A partial stores every aggregate as 11 stat columns (count, flags, an i128 sum/min/max as
 //! low and high words, f64 sum/min/max bits). Finalisation reads `count` for COUNT kinds, and
@@ -92,6 +96,24 @@ pub enum DecodeError {
     StringKey,
     /// A key longer than [`Schema::max_key_bytes`].
     KeyTooLong,
+}
+
+/// A partial header's LIMIT (`u32::MAX` for none), OFFSET, and whether its groups were ranked by
+/// a count (flag bit 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub limit: u32,
+    pub offset: u32,
+    pub ranked: bool,
+}
+
+impl Label {
+    /// No LIMIT, no OFFSET, not ranked.
+    pub const NONE: Label = Label {
+        limit: u32::MAX,
+        offset: 0,
+        ranked: false,
+    };
 }
 
 /// A frame [`open`] has validated.
@@ -319,12 +341,12 @@ fn read_header(r: &mut Reader, schema: &Schema) -> Result<Header, DecodeError> {
         v => return Err(DecodeError::Version(v)),
     }
     let flags = r.u8()?;
-    let (limit, offset) = (r.u32()?, r.u32()?);
-    // Bit 0 is `grouped`, checked below; bit 1 (ORDER BY count) and any unknown bit are not
-    // supported.
-    if flags & !1 != 0 || limit != u32::MAX || offset != 0 {
+    // Bit 0 is `grouped`, checked below. Bit 1, the limit and the offset are the producer's
+    // label, which the reducer's own spec overrides.
+    if flags & !0b11 != 0 {
         return Err(DecodeError::Unsupported);
     }
+    r.bytes(8)?;
     let key_parts = usize::from(r.u8()?);
     if (flags & 1 != 0) != schema.grouped()
         || key_parts != schema.key_parts
@@ -709,6 +731,7 @@ pub fn encode(
     out: &mut [u8],
     cells: &mut [i64],
     schema: &Schema,
+    label: Label,
     passed_rows: u64,
     batch: Batch,
 ) -> usize {
@@ -724,7 +747,7 @@ pub fn encode(
         b: &mut out[HEADER_BYTES..],
         at: 0,
     };
-    put_header(&mut w, schema, passed_rows, n);
+    put_header(&mut w, schema, label, passed_rows, n);
     put_key_columns(&mut w, schema, batch, key_cells);
     put_stat_columns(&mut w, schema, n, stat_cells);
     put_trailer(&mut w, schema, batch);
@@ -772,11 +795,14 @@ fn transpose_stats(schema: &Schema, batch: Batch, cells: &mut [i64]) {
 }
 
 /// The header, up to the column directory, for `rows` groups.
-fn put_header(w: &mut Writer, schema: &Schema, passed_rows: u64, rows: usize) {
+fn put_header(w: &mut Writer, schema: &Schema, label: Label, passed_rows: u64, rows: usize) {
     w.put(MAGIC);
-    w.put(&[VERSION, u8::from(schema.grouped())]);
-    w.put(&u32::MAX.to_le_bytes());
-    w.put(&0u32.to_le_bytes());
+    w.put(&[
+        VERSION,
+        u8::from(schema.grouped()) | u8::from(label.ranked) << 1,
+    ]);
+    w.put(&label.limit.to_le_bytes());
+    w.put(&label.offset.to_le_bytes());
     w.put(&[schema.key_parts as u8]);
     w.put(&schema.float_keys.to_le_bytes());
     w.put(&schema.string_keys.to_le_bytes());
@@ -1390,7 +1416,7 @@ mod tests {
             let n = frame_rows(s, rest);
             let batch = groups.batch(first..first + n);
             let mut out = vec![0; MAX_FRAME];
-            let len = encode(&mut out, &mut cells, s, 7, batch);
+            let len = encode(&mut out, &mut cells, s, Label::NONE, 7, batch);
             out.truncate(len);
             frames.push(out);
             first += n;
@@ -1421,6 +1447,16 @@ mod tests {
         groups: &[(Vec<PartialKeyPart>, u64, i64)],
         max_payload: usize,
     ) -> Vec<Vec<u8>> {
+        engine_frames_labelled(s, groups, max_payload, Label::NONE)
+    }
+
+    /// [`engine_frames`], carrying `label` as a producer would.
+    fn engine_frames_labelled(
+        s: &Schema,
+        groups: &[(Vec<PartialKeyPart>, u64, i64)],
+        max_payload: usize,
+        label: Label,
+    ) -> Vec<Vec<u8>> {
         let stat = |count: u64, sum: i64| PartialStat {
             count,
             flags: if count == 0 { 0 } else { INT_FLAGS as u8 },
@@ -1434,9 +1470,9 @@ mod tests {
         };
         let snapshot = PartialSnapshot {
             grouped: s.grouped(),
-            order_groups_by_count: false,
-            limit: u32::MAX,
-            offset: 0,
+            order_groups_by_count: label.ranked,
+            limit: label.limit,
+            offset: label.offset,
             passed_rows: 7,
             aggs: s
                 .specs
@@ -2046,6 +2082,56 @@ mod tests {
     }
 
     #[test]
+    fn labels_are_ignored_on_input_and_written_on_output() {
+        let s = string_schema();
+        let groups = string_groups();
+        // The engine's frames carry the producer's label: v2 accepts them as if unlabelled.
+        let plain = engine_frames(&s, &groups, usize::MAX);
+        let label = Label {
+            limit: 10,
+            offset: 1000,
+            ranked: true,
+        };
+        let labelled = engine_frames_labelled(&s, &groups, usize::MAX, label);
+        assert_ne!(plain[0], labelled[0]);
+        assert_eq!(decode_all(&s, &labelled[0]), decode_all(&s, &plain[0]));
+        // v2 writes the label it is given, and the engine reads it back.
+        let mut g = Groups::new(s.row_words());
+        for (key, count, sum) in &groups {
+            g.push(
+                &canonical(&s, key),
+                &count_sum_row(&s, *count, (*sum).into()),
+            );
+        }
+        let mut cells = vec![0; cell_columns(&s) * max_frame_rows(&s)];
+        for label in [
+            Label::NONE,
+            Label {
+                limit: 10,
+                offset: 10_000,
+                ranked: true,
+            },
+            Label {
+                limit: u32::MAX,
+                offset: 0,
+                ranked: true,
+            },
+        ] {
+            let mut out = vec![0; MAX_FRAME];
+            let n = frame_rows(&s, g.all());
+            let len = encode(&mut out, &mut cells, &s, label, 7, g.batch(0..n));
+            let snap = partial_snapshot_from_wire(&out[HEADER_BYTES..len]).unwrap();
+            let read = Label {
+                limit: snap.limit,
+                offset: snap.offset,
+                ranked: snap.order_groups_by_count,
+            };
+            assert_eq!(read, label);
+            assert_eq!(decode_all(&s, &out[..len]).unwrap().0.rows, n);
+        }
+    }
+
+    #[test]
     fn frames_that_do_not_match_the_schema_are_rejected() {
         let s = schema();
         let frame = encoded(&s, &batch(&s, &[(Some(1), Some(2.0), 3, 4)]));
@@ -2053,13 +2139,6 @@ mod tests {
             let other = Schema::new(2, floats, strings, s.specs.clone()).unwrap();
             assert_eq!(decode_all(&other, &frame).err(), Some(DecodeError::Schema));
         }
-
-        let mut limited = frame.clone();
-        limited[HEADER_BYTES + 6..HEADER_BYTES + 10].copy_from_slice(&10u32.to_le_bytes());
-        assert_eq!(
-            decode_all(&s, &limited).err(),
-            Some(DecodeError::Unsupported)
-        );
 
         // The SUM is integer in the frame but a float aggregate in this schema.
         let mut specs = s.specs.clone();
@@ -2084,7 +2163,7 @@ mod tests {
         let frame = encoded(&s, &batch(&s, &[(Some(1), Some(2.0), 3, 4)]));
         assert!(decode_all(&s, &frame).is_ok());
 
-        for flag in [2, 0x80] {
+        for flag in [4, 0x80] {
             let mut flagged = frame.clone();
             flagged[HEADER_BYTES + 5] |= flag;
             assert_eq!(

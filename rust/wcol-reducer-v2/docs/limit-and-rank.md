@@ -1,0 +1,110 @@
+# LIMIT, OFFSET and ranking: design
+
+Status: approved, with the four decisions below. Built in two stages: first the labels (stage 1),
+then the top-k cut (stage 2).
+
+## Why
+
+v2 rejects every partial whose header has a limit, an offset or flag bit 1. Every grouped
+ClickBench query with ORDER BY sets them (19 of the 19 supported grouped queries), so today
+v2 cannot reduce any of them. 13 of those also ask the reducer to keep only the top groups.
+
+## What the engine does
+
+Checked in `wcol-engine` and `wcol-plan`:
+
+- **Producers only label their partials.** A producer's header copies the coordinator's
+  `LIMIT` (limit and offset) and sets bit 1 when the coordinator sorts a grouped query, whatever
+  the sort keys. In a multi-node plan producers never truncate.
+- **The engine's reducer ignores those labels.** `consume_partial` checks aggregates and key
+  count only (`ops/query/batch/consume.rs:204`).
+- **The reducer's program decides.** `HashReducerSpec` carries `skip`, `fetch` and `rank` (the
+  aggregate whose count ranks). The planner sets `rank` only for `ORDER BY count DESC LIMIT n`
+  on one COUNT. The reducer stamps its output header `limit = fetch` (or `u32::MAX`),
+  `offset = skip`, bit 1 = `rank.is_some()` (`exec/graph_host/hash.rs:122`).
+- **With a rank and a limit, it keeps the top `offset + limit` groups**: highest count first, then
+  the smaller key (NULL first, integers signed, floats by bits, strings by bytes). It keeps
+  everything when the limit is unset, when `offset + limit` is 0, or when it covers every group
+  (`ops/query/batch/finish.rs:88`). It never drops the offset rows: the finalizer does.
+- **The finalizer re-sorts and limits.** It needs every reducer's header identical, but not the
+  rows ordered or cut: the reducer's cut only reduces volume, and is exact because each group
+  lives on one reducer partition.
+
+## The change
+
+1. **Inputs**: accept any limit, offset and bit 1 as opaque labels, as the engine does. Unknown
+   flag bits are still rejected.
+2. **Config** gains the reducer spec's `skip`, `fetch` and `rank`. The output header is stamped
+   from them exactly as the engine stamps it, including the empty partial `close` sends.
+3. **Ranking**: when `rank` and `fetch` are set, `keep = offset + limit` (each clamped to `u32`
+   as the engine does) and `keep > 0`, output only the top `keep` groups by
+   (count of the ranked aggregate, highest first; then canonical key, smallest first).
+
+### Bounded top-k in two passes
+
+The top groups are known only once every group is complete, and keys can be up to 64 KiB, so
+holding `keep` candidate keys has no useful bound. Counts are 8 bytes, so v2 keeps only those:
+
+- **Pass A** sees every complete group's count once and keeps the `keep` highest in a min-heap.
+  If fewer than `keep` groups exist, nothing is cut. Otherwise the heap's minimum is the
+  threshold `T`, and `above` is how many kept counts exceed it.
+- **Pass B** sees the same groups in canonical key order and emits a group when its count is
+  above `T`, or equal to `T` while fewer than `keep - above` ties have been emitted. Ties are
+  therefore cut by canonical key order, with no keys held.
+
+Both passes are one pure kernel (`rank.rs`): `observe(count)`, `cut() -> Cut`,
+`admit(&mut Cut, count) -> bool`. Its only buffer is `keep` counts, sized by `bytes_for`.
+`Cut::All` means nothing is cut: no more groups than `keep`.
+
+Where the two passes come from:
+
+- **Spilled**: the final merge already streams complete groups in canonical order. Pass A is that
+  merge with a sink that only observes counts. Pass B merges the same runs again into frames,
+  admitting groups through the cut. The runs are discarded after pass B, as now. The cost is
+  reading the final runs twice.
+- **Resident** (no runs): pass A scans the table. Pass B selects, among the groups tied at the
+  threshold only, the last tie kept in key order, then compacts the table (`table::retain`) to
+  the groups above the threshold and the ties up to that key. The table is never sorted, and
+  emitting is unchanged.
+
+## Decisions (approved)
+
+1. **Ties at the cutoff are broken by canonical key bytes, not the engine's key order.**
+   Matching the engine's order would mean holding candidate keys (unbounded) or changing the
+   canonical key format. The difference shows only when groups tie on count exactly at the
+   cutoff. SQL leaves that choice open, and the engine's own final order among ties depends on
+   which partition's rows arrive first. The differential tests apply the same cut to the oracle.
+2. **Opaque input labels**, as the engine treats them, rather than requiring every frame of a job
+   to carry the same label. The reducer spec has no way to know the producers' label (it
+   reflects whether the coordinator sorts, which the reducer is not told).
+3. **A large `keep` is a config error.** `bytes_for` counts `keep × 8` bytes; past the memory
+   budget, `new` fails with `TooLarge`, and the planner omits the rank instead. The alternative,
+   v2 silently skipping the cut, would be a fallback.
+4. **Two passes over the final runs**, rather than holding candidate keys. It costs one extra
+   read of the final runs, only when a ranked query spills.
+
+## Stages
+
+1. **Labels.** Inputs accept the labels; `Config` takes the spec's `skip`, `fetch` and `rank`;
+   every output partial is stamped as the engine stamps it. Results are already correct without
+   the cut, because the finalizer sorts and limits: ranked queries just send it more groups.
+2. **The cut.** `rank.rs` and the two passes, measured against stage 1. Built. The benchmark's
+   ranked shapes (`bench -- 1 ranked`, on battery) agree with the engine's hash reducer modulo
+   ties. Resident, the cut is faster than none (34 against 47 ms: 10 groups encoded instead of
+   100,000). Spilled, pass A re-reads the final runs (124 reads against 62) for about 7% more
+   time with in-memory runs; the output drops from 2 MiB to 10 groups.
+
+## Tests
+
+- The differential simulation gains ranked configs: the oracle merges with the engine, then
+  cuts by (count desc, canonical key asc) in test code. Cases: resident and spilled, OFFSET,
+  `keep` of 0, `keep` at least the group count, a limit unset with a rank set (header only), many
+  groups tying at the cutoff, and string keys.
+- Output headers match the engine's stamping in every case, including the empty partial.
+- Inputs carrying limits, offsets and bit 1 are accepted; unknown flag bits are not.
+- The rank kernel alone: threshold and ties against a sort-based reference over random counts.
+- The benchmark gains ranked shapes, compared with the engine's hash reducer modulo ties.
+
+## Not in scope
+
+COUNT(DISTINCT) ranking (the engine's `FoldedTopCounts`), which needs COUNT(DISTINCT) first.

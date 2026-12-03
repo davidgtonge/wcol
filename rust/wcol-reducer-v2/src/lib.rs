@@ -21,8 +21,10 @@
 
 pub mod agg;
 mod bytes;
+mod heap;
 pub mod key;
 pub mod pwcl;
+mod rank;
 mod run;
 mod spill;
 pub mod stream;
@@ -56,6 +58,24 @@ pub struct Config {
     /// Runs that may exist at once. Reaching it merges the oldest runs before the next spill;
     /// with fewer than two, there is nothing to merge and the spill fails.
     pub max_runs: usize,
+    /// The query's LIMIT, from the reducer's spec.
+    pub limit: Limit,
+}
+
+/// The query's LIMIT as the planner gives the reducer: rows to skip, rows to fetch, and the
+/// aggregate whose count ranks the groups (`ORDER BY count DESC`). Every output partial is
+/// labelled with it as the engine labels them; inputs' own labels are ignored.
+///
+/// A rank under a limit keeps only the `skip + fetch` groups with the highest count, as the
+/// engine's reducer does, and holds that many 8-byte counts to find them, which
+/// [`Reducer::bytes_for`] counts. A host whose budget that exceeds plans the reducer without the
+/// rank: the finalizer cuts the same groups, from more of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limit {
+    pub skip: u64,
+    pub fetch: Option<u64>,
+    /// An index into the schema's aggregates, which must be a COUNT of a grouped query.
+    pub rank: Option<usize>,
 }
 
 /// An operation's identity. 64 bits, so ids never repeat within a job.
@@ -199,6 +219,17 @@ struct Dims {
     frame_rows: usize,
     /// Key bytes of a decoded slice or of an output frame's groups: enough for a whole frame.
     slice_keys: usize,
+    /// What every output partial's header says about the LIMIT.
+    label: pwcl::Label,
+    /// The cut to the top groups, when the query ranks them.
+    rank: Option<Rank>,
+}
+
+/// Output only the `keep` groups with the highest counts, the count being word `word` of a row.
+#[derive(Clone, Copy)]
+struct Rank {
+    word: usize,
+    keep: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -268,11 +299,11 @@ enum Then {
 #[derive(Clone, Copy)]
 enum Sink {
     /// A new run, and the bytes of records buffered in `ws.spill` for it.
-    Run {
-        run: Run,
-        filled: usize,
-    },
-    Frames,
+    Run { run: Run, filled: usize },
+    /// Pass A of a ranked final merge: each group's count goes into `ws.top[..len]`.
+    Counts { len: usize },
+    /// Output frames of the groups `cut` admits.
+    Frames { cut: rank::Cut },
 }
 
 /// An operation, carrying what its completion advances by.
@@ -334,6 +365,8 @@ struct Workspace {
     /// While merging, the inputs with a record buffered, as a min-heap of their next keys
     /// (oldest run first on ties); its length is [`Merge::heap_len`].
     heap: Box<[spill::Entry]>,
+    /// The highest counts seen by a ranked final pass A: [`Rank::keep`] of them, or none.
+    top: Box<[u64]>,
 }
 
 impl Config {
@@ -376,6 +409,7 @@ impl Reducer {
                 config.fan_in,
                 size_of::<run::Cursor>() + size_of::<spill::Entry>(),
             ),
+            (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
         ];
         let total = parts
             .iter()
@@ -411,6 +445,7 @@ impl Reducer {
             cells: filled(dims.frame_rows * pwcl::cell_columns(s), 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
+            top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
         };
         Ok(Self {
             dims,
@@ -450,15 +485,42 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.io_bytes < Config::min_io_bytes(s) {
         return Err(invalid("io_bytes is below the longest run record"));
     }
+    let limit = config.limit;
+    if let Some(rank) = limit.rank {
+        if !s.grouped() || s.aggs().get(rank) != Some(&agg::Agg::Count) {
+            return Err(invalid("rank must name a COUNT of a grouped query"));
+        }
+    }
     let frame_rows = pwcl::max_frame_rows(s);
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
+    // As the engine stamps it: counts past `u32` saturate.
+    let label = pwcl::Label {
+        limit: limit
+            .fetch
+            .map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        offset: u32::try_from(limit.skip).unwrap_or(u32::MAX),
+        ranked: limit.rank.is_some(),
+    };
+    // As the engine cuts: only under a limit below `u32::MAX`, to the label's `offset + limit`
+    // groups, and not at all when that is 0.
+    let rank = match limit.rank {
+        Some(agg) if label.limit != u32::MAX => {
+            let keep = u64::from(label.offset) + u64::from(label.limit);
+            let keep = usize::try_from(keep).map_err(|_| ConfigError::TooLarge)?;
+            let word = agg::row_words(&s.aggs()[..agg]);
+            (keep > 0).then_some(Rank { word, keep })
+        }
+        _ => None,
+    };
     Ok(Dims {
         row_words,
         max_key,
         block: config.io_bytes,
         frame_rows,
         slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
+        label,
+        rank,
     })
 }
 
@@ -778,6 +840,16 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         upsert(&mut r.table, r.config.schema.aggs(), one).map_err(Error::Aggregate)?;
     }
     if r.runs.is_empty() {
+        if let Some(rank) = r.dims.rank {
+            let ws = &mut r.ws;
+            rank::cut_table(
+                &mut r.table,
+                rank.word,
+                &mut ws.top,
+                &mut ws.order,
+                &mut ws.held_key,
+            );
+        }
         r.phase = Phase::Emitting { next: 0 };
     } else if r.table.is_empty() {
         spill::start_pass(r, Then::Finish);
@@ -800,7 +872,8 @@ fn emit(r: &mut Reducer, next: usize) -> Result<(), Error> {
     }
     let passed = unsent_passed_rows(r);
     let batch = r.table.groups(next..next + n);
-    let len = pwcl::encode(&mut r.ws.frame, &mut r.ws.cells, schema, passed, batch);
+    let (ws, label) = (&mut r.ws, r.dims.label);
+    let len = pwcl::encode(&mut ws.frame, &mut ws.cells, schema, label, passed, batch);
     issue(r, Io::Output { len, rows: n });
     Ok(())
 }
@@ -817,6 +890,7 @@ fn close(r: &mut Reducer) {
             &mut r.ws.frame,
             &mut r.ws.cells,
             &r.config.schema,
+            r.dims.label,
             r.passed_rows,
             empty,
         );

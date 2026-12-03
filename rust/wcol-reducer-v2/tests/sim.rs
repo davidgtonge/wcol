@@ -24,7 +24,9 @@ use wcol_engine::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_
 use wcol_reducer_v2::agg::{Agg, AggError};
 use wcol_reducer_v2::pwcl::{self, AggSpec, DecodeError, Schema};
 use wcol_reducer_v2::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::{input_spare, step, Action, Config, ConfigError, Error, Event, Op, Reducer};
+use wcol_reducer_v2::{
+    input_spare, step, Action, Config, ConfigError, Error, Event, Limit, Op, Reducer,
+};
 
 struct Counting;
 
@@ -105,6 +107,38 @@ impl Keys {
             Keys::Numeric => Schema::new(2, 0b10, 0, specs.to_vec()).unwrap(),
             Keys::Strings => Schema::new(3, 0, 0b101, specs.to_vec()).unwrap(),
         }
+    }
+
+    /// The canonical key of `parts`, written out here as `key.rs` documents it: the NULL mask,
+    /// the numeric parts, then the string parts with their lengths.
+    fn canonical(self, parts: &[PartialKeyPart]) -> Vec<u8> {
+        use PartialKeyPart::{Bytes, Float, Int, Null};
+        let (numeric, strings): (&[usize], &[usize]) = match self {
+            Keys::Numeric => (&[0, 1], &[]),
+            Keys::Strings => (&[1], &[0, 2]),
+        };
+        let nulls = parts.iter().enumerate().filter(|(_, p)| **p == Null);
+        let mask = nulls.fold(0u32, |mask, (p, _)| mask | 1 << p);
+        let mut key = mask.to_be_bytes().to_vec();
+        for &p in numeric {
+            let word = match parts[p] {
+                Null => 0,
+                Int(v) => v as i64 as u64,
+                Float(bits) => one_float(f64::from_bits(bits)).to_bits(),
+                Bytes(_) => panic!("a string in numeric part {p}"),
+            };
+            key.extend(word.to_be_bytes());
+        }
+        for &p in strings {
+            let value: &[u8] = match &parts[p] {
+                Null => &[],
+                Bytes(b) => b,
+                _ => panic!("a number in string part {p}"),
+            };
+            key.extend((value.len() as u32).to_be_bytes());
+            key.extend_from_slice(value);
+        }
+        key
     }
 
     /// Group `a`'s key; `rng` picks the parts that vary between nodes.
@@ -243,11 +277,38 @@ fn input(
     groups: usize,
     distinct: usize,
 ) -> (Vec<u8>, Vec<Vec<u8>>) {
+    labelled_input(rng, keys, frames, groups, distinct, NO_LABEL)
+}
+
+/// A partial header's limit, offset and ranked flag.
+type Label = (u32, u32, bool);
+
+const NO_LABEL: Label = (u32::MAX, 0, false);
+
+/// [`input`], its partials carrying `label` as a producer's do.
+fn labelled_input(
+    rng: &mut Rng,
+    keys: Keys,
+    frames: usize,
+    groups: usize,
+    distinct: usize,
+    label: Label,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let snaps = (0..frames).map(|_| {
+        let mut snap = snapshot(rng, keys, groups, distinct);
+        (snap.limit, snap.offset, snap.order_groups_by_count) = label;
+        snap
+    });
+    stream_of(snaps.collect())
+}
+
+/// One input stream of `snaps` as WCS1 Partial frames, then End; and the frames' payloads.
+fn stream_of(snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut bytes = Vec::new();
     let mut payloads = Vec::new();
     let mut out = vec![0; MAX_FRAME];
-    for _ in 0..frames {
-        let state = partial_snapshot_to_wcol(&snapshot(rng, keys, groups, distinct)).unwrap();
+    for snap in snaps {
+        let state = partial_snapshot_to_wcol(&snap).unwrap();
         for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
             let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut out).unwrap();
             bytes.extend_from_slice(&out[..n]);
@@ -268,14 +329,18 @@ enum Value {
 /// DuckDB's order makes every NaN equal and `-0.0` equal to `0.0`, so which of them a merge
 /// keeps is unspecified: compare one representative of each.
 fn float(v: f64) -> Value {
-    let v = if v.is_nan() {
+    Value::FloatBits(one_float(v).to_bits())
+}
+
+/// One NaN, and `0.0` for `-0.0`.
+fn one_float(v: f64) -> f64 {
+    if v.is_nan() {
         f64::NAN
     } else if v == 0.0 {
         0.0
     } else {
         v
-    };
-    Value::FloatBits(v.to_bits())
+    }
 }
 
 type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, Option<Value>)>>;
@@ -318,6 +383,30 @@ fn oracle(aggs: &[Agg], payloads: &[Vec<u8>]) -> (Summary, u64) {
     (summary, merged.passed_rows)
 }
 
+/// The groups of `all` a reducer under `limit` outputs, restated from the engine: with a rank
+/// and a limit below `u32::MAX`, the `offset + limit` (each clamped to `u32`) with the highest
+/// count, ties going to the smaller canonical key; every group when that is 0 or covers them.
+fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
+    let clamp = |n: u64| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    let (Some(rank), Some(fetch)) = (limit.rank, limit.fetch.map(clamp)) else {
+        return all.clone();
+    };
+    let keep = clamp(limit.skip) + fetch;
+    if fetch == u64::from(u32::MAX) || keep == 0 {
+        return all.clone();
+    }
+    let mut order: Vec<_> = all
+        .iter()
+        .map(|(key, stats)| (std::cmp::Reverse(stats[rank].0), keys.canonical(key), key))
+        .collect();
+    order.sort();
+    order
+        .into_iter()
+        .take(keep as usize)
+        .map(|(_, _, key)| (key.clone(), all[key].clone()))
+        .collect()
+}
+
 /// Decode the reducer's output: Partial frames, then exactly one End frame.
 fn read_output(aggs: &[Agg], bytes: &[u8]) -> (Summary, u64, usize) {
     let (mut summary, mut passed, mut frames) = (Summary::new(), 0, 0);
@@ -341,6 +430,19 @@ fn read_output(aggs: &[Agg], bytes: &[u8]) -> (Summary, u64, usize) {
     }
     assert_eq!(at, bytes.len(), "bytes after End");
     (summary, passed, frames)
+}
+
+/// The label of each Partial frame of the reducer's output.
+fn output_labels(bytes: &[u8]) -> Vec<Label> {
+    let mut labels = Vec::new();
+    let mut at = 0;
+    while bytes[at + 5] != FRAME_END {
+        let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+        let snap = partial_snapshot_from_wire(&bytes[at + HEADER_BYTES..][..len]).unwrap();
+        labels.push((snap.limit, snap.offset, snap.order_groups_by_count));
+        at += HEADER_BYTES + len;
+    }
+    labels
 }
 
 // --- The simulated host ----------------------------------------------------------------------
@@ -633,6 +735,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
         io_bytes: record.saturating_add(io),
         fan_in,
         max_runs: 10_000,
+        limit: Limit::default(),
         schema,
     }
 }
@@ -851,6 +954,235 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
 }
 
 #[test]
+fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
+    // Producers label their partials with the query's LIMIT; the reducer's spec decides.
+    let mut rng = Rng(33);
+    let producer = (10, 1000, true);
+    let streams: Vec<_> = (0..2)
+        .map(|_| labelled_input(&mut rng, Keys::Numeric, 3, 200, 300, producer))
+        .collect();
+    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let aggs = grouped_aggs();
+    let (expect, expect_passed) = oracle(&aggs, &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let limit = |skip, fetch, rank| Limit { skip, fetch, rank };
+    let cases = [
+        (Limit::default(), NO_LABEL),
+        (limit(1000, Some(10), Some(0)), (10, 1000, true)),
+        (limit(0, None, Some(0)), (u32::MAX, 0, true)),
+        // As the engine's: counts past `u32` saturate.
+        (
+            limit(1 << 32, Some(1 << 32), None),
+            (u32::MAX, u32::MAX, false),
+        ),
+    ];
+    for (seed, (limit, label)) in cases.into_iter().enumerate() {
+        // Resident, then spilling.
+        for groups in [100_000, 20] {
+            let mut c = config(grouped_schema(), 2, groups, 64, 4);
+            c.limit = limit;
+            let r = Reducer::new(c).unwrap();
+            let (out, _) = run(r, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
+            let (got, passed, frames) = read_output(&aggs, &out);
+            let expect = ranked(Keys::Numeric, &expect, limit);
+            assert_same(&got, &expect, &format!("{limit:?}, {groups} groups"));
+            assert_eq!(passed, expect_passed);
+            assert_eq!(output_labels(&out), vec![label; frames], "{limit:?}");
+        }
+    }
+    // With no groups at all, the empty partial carries the label too.
+    let mut end = vec![0; HEADER_BYTES];
+    encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
+    let mut c = config(grouped_schema(), 1, 10, 0, 2);
+    c.limit = limit(3, Some(5), Some(0));
+    let (out, _) = run(Reducer::new(c).unwrap(), vec![end], 1, 9, NEVER).unwrap();
+    assert_eq!(output_labels(&out), vec![(5, 3, true)]);
+}
+
+#[test]
+fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
+    let limit = |skip, fetch| Limit {
+        skip,
+        fetch,
+        rank: Some(0),
+    };
+    let limits = [
+        limit(0, Some(10)),
+        limit(7, Some(3)),
+        limit(0, Some(1)),
+        // Kept groups spanning several output frames.
+        limit(0, Some(600)),
+        // `keep` 0, at least every group, past `u32`, and no limit: nothing is cut.
+        limit(0, Some(0)),
+        limit(0, Some(100_000)),
+        limit(0, Some(1 << 32)),
+        limit(5, None),
+    ];
+    // Where the engine never cuts (`keep` 0, a limit past `u32`, or none), nothing is held for
+    // the cut.
+    let unranked = config(grouped_schema(), 3, 100, 64, 8);
+    for limit in [limits[4], limits[6], limits[7]] {
+        let c = Config {
+            limit,
+            ..unranked.clone()
+        };
+        assert_eq!(
+            Reducer::bytes_for(&c),
+            Reducer::bytes_for(&unranked),
+            "{limit:?}"
+        );
+    }
+    let aggs = grouped_aggs();
+    for (seed, keys) in [Keys::Numeric, Keys::Strings].into_iter().enumerate() {
+        let mut rng = Rng(90 + seed as u64);
+        // Few rows per group, so many groups tie on count at every cutoff.
+        let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 3, 200, 400)).collect();
+        let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (all, expect_passed) = oracle(&aggs, &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        // (groups, io, fan_in): resident; spilled into one final pass; spilled into several.
+        for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
+            for (i, &limit) in limits.iter().enumerate() {
+                let mut c = config(keys.schema(), 3, groups, io, fan_in);
+                c.limit = limit;
+                let r = Reducer::new(c).unwrap();
+                let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
+                let (got, passed, _) = read_output(&aggs, &out);
+                let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
+                assert_same(&got, &ranked(keys, &all, limit), &case);
+                assert_eq!(passed, expect_passed, "{case}");
+                assert_eq!(groups < all.len(), stats.reads > 0, "{case}: spilled?");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
+    // Every group ties, and more are kept than a frame holds: ties keep arriving at full frames
+    // and must wait for the flush.
+    let mut rng = Rng(8);
+    let mut snap = snapshot(&mut rng, Keys::Numeric, 6_000, 1 << 30);
+    for group in &mut snap.groups {
+        group.stats[0] = int_stat(1, 1);
+    }
+    let (bytes, payloads) = stream_of(vec![snap]);
+    let aggs = grouped_aggs();
+    let (all, _) = oracle(&aggs, &payloads);
+    let keep = 2 * pwcl::max_frame_rows(&grouped_schema()) + 1;
+    assert!(keep < all.len(), "{keep} of {} groups", all.len());
+    let limit = Limit {
+        skip: 0,
+        fetch: Some(keep as u64),
+        rank: Some(0),
+    };
+    for groups in [100_000, 300] {
+        let mut c = config(grouped_schema(), 1, groups, 64, 8);
+        c.limit = limit;
+        let (out, _) = run(
+            Reducer::new(c).unwrap(),
+            vec![bytes.clone()],
+            2,
+            9_000,
+            NEVER,
+        )
+        .unwrap();
+        let (got, _, frames) = read_output(&aggs, &out);
+        assert!(frames > 2, "{frames} frames");
+        assert_same(
+            &got,
+            &ranked(Keys::Numeric, &all, limit),
+            &format!("{groups}"),
+        );
+    }
+}
+
+#[test]
+fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
+    // The COUNT follows a SUM whose counts differ: ranking by the SUM's would keep other groups.
+    let specs = [(2, 1, Agg::SumInt), (0, u32::MAX, Agg::Count)];
+    let schema = Schema::new(
+        2,
+        0b10,
+        0,
+        specs
+            .iter()
+            .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
+            .collect(),
+    )
+    .unwrap();
+    let aggs = specs.map(|(_, _, agg)| agg);
+    let mut rng = Rng(12);
+    let snaps = (0..3)
+        .map(|_| {
+            let mut snap = snapshot(&mut rng, Keys::Numeric, 400, 600);
+            snap.aggs = specs
+                .iter()
+                .map(|&(kind, column, _)| PartialAggSpec { kind, column })
+                .collect();
+            for group in &mut snap.groups {
+                let (sum, count) = (1 + rng.below(50) as u64, rng.below(50) as u64);
+                group.stats = vec![int_stat(sum, 3), int_stat(count, 1)];
+            }
+            snap
+        })
+        .collect();
+    let (bytes, payloads) = stream_of(snaps);
+    let (all, _) = oracle(&aggs, &payloads);
+    let limit = Limit {
+        skip: 4,
+        fetch: Some(20),
+        rank: Some(1),
+    };
+    for groups in [100_000, 50] {
+        let mut c = config(schema.clone(), 1, groups, 64, 8);
+        c.limit = limit;
+        let (out, _) = run(
+            Reducer::new(c).unwrap(),
+            vec![bytes.clone()],
+            3,
+            9_000,
+            NEVER,
+        )
+        .unwrap();
+        let (got, ..) = read_output(&aggs, &out);
+        assert_same(
+            &got,
+            &ranked(Keys::Numeric, &all, limit),
+            &format!("{groups}"),
+        );
+    }
+}
+
+#[test]
+fn a_rank_must_name_a_count_of_a_grouped_query() {
+    let ungrouped = Schema::new(
+        0,
+        0,
+        0,
+        vec![AggSpec {
+            kind: 0,
+            column: u32::MAX,
+            agg: Agg::Count,
+        }],
+    )
+    .unwrap();
+    for (schema, rank) in [
+        (grouped_schema(), 1),
+        (grouped_schema(), 99),
+        (ungrouped, 0),
+    ] {
+        let mut c = config(schema, 1, 10, 0, 2);
+        c.limit.rank = Some(rank);
+        let why = "rank must name a COUNT of a grouped query";
+        assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+    }
+    let mut c = config(grouped_schema(), 1, 10, 0, 2);
+    c.limit.rank = Some(0);
+    assert!(Reducer::new(c).is_ok());
+}
+
+#[test]
 fn many_frames_split_by_the_engine_are_decoded() {
     // Large partials split into several frames, and wide value encodings (fixed, varint,
     // whole f64, constants and copies) are all chosen by the engine's encoder.
@@ -1031,8 +1363,18 @@ fn assert_same(got: &Summary, expect: &Summary, case: &str) {
 #[test]
 fn bytes_for_is_what_new_allocates() {
     for keys in [Keys::Numeric, Keys::Strings] {
-        for (inputs, groups, io, fan_in) in [(0, 1, 1, 2), (3, 100, 64, 8), (8, 5_000, 7, 3)] {
-            let c = config(keys.schema(), inputs, groups, io, fan_in);
+        let cases = [
+            (0, 1, 1, 2, None),
+            (3, 100, 64, 8, None),
+            (8, 5_000, 7, 3, Some(50)),
+        ];
+        for (inputs, groups, io, fan_in, fetch) in cases {
+            let mut c = config(keys.schema(), inputs, groups, io, fan_in);
+            c.limit = Limit {
+                skip: 9,
+                fetch,
+                rank: Some(0),
+            };
             let expect = Reducer::bytes_for(&c).unwrap();
             let before = live_bytes();
             let r = Reducer::new(c).unwrap();

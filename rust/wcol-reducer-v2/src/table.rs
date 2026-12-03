@@ -185,6 +185,33 @@ pub fn clear(t: &mut GroupTable) {
     t.len = 0;
 }
 
+/// Keep only the groups `keep` accepts, in id order, and rebuild the index over them.
+pub fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
+    let rw = t.row_words;
+    let (mut kept, mut start) = (0, 0);
+    for id in 0..t.len {
+        // Kept groups move only towards the front, so group `id` is read before it is written
+        // over.
+        let end = t.key_offsets[id + 1] as usize;
+        if keep(&t.keys[start..end], &t.rows[id * rw..][..rw]) {
+            let at = t.key_offsets[kept] as usize;
+            t.keys.copy_within(start..end, at);
+            t.key_offsets[kept + 1] = (at + end - start) as u32;
+            t.rows.copy_within(id * rw..(id + 1) * rw, kept * rw);
+            kept += 1;
+        }
+        start = end;
+    }
+    t.len = kept;
+    t.slots.fill(EMPTY);
+    for id in 0..kept {
+        let hash = hash_key(t.key(id));
+        if let Err(slot) = find(t, t.key(id), hash) {
+            t.slots[slot] = (hash & TAG) | id as u64;
+        }
+    }
+}
+
 /// `Ok(id)` of `key`'s group, or `Err(slot)`: the empty slot where it belongs.
 fn find(t: &GroupTable, key: &[u8], hash: u64) -> Result<usize, usize> {
     let mask = t.slots.len() - 1;
@@ -377,6 +404,41 @@ mod tests {
         assert_eq!(groups(&used), groups(&fresh));
         assert_eq!(key_bytes_used(&used), key_bytes_used(&fresh));
         assert!(!groups(&used).contains_key(&[0; 40][..]));
+    }
+
+    #[test]
+    fn retained_groups_keep_their_order_and_their_index() {
+        let rows = input(17, 3000, 400);
+        let mut t = GroupTable::new(400, 400 * 14, RW).unwrap();
+        upsert(&mut t, &AGGS, rows.all()).unwrap();
+        // Keep every group with more than 7 rows: some runs of kept groups, some of dropped.
+        let kept = |row: &[u64]| row[0] > 7;
+        let expect: Vec<(Vec<u8>, Vec<u64>)> = (0..t.len())
+            .filter(|&id| kept(t.row(id)))
+            .map(|id| (t.key(id).to_vec(), t.row(id).to_vec()))
+            .collect();
+        assert!(!expect.is_empty() && expect.len() < t.len());
+        retain(&mut t, |_, row| kept(row));
+        let got: Vec<_> = (0..t.len())
+            .map(|id| (t.key(id).to_vec(), t.row(id).to_vec()))
+            .collect();
+        assert_eq!(got, expect);
+        assert_eq!(
+            key_bytes_used(&t),
+            expect.iter().map(|(k, _)| k.len()).sum()
+        );
+        // The index finds every kept group and no dropped one: the rows again merge into the
+        // kept groups and recreate the dropped ones, as they would into the kept groups alone.
+        let mut expect_table = GroupTable::new(400, 400 * 14, RW).unwrap();
+        let mut survivors = Groups::new(RW);
+        for (key, row) in &expect {
+            survivors.push(key, row);
+        }
+        upsert(&mut expect_table, &AGGS, survivors.all()).unwrap();
+        upsert(&mut expect_table, &AGGS, rows.all()).unwrap();
+        assert_eq!(upsert(&mut t, &AGGS, rows.all()), Ok(Consumed::All));
+        assert_eq!(t.len(), expect_table.len());
+        assert_eq!(groups(&t), groups(&expect_table));
     }
 
     #[test]

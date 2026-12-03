@@ -11,6 +11,8 @@
 //! exactly when their bytes are equal, whichever stream they came from, and spill runs are
 //! ordered by these bytes. [`crate::pwcl`] builds keys from frames and writes them back.
 
+use core::cmp::Ordering;
+
 use crate::bytes::{be_u32, be_u64};
 
 /// Where a schema's key parts lie in its canonical keys.
@@ -85,9 +87,29 @@ pub fn put_mask(key: &mut [u8], mask: u32) {
     key[..4].copy_from_slice(&mask.to_be_bytes());
 }
 
+/// The byte order of two keys, as comparing the slices gives, eight bytes at a time: keys are
+/// short, and a library call per comparison costs more than comparing them inline.
+pub fn cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    let mut at = 0;
+    while at + 8 <= n {
+        match be_u64(a, at).cmp(&be_u64(b, at)) {
+            Ordering::Equal => at += 8,
+            unequal => return unequal,
+        }
+    }
+    for (x, y) in a[at..n].iter().zip(&b[at..n]) {
+        if x != y {
+            return x.cmp(y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Rng;
 
     #[test]
     fn parts_are_found_where_the_layout_puts_them() {
@@ -119,5 +141,24 @@ mod tests {
     #[test]
     fn an_ungrouped_key_has_no_bytes() {
         assert_eq!(Layout::new(0, 0).fixed(), 0);
+    }
+
+    #[test]
+    fn keys_compare_as_their_bytes_do() {
+        let mut rng = Rng::new(3);
+        let mut keys: Vec<Vec<u8>> = (0..300)
+            .map(|_| {
+                let x = rng.next();
+                // Short alphabets and lengths, so many keys share prefixes or are prefixes.
+                let len = (x % 21) as usize;
+                (0..len).map(|i| (x >> (i % 8 * 3)) as u8 % 3).collect()
+            })
+            .collect();
+        keys.push(Vec::new());
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(cmp(a, b), a.cmp(b), "{a:?} vs {b:?}");
+            }
+        }
     }
 }

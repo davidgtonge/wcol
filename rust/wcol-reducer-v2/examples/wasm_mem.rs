@@ -129,7 +129,8 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
                 rows: &rows[first * rw..end * rw],
             };
             let n = pwcl::frame_rows(schema, batch(shape.groups_per_frame));
-            let len = pwcl::encode(&mut frame, &mut cells, schema, 1, batch(first + n));
+            let label = pwcl::Label::NONE;
+            let len = pwcl::encode(&mut frame, &mut cells, schema, label, 1, batch(first + n));
             out.extend_from_slice(&frame[..len]);
             first += n;
         }
@@ -204,7 +205,7 @@ fn measure_shapes(scale: usize, only: &str) {
         let config = host::config(schema.clone(), INPUTS, groups);
         let expect = Reducer::bytes_for(&config).expect("a config that fits");
         let (heap, mem) = (host::live(), memory());
-        let r = Reducer::new(config).expect("memory for the reducer");
+        let r = Reducer::new(config.clone()).expect("memory for the reducer");
         let (new_heap, new_mem) = (host::live() - heap, memory() - mem);
         assert_eq!(new_heap, expect, "{}: new allocates bytes_for", shape.name);
         drop(r);
@@ -212,7 +213,7 @@ fn measure_shapes(scale: usize, only: &str) {
         let base = host::live();
         host::reset_peak();
         let start = Instant::now();
-        let (out, stats) = host::run_v2(&inputs, schema, groups);
+        let (out, stats) = host::run_v2(&inputs, config);
         let elapsed = start.elapsed();
         println!(
             "{:<27} {:>8.1}M {:>8.1}M {:>8.1}M | {:>8.1} {:>8.2} {:>8.1}M {:>8.1}M {:>7.1}M {:>7.1}M",

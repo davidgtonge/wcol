@@ -11,7 +11,8 @@
 //!   its stream until every row of it has been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
 //!   Nothing else tracks input progress. The frame is decoded a slice of rows at a time into
-//!   `ws.keys`/`ws.rows`; which slice is held there is a cache, re-derivable from the frame.
+//!   `ws.key_offsets`/`ws.keys`/`ws.rows`; which slice is held there is a cache, re-derivable
+//!   from the frame.
 //! - `table`: resident groups. `runs`: committed spill runs, oldest first.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
@@ -19,14 +20,21 @@
 #![forbid(unsafe_code)]
 
 pub mod agg;
+mod bytes;
+pub mod key;
 pub mod pwcl;
+mod run;
 mod spill;
 pub mod stream;
 pub mod table;
+#[cfg(test)]
+mod testutil;
 
 use agg::AggError;
-use pwcl::{Column, DecodeError, Schema, Slot};
-use stream::{Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME};
+use pwcl::{DecodeError, Schema};
+use stream::{
+    Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
+};
 use table::{upsert, Batch, Consumed, GroupTable};
 
 #[derive(Clone, Debug)]
@@ -37,8 +45,12 @@ pub struct Config {
     pub stream_bytes: usize,
     /// Resident groups; a spill starts when a new group does not fit.
     pub groups: usize,
-    /// Records per spill write and per merge read.
-    pub io_records: usize,
+    /// Bytes of resident keys, at least [`Schema::max_key_bytes`]; a spill also starts when a
+    /// new group's key does not fit.
+    pub key_bytes: usize,
+    /// Bytes per spill write and per merge read, at least one longest run record (a longest
+    /// key and a row).
+    pub io_bytes: usize,
     /// Runs merged at once, at least 2. More runs than this are merged in several passes.
     pub fan_in: usize,
     /// Runs that may exist at once. Reaching it merges the oldest runs before the next spill;
@@ -118,6 +130,9 @@ pub enum Error {
     },
     NoSuchStream(usize),
     Aggregate(AggError),
+    /// A spill run read back holds a key longer than any group's or a record whose check does
+    /// not match, or ends partway through a record.
+    CorruptRun(u64),
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
     TooManyRuns,
@@ -147,16 +162,11 @@ pub struct Reducer {
     table: GroupTable,
     runs: Vec<Run>,
     next_run: u64,
-    /// Output frames the host has taken, so only the first carries `passed_rows`.
-    frames_sent: u64,
+    /// The host has taken an output frame, so later ones carry no `passed_rows`.
+    frame_sent: bool,
     phase: Phase,
     pending: Option<(Op, Io)>,
     next_op: u64,
-    /// Merge input positions, one per run in the pass. Meaningful only while merging.
-    cursors: Box<[Cursor]>,
-    /// While merging, the inputs with a record buffered, as a min-heap of their next keys
-    /// (oldest run first on ties); its length is [`Merge::heap_len`].
-    heap: Box<[u32]>,
     ws: Workspace,
 }
 
@@ -168,8 +178,9 @@ struct Merge {
     opened: usize,
     heap_len: usize,
     sink: Sink,
-    /// `ws.held` is a group still taking contributions.
-    held: bool,
+    /// A group still taking contributions, in `ws.held_key` (this many bytes) and
+    /// `ws.held_row`.
+    held: Option<usize>,
     /// Groups in the sink's buffer, not yet sent.
     buffered: usize,
     /// What the merge is for: making room to spill and resume receiving, or finishing.
@@ -179,14 +190,15 @@ struct Merge {
 /// Sizes derived once from the config.
 #[derive(Clone, Copy)]
 struct Dims {
-    key_words: usize,
     row_words: usize,
-    /// Bytes per run record: its key and row words.
-    record: usize,
-    /// Bytes per merge read.
+    /// The longest key.
+    max_key: usize,
+    /// Bytes per spill write and merge read.
     block: usize,
-    /// Rows per output frame, and per decoded slice of an input frame.
+    /// Most rows per output frame, and per decoded slice of an input frame.
     frame_rows: usize,
+    /// Key bytes of a decoded slice or of an output frame's groups: enough for a whole frame.
+    slice_keys: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -197,30 +209,24 @@ struct PendingFrame {
     passed_rows: u64,
     /// First row not yet applied to the table.
     next: usize,
-    /// `ws.keys`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next` between them.
+    /// `ws.key_offsets`/`ws.keys`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next`
+    /// between them.
     decoded: (usize, usize),
 }
 
+/// A spill run and the bytes written to it.
 #[derive(Clone, Copy)]
 struct Run {
     id: u64,
-    groups: u64,
-}
-
-/// A merge input: `fetched` bytes of its run have been read; its block holds `pos..end`.
-#[derive(Clone, Copy, Default)]
-struct Cursor {
-    fetched: u64,
-    pos: usize,
-    end: usize,
+    bytes: u64,
 }
 
 #[derive(Clone, Copy)]
 enum Phase {
     Receiving,
-    /// Writing the resident groups, in `ws.order`, as run `run`; `written` are committed.
+    /// Writing the resident groups, in `ws.order`, as `run`; `written` are committed.
     Spilling {
-        run: u64,
+        run: Run,
         written: usize,
         then: Then,
     },
@@ -261,26 +267,32 @@ enum Then {
 
 #[derive(Clone, Copy)]
 enum Sink {
-    /// A new run, `groups` of it committed.
+    /// A new run, and the bytes of records buffered in `ws.spill` for it.
     Run {
-        id: u64,
-        groups: u64,
+        run: Run,
+        filled: usize,
     },
     Frames,
 }
 
+/// An operation, carrying what its completion advances by.
 #[derive(Clone, Copy)]
 enum Io {
+    /// `len` bytes of spill buffer holding `groups` groups.
     Write {
         run: u64,
         len: usize,
+        groups: usize,
     },
+    /// Into merge input `cursor`'s block, after the `keep` bytes left from its last block.
     Read {
         run: u64,
         offset: u64,
         cursor: usize,
+        keep: usize,
         len: usize,
     },
+    /// `len` bytes of frames holding `rows` groups.
     Output {
         len: usize,
         rows: usize,
@@ -294,13 +306,12 @@ enum Io {
 }
 
 struct Workspace {
-    /// Column directory of the frame being opened.
-    columns: Vec<Column>,
     /// Where the pending frame's next rows are decoded from.
-    slots: Box<[Slot]>,
+    cursor: pwcl::Cursor,
     /// A decoded slice of the pending frame; in the final merge, the groups of the next output
-    /// frame. `frame_rows` rows.
-    keys: Box<[u64]>,
+    /// frame. At most `frame_rows` rows, laid out as a [`Batch`]; `key_offsets[0]` is always 0.
+    key_offsets: Box<[u32]>,
+    keys: Box<[u8]>,
     rows: Box<[u64]>,
     /// Resident group ids sorted by key, while spilling.
     order: Box<[u32]>,
@@ -308,14 +319,28 @@ struct Workspace {
     spill: Box<[u8]>,
     /// One read block per merge input.
     merge: Box<[u8]>,
-    /// The merge's current group (key, then row).
-    held: Box<[u64]>,
-    /// The run record being merged.
+    /// The merge's current group: its key and row.
+    held_key: Box<[u8]>,
+    held_row: Box<[u64]>,
+    /// The row of the run record being merged.
     record: Box<[u64]>,
     /// One output frame and an End frame.
     frame: Box<[u8]>,
     /// An output frame's groups as columns, while it is encoded.
     cells: Box<[i64]>,
+    /// Each merge input's place in its run, one per run in the pass. Meaningful only while
+    /// merging.
+    inputs: Box<[run::Cursor]>,
+    /// While merging, the inputs with a record buffered, as a min-heap of their next keys
+    /// (oldest run first on ties); its length is [`Merge::heap_len`].
+    heap: Box<[spill::Entry]>,
+}
+
+impl Config {
+    /// The least `io_bytes` for `schema`: one longest run record.
+    pub fn min_io_bytes(schema: &Schema) -> usize {
+        run::record_len(schema.max_key_bytes(), schema.row_words())
+    }
 }
 
 impl Reducer {
@@ -331,19 +356,26 @@ impl Reducer {
             ),
             (
                 1,
-                table::bytes_for(config.groups, d.key_words, d.row_words)?,
+                table::bytes_for(config.groups, config.key_bytes, d.row_words)?,
             ),
-            (s.columns(), size_of::<Column>()),
-            (s.slots(), size_of::<Slot>()),
-            // Decoded keys and rows, then `held` and `record`: one run record each.
-            (add(d.frame_rows, 2)?, d.record),
+            (1, pwcl::Cursor::bytes_for(s)),
+            // A decoded slice's key offsets, keys and rows; then `held_key`.
+            (add(d.frame_rows, 1)?, size_of::<u32>()),
+            (1, d.slice_keys),
+            (d.frame_rows, mul(d.row_words, 8)?),
+            (1, d.max_key),
+            // `held_row` and `record`.
+            (2, mul(d.row_words, 8)?),
             (config.groups, size_of::<u32>()),
             // The merge blocks and the spill block.
             (add(config.fan_in, 1)?, d.block),
             (1, MAX_FRAME + HEADER_BYTES),
             (mul(d.frame_rows, pwcl::cell_columns(s))?, size_of::<i64>()),
             (add(config.max_runs, 1)?, size_of::<Run>()),
-            (config.fan_in, size_of::<Cursor>() + size_of::<u32>()),
+            (
+                config.fan_in,
+                size_of::<run::Cursor>() + size_of::<spill::Entry>(),
+            ),
         ];
         let total = parts
             .iter()
@@ -358,24 +390,27 @@ impl Reducer {
         // Every size below is part of `bytes_for`'s checked total, so none overflows.
         Self::bytes_for(&config)?;
         let dims = dims(&config)?;
-        let (s, kw, rw) = (&config.schema, dims.key_words, dims.row_words);
+        let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
             streams.push(StreamState::new(filled(config.stream_bytes, 0)?));
         }
-        let table = GroupTable::new(config.groups, kw, rw)?;
+        let table = GroupTable::new(config.groups, config.key_bytes, rw)?;
         let ws = Workspace {
-            columns: vec_with(s.columns())?,
-            slots: filled(s.slots(), Slot::default())?,
-            keys: filled(dims.frame_rows * kw, 0)?,
+            cursor: pwcl::Cursor::new(s)?,
+            key_offsets: filled(dims.frame_rows + 1, 0)?,
+            keys: filled(dims.slice_keys, 0)?,
             rows: filled(dims.frame_rows * rw, 0)?,
             order: filled(config.groups, 0)?,
             spill: filled(dims.block, 0)?,
             merge: filled(config.fan_in * dims.block, 0)?,
-            held: filled(kw + rw, 0)?,
-            record: filled(kw + rw, 0)?,
+            held_key: filled(dims.max_key, 0)?,
+            held_row: filled(rw, 0)?,
+            record: filled(rw, 0)?,
             frame: filled(MAX_FRAME + HEADER_BYTES, 0)?,
             cells: filled(dims.frame_rows * pwcl::cell_columns(s), 0)?,
+            inputs: filled(config.fan_in, run::Cursor::default())?,
+            heap: filled(config.fan_in, spill::Entry::default())?,
         };
         Ok(Self {
             dims,
@@ -387,12 +422,10 @@ impl Reducer {
             // One more than the limit: a pass registers its new run before discarding its inputs.
             runs: vec_with(config.max_runs + 1)?,
             next_run: 0,
-            frames_sent: 0,
+            frame_sent: false,
             phase: Phase::Receiving,
             pending: None,
             next_op: 0,
-            cursors: filled(config.fan_in, Cursor::default())?,
-            heap: filled(config.fan_in, 0)?,
             ws,
             config,
         })
@@ -405,18 +438,27 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.stream_bytes < MAX_FRAME {
         return Err(invalid("stream_bytes is below one frame"));
     }
-    if config.io_records == 0 || config.fan_in < 2 || config.max_runs == 0 {
-        return Err(invalid("io_records, fan_in or max_runs"));
+    if config.fan_in < 2 || config.max_runs == 0 {
+        return Err(invalid("fan_in or max_runs"));
     }
     let s = &config.schema;
-    let (key_words, row_words) = (s.key_words(), s.row_words());
-    let record = mul(add(key_words, row_words)?, 8)?;
+    let (row_words, max_key, fixed_key) =
+        (s.row_words(), s.max_key_bytes(), s.key_layout().fixed());
+    if config.key_bytes < max_key {
+        return Err(invalid("key_bytes is below the longest key"));
+    }
+    if config.io_bytes < Config::min_io_bytes(s) {
+        return Err(invalid("io_bytes is below the longest run record"));
+    }
+    let frame_rows = pwcl::max_frame_rows(s);
+    // A frame's string values are within its payload.
+    let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     Ok(Dims {
-        key_words,
         row_words,
-        record,
-        block: mul(config.io_records, record)?,
-        frame_rows: pwcl::frame_rows(s),
+        max_key,
+        block: config.io_bytes,
+        frame_rows,
+        slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
     })
 }
 
@@ -475,32 +517,36 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
 /// each operation completes in the phase that issued it. A completed seal commits its run.
 fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
     match (&mut r.phase, io) {
-        (Phase::Spilling { written, .. }, Io::Write { len, .. }) => {
-            *written += len / r.dims.record;
+        (Phase::Spilling { run, written, .. }, Io::Write { len, groups, .. }) => {
+            *written += groups;
+            run.bytes += len as u64;
         }
         (
             Phase::Merging(Merge {
-                sink: Sink::Run { groups, .. },
+                sink: Sink::Run { run, filled },
                 buffered,
                 ..
             }),
-            Io::Write { .. },
+            Io::Write { len, groups, .. },
         ) => {
-            *groups += *buffered as u64;
-            *buffered = 0;
+            run.bytes += len as u64;
+            (*filled, *buffered) = (*filled - len, *buffered - groups);
         }
-        (Phase::Merging(m), Io::Read { cursor, len, .. }) => {
+        (
+            Phase::Merging(m),
+            Io::Read {
+                cursor, keep, len, ..
+            },
+        ) => {
             let mut m = *m;
-            let c = &mut r.cursors[cursor];
-            c.fetched += len as u64;
-            (c.pos, c.end) = (0, len);
+            r.ws.inputs[cursor] = run::after_read(r.ws.inputs[cursor], keep, len);
             m.opened = m.opened.max(cursor + 1);
-            m.heap_len = spill::push_input(r, m.heap_len, cursor);
+            spill::push_input(r, &mut m, cursor)?;
             r.phase = Phase::Merging(m);
         }
-        (Phase::Merging(m), Io::Output { .. }) => {
-            m.buffered = 0;
-            r.frames_sent += 1;
+        (Phase::Merging(m), Io::Output { rows, .. }) => {
+            m.buffered -= rows;
+            r.frame_sent = true;
         }
         (&mut Phase::Sealing { run, after }, Io::Seal { .. }) => spill::sealed(r, run, after),
         (Phase::Discarding { left, .. }, Io::Discard { .. }) => {
@@ -509,7 +555,7 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         }
         (Phase::Emitting { next }, Io::Output { rows, .. }) => {
             *next += rows;
-            r.frames_sent += 1;
+            r.frame_sent = true;
         }
         (Phase::Closing, Io::Output { .. }) => r.phase = Phase::Finished,
         _ => return Err(Error::Internal("an operation completed in another phase")),
@@ -530,7 +576,7 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
             Phase::Merging(m) => spill::merge(r, m)?,
             Phase::Sealing { run, .. } => issue(r, Io::Seal { run: run.id }),
             Phase::Discarding { left, then } => spill::discard(r, left, then)?,
-            Phase::Emitting { next } => emit(r, next),
+            Phase::Emitting { next } => emit(r, next)?,
             Phase::Closing => close(r),
             Phase::Finished | Phase::Failed(_) => return Ok(()),
         }
@@ -543,7 +589,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
         (Phase::Failed(error), _) => Action::Failed(error),
         (Phase::Finished, _) => Action::Finished,
         (_, None) => Action::NeedInput,
-        (_, Some((op, Io::Write { run, len }))) => Action::Write {
+        (_, Some((op, Io::Write { run, len, .. }))) => Action::Write {
             op,
             run,
             bytes: &r.ws.spill[..len],
@@ -556,6 +602,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
                     run,
                     offset,
                     cursor,
+                    keep,
                     len,
                 },
             )),
@@ -563,7 +610,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
             op,
             run,
             offset,
-            buf: &mut r.ws.merge[cursor * r.dims.block..][..len],
+            buf: &mut r.ws.merge[cursor * r.dims.block + keep..][..len],
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
         (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
@@ -613,54 +660,82 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
 /// One move on the pending frame: decode its next slice, apply the decoded rows (spilling if
 /// the table fills), or release it once every row is applied.
 fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    let (start, end) = f.decoded;
-    if f.next == end && end == f.rows {
-        stream::consume(&mut r.streams[f.stream], f.frame);
-        r.passed_rows = r
-            .passed_rows
-            .checked_add(f.passed_rows)
-            .ok_or(Error::PassedRowsOverflow)?;
-        r.frame = None;
-    } else if f.next == end {
-        let n = (f.rows - end).min(r.dims.frame_rows);
-        pwcl::decode_rows(
-            stream::payload(&r.streams[f.stream], f.frame),
-            &r.config.schema,
-            &mut r.ws.slots,
-            end,
-            n,
-            &mut r.ws.keys,
-            &mut r.ws.rows,
-        )
-        .map_err(|error| Error::Decode {
+    let (_, end) = f.decoded;
+    match (f.next == end, end == f.rows) {
+        (true, true) => release_frame(r, f),
+        (true, false) => decode_slice(r, f),
+        (false, _) => apply_slice(r, f),
+    }
+}
+
+/// Every row of `f` is applied: count its passed rows and let its stream move on.
+fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
+    stream::consume(&mut r.streams[f.stream], f.frame);
+    r.passed_rows = r
+        .passed_rows
+        .checked_add(f.passed_rows)
+        .ok_or(Error::PassedRowsOverflow)?;
+    r.frame = None;
+    Ok(())
+}
+
+/// Decode `f`'s next slice of rows into the workspace.
+fn decode_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
+    let end = f.decoded.1;
+    // `ws.keys` holds the keys of `frame_rows` rows of any frame: their fixed parts, and string
+    // values that are within the payload.
+    let n = (f.rows - end).min(r.dims.frame_rows);
+    let payload = stream::payload(&r.streams[f.stream], f.frame);
+    let ws = &mut r.ws;
+    pwcl::decode_rows(
+        payload,
+        &r.config.schema,
+        &mut ws.cursor,
+        end..end + n,
+        &mut ws.key_offsets,
+        &mut ws.keys,
+        &mut ws.rows,
+    )
+    .map_err(|error| match error {
+        // Only the workspace can be too small for a slice, and it holds a whole frame's keys.
+        DecodeError::Rows => Error::Internal("a slice does not fit the decode workspace"),
+        error => Error::Decode {
             stream: f.stream,
             error,
-        })?;
-        r.frame = Some(PendingFrame {
-            decoded: (end, end + n),
-            ..f
-        });
-    } else {
-        let (kw, rw) = (r.dims.key_words, r.dims.row_words);
-        let (from, to) = (f.next - start, end - start);
-        let batch = Batch {
-            len: to - from,
-            keys: &r.ws.keys[from * kw..to * kw],
-            rows: &r.ws.rows[from * rw..to * rw],
-        };
-        let applied = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
-            Ok(Consumed::All) => to - from,
-            Ok(Consumed::Full(n)) => n,
-            Err(error) => return Err(Error::Aggregate(error)),
-        };
-        r.frame = Some(PendingFrame {
-            next: f.next + applied,
-            ..f
-        });
-        // An empty table takes any row, so a spill always lets the frame advance.
-        if f.next + applied < end {
-            spill::start_spill(r, Then::Receive)?;
+        },
+    })?;
+    r.frame = Some(PendingFrame {
+        decoded: (end, end + n),
+        ..f
+    });
+    Ok(())
+}
+
+/// Apply `f`'s decoded rows not yet applied, spilling when the table fills.
+fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
+    let ((start, end), rw) = (f.decoded, r.dims.row_words);
+    let (from, to) = (f.next - start, end - start);
+    let batch = Batch {
+        key_offsets: &r.ws.key_offsets[from..=to],
+        keys: &r.ws.keys,
+        rows: &r.ws.rows[from * rw..to * rw],
+    };
+    let applied = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
+        Ok(Consumed::All) => to - from,
+        // `key_bytes` holds a longest key, so an empty table takes any row.
+        Ok(Consumed::Full(0)) if r.table.is_empty() => {
+            return Err(Error::Internal("an empty table took no row"))
         }
+        Ok(Consumed::Full(n)) => n,
+        Err(error) => return Err(Error::Aggregate(error)),
+    };
+    r.frame = Some(PendingFrame {
+        next: f.next + applied,
+        ..f
+    });
+    // An empty table takes any row, so a spill lets the frame advance.
+    if f.next + applied < end {
+        spill::start_spill(r, Then::Receive)?;
     }
     Ok(())
 }
@@ -672,8 +747,7 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
             let header = pwcl::open(
                 stream::payload(&r.streams[stream], frame),
                 &r.config.schema,
-                &mut r.ws.columns,
-                &mut r.ws.slots,
+                &mut r.ws.cursor,
             )
             .map_err(|error| Error::Decode { stream, error })?;
             r.frame = Some(PendingFrame {
@@ -697,7 +771,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         let zeros = &mut r.ws.rows[..r.dims.row_words];
         zeros.fill(0);
         let one = Batch {
-            len: 1,
+            key_offsets: &[0, 0],
             keys: &[],
             rows: zeros,
         };
@@ -713,30 +787,38 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     Ok(())
 }
 
-fn emit(r: &mut Reducer, next: usize) {
-    let n = (r.table.len() - next).min(r.dims.frame_rows);
-    if n == 0 {
+fn emit(r: &mut Reducer, next: usize) -> Result<(), Error> {
+    if next == r.table.len() {
         r.phase = Phase::Closing;
-        return;
+        return Ok(());
+    }
+    let schema = &r.config.schema;
+    let n = pwcl::frame_rows(schema, r.table.groups(next..r.table.len()));
+    // Decoding bounds every key, so every group fits a frame of its own.
+    if n == 0 {
+        return Err(Error::Internal("a group does not fit an empty frame"));
     }
     let passed = unsent_passed_rows(r);
-    let (keys, rows) = r.table.groups(next..next + n);
-    let (ws, schema) = (&mut r.ws, &r.config.schema);
-    let len = pwcl::encode(&mut ws.frame, &mut ws.cells, schema, passed, keys, rows, n);
+    let batch = r.table.groups(next..next + n);
+    let len = pwcl::encode(&mut r.ws.frame, &mut r.ws.cells, schema, passed, batch);
     issue(r, Io::Output { len, rows: n });
+    Ok(())
 }
 
 fn close(r: &mut Reducer) {
     let mut len = 0;
-    if r.frames_sent == 0 {
+    if !r.frame_sent {
+        let empty = Batch {
+            key_offsets: &[0],
+            keys: &[],
+            rows: &[],
+        };
         len = pwcl::encode(
             &mut r.ws.frame,
             &mut r.ws.cells,
             &r.config.schema,
             r.passed_rows,
-            &[],
-            &[],
-            0,
+            empty,
         );
     }
     stream::write_header(&mut r.ws.frame[len..], FrameKind::End, 0);
@@ -746,7 +828,7 @@ fn close(r: &mut Reducer) {
 
 /// The first output frame carries every input's passed rows; later frames carry none.
 fn unsent_passed_rows(r: &Reducer) -> u64 {
-    if r.frames_sent == 0 {
+    if !r.frame_sent {
         r.passed_rows
     } else {
         0
@@ -763,7 +845,7 @@ fn mul(a: usize, b: usize) -> Result<usize, ConfigError> {
 
 /// An empty vector with room for exactly `capacity` items. Every allocation goes through
 /// here, so running out of memory is an error rather than an abort.
-fn vec_with<T>(capacity: usize) -> Result<Vec<T>, ConfigError> {
+pub(crate) fn vec_with<T>(capacity: usize) -> Result<Vec<T>, ConfigError> {
     let mut v = Vec::new();
     v.try_reserve_exact(capacity)
         .map_err(|_| ConfigError::OutOfMemory)?;

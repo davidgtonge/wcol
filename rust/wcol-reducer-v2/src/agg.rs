@@ -224,6 +224,7 @@ pub(crate) fn canonical(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Rng;
 
     const ALL: [Agg; 7] = [
         Agg::Count,
@@ -264,15 +265,8 @@ mod tests {
 
     /// Deterministic values in `-1000..1000`.
     fn values(seed: u64, n: usize) -> Vec<i64> {
-        let mut x = seed | 1;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                (x % 2000) as i64 - 1000
-            })
-            .collect()
+        let mut rng = Rng::new(seed);
+        (0..n).map(|_| rng.below(2000) as i64 - 1000).collect()
     }
 
     #[test]

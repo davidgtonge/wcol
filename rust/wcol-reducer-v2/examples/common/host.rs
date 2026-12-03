@@ -52,12 +52,19 @@ pub struct V2Stats {
 
 /// The config every example runs v2 with.
 pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
+    // Each group's fixed key bytes, and 64 bytes of string values on average; never less than
+    // one longest key.
+    let strings = if schema.string_parts() > 0 { 64 } else { 0 };
+    let per_group = schema.key_layout().fixed() + strings;
+    let record = Config::min_io_bytes(&schema);
     Config {
+        key_bytes: groups.saturating_mul(per_group).max(schema.max_key_bytes()),
         schema,
         inputs,
         stream_bytes: 2 * MAX_FRAME,
         groups,
-        io_records: 4096,
+        // 4096 records of numeric keys, or one string key's longest record.
+        io_bytes: (4096 * record).min(1 << 20).max(record),
         fan_in: 16,
         max_runs: 64,
     }

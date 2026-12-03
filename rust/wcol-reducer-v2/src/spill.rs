@@ -1,29 +1,43 @@
 //! Spilling and merging, as reducer phases.
 //!
-//! A run is the groups of one spill sorted by canonical key: one record per group, its key and
-//! row words in big-endian, so comparing two records' key bytes orders them exactly as their
-//! key words order. Runs are written `io_records` records at a time and read in blocks of as
-//! many.
+//! A run is the groups of one spill sorted by canonical key, as [`run`] records. Runs are
+//! written a buffer of whole records at a time and read through one block per merge input; a
+//! record cut off at a block's end waits, out of the heap, for the next read.
 //!
 //! A merge pass takes the oldest `fan_in` runs into a new run, or, once one pass can take every
 //! run and nothing is resident, into output frames. A min-heap of inputs picks the next record;
 //! ties go to the oldest run, so the merge order is deterministic. Groups with equal keys are
-//! combined with the same [`merge_row`] that resident aggregation uses. After a pass the merged
-//! runs are discarded.
+//! combined with the same [`merge_row`] that resident aggregation uses. A group goes to the
+//! sink once a different key arrives; if it does not fit the sink's buffer, the buffer is sent
+//! first. After a pass the merged runs are discarded.
 //!
 //! A run counts only once the host has sealed it. Until then, what it holds is still held
 //! elsewhere: the resident groups are cleared, or a pass's inputs discarded, only after the
 //! seal completes.
 //!
 //! When the run limit is reached, a spill first merges the oldest runs into one to make room.
+//!
+//! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
+//! match, or a run that ends partway through a record) fails the job before it is used.
+
+use core::cmp::Ordering;
 
 use crate::agg::merge_row;
-use crate::pwcl;
-use crate::table::{clear, GroupTable};
+use crate::bytes::be_u64;
+use crate::run::{self, Next};
+use crate::table::{clear, Batch, GroupTable};
 use crate::{
-    issue, unsent_passed_rows, AfterSeal, Cursor, Dims, Error, Io, Merge, Phase, Reducer, Run,
-    Sink, Then,
+    issue, pwcl, unsent_passed_rows, AfterSeal, Error, Io, Merge, Phase, Reducer, Run, Sink, Then,
 };
+
+/// A merge input in the heap, and where its next record's key lies in the merge blocks: found
+/// once per record, so that comparisons need not parse records.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Entry {
+    input: usize,
+    key_start: usize,
+    key_end: usize,
+}
 
 pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
     if r.runs.len() == r.config.max_runs {
@@ -36,32 +50,41 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
     }
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
     r.phase = Phase::Spilling {
-        run: take_run_id(r),
+        run: new_run(r),
         written: 0,
         then,
     };
     Ok(())
 }
 
-pub(crate) fn spill(r: &mut Reducer, run: u64, written: usize, then: Then) {
+/// Write the next buffer of resident groups, in key order, or seal the run once all are
+/// written.
+pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) {
     let len = r.table.len();
-    if written < len {
-        let n = (len - written).min(r.config.io_records);
-        let rec = r.dims.record;
-        let ids = &r.ws.order[written..written + n];
-        for (out, &id) in r.ws.spill.chunks_exact_mut(rec).zip(ids) {
-            put_record(out, r.table.key(id as usize), r.table.row(id as usize));
-        }
-        issue(r, Io::Write { run, len: n * rec });
+    if written == len {
+        r.phase = Phase::Sealing {
+            run,
+            after: AfterSeal::Spill(then),
+        };
         return;
     }
-    r.phase = Phase::Sealing {
-        run: Run {
-            id: run,
-            groups: len as u64,
+    let (mut filled, mut groups) = (0, 0);
+    for &id in &r.ws.order[written..len] {
+        let (key, row) = (r.table.key(id as usize), r.table.row(id as usize));
+        match run::put(&mut r.ws.spill[filled..], key, row) {
+            Some(record) => (filled, groups) = (filled + record, groups + 1),
+            None => break,
+        }
+    }
+    // The buffer holds a longest record, so every write takes at least one group.
+    issue(
+        r,
+        Io::Write {
+            run: run.id,
+            len: filled,
+            groups,
         },
-        after: AfterSeal::Spill(then),
-    };
+    );
 }
 
 /// `run` is sealed: register it and release what it now holds.
@@ -83,14 +106,14 @@ pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) {
 /// groups are still to be spilled; otherwise it writes a new run.
 pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
     let inputs = r.runs.len().min(r.config.fan_in);
-    r.cursors[..inputs].fill(Cursor::default());
+    r.ws.inputs[..inputs].fill(run::Cursor::default());
     let last = matches!(then, Then::Finish) && r.table.is_empty() && inputs == r.runs.len();
     let sink = if last {
         Sink::Frames
     } else {
         Sink::Run {
-            id: take_run_id(r),
-            groups: 0,
+            run: new_run(r),
+            filled: 0,
         }
     };
     r.phase = Phase::Merging(Merge {
@@ -98,78 +121,106 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         opened: 0,
         heap_len: 0,
         sink,
-        held: false,
+        held: None,
         buffered: 0,
         then,
     });
 }
 
-/// One merge step: read an input's first block, flush a full sink, or move one record.
+/// One merge step: read an input's first block, or take the next record into the held group,
+/// sending the buffer first when the group it ends does not fit.
 pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
-    let d = r.dims;
     if m.opened < m.inputs {
         read_block(r, m.opened);
         return Ok(());
     }
-    let capacity = match m.sink {
-        Sink::Run { .. } => r.config.io_records,
-        Sink::Frames => d.frame_rows,
-    };
-    if m.buffered == capacity {
-        flush(r, m.sink, m.buffered);
-        return Ok(());
-    }
     if m.heap_len == 0 {
-        // Every input is exhausted: send the held group, then the buffer, then end the pass.
-        if m.held {
-            push_held(r, m.sink, m.buffered);
-            (m.held, m.buffered) = (false, m.buffered + 1);
-            r.phase = Phase::Merging(m);
-        } else if m.buffered > 0 {
-            flush(r, m.sink, m.buffered);
-        } else {
-            end_pass(r, m);
-        }
-        return Ok(());
+        return drain(r, m);
     }
-    let c = r.heap[0] as usize;
-    let at = c * d.block + r.cursors[c].pos;
-    get_record(&r.ws.merge[at..at + d.record], &mut r.ws.record);
-    let kw = d.key_words;
-    if m.held && r.ws.held[..kw] == r.ws.record[..kw] {
-        let aggs = r.config.schema.aggs();
-        merge_row(aggs, &mut r.ws.held[kw..], &r.ws.record[kw..]).map_err(Error::Aggregate)?;
-    } else {
-        if m.held {
-            push_held(r, m.sink, m.buffered);
-            m.buffered += 1;
-        }
-        r.ws.held.copy_from_slice(&r.ws.record);
-        m.held = true;
-    }
-    r.cursors[c].pos += d.record;
-    let input_less = less(&r.cursors, &r.ws.merge, d);
-    if r.cursors[c].pos < r.cursors[c].end {
-        sift_down(&mut r.heap[..m.heap_len], 0, input_less);
-    } else {
-        // The block is used up: leave the heap until its next block arrives, if any.
-        m.heap_len -= 1;
-        r.heap.swap(0, m.heap_len);
-        sift_down(&mut r.heap[..m.heap_len], 0, input_less);
-        if r.cursors[c].fetched < run_bytes(r, c) {
-            read_block(r, c);
-        }
+    let c = r.ws.heap[0].input;
+    if take_record(r, &mut m, c)? {
+        advance_input(r, &mut m, c)?;
     }
     r.phase = Phase::Merging(m);
     Ok(())
 }
 
-/// Add input `c`, whose block has just been read, to the heap; returns the new heap length.
-pub(crate) fn push_input(r: &mut Reducer, heap_len: usize, c: usize) -> usize {
-    r.heap[heap_len] = c as u32;
-    let input_less = less(&r.cursors, &r.ws.merge, r.dims);
-    sift_up(&mut r.heap[..=heap_len], heap_len, input_less);
-    heap_len + 1
+/// Every input is exhausted: put the held group, send the buffer, then end the pass.
+fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
+    if m.held.is_some() {
+        put_held(r, &mut m)?;
+    } else if m.buffered > 0 {
+        flush(r, &m);
+    } else {
+        end_pass(r, m);
+        return Ok(());
+    }
+    r.phase = Phase::Merging(m);
+    Ok(())
+}
+
+/// Take input `c`'s next record: merge it into the held group if their keys are equal, or else
+/// put the held group and hold this one. False, having taken nothing, when putting the held
+/// group sent the buffer instead.
+fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
+    let d = r.dims;
+    let base = c * d.block;
+    // An input in the heap has a whole record at its position.
+    let (key, row, end) = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, d.row_words);
+    let same = m
+        .held
+        .is_some_and(|held| r.ws.held_key[..held] == r.ws.merge[key.clone()]);
+    if same {
+        let ws = &mut r.ws;
+        run::get_row(&ws.merge[row.clone()], &mut ws.record);
+        let aggs = r.config.schema.aggs();
+        merge_row(aggs, &mut ws.held_row, &ws.record).map_err(Error::Aggregate)?;
+    } else {
+        if m.held.is_some() && !put_held(r, m)? {
+            return Ok(false);
+        }
+        let ws = &mut r.ws;
+        ws.held_key[..key.len()].copy_from_slice(&ws.merge[key.clone()]);
+        run::get_row(&ws.merge[row.clone()], &mut ws.held_row);
+        m.held = Some(key.len());
+    }
+    r.ws.inputs[c].pos = end - base;
+    Ok(true)
+}
+
+/// Input `c`, at the top of the heap, has moved past a record: sift it down if its block holds
+/// another whole one, or else take it out of the heap until its next block arrives, if any.
+fn advance_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(), Error> {
+    let next = next(r, c);
+    if next == Next::Record {
+        r.ws.heap[0] = entry(r, c);
+    } else {
+        m.heap_len -= 1;
+        r.ws.heap.swap(0, m.heap_len);
+    }
+    sift_down(&mut r.ws.heap[..m.heap_len], 0, less(&r.ws.merge));
+    match next {
+        Next::Refill => read_block(r, c),
+        Next::Corrupt => return Err(Error::CorruptRun(r.runs[c].id)),
+        Next::Record | Next::Exhausted => {}
+    }
+    Ok(())
+}
+
+/// Input `c`'s block has just been read: add it to the heap if it holds a record.
+pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(), Error> {
+    match next(r, c) {
+        Next::Record => {
+            r.ws.heap[m.heap_len] = entry(r, c);
+            sift_up(&mut r.ws.heap[..=m.heap_len], m.heap_len, less(&r.ws.merge));
+            m.heap_len += 1;
+        }
+        Next::Exhausted => {}
+        // A read fills the block or ends the run, and a block holds a longest record.
+        Next::Refill => return Err(Error::Internal("a read left no whole record")),
+        Next::Corrupt => return Err(Error::CorruptRun(r.runs[c].id)),
+    }
+    Ok(())
 }
 
 /// Discard the runs the last pass merged, then continue: spill the resident groups if the pass
@@ -191,43 +242,56 @@ pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Er
 fn end_pass(r: &mut Reducer, m: Merge) {
     let (inputs, then) = (m.inputs, m.then);
     r.phase = match m.sink {
-        Sink::Run { id, groups } => Phase::Sealing {
-            run: Run { id, groups },
+        Sink::Run { run, .. } => Phase::Sealing {
+            run,
             after: AfterSeal::Pass { inputs, then },
         },
         Sink::Frames => Phase::Discarding { left: inputs, then },
     };
 }
 
+/// What input `c`'s block holds next.
+fn next(r: &Reducer, c: usize) -> Next {
+    let (cursor, d) = (r.ws.inputs[c], r.dims);
+    let unread = &r.ws.merge[c * d.block..][cursor.pos..cursor.end];
+    let more = cursor.fetched < r.runs[c].bytes;
+    run::next(unread, more, d.row_words, d.max_key)
+}
+
 fn read_block(r: &mut Reducer, c: usize) {
-    let (cursor, run) = (r.cursors[c], r.runs[c]);
-    let len = (run_bytes(r, c) - cursor.fetched).min(r.dims.block as u64) as usize;
-    let (run, offset) = (run.id, cursor.fetched);
+    let (cursor, run) = (r.ws.inputs[c], r.runs[c]);
+    let block = &mut r.ws.merge[c * r.dims.block..][..r.dims.block];
+    let (keep, len) = run::refill(block, cursor, run.bytes);
     issue(
         r,
         Io::Read {
-            run,
-            offset,
+            run: run.id,
+            offset: cursor.fetched,
             cursor: c,
+            keep,
             len,
         },
     );
 }
 
-fn run_bytes(r: &Reducer, c: usize) -> u64 {
-    r.runs[c].groups * r.dims.record as u64
+/// Input `c`'s heap entry, for the whole record at its position.
+fn entry(r: &Reducer, c: usize) -> Entry {
+    let at = c * r.dims.block + r.ws.inputs[c].pos;
+    let (key, ..) = run::parts(&r.ws.merge, at, r.dims.row_words);
+    Entry {
+        input: c,
+        key_start: key.start,
+        key_end: key.end,
+    }
 }
 
-/// Orders inputs by their next record's key, then by input index (the oldest run first).
-fn less<'a>(cursors: &'a [Cursor], merge: &'a [u8], d: Dims) -> impl Fn(u32, u32) -> bool + 'a {
-    let key = move |c: u32| {
-        let at = c as usize * d.block + cursors[c as usize].pos;
-        &merge[at..at + 8 * d.key_words]
-    };
-    move |a, b| (key(a), a) < (key(b), b)
+/// Orders heap entries by their key, then by input index (the oldest run first).
+fn less(merge: &[u8]) -> impl Fn(Entry, Entry) -> bool + '_ {
+    let key = move |e: Entry| &merge[e.key_start..e.key_end];
+    move |a, b| cmp_keys(key(a), key(b)).then(a.input.cmp(&b.input)) == Ordering::Less
 }
 
-fn sift_up(heap: &mut [u32], mut i: usize, less: impl Fn(u32, u32) -> bool) {
+fn sift_up<T: Copy>(heap: &mut [T], mut i: usize, less: impl Fn(T, T) -> bool) {
     while i > 0 {
         let parent = (i - 1) / 2;
         if !less(heap[i], heap[parent]) {
@@ -238,7 +302,7 @@ fn sift_up(heap: &mut [u32], mut i: usize, less: impl Fn(u32, u32) -> bool) {
     }
 }
 
-fn sift_down(heap: &mut [u32], mut i: usize, less: impl Fn(u32, u32) -> bool) {
+fn sift_down<T: Copy>(heap: &mut [T], mut i: usize, less: impl Fn(T, T) -> bool) {
     loop {
         let left = 2 * i + 1;
         if left >= heap.len() {
@@ -258,126 +322,140 @@ fn sift_down(heap: &mut [u32], mut i: usize, less: impl Fn(u32, u32) -> bool) {
     }
 }
 
-fn push_held(r: &mut Reducer, sink: Sink, at: usize) {
-    let (kw, rw) = (r.dims.key_words, r.dims.row_words);
-    let (key, row) = r.ws.held.split_at(kw);
-    match sink {
-        Sink::Run { .. } => {
-            let rec = r.dims.record;
-            put_record(&mut r.ws.spill[at * rec..][..rec], key, row);
-        }
+/// Put the held group in the sink's buffer, or, when it does not fit, send the buffer instead.
+/// True when the group was put.
+fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
+    let (d, n) = (r.dims, m.buffered);
+    let held = m.held.ok_or(Error::Internal("no held group"))?;
+    let ws = &mut r.ws;
+    let (key, row) = (&ws.held_key[..held], &ws.held_row[..]);
+    let put = match &mut m.sink {
+        Sink::Run { filled, .. } => match run::put(&mut ws.spill[*filled..], key, row) {
+            Some(len) => {
+                *filled += len;
+                true
+            }
+            None => false,
+        },
         Sink::Frames => {
-            r.ws.keys[at * kw..][..kw].copy_from_slice(key);
-            r.ws.rows[at * rw..][..rw].copy_from_slice(row);
+            let start = ws.key_offsets[n] as usize;
+            let end = start + key.len();
+            let fits = pwcl::fits_frame(&r.config.schema, n + 1, end);
+            if fits {
+                // A frame's groups fit the workspace: at most `frame_rows` of them, and their
+                // string values within a payload.
+                debug_assert!(n < d.frame_rows && end <= ws.keys.len());
+                ws.keys[start..end].copy_from_slice(key);
+                ws.key_offsets[n + 1] = end as u32;
+                ws.rows[n * d.row_words..][..d.row_words].copy_from_slice(row);
+            }
+            fits
         }
+    };
+    if put {
+        m.buffered += 1;
+        m.held = None;
+    } else if n == 0 {
+        // An empty buffer takes a longest group, so sending it could not make room.
+        return Err(Error::Internal("a group does not fit an empty sink"));
+    } else {
+        flush(r, m);
     }
+    Ok(put)
 }
 
-fn flush(r: &mut Reducer, sink: Sink, n: usize) {
-    match sink {
-        Sink::Run { id, .. } => issue(
+fn flush(r: &mut Reducer, m: &Merge) {
+    let n = m.buffered;
+    match m.sink {
+        Sink::Run { run, filled } => issue(
             r,
             Io::Write {
-                run: id,
-                len: n * r.dims.record,
+                run: run.id,
+                len: filled,
+                groups: n,
             },
         ),
         Sink::Frames => {
-            let (kw, rw) = (r.dims.key_words, r.dims.row_words);
+            let rw = r.dims.row_words;
             let passed = unsent_passed_rows(r);
             let ws = &mut r.ws;
-            let (keys, rows) = (&ws.keys[..n * kw], &ws.rows[..n * rw]);
+            let batch = Batch {
+                key_offsets: &ws.key_offsets[..=n],
+                keys: &ws.keys,
+                rows: &ws.rows[..n * rw],
+            };
             let len = pwcl::encode(
                 &mut ws.frame,
                 &mut ws.cells,
                 &r.config.schema,
                 passed,
-                keys,
-                rows,
-                n,
+                batch,
             );
             issue(r, Io::Output { len, rows: n });
         }
     }
 }
 
-fn take_run_id(r: &mut Reducer) -> u64 {
+fn new_run(r: &mut Reducer) -> Run {
     let id = r.next_run;
     r.next_run += 1;
-    id
+    Run { id, bytes: 0 }
 }
 
 fn sort_groups(t: &GroupTable, order: &mut [u32]) {
     for (id, slot) in order.iter_mut().enumerate() {
         *slot = id as u32;
     }
-    order.sort_unstable_by(|&a, &b| t.key(a as usize).cmp(t.key(b as usize)));
+    order.sort_unstable_by(|&a, &b| cmp_keys(t.key(a as usize), t.key(b as usize)));
 }
 
-fn put_record(out: &mut [u8], key: &[u64], row: &[u64]) {
-    for (bytes, w) in out.chunks_exact_mut(8).zip(key.iter().chain(row)) {
-        bytes.copy_from_slice(&w.to_be_bytes());
+/// The byte order of two keys, as comparing the slices gives, eight bytes at a time: keys are
+/// short, and a library call per comparison costs more than comparing them inline.
+fn cmp_keys(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    let mut at = 0;
+    while at + 8 <= n {
+        match be_u64(a, at).cmp(&be_u64(b, at)) {
+            Ordering::Equal => at += 8,
+            unequal => return unequal,
+        }
     }
-}
-
-fn get_record(bytes: &[u8], words: &mut [u64]) {
-    for (w, b) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-        let mut be = [0; 8];
-        be.copy_from_slice(b);
-        *w = u64::from_be_bytes(be);
+    for (x, y) in a[at..n].iter().zip(&b[at..n]) {
+        if x != y {
+            return x.cmp(y);
+        }
     }
+    a.len().cmp(&b.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cmp::Ordering;
-
-    fn words(seed: u64, n: usize) -> Vec<u64> {
-        let mut x = seed | 1;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                // Small values, values with the top bit set, and exact ties.
-                match x % 4 {
-                    0 => x % 3,
-                    1 => u64::MAX - x % 3,
-                    _ => x,
-                }
-            })
-            .collect()
-    }
-
-    fn record(key: &[u64], row: &[u64]) -> Vec<u8> {
-        let mut out = vec![0; 8 * (key.len() + row.len())];
-        put_record(&mut out, key, row);
-        out
-    }
+    use crate::testutil::Rng;
 
     #[test]
-    fn record_bytes_order_keys_as_their_words_do() {
-        let keys: Vec<Vec<u64>> = (0..60).map(|i| words(i, 3)).collect();
+    fn keys_compare_as_their_bytes_do() {
+        let mut rng = Rng::new(3);
+        let mut keys: Vec<Vec<u8>> = (0..300)
+            .map(|_| {
+                let x = rng.next();
+                // Short alphabets and lengths, so many keys share prefixes or are prefixes.
+                let len = (x % 21) as usize;
+                (0..len).map(|i| (x >> (i % 8 * 3)) as u8 % 3).collect()
+            })
+            .collect();
+        keys.push(Vec::new());
         for a in &keys {
             for b in &keys {
-                let (ra, rb) = (record(a, &[9]), record(b, &[7]));
-                assert_eq!(ra[..24].cmp(&rb[..24]), a.cmp(b), "{a:x?} vs {b:x?}");
+                assert_eq!(cmp_keys(a, b), a.cmp(b), "{a:?} vs {b:?}");
             }
         }
     }
 
     #[test]
-    fn records_round_trip() {
-        let (key, row) = (words(3, 4), words(5, 6));
-        let mut back = vec![0; 10];
-        get_record(&record(&key, &row), &mut back);
-        assert_eq!(back, [key, row].concat());
-    }
-
-    #[test]
     fn the_heap_yields_inputs_in_key_then_index_order() {
-        let keys = words(11, 40).iter().map(|w| w % 7).collect::<Vec<_>>();
+        let mut rng = Rng::new(11);
+        let keys: Vec<u64> = (0..40).map(|_| rng.below(7)).collect();
         let less = |a: u32, b: u32| (keys[a as usize], a) < (keys[b as usize], b);
         let mut heap = vec![0u32; keys.len()];
         for (len, c) in (0..keys.len() as u32).enumerate() {
@@ -393,12 +471,5 @@ mod tests {
         let mut expect: Vec<u32> = (0..keys.len() as u32).collect();
         expect.sort_by_key(|&c| (keys[c as usize], c));
         assert_eq!(popped, expect);
-    }
-
-    #[test]
-    fn ties_compare_equal_across_byte_order() {
-        // The heap breaks key ties by input index, never by row bytes.
-        let (a, b) = (record(&[1, 2], &[5]), record(&[1, 2], &[3]));
-        assert_eq!(a[..16].cmp(&b[..16]), Ordering::Equal);
     }
 }

@@ -1,8 +1,10 @@
-//! Native benchmark: the engine's partial reduce (`OP_WCS_PARTIAL_REDUCE` on a stream pool,
-//! driven like `wcol-reducer`) against reducer v2, on the same WCS1 partial streams.
+//! Native benchmark: the engine's hash reducer (`OP_HASH_REDUCER`, the program the planner
+//! gives every reducer, on a stream pool driven like `wcol-reducer`) against reducer v2, on the
+//! same streams of scan-side combiner partials.
 //!
-//! The engine reducer is in-memory only, so spilling shapes run v2 alone. Inputs are built
-//! before timing; each run's output is decoded and compared after timing.
+//! In-memory shapes run the hash reducer with spill off. Spilling shapes give it v2's memory
+//! (its spill target is v2's `bytes_for`, its ceiling twice that), and both keep spill runs in
+//! memory. Inputs are built before timing; each run's output is decoded and compared after.
 //!
 //! `cargo run --release --example bench [scale] [shape]`; `scale` multiplies every shape's
 //! group counts (default 1), and `shape` runs only the shapes whose name contains it. With
@@ -14,13 +16,18 @@ mod host;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
 use wcol_engine::exec::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use wcol_engine::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::ops::query::{
     PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
 };
-use wcol_engine::program::stream_program::encode_wcs_partial_reduce_program;
+use wcol_engine::program::types::{AggExpr, AggKind};
+use wcol_engine::program::{encode_hash_reducer_program, HashReducerSpec};
+use wcol_engine::spill::{SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ};
 use wcol_engine::stream::partials::{
     partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
 };
@@ -69,11 +76,45 @@ struct Shape {
     frames_per_input: usize,
     groups_per_frame: usize,
     distinct: usize,
-    /// GROUP BY (int) or (int, float).
-    float_key: bool,
+    key: Key,
     aggs: Vec<(u8, u32, Agg)>,
     /// v2's resident group capacity as a fraction of `distinct`; below 1 forces spills.
     resident: f64,
+}
+
+/// The GROUP BY key.
+#[derive(Clone, Copy)]
+enum Key {
+    Int,
+    IntFloat,
+    /// A URL-like string of about 30 bytes, then an integer.
+    StringInt,
+}
+
+impl Key {
+    /// Its parts, float mask and string mask.
+    fn masks(self) -> (u8, u32, u32) {
+        match self {
+            Key::Int => (1, 0, 0),
+            Key::IntFloat => (2, 0b10, 0),
+            Key::StringInt => (2, 0, 0b01),
+        }
+    }
+
+    fn parts(self, k: usize) -> Vec<PartialKeyPart> {
+        let int = PartialKeyPart::Int(k as i128);
+        match self {
+            Key::Int => vec![int],
+            Key::IntFloat => vec![
+                int,
+                PartialKeyPart::Float(((k % 97) as f64 * 0.5).to_bits()),
+            ],
+            Key::StringInt => {
+                let url = format!("https://example.com/{}/{k}", k % 97);
+                vec![PartialKeyPart::Bytes(url.into_bytes()), int]
+            }
+        }
+    }
 }
 
 const INT_FLAGS: u8 = 1 | 4;
@@ -106,10 +147,7 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
         let mut groups = BTreeMap::new();
         for _ in 0..shape.groups_per_frame {
             let k = rng.below(shape.distinct);
-            let mut key = vec![PartialKeyPart::Int(k as i128)];
-            if shape.float_key {
-                key.push(PartialKeyPart::Float(((k % 97) as f64 * 0.5).to_bits()));
-            }
+            let key = shape.key.parts(k);
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let stats = shape
                 .aggs
@@ -131,9 +169,9 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
                 .map(|&(kind, column, _)| PartialAggSpec { kind, column })
                 .collect(),
             groups: groups.into_values().collect(),
-            key_len: 1 + u8::from(shape.float_key),
-            key_float_mask: if shape.float_key { 0b10 } else { 0 },
-            key_string_mask: 0,
+            key_len: shape.key.masks().0,
+            key_float_mask: shape.key.masks().1,
+            key_string_mask: shape.key.masks().2,
         };
         let state = partial_snapshot_to_wcol(&snap).unwrap();
         for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
@@ -146,17 +184,119 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
     (bytes, rows)
 }
 
-// --- The engine's partial reduce, driven like wcol-reducer ------------------------------------
+// --- The engine's hash reducer, driven like wcol-reducer -------------------------------------
 
 const STEP_WORK: u32 = 100;
 const SCRATCH_BYTES: usize = 1024 * 1024;
 const SLOT_BYTES: usize = 256 * 1024;
+/// Parquet physical types.
+const INT64: i32 = 2;
+const DOUBLE: i32 = 5;
+const BYTE_ARRAY: i32 = 6;
 
-fn run_engine(inputs: &[Vec<u8>]) -> Vec<u8> {
+/// The hash reducer program the planner would build for `shape`, with spill off, or with
+/// spill at `budget` bytes and a ceiling twice that.
+fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
+    let column = |name: String, physical| CatalogColumn {
+        name,
+        kind: ColumnKind::Number,
+        physical,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+    };
+    // Aggregated columns by their state, then the key columns: the partials name no key
+    // columns, only their types.
+    let values = shape.aggs.iter().filter(|a| a.1 != u32::MAX);
+    let width = values.clone().map(|a| a.1 + 1).max().unwrap_or(0);
+    let mut catalog: Vec<_> = (0..width).map(|c| column(format!("v{c}"), INT64)).collect();
+    for &(_, c, agg) in values {
+        if matches!(agg, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat) {
+            catalog[c as usize].physical = DOUBLE;
+        }
+    }
+    let keys = match shape.key {
+        Key::Int => vec![column("k0".into(), INT64)],
+        Key::IntFloat => vec![column("k0".into(), INT64), column("k1".into(), DOUBLE)],
+        Key::StringInt => vec![
+            CatalogColumn {
+                kind: ColumnKind::Text,
+                ..column("k0".into(), BYTE_ARRAY)
+            },
+            column("k1".into(), INT64),
+        ],
+    };
+    let group_by = (width..width + keys.len() as u32).collect::<Vec<_>>();
+    catalog.extend(keys);
+    let aggregates: Vec<_> = shape
+        .aggs
+        .iter()
+        .map(|&(kind, c, _)| AggExpr {
+            kind: match kind {
+                0 => AggKind::CountStar,
+                1 => AggKind::Count,
+                2 => AggKind::Sum,
+                3 => AggKind::Avg,
+                4 => AggKind::Min,
+                _ => AggKind::Max,
+            },
+            column: (c != u32::MAX).then_some(c),
+            offset: 0,
+        })
+        .collect();
+    encode_hash_reducer_program(&HashReducerSpec {
+        producer_count: shape.inputs as u32,
+        catalog: &catalog,
+        group_by: &group_by,
+        aggregates: &aggregates,
+        skip: 0,
+        fetch: None,
+        rank: None,
+        group_budget: budget.map_or(0, |b| 2 * b),
+        group_spill: budget.is_some(),
+        spill_combined_budget: budget.unwrap_or(0),
+        partition: 0,
+    })
+}
+
+/// Serve the session's pending spill request from `runs`, like `wcol-reducer`'s `LocalSpill`
+/// but in memory. Returns the bytes written.
+fn serve_spill(s: &mut StreamPoolSession, runs: &mut HashMap<String, Vec<u8>>) -> usize {
+    // A put or read names its run first: a `u32` length, then the key.
+    let key_and_rest = |request: &[u8]| {
+        let len = u32::from_le_bytes(request[..4].try_into().unwrap()) as usize;
+        let key = String::from_utf8(request[4..4 + len].to_vec()).unwrap();
+        (key, request[4 + len..].to_vec())
+    };
+    let mut written = 0;
+    match s.spill_op() {
+        SPILL_OP_RUN_PUT => {
+            let (key, _) = key_and_rest(s.spill_append_bytes());
+            let body = s.spill_run_upload_body();
+            written = body.len();
+            runs.entry(key).or_default().extend_from_slice(body);
+        }
+        SPILL_OP_RUN_COMMIT => {}
+        SPILL_OP_RUN_READ => {
+            let (key, rest) = key_and_rest(s.spill_append_bytes());
+            let offset = u64::from_le_bytes(rest[8..16].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
+            let slot = s.spill_run_read_slot(len).unwrap();
+            // SAFETY: the session hands out `len` writable bytes until `complete_spill`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(slot, len) };
+            dst.copy_from_slice(&runs[&key][offset..offset + len]);
+        }
+        op => panic!("unsupported spill op {op}"),
+    }
+    s.complete_spill(true).unwrap();
+    written
+}
+
+/// Run `program` over `inputs`; the output and the bytes it spilled.
+fn run_hash(program: &[u8], inputs: &[Vec<u8>]) -> (Vec<u8>, usize) {
     let n = inputs.len() as u32;
-    let program = encode_wcs_partial_reduce_program(n);
     let mut s = StreamPoolSession::open_graph(
-        &program,
+        program,
         SCRATCH_BYTES,
         n,
         1,
@@ -167,7 +307,7 @@ fn run_engine(inputs: &[Vec<u8>]) -> Vec<u8> {
     .unwrap();
     let mut fed = vec![0; inputs.len()];
     let mut ended = vec![false; inputs.len()];
-    let mut out = Vec::new();
+    let (mut out, mut runs, mut spilled) = (Vec::new(), HashMap::new(), 0);
     loop {
         for (i, input) in inputs.iter().enumerate() {
             let port = i as u32;
@@ -188,13 +328,17 @@ fn run_engine(inputs: &[Vec<u8>]) -> Vec<u8> {
         }
         let status = s.step(STEP_WORK);
         assert_eq!(status & STEP_FAILED, 0, "engine failed: {:?}", s.error());
+        if status & STEP_SPILL_EXEC != 0 {
+            spilled += serve_spill(&mut s, &mut runs);
+            continue;
+        }
         let len = s.output_len(0) as usize;
         if len > 0 {
             // SAFETY: the slot holds `len` readable bytes until `output_release`.
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(s.output_ptr(0), len) });
             s.output_release(0).unwrap();
         } else if status & STEP_FINISHED != 0 {
-            return out;
+            return (out, spilled);
         } else {
             assert!(
                 status & STEP_PROGRESS != 0 || ended.iter().any(|e| !e),
@@ -265,7 +409,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
         frames_per_input: 8,
         groups_per_frame: 4_000 * scale,
         distinct: distinct * scale,
-        float_key: true,
+        key: Key::IntFloat,
         aggs: narrow.clone(),
         resident,
     };
@@ -274,12 +418,22 @@ fn shapes(scale: usize) -> Vec<Shape> {
         base("many groups", 100_000, 1.0),
         Shape {
             name: "wide: 24 aggregates",
-            float_key: false,
+            key: Key::Int,
             aggs: wide,
             ..base("", 50_000, 1.0)
         },
         base("many groups, 25% resident", 100_000, 0.25),
         base("many groups, 2% resident", 100_000, 0.02),
+        Shape {
+            name: "string keys",
+            key: Key::StringInt,
+            ..base("", 100_000, 1.0)
+        },
+        Shape {
+            name: "string keys, 25% resident",
+            key: Key::StringInt,
+            ..base("", 100_000, 0.25)
+        },
     ]
 }
 
@@ -292,17 +446,20 @@ fn main() {
         .nth(1)
         .map_or(1, |s| s.parse().expect("scale"));
     println!(
-        "{:<28} {:>8} {:>9} | {:>9} {:>9} {:>9} | {:>9} {:>9} {:>9} {:>9}",
+        "{:<28} {:>8} {:>7} | {:>8} {:>7} {:>8} {:>8} {:>7} | {:>8} {:>7} {:>8} {:>8} {:>7}",
         "shape",
         "in rows",
         "in MiB",
-        "eng ms",
-        "eng Mr/s",
-        "eng peak",
+        "hash ms",
+        "Mr/s",
+        "peak",
+        "spilled",
+        "output",
         "v2 ms",
-        "v2 Mr/s",
-        "v2 peak",
-        "spilled"
+        "Mr/s",
+        "peak",
+        "spilled",
+        "output"
     );
     let only = std::env::args().nth(2).unwrap_or_default();
     for shape in shapes(scale).into_iter().filter(|s| s.name.contains(&only)) {
@@ -316,9 +473,8 @@ fn main() {
             .iter()
             .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
             .collect();
-        let key_parts = 1 + usize::from(shape.float_key);
-        let float_keys = if shape.float_key { 0b10 } else { 0 };
-        let schema = Schema::new(key_parts, float_keys, specs).unwrap();
+        let (parts, floats, strings) = shape.key.masks();
+        let schema = Schema::new(parts.into(), floats, strings, specs).unwrap();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
         let reserved = Reducer::bytes_for(&host::config(schema.clone(), shape.inputs, groups))
@@ -334,47 +490,38 @@ fn main() {
         let aggs: Vec<Agg> = shape.aggs.iter().map(|a| a.2).collect();
         let v2_summary = summarize(&aggs, &v2_out);
         let rate = |t: Duration| rows as f64 / t.as_secs_f64() / 1e6;
-        let engine = (!spills).then(|| {
-            let (out, time, peak) = measure(|| run_engine(&inputs));
-            assert!(
-                summarize(&aggs, &out) == v2_summary,
-                "{}: outputs differ",
-                shape.name
-            );
-            (time, peak, out.len())
-        });
-        let (eng_ms, eng_rate, eng_peak, eng_out) = match engine {
-            Some((t, p, out)) => (
-                format!("{:.1}", t.as_secs_f64() * 1e3),
-                format!("{:.2}", rate(t)),
-                format!("{:.1}M", mib(p)),
-                format!("{:.1} MiB", mib(out)),
-            ),
-            None => ("-".into(), "-".into(), "-".into(), "-".into()),
-        };
+        let program = hash_program(&shape, spills.then_some(reserved as u64));
+        let ((hash_out, hash_spilled), hash_time, hash_peak) =
+            measure(|| run_hash(&program, &inputs));
+        assert!(
+            summarize(&aggs, &hash_out) == v2_summary,
+            "{}: outputs differ",
+            shape.name
+        );
         println!(
-            "{:<28} {:>8} {:>9.1} | {:>9} {:>9} {:>9} | {:>9.1} {:>9.2} {:>8.1}M {:>8.1}M",
+            "{:<28} {:>8} {:>7.1} | {:>8.1} {:>7.2} {:>7.1}M {:>7.1}M {:>6.1}M | {:>8.1} {:>7.2} {:>7.1}M {:>7.1}M {:>6.1}M",
             shape.name,
             rows,
             mib(bytes),
-            eng_ms,
-            eng_rate,
-            eng_peak,
+            hash_time.as_secs_f64() * 1e3,
+            rate(hash_time),
+            mib(hash_peak),
+            mib(hash_spilled),
+            mib(hash_out.len()),
             v2_time.as_secs_f64() * 1e3,
             rate(v2_time),
             mib(v2_peak),
             mib(v2.spilled),
+            mib(v2_out.len()),
         );
         println!(
-            "{:<28} v2 reserved {:.1} MiB, {} resident groups, {} writes, {} reads; {} output groups, engine {}, v2 {:.1} MiB",
+            "{:<28} v2 reserved {:.1} MiB ({} resident groups), {} writes, {} reads; {} output groups",
             "",
             mib(reserved),
             groups,
             v2.writes,
             v2.reads,
             v2_summary.len(),
-            eng_out,
-            mib(v2_out.len()),
         );
     }
 }

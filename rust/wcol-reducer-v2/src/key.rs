@@ -1,0 +1,123 @@
+//! The canonical key: every group's key as one byte string.
+//!
+//! An ungrouped aggregate's key has no bytes. Otherwise a key is:
+//! - a NULL mask, `u32` big-endian, bit `p` set when part `p` is NULL;
+//! - each integer or float part, in part order, as 8 big-endian bytes: the integer, the float's
+//!   canonical bits (`-0.0` as `0.0`, one NaN), or zero when NULL;
+//! - each string part, in part order: its length as a big-endian `u32`, then its bytes (none
+//!   when NULL).
+//!
+//! Numeric parts come first so that each sits at a fixed offset. Two keys are the same group
+//! exactly when their bytes are equal, whichever stream they came from, and spill runs are
+//! ordered by these bytes. [`crate::pwcl`] builds keys from frames and writes them back.
+
+use crate::bytes::{be_u32, be_u64};
+
+/// Where a schema's key parts lie in its canonical keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    numeric: usize,
+    strings: usize,
+}
+
+impl Layout {
+    pub fn new(numeric: usize, strings: usize) -> Self {
+        Self { numeric, strings }
+    }
+
+    /// Bytes of every key but its string values: the mask, the numeric parts and the string
+    /// parts' lengths. A key's whole length when it has no string parts.
+    pub fn fixed(self) -> usize {
+        match self.numeric + self.strings {
+            0 => 0,
+            _ => 4 + 8 * self.numeric + 4 * self.strings,
+        }
+    }
+
+    /// Where numeric part `q` starts, counting numeric parts only.
+    fn numeric_at(self, q: usize) -> usize {
+        4 + 8 * q
+    }
+
+    /// Where the first string part starts.
+    fn strings_at(self) -> usize {
+        4 + 8 * self.numeric
+    }
+
+    /// Numeric part `q`'s word, counting numeric parts only.
+    pub fn numeric(self, key: &[u8], q: usize) -> u64 {
+        be_u64(key, self.numeric_at(q))
+    }
+
+    /// String part `j`'s value, counting string parts only.
+    pub fn string(self, key: &[u8], j: usize) -> &[u8] {
+        let mut at = self.strings_at();
+        for _ in 0..j {
+            at += 4 + be_u32(key, at) as usize;
+        }
+        &key[at + 4..][..be_u32(key, at) as usize]
+    }
+
+    /// Write numeric part `q`'s word into `key`, counting numeric parts only.
+    pub fn put_numeric(self, key: &mut [u8], q: usize, word: u64) {
+        key[self.numeric_at(q)..][..8].copy_from_slice(&word.to_be_bytes());
+    }
+
+    /// Write every string part's value, in part order, into `key`.
+    pub fn put_strings<'v>(self, key: &mut [u8], values: impl IntoIterator<Item = &'v [u8]>) {
+        let mut at = self.strings_at();
+        for value in values {
+            // A value is within a frame payload, so its length fits a `u32`.
+            key[at..][..4].copy_from_slice(&(value.len() as u32).to_be_bytes());
+            key[at + 4..][..value.len()].copy_from_slice(value);
+            at += 4 + value.len();
+        }
+    }
+}
+
+/// Bit `p` set when key part `p` is NULL.
+pub fn mask(key: &[u8]) -> u32 {
+    be_u32(key, 0)
+}
+
+/// Write `key`'s NULL mask.
+pub fn put_mask(key: &mut [u8], mask: u32) {
+    key[..4].copy_from_slice(&mask.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_are_found_where_the_layout_puts_them() {
+        // (int, string, float, string) as (numeric, numeric, string, string): the mask, two
+        // words, then "ab" and the empty string.
+        let layout = Layout::new(2, 2);
+        let mut key = 0b0100u32.to_be_bytes().to_vec();
+        key.extend(7u64.to_be_bytes());
+        key.extend(9u64.to_be_bytes());
+        key.extend(2u32.to_be_bytes());
+        key.extend(b"ab");
+        key.extend(0u32.to_be_bytes());
+        let mut written = vec![0; key.len()];
+        put_mask(&mut written, 0b0100);
+        layout.put_numeric(&mut written, 1, 9);
+        layout.put_numeric(&mut written, 0, 7);
+        layout.put_strings(&mut written, [&b"ab"[..], b""]);
+        assert_eq!(written, key, "written as built by hand");
+        assert_eq!(layout.fixed(), 4 + 16 + 8);
+        assert_eq!(key.len() - layout.fixed(), 2);
+        assert_eq!(mask(&key), 0b0100);
+        assert_eq!((layout.numeric(&key, 0), layout.numeric(&key, 1)), (7, 9));
+        assert_eq!(
+            (layout.string(&key, 0), layout.string(&key, 1)),
+            (&b"ab"[..], &b""[..])
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_key_has_no_bytes() {
+        assert_eq!(Layout::new(0, 0).fixed(), 0);
+    }
+}

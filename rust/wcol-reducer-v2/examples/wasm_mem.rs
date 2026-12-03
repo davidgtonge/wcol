@@ -19,6 +19,7 @@ use std::time::Instant;
 use wcol_reducer_v2::agg::{self, Agg, State};
 use wcol_reducer_v2::pwcl::{self, AggSpec, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_reducer_v2::table::Batch;
 use wcol_reducer_v2::Reducer;
 
 /// Linear memory now, in bytes; zero when not running as Wasm.
@@ -65,7 +66,7 @@ fn schema(shape: &Shape) -> Schema {
         .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
         .collect();
     let key_parts = 1 + usize::from(shape.float_key);
-    Schema::new(key_parts, u32::from(shape.float_key) << 1, specs).expect("a valid schema")
+    Schema::new(key_parts, u32::from(shape.float_key) << 1, 0, specs).expect("a valid schema")
 }
 
 /// A node's state for `count` rows all holding `v`.
@@ -93,35 +94,44 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
 
 /// One input stream of Partial frames, encoded by v2, then End.
 fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
-    let (kw, rw) = (schema.key_words(), schema.row_words());
-    let per_frame = shape.groups_per_frame.min(pwcl::frame_rows(schema));
-    let (mut keys, mut rows) = (vec![0; per_frame * kw], vec![0; per_frame * rw]);
-    let mut cells = vec![0; pwcl::cell_columns(schema) * per_frame];
+    let (rw, layout) = (schema.row_words(), schema.key_layout());
+    let mut cells = vec![0; pwcl::cell_columns(schema) * pwcl::max_frame_rows(schema)];
     let mut frame = vec![0; MAX_FRAME];
     let mut out = Vec::new();
+    let (mut offsets, mut keys, mut rows) = (vec![0u32], Vec::new(), Vec::new());
     for _ in 0..shape.frames_per_input {
-        let mut left = shape.groups_per_frame;
-        while left > 0 {
-            let n = left.min(per_frame);
-            left -= n;
-            for (key, row) in keys
-                .chunks_exact_mut(kw)
-                .zip(rows.chunks_exact_mut(rw))
-                .take(n)
-            {
-                let k = rng.below(shape.distinct);
-                key[0] = 0;
-                key[1] = k as u64;
-                if shape.float_key {
-                    key[2] = ((k % 97) as f64 * 0.5).to_bits();
-                }
-                let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
-                for (g, span) in agg::spans(schema.aggs()) {
-                    agg::write(g, &mut row[span], state(g, count, v)).expect("states fit");
-                }
+        offsets.truncate(1);
+        keys.clear();
+        rows.clear();
+        for _ in 0..shape.groups_per_frame {
+            // No NULLs: the integer, then the float. The mask is zero as written.
+            let k = rng.below(shape.distinct);
+            let start = keys.len();
+            keys.resize(start + layout.fixed(), 0);
+            layout.put_numeric(&mut keys[start..], 0, k as u64);
+            if shape.float_key {
+                let float = ((k % 97) as f64 * 0.5).to_bits();
+                layout.put_numeric(&mut keys[start..], 1, float);
             }
-            let len = pwcl::encode(&mut frame, &mut cells, schema, 1, &keys, &rows, n);
+            offsets.push(keys.len() as u32);
+            let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
+            let mut row = vec![0; rw];
+            for (g, span) in agg::spans(schema.aggs()) {
+                agg::write(g, &mut row[span], state(g, count, v)).expect("states fit");
+            }
+            rows.extend(row);
+        }
+        let mut first = 0;
+        while first < shape.groups_per_frame {
+            let batch = |end: usize| Batch {
+                key_offsets: &offsets[first..=end],
+                keys: &keys,
+                rows: &rows[first * rw..end * rw],
+            };
+            let n = pwcl::frame_rows(schema, batch(shape.groups_per_frame));
+            let len = pwcl::encode(&mut frame, &mut cells, schema, 1, batch(first + n));
             out.extend_from_slice(&frame[..len]);
+            first += n;
         }
     }
     write_header(&mut frame, FrameKind::End, 0);

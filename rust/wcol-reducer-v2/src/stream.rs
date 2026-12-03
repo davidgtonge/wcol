@@ -12,6 +12,8 @@
 //! This module knows nothing about payload contents, aggregation or memory policy, and
 //! allocates nothing: [`StreamState::new`] takes its buffer.
 
+use crate::bytes::le_u32;
+
 pub const HEADER_BYTES: usize = 32;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_FRAME: usize = HEADER_BYTES + MAX_PAYLOAD;
@@ -188,13 +190,13 @@ fn starved(eof: bool, empty: bool) -> StreamStatus {
 }
 
 fn parse_header(h: &[u8]) -> Result<Frame, StreamError> {
-    if u32::from_le_bytes([h[0], h[1], h[2], h[3]]) != MAGIC {
+    if le_u32(h, 0) != MAGIC {
         return Err(StreamError::BadMagic);
     }
     if h[4] != VERSION {
         return Err(StreamError::BadVersion(h[4]));
     }
-    let len = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
+    let len = le_u32(h, 8) as usize;
     if len > MAX_PAYLOAD {
         return Err(StreamError::PayloadTooLarge(len));
     }
@@ -214,6 +216,7 @@ fn parse_header(h: &[u8]) -> Result<Frame, StreamError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Rng;
 
     fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0; HEADER_BYTES];
@@ -229,13 +232,8 @@ mod tests {
 
     /// Deterministic chunk sizes in `1..=max`.
     fn chunks(seed: u64, max: usize) -> impl FnMut() -> usize {
-        let mut x = seed | 1;
-        move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x as usize % max) + 1
-        }
+        let mut rng = Rng::new(seed);
+        move || rng.below(max as u64) as usize + 1
     }
 
     /// Feed `input` in chunks from `next`, draining frames as they complete. Checks that an

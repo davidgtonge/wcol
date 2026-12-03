@@ -9,6 +9,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use wcol_engine::ops::query::{
     merge_partial_snapshots, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
@@ -19,7 +22,7 @@ use wcol_engine::stream::partials::{
 };
 use wcol_engine::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 use wcol_reducer_v2::agg::{Agg, AggError};
-use wcol_reducer_v2::pwcl::{AggSpec, DecodeError, Schema};
+use wcol_reducer_v2::pwcl::{self, AggSpec, DecodeError, Schema};
 use wcol_reducer_v2::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_reducer_v2::{input_spare, step, Action, Config, ConfigError, Error, Event, Op, Reducer};
 
@@ -85,9 +88,60 @@ fn grouped_aggs() -> [Agg; 6] {
     KINDS.map(|(_, _, agg)| agg)
 }
 
+/// The key a group of a node's partial has.
+#[derive(Clone, Copy)]
+enum Keys {
+    /// (int, float), as [`grouped_schema`].
+    Numeric,
+    /// (string, int, string), as [`string_schema`]: NULLs and empty strings, values sharing
+    /// prefixes, and now and then a value of 3,000 bytes, so run records vary in length.
+    Strings,
+}
+
+impl Keys {
+    fn schema(self) -> Schema {
+        let specs = KINDS.map(|(kind, column, agg)| AggSpec { kind, column, agg });
+        match self {
+            Keys::Numeric => Schema::new(2, 0b10, 0, specs.to_vec()).unwrap(),
+            Keys::Strings => Schema::new(3, 0, 0b101, specs.to_vec()).unwrap(),
+        }
+    }
+
+    /// Group `a`'s key; `rng` picks the parts that vary between nodes.
+    fn key(self, rng: &mut Rng, a: usize) -> Vec<PartialKeyPart> {
+        let int = match a % 17 {
+            0 => PartialKeyPart::Null,
+            _ => PartialKeyPart::Int(a as i128),
+        };
+        match self {
+            Keys::Numeric => {
+                let float_keys = [0.0, -0.0, f64::NAN, 1.5, -2.0];
+                let float = match rng.below(7) {
+                    5 => PartialKeyPart::Null,
+                    i => PartialKeyPart::Float(float_keys[i % 5].to_bits()),
+                };
+                vec![int, float]
+            }
+            Keys::Strings => {
+                let first = match a % 13 {
+                    0 => PartialKeyPart::Null,
+                    1 => PartialKeyPart::Bytes(Vec::new()),
+                    _ if a % 101 == 2 => PartialKeyPart::Bytes(vec![b'w'; 3_000]),
+                    _ => PartialKeyPart::Bytes(format!("/{a:x}").repeat(1 + a % 5).into_bytes()),
+                };
+                let last = match rng.below(4) {
+                    0 => PartialKeyPart::Null,
+                    1 => PartialKeyPart::Bytes(Vec::new()),
+                    i => PartialKeyPart::Bytes(b"https://example.com/path"[..8 * i].to_vec()),
+                };
+                vec![first, int, last]
+            }
+        }
+    }
+}
+
 fn grouped_schema() -> Schema {
-    let specs = KINDS.map(|(kind, column, agg)| AggSpec { kind, column, agg });
-    Schema::new(2, 0b10, specs.to_vec()).unwrap()
+    Keys::Numeric.schema()
 }
 
 /// The flags the engine writes on a non-empty integer (or count) stat.
@@ -123,20 +177,11 @@ fn float_stat(count: u64, v: f64) -> PartialStat {
     }
 }
 
-fn snapshot(rng: &mut Rng, groups: usize, distinct: usize) -> PartialSnapshot {
-    let float_keys = [0.0, -0.0, f64::NAN, 1.5, -2.0];
+fn snapshot(rng: &mut Rng, keys: Keys, groups: usize, distinct: usize) -> PartialSnapshot {
     let groups = (0..groups)
         .map(|_| {
-            let a = rng.below(distinct) as i128;
-            let int = if a % 17 == 0 {
-                PartialKeyPart::Null
-            } else {
-                PartialKeyPart::Int(a)
-            };
-            let float = match rng.below(7) {
-                5 => PartialKeyPart::Null,
-                i => PartialKeyPart::Float(float_keys[i % 5].to_bits()),
-            };
+            let a = rng.below(distinct);
+            let key = keys.key(rng, a);
             let count = if rng.below(10) == 0 {
                 0
             } else {
@@ -153,10 +198,7 @@ fn snapshot(rng: &mut Rng, groups: usize, distinct: usize) -> PartialSnapshot {
                     Agg::MinFloat | Agg::MaxFloat => float_stat(count, extreme),
                 })
                 .collect::<Vec<_>>();
-            PartialGroup {
-                key: vec![int, float],
-                stats,
-            }
+            PartialGroup { key, stats }
         })
         .collect::<Vec<_>>();
     let mut merged = PartialSnapshot {
@@ -170,10 +212,20 @@ fn snapshot(rng: &mut Rng, groups: usize, distinct: usize) -> PartialSnapshot {
             .map(|&(kind, column, _)| PartialAggSpec { kind, column })
             .collect(),
         groups: Vec::new(),
-        key_len: 2,
-        key_float_mask: 0b10,
+        key_len: 0,
+        key_float_mask: 0,
         key_string_mask: 0,
     };
+    let schema = keys.schema();
+    (
+        merged.key_len,
+        merged.key_float_mask,
+        merged.key_string_mask,
+    ) = match keys {
+        Keys::Numeric => (2, 0b10, 0),
+        Keys::Strings => (3, 0, 0b101),
+    };
+    debug_assert_eq!(schema.max_key_bytes() > 0, merged.key_len > 0);
     // A node's partial has each key once.
     let mut seen = BTreeMap::new();
     for group in groups {
@@ -184,12 +236,18 @@ fn snapshot(rng: &mut Rng, groups: usize, distinct: usize) -> PartialSnapshot {
 }
 
 /// One input stream: WCS1 Partial frames of `frames` snapshots, then End.
-fn input(rng: &mut Rng, frames: usize, groups: usize, distinct: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+fn input(
+    rng: &mut Rng,
+    keys: Keys,
+    frames: usize,
+    groups: usize,
+    distinct: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut bytes = Vec::new();
     let mut payloads = Vec::new();
     let mut out = vec![0; MAX_FRAME];
     for _ in 0..frames {
-        let state = partial_snapshot_to_wcol(&snapshot(rng, groups, distinct)).unwrap();
+        let state = partial_snapshot_to_wcol(&snapshot(rng, keys, groups, distinct)).unwrap();
         for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
             let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut out).unwrap();
             bytes.extend_from_slice(&out[..n]);
@@ -368,6 +426,11 @@ type FailWhen = fn(&Request) -> bool;
 
 const NEVER: FailWhen = |_| false;
 
+/// What the host does to a run's bytes as it seals it: a store that corrupts data.
+type Tamper = fn(u64, &mut Vec<u8>);
+
+const INTACT: Tamper = |_, _| {};
+
 /// Far more steps than any test needs: a reducer that never finishes fails instead of hanging.
 const MAX_STEPS: usize = 10_000_000;
 
@@ -410,11 +473,51 @@ impl Host {
 /// operation; either way the reducer must ask for exactly the same operation again. Asserts
 /// that no step allocates and that a failure is terminal.
 fn run(
+    r: Reducer,
+    inputs: Vec<Vec<u8>>,
+    seed: u64,
+    max_chunk: usize,
+    fail: FailWhen,
+) -> Result<(Vec<u8>, Stats), Error> {
+    run_tampered(r, inputs, seed, max_chunk, fail, INTACT)
+}
+
+/// [`run`], with `tamper` applied to every run as it is sealed.
+///
+/// The host runs on its own thread with a deadline: a reducer that loops inside one `step`
+/// never returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
+/// raised again here.
+fn run_tampered(
+    r: Reducer,
+    inputs: Vec<Vec<u8>>,
+    seed: u64,
+    max_chunk: usize,
+    fail: FailWhen,
+    tamper: Tamper,
+) -> Result<(Vec<u8>, Stats), Error> {
+    let host = thread::spawn(move || host_run(r, inputs, seed, max_chunk, fail, tamper));
+    let deadline = Instant::now() + WATCHDOG;
+    while !host.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "the reducer made no progress for {WATCHDOG:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    host.join()
+        .unwrap_or_else(|panic| panic::resume_unwind(panic))
+}
+
+/// Far longer than any simulated run takes, even unoptimised.
+const WATCHDOG: Duration = Duration::from_secs(30);
+
+fn host_run(
     mut r: Reducer,
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
     fail: FailWhen,
+    tamper: Tamper,
 ) -> Result<(Vec<u8>, Stats), Error> {
     let n = inputs.len();
     let mut host = Host {
@@ -498,7 +601,8 @@ fn run(
             }
             Action::Output { bytes, .. } => out.extend_from_slice(bytes),
             Action::Seal { run, .. } => {
-                assert!(runs.contains_key(&run), "sealed unwritten run {run}");
+                let bytes = runs.get_mut(&run).expect("sealed an unwritten run");
+                tamper(run, bytes);
                 assert!(sealed.insert(run), "run {run} sealed twice");
             }
             Action::Discard { run, .. } => {
@@ -514,21 +618,22 @@ fn run(
     panic!("not finished after {MAX_STEPS} steps");
 }
 
-fn config(
-    schema: Schema,
-    inputs: usize,
-    groups: usize,
-    io_records: usize,
-    fan_in: usize,
-) -> Config {
+/// A config whose spill writes and merge reads are `io` bytes more than one longest run record.
+/// Numeric keys make every record one length, so most `io` cut records at block ends. The key
+/// arena holds `groups` longest keys, or 4 MiB if less (every test's keys fit that easily), so
+/// groups run out first; the cap keeps string schemas, with 64 KiB longest keys, small.
+fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize) -> Config {
+    let max_key = schema.max_key_bytes();
+    let record = Config::min_io_bytes(&schema);
     Config {
-        schema,
         inputs,
         stream_bytes: MAX_FRAME + 100,
         groups,
-        io_records,
+        key_bytes: groups.saturating_mul(max_key).min(4 << 20).max(max_key),
+        io_bytes: record.saturating_add(io),
         fan_in,
         max_runs: 10_000,
+        schema,
     }
 }
 
@@ -537,13 +642,15 @@ fn config(
 #[test]
 fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
     let mut rng = Rng(42);
-    let streams: Vec<_> = (0..3).map(|_| input(&mut rng, 4, 150, 120)).collect();
+    let streams: Vec<_> = (0..3)
+        .map(|_| input(&mut rng, Keys::Numeric, 4, 150, 120))
+        .collect();
     let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     let cases = [
-        // (groups, io_records, fan_in, max_chunk, max_runs). A small run limit forces merges
+        // (groups, io, fan_in, max_chunk, max_runs). A small run limit forces merges
         // that make room while input is still arriving.
         (100_000, 64, 8, 100_000, 10_000),
         (100_000, 64, 8, 7, 10_000),
@@ -578,11 +685,179 @@ fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
 }
 
 #[test]
+fn string_keys_match_the_engine_through_spills_and_small_arenas() {
+    let mut rng = Rng(77);
+    let keys = Keys::Strings;
+    let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 4, 150, 400)).collect();
+    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let aggs = grouped_aggs();
+    let (expect, expect_passed) = oracle(&aggs, &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let max_key = keys.schema().max_key_bytes();
+    let cases = [
+        // (groups, key_bytes, io, fan_in, max_chunk, max_runs). The smallest arena holds one
+        // longest key, so the arena runs out long before the groups do.
+        (100_000, 4 << 20, 64, 8, 100_000, 10_000),
+        (100_000, max_key, 0, 2, 5_000, 10_000),
+        (100_000, max_key + 4_000, 1, 3, 300, 3),
+        (1, max_key, 7, 2, 5_000, 2),
+        (40, max_key, 5_003, 4, 64, 10_000),
+        (100_000, 2 * max_key, 3, 16, 100_000, 10_000),
+    ];
+    for (seed, &(groups, key_bytes, io, fan_in, chunk, max_runs)) in cases.iter().enumerate() {
+        let mut c = config(keys.schema(), 3, groups, io, fan_in);
+        (c.key_bytes, c.max_runs) = (key_bytes, max_runs);
+        let r = Reducer::new(c).unwrap();
+        let (out, stats) = run(r, bytes.clone(), seed as u64 + 11, chunk, NEVER).unwrap();
+        let (got, passed, frames) = read_output(&aggs, &out);
+        let case = format!("groups {groups} key_bytes {key_bytes} io {io} fan_in {fan_in}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed);
+        assert!(frames >= 1);
+        if key_bytes < 2 * max_key {
+            assert!(stats.writes > 0 && stats.reads > 0, "{case}: no spills");
+        }
+    }
+}
+
+#[test]
+fn string_output_fills_frames_by_bytes_in_the_final_merge() {
+    // Thousands of string groups spilled and merged: the output frames fill by their string
+    // bytes, long before they reach the most rows a frame can hold.
+    let mut rng = Rng(21);
+    let keys = Keys::Strings;
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, keys, 2, 3_000, 20_000))
+        .collect();
+    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let aggs = grouped_aggs();
+    let (expect, expect_passed) = oracle(&aggs, &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let r = Reducer::new(config(keys.schema(), 2, 2_000, 999, 4)).unwrap();
+    let (out, stats) = run(r, bytes, 4, 50_000, NEVER).unwrap();
+    let (got, passed, frames) = read_output(&aggs, &out);
+    assert_same(&got, &expect, "string output");
+    assert_eq!(passed, expect_passed);
+    assert!(stats.reads > 0, "expected the output to come from a merge");
+    // More frames than the rows alone need: string bytes fill them first.
+    let by_rows = got.len().div_ceil(pwcl::max_frame_rows(&keys.schema()));
+    assert!(frames > by_rows, "{frames} frames for {} groups", got.len());
+}
+
+#[test]
+fn a_corrupt_run_fails_the_reducer() {
+    let mut rng = Rng(5);
+    let keys = Keys::Strings;
+    let (bytes, _) = input(&mut rng, keys, 2, 100, 400);
+    let attempt = |tamper: Tamper| {
+        let mut c = config(keys.schema(), 1, 20, 0, 4);
+        c.key_bytes = keys.schema().max_key_bytes();
+        run_tampered(
+            Reducer::new(c).unwrap(),
+            vec![bytes.clone()],
+            3,
+            1_000,
+            NEVER,
+            tamper,
+        )
+    };
+    assert!(attempt(INTACT).is_ok());
+    // Run 0's first record, changed in place: the run keeps its length.
+    fn key_len(b: &mut [u8], len: fn(usize, usize) -> usize) {
+        let row = 8 * Keys::Strings.schema().row_words();
+        let len = len(b.len(), row) as u32;
+        b[..4].copy_from_slice(&len.to_le_bytes());
+    }
+    let cases: [(Tamper, &str); 3] = [
+        (
+            |run, b| {
+                if run == 0 {
+                    key_len(b, |_, _| u32::MAX as usize)
+                }
+            },
+            "a key longer than any",
+        ),
+        (
+            // Length, key, row and check: one byte more than the run holds.
+            |run, b| {
+                if run == 0 {
+                    key_len(b, |len, row| len + 1 - 8 - row)
+                }
+            },
+            "a record past the run's end",
+        ),
+        (
+            |run, b| {
+                if run == 0 {
+                    b[5] ^= 1;
+                }
+            },
+            "a changed bit that still parses",
+        ),
+    ];
+    for (tamper, case) in cases {
+        assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
+    }
+}
+
+#[test]
+fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
+    // The last record of run 0 changed: found only after earlier records of the run were taken
+    // from its block, or after refills.
+    let last: Tamper = |run, b| {
+        if run == 0 {
+            *b.last_mut().unwrap() ^= 1;
+        }
+    };
+    // Numeric records through blocks of under two records: the last one arrives after refills.
+    let mut rng = Rng(15);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
+    let c = config(Keys::Numeric.schema(), 1, 20, 100, 4);
+    let got = run_tampered(Reducer::new(c).unwrap(), vec![bytes], 3, 1_000, NEVER, last);
+    assert_eq!(got.err(), Some(Error::CorruptRun(0)), "after refills");
+    // A string-keyed run that fits one block: the last record follows others in it.
+    let (bytes, _) = input(&mut rng, Keys::Strings, 2, 100, 400);
+    let mut c = config(Keys::Strings.schema(), 1, 20, 0, 4);
+    c.key_bytes = Keys::Strings.schema().max_key_bytes();
+    let got = run_tampered(Reducer::new(c).unwrap(), vec![bytes], 3, 1_000, NEVER, last);
+    assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
+}
+
+#[test]
+fn a_key_longer_than_any_group_fails_the_reducer() {
+    let keys = Keys::Strings;
+    let schema = keys.schema();
+    let over = schema.max_key_bytes() - schema.key_layout().fixed() + 1;
+    let key = vec![
+        PartialKeyPart::Bytes(vec![b'k'; over]),
+        PartialKeyPart::Null,
+        PartialKeyPart::Null,
+    ];
+    let mut snap = snapshot(&mut Rng(3), keys, 1, 1);
+    snap.groups[0].key = key;
+    let payload =
+        &partial_state_payloads(&partial_snapshot_to_wcol(&snap).unwrap(), usize::MAX).unwrap()[0];
+    let mut frame = vec![0; MAX_FRAME];
+    let n = encode_frame(FRAME_PARTIAL, 0, payload, &mut frame).unwrap();
+    let e = encode_frame(FRAME_END, 0, &[], &mut frame[n..]).unwrap();
+    let r = Reducer::new(config(schema, 1, 10, 0, 2)).unwrap();
+    assert_eq!(
+        run(r, vec![frame[..n + e].to_vec()], 1, 1_000, NEVER).err(),
+        Some(Error::Decode {
+            stream: 0,
+            error: DecodeError::KeyTooLong
+        })
+    );
+}
+
+#[test]
 fn many_frames_split_by_the_engine_are_decoded() {
     // Large partials split into several frames, and wide value encodings (fixed, varint,
     // whole f64, constants and copies) are all chosen by the engine's encoder.
     let mut rng = Rng(7);
-    let streams: Vec<_> = (0..2).map(|_| input(&mut rng, 2, 3_000, 5_000)).collect();
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 2, 3_000, 5_000))
+        .collect();
     let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     assert!(payloads.len() > 4, "expected split partials");
     let aggs = grouped_aggs();
@@ -612,7 +887,7 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
         },
     ];
     let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
-    let schema = Schema::new(0, 0, specs).unwrap();
+    let schema = Schema::new(0, 0, 0, specs).unwrap();
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None), (0, None)])]);
@@ -626,7 +901,7 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
 #[test]
 fn failures_are_terminal_and_explicit() {
     let mut rng = Rng(9);
-    let (bytes, _) = input(&mut rng, 2, 50, 40);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 50, 40);
     let attempt = |bytes: Vec<u8>, groups, max_runs, fail| {
         let mut c = config(grouped_schema(), 1, groups, 4, 2);
         c.max_runs = max_runs;
@@ -694,7 +969,7 @@ fn an_overflowing_sum_fails_the_reducer() {
         column: 1,
         agg: Agg::SumInt,
     }];
-    let schema = Schema::new(0, 0, specs).unwrap();
+    let schema = Schema::new(0, 0, 0, specs).unwrap();
     let big = PartialStat {
         sum_i: i128::MAX,
         ..int_stat(1, 0)
@@ -755,13 +1030,44 @@ fn assert_same(got: &Summary, expect: &Summary, case: &str) {
 
 #[test]
 fn bytes_for_is_what_new_allocates() {
-    for (inputs, groups, io, fan_in) in [(0, 1, 1, 2), (3, 100, 64, 8), (8, 5_000, 7, 3)] {
-        let c = config(grouped_schema(), inputs, groups, io, fan_in);
-        let expect = Reducer::bytes_for(&c).unwrap();
-        let before = live_bytes();
-        let r = Reducer::new(c).unwrap();
-        assert_eq!(live_bytes() - before, expect as isize);
-        drop(r);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        for (inputs, groups, io, fan_in) in [(0, 1, 1, 2), (3, 100, 64, 8), (8, 5_000, 7, 3)] {
+            let c = config(keys.schema(), inputs, groups, io, fan_in);
+            let expect = Reducer::bytes_for(&c).unwrap();
+            let before = live_bytes();
+            let r = Reducer::new(c).unwrap();
+            assert_eq!(live_bytes() - before, expect as isize);
+            drop(r);
+        }
+    }
+}
+
+#[test]
+fn a_config_below_the_longest_key_or_record_is_invalid() {
+    let schema = Keys::Strings.schema();
+    let fits = config(schema.clone(), 1, 4, 0, 2);
+    assert!(Reducer::bytes_for(&fits).is_ok());
+    let cases = [
+        (
+            Config {
+                key_bytes: fits.key_bytes.min(schema.max_key_bytes()) - 1,
+                ..fits.clone()
+            },
+            "key_bytes is below the longest key",
+        ),
+        (
+            Config {
+                io_bytes: fits.io_bytes - 1,
+                ..fits.clone()
+            },
+            "io_bytes is below the longest run record",
+        ),
+    ];
+    for (c, why) in cases {
+        assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+        let before = allocs();
+        assert!(matches!(Reducer::new(c), Err(ConfigError::Invalid(_))));
+        assert_eq!(allocs(), before);
     }
 }
 

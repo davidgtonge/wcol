@@ -1,22 +1,31 @@
 //! PWCL v5, the payload of a WCS1 Partial frame: the subset the reducer supports, decoded into
-//! row-major canonical keys and aggregate rows, and encoded back.
+//! canonical keys and row-major aggregate rows, and encoded back.
 //!
-//! Supported: integer and float key parts with NULLs; COUNT(*), COUNT, SUM, AVG, MIN and MAX.
-//! Rejected as [`DecodeError::Unsupported`]: string keys, sketches (approx_count_distinct),
-//! LIMIT/OFFSET and ORDER BY count. COUNT DISTINCT cannot be described by a [`Schema`].
+//! Supported: integer, float and string key parts with NULLs; COUNT(*), COUNT, SUM, AVG, MIN and
+//! MAX. Rejected as [`DecodeError::Unsupported`]: sketches (approx_count_distinct), LIMIT/OFFSET
+//! and ORDER BY count. COUNT DISTINCT cannot be described by a [`Schema`].
 //!
 //! A partial stores every aggregate as 11 stat columns (count, flags, an i128 sum/min/max as
 //! low and high words, f64 sum/min/max bits). Finalisation reads `count` for COUNT kinds, and
 //! `flags & 1` (integer) plus the kind's own field otherwise, so those are all that is decoded
 //! and all that is encoded; the other stat columns are written as constant zero.
 //!
-//! The canonical key ([`Schema::key_words`]): no words for an ungrouped aggregate; otherwise a
-//! NULL mask word (bit `i` set when part `i` is NULL), then one word per part: the integer's
-//! bits, the float's canonical bits (`-0.0` as `0.0`, one NaN), or zero for a NULL part.
+//! A string key part's values follow the columns, in a trailer entry per part: its key index,
+//! `rows + 1` offsets, the bytes, and a NULL flag per row. Its key column holds placeholder
+//! zeros and the same NULL flags.
+//!
+//! Keys are decoded into, and encoded from, the canonical form of [`crate::key`].
+//! [`Schema::max_key_bytes`] bounds every key: [`open`] rejects a longer one, so every group the
+//! reducer holds fits a frame of its own.
+
+use core::ops::Range;
 
 use crate::agg::{self, Agg, State};
+use crate::bytes::{le_u32, le_u64};
+use crate::key::{self, Layout};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
-use crate::ConfigError;
+use crate::table::Batch;
+use crate::{filled, vec_with, ConfigError};
 
 const MAGIC: &[u8; 4] = b"PWCL";
 const VERSION: u8 = 5;
@@ -44,6 +53,7 @@ const INT_FLAGS: i64 = 1 | 4;
 pub struct Schema {
     key_parts: usize,
     float_keys: u32,
+    string_keys: u32,
     specs: Vec<AggSpec>,
     aggs: Vec<Agg>,
 }
@@ -62,18 +72,26 @@ pub enum DecodeError {
     Truncated,
     Magic,
     Version(u8),
-    /// The header, aggregates or columns differ from the job's schema, or a column repeats.
+    /// The header, aggregates, columns or string entries differ from the job's schema, or a
+    /// column repeats.
     Schema,
     /// A feature outside the supported subset, including unknown header flags.
     Unsupported,
     Encoding(u8),
-    /// More rows than the workspace holds, or a column with the wrong number of values.
+    /// More rows or key bytes than the workspace holds, or a column with the wrong number of
+    /// values.
     Rows,
     Trailing,
     /// A stat's integer flag disagrees with its aggregate's type.
     Type,
     /// A stat's count is negative.
     Count,
+    /// A string entry's offsets do not run from 0 to its length without decreasing, its NULL
+    /// flags are not 0 or 1, disagree with its key column's or mark a non-empty value, or its
+    /// key column holds a value other than the placeholder 0.
+    StringKey,
+    /// A key longer than [`Schema::max_key_bytes`].
+    KeyTooLong,
 }
 
 /// A frame [`open`] has validated.
@@ -83,14 +101,45 @@ pub struct Header {
     pub passed_rows: u64,
 }
 
+/// Where decoding is in an [`open`]ed frame: each column's place, a [`Slot`] per decoded
+/// value, and each string entry's place. [`Cursor::new`] sizes it for a schema; [`open`] resets
+/// it for each frame, and [`decode_rows`] advances it.
+#[derive(Debug)]
+pub struct Cursor {
+    /// Capacity [`Schema::columns`]; it never grows.
+    columns: Vec<Column>,
+    slots: Box<[Slot]>,
+    strings: Box<[Strings]>,
+}
+
+impl Cursor {
+    pub fn new(schema: &Schema) -> Result<Self, ConfigError> {
+        Ok(Self {
+            columns: vec_with(schema.columns())?,
+            slots: filled(schema.slots(), Slot::default())?,
+            strings: filled(schema.string_parts(), Strings::default())?,
+        })
+    }
+
+    /// Bytes [`Cursor::new`] allocates. A schema whose row fits a frame has few enough columns
+    /// that this cannot overflow.
+    pub fn bytes_for(schema: &Schema) -> usize {
+        use core::mem::size_of;
+        schema.columns() * size_of::<Column>()
+            + schema.slots() * size_of::<Slot>()
+            + schema.string_parts() * size_of::<Strings>()
+    }
+}
+
 /// Where one decoded value is read from, and how far: one slot per key part, then four per
 /// aggregate (count, flags, the value's low word, its high word). Slots that share a source
-/// column (a copy, or an unused high word) read it independently.
+/// column (a copy, or an unused high word) read it independently. A string part's slot gives
+/// only its NULL flags, which are read by row.
 ///
 /// [`open`] places every slot at row 0; [`decode_rows`] advances them. Their positions are a
 /// cache of decoding progress, derivable by decoding from row 0 again.
 #[derive(Clone, Copy, Debug)]
-pub struct Slot {
+struct Slot {
     encoding: Encoding,
     at: usize,
     nulls: Nulls,
@@ -106,9 +155,17 @@ impl Default for Slot {
     }
 }
 
+/// Where a string part's trailer entry is in an [`open`]ed payload: its `rows + 1` offsets and
+/// its bytes. Values are read by row, so these never move.
+#[derive(Clone, Copy, Debug, Default)]
+struct Strings {
+    offsets: usize,
+    bytes: usize,
+}
+
 /// A column's place in the payload, found by one pass over the column directory.
 #[derive(Clone, Copy, Debug)]
-pub struct Column {
+struct Column {
     id: u32,
     values: Source,
     nulls: Nulls,
@@ -141,9 +198,11 @@ impl Schema {
     pub fn new(
         key_parts: usize,
         float_keys: u32,
+        string_keys: u32,
         specs: Vec<AggSpec>,
     ) -> Result<Self, ConfigError> {
-        if key_parts > 32 || (key_parts < 32 && float_keys >> key_parts != 0) {
+        let within = |mask: u32| key_parts == 32 || mask >> key_parts == 0;
+        if key_parts > 32 || !within(float_keys | string_keys) || float_keys & string_keys != 0 {
             return Err(ConfigError::Invalid("key parts"));
         }
         if key_parts == 0 && specs.is_empty() {
@@ -166,10 +225,11 @@ impl Schema {
         let schema = Self {
             key_parts,
             float_keys,
+            string_keys,
             specs,
             aggs,
         };
-        if frame_rows(&schema) == 0 {
+        if frame_bytes(&schema, 1, 0) > MAX_PAYLOAD {
             return Err(ConfigError::Invalid("one row does not fit a frame"));
         }
         Ok(schema)
@@ -183,12 +243,23 @@ impl Schema {
         self.key_parts > 0
     }
 
-    pub fn key_words(&self) -> usize {
-        if self.key_parts == 0 {
-            0
-        } else {
-            1 + self.key_parts
+    /// Where this schema's key parts lie in its canonical keys.
+    pub fn key_layout(&self) -> Layout {
+        let strings = self.string_parts();
+        Layout::new(self.key_parts - strings, strings)
+    }
+
+    /// The longest key: one whose group alone fills a frame in the worst case.
+    pub fn max_key_bytes(&self) -> usize {
+        let fixed = self.key_layout().fixed();
+        match self.string_keys {
+            0 => fixed,
+            _ => fixed + MAX_PAYLOAD - frame_bytes(self, 1, 0),
         }
+    }
+
+    pub fn string_parts(&self) -> usize {
+        self.string_keys.count_ones() as usize
     }
 
     pub fn row_words(&self) -> usize {
@@ -204,17 +275,42 @@ impl Schema {
     pub fn slots(&self) -> usize {
         self.key_parts + 4 * self.specs.len()
     }
+
+    fn is_string(&self, part: usize) -> bool {
+        (self.string_keys >> part) & 1 == 1
+    }
+
+    fn is_float(&self, part: usize) -> bool {
+        (self.float_keys >> part) & 1 == 1
+    }
+
+    /// The integer and float parts, in key order.
+    fn numeric_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.key_parts).filter(|&p| !self.is_string(p))
+    }
+
+    /// The string parts, in key order.
+    fn string_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.key_parts).filter(|&p| self.is_string(p))
+    }
 }
 
-/// Validate `payload` whole and place `slots` (length [`Schema::slots`]) at its first row.
-/// `columns` is workspace whose capacity is [`Schema::columns`]; it never grows.
-pub fn open(
-    payload: &[u8],
-    schema: &Schema,
-    columns: &mut Vec<Column>,
-    slots: &mut [Slot],
-) -> Result<Header, DecodeError> {
+/// Validate `payload` whole and place `cursor` at its first row.
+pub fn open(payload: &[u8], schema: &Schema, cursor: &mut Cursor) -> Result<Header, DecodeError> {
     let mut r = Reader { b: payload, at: 0 };
+    let header = read_header(&mut r, schema)?;
+    read_directory(&mut r, header.rows, &mut cursor.columns)?;
+    let values = read_trailer(&mut r, schema, header.rows, cursor)?;
+    if r.at != payload.len() {
+        return Err(DecodeError::Trailing);
+    }
+    place_slots(schema, &cursor.columns, &mut cursor.slots)?;
+    check_key_lengths(payload, schema, &cursor.strings, header.rows, values)?;
+    Ok(header)
+}
+
+/// The header, up to the column directory: it must describe `schema`'s frames.
+fn read_header(r: &mut Reader, schema: &Schema) -> Result<Header, DecodeError> {
     if r.bytes(4)? != MAGIC {
         return Err(DecodeError::Magic);
     }
@@ -230,13 +326,9 @@ pub fn open(
         return Err(DecodeError::Unsupported);
     }
     let key_parts = usize::from(r.u8()?);
-    let (float_keys, string_keys) = (r.u32()?, r.u32()?);
-    if string_keys != 0 {
-        return Err(DecodeError::Unsupported);
-    }
     if (flags & 1 != 0) != schema.grouped()
         || key_parts != schema.key_parts
-        || float_keys != schema.float_keys
+        || (r.u32()?, r.u32()?) != (schema.float_keys, schema.string_keys)
         || r.u32()? as usize != schema.specs.len()
     {
         return Err(DecodeError::Schema);
@@ -248,27 +340,76 @@ pub fn open(
     }
     let passed_rows = r.u64()?;
     // As the existing engine does: no valid partial has more rows than payload bytes.
-    let n = r.u32()? as usize;
-    if n > payload.len() {
+    let rows = r.u32()? as usize;
+    if rows > r.b.len() {
         return Err(DecodeError::Rows);
     }
+    Ok(Header { rows, passed_rows })
+}
+
+/// The column directory, into `columns`, whose capacity is the schema's column count.
+fn read_directory(
+    r: &mut Reader,
+    rows: usize,
+    columns: &mut Vec<Column>,
+) -> Result<(), DecodeError> {
     columns.clear();
     for _ in 0..r.u32()? {
         if columns.len() == columns.capacity() {
             return Err(DecodeError::Schema);
         }
-        let column = read_column(&mut r, columns.len(), n)?;
+        let column = read_column(r, columns.len(), rows)?;
         if columns.iter().any(|c| c.id == column.id) {
             return Err(DecodeError::Schema);
         }
         columns.push(column);
     }
-    if r.u32()? != 0 || r.u32()? != 0 {
+    Ok(())
+}
+
+/// The trailer: no sketches, then an entry per string part, placed in `cursor.strings`.
+/// Returns the bytes of every string value in the frame.
+fn read_trailer(
+    r: &mut Reader,
+    schema: &Schema,
+    rows: usize,
+    cursor: &mut Cursor,
+) -> Result<usize, DecodeError> {
+    if r.u32()? != 0 {
         return Err(DecodeError::Unsupported);
     }
-    if r.at != payload.len() {
-        return Err(DecodeError::Trailing);
+    let entries = r.u32()? as usize;
+    // The engine leaves out string entries when a partial has no rows.
+    if entries != schema.string_parts() && (rows, entries) != (0, 0) {
+        return Err(DecodeError::Schema);
     }
+    let mut values = 0;
+    let parts = cursor.strings.iter_mut().zip(schema.string_indices());
+    for (s, part) in parts.take(entries) {
+        if usize::from(r.u8()?) != part {
+            return Err(DecodeError::Schema);
+        }
+        let offsets = r.at;
+        let offsets_len = rows.checked_add(1).and_then(|n| n.checked_mul(4));
+        r.bytes(offsets_len.ok_or(DecodeError::Rows)?)?;
+        let len = r.u32()? as usize;
+        let bytes = r.at;
+        r.bytes(len)?;
+        values += len;
+        if r.u32()? as usize != rows {
+            return Err(DecodeError::Rows);
+        }
+        let flags = r.bytes(rows)?;
+        *s = Strings { offsets, bytes };
+        let column = slot(&cursor.columns, KEY_COLUMN + part as u32)?;
+        check_strings(r.b, *s, len, flags, column)?;
+    }
+    Ok(values)
+}
+
+/// A slot for each key part, then four for each aggregate: count, flags, and the value's two
+/// words (or the count again where it has fewer).
+fn place_slots(schema: &Schema, columns: &[Column], slots: &mut [Slot]) -> Result<(), DecodeError> {
     for (part, s) in slots[..schema.key_parts].iter_mut().enumerate() {
         *s = slot(columns, KEY_COLUMN + part as u32)?;
     }
@@ -279,51 +420,125 @@ pub fn open(
             slots[schema.key_parts + 4 * index + j] = slot(columns, stat_id(index, field))?;
         }
     }
-    Ok(Header {
-        rows: n,
-        passed_rows,
-    })
+    Ok(())
 }
 
-/// Decode the next `n` rows of an [`open`]ed `payload`, starting at row `first`, into `keys` and
-/// `rows` (row-major), and advance `slots` past them.
+/// Every row's key is within [`Schema::max_key_bytes`]. No key's values exceed the frame's, so
+/// only a frame holding more `values` bytes than one key may needs each row checked.
+fn check_key_lengths(
+    payload: &[u8],
+    schema: &Schema,
+    strings: &[Strings],
+    rows: usize,
+    values: usize,
+) -> Result<(), DecodeError> {
+    let max = schema.max_key_bytes();
+    let too_long = |row| key_len(payload, schema, strings, row) > max;
+    if values > max - schema.key_layout().fixed() && (0..rows).any(too_long) {
+        return Err(DecodeError::KeyTooLong);
+    }
+    Ok(())
+}
+
+/// Decode `rows` of an [`open`]ed `payload`, the next ones `cursor` is at: their keys into
+/// `keys`, with `rows.len() + 1` offsets from 0 in `key_offsets`, and their states into `out`
+/// (row-major). `cursor` advances past them.
 ///
-/// A stat's count and type are checked here, row by row, so a bad cell can fail a frame after
-/// earlier slices of it were applied. Decode errors are terminal for the reducer.
+/// Every key is sized from the string offsets and placed before the cursor moves, so keys that
+/// do not fit `keys` fail with `Rows` having decoded nothing. A stat's count and type are
+/// checked row by row, so a bad cell can fail a frame after earlier slices of it were applied.
+/// Decode errors are terminal for the reducer.
 pub fn decode_rows(
     payload: &[u8],
     schema: &Schema,
-    slots: &mut [Slot],
-    first: usize,
-    n: usize,
-    keys: &mut [u64],
-    rows: &mut [u64],
+    cursor: &mut Cursor,
+    rows: Range<usize>,
+    key_offsets: &mut [u32],
+    keys: &mut [u8],
+    out: &mut [u64],
 ) -> Result<(), DecodeError> {
-    let (kw, rw) = (schema.key_words(), schema.row_words());
-    let (keys, rows) = (&mut keys[..n * kw], &mut rows[..n * rw]);
-    // An ungrouped schema has no key words at all.
-    if kw > 0 {
-        for key in keys.chunks_exact_mut(kw) {
-            key[0] = 0;
+    let (first, n) = (rows.start, rows.len());
+    place_keys(payload, schema, cursor, rows, key_offsets, keys)?;
+    decode_numeric_parts(payload, schema, cursor, first, &key_offsets[..n], keys)?;
+    decode_stats(
+        payload,
+        schema,
+        &mut cursor.slots[schema.key_parts..],
+        n,
+        out,
+    )
+}
+
+/// Each row's key, sized from the string offsets, with its NULL mask and string values; the
+/// numeric parts are left for [`decode_numeric_parts`]. Reads by row, so no slot moves.
+fn place_keys(
+    payload: &[u8],
+    schema: &Schema,
+    cursor: &Cursor,
+    rows: Range<usize>,
+    key_offsets: &mut [u32],
+    keys: &mut [u8],
+) -> Result<(), DecodeError> {
+    let (k, layout) = (schema.key_parts, schema.key_layout());
+    key_offsets[0] = 0;
+    let mut end = 0;
+    for (i, row) in rows.enumerate() {
+        let start = end;
+        end += key_len(payload, schema, &cursor.strings, row);
+        let key = keys.get_mut(start..end).ok_or(DecodeError::Rows)?;
+        key_offsets[i + 1] = u32::try_from(end).map_err(|_| DecodeError::Rows)?;
+        if k == 0 {
+            continue;
         }
+        let nulls = (0..k).filter(|&part| !present(payload, cursor.slots[part].nulls, row));
+        key::put_mask(key, nulls.fold(0u32, |mask, part| mask | 1 << part));
+        let values = cursor.strings.iter().map(|&s| {
+            let span = span(payload, s, row);
+            &payload[s.bytes + span.start..s.bytes + span.end]
+        });
+        layout.put_strings(key, values);
     }
-    for (part, slot) in slots[..schema.key_parts].iter_mut().enumerate() {
-        let float = (schema.float_keys >> part) & 1 == 1;
-        for (i, key) in keys.chunks_exact_mut(kw).enumerate() {
+    Ok(())
+}
+
+/// Each numeric part's words, a column at a time, into the keys starting at `key_offsets`;
+/// `first` is the first row's index in the frame.
+fn decode_numeric_parts(
+    payload: &[u8],
+    schema: &Schema,
+    cursor: &mut Cursor,
+    first: usize,
+    key_offsets: &[u32],
+    keys: &mut [u8],
+) -> Result<(), DecodeError> {
+    let layout = schema.key_layout();
+    for (q, part) in schema.numeric_indices().enumerate() {
+        let float = schema.is_float(part);
+        let slot = &mut cursor.slots[part];
+        for (i, &start) in key_offsets.iter().enumerate() {
             let value = cell(payload, slot)?;
-            key[1 + part] = match (present(payload, slot.nulls, first + i), float) {
-                (false, _) => {
-                    key[0] |= 1 << part;
-                    0
-                }
+            let word = match (present(payload, slot.nulls, first + i), float) {
+                (false, _) => 0,
                 (true, true) => agg::canonical(f64::from_bits(value as u64)).to_bits(),
                 (true, false) => value as u64,
             };
+            layout.put_numeric(&mut keys[start as usize..], q, word);
         }
     }
-    let stats = slots[schema.key_parts..].chunks_exact_mut(4);
-    for ((g, span), s) in agg::spans(&schema.aggs).zip(stats) {
-        for row in rows.chunks_exact_mut(rw) {
+    Ok(())
+}
+
+/// `n` rows of states, an aggregate at a time, through its four `slots`.
+fn decode_stats(
+    payload: &[u8],
+    schema: &Schema,
+    slots: &mut [Slot],
+    n: usize,
+    out: &mut [u64],
+) -> Result<(), DecodeError> {
+    let rw = schema.row_words();
+    for ((g, span), s) in agg::spans(&schema.aggs).zip(slots.chunks_exact_mut(4)) {
+        for row in out[..n * rw].chunks_exact_mut(rw) {
             let count = cell(payload, &mut s[0])?;
             let int = cell(payload, &mut s[1])? & 1 != 0;
             let (lo, hi) = (cell(payload, &mut s[2])?, cell(payload, &mut s[3])?);
@@ -335,96 +550,272 @@ pub fn decode_rows(
     Ok(())
 }
 
-/// Rows a frame can hold: the most whose encoding fits [`MAX_PAYLOAD`] in the worst case.
-/// That is fixed words for keys, counts and values, but one-byte varints for flags, which are
-/// only ever zero or [`INT_FLAGS`]. An unused stat field is a zero constant the first time and
-/// a copy of it after.
-pub fn frame_rows(schema: &Schema) -> usize {
-    let (k, a) = (schema.key_parts, schema.specs.len());
-    // Counts and values; flags are counted apart.
-    let wide: usize = schema.aggs.iter().map(|&g| 1 + value_fields(g).len()).sum();
-    let unused = STAT_FIELDS * a - wide - a;
-    let header = 39 + 5 * a + 4 + 8;
-    let fixed = header + 6 * k + 7 * wide + 11 * a + 15 + 11 * unused;
-    let per_row = 9 * k + 8 * wide + a;
-    MAX_PAYLOAD.saturating_sub(fixed) / per_row
+/// The canonical key length of `row`.
+fn key_len(payload: &[u8], schema: &Schema, strings: &[Strings], row: usize) -> usize {
+    let values: usize = strings.iter().map(|&s| span(payload, s, row).len()).sum();
+    schema.key_layout().fixed() + values
 }
 
-/// Encode `n` groups as a WCS1 Partial frame at the start of `out`, returning its length.
-/// `n` is at most [`frame_rows`], `out` holds a frame of that many rows, and `cells` holds
-/// [`cell_columns`] columns of that many cells. Each column takes its smallest encoding (see
-/// [`put_values`]); none is larger than [`frame_rows`] assumes.
+/// Where `row`'s value lies in a string entry's bytes.
+fn span(payload: &[u8], s: Strings, row: usize) -> Range<usize> {
+    offset(payload, s, row)..offset(payload, s, row + 1)
+}
+
+fn offset(payload: &[u8], s: Strings, row: usize) -> usize {
+    le_u32(payload, s.offsets + 4 * row) as usize
+}
+
+/// A string entry's offsets run from 0 to `len` without decreasing; each NULL flag is 0 or 1,
+/// agrees with the key column's, and marks an empty value when 0; and the key column holds only
+/// placeholder zeros. The engine writes them so, and guessing which of two disagreeing flags is
+/// right would be a silent fallback.
+fn check_strings(
+    payload: &[u8],
+    s: Strings,
+    len: usize,
+    flags: &[u8],
+    mut column: Slot,
+) -> Result<(), DecodeError> {
+    if offset(payload, s, 0) != 0 || offset(payload, s, flags.len()) != len {
+        return Err(DecodeError::StringKey);
+    }
+    for (row, &flag) in flags.iter().enumerate() {
+        let span = span(payload, s, row);
+        let ok = span.start <= span.end
+            && cell(payload, &mut column)? == 0
+            && match (flag, present(payload, column.nulls, row)) {
+                (1, true) => true,
+                (0, false) => span.is_empty(),
+                _ => false,
+            };
+        if !ok {
+            return Err(DecodeError::StringKey);
+        }
+    }
+    Ok(())
+}
+
+/// The worst-case payload size of `rows` groups whose string values hold `string_bytes` bytes
+/// in all, from [`frame_cost`].
+fn frame_bytes(schema: &Schema, rows: usize, string_bytes: usize) -> usize {
+    let cost = frame_cost(schema);
+    cost.per_row
+        .saturating_mul(rows)
+        .saturating_add(cost.once)
+        .saturating_add(string_bytes)
+}
+
+/// What part of a frame costs in the worst case: bytes once, and bytes per row.
+struct Cost {
+    once: usize,
+    per_row: usize,
+}
+
+/// The header: magic (4), version and flags (2), limit and offset (8), key parts (1), float and
+/// string masks (8), aggregate count (4), passed rows (8), rows (4), column count (4), and the
+/// trailer's sketch and string-entry counts (8); then each aggregate's kind and column (5).
+const HEADER: usize = 4 + 2 + 8 + 1 + 8 + 4 + 8 + 4 + 4 + 8;
+const AGG_SPEC: usize = 1 + 4;
+/// A numeric key column: id, fixed-words tag and NULL tag; then a word and a NULL flag a row.
+const NUMERIC_KEY: Cost = Cost {
+    once: 4 + 1 + 1,
+    per_row: 8 + 1,
+};
+/// A string part: its key column's id, zero constant and NULL tag, and its trailer entry's
+/// index, first offset, value length and flag count; then a NULL flag in each, and an offset,
+/// a row (the values themselves are counted apart).
+const STRING_KEY: Cost = Cost {
+    once: (4 + 1 + 8 + 1) + (1 + 4 + 4 + 4),
+    per_row: 1 + 1 + 4,
+};
+/// A count or value stat column: id, fixed-words tag and a constant NULL flag; then a word a row.
+const WIDE_STAT: Cost = Cost {
+    once: 4 + 1 + 2,
+    per_row: 8,
+};
+/// A count or integer aggregate's flags column, only ever zero (when empty) or [`INT_FLAGS`]:
+/// id, varint tag and length, and a constant NULL flag; then a one-byte varint a row. A float
+/// aggregate's flags are always zero, so its flags column is one of the zero columns below.
+const FLAGS_STAT: Cost = Cost {
+    once: 4 + 1 + 4 + 2,
+    per_row: 1,
+};
+/// Columns known to be zero (unused stat fields, and float aggregates' flags): the first a zero
+/// constant (id, tag, word, NULL flag), the rest copies of it (id, tag, column index, NULL flag).
+const FIRST_ZERO: usize = 4 + 1 + 8 + 2;
+const ZERO_COPY: usize = 4 + 1 + 4 + 2;
+
+/// A frame's worst-case size, as bytes once and bytes per row, besides the string values.
+fn frame_cost(schema: &Schema) -> Cost {
+    let (a, s) = (schema.specs.len(), schema.string_parts());
+    // Counts and values; flags are counted apart.
+    let wide: usize = schema.aggs.iter().map(|&g| 1 + value_fields(g).len()).sum();
+    let floats = schema
+        .aggs
+        .iter()
+        .filter(|g| matches!(g, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat))
+        .count();
+    let zeros = match STAT_FIELDS * a - wide - a + floats {
+        0 => 0,
+        z => FIRST_ZERO + ZERO_COPY * (z - 1),
+    };
+    let columns = [
+        (schema.key_parts - s, NUMERIC_KEY),
+        (s, STRING_KEY),
+        (wide, WIDE_STAT),
+        (a - floats, FLAGS_STAT),
+    ];
+    Cost {
+        once: HEADER
+            + AGG_SPEC * a
+            + zeros
+            + columns.iter().map(|(n, c)| n * c.once).sum::<usize>(),
+        per_row: columns.iter().map(|(n, c)| n * c.per_row).sum(),
+    }
+}
+
+/// The most groups a frame holds: as many as fit when every string value is empty. Workspace
+/// for a frame's rows and cells is sized by this.
+pub fn max_frame_rows(schema: &Schema) -> usize {
+    let cost = frame_cost(schema);
+    (MAX_PAYLOAD - cost.once) / cost.per_row
+}
+
+/// How many leading groups of `batch` one frame holds in the worst case. At least one unless
+/// `batch` is empty, as every key is within [`Schema::max_key_bytes`].
+pub fn frame_rows(schema: &Schema, batch: Batch) -> usize {
+    let mut key_bytes = 0;
+    for i in 0..batch.len() {
+        key_bytes += batch.key(i).len();
+        if !fits_frame(schema, i + 1, key_bytes) {
+            return i;
+        }
+    }
+    batch.len()
+}
+
+/// Whether `rows` groups whose keys hold `key_bytes` bytes in all fit one frame in the worst
+/// case.
+pub fn fits_frame(schema: &Schema, rows: usize, key_bytes: usize) -> bool {
+    let string_bytes = key_bytes - rows * schema.key_layout().fixed();
+    frame_bytes(schema, rows, string_bytes) <= MAX_PAYLOAD
+}
+
+/// Encode the groups of `batch` as a WCS1 Partial frame at the start of `out`, returning its
+/// length. Every group fits ([`frame_rows`]), `out` holds a frame, and `cells` holds
+/// [`cell_columns`] columns of [`max_frame_rows`] cells. Each column takes its smallest
+/// encoding (see [`put_values`]); none is larger than [`frame_cost`] assumes.
 pub fn encode(
     out: &mut [u8],
     cells: &mut [i64],
     schema: &Schema,
     passed_rows: u64,
-    keys: &[u64],
-    rows: &[u64],
-    n: usize,
+    batch: Batch,
 ) -> usize {
-    debug_assert!(n <= frame_rows(schema));
-    let (kw, rw, k) = (schema.key_words(), schema.row_words(), schema.key_parts);
+    let n = batch.len();
+    debug_assert_eq!(frame_rows(schema, batch), n);
     // The groups transposed into columns of `n` cells, keys first, then each used stat field:
     // every state is read once, and choosing and writing an encoding scan plain slices.
     let cells = &mut cells[..cell_columns(schema) * n];
-    let (key_cells, stat_cells) = cells.split_at_mut(k * n);
-    // An ungrouped schema has no key words at all.
-    if k > 0 {
-        for (i, key) in keys.chunks_exact(kw).take(n).enumerate() {
-            for part in 0..k {
-                key_cells[part * n + i] = key[1 + part] as i64;
-            }
-        }
-    }
-    for i in 0..n {
-        let row = &rows[i * rw..][..rw];
-        let mut column = 0;
-        for (g, span) in agg::spans(&schema.aggs) {
-            let state = agg::read(g, &row[span]);
-            for field in used_fields(g) {
-                stat_cells[column * n + i] = stat_cell(state, g, field);
-                column += 1;
-            }
-        }
-    }
+    let (key_cells, stat_cells) = cells.split_at_mut(schema.key_parts * n);
+    transpose_keys(schema, batch, key_cells);
+    transpose_stats(schema, batch, stat_cells);
     let mut w = Writer {
         b: &mut out[HEADER_BYTES..],
         at: 0,
     };
+    put_header(&mut w, schema, passed_rows, n);
+    put_key_columns(&mut w, schema, batch, key_cells);
+    put_stat_columns(&mut w, schema, n, stat_cells);
+    put_trailer(&mut w, schema, batch);
+    let len = w.at;
+    // No column is larger than `frame_cost` assumes. An empty frame's constant NULL flags may
+    // take a byte more than its estimate, but never more than a row's.
+    debug_assert!(len <= frame_bytes(schema, n.max(1), string_bytes(schema, batch)));
+    write_header(out, FrameKind::Partial, len);
+    HEADER_BYTES + len
+}
+
+/// The bytes of `batch`'s string values.
+fn string_bytes(schema: &Schema, batch: Batch) -> usize {
+    let key_bytes: usize = (0..batch.len()).map(|i| batch.key(i).len()).sum();
+    key_bytes - batch.len() * schema.key_layout().fixed()
+}
+
+/// Each key part's cells: numeric parts' words, and placeholder zeros for string parts.
+fn transpose_keys(schema: &Schema, batch: Batch, cells: &mut [i64]) {
+    let (n, layout) = (batch.len(), schema.key_layout());
+    for part in schema.string_indices() {
+        cells[part * n..][..n].fill(0);
+    }
+    for (q, part) in schema.numeric_indices().enumerate() {
+        for (i, cell) in cells[part * n..][..n].iter_mut().enumerate() {
+            *cell = layout.numeric(batch.key(i), q) as i64;
+        }
+    }
+}
+
+/// Each used stat field's cells, in directory order.
+fn transpose_stats(schema: &Schema, batch: Batch, cells: &mut [i64]) {
+    let (n, rw) = (batch.len(), schema.row_words());
+    for i in 0..n {
+        let row = &batch.rows[i * rw..][..rw];
+        let mut column = 0;
+        for (g, span) in agg::spans(&schema.aggs) {
+            let state = agg::read(g, &row[span]);
+            for field in used_fields(g) {
+                cells[column * n + i] = stat_cell(state, g, field);
+                column += 1;
+            }
+        }
+    }
+}
+
+/// The header, up to the column directory, for `rows` groups.
+fn put_header(w: &mut Writer, schema: &Schema, passed_rows: u64, rows: usize) {
     w.put(MAGIC);
     w.put(&[VERSION, u8::from(schema.grouped())]);
     w.put(&u32::MAX.to_le_bytes());
     w.put(&0u32.to_le_bytes());
-    w.put(&[k as u8]);
+    w.put(&[schema.key_parts as u8]);
     w.put(&schema.float_keys.to_le_bytes());
-    w.put(&0u32.to_le_bytes());
+    w.put(&schema.string_keys.to_le_bytes());
     w.put(&(schema.specs.len() as u32).to_le_bytes());
     for spec in &schema.specs {
         w.put(&[spec.kind]);
         w.put(&spec.column.to_le_bytes());
     }
     w.put(&passed_rows.to_le_bytes());
-    w.put(&(n as u32).to_le_bytes());
+    w.put(&(rows as u32).to_le_bytes());
     w.put(&(schema.columns() as u32).to_le_bytes());
-    for part in 0..k {
-        let float = (schema.float_keys >> part) & 1 == 1;
+}
+
+/// A key column per part: its cells, then its NULL flags from the keys' masks.
+fn put_key_columns(w: &mut Writer, schema: &Schema, batch: Batch, cells: &[i64]) {
+    let n = batch.len();
+    for part in 0..schema.key_parts {
         w.put(&(KEY_COLUMN + part as u32).to_le_bytes());
-        put_values(&mut w, float, None, &key_cells[part * n..][..n]);
-        let present = |i: usize| (keys[i * kw] >> part) & 1 == 0;
-        match (0..n).filter(|&i| present(i)).count() {
+        put_values(w, schema.is_float(part), None, &cells[part * n..][..n]);
+        match (0..n).filter(|&i| present_in(batch.key(i), part)).count() {
             all if all == n => w.put(&[NULLS_CONSTANT, 1]),
             0 => w.put(&[NULLS_CONSTANT, 0]),
             _ => {
                 w.put(&[NULLS_RAW]);
                 for i in 0..n {
-                    w.put(&[u8::from(present(i))]);
+                    w.put(&[u8::from(present_in(batch.key(i), part))]);
                 }
             }
         }
     }
-    let used = |j: usize| &stat_cells[j * n..][..n];
-    let directory = |index: usize, field: usize| (k + index * STAT_FIELDS + field) as u32;
+}
+
+/// Every aggregate's 11 stat columns: used fields from their `cells` of `n` rows, each copying
+/// an earlier column with the same values where it can; unused fields as one zero constant and
+/// copies of it.
+fn put_stat_columns(w: &mut Writer, schema: &Schema, n: usize, cells: &[i64]) {
+    let used = |j: usize| &cells[j * n..][..n];
+    let directory =
+        |index: usize, field: usize| (schema.key_parts + index * STAT_FIELDS + field) as u32;
     let (mut column, mut zeros) = (0, None);
     for (index, &g) in schema.aggs.iter().enumerate() {
         for field in 0..STAT_FIELDS {
@@ -440,13 +831,16 @@ pub fn encode(
                     .find(|&(j, _)| used(j) == values)
                     .map(|(_, (j_index, j_field))| directory(j_index, j_field))
                     .or_else(|| zeros.filter(|_| values.iter().all(|&v| v == 0)));
-                put_values(&mut w, FLOAT_FIELDS.contains(&field), copy, values);
+                put_values(w, FLOAT_FIELDS.contains(&field), copy, values);
+                // An all-zero column, however written, is the one later zero columns copy.
+                if zeros.is_none() && values.iter().all(|&v| v == 0) {
+                    zeros = Some(directory(index, field));
+                }
                 column += 1;
             } else if let Some(zeros) = zeros {
                 w.put(&[SAME_AS]);
                 w.put(&u32::to_le_bytes(zeros));
             } else {
-                // Every unused field is zero: a zero constant once, then copies of it.
                 w.put(&[CONSTANT]);
                 w.put(&0i64.to_le_bytes());
                 zeros = Some(directory(index, field));
@@ -454,11 +848,38 @@ pub fn encode(
             w.put(&[NULLS_CONSTANT, 1]);
         }
     }
+}
+
+/// The trailer: no sketches, then an entry per string part: its index, offsets, values and
+/// NULL flags.
+fn put_trailer(w: &mut Writer, schema: &Schema, batch: Batch) {
+    let (n, layout) = (batch.len(), schema.key_layout());
     w.put(&0u32.to_le_bytes());
-    w.put(&0u32.to_le_bytes());
-    let len = w.at;
-    write_header(out, FrameKind::Partial, len);
-    HEADER_BYTES + len
+    w.put(&(schema.string_parts() as u32).to_le_bytes());
+    for (j, part) in schema.string_indices().enumerate() {
+        let value = |i: usize| layout.string(batch.key(i), j);
+        w.put(&[part as u8]);
+        let mut end = 0u32;
+        w.put(&end.to_le_bytes());
+        for i in 0..n {
+            // A frame's values are within its payload, so their total fits a `u32`.
+            end += value(i).len() as u32;
+            w.put(&end.to_le_bytes());
+        }
+        w.put(&end.to_le_bytes());
+        for i in 0..n {
+            w.put(value(i));
+        }
+        w.put(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            w.put(&[u8::from(present_in(batch.key(i), part))]);
+        }
+    }
+}
+
+/// Whether `key`'s part `part` is present (not NULL).
+fn present_in(key: &[u8], part: usize) -> bool {
+    (key::mask(key) >> part) & 1 == 0
 }
 
 /// Columns of cells [`encode`] needs per row: each key part and each used stat field.
@@ -616,7 +1037,7 @@ fn cell(payload: &[u8], slot: &mut Slot) -> Result<i64, DecodeError> {
             let at = slot.at;
             let bytes = payload.get(at..at + 8).ok_or(DecodeError::Truncated)?;
             slot.at += 8;
-            word(bytes) as i64
+            le_u64(bytes, 0) as i64
         }
     })
 }
@@ -645,12 +1066,6 @@ fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-fn word(b: &[u8]) -> u64 {
-    let mut le = [0; 8];
-    le.copy_from_slice(b);
-    u64::from_le_bytes(le)
-}
-
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -669,12 +1084,11 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, DecodeError> {
-        let b = self.bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(le_u32(self.bytes(4)?, 0))
     }
 
     fn u64(&mut self) -> Result<u64, DecodeError> {
-        Ok(word(self.bytes(8)?))
+        Ok(le_u64(self.bytes(8)?, 0))
     }
 }
 
@@ -706,10 +1120,14 @@ impl Choice {
 /// Write a column's `values` in their smallest encoding: one constant, a copy
 /// of the earlier column `copy` (whose values must be equal), zigzag varints, whole-number
 /// floats as varints (`float` columns), or fixed words. Nothing larger than fixed words is
-/// chosen, and a column of one-byte varints is always smaller, so [`frame_rows`] bounds every
+/// chosen, and a column of one-byte varints is always smaller, so [`frame_cost`] bounds every
 /// frame.
 fn put_values(w: &mut Writer, float: bool, copy: Option<u32>, values: &[i64]) {
-    let n = values.len();
+    put_choice(w, choose(float, copy, values), values);
+}
+
+/// The smallest encoding of `values`, among those [`put_values`] lists.
+fn choose(float: bool, copy: Option<u32>, values: &[i64]) -> Choice {
     let first = values.first().copied().unwrap_or(0);
     let (mut constant, mut whole) = (true, float);
     let (mut varints, mut wholes) = (0, 0);
@@ -730,12 +1148,16 @@ fn put_values(w: &mut Writer, float: bool, copy: Option<u32>, values: &[i64]) {
         whole.then_some(Choice::WholeF64(wholes)),
         Some(Choice::Fixed),
     ];
-    let best = choices
+    choices
         .into_iter()
         .flatten()
-        .min_by_key(|c| c.size(n))
-        .unwrap_or(Choice::Fixed);
-    match best {
+        .min_by_key(|c| c.size(values.len()))
+        .unwrap_or(Choice::Fixed)
+}
+
+/// Write `values` in the encoding `choice`.
+fn put_choice(w: &mut Writer, choice: Choice, values: &[i64]) {
+    match choice {
         Choice::Constant(v) => {
             w.put(&[CONSTANT]);
             w.put(&v.to_le_bytes());
@@ -807,80 +1229,545 @@ impl Writer<'_> {
 mod tests {
     use super::*;
     use crate::stream::MAX_FRAME;
+    use crate::testutil::Groups;
+    use wcol_engine::ops::query::{
+        PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
+    };
+    use wcol_engine::stream::partials::{
+        partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
+    };
+    use PartialKeyPart::{Bytes, Float, Int, Null};
 
-    fn schema() -> Schema {
-        let spec = |kind, agg| AggSpec {
+    /// Enough key bytes for any frame's slice of rows in these tests.
+    const KEY_BYTES: usize = 1 << 17;
+
+    fn spec(kind: u8, agg: Agg) -> AggSpec {
+        AggSpec {
             kind,
             column: 1,
             agg,
-        };
+        }
+    }
+
+    /// GROUP BY (int, float): COUNT(*), SUM(int), MIN(float).
+    fn schema() -> Schema {
         let specs = vec![
             spec(0, Agg::Count),
             spec(2, Agg::SumInt),
             spec(4, Agg::MinFloat),
         ];
-        Schema::new(2, 0b10, specs).unwrap()
+        Schema::new(2, 0b10, 0, specs).unwrap()
     }
 
-    /// Rows `(int key or NULL, float key bits or NULL, count, value)`.
-    fn batch(s: &Schema, rows: &[(Option<i64>, Option<f64>, u64, i64)]) -> (Vec<u64>, Vec<u64>) {
-        let (mut keys, mut out) = (Vec::new(), Vec::new());
+    /// GROUP BY (string, int, string): COUNT(*), SUM(int).
+    fn string_schema() -> Schema {
+        Schema::new(3, 0, 0b101, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap()
+    }
+
+    /// The canonical key of engine key parts.
+    fn canonical(s: &Schema, parts: &[PartialKeyPart]) -> Vec<u8> {
+        if !s.grouped() {
+            return Vec::new();
+        }
+        let nulls = parts.iter().enumerate().filter(|(_, p)| **p == Null);
+        let mask = nulls.fold(0u32, |mask, (p, _)| mask | 1 << p);
+        let mut key = mask.to_be_bytes().to_vec();
+        for p in s.numeric_indices() {
+            let word = match parts[p] {
+                Null => 0,
+                Int(v) => v as i64 as u64,
+                Float(bits) => agg::canonical(f64::from_bits(bits)).to_bits(),
+                Bytes(_) => panic!("a string in numeric part {p}"),
+            };
+            key.extend(word.to_be_bytes());
+        }
+        for p in s.string_indices() {
+            let value: &[u8] = match &parts[p] {
+                Null => &[],
+                Bytes(b) => b,
+                _ => panic!("a number in string part {p}"),
+            };
+            key.extend((value.len() as u32).to_be_bytes());
+            key.extend_from_slice(value);
+        }
+        key
+    }
+
+    /// The engine key parts a canonical key holds.
+    fn parts(s: &Schema, key: &[u8]) -> Vec<PartialKeyPart> {
+        let (layout, mask) = (s.key_layout(), key::mask(key));
+        let mut out = vec![Null; s.key_parts];
+        for (q, p) in s.numeric_indices().enumerate() {
+            let word = layout.numeric(key, q);
+            if (mask >> p) & 1 == 0 {
+                out[p] = if s.is_float(p) {
+                    Float(word)
+                } else {
+                    Int((word as i64).into())
+                };
+            }
+        }
+        for (j, p) in s.string_indices().enumerate() {
+            if (mask >> p) & 1 == 0 {
+                out[p] = Bytes(layout.string(key, j).to_vec());
+            }
+        }
+        out
+    }
+
+    /// Rows `(int key or NULL, float key or NULL, count, value)` for [`schema`].
+    fn batch(s: &Schema, rows: &[(Option<i64>, Option<f64>, u64, i64)]) -> Groups {
+        let mut groups = Groups::new(s.row_words());
         for &(a, b, count, v) in rows {
-            let mask = u64::from(a.is_none()) | u64::from(b.is_none()) << 1;
-            keys.extend([
-                mask,
-                a.unwrap_or(0) as u64,
-                b.map_or(0, |f| agg::canonical(f).to_bits()),
-            ]);
+            let key = canonical(
+                s,
+                &[
+                    a.map_or(Null, |a| Int(a.into())),
+                    b.map_or(Null, |f| Float(f.to_bits())),
+                ],
+            );
             let mut row = vec![0; s.row_words()];
             agg::write_at(s.aggs(), &mut row, 0, State::Count(count)).unwrap();
             let value = i128::from(v) << 70;
             agg::write_at(s.aggs(), &mut row, 1, State::Int { count, value }).unwrap();
             let value = v as f64;
             agg::write_at(s.aggs(), &mut row, 2, State::Float { count, value }).unwrap();
-            out.extend(row);
+            groups.push(&key, &row);
         }
-        (keys, out)
+        groups
     }
 
-    /// Open `frame` and decode it `slice` rows at a time through a `slice`-row workspace.
-    fn decode_in(
-        s: &Schema,
-        frame: &[u8],
-        slice: usize,
-    ) -> Result<(Header, Vec<u64>, Vec<u64>), DecodeError> {
+    /// A row of `count` rows summing `sum`, for a COUNT(*), SUM(int) schema.
+    fn count_sum_row(s: &Schema, count: u64, sum: i128) -> Vec<u64> {
+        let mut row = vec![0; s.row_words()];
+        agg::write_at(s.aggs(), &mut row, 0, State::Count(count)).unwrap();
+        agg::write_at(s.aggs(), &mut row, 1, State::Int { count, value: sum }).unwrap();
+        row
+    }
+
+    /// Open `frame` and decode it `slice` rows at a time, through workspace of that many rows.
+    fn decode_in(s: &Schema, frame: &[u8], slice: usize) -> Result<(Header, Groups), DecodeError> {
         let payload = &frame[HEADER_BYTES..];
-        let mut columns = Vec::with_capacity(s.columns());
-        let mut slots = vec![Slot::default(); s.slots()];
-        let header = open(payload, s, &mut columns, &mut slots)?;
-        let (kw, rw) = (s.key_words(), s.row_words());
-        let (mut keys, mut rows) = (vec![u64::MAX; slice * kw], vec![u64::MAX; slice * rw]);
-        let (mut all_keys, mut all_rows) = (Vec::new(), Vec::new());
-        for first in (0..header.rows).step_by(slice) {
+        let mut cursor = Cursor::new(s).unwrap();
+        let header = open(payload, s, &mut cursor)?;
+        let rw = s.row_words();
+        let mut offsets = vec![u32::MAX; slice + 1];
+        let (mut keys, mut rows) = (vec![0xee; KEY_BYTES], vec![u64::MAX; slice * rw]);
+        let mut all = Groups::new(s.row_words());
+        let mut first = 0;
+        while first < header.rows {
             let n = slice.min(header.rows - first);
-            decode_rows(payload, s, &mut slots, first, n, &mut keys, &mut rows)?;
-            all_keys.extend_from_slice(&keys[..n * kw]);
-            all_rows.extend_from_slice(&rows[..n * rw]);
+            let rows_now = first..first + n;
+            decode_rows(
+                payload,
+                s,
+                &mut cursor,
+                rows_now,
+                &mut offsets,
+                &mut keys,
+                &mut rows,
+            )?;
+            for i in 0..n {
+                let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+                all.push(key, &rows[i * rw..][..rw]);
+            }
+            first += n;
         }
-        Ok((header, all_keys, all_rows))
+        Ok((header, all))
     }
 
-    fn decode_all(s: &Schema, frame: &[u8]) -> Result<(Header, Vec<u64>, Vec<u64>), DecodeError> {
+    fn decode_all(s: &Schema, frame: &[u8]) -> Result<(Header, Groups), DecodeError> {
         decode_in(s, frame, 64)
     }
 
-    fn encoded(s: &Schema, keys: &[u64], rows: &[u64], n: usize) -> Vec<u8> {
-        let mut out = vec![0; MAX_FRAME];
-        let mut cells = vec![0; cell_columns(s) * n];
-        let len = encode(&mut out, &mut cells, s, 7, keys, rows, n);
-        out.truncate(len);
-        out
+    /// `groups` as frames: as many groups to a frame as fit.
+    fn encoded_frames(s: &Schema, groups: &Groups) -> Vec<Vec<u8>> {
+        let mut cells = vec![0; cell_columns(s) * max_frame_rows(s)];
+        let mut frames = Vec::new();
+        let mut first = 0;
+        loop {
+            let rest = groups.batch(first..groups.len());
+            let n = frame_rows(s, rest);
+            let batch = groups.batch(first..first + n);
+            let mut out = vec![0; MAX_FRAME];
+            let len = encode(&mut out, &mut cells, s, 7, batch);
+            out.truncate(len);
+            frames.push(out);
+            first += n;
+            if first == groups.len() {
+                return frames;
+            }
+            assert!(n > 0, "no progress");
+        }
+    }
+
+    fn encoded(s: &Schema, groups: &Groups) -> Vec<u8> {
+        let mut frames = encoded_frames(s, groups);
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0; HEADER_BYTES + payload.len()];
+        frame[HEADER_BYTES..].copy_from_slice(payload);
+        write_header(&mut frame, FrameKind::Partial, payload.len());
+        frame
+    }
+
+    /// The engine's frames, of at most `max_payload` bytes, for groups of COUNT(*) and SUM(int)
+    /// states `(key, count, sum)`.
+    fn engine_frames(
+        s: &Schema,
+        groups: &[(Vec<PartialKeyPart>, u64, i64)],
+        max_payload: usize,
+    ) -> Vec<Vec<u8>> {
+        let stat = |count: u64, sum: i64| PartialStat {
+            count,
+            flags: if count == 0 { 0 } else { INT_FLAGS as u8 },
+            sum_i: sum.into(),
+            sum_f: 0.0,
+            min_i: 0,
+            max_i: 0,
+            min_f: 0.0,
+            max_f: 0.0,
+            sketch: None,
+        };
+        let snapshot = PartialSnapshot {
+            grouped: s.grouped(),
+            order_groups_by_count: false,
+            limit: u32::MAX,
+            offset: 0,
+            passed_rows: 7,
+            aggs: s
+                .specs
+                .iter()
+                .map(|a| PartialAggSpec {
+                    kind: a.kind,
+                    column: a.column,
+                })
+                .collect(),
+            groups: groups
+                .iter()
+                .map(|(key, count, sum)| PartialGroup {
+                    key: key.clone(),
+                    stats: vec![stat(*count, 0), stat(*count, *sum)],
+                })
+                .collect(),
+            key_len: s.key_parts as u8,
+            key_float_mask: s.float_keys,
+            key_string_mask: s.string_keys,
+        };
+        let state = partial_snapshot_to_wcol(&snapshot).unwrap();
+        let payloads = partial_state_payloads(&state, max_payload).unwrap();
+        payloads.iter().map(|p| framed(p)).collect()
+    }
+
+    /// Each group's key parts, count and sum.
+    fn summary(s: &Schema, groups: &Groups) -> Vec<(Vec<PartialKeyPart>, u64, i128)> {
+        (0..groups.len())
+            .map(|i| {
+                let key = &groups.keys[groups.offsets[i] as usize..groups.offsets[i + 1] as usize];
+                let row = &groups.rows[i * s.row_words()..][..s.row_words()];
+                let State::Count(count) = agg::read_at(s.aggs(), row, 0) else {
+                    panic!("not a count")
+                };
+                let State::Int { value, .. } = agg::read_at(s.aggs(), row, 1) else {
+                    panic!("not an integer sum")
+                };
+                (parts(s, key), count, value)
+            })
+            .collect()
+    }
+
+    /// String keys with NULLs and empty values, shared prefixes, long values and every
+    /// integer extreme.
+    fn string_groups() -> Vec<(Vec<PartialKeyPart>, u64, i64)> {
+        let b = |s: &[u8]| Bytes(s.to_vec());
+        let mut groups = vec![
+            (vec![b(b""), Int(1), b(b"a")], 1, 10),
+            (vec![Null, Int(1), b(b"a")], 2, 20),
+            (vec![b(b"ab"), Null, b(b"")], 3, -30),
+            (vec![b(b"abc"), Int(i64::MIN.into()), Null], 4, 40),
+            (
+                vec![b(&[b'x'; 1000]), Int(i64::MAX.into()), b(b"zz")],
+                5,
+                50,
+            ),
+            (vec![Null, Null, Null], 0, 0),
+        ];
+        for i in 0..300u64 {
+            let first = format!("k{}", i % 37).repeat(1 + (i % 7) as usize);
+            let last = format!("prefix/{}", i / 3);
+            groups.push((
+                vec![b(first.as_bytes()), Int(i.into()), b(last.as_bytes())],
+                1 + i % 4,
+                i as i64,
+            ));
+        }
+        groups
+    }
+
+    fn expected(
+        groups: &[(Vec<PartialKeyPart>, u64, i64)],
+    ) -> Vec<(Vec<PartialKeyPart>, u64, i128)> {
+        groups
+            .iter()
+            .map(|(key, count, sum)| (key.clone(), *count, i128::from(*sum)))
+            .collect()
     }
 
     #[test]
-    fn encoded_groups_decode_to_the_same_words() {
+    fn engine_string_keys_decode_to_their_canonical_keys() {
+        let s = string_schema();
+        let groups = string_groups();
+        // Whole, and split into frames whose string offsets the engine rebases.
+        for max_payload in [usize::MAX, 2000] {
+            let frames = engine_frames(&s, &groups, max_payload);
+            assert_eq!(frames.len() > 1, max_payload == 2000);
+            let mut decoded = Vec::new();
+            for frame in &frames {
+                let (_, g) = decode_in(&s, frame, 7).unwrap();
+                decoded.extend(summary(&s, &g));
+            }
+            assert_eq!(decoded, expected(&groups), "max payload {max_payload}");
+        }
+    }
+
+    #[test]
+    fn string_frames_decode_in_the_engine_and_in_v2() {
+        let s = string_schema();
+        let mut groups = Groups::new(s.row_words());
+        for (key, count, sum) in string_groups() {
+            groups.push(&canonical(&s, &key), &count_sum_row(&s, count, sum.into()));
+        }
+        let (mut by_engine, mut by_v2) = (Vec::new(), Groups::new(s.row_words()));
+        for frame in encoded_frames(&s, &groups) {
+            assert!(frame.len() <= MAX_FRAME);
+            let snapshot = partial_snapshot_from_wire(&frame[HEADER_BYTES..]).unwrap();
+            for g in snapshot.groups {
+                let sum = if g.stats[1].count == 0 {
+                    0
+                } else {
+                    g.stats[1].sum_i
+                };
+                by_engine.push((g.key, g.stats[0].count, sum));
+            }
+            let (_, decoded) = decode_all(&s, &frame).unwrap();
+            for i in 0..decoded.len() {
+                let key =
+                    &decoded.keys[decoded.offsets[i] as usize..decoded.offsets[i + 1] as usize];
+                by_v2.push(key, &decoded.rows[i * s.row_words()..][..s.row_words()]);
+            }
+        }
+        assert_eq!(by_engine, expected(&string_groups()));
+        assert_eq!(by_v2, groups);
+    }
+
+    #[test]
+    fn an_empty_partial_may_leave_out_its_string_entries() {
+        let s = string_schema();
+        let frames = engine_frames(&s, &[], usize::MAX);
+        let (header, groups) = decode_all(&s, &frames[0]).unwrap();
+        assert_eq!((header.rows, groups.len()), (0, 0));
+        // v2 writes the entries, empty, and both decode them.
+        let empty = encoded(&s, &Groups::new(s.row_words()));
+        assert_eq!(decode_all(&s, &empty).unwrap().0.rows, 0);
+        assert!(partial_snapshot_from_wire(&empty[HEADER_BYTES..])
+            .unwrap()
+            .groups
+            .is_empty());
+    }
+
+    #[test]
+    fn keys_are_bounded_and_the_longest_fits_a_frame_alone() {
+        let s = string_schema();
+        let values = s.max_key_bytes() - s.key_layout().fixed();
+        let key = |len: usize| {
+            vec![
+                Bytes(vec![b'x'; len - 1]),
+                Int(i64::MIN.into()),
+                Bytes(b"y".to_vec()),
+            ]
+        };
+
+        let too_long = engine_frames(&s, &[(key(values + 1), 1, 1)], usize::MAX);
+        assert_eq!(
+            decode_all(&s, &too_long[0]).err(),
+            Some(DecodeError::KeyTooLong)
+        );
+
+        let longest = engine_frames(&s, &[(key(values), 1, 1)], usize::MAX);
+        let (_, decoded) = decode_all(&s, &longest[0]).unwrap();
+        assert_eq!(decoded.keys.len(), s.max_key_bytes());
+        // The worst stats it could gather: every count and sum as large as they get.
+        let mut worst = Groups::new(s.row_words());
+        worst.push(
+            &decoded.keys,
+            &count_sum_row(&s, agg::MAX_COUNT, i128::MAX - 1),
+        );
+        let frame = encoded(&s, &worst);
+        assert!(frame.len() <= MAX_FRAME);
+        assert_eq!(decode_all(&s, &frame).unwrap().1, worst);
+        let snapshot = partial_snapshot_from_wire(&frame[HEADER_BYTES..]).unwrap();
+        assert_eq!(snapshot.groups[0].key, parts(&s, &worst.keys));
+    }
+
+    #[test]
+    fn a_slice_whose_keys_do_not_fit_fails_having_decoded_nothing() {
+        let s = string_schema();
+        let mut groups = Groups::new(s.row_words());
+        for (key, count, sum) in string_groups()
+            .into_iter()
+            .filter(|g| g.0[0] != Bytes(vec![b'x'; 1000]))
+        {
+            groups.push(&canonical(&s, &key), &count_sum_row(&s, count, sum.into()));
+        }
+        let frame = encoded(&s, &groups);
+        let longest = (0..groups.len())
+            .map(|i| (groups.offsets[i + 1] - groups.offsets[i]) as usize)
+            .max()
+            .unwrap();
+
+        // A slice whose keys do not fit fails having moved nothing: decoding resumes from the
+        // same cursor and still matches.
+        let payload = &frame[HEADER_BYTES..];
+        let mut cursor = Cursor::new(&s).unwrap();
+        let rows = open(payload, &s, &mut cursor).unwrap().rows;
+        let rw = s.row_words();
+        let (mut offsets, mut out) = (vec![0; rows + 1], vec![0; rows * rw]);
+        let mut small = vec![0; longest];
+        let failed = decode_rows(
+            payload,
+            &s,
+            &mut cursor,
+            0..rows,
+            &mut offsets,
+            &mut small,
+            &mut out,
+        );
+        assert_eq!(failed, Err(DecodeError::Rows));
+        let mut keys = vec![0; KEY_BYTES];
+        decode_rows(
+            payload,
+            &s,
+            &mut cursor,
+            0..rows,
+            &mut offsets,
+            &mut keys,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            (&keys[..groups.keys.len()], &out),
+            (&groups.keys[..], &groups.rows)
+        );
+    }
+
+    #[test]
+    fn malformed_string_entries_are_rejected() {
+        let s = Schema::new(1, 0, 1, vec![spec(0, Agg::Count)]).unwrap();
+        let frame = |values: &[Option<&[u8]>]| {
+            let mut groups = Groups::new(s.row_words());
+            for v in values {
+                let key = canonical(&s, &[v.map_or(Null, |v| Bytes(v.to_vec()))]);
+                let mut row = vec![0; s.row_words()];
+                agg::write_at(s.aggs(), &mut row, 0, State::Count(1)).unwrap();
+                groups.push(&key, &row);
+            }
+            encoded(&s, &groups)
+        };
+        // The entry ends the frame: index, 3 offsets, length, bytes, length, 2 flags.
+        let entry = |frame: &[u8], len: usize| frame.len() - (1 + 12 + 4 + len + 4 + 2);
+        let set = |frame: &[u8], at: usize, bytes: &[u8]| {
+            let mut f = frame.to_vec();
+            f[at..at + bytes.len()].copy_from_slice(bytes);
+            f
+        };
+        let err = |f: &[u8]| decode_all(&s, f).err();
+
+        let null_then_ab = frame(&[None, Some(b"ab")]);
+        let at = entry(&null_then_ab, 2);
+        assert!(err(&null_then_ab).is_none());
+        assert_eq!(
+            err(&set(&null_then_ab, at + 1 + 12 + 4 + 2 + 4, &[1])),
+            Some(DecodeError::StringKey),
+            "flags disagree"
+        );
+        assert_eq!(
+            err(&set(&null_then_ab, at + 5, &1u32.to_le_bytes())),
+            Some(DecodeError::StringKey),
+            "a NULL with a value"
+        );
+
+        let ab_then_c = frame(&[Some(b"ab"), Some(b"c")]);
+        let at = entry(&ab_then_c, 3);
+        assert!(err(&ab_then_c).is_none());
+        assert_eq!(
+            err(&set(&ab_then_c, at + 5, &4u32.to_le_bytes())),
+            Some(DecodeError::StringKey),
+            "offsets decrease"
+        );
+        assert_eq!(
+            err(&set(&ab_then_c, at + 9, &2u32.to_le_bytes())),
+            Some(DecodeError::StringKey),
+            "offsets end short"
+        );
+        assert_eq!(
+            err(&set(&ab_then_c, at + 1, &1u32.to_le_bytes())),
+            Some(DecodeError::StringKey),
+            "offsets start late"
+        );
+        assert_eq!(
+            err(&set(&ab_then_c, at + 1 + 12 + 4 + 3 + 4, &[2])),
+            Some(DecodeError::StringKey),
+            "a flag of 2"
+        );
+        assert_eq!(
+            err(&set(&ab_then_c, at, &[1])),
+            Some(DecodeError::Schema),
+            "the wrong part"
+        );
+        let no_entries = set(&ab_then_c, at - 4, &0u32.to_le_bytes());
+        assert_eq!(
+            err(&no_entries[..at]),
+            Some(DecodeError::Schema),
+            "rows without entries"
+        );
+
+        // The key column's placeholders: two rows of zero varints, after its id, tag and length.
+        let key = HEADER_BYTES
+            + ab_then_c[HEADER_BYTES..]
+                .windows(4)
+                .position(|w| w == KEY_COLUMN.to_le_bytes())
+                .unwrap();
+        assert_eq!(ab_then_c[key + 4..key + 11], [VARINT, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            err(&set(&ab_then_c, key + 10, &[2])),
+            Some(DecodeError::StringKey),
+            "a placeholder other than 0"
+        );
+    }
+
+    #[test]
+    fn float_keys_decode_canonical() {
+        let s = Schema::new(1, 1, 0, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap();
+        let keys = |floats: [f64; 2]| {
+            let groups: Vec<_> = floats
+                .iter()
+                .map(|f| (vec![Float(f.to_bits())], 1, 1))
+                .collect();
+            decode_all(&s, &engine_frames(&s, &groups, usize::MAX)[0])
+                .unwrap()
+                .1
+                .keys
+        };
+        assert_eq!(keys([-0.0, -f64::NAN]), keys([0.0, f64::NAN]));
+    }
+
+    #[test]
+    fn encoded_groups_decode_to_the_same_keys_and_rows() {
         let s = schema();
-        let (keys, rows) = batch(
+        let groups = batch(
             &s,
             &[
                 (Some(1), Some(2.5), 3, -4),
@@ -889,16 +1776,16 @@ mod tests {
                 (None, None, 2, i64::MIN),
             ],
         );
-        let frame = encoded(&s, &keys, &rows, 4);
-        let (d, k, r) = decode_all(&s, &frame).unwrap();
+        let frame = encoded(&s, &groups);
+        let (header, decoded) = decode_all(&s, &frame).unwrap();
         assert_eq!(
-            d,
+            header,
             Header {
                 rows: 4,
                 passed_rows: 7
             }
         );
-        assert_eq!((k, r), (keys, rows));
+        assert_eq!(decoded, groups);
     }
 
     #[test]
@@ -913,50 +1800,36 @@ mod tests {
                 (a, b, count, if count == 0 { 0 } else { v })
             })
             .collect();
-        let (keys, rows) = batch(&s, &input);
-        let frame = encoded(&s, &keys, &rows, input.len());
+        let groups = batch(&s, &input);
+        let frame = encoded(&s, &groups);
         for slice in [1, 2, 3, 7, 23, 64] {
-            let (_, k, r) = decode_in(&s, &frame, slice).unwrap();
-            assert_eq!((&k, &r), (&keys, &rows), "slice {slice}");
+            let (_, g) = decode_in(&s, &frame, slice).unwrap();
+            assert_eq!(g, groups, "slice {slice}");
         }
     }
 
     #[test]
-    fn float_keys_are_canonical() {
-        let s = schema();
-        let (a, _) = batch(
-            &s,
-            &[(Some(1), Some(-0.0), 1, 1), (Some(1), Some(f64::NAN), 1, 1)],
-        );
-        let (b, _) = batch(
-            &s,
-            &[(Some(1), Some(0.0), 1, 1), (Some(1), Some(-f64::NAN), 1, 1)],
-        );
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn frame_rows_is_the_most_that_fits_the_worst_case() {
+    fn a_frame_holds_the_most_groups_that_fit_the_worst_case() {
         // Huge, distinct values with rare NULLs and empties, different in every aggregate: keys,
         // counts and values stay fixed words, and flags one-byte varints.
-        let spec = |kind, agg| AggSpec {
-            kind,
-            column: 1,
-            agg,
-        };
-        let s = Schema::new(2, 0b10, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap();
-        let n = frame_rows(&s);
+        let s = Schema::new(2, 0b10, 0, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap();
+        let n = max_frame_rows(&s);
         let huge = |i: usize, salt: u64| (i as u64 + 1).wrapping_mul(salt) | 1 << 62;
-        let (mut keys, mut rows) = (Vec::new(), Vec::new());
-        for i in 0..n {
+        let mut groups = Groups::new(s.row_words());
+        for i in 0..n + 1 {
             let (int, float) = (i % 16 != 0, i % 16 != 1);
-            let null = u64::from(!int) | u64::from(!float) << 1;
-            let float_bits = (i as f64 + 0.5).to_bits();
-            keys.extend([
-                null,
-                huge(i, 3) * u64::from(int),
-                float_bits * u64::from(float),
-            ]);
+            let key = [
+                if int {
+                    Int((huge(i, 3) as i64).into())
+                } else {
+                    Null
+                },
+                if float {
+                    Float((i as f64 + 0.5).to_bits())
+                } else {
+                    Null
+                },
+            ];
             let count = |a: usize| match i % 16 == 2 + a {
                 true => 0,
                 false => agg::MAX_COUNT - (3 * i + a) as u64,
@@ -969,12 +1842,122 @@ mod tests {
                 value,
             };
             agg::write_at(s.aggs(), &mut row, 1, int).unwrap();
-            rows.extend(row);
+            groups.push(&canonical(&s, &key), &row);
         }
-        let full = encoded(&s, &keys, &rows, n);
-        assert_eq!(decode_all(&s, &full).unwrap().0.rows, n);
+        let frames = encoded_frames(&s, &groups);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(decode_all(&s, &frames[0]).unwrap().0.rows, n);
         let per_row = 9 * 2 + 8 * (1 + 3) + 2;
-        assert!(full.len() <= MAX_FRAME && full.len() + per_row > MAX_FRAME);
+        assert!(frames[0].len() <= MAX_FRAME && frames[0].len() + per_row > MAX_FRAME);
+        // Every column takes its worst case, so the estimate is exact.
+        assert_eq!(frames[0].len() - HEADER_BYTES, frame_bytes(&s, n, 0));
+    }
+
+    #[test]
+    fn a_frame_of_string_keys_fills_by_bytes() {
+        // Huge numbers and 100-byte values, with a NULL of each and an empty count in every 16
+        // rows, so that no column's values or NULL flags are constant.
+        let s = Schema::new(2, 0, 0b10, vec![spec(0, Agg::Count)]).unwrap();
+        let mut groups = Groups::new(s.row_words());
+        for i in 0..2000u64 {
+            let value = (i % 16 != 0).then(|| format!("{i:0>100}").into_bytes());
+            let int = Int((((i + 1) * 3) as i64 | 1 << 62).into());
+            let key = [
+                if i % 16 == 1 { Null } else { int },
+                value.map_or(Null, Bytes),
+            ];
+            let count = if i % 16 == 2 { 0 } else { agg::MAX_COUNT - i };
+            let mut row = vec![0; s.row_words()];
+            agg::write_at(s.aggs(), &mut row, 0, State::Count(count)).unwrap();
+            groups.push(&canonical(&s, &key), &row);
+        }
+        let frames = encoded_frames(&s, &groups);
+        let mut rows = 0;
+        for frame in &frames[..frames.len() - 1] {
+            // Within the limit, and short of it by less than a group in the worst case.
+            assert!(frame.len() <= MAX_FRAME && frame.len() + 9 + 6 + 8 + 1 + 100 > MAX_FRAME);
+            // Every column takes its worst case, so the estimate is exact.
+            let (header, decoded) = decode_all(&s, frame).unwrap();
+            let values = decoded.keys.len() - header.rows * s.key_layout().fixed();
+            assert_eq!(
+                frame.len() - HEADER_BYTES,
+                frame_bytes(&s, header.rows, values)
+            );
+            rows += header.rows;
+        }
+        assert!(frames.len() > 2);
+        assert_eq!(
+            rows + decode_all(&s, frames.last().unwrap()).unwrap().0.rows,
+            2000
+        );
+    }
+
+    #[test]
+    fn mixed_schemas_fill_frames_exactly_to_the_worst_case() {
+        // GROUP BY (float, int, string) with every aggregate kind. Huge distinct numbers,
+        // fractional floats, NULLs of each part and empty counts now and then: every column
+        // takes its largest encoding and none copies another.
+        let kinds = [
+            (0, Agg::Count),
+            (2, Agg::SumInt),
+            (2, Agg::SumFloat),
+            (4, Agg::MinFloat),
+            (5, Agg::MaxInt),
+            (5, Agg::MaxFloat),
+        ];
+        let s = Schema::new(3, 0b001, 0b100, kinds.map(|(k, g)| spec(k, g)).to_vec()).unwrap();
+        let huge = |i: u64, salt: u64| ((i + 1).wrapping_mul(salt) | 1 << 62) as i64;
+        let mut groups = Groups::new(s.row_words());
+        for i in 0..3_000u64 {
+            let float = Float((i as f64 * 1.5 + 0.375).to_bits());
+            let int = Int(huge(i, 3).into());
+            let value = Bytes(vec![b'v'; (i % 41) as usize]);
+            let key = [
+                if i % 16 == 3 { Null } else { float },
+                if i % 16 == 4 { Null } else { int },
+                if i % 16 == 5 { Null } else { value },
+            ];
+            let mut row = vec![0; s.row_words()];
+            for (a, &(_, g)) in kinds.iter().enumerate() {
+                let count = match i % 16 == 6 + a as u64 {
+                    true => 0,
+                    false => agg::MAX_COUNT - 7 * i - a as u64,
+                };
+                let x = (i as f64 + 0.5) * 1e7 + a as f64 + 0.125;
+                let wide = i128::from(huge(i, 5 + a as u64)) << 64 | i128::from(huge(i, 11));
+                let state = match g {
+                    Agg::Count => State::Count(count),
+                    Agg::SumInt | Agg::MaxInt => State::Int { count, value: wide },
+                    _ => State::Float { count, value: x },
+                };
+                // An empty stat holds zeros, as the wire does.
+                let state = if count == 0 { empty(g) } else { state };
+                agg::write_at(s.aggs(), &mut row, a, state).unwrap();
+            }
+            groups.push(&canonical(&s, &key), &row);
+        }
+        let frames = encoded_frames(&s, &groups);
+        assert!(frames.len() > 2);
+        for frame in &frames[..frames.len() - 1] {
+            let (header, decoded) = decode_all(&s, frame).unwrap();
+            let values = decoded.keys.len() - header.rows * s.key_layout().fixed();
+            assert_eq!(
+                frame.len() - HEADER_BYTES,
+                frame_bytes(&s, header.rows, values)
+            );
+        }
+    }
+
+    /// An empty state of `g`'s kind.
+    fn empty(g: Agg) -> State {
+        match g {
+            Agg::Count => State::Count(0),
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt => State::Int { count: 0, value: 0 },
+            _ => State::Float {
+                count: 0,
+                value: 0.0,
+            },
+        }
     }
 
     /// The value encoding tag of the first column whose id is `id`.
@@ -988,8 +1971,8 @@ mod tests {
         let input: Vec<_> = (0..40)
             .map(|i| (Some(i * 3), Some(i as f64 + 0.5), 1 + i as u64 % 4, i - 20))
             .collect();
-        let (keys, rows) = batch(&s, &input);
-        let frame = encoded(&s, &keys, &rows, input.len());
+        let groups = batch(&s, &input);
+        let frame = encoded(&s, &groups);
         let stat = |index: usize, field: usize| STAT_COLUMN + (index * STAT_FIELDS + field) as u32;
         let cases = [
             (KEY_COLUMN, VARINT, "small integers: varints"),
@@ -1008,30 +1991,23 @@ mod tests {
         for (id, expect, why) in cases {
             assert_eq!(tag(&frame, id), expect, "{why}");
         }
-        let (_, k, r) = decode_all(&s, &frame).unwrap();
-        assert_eq!((k, r), (keys, rows));
+        assert_eq!(decode_all(&s, &frame).unwrap().1, groups);
     }
 
     #[test]
     fn one_row_groups_share_sum_min_and_max() {
-        let spec = |kind, agg| AggSpec {
-            kind,
-            column: 1,
-            agg,
-        };
         let aggs = [(2, Agg::SumInt), (4, Agg::MinInt), (5, Agg::MaxInt)];
-        let s = Schema::new(1, 0, aggs.map(|(k, g)| spec(k, g)).to_vec()).unwrap();
-        let (mut keys, mut rows) = (Vec::new(), Vec::new());
+        let s = Schema::new(1, 0, 0, aggs.map(|(k, g)| spec(k, g)).to_vec()).unwrap();
+        let mut groups = Groups::new(s.row_words());
         for i in 0..30i64 {
-            keys.extend([0, i as u64]);
             let mut row = vec![0; s.row_words()];
             for a in 0..3 {
                 let value = i128::from(i * 1_000_003 - 7);
                 agg::write_at(s.aggs(), &mut row, a, State::Int { count: 1, value }).unwrap();
             }
-            rows.extend(row);
+            groups.push(&canonical(&s, &[Int(i.into())]), &row);
         }
-        let frame = encoded(&s, &keys, &rows, 30);
+        let frame = encoded(&s, &groups);
         let stat = |index: usize, field: usize| STAT_COLUMN + (index * STAT_FIELDS + field) as u32;
         let copy_of = |id: u32| {
             let at = column_at(&frame, id) + 5;
@@ -1042,30 +2018,41 @@ mod tests {
         assert_eq!(copy_of(stat(1, 4)), 1 + 2, "MIN's low words copy SUM's");
         assert_eq!(tag(&frame, stat(2, 6)), SAME_AS);
         assert_eq!(copy_of(stat(2, 6)), 1 + 2, "and so do MAX's");
-        let (_, k, r) = decode_all(&s, &frame).unwrap();
-        assert_eq!((k, r), (keys, rows));
+        assert_eq!(decode_all(&s, &frame).unwrap().1, groups);
     }
 
     #[test]
     fn every_truncation_is_an_error() {
         let s = schema();
-        let (keys, rows) = batch(&s, &[(Some(1), Some(2.0), 3, 4), (None, None, 1, 1)]);
-        let frame = encoded(&s, &keys, &rows, 2);
-        for len in HEADER_BYTES..frame.len() {
-            assert!(
-                decode_all(&s, &frame[..len]).is_err(),
-                "prefix {len} decoded"
-            );
+        let numbers = encoded(
+            &s,
+            &batch(&s, &[(Some(1), Some(2.0), 3, 4), (None, None, 1, 1)]),
+        );
+        let t = string_schema();
+        let mut groups = Groups::new(t.row_words());
+        for (key, count, sum) in string_groups().into_iter().take(4) {
+            groups.push(&canonical(&t, &key), &count_sum_row(&t, count, sum.into()));
+        }
+        let strings = encoded(&t, &groups);
+        for (s, frame) in [(&s, numbers), (&t, strings)] {
+            assert!(decode_all(s, &frame).is_ok());
+            for len in HEADER_BYTES..frame.len() {
+                assert!(
+                    decode_all(s, &frame[..len]).is_err(),
+                    "prefix {len} decoded"
+                );
+            }
         }
     }
 
     #[test]
     fn frames_that_do_not_match_the_schema_are_rejected() {
         let s = schema();
-        let (keys, rows) = batch(&s, &[(Some(1), Some(2.0), 3, 4)]);
-        let frame = encoded(&s, &keys, &rows, 1);
-        let other = Schema::new(2, 0b11, s.specs.clone()).unwrap();
-        assert_eq!(decode_all(&other, &frame).err(), Some(DecodeError::Schema));
+        let frame = encoded(&s, &batch(&s, &[(Some(1), Some(2.0), 3, 4)]));
+        for (floats, strings) in [(0b11, 0), (0, 0b10), (0b10, 0b01)] {
+            let other = Schema::new(2, floats, strings, s.specs.clone()).unwrap();
+            assert_eq!(decode_all(&other, &frame).err(), Some(DecodeError::Schema));
+        }
 
         let mut limited = frame.clone();
         limited[HEADER_BYTES + 6..HEADER_BYTES + 10].copy_from_slice(&10u32.to_le_bytes());
@@ -1077,11 +2064,11 @@ mod tests {
         // The SUM is integer in the frame but a float aggregate in this schema.
         let mut specs = s.specs.clone();
         specs[1].agg = Agg::SumFloat;
-        let floats = Schema::new(2, 0b10, specs).unwrap();
+        let floats = Schema::new(2, 0b10, 0, specs).unwrap();
         assert_eq!(decode_all(&floats, &frame).err(), Some(DecodeError::Type));
     }
 
-    /// Offset in `frame` of the first column whose id is `id`.
+    /// Offset in a [`schema`] `frame` of the first column whose id is `id`.
     fn column_at(frame: &[u8], id: u32) -> usize {
         let start = HEADER_BYTES + 54 + 4;
         start
@@ -1094,8 +2081,7 @@ mod tests {
     #[test]
     fn malformed_headers_counts_and_directories_are_rejected() {
         let s = schema();
-        let (keys, rows) = batch(&s, &[(Some(1), Some(2.0), 3, 4)]);
-        let frame = encoded(&s, &keys, &rows, 1);
+        let frame = encoded(&s, &batch(&s, &[(Some(1), Some(2.0), 3, 4)]));
         assert!(decode_all(&s, &frame).is_ok());
 
         for flag in [2, 0x80] {
@@ -1132,14 +2118,12 @@ mod tests {
 
     #[test]
     fn invalid_schemas_are_rejected() {
-        let count = AggSpec {
-            kind: 0,
-            column: 1,
-            agg: Agg::Count,
-        };
-        assert!(Schema::new(0, 0, vec![]).is_err());
-        assert!(Schema::new(1, 0b10, vec![count]).is_err());
-        assert!(Schema::new(1, 0, vec![AggSpec { kind: 2, ..count }]).is_err());
-        assert!(Schema::new(33, 0, vec![count]).is_err());
+        let count = spec(0, Agg::Count);
+        assert!(Schema::new(0, 0, 0, vec![]).is_err());
+        assert!(Schema::new(1, 0b10, 0, vec![count]).is_err());
+        assert!(Schema::new(1, 0, 0b10, vec![count]).is_err());
+        assert!(Schema::new(2, 0b10, 0b10, vec![count]).is_err());
+        assert!(Schema::new(1, 0, 0, vec![AggSpec { kind: 2, ..count }]).is_err());
+        assert!(Schema::new(33, 0, 0, vec![count]).is_err());
     }
 }

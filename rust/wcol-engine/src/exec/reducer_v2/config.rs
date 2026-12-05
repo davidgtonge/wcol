@@ -27,11 +27,9 @@ const MIN_TARGET: u64 = 64 * 1024;
 /// Why v2 cannot run a hash reducer program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    /// v2 keeps no state for approx distinct.
-    Aggregate(AggKind),
     /// A `group_by` or aggregate column the catalog does not have.
     NoSuchColumn(u32),
-    /// SUM, AVG, MIN or MAX of a column that is not a number.
+    /// SUM, AVG, MIN, MAX or approx distinct of a column that is not a number.
     NotANumber(u32),
     /// v2 only runs with spill on (hosting decision 6).
     SpillOff,
@@ -71,6 +69,7 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
 /// The partials' schema, typed as the engine's partial aggregate types them: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
 /// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.
+/// An approx distinct is a sketch of a number column, as the scans only sketch numbers.
 fn schema(program: &HashReducerProgram) -> Result<Schema, Unsupported> {
     let column = |id: u32| -> Result<&CatalogColumn, Unsupported> {
         program
@@ -116,7 +115,7 @@ fn schema(program: &HashReducerProgram) -> Result<Schema, Unsupported> {
                 AggKind::Sum | AggKind::Avg => numeric(Agg::SumInt, Agg::SumFloat),
                 AggKind::Min => numeric(Agg::MinInt, Agg::MinFloat),
                 AggKind::Max => numeric(Agg::MaxInt, Agg::MaxFloat),
-                AggKind::ApproxDistinct => Err(Unsupported::Aggregate(ir.kind)),
+                AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
             }?;
             Ok(AggSpec {
                 kind: kind_tag(ir.kind),

@@ -107,4 +107,5 @@ Where the two passes come from:
 
 ## Not in scope
 
-COUNT(DISTINCT) ranking (the engine's `FoldedTopCounts`), which needs COUNT(DISTINCT) first.
+COUNT(DISTINCT) ranking (the engine's `FoldedTopCounts`), which needed COUNT(DISTINCT) first. It
+is now built with it: see [count-distinct.md](count-distinct.md).

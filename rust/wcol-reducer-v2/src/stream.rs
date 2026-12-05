@@ -72,12 +72,24 @@ pub struct StreamState {
     read: usize,
     /// End of the committed bytes.
     write: usize,
-    /// The host's transport has closed.
-    eof: bool,
-    /// The End frame has been consumed.
-    saw_end: bool,
-    /// The host has committed bytes, so the stream exists and must end with an End frame.
-    received: bool,
+    life: Life,
+}
+
+/// Where a stream is in its life. The End frame and the transport's close come in either
+/// order; a stream that has had bytes must send its End frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Life {
+    /// No bytes yet: the stream may still turn out [`absent`].
+    Unopened,
+    /// Bytes have arrived; no End frame yet.
+    Open,
+    /// The End frame has been consumed; the transport is still open.
+    EndSeen,
+    /// The transport closed before an End frame was consumed: the frames buffered can still be
+    /// read, and anything short of an End frame is an error.
+    Closed,
+    /// The End frame consumed and the transport closed, or the stream was absent.
+    Ended,
 }
 
 impl StreamState {
@@ -92,31 +104,31 @@ impl StreamState {
             buf,
             read: 0,
             write: 0,
-            eof: false,
-            saw_end: false,
-            received: false,
+            life: Life::Unopened,
         }
     }
 }
 
 pub fn inspect(s: &StreamState) -> StreamStatus {
     let bytes = &s.buf[s.read..s.write];
-    if s.saw_end {
-        return match (bytes.is_empty(), s.eof) {
-            (false, _) => StreamStatus::Invalid(StreamError::DataAfterEnd),
-            (true, true) => StreamStatus::Ended,
-            (true, false) => StreamStatus::NeedBytes,
-        };
+    match (s.life, bytes.is_empty()) {
+        (Life::EndSeen | Life::Ended, false) => {
+            return StreamStatus::Invalid(StreamError::DataAfterEnd)
+        }
+        (Life::EndSeen, true) => return StreamStatus::NeedBytes,
+        (Life::Ended, true) => return StreamStatus::Ended,
+        (Life::Unopened | Life::Open | Life::Closed, _) => {}
     }
+    let closed = s.life == Life::Closed;
     let Some(header) = bytes.get(..HEADER_BYTES) else {
-        return starved(s.eof, bytes.is_empty());
+        return starved(closed, bytes.is_empty());
     };
     let frame = match parse_header(header) {
         Ok(frame) => frame,
         Err(error) => return StreamStatus::Invalid(error),
     };
     if bytes.len() < HEADER_BYTES + frame.len {
-        return starved(s.eof, false);
+        return starved(closed, false);
     }
     StreamStatus::FrameReady(frame)
 }
@@ -131,7 +143,12 @@ pub fn payload(s: &StreamState, frame: Frame) -> &[u8] {
 pub fn consume(s: &mut StreamState, frame: Frame) {
     debug_assert_eq!(inspect(s), StreamStatus::FrameReady(frame));
     s.read += HEADER_BYTES + frame.len;
-    s.saw_end = frame.kind == FrameKind::End;
+    if frame.kind == FrameKind::End {
+        s.life = match s.life {
+            Life::Closed => Life::Ended,
+            _ => Life::EndSeen,
+        };
+    }
     if s.read == s.write {
         s.read = 0;
         s.write = 0;
@@ -141,7 +158,7 @@ pub fn consume(s: &mut StreamState, frame: Frame) {
 /// Space the host may write into before [`commit`]. Empty only once the transport has ended
 /// or a complete frame is buffered: an incomplete frame always has room to finish.
 pub fn spare(s: &mut StreamState) -> &mut [u8] {
-    if s.eof {
+    if closed(s) {
         return &mut [];
     }
     if s.read > 0 && s.buf.len() - s.read < MAX_FRAME {
@@ -154,31 +171,41 @@ pub fn spare(s: &mut StreamState) -> &mut [u8] {
 
 /// Record that the host wrote `n` bytes at the start of [`spare`].
 pub fn commit(s: &mut StreamState, n: usize) -> Result<(), StreamError> {
-    if s.eof {
+    if closed(s) {
         return Err(StreamError::InputAfterEof);
     }
     if n > s.buf.len() - s.write {
         return Err(StreamError::Overfilled);
     }
     s.write += n;
-    s.received |= n > 0;
+    if s.life == Life::Unopened && n > 0 {
+        s.life = Life::Open;
+    }
     Ok(())
 }
 
 /// The host's transport has closed; no more bytes will be committed.
 pub fn end(s: &mut StreamState) {
-    s.eof = true;
+    s.life = match s.life {
+        Life::Unopened | Life::Open => Life::Closed,
+        Life::EndSeen | Life::Ended => Life::Ended,
+        Life::Closed => Life::Closed,
+    };
 }
 
 /// The producer never opened this stream, so it sends nothing, not even an End frame: a
 /// producer with no rows for this reducer. Only a stream that has had no input can be absent.
 pub fn absent(s: &mut StreamState) -> Result<(), StreamError> {
-    if s.eof || s.received {
+    if s.life != Life::Unopened {
         return Err(StreamError::AbsentAfterInput);
     }
-    s.eof = true;
-    s.saw_end = true;
+    s.life = Life::Ended;
     Ok(())
+}
+
+/// The transport has closed.
+fn closed(s: &StreamState) -> bool {
+    matches!(s.life, Life::Closed | Life::Ended)
 }
 
 /// Write a frame header for a `len`-byte payload into `out[..HEADER_BYTES]`.
@@ -198,8 +225,8 @@ pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
     header[8..12].copy_from_slice(&(len as u32).to_le_bytes());
 }
 
-fn starved(eof: bool, empty: bool) -> StreamStatus {
-    match (eof, empty) {
+fn starved(closed: bool, empty: bool) -> StreamStatus {
+    match (closed, empty) {
         (false, _) => StreamStatus::NeedBytes,
         (true, true) => StreamStatus::Invalid(StreamError::MissingEnd),
         (true, false) => StreamStatus::Invalid(StreamError::Truncated),

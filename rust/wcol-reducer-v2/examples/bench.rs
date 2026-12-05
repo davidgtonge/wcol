@@ -41,7 +41,7 @@ use wcol_reducer_v2::agg::Agg;
 use wcol_reducer_v2::pwcl::{AggSpec, Schema};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 
-use host::run_v2;
+use host::{mib, run_v2, Rng};
 use wcol_reducer_v2::{Limit, Reducer};
 
 const RUNS: usize = 3;
@@ -63,17 +63,6 @@ fn measure<T>(mut f: impl FnMut() -> T) -> (T, Duration, usize) {
 }
 
 // --- Inputs ----------------------------------------------------------------------------------
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-}
 
 struct Shape {
     name: &'static str,
@@ -407,6 +396,7 @@ fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
                             Agg::SumFloat => s.sum_f.to_bits().into(),
                             Agg::MinFloat => s.min_f.to_bits().into(),
                             Agg::MaxFloat => s.max_f.to_bits().into(),
+                            Agg::Sketch => unimplemented!("v2 takes sketches from stage 2"),
                         };
                         (s.count, value)
                     })
@@ -554,10 +544,6 @@ fn shapes(scale: usize) -> Vec<Shape> {
             ..distinct("", Key::StringInt, 10, 0.25)
         },
     ]
-}
-
-fn mib(bytes: usize) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
 }
 
 fn main() {

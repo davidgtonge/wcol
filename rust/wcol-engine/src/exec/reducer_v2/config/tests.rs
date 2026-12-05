@@ -1,4 +1,5 @@
 use wcol_reducer_v2::pwcl::{self, Cursor};
+use wcol_reducer_v2::Invalid;
 
 use super::*;
 use crate::exec::partial_state_to_wcs_bytes;
@@ -151,6 +152,32 @@ fn the_config_decodes_the_engines_partials_for_every_clickbench_shape() {
         ),
         program(&[URL], vec![agg(Kind::CountDistinct, Some(USER))]),
         program(&[REGION], vec![agg(Kind::CountDistinct, Some(URL))]),
+        // approx_count_distinct: A2; A3; A4, here of an integer and a float column; and one
+        // beside a COUNT(DISTINCT).
+        program(&[REGION], vec![agg(Kind::ApproxDistinct, Some(USER))]),
+        program(
+            &[REGION],
+            vec![
+                agg(Kind::Sum, Some(PRICE)),
+                agg(Kind::CountStar, None),
+                agg(Kind::Avg, Some(USER)),
+                agg(Kind::ApproxDistinct, Some(USER)),
+            ],
+        ),
+        program(
+            &[REGION],
+            vec![
+                agg(Kind::ApproxDistinct, Some(USER)),
+                agg(Kind::ApproxDistinct, Some(PRICE)),
+            ],
+        ),
+        program(
+            &[REGION],
+            vec![
+                agg(Kind::CountDistinct, Some(URL)),
+                agg(Kind::ApproxDistinct, Some(USER)),
+            ],
+        ),
     ];
     for program in &shapes {
         let config = config(program, 1).unwrap();
@@ -202,8 +229,16 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
 
 #[test]
 fn the_table_is_the_largest_that_fits_the_shared_target() {
-    for (group_by, share) in [(&[REGION][..], 1), (&[REGION], 4), (&[USER, URL], 1)] {
-        let program = program(group_by, vec![agg(Kind::CountStar, None)]);
+    let count = || vec![agg(Kind::CountStar, None)];
+    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let cases = [
+        (&[REGION][..], 1, count()),
+        (&[REGION], 4, count()),
+        (&[USER, URL], 1, count()),
+        (&[REGION], 1, sketches()),
+    ];
+    for (group_by, share, aggregates) in cases {
+        let program = program(group_by, aggregates);
         let target = (16 << 20) / share as usize;
         let c = config(&program, share).unwrap();
         let rows = c.schema.row_words();
@@ -264,12 +299,24 @@ fn programs_v2_cannot_run_are_rejected() {
         )),
         Unsupported::Invalid(_)
     ));
+    // Four sketches do not fit a frame; the engine keeps them.
     assert_eq!(
-        reject(program(&[], vec![agg(Kind::ApproxDistinct, Some(URL))])),
-        Unsupported::Aggregate(AggKind::ApproxDistinct)
+        reject(program(
+            &[REGION],
+            vec![agg(Kind::ApproxDistinct, Some(USER)); 4]
+        )),
+        Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
     );
     assert_eq!(
         reject(program(&[], vec![agg(Kind::Sum, Some(URL))])),
+        Unsupported::NotANumber(URL)
+    );
+    // As the scans, which sketch only numbers.
+    assert_eq!(
+        reject(program(
+            &[REGION],
+            vec![agg(Kind::ApproxDistinct, Some(URL))]
+        )),
         Unsupported::NotANumber(URL)
     );
     assert_eq!(

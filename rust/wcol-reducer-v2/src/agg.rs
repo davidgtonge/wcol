@@ -9,6 +9,10 @@
 //!
 //! AVG keeps a SUM's state; COUNT(*) and COUNT keep a [`Agg::Count`]. Which result to output is
 //! decided when the result is written, not here.
+//!
+//! `approx_count_distinct` keeps a [`Agg::Sketch`]: its count, then the engine's HyperLogLog
+//! registers, whose merge is a register-wise maximum. Every row is still a fixed number of
+//! words, so a sketch takes the same 16 KiB whether few of its registers are set or all.
 
 use core::ops::Range;
 
@@ -21,19 +25,30 @@ pub enum Agg {
     MaxInt,
     MinFloat,
     MaxFloat,
+    /// A count and [`REGISTERS`] HyperLogLog registers.
+    Sketch,
 }
 
 impl Agg {
     /// Words this aggregate occupies in a row: its count, then an `i128` (low word first), an
-    /// `f64` sum's bits or a float min/max's [`float_key`].
+    /// `f64` sum's bits, a float min/max's [`float_key`], or a sketch's registers.
     pub const fn words(self) -> usize {
         match self {
             Agg::Count => 1,
             Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => 2,
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => 3,
+            Agg::Sketch => 1 + REGISTERS / 8,
         }
     }
 }
+
+/// A sketch's registers: the engine's precision of 14 bits. Register `i` is byte `i % 8` of the
+/// sketch's word `1 + i / 8`, little-endian, so a dense sketch's bytes are its words.
+pub const REGISTERS: usize = 1 << 14;
+
+/// The highest rank a register holds: one more than the 50 hash bits left after the 14 that
+/// pick the register. Below `0x80`, which [`max_registers`] relies on.
+pub const MAX_RANK: u8 = 51;
 
 /// The largest count a state may hold. Partials carry counts as `i64`, so a count past this
 /// would merge here and then be unreadable by the next reducer.
@@ -43,7 +58,8 @@ pub fn row_words(aggs: &[Agg]) -> usize {
     aggs.iter().map(|agg| agg.words()).sum()
 }
 
-/// One aggregate's state, as the boundary reads and writes it. Empty when `count` is zero.
+/// One aggregate's state, as the boundary reads and writes it. Empty when `count` is zero. A
+/// sketch's state is its count: its registers cross the boundary as bytes, not as a `State`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Count(u64),
@@ -76,7 +92,7 @@ pub fn merge_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) -> Result<(), AggEr
 /// The state in `w`, one aggregate's words of a row (its span from [`spans`]).
 pub fn read(agg: Agg, w: &[u64]) -> State {
     match agg {
-        Agg::Count => State::Count(w[0]),
+        Agg::Count | Agg::Sketch => State::Count(w[0]),
         Agg::SumInt | Agg::MinInt | Agg::MaxInt => State::Int {
             count: w[0],
             value: int_at(w),
@@ -92,7 +108,8 @@ pub fn read(agg: Agg, w: &[u64]) -> State {
     }
 }
 
-/// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]).
+/// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A sketch's
+/// registers are emptied, for the caller to set.
 pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
     if count > MAX_COUNT {
@@ -100,6 +117,10 @@ pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
     }
     match (agg, state) {
         (Agg::Count, State::Count(count)) => w[0] = count,
+        (Agg::Sketch, State::Count(count)) => {
+            w[0] = count;
+            w[1..].fill(0);
+        }
         (Agg::SumInt | Agg::MinInt | Agg::MaxInt, State::Int { count, value }) => {
             w[0] = count;
             set_int(w, value);
@@ -171,12 +192,24 @@ fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
     d[0] += s[0];
     match agg {
         Agg::Count => {}
+        Agg::Sketch => max_registers(&mut d[1..], &s[1..]),
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
         Agg::SumFloat => d[1] = (f64::from_bits(d[1]) + f64::from_bits(s[1])).to_bits(),
         Agg::MinFloat => d[1] = d[1].min(s[1]),
         Agg::MaxFloat => d[1] = d[1].max(s[1]),
+    }
+}
+
+/// Raise each register in `d` to `s`'s, eight at a time. No rank sets a byte's top bit, so
+/// `(d | HIGH) - s` borrows within no byte but its own, and leaves a byte's top bit set exactly
+/// where `d`'s register is at least `s`'s.
+fn max_registers(d: &mut [u64], s: &[u64]) {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    for (d, &s) in d.iter_mut().zip(s) {
+        let keep = ((((*d | HIGH) - s) & HIGH) >> 7) * 0xff;
+        *d = (*d & keep) | (s & !keep);
     }
 }
 
@@ -225,6 +258,7 @@ pub(crate) fn canonical(v: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
+    use wcol_engine::ops::query::hll::Hll;
 
     const ALL: [Agg; 7] = [
         Agg::Count,
@@ -419,6 +453,128 @@ mod tests {
         assert!(
             matches!(read_at(&aggs, &only_nan, 0), State::Float { value, .. } if value.is_nan())
         );
+    }
+
+    /// The engine's sketch of `values`, as its registers.
+    fn engine_sketch(values: impl IntoIterator<Item = i64>) -> (Hll, Vec<u8>) {
+        let mut hll = Hll::new();
+        for v in values {
+            hll.insert_i64(v);
+        }
+        let registers = registers(&hll);
+        (hll, registers)
+    }
+
+    /// A sketch's registers, read from the engine's encoding.
+    fn registers(hll: &Hll) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        hll.encode(&mut bytes);
+        let mut out = vec![0; REGISTERS];
+        match bytes[0] {
+            0 => {
+                for entry in bytes[5..].chunks_exact(3) {
+                    out[usize::from(u16::from_le_bytes([entry[0], entry[1]]))] = entry[2];
+                }
+            }
+            _ => out.copy_from_slice(&bytes[1..]),
+        }
+        out
+    }
+
+    /// A row of one sketch: `count`, then `registers`.
+    fn sketch_row(count: u64, registers: &[u8]) -> Vec<u64> {
+        let mut row = vec![0; Agg::Sketch.words()];
+        write(Agg::Sketch, &mut row, State::Count(count)).unwrap();
+        for (word, bytes) in row[1..].iter_mut().zip(registers.chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+        row
+    }
+
+    fn row_registers(row: &[u64]) -> Vec<u8> {
+        row[1..]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn sketches_merge_as_the_engines_do() {
+        let mut rng = Rng::new(11);
+        // Empty, sparse and dense sketches, overlapping or not, and ranks up to the highest.
+        let sizes = [0, 1, 40, 3_000, 5_461, 5_462, 20_000, 200_000];
+        for &a in &sizes {
+            for &b in &sizes {
+                let start = rng.below(100_000) as i64;
+                let (mut engine, ours) = engine_sketch(0..a);
+                let (theirs, other) = engine_sketch(start..start + b);
+                let mut row = sketch_row(a as u64, &ours);
+                merge_row(&[Agg::Sketch], &mut row, &sketch_row(b as u64, &other)).unwrap();
+                engine.merge(&theirs);
+                assert_eq!(row_registers(&row), registers(&engine), "{a} and {b}");
+                assert_eq!(row[0], (a + b) as u64);
+            }
+        }
+        let mut top = vec![0; REGISTERS];
+        top[7] = MAX_RANK;
+        let mut row = sketch_row(1, &vec![MAX_RANK - 1; REGISTERS]);
+        merge_row(&[Agg::Sketch], &mut row, &sketch_row(1, &top)).unwrap();
+        assert_eq!(row_registers(&row)[7], MAX_RANK);
+        assert_eq!(row_registers(&row)[8], MAX_RANK - 1);
+    }
+
+    #[test]
+    fn an_empty_sketch_takes_the_other_whole_and_its_stale_registers_are_ignored() {
+        let (_, registers) = engine_sketch(0..9_000);
+        let full = sketch_row(9_000, &registers);
+        let mut stale = sketch_row(0, &vec![0; REGISTERS]);
+        stale[1..].fill(0x2a2a_2a2a_2a2a_2a2a);
+        let mut into_stale = stale.clone();
+        merge_row(&[Agg::Sketch], &mut into_stale, &full).unwrap();
+        assert_eq!(into_stale, full);
+        let mut from_stale = full.clone();
+        merge_row(&[Agg::Sketch], &mut from_stale, &stale).unwrap();
+        assert_eq!(from_stale, full);
+        // Writing a sketch's count empties its registers, for the caller to set.
+        let mut written = stale.clone();
+        write(Agg::Sketch, &mut written, State::Count(3)).unwrap();
+        assert_eq!(written, sketch_row(3, &vec![0; REGISTERS]));
+        assert!(written[1..].iter().all(|&word| word == 0));
+    }
+
+    #[test]
+    fn a_sketch_beside_other_aggregates_merges_and_overflows_as_they_do() {
+        let aggs = [Agg::Count, Agg::Sketch, Agg::SumInt];
+        let (_, a) = engine_sketch(0..10);
+        let (_, b) = engine_sketch(5..50);
+        let build = |count: u64, registers: &[u8]| {
+            let mut row = row(
+                &aggs,
+                &[
+                    State::Count(count),
+                    State::Count(count),
+                    one(Agg::SumInt, 2),
+                ],
+            );
+            let sketch = spans(&aggs).nth(1).unwrap().1;
+            row[sketch].copy_from_slice(&sketch_row(count, registers));
+            row
+        };
+        let mut dst = build(10, &a);
+        merge_row(&aggs, &mut dst, &build(45, &b)).unwrap();
+        let (_, union) = engine_sketch(0..50);
+        let sketch = spans(&aggs).nth(1).unwrap().1;
+        assert_eq!(row_registers(&dst[sketch.clone()]), union);
+        assert_eq!(read_at(&aggs, &dst, 0), State::Count(55));
+        assert_eq!(read_at(&aggs, &dst, 1), State::Count(55));
+
+        let before = build(MAX_COUNT, &a);
+        let mut dst = before.clone();
+        assert_eq!(
+            merge_row(&aggs, &mut dst, &build(1, &b)),
+            Err(AggError::Overflow)
+        );
+        assert_eq!(dst, before);
     }
 
     #[test]

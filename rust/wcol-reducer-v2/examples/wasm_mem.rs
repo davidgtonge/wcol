@@ -5,15 +5,17 @@
 //! cargo build --release --example wasm_mem --target wasm32-wasip1
 //! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm [scale] [shape]
 //! wasmtime -W max-memory-size=134217728 target/wasm32-wasip1/release/examples/wasm_mem.wasm oom
-//! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm distinct
+//! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm schemas
 //! ```
 //!
-//! `distinct` checks only what `new` takes for COUNT(DISTINCT) schemas: v2 encodes groups, not
-//! (group, value) pairs, so it cannot build their inputs; `examples/bench.rs` times those.
+//! `schemas` checks only what `new` takes for ClickBench's COUNT(DISTINCT) and
+//! approx_count_distinct schemas: v2 encodes groups, not (group, value) pairs, so it cannot build
+//! the former's inputs; `examples/bench.rs` times those.
 //!
 //! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one
-//! shape per instance gives that shape's own high-water mark. Inputs are encoded by v2 itself, so nothing from the engine (which installs its own Wasm
-//! allocator) is linked. Natively it runs too, without the linear-memory figures.
+//! shape per instance gives that shape's own high-water mark. Inputs are encoded by v2 itself,
+//! so nothing from the engine (which installs its own Wasm allocator) is linked. Natively it
+//! runs too, without the linear-memory figures.
 
 #[path = "common/host.rs"]
 mod host;
@@ -26,27 +28,14 @@ use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_reducer_v2::table::Batch;
 use wcol_reducer_v2::Reducer;
 
+use host::{mib, Rng};
+
 /// Linear memory now, in bytes; zero when not running as Wasm.
 fn memory() -> usize {
     #[cfg(target_arch = "wasm32")]
     return core::arch::wasm32::memory_size(0) * 65536;
     #[cfg(not(target_arch = "wasm32"))]
     0
-}
-
-fn mib(bytes: usize) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
 }
 
 struct Shape {
@@ -76,7 +65,8 @@ fn schema(shape: &Shape) -> Schema {
 /// A node's state for `count` rows all holding `v`.
 fn state(agg: Agg, count: u64, v: i64) -> State {
     match agg {
-        Agg::Count => State::Count(count),
+        // Its registers stay empty: the state only sizes the reducer.
+        Agg::Count | Agg::Sketch => State::Count(count),
         Agg::SumInt => State::Int {
             count,
             value: i128::from(v) * i128::from(count),
@@ -238,8 +228,9 @@ fn measure_shapes(scale: usize, only: &str) {
     }
 }
 
-/// For ClickBench's COUNT(DISTINCT) shapes, what `new` takes against `bytes_for`.
-fn distinct_schemas() {
+/// For ClickBench's COUNT(DISTINCT) and approx_count_distinct shapes, what `new` takes against
+/// `bytes_for`.
+fn clickbench_schemas() {
     let distinct = AggSpec {
         kind: pwcl::COUNT_DISTINCT,
         column: 0,
@@ -263,17 +254,27 @@ fn distinct_schemas() {
             agg: Agg::SumInt,
         },
     ];
-    // (name, key parts with the value last, string mask, aggregates)
+    let approx = |column| AggSpec {
+        kind: pwcl::APPROX_DISTINCT,
+        column,
+        agg: Agg::Sketch,
+    };
+    let a3 = vec![q9[1], q9[2], q9[3], approx(4)];
+    // (name, key parts, with a COUNT(DISTINCT)'s value last, string mask, aggregates, groups).
+    // A sketch takes 16 KiB of a group's row, so a reducer holds few groups with one.
     let shapes = [
-        ("Q4: global", 1, 0, vec![distinct]),
-        ("Q8: one int group", 2, 0, vec![distinct]),
-        ("Q9: Q8 and 3 aggregates", 2, 0, q9),
-        ("Q13: string group", 2, 0b01, vec![distinct]),
+        ("Q4: global", 1, 0, vec![distinct], 100_000),
+        ("Q8: one int group", 2, 0, vec![distinct], 100_000),
+        ("Q9: Q8 and 3 aggregates", 2, 0, q9, 100_000),
+        ("Q13: string group", 2, 0b01, vec![distinct], 100_000),
+        ("A2: one sketch", 1, 0, vec![approx(4)], 2_000),
+        ("A3: A2 and 3 aggregates", 1, 0, a3, 2_000),
+        ("A4: two sketches", 1, 0, vec![approx(4), approx(5)], 2_000),
     ];
     println!("{:<24} {:>9} {:>9}", "shape", "bytes_for", "new heap");
-    for (name, parts, strings, specs) in shapes {
+    for (name, parts, strings, specs, groups) in shapes {
         let schema = Schema::new(parts, 0, strings, specs).expect("a valid schema");
-        let config = host::config(schema, INPUTS, 100_000);
+        let config = host::config(schema, INPUTS, groups);
         let expect = Reducer::bytes_for(&config).expect("a config that fits");
         let heap = host::live();
         let r = Reducer::new(config).expect("memory for the reducer");
@@ -317,7 +318,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("oom") => out_of_memory(),
-        Some("distinct") => distinct_schemas(),
+        Some("schemas") => clickbench_schemas(),
         scale => {
             let scale = scale.map_or(1, |s| s.parse().expect("scale"));
             measure_shapes(scale, args.get(2).map_or("", String::as_str));

@@ -52,9 +52,9 @@ read-ahead learns to serve reads of varying length (decision 7).
      wire kind and v2's `Agg` (SUM of a DOUBLE is `SumFloat`, and so on). AVG is a SUM.
    - `Limit`: `skip`, `fetch`, `rank` as given (see decision 5).
    - Sizes: see decision 4.
-   - Anything v2 cannot represent (approx distinct, an unsupported column type) is an error
-     here. The planner never emits such a program (step 4). COUNT(DISTINCT) came later
-     ([count-distinct.md](count-distinct.md)).
+   - Anything v2 cannot represent (an unsupported column type) is an error here. The planner
+     never emits such a program (step 4). COUNT(DISTINCT) and approx distinct came later
+     ([count-distinct.md](count-distinct.md), [approx-distinct.md](approx-distinct.md)).
 3. **Driver** (engine): `Driver::ReducerV2` in `stream_pool.rs`, a translator between the pool's
    ports and v2's `Action`s and `Event`s, owning nothing v2 already owns:
    - Input slot bytes are copied into `input_spare` (`Event::Input`); an ended port is

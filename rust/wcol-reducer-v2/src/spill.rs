@@ -24,8 +24,10 @@
 //!
 //! Rows of (group, value) pairs merge as groups do, and fold into their groups only in the
 //! final pass ([`crate::fold`]): the held pair is complete once a different key arrives, and a
-//! group once a pair of another group arrives, its pairs being adjacent in key order. Pairs that
-//! never spilled are output by a final pass over the resident table, sorted as a spill sorts it.
+//! group once a pair of another group arrives, its pairs being adjacent in key order.
+//!
+//! When nothing spilled, the final pass reads the resident table instead of runs: pairs sorted
+//! as a spill sorts them, groups in table order.
 //!
 //! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
 //! match, or a run that ends partway through a record) fails the job before it is used.
@@ -36,12 +38,13 @@ use crate::agg::merge_row;
 use crate::fold;
 use crate::heap::{sift_down, sift_up};
 use crate::key;
+use crate::pwcl::{self, Keys};
 use crate::rank;
 use crate::run::{self, Next};
-use crate::table::{clear, Batch, GroupTable};
+use crate::table::{clear, GroupTable};
 use crate::{
-    issue, pwcl, unsent_passed_rows, AfterSeal, Error, Io, Merge, Phase, Reducer, Run, Sink,
-    Source, Then,
+    encode_output, issue, AfterSeal, Error, Io, Merge, Phase, Reducer, Run, Sink, Source, Stage,
+    Then,
 };
 
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
@@ -53,14 +56,11 @@ pub(crate) struct Entry {
     key_end: usize,
 }
 
-pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
+pub(crate) fn start_spill(r: &mut Reducer, then: Then) {
     if r.runs.len() == r.config.max_runs {
-        // Merging at least two runs into one makes room; a single run cannot shrink.
-        if r.runs.len() < 2 {
-            return Err(Error::TooManyRuns);
-        }
+        // At least two runs, so a pass merging them into one makes room.
         start_pass(r, then);
-        return Ok(());
+        return;
     }
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
     r.phase = Phase::Spilling {
@@ -68,19 +68,18 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
         written: 0,
         then,
     };
-    Ok(())
 }
 
 /// Write the next buffer of resident groups, in key order, or seal the run once all are
 /// written.
-pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) {
+pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Result<(), Error> {
     let len = r.table.len();
     if written == len {
         r.phase = Phase::Sealing {
             run,
             after: AfterSeal::Spill(then),
         };
-        return;
+        return Ok(());
     }
     let (mut filled, mut groups) = (0, 0);
     for &id in &r.ws.order[written..len] {
@@ -91,6 +90,11 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) {
         }
     }
     // The buffer holds a longest record, so every write takes at least one group.
+    if groups == 0 {
+        return Err(Error::Internal(
+            "a group does not fit an empty spill buffer",
+        ));
+    }
     issue(
         r,
         Io::Write {
@@ -99,6 +103,7 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) {
             groups,
         },
     );
+    Ok(())
 }
 
 /// `run` is sealed: register it and release what it now holds.
@@ -125,6 +130,7 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         false => Sink::Run {
             run: new_run(r),
             filled: 0,
+            then,
         },
         true => output_sink(r),
     };
@@ -133,27 +139,54 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         opened: 0,
         heap_len: 0,
     };
-    r.phase = pass(r, source, sink, then);
+    r.phase = pass(r, source, sink);
 }
 
-/// Output the resident pairs, none of which spilled: a final pass over them in key order.
-pub(crate) fn fold_table(r: &mut Reducer) {
-    sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
-    let sink = output_sink(r);
-    r.phase = pass(r, Source::Table { next: 0 }, sink, Then::Finish);
+/// Output the resident groups, none of which spilled: a final pass over the table. Pairs go in
+/// key order, so that each group's pairs are adjacent and fold. Groups are already whole, so
+/// they go in table order, a rank having cut them first without sorting them all.
+pub(crate) fn output_table(r: &mut Reducer) {
+    let n = r.table.len();
+    let sink = match r.config.schema.keys() {
+        Keys::Pairs { .. } => {
+            sort_groups(&r.table, &mut r.ws.order[..n]);
+            output_sink(r)
+        }
+        Keys::Groups(_) => {
+            let ws = &mut r.ws;
+            if let Some(rank) = r.dims.rank {
+                rank::cut_table(
+                    &mut r.table,
+                    rank.word,
+                    &mut ws.top,
+                    &mut ws.order,
+                    &mut ws.held_key,
+                );
+            }
+            table_order(&mut ws.order[..r.table.len()]);
+            Sink::Output {
+                stage: Stage::Frames {
+                    cut: rank::Cut::All,
+                },
+                folded: None,
+            }
+        }
+    };
+    r.phase = pass(r, Source::Table { next: 0 }, sink);
 }
 
-/// The sink of a final pass: output frames, after counting the groups when the query ranks.
+/// The sink of a final pass over complete groups: output frames, after counting the groups
+/// when the query ranks.
 fn output_sink(r: &Reducer) -> Sink {
-    match r.dims.rank {
-        Some(_) => Sink::Counts {
-            len: 0,
-            folded: None,
-        },
-        None => Sink::Frames {
+    let stage = match r.dims.rank {
+        Some(_) => Stage::Counts { len: 0 },
+        None => Stage::Frames {
             cut: rank::Cut::All,
-            folded: None,
         },
+    };
+    Sink::Output {
+        stage,
+        folded: None,
     }
 }
 
@@ -194,7 +227,7 @@ pub(crate) fn order_pass(runs: &mut [Run], fan_in: usize) -> usize {
 }
 
 /// A pass over `source` from its start.
-fn pass(r: &mut Reducer, source: Source, sink: Sink, then: Then) -> Phase {
+fn pass(r: &mut Reducer, source: Source, sink: Sink) -> Phase {
     if let Source::Runs { inputs, .. } = source {
         r.ws.inputs[..inputs].fill(run::Cursor::default());
     }
@@ -203,7 +236,6 @@ fn pass(r: &mut Reducer, source: Source, sink: Sink, then: Then) -> Phase {
         sink,
         held: None,
         buffered: 0,
-        then,
     })
 }
 
@@ -247,8 +279,10 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
 fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
     if m.held.is_some() {
         put_held(r, &mut m)?;
-    } else if matches!(m.sink.folded(), Some(Some(_))) {
-        put(r, &mut m, Held::Folded)?;
+    } else if let Some(folded) = m.sink.folded() {
+        if put(r, &mut m, Held::Folded(folded))? {
+            set_folded(&mut m, None);
+        }
     } else if m.buffered > 0 {
         flush(r, &m)?;
     } else {
@@ -264,7 +298,7 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
 /// group sent the buffer instead.
 fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
     let d = r.dims;
-    let base = c * d.block;
+    let base = c * r.config.io_bytes;
     // An input in the heap has a whole record at its position.
     let (key, row, end) = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, d.row_words);
     let same = m
@@ -346,8 +380,9 @@ pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(),
     Ok(())
 }
 
-/// Discard the runs the last pass merged, at the front of the runs, then continue: spill the resident groups if the pass
-/// made room for them, merge again, or close once every run has been merged into the output.
+/// Discard the runs the last pass merged, at the front of the runs, then continue: spill the
+/// resident groups if the pass made room for them, merge again, or close once every run has
+/// been merged into the output.
 pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Error> {
     if left > 0 {
         let run = r.runs[0].id;
@@ -355,15 +390,18 @@ pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Er
     } else if r.runs.is_empty() {
         r.phase = Phase::Closing;
     } else if !r.table.is_empty() {
-        start_spill(r, then)?;
+        start_spill(r, then);
     } else {
-        start_pass(r, Then::Finish);
+        match then {
+            Then::Finish => start_pass(r, Then::Finish),
+            // Receiving passes only make room for a full table to spill.
+            Then::Receive => return Err(Error::Internal("a pass made room for no groups")),
+        }
     }
     Ok(())
 }
 
 fn end_pass(r: &mut Reducer, m: Merge) {
-    let then = m.then;
     let (inputs, again) = match m.source {
         Source::Runs { inputs, .. } => (
             inputs,
@@ -376,31 +414,46 @@ fn end_pass(r: &mut Reducer, m: Merge) {
         Source::Table { .. } => (0, Source::Table { next: 0 }),
     };
     r.phase = match m.sink {
-        Sink::Run { run, .. } => Phase::Sealing {
+        Sink::Run { run, then, .. } => Phase::Sealing {
             run,
             after: AfterSeal::Pass { inputs, then },
         },
         // Pass B takes the same groups again, now knowing which to output.
-        Sink::Counts { len, .. } => {
-            let cut = rank::cut(&r.ws.top, len);
-            let sink = Sink::Frames { cut, folded: None };
-            pass(r, again, sink, then)
+        Sink::Output {
+            stage: Stage::Counts { len },
+            ..
+        } => {
+            let stage = Stage::Frames {
+                cut: rank::cut(&r.ws.top, len),
+            };
+            let sink = Sink::Output {
+                stage,
+                folded: None,
+            };
+            pass(r, again, sink)
         }
-        Sink::Frames { .. } => Phase::Discarding { left: inputs, then },
+        Sink::Output {
+            stage: Stage::Frames { .. },
+            ..
+        } => Phase::Discarding {
+            left: inputs,
+            then: Then::Finish,
+        },
     };
 }
 
 /// What input `c`'s block holds next.
 fn next(r: &Reducer, c: usize) -> Next {
     let (cursor, d) = (r.ws.inputs[c], r.dims);
-    let unread = &r.ws.merge[c * d.block..][cursor.pos..cursor.end];
+    let unread = &r.ws.merge[c * r.config.io_bytes..][cursor.pos..cursor.end];
     let more = cursor.fetched < r.runs[c].bytes;
     run::next(unread, more, d.row_words, d.max_key)
 }
 
 fn read_block(r: &mut Reducer, c: usize) {
     let (cursor, run) = (r.ws.inputs[c], r.runs[c]);
-    let block = &mut r.ws.merge[c * r.dims.block..][..r.dims.block];
+    let io = r.config.io_bytes;
+    let block = &mut r.ws.merge[c * io..][..io];
     let (keep, len) = run::refill(block, cursor, run.bytes);
     issue(
         r,
@@ -416,7 +469,7 @@ fn read_block(r: &mut Reducer, c: usize) {
 
 /// Input `c`'s heap entry, for the whole record at its position.
 fn entry(r: &Reducer, c: usize) -> Entry {
-    let at = c * r.dims.block + r.ws.inputs[c].pos;
+    let at = c * r.config.io_bytes + r.ws.inputs[c].pos;
     let (key, ..) = run::parts(&r.ws.merge, at, r.dims.row_words);
     Entry {
         input: c,
@@ -431,11 +484,12 @@ fn less(merge: &[u8]) -> impl Fn(Entry, Entry) -> bool + '_ {
     move |a, b| key::cmp(key(a), key(b)).then(a.input.cmp(&b.input)) == Ordering::Less
 }
 
-/// Which held group to put: the merge's, or the group a final pass folds pairs into.
+/// Which held group to put, and its key's length: the merge's, or the group a final pass folds
+/// pairs into.
 #[derive(Clone, Copy)]
 enum Held {
-    Merged,
-    Folded,
+    Merged(usize),
+    Folded(usize),
 }
 
 /// Put the held group in the sink's buffer, as [`put`] does. When the sink outputs pairs, fold
@@ -445,13 +499,19 @@ enum Held {
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
     let value_at = r.config.schema.pair_value_at(&r.ws.held_key[..held]);
-    let (Some(&mut folded), Some(value_at)) = (m.sink.folded(), value_at) else {
-        return put(r, m, Held::Merged);
+    let (Sink::Output { folded, .. }, Some(value_at)) = (m.sink, value_at) else {
+        let put = put(r, m, Held::Merged(held))?;
+        if put {
+            m.held = None;
+        }
+        return Ok(put);
     };
     let ws = &r.ws;
     let same = folded == Some(value_at) && ws.folded_key[..value_at] == ws.held_key[..value_at];
-    if !same && folded.is_some() && !put(r, m, Held::Folded)? {
-        return Ok(false);
+    if let Some(folded) = folded.filter(|_| !same) {
+        if !put(r, m, Held::Folded(folded))? {
+            return Ok(false);
+        }
     }
     let (ws, schema) = (&mut r.ws, &r.config.schema);
     let pair = &ws.held_key[..held];
@@ -463,42 +523,29 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
         ws.folded_row.copy_from_slice(&ws.held_row);
     }
     m.held = None;
-    if let Some(folded) = m.sink.folded() {
-        *folded = Some(value_at);
-    }
+    set_folded(m, Some(value_at));
     Ok(true)
+}
+
+fn set_folded(m: &mut Merge, to: Option<usize>) {
+    if let Sink::Output { folded, .. } = &mut m.sink {
+        *folded = to;
+    }
 }
 
 /// Put a held group in the sink's buffer, or, when it does not fit, send the buffer instead.
 /// True when the group was put, which includes pass A observing its count and frames dropping
-/// a group the cut does not admit.
+/// a group the cut does not admit; the caller then lets go of it.
 fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     let (d, n) = (r.dims, m.buffered);
     let ws = &mut r.ws;
     let (key, row) = match which {
-        Held::Merged => (m.held.map(|len| &ws.held_key[..len]), &ws.held_row[..]),
-        Held::Folded => {
-            let folded = m.sink.folded().and_then(|folded| *folded);
-            (folded.map(|len| &ws.folded_key[..len]), &ws.folded_row[..])
-        }
-    };
-    let key = key.ok_or(Error::Internal("no held group"))?;
-    let taken = |m: &mut Merge| match which {
-        Held::Merged => m.held = None,
-        Held::Folded => {
-            if let Some(folded) = m.sink.folded() {
-                *folded = None;
-            }
-        }
+        Held::Merged(len) => (&ws.held_key[..len], &ws.held_row[..]),
+        Held::Folded(len) => (&ws.folded_key[..len], &ws.folded_row[..]),
     };
     // Without a rank, the sink is a run or frames under `Cut::All`: neither reads the count.
     let count = d.rank.map_or(0, |rank| row[rank.word]);
     let put = match &mut m.sink {
-        Sink::Counts { len, .. } => {
-            *len = rank::observe(&mut ws.top, *len, count);
-            taken(m);
-            return Ok(true);
-        }
         Sink::Run { filled, .. } => match run::put(&mut ws.spill[*filled..], key, row) {
             Some(len) => {
                 *filled += len;
@@ -506,12 +553,21 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             }
             None => false,
         },
-        Sink::Frames { cut, .. } => {
-            // Taken only once the group is put: a group that waits for a flush is admitted
+        Sink::Output {
+            stage: Stage::Counts { len },
+            ..
+        } => {
+            *len = rank::observe(&mut ws.top, *len, count);
+            return Ok(true);
+        }
+        Sink::Output {
+            stage: Stage::Frames { cut },
+            ..
+        } => {
+            // Admitted only once the group is put: a group that waits for a flush is admitted
             // again. A group not admitted leaves the cut as it was.
             let mut after = *cut;
             if !rank::admit(&mut after, count) {
-                taken(m);
                 return Ok(true);
             }
             let start = ws.key_offsets[n] as usize;
@@ -531,7 +587,6 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     };
     if put {
         m.buffered += 1;
-        taken(m);
     } else if n == 0 {
         // An empty buffer takes a longest group, so sending it could not make room.
         return Err(Error::Internal("a group does not fit an empty sink"));
@@ -544,8 +599,7 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
 fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
     let n = m.buffered;
     match m.sink {
-        Sink::Counts { .. } => return Err(Error::Internal("pass A buffers no groups")),
-        Sink::Run { run, filled } => issue(
+        Sink::Run { run, filled, .. } => issue(
             r,
             Io::Write {
                 run: run.id,
@@ -553,25 +607,17 @@ fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
                 groups: n,
             },
         ),
-        Sink::Frames { .. } => {
-            let rw = r.dims.row_words;
-            let passed = unsent_passed_rows(r);
-            let ws = &mut r.ws;
-            let batch = Batch {
-                key_offsets: &ws.key_offsets[..=n],
-                keys: &ws.keys,
-                rows: &ws.rows[..n * rw],
-            };
-            let len = pwcl::encode(
-                &mut ws.frame,
-                &mut ws.cells,
-                r.config.schema.output(),
-                r.dims.label,
-                passed,
-                batch,
-            );
-            issue(r, Io::Output { len, rows: n });
+        Sink::Output {
+            stage: Stage::Frames { .. },
+            ..
+        } => {
+            let len = encode_output(r, n);
+            issue(r, Io::Output { len });
         }
+        Sink::Output {
+            stage: Stage::Counts { .. },
+            ..
+        } => return Err(Error::Internal("pass A buffers no groups")),
     }
     Ok(())
 }
@@ -583,10 +629,14 @@ fn new_run(r: &mut Reducer) -> Run {
 }
 
 fn sort_groups(t: &GroupTable, order: &mut [u32]) {
+    table_order(order);
+    order.sort_unstable_by(|&a, &b| key::cmp(t.key(a as usize), t.key(b as usize)));
+}
+
+fn table_order(order: &mut [u32]) {
     for (id, slot) in order.iter_mut().enumerate() {
         *slot = id as u32;
     }
-    order.sort_unstable_by(|&a, &b| key::cmp(t.key(a as usize), t.key(b as usize)));
 }
 
 #[cfg(test)]

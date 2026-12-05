@@ -1,6 +1,6 @@
 # String keys: design
 
-Status: revised after review, for sign-off before any signed-off file changes.
+Status: approved and built.
 
 ## Why
 

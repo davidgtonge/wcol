@@ -2,8 +2,8 @@
 //! canonical keys and row-major aggregate rows, and encoded back.
 //!
 //! Supported: integer, float and string key parts with NULLs; COUNT(*), COUNT, SUM, AVG, MIN,
-//! MAX and COUNT(DISTINCT). Rejected as [`DecodeError::Unsupported`]: sketches
-//! (approx_count_distinct) and unknown header flags.
+//! MAX, COUNT(DISTINCT) and approx_count_distinct. Rejected as [`DecodeError::Unsupported`]:
+//! unknown header flags.
 //!
 //! A partial with a COUNT(DISTINCT) holds (group, value) pairs: the counted value is its last
 //! key part, and the aggregate a count of the pair's non-NULL rows. Such a schema's
@@ -19,7 +19,15 @@
 //! `flags & 1` (integer) plus the kind's own field otherwise, so those are all that is decoded
 //! and all that is encoded; the other stat columns are written as constant zero.
 //!
-//! A string key part's values follow the columns, in a trailer entry per part: its key index,
+//! An approx_count_distinct ([`APPROX_DISTINCT`]) is a count, in its stat columns as a COUNT's,
+//! and a HyperLogLog sketch per row, in a trailer entry per such aggregate after the columns:
+//! its aggregate index, `rows + 1` offsets and the encoded sketches. A sketch is sparse (tag 0,
+//! an entry count, then `(register u16, rank u8)` entries in register order) or dense (tag 1,
+//! then every register's rank); it is decoded into, and encoded from, the row's registers
+//! ([`Agg::Sketch`]). Encoding follows the engine's rule, sparse while at most [`SPARSE_MAX`]
+//! registers are set, so output sketches are the engine's bytes.
+//!
+//! A string key part's values follow the sketches, in a trailer entry per part: its key index,
 //! `rows + 1` offsets, the bytes, and a NULL flag per row. Its key column holds placeholder
 //! zeros and the same NULL flags.
 //!
@@ -29,12 +37,12 @@
 
 use core::ops::Range;
 
-use crate::agg::{self, Agg, State};
+use crate::agg::{self, Agg, AggError, State};
 use crate::bytes::{le_u32, le_u64};
 use crate::key::{self, Layout};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
-use crate::{filled, vec_with, ConfigError};
+use crate::{filled, vec_with, ConfigError, Invalid};
 
 const MAGIC: &[u8; 4] = b"PWCL";
 const VERSION: u8 = 5;
@@ -61,6 +69,17 @@ const INT_FLAGS: i64 = 1 | 4;
 /// (group, value) pair, the value being the last key part.
 pub const COUNT_DISTINCT: u8 = 7;
 const KIND_COUNT: u8 = 1;
+/// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
+pub const APPROX_DISTINCT: u8 = 6;
+
+/// Sketch encodings, by tag.
+const SPARSE: u8 = 0;
+const DENSE: u8 = 1;
+/// The most entries a sparse sketch has; the engine densifies one that would have more.
+const SPARSE_MAX: usize = agg::REGISTERS / 3;
+/// The longest sketch: the largest sparse one.
+const MAX_SKETCH: usize = 1 + 4 + 3 * SPARSE_MAX;
+const _: () = assert!(1 + agg::REGISTERS < MAX_SKETCH, "a dense sketch is shorter");
 
 /// What every partial frame of a job carries, fixed by the plan.
 #[derive(Clone, Debug)]
@@ -75,7 +94,7 @@ pub struct Schema {
 
 /// What a row's key is.
 #[derive(Clone, Debug)]
-enum Keys {
+pub(crate) enum Keys {
     /// A group's canonical key, of every key part.
     Groups(Layout),
     /// A COUNT(DISTINCT)'s (group, value) pair: the group's canonical key, then the counted
@@ -84,7 +103,8 @@ enum Keys {
 }
 
 /// One aggregate: its wire kind (0 COUNT(*), 1 COUNT, 2 SUM, 3 AVG, 4 MIN, 5 MAX,
-/// [`COUNT_DISTINCT`]), its wire column id, and the state the reducer keeps for it.
+/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`]), its wire column id, and the state the reducer keeps
+/// for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggSpec {
     pub kind: u8,
@@ -103,9 +123,10 @@ pub enum DecodeError {
     /// A feature outside the supported subset, including unknown header flags.
     Unsupported,
     Encoding(u8),
-    /// More rows or key bytes than the workspace holds, or a column with the wrong number of
-    /// values.
+    /// More rows than the payload has bytes, or a column with the wrong number of values.
     Rows,
+    /// More key bytes than the caller's workspace holds: a bug in the caller, not in the input.
+    Workspace,
     Trailing,
     /// A stat's integer flag disagrees with its aggregate's type.
     Type,
@@ -117,6 +138,12 @@ pub enum DecodeError {
     StringKey,
     /// A key longer than [`Schema::max_key_bytes`].
     KeyTooLong,
+    /// A sketch entry is missing, out of order or for another aggregate is `Schema`. Otherwise:
+    /// its offsets do not run from 0 to its length without decreasing, or a sketch is truncated,
+    /// has bytes after it, has an unknown tag, more than [`SPARSE_MAX`] or unsorted entries, a
+    /// register or rank out of range (a sparse entry's rank is 1 to [`agg::MAX_RANK`], a dense
+    /// rank at most that), or registers set with a count of zero.
+    Sketch,
 }
 
 /// A partial header's LIMIT (`u32::MAX` for none), OFFSET, and whether its groups were ranked by
@@ -145,14 +172,15 @@ pub struct Header {
 }
 
 /// Where decoding is in an [`open`]ed frame: each column's place, a [`Slot`] per decoded
-/// value, and each string entry's place. [`Cursor::new`] sizes it for a schema; [`open`] resets
-/// it for each frame, and [`decode_rows`] advances it.
+/// value, and each sketch and string entry's place. [`Cursor::new`] sizes it for a schema;
+/// [`open`] resets it for each frame, and [`decode_rows`] advances it.
 #[derive(Debug)]
 pub struct Cursor {
     /// Capacity [`Schema::columns`]; it never grows.
     columns: Vec<Column>,
     slots: Box<[Slot]>,
-    strings: Box<[Strings]>,
+    sketches: Box<[Spans]>,
+    strings: Box<[Spans]>,
 }
 
 impl Cursor {
@@ -160,7 +188,8 @@ impl Cursor {
         Ok(Self {
             columns: vec_with(schema.columns())?,
             slots: filled(schema.slots(), Slot::default())?,
-            strings: filled(schema.string_parts(), Strings::default())?,
+            sketches: filled(schema.sketches(), Spans::default())?,
+            strings: filled(schema.string_parts(), Spans::default())?,
         })
     }
 
@@ -170,7 +199,7 @@ impl Cursor {
         use core::mem::size_of;
         schema.columns() * size_of::<Column>()
             + schema.slots() * size_of::<Slot>()
-            + schema.string_parts() * size_of::<Strings>()
+            + (schema.sketches() + schema.string_parts()) * size_of::<Spans>()
     }
 }
 
@@ -198,10 +227,10 @@ impl Default for Slot {
     }
 }
 
-/// Where a string part's trailer entry is in an [`open`]ed payload: its `rows + 1` offsets and
-/// its bytes. Values are read by row, so these never move.
+/// Where a sketch or string part's trailer entry is in an [`open`]ed payload: its `rows + 1`
+/// offsets and its bytes. Values are read by row, so these never move.
 #[derive(Clone, Copy, Debug, Default)]
-struct Strings {
+struct Spans {
     offsets: usize,
     bytes: usize,
 }
@@ -250,10 +279,10 @@ impl Schema {
     ) -> Result<Self, ConfigError> {
         let within = |mask: u32| key_parts == 32 || mask >> key_parts == 0;
         if key_parts > 32 || !within(float_keys | string_keys) || float_keys & string_keys != 0 {
-            return Err(ConfigError::Invalid("key parts"));
+            return Err(ConfigError::Invalid(Invalid::KeyParts));
         }
         if key_parts == 0 && specs.is_empty() {
-            return Err(ConfigError::Invalid("no keys and no aggregates"));
+            return Err(ConfigError::Invalid(Invalid::Empty));
         }
         let fits = |s: &AggSpec| {
             use Agg::*;
@@ -263,10 +292,11 @@ impl Schema {
                     | (2 | 3, SumInt | SumFloat)
                     | (4, MinInt | MinFloat)
                     | (5, MaxInt | MaxFloat)
+                    | (APPROX_DISTINCT, Sketch)
             )
         };
         if !specs.iter().all(fits) {
-            return Err(ConfigError::Invalid("aggregate kind and state disagree"));
+            return Err(ConfigError::Invalid(Invalid::AggregateState));
         }
         let keys = keys(key_parts, float_keys, string_keys, &specs)?;
         let aggs = specs.iter().map(|s| s.agg).collect();
@@ -279,7 +309,7 @@ impl Schema {
             keys,
         };
         if frame_bytes(&schema, 1, 0) > MAX_PAYLOAD {
-            return Err(ConfigError::Invalid("one row does not fit a frame"));
+            return Err(ConfigError::Invalid(Invalid::RowTooLarge));
         }
         Ok(schema)
     }
@@ -332,6 +362,10 @@ impl Schema {
         matches!(self.keys, Keys::Pairs { .. })
     }
 
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     /// For pairs, where the value's key starts: the length of its group's key.
     pub fn pair_value_at(&self, key: &[u8]) -> Option<usize> {
         match &self.keys {
@@ -372,6 +406,17 @@ impl Schema {
 
     pub fn string_parts(&self) -> usize {
         self.string_keys.count_ones() as usize
+    }
+
+    /// Aggregates with a sketch: each has a trailer entry.
+    fn sketches(&self) -> usize {
+        self.sketch_spans().count()
+    }
+
+    /// Each aggregate with a sketch, in order: its index, and its words in a row.
+    fn sketch_spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let spans = agg::spans(&self.aggs).enumerate();
+        spans.filter_map(|(index, (g, words))| (g == Agg::Sketch).then_some((index, words)))
     }
 
     pub fn row_words(&self) -> usize {
@@ -427,14 +472,10 @@ fn keys(
         return Ok(Keys::Groups(layout(0..key_parts)));
     };
     if key_parts == 0 {
-        return Err(ConfigError::Invalid(
-            "COUNT(DISTINCT) needs its value as a key part",
-        ));
+        return Err(ConfigError::Invalid(Invalid::DistinctWithoutValue));
     }
     if distinct.any(|s| s.column != first.column) {
-        return Err(ConfigError::Invalid(
-            "COUNT(DISTINCT) of more than one column",
-        ));
+        return Err(ConfigError::Invalid(Invalid::DistinctColumns));
     }
     let last = key_parts - 1;
     let group = (1u32 << last) - 1;
@@ -546,16 +587,27 @@ fn read_directory(
     Ok(())
 }
 
-/// The trailer: no sketches, then an entry per string part, placed in `cursor.strings`.
-/// Returns the bytes of every string value in the frame.
+/// The trailer: an entry per sketch, placed in `cursor.sketches`, then an entry per string
+/// part, placed in `cursor.strings`. Returns the bytes of every string value in the frame.
+/// Sketches themselves are read as their rows are decoded.
 fn read_trailer(
     r: &mut Reader,
     schema: &Schema,
     rows: usize,
     cursor: &mut Cursor,
 ) -> Result<usize, DecodeError> {
-    if r.u32()? != 0 {
-        return Err(DecodeError::Unsupported);
+    if r.u32()? as usize != schema.sketches() {
+        return Err(DecodeError::Schema);
+    }
+    for (s, (index, _)) in cursor.sketches.iter_mut().zip(schema.sketch_spans()) {
+        if r.u32()? as usize != index {
+            return Err(DecodeError::Schema);
+        }
+        let (spans, len) = read_spans(r, rows)?;
+        if !ordered(r.b, spans, rows, len) {
+            return Err(DecodeError::Sketch);
+        }
+        *s = spans;
     }
     let entries = r.u32()? as usize;
     // The engine leaves out string entries when a partial has no rows.
@@ -568,22 +620,35 @@ fn read_trailer(
         if usize::from(r.u8()?) != part {
             return Err(DecodeError::Schema);
         }
-        let offsets = r.at;
-        let offsets_len = rows.checked_add(1).and_then(|n| n.checked_mul(4));
-        r.bytes(offsets_len.ok_or(DecodeError::Rows)?)?;
-        let len = r.u32()? as usize;
-        let bytes = r.at;
-        r.bytes(len)?;
+        let (spans, len) = read_spans(r, rows)?;
         values += len;
         if r.u32()? as usize != rows {
             return Err(DecodeError::Rows);
         }
         let flags = r.bytes(rows)?;
-        *s = Strings { offsets, bytes };
+        *s = spans;
         let column = slot(&cursor.columns, KEY_COLUMN + part as u32)?;
         check_strings(r.b, *s, len, flags, column)?;
     }
     Ok(values)
+}
+
+/// A trailer entry's `rows + 1` offsets, its length and its bytes; returns where they are, and
+/// the length.
+fn read_spans(r: &mut Reader, rows: usize) -> Result<(Spans, usize), DecodeError> {
+    let offsets = r.at;
+    let offsets_len = rows.checked_add(1).and_then(|n| n.checked_mul(4));
+    r.bytes(offsets_len.ok_or(DecodeError::Rows)?)?;
+    let len = r.u32()? as usize;
+    let bytes = r.at;
+    r.bytes(len)?;
+    Ok((Spans { offsets, bytes }, len))
+}
+
+/// Whether an entry's offsets run from 0 to `len` without decreasing, as the engine writes them.
+fn ordered(payload: &[u8], s: Spans, rows: usize, len: usize) -> bool {
+    let rising = (0..rows).all(|row| offset(payload, s, row) <= offset(payload, s, row + 1));
+    offset(payload, s, 0) == 0 && offset(payload, s, rows) == len && rising
 }
 
 /// A slot for each key part, then four for each aggregate: count, flags, and the value's two
@@ -607,7 +672,7 @@ fn place_slots(schema: &Schema, columns: &[Column], slots: &mut [Slot]) -> Resul
 fn check_key_lengths(
     payload: &[u8],
     schema: &Schema,
-    strings: &[Strings],
+    strings: &[Spans],
     rows: usize,
     values: usize,
 ) -> Result<(), DecodeError> {
@@ -645,7 +710,8 @@ pub fn decode_rows(
         &mut cursor.slots[schema.key_parts..],
         n,
         out,
-    )
+    )?;
+    decode_sketches(payload, schema, &cursor.sketches, first, n, out)
 }
 
 /// Each row's key, sized from the string offsets, with its NULL masks and string values; the
@@ -670,8 +736,8 @@ fn place_keys(
     for (i, row) in rows.enumerate() {
         let start = end;
         end += key_len(payload, fixed, &cursor.strings, row);
-        let key = keys.get_mut(start..end).ok_or(DecodeError::Rows)?;
-        key_offsets[i + 1] = u32::try_from(end).map_err(|_| DecodeError::Rows)?;
+        let key = keys.get_mut(start..end).ok_or(DecodeError::Workspace)?;
+        key_offsets[i + 1] = u32::try_from(end).map_err(|_| DecodeError::Workspace)?;
         // String entries are in part order, and so are the segments' parts.
         let mut strings = cursor.strings.iter();
         let mut at = 0;
@@ -740,24 +806,98 @@ fn decode_stats(
             let (lo, hi) = (cell(payload, &mut s[2])?, cell(payload, &mut s[3])?);
             let count = u64::try_from(count).map_err(|_| DecodeError::Count)?;
             let state = stat_state(g, count, int, lo, hi)?;
-            agg::write(g, &mut row[span.clone()], state).map_err(|_| DecodeError::Type)?;
+            agg::write(g, &mut row[span.clone()], state).map_err(|error| match error {
+                AggError::Overflow => DecodeError::Count,
+                AggError::Mismatch => DecodeError::Type,
+            })?;
         }
     }
     Ok(())
 }
 
+/// The sketches of `n` rows, the first `first` in the frame, into the registers
+/// [`decode_stats`] emptied.
+fn decode_sketches(
+    payload: &[u8],
+    schema: &Schema,
+    sketches: &[Spans],
+    first: usize,
+    n: usize,
+    out: &mut [u64],
+) -> Result<(), DecodeError> {
+    let rw = schema.row_words();
+    for ((_, words), &s) in schema.sketch_spans().zip(sketches) {
+        for (i, row) in out[..n * rw].chunks_exact_mut(rw).enumerate() {
+            let words = &mut row[words.clone()];
+            let sketch = &payload[s.bytes..][span(payload, s, first + i)];
+            read_sketch(sketch, &mut words[1..])?;
+            if words[0] == 0 && words[1..].iter().any(|&w| w != 0) {
+                return Err(DecodeError::Sketch);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Set the empty `registers` to those `sketch` encodes. As the engine's `Hll::decode`, but the
+/// sketch must be the whole entry, a sparse rank at least 1, and every rank at most
+/// [`agg::MAX_RANK`], which the word-wise maximum of [`agg`] relies on.
+fn read_sketch(sketch: &[u8], registers: &mut [u64]) -> Result<(), DecodeError> {
+    let bad = Err(DecodeError::Sketch);
+    match sketch.split_first() {
+        Some((&SPARSE, rest)) if rest.len() >= 4 => {
+            let (count, entries) = rest.split_at(4);
+            let count = le_u32(count, 0) as usize;
+            if count > SPARSE_MAX || entries.len() != 3 * count {
+                return bad;
+            }
+            // The lowest register the next entry may set: entries are in register order.
+            let mut next = 0;
+            for entry in entries.chunks_exact(3) {
+                let register = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
+                let rank = entry[2];
+                if register < next
+                    || register >= agg::REGISTERS
+                    || rank == 0
+                    || rank > agg::MAX_RANK
+                {
+                    return bad;
+                }
+                registers[register / 8] |= u64::from(rank) << (8 * (register % 8));
+                next = register + 1;
+            }
+        }
+        Some((&DENSE, ranks)) if ranks.len() == agg::REGISTERS => {
+            // Adding `0x7f - MAX_RANK` to a byte sets its top bit when its rank is above
+            // `MAX_RANK`; a byte whose top bit is set already is caught however it carries.
+            const HIGH: u64 = 0x8080_8080_8080_8080;
+            const ABOVE: u64 = (0x7f - agg::MAX_RANK as u64) * 0x0101_0101_0101_0101;
+            let mut over = 0;
+            for (word, ranks) in registers.iter_mut().zip(ranks.chunks_exact(8)) {
+                *word = le_u64(ranks, 0);
+                over |= (*word | word.wrapping_add(ABOVE)) & HIGH;
+            }
+            if over != 0 {
+                return bad;
+            }
+        }
+        _ => return bad,
+    }
+    Ok(())
+}
+
 /// The canonical key length of `row`, whose keys have `fixed` bytes besides string values.
-fn key_len(payload: &[u8], fixed: usize, strings: &[Strings], row: usize) -> usize {
+fn key_len(payload: &[u8], fixed: usize, strings: &[Spans], row: usize) -> usize {
     let values: usize = strings.iter().map(|&s| span(payload, s, row).len()).sum();
     fixed + values
 }
 
 /// Where `row`'s value lies in a string entry's bytes.
-fn span(payload: &[u8], s: Strings, row: usize) -> Range<usize> {
+fn span(payload: &[u8], s: Spans, row: usize) -> Range<usize> {
     offset(payload, s, row)..offset(payload, s, row + 1)
 }
 
-fn offset(payload: &[u8], s: Strings, row: usize) -> usize {
+fn offset(payload: &[u8], s: Spans, row: usize) -> usize {
     le_u32(payload, s.offsets + 4 * row) as usize
 }
 
@@ -767,18 +907,17 @@ fn offset(payload: &[u8], s: Strings, row: usize) -> usize {
 /// right would be a silent fallback.
 fn check_strings(
     payload: &[u8],
-    s: Strings,
+    s: Spans,
     len: usize,
     flags: &[u8],
     mut column: Slot,
 ) -> Result<(), DecodeError> {
-    if offset(payload, s, 0) != 0 || offset(payload, s, flags.len()) != len {
+    if !ordered(payload, s, flags.len(), len) {
         return Err(DecodeError::StringKey);
     }
     for (row, &flag) in flags.iter().enumerate() {
         let span = span(payload, s, row);
-        let ok = span.start <= span.end
-            && cell(payload, &mut column)? == 0
+        let ok = cell(payload, &mut column)? == 0
             && match (flag, present(payload, column.nulls, row)) {
                 (1, true) => true,
                 (0, false) => span.is_empty(),
@@ -824,6 +963,12 @@ const STRING_KEY: Cost = Cost {
     once: (4 + 1 + 8 + 1) + (1 + 4 + 4 + 4),
     per_row: 1 + 1 + 4,
 };
+/// A sketch's trailer entry: its aggregate index, first offset and length; then an offset and
+/// the longest sketch a row. Its stat columns are a count's.
+const SKETCH: Cost = Cost {
+    once: 4 + 4 + 4,
+    per_row: 4 + MAX_SKETCH,
+};
 /// A count or value stat column: id, fixed-words tag and a constant NULL flag; then a word a row.
 const WIDE_STAT: Cost = Cost {
     once: 4 + 1 + 2,
@@ -860,6 +1005,7 @@ fn frame_cost(schema: &Schema) -> Cost {
         (s, STRING_KEY),
         (wide, WIDE_STAT),
         (a - floats, FLAGS_STAT),
+        (schema.sketches(), SKETCH),
     ];
     Cost {
         once: HEADER
@@ -1056,11 +1202,26 @@ fn put_stat_columns(w: &mut Writer, schema: &Schema, n: usize, cells: &[i64]) {
     }
 }
 
-/// The trailer: no sketches, then an entry per string part: its index, offsets, values and
-/// NULL flags.
+/// The trailer: an entry per sketch, its aggregate index, offsets and sketches; then an entry
+/// per string part, its index, offsets, values and NULL flags.
 fn put_trailer(w: &mut Writer, schema: &Schema, batch: Batch) {
-    let (n, layout) = (batch.len(), schema.group_layout());
-    w.put(&0u32.to_le_bytes());
+    let (n, layout, rw) = (batch.len(), schema.group_layout(), schema.row_words());
+    w.put(&(schema.sketches() as u32).to_le_bytes());
+    for (index, words) in schema.sketch_spans() {
+        let registers = |i: usize| registers(&batch.rows[i * rw..][words.clone()]);
+        w.put(&(index as u32).to_le_bytes());
+        let mut end = 0u32;
+        w.put(&end.to_le_bytes());
+        for i in 0..n {
+            // A frame's sketches are within its payload, so their total fits a `u32`.
+            end += sketch_len(registers(i)) as u32;
+            w.put(&end.to_le_bytes());
+        }
+        w.put(&end.to_le_bytes());
+        for i in 0..n {
+            put_sketch(w, registers(i));
+        }
+    }
     w.put(&(schema.string_parts() as u32).to_le_bytes());
     for (j, part) in schema.string_indices().enumerate() {
         let value = |i: usize| layout.string(batch.key(i), j);
@@ -1079,6 +1240,55 @@ fn put_trailer(w: &mut Writer, schema: &Schema, batch: Batch) {
         w.put(&(n as u32).to_le_bytes());
         for i in 0..n {
             w.put(&[u8::from(present_in(batch.key(i), part))]);
+        }
+    }
+}
+
+/// The registers a sketch state's `words` hold: none when it is empty, whose registers are
+/// stale.
+fn registers(words: &[u64]) -> &[u64] {
+    match words[0] {
+        0 => &[],
+        _ => &words[1..],
+    }
+}
+
+/// Registers set. A rank is at most [`agg::MAX_RANK`], so adding `0x7f` to its byte sets the
+/// byte's top bit exactly when it is not zero, and never carries into the next.
+fn set_registers(registers: &[u64]) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let set = registers
+        .iter()
+        .map(|&w| (w.wrapping_add(LOW) & !LOW).count_ones());
+    set.sum::<u32>() as usize
+}
+
+/// Bytes the engine encodes `registers` in: sparse while at most [`SPARSE_MAX`] are set.
+fn sketch_len(registers: &[u64]) -> usize {
+    match set_registers(registers) {
+        set if set <= SPARSE_MAX => 1 + 4 + 3 * set,
+        _ => 1 + agg::REGISTERS,
+    }
+}
+
+/// `registers` encoded as the engine's `Hll::encode` encodes them; see [`sketch_len`].
+fn put_sketch(w: &mut Writer, registers: &[u64]) {
+    let set = set_registers(registers);
+    if set > SPARSE_MAX {
+        w.put(&[DENSE]);
+        for &word in registers {
+            w.put(&word.to_le_bytes());
+        }
+        return;
+    }
+    w.put(&[SPARSE]);
+    w.put(&(set as u32).to_le_bytes());
+    for (j, &word) in registers.iter().enumerate().filter(|&(_, &word)| word != 0) {
+        for (k, rank) in word.to_le_bytes().into_iter().enumerate() {
+            if rank != 0 {
+                w.put(&((8 * j + k) as u16).to_le_bytes());
+                w.put(&[rank]);
+            }
         }
     }
 }
@@ -1157,7 +1367,7 @@ fn read_column(r: &mut Reader, index: usize, rows: usize) -> Result<Column, Deco
 fn stat_state(g: Agg, count: u64, int: bool, lo: i64, hi: i64) -> Result<State, DecodeError> {
     use Agg::*;
     match g {
-        Count => Ok(State::Count(count)),
+        Count | Sketch => Ok(State::Count(count)),
         SumInt | MinInt | MaxInt if int || count == 0 => Ok(State::Int {
             count,
             value: (i128::from(hi) << 64) | i128::from(lo as u64),
@@ -1192,7 +1402,7 @@ fn stat_cell(state: State, g: Agg, field: usize) -> i64 {
 /// The stat fields holding an aggregate's value: an i128's low and high words, or f64 bits.
 fn value_fields(g: Agg) -> &'static [usize] {
     match g {
-        Agg::Count => &[],
+        Agg::Count | Agg::Sketch => &[],
         Agg::SumInt => &[2, 3],
         Agg::MinInt => &[4, 5],
         Agg::MaxInt => &[6, 7],
@@ -1435,12 +1645,15 @@ impl Writer<'_> {
 mod tests {
     use super::*;
     use crate::stream::MAX_FRAME;
-    use crate::testutil::Groups;
+    use crate::testutil::{Groups, Rng};
+    use wcol_engine::ops::query::hll::Hll;
     use wcol_engine::ops::query::{
         PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
     };
+    use wcol_engine::stream::partial_wcs::partial_state_to_wcs_payload;
     use wcol_engine::stream::partials::{
         partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
+        PartialStateWcol,
     };
     use PartialKeyPart::{Bytes, Float, Int, Null};
 
@@ -1918,7 +2131,7 @@ mod tests {
             &mut small,
             &mut out,
         );
-        assert_eq!(failed, Err(DecodeError::Rows));
+        assert_eq!(failed, Err(DecodeError::Workspace));
         let mut keys = vec![0; KEY_BYTES];
         decode_rows(
             payload,
@@ -2441,5 +2654,409 @@ mod tests {
         assert!(Schema::new(2, 0b10, 0b10, vec![count]).is_err());
         assert!(Schema::new(1, 0, 0, vec![AggSpec { kind: 2, ..count }]).is_err());
         assert!(Schema::new(33, 0, 0, vec![count]).is_err());
+        let state = Err(ConfigError::Invalid(Invalid::AggregateState));
+        assert_eq!(
+            Schema::new(1, 0, 0, vec![spec(6, Agg::Count)]).map(drop),
+            state
+        );
+        assert_eq!(
+            Schema::new(1, 0, 0, vec![spec(2, Agg::Sketch)]).map(drop),
+            state
+        );
+    }
+
+    // --- Sketches --------------------------------------------------------------------------
+
+    /// GROUP BY int: COUNT(*), approx_count_distinct, SUM(int), approx_count_distinct.
+    fn sketch_schema() -> Schema {
+        let approx = spec(APPROX_DISTINCT, Agg::Sketch);
+        let specs = vec![spec(0, Agg::Count), approx, spec(2, Agg::SumInt), approx];
+        Schema::new(1, 0, 0, specs).unwrap()
+    }
+
+    /// A sparse sketch of `(register, rank)` entries, as the engine encodes one.
+    fn sparse(entries: &[(u16, u8)]) -> Vec<u8> {
+        let mut bytes = vec![SPARSE];
+        bytes.extend((entries.len() as u32).to_le_bytes());
+        for &(register, rank) in entries {
+            bytes.extend(register.to_le_bytes());
+            bytes.push(rank);
+        }
+        bytes
+    }
+
+    /// The engine's sketch of `ranks`, a rank a register, built as the engine builds one: from
+    /// sparse sketches, which its own merge densifies once too many registers are set.
+    fn engine_hll(ranks: &[u8]) -> Hll {
+        let entries: Vec<(u16, u8)> = (0..)
+            .zip(ranks)
+            .filter(|&(_, &rank)| rank != 0)
+            .map(|(register, &rank)| (register, rank))
+            .collect();
+        let mut hll = Hll::new();
+        for chunk in entries.chunks(SPARSE_MAX) {
+            hll.merge(&Hll::decode(&sparse(chunk)).unwrap().0);
+        }
+        hll
+    }
+
+    fn hll_bytes(hll: &Hll) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        hll.encode(&mut bytes);
+        bytes
+    }
+
+    /// A sketch's ranks, a register at a time, read from the engine's encoding.
+    fn ranks_of(hll: &Hll) -> Vec<u8> {
+        let bytes = hll_bytes(hll);
+        let mut ranks = vec![0; agg::REGISTERS];
+        match bytes[0] {
+            SPARSE => {
+                for entry in bytes[5..].chunks_exact(3) {
+                    ranks[usize::from(u16::from_le_bytes([entry[0], entry[1]]))] = entry[2];
+                }
+            }
+            _ => ranks.copy_from_slice(&bytes[1..]),
+        }
+        ranks
+    }
+
+    /// A sketch state's ranks, from its register words.
+    fn row_ranks(words: &[u64]) -> Vec<u8> {
+        words[1..].iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Rows a sketch has seen: here, one a register it sets, so that only an empty one has none.
+    fn seen(hll: &Hll) -> u64 {
+        ranks_of(hll).iter().filter(|&&rank| rank != 0).count() as u64
+    }
+
+    /// `set` registers spread over the sketch, of ranks from 1 to the highest.
+    fn spread(rng: &mut Rng, set: usize) -> Vec<u8> {
+        let mut ranks = vec![0; agg::REGISTERS];
+        for i in 0..set {
+            ranks[i * agg::REGISTERS / set] = 1 + rng.below(u64::from(agg::MAX_RANK)) as u8;
+        }
+        ranks
+    }
+
+    /// Empty, one register, the last register at the highest rank, the most a sparse sketch
+    /// holds, one more, every register, and the engine's own of 200,000 values.
+    fn sketch_cases() -> Vec<Hll> {
+        let mut rng = Rng::new(3);
+        let one = |register: usize, rank: u8| {
+            let mut ranks = vec![0; agg::REGISTERS];
+            ranks[register] = rank;
+            engine_hll(&ranks)
+        };
+        let mut cases = vec![
+            Hll::new(),
+            one(7, 3),
+            one(agg::REGISTERS - 1, agg::MAX_RANK),
+        ];
+        for set in [SPARSE_MAX, SPARSE_MAX + 1, agg::REGISTERS] {
+            cases.push(engine_hll(&spread(&mut rng, set)));
+        }
+        let mut inserted = Hll::new();
+        (0..200_000).for_each(|v| inserted.insert_i64(v));
+        cases.push(inserted);
+        cases
+    }
+
+    /// A stat of `count` rows, flagged as the engine flags a count's, with `sketch`.
+    fn sketch_stat(count: u64, sum: i128, sketch: Option<Hll>) -> PartialStat {
+        PartialStat {
+            count,
+            flags: if count == 0 { 0 } else { INT_FLAGS as u8 },
+            sum_i: sum,
+            sum_f: 0.0,
+            min_i: 0,
+            max_i: 0,
+            min_f: 0.0,
+            max_f: 0.0,
+            sketch,
+        }
+    }
+
+    /// The engine's state of `groups` for schema `s`.
+    fn engine_state(s: &Schema, groups: Vec<PartialGroup>) -> PartialStateWcol {
+        let snapshot = PartialSnapshot {
+            grouped: s.grouped(),
+            order_groups_by_count: false,
+            limit: u32::MAX,
+            offset: 0,
+            passed_rows: 7,
+            aggs: s
+                .specs
+                .iter()
+                .map(|a| PartialAggSpec {
+                    kind: a.kind,
+                    column: a.column,
+                })
+                .collect(),
+            groups,
+            key_len: s.key_parts as u8,
+            key_float_mask: s.float_keys,
+            key_string_mask: s.string_keys,
+        };
+        partial_snapshot_to_wcol(&snapshot).unwrap()
+    }
+
+    /// For [`sketch_schema`]: group `i` with sketches `a` and `b`.
+    fn sketch_group(i: usize, a: &Hll, b: &Hll) -> PartialGroup {
+        let n = seen(a);
+        PartialGroup {
+            key: vec![Int(i as i128)],
+            stats: vec![
+                sketch_stat(n, n.into(), None),
+                sketch_stat(n, n.into(), Some(a.clone())),
+                sketch_stat(n, i as i128, None),
+                sketch_stat(seen(b), seen(b).into(), Some(b.clone())),
+            ],
+        }
+    }
+
+    #[test]
+    fn engine_sketches_decode_to_their_registers_and_encode_to_its_bytes() {
+        let s = sketch_schema();
+        let cases = sketch_cases();
+        let n = cases.len();
+        // Group `i` holds case `i` and case `-i`: the first both empty, the rest two different.
+        let pair = |i: usize| (&cases[i], &cases[(n - i) % n]);
+        let groups = (0..n)
+            .map(|i| sketch_group(i, pair(i).0, pair(i).1))
+            .collect();
+        let frames = partial_state_payloads(&engine_state(&s, groups), MAX_PAYLOAD).unwrap();
+        let mut decoded = Groups::new(s.row_words());
+        for (slice, frame) in frames.iter().enumerate() {
+            let (_, g) = decode_in(&s, &framed(frame), 1 + slice % 3).unwrap();
+            for i in 0..g.len() {
+                decoded.push(g.key(i), g.row(i));
+            }
+        }
+        assert_eq!(decoded.len(), n);
+        let spans: Vec<_> = s.sketch_spans().map(|(_, words)| words).collect();
+        for i in 0..n {
+            let (a, b) = pair(i);
+            assert_eq!(parts(&s, decoded.key(i)), [Int(i as i128)]);
+            for (words, hll) in spans.iter().zip([a, b]) {
+                let words = &decoded.row(i)[words.clone()];
+                assert_eq!(
+                    (words[0], row_ranks(words)),
+                    (seen(hll), ranks_of(hll)),
+                    "{i}"
+                );
+            }
+        }
+        // Encoded again, every sketch is the engine's bytes.
+        let mut out = Vec::new();
+        for frame in encoded_frames(&s, &decoded) {
+            out.extend(
+                partial_snapshot_from_wire(&frame[HEADER_BYTES..])
+                    .unwrap()
+                    .groups,
+            );
+        }
+        for (i, group) in out.iter().enumerate() {
+            let (a, b) = pair(i);
+            for (stat, hll) in [(&group.stats[1], a), (&group.stats[3], b)] {
+                assert_eq!(stat.count, seen(hll));
+                assert_eq!(
+                    stat.sketch.as_ref().map(hll_bytes),
+                    Some(hll_bytes(hll)),
+                    "{i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merged_sketches_densify_where_the_engines_merge_does() {
+        let s = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+        let group = |hll: &Hll| PartialGroup {
+            key: vec![Int(0)],
+            stats: vec![sketch_stat(seen(hll), 0, Some(hll.clone()))],
+        };
+        let decoded = |hll: &Hll| {
+            let state = engine_state(&s, vec![group(hll)]);
+            let payload = partial_state_to_wcs_payload(&state).unwrap();
+            decode_all(&s, &framed(&payload)).unwrap().1
+        };
+        // A sketch one register short of the most a sparse one holds, and one at it; each meets
+        // a sketch setting one register more and raising one it shares.
+        for set in [SPARSE_MAX - 1, SPARSE_MAX] {
+            let mut ranks = vec![0; agg::REGISTERS];
+            for (i, rank) in ranks.iter_mut().step_by(2).take(set).enumerate() {
+                *rank = 1 + (i % 51) as u8;
+            }
+            let mut more = vec![0; agg::REGISTERS];
+            (more[0], more[1]) = (agg::MAX_RANK, 7);
+            let (mut engine, other) = (engine_hll(&ranks), engine_hll(&more));
+            let mut ours = decoded(&engine);
+            agg::merge_row(s.aggs(), &mut ours.rows, &decoded(&other).rows).unwrap();
+            engine.merge(&other);
+            let frame = encoded(&s, &ours);
+            let snap = partial_snapshot_from_wire(&frame[HEADER_BYTES..]).unwrap();
+            let bytes = snap.groups[0].stats[0]
+                .sketch
+                .as_ref()
+                .map(hll_bytes)
+                .unwrap();
+            assert_eq!(bytes, hll_bytes(&engine), "{set} set");
+            assert_eq!(bytes[0], if set < SPARSE_MAX { SPARSE } else { DENSE });
+        }
+    }
+
+    #[test]
+    fn malformed_sketches_are_rejected() {
+        let s = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+        // The engine's state of groups of these counts, with empty sketches, changed by `change`
+        // and then encoded by the engine, which checks nothing of the sketches.
+        let decode = |counts: &[u64], change: &dyn Fn(&mut PartialStateWcol)| {
+            let groups = (0..counts.len()).map(|i| PartialGroup {
+                key: vec![Int(i as i128)],
+                stats: vec![sketch_stat(counts[i], 0, Some(Hll::new()))],
+            });
+            let mut state = engine_state(&s, groups.collect());
+            change(&mut state);
+            let payload = partial_state_to_wcs_payload(&state).unwrap();
+            decode_all(&s, &framed(&payload)).map(drop)
+        };
+        // One group's sketch.
+        let sketch = |count: u64, bytes: &[u8]| {
+            decode(&[count], &|state| {
+                let column = &mut state.sketches[0];
+                column.bytes = bytes.to_vec();
+                column.offsets = vec![0, bytes.len() as u32];
+            })
+        };
+        let dense = |rank: u8| [vec![DENSE], vec![rank; agg::REGISTERS]].concat();
+        let too_many: Vec<_> = (0..=SPARSE_MAX as u16)
+            .map(|register| (register, 1))
+            .collect();
+        let entry = sparse(&[(5, 3)]);
+        let bad = [
+            (1, vec![]),
+            (1, vec![SPARSE, 1, 0, 0]),
+            (1, entry[..entry.len() - 1].to_vec()),
+            (1, [&entry[..], &[0]].concat()),
+            (1, vec![2]),
+            (1, sparse(&too_many)),
+            (1, sparse(&[(5, 3), (3, 3)])),
+            (1, sparse(&[(5, 3), (5, 4)])),
+            (1, sparse(&[(agg::REGISTERS as u16, 3)])),
+            (1, sparse(&[(5, 0)])),
+            (1, sparse(&[(5, agg::MAX_RANK + 1)])),
+            (1, dense(1)[..agg::REGISTERS].to_vec()),
+            (1, [dense(1), vec![0]].concat()),
+            (1, dense(agg::MAX_RANK + 1)),
+            (1, dense(0x80)),
+            (1, dense(u8::MAX)),
+            // Registers set with a count of zero.
+            (0, entry.clone()),
+            (0, dense(1)),
+        ];
+        for (case, (count, bytes)) in bad.iter().enumerate() {
+            assert_eq!(
+                sketch(*count, bytes),
+                Err(DecodeError::Sketch),
+                "case {case}"
+            );
+        }
+        for (count, bytes) in [
+            (0, sparse(&[])),
+            (0, dense(0)),
+            (1, sparse(&[(3, 1), (5, agg::MAX_RANK)])),
+            (1, dense(agg::MAX_RANK)),
+        ] {
+            assert_eq!(sketch(count, &bytes), Ok(()));
+        }
+        // An entry's offsets that do not start at 0, decrease, or end short of its bytes.
+        let empty = sparse(&[]);
+        for offsets in [[5, 5, 10, 15], [0, 10, 5, 15], [0, 5, 10, 14]] {
+            let result = decode(&[0; 3], &|state| {
+                state.sketches[0].bytes = empty.repeat(3);
+                state.sketches[0].offsets = offsets.to_vec();
+            });
+            assert_eq!(result, Err(DecodeError::Sketch), "{offsets:?}");
+        }
+        // An entry missing, for another aggregate, or one too many.
+        let entries: [&dyn Fn(&mut PartialStateWcol); 3] = [
+            &|state| state.sketches.clear(),
+            &|state| state.sketches[0].agg = 1,
+            &|state| state.sketches.push(state.sketches[0].clone()),
+        ];
+        for change in entries {
+            assert_eq!(decode(&[1], change), Err(DecodeError::Schema));
+        }
+    }
+
+    #[test]
+    fn an_empty_sketch_state_encodes_as_the_empty_sketch() {
+        // Whatever stale registers an empty state's words hold.
+        let s = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+        let mut groups = Groups::new(s.row_words());
+        let mut row = vec![u64::from_le_bytes([agg::MAX_RANK; 8]); s.row_words()];
+        row[0] = 0;
+        groups.push(&canonical(&s, &[Int(1)]), &row);
+        let frame = encoded(&s, &groups);
+        let snap = partial_snapshot_from_wire(&frame[HEADER_BYTES..]).unwrap();
+        let stat = &snap.groups[0].stats[0];
+        assert_eq!(stat.count, 0);
+        assert_eq!(stat.sketch.as_ref().map(hll_bytes), Some(sparse(&[])));
+    }
+
+    #[test]
+    fn sketch_frames_fit_the_largest_sketches() {
+        let approx = spec(APPROX_DISTINCT, Agg::Sketch);
+        let with = |n: usize| {
+            Schema::new(
+                1,
+                0,
+                0,
+                [vec![spec(0, Agg::Count)], vec![approx; n]].concat(),
+            )
+        };
+        assert_eq!(max_frame_rows(&with(1).unwrap()), 3);
+        assert_eq!(max_frame_rows(&with(3).unwrap()), 1);
+        let too_large = ConfigError::Invalid(Invalid::RowTooLarge);
+        assert_eq!(with(4).map(drop), Err(too_large));
+        // Rows whose sketch is the longest there is, the most a sparse one holds.
+        let s = with(1).unwrap();
+        let mut rng = Rng::new(9);
+        let mut groups = Groups::new(s.row_words());
+        for i in 0..7 {
+            let mut row = vec![0; s.row_words()];
+            agg::write_at(s.aggs(), &mut row, 0, State::Count(1 + i)).unwrap();
+            agg::write_at(s.aggs(), &mut row, 1, State::Count(agg::MAX_COUNT - i)).unwrap();
+            let ranks = spread(&mut rng, SPARSE_MAX);
+            for (word, ranks) in row[2..].iter_mut().zip(ranks.chunks_exact(8)) {
+                *word = u64::from_le_bytes(ranks.try_into().unwrap());
+            }
+            groups.push(&canonical(&s, &[Int((i as i128) << 60)]), &row);
+        }
+        let frames = encoded_frames(&s, &groups);
+        assert_eq!(frames.len(), 3);
+        for (f, frame) in frames.iter().enumerate() {
+            let rows = (3 * f)..(3 * f + 3).min(7);
+            assert!(frame.len() <= MAX_FRAME);
+            let (_, decoded) = decode_all(&s, frame).unwrap();
+            for (i, row) in rows.enumerate() {
+                assert_eq!(
+                    (decoded.key(i), decoded.row(i)),
+                    (groups.key(row), groups.row(row))
+                );
+            }
+            // The engine reads each back as the longest sketch there is.
+            let snap = partial_snapshot_from_wire(&frame[HEADER_BYTES..]).unwrap();
+            for group in &snap.groups {
+                let sketch = group.stats[1].sketch.as_ref().map(hll_bytes).unwrap();
+                assert_eq!(sketch.len(), MAX_SKETCH);
+            }
+        }
+        // So a row's sketch costs its count and flags, as a COUNT's, its offset and that.
+        let per_row = |s: &Schema| frame_bytes(s, 2, 0) - frame_bytes(s, 1, 0);
+        let count = Schema::new(1, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
+        assert_eq!(per_row(&s) - per_row(&count), (8 + 1) + 4 + MAX_SKETCH);
     }
 }

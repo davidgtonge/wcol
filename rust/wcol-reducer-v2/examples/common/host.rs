@@ -129,3 +129,19 @@ pub fn run_v2(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats) {
         };
     }
 }
+
+/// A xorshift generator: deterministic input for the examples.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+pub fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}

@@ -1,7 +1,7 @@
 //! The stream pool running reducer v2, driven as the TypeScript host drives it, against the
 //! engine's hash reducer on the same program.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_reducer_v2::agg::Agg;
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
@@ -294,7 +294,15 @@ fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut Host) -> Result<Vec<u
 
 /// Every output group's key and, per aggregate, its count and the field merges and
 /// finalisation read.
-type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, i128)>>;
+type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, Value)>>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    /// An integer, a float's bits, or 0 where nothing is read.
+    Word(i128),
+    /// A sketch, as the engine encodes it.
+    Sketch(Vec<u8>),
+}
 
 fn summarize(query: Query, bytes: &[u8]) -> Summary {
     let program = program(Run {
@@ -315,7 +323,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                 let stats = stats
                     .map(|(agg, s)| {
                         // Merges skip an empty state, so its value is never read.
-                        let value = match agg {
+                        let word = match agg {
                             _ if s.count == 0 => 0,
                             Agg::Count => 0,
                             Agg::SumInt => s.sum_i,
@@ -324,8 +332,13 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                             Agg::SumFloat => s.sum_f.to_bits().into(),
                             Agg::MinFloat => s.min_f.to_bits().into(),
                             Agg::MaxFloat => s.max_f.to_bits().into(),
+                            Agg::Sketch => {
+                                let mut bytes = Vec::new();
+                                s.sketch.as_ref().expect("a sketch").encode(&mut bytes);
+                                return (s.count, Value::Sketch(bytes));
+                            }
                         };
-                        (s.count, value)
+                        (s.count, Value::Word(word))
                     })
                     .collect();
                 assert!(summary.insert(g.key, stats).is_none(), "group sent twice");
@@ -380,8 +393,8 @@ const V2_SPILLED: Run = Run {
     ..V2_RESIDENT
 };
 
-/// v2's output and the engine's for `v2`'s program, and the host v2 spilled to.
-fn compare(v2: Run, inputs: &[Vec<u8>]) -> Host {
+/// v2's output and the engine's for `v2`'s program: the host v2 spilled to, and v2's output.
+fn compare(v2: Run, inputs: &[Vec<u8>]) -> (Host, Summary) {
     let engine = Run {
         query: v2.query,
         fetch: v2.fetch,
@@ -402,7 +415,7 @@ fn compare(v2: Run, inputs: &[Vec<u8>]) -> Host {
         expected.len(),
         got.len()
     );
-    host
+    (host, got)
 }
 
 /// Every run's parts are numbered from 1, equal and full but the last.
@@ -422,13 +435,13 @@ fn assert_parts_are_r2_shaped(host: &Host) {
 
 #[test]
 fn a_resident_v2_reducer_matches_the_engine() {
-    let host = compare(V2_RESIDENT, &scans(GROUPS, 3, 4000));
+    let (host, _) = compare(V2_RESIDENT, &scans(GROUPS, 3, 4000));
     assert!(host.puts.is_empty());
 }
 
 #[test]
 fn a_spilling_v2_reducer_matches_the_engine() {
-    let host = compare(V2_SPILLED, &scans(GROUPS, 4, 12_000));
+    let (host, _) = compare(V2_SPILLED, &scans(GROUPS, 4, 12_000));
     let runs: std::collections::HashSet<_> = host.puts.iter().map(|p| &p.0).collect();
     assert!(
         runs.len() > 16,
@@ -544,8 +557,52 @@ fn a_count_distinct_matches_the_engine_resident_spilled_and_ranked() {
                 rank,
                 ..run
             };
-            let host = compare(run, &inputs);
+            let (host, _) = compare(run, &inputs);
             assert_eq!(host.puts.is_empty(), run.spill == V2_RESIDENT.spill);
         }
     }
+}
+
+#[test]
+fn approx_distinct_matches_the_engine_resident_and_spilled() {
+    let a2 = || vec![agg(AggKind::ApproxDistinct, Some(USER))];
+    let a3 = || {
+        vec![
+            agg(AggKind::Sum, Some(PRICE)),
+            agg(AggKind::CountStar, None),
+            agg(AggKind::Avg, Some(REGION)),
+            agg(AggKind::ApproxDistinct, Some(USER)),
+        ]
+    };
+    let a4 = || {
+        vec![
+            agg(AggKind::ApproxDistinct, Some(USER)),
+            agg(AggKind::ApproxDistinct, Some(PRICE)),
+        ]
+    };
+    let query = |group_by, aggregates| Query {
+        group_by,
+        aggregates,
+    };
+    // A2 to A4 by region, whose sketches of users are dense but the NULL region's; and A2 by
+    // URL, a few users each, whose sketches are sparse.
+    let queries = [
+        (query(&[REGION], a2), 60_000),
+        (query(&[REGION], a3), 60_000),
+        (query(&[REGION], a4), 60_000),
+        (query(&[URL], a2), 600),
+    ];
+    let mut tags = HashSet::new();
+    for (query, distinct) in queries {
+        let inputs = scans(query, 5, distinct);
+        for run in [V2_RESIDENT, V2_SPILLED] {
+            let (host, got) = compare(Run { query, ..run }, &inputs);
+            assert_eq!(host.puts.is_empty(), run.spill == V2_RESIDENT.spill);
+            tags.extend(got.values().flatten().filter_map(|(_, value)| match value {
+                Value::Sketch(bytes) => Some(bytes[0]),
+                Value::Word(_) => None,
+            }));
+        }
+    }
+    assert_eq!(tags, HashSet::from([0, 1]), "sparse and dense sketches");
 }

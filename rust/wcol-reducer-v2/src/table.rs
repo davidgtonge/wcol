@@ -17,16 +17,14 @@
 //! Every buffer is allocated by [`GroupTable::new`]; [`upsert`] never allocates and reports
 //! [`Consumed::Full`] instead of growing.
 
-use core::ops::Range;
-
 use crate::agg::{merge_row, row_words, Agg, AggError};
 use crate::bytes::le_u64;
-use crate::{filled, ConfigError};
+use crate::{filled, ConfigError, Invalid};
 
 const EMPTY: u64 = u64::MAX;
 const TAG: u64 = !0xffff_ffff;
 
-pub struct GroupTable {
+pub(crate) struct GroupTable {
     row_words: usize,
     len: usize,
     /// One more than the group capacity; the first is always 0.
@@ -63,7 +61,7 @@ impl<'a> Batch<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Consumed {
+pub(crate) enum Consumed {
     All,
     /// The table is full: this many leading rows were applied, and the next one needs a new
     /// group that does not fit, for want of either a group or arena bytes. Nothing from it or
@@ -104,7 +102,8 @@ impl GroupTable {
     }
 
     /// The groups in `ids`, as a [`Batch`].
-    pub fn groups(&self, ids: Range<usize>) -> Batch<'_> {
+    #[cfg(test)]
+    pub fn groups(&self, ids: core::ops::Range<usize>) -> Batch<'_> {
         let rw = self.row_words;
         Batch {
             key_offsets: &self.key_offsets[..=self.len][ids.start..=ids.end],
@@ -114,18 +113,18 @@ impl GroupTable {
     }
 }
 
-/// Bytes [`GroupTable::new`] allocates. `Invalid("groups")` when `groups` is outside
-/// `1..u32::MAX` (ids must leave room for the empty slot marker), `Invalid("key_bytes")` when
+/// Bytes [`GroupTable::new`] allocates. [`Invalid::Groups`] when `groups` is outside
+/// `1..u32::MAX` (ids must leave room for the empty slot marker), [`Invalid::KeyArena`] when
 /// arena offsets would not fit a `u32`, and `TooLarge` when the size overflows.
 ///
 /// The caller makes `key_bytes` hold the longest key, so every row fits an empty table and a
 /// spill always makes progress.
 pub fn bytes_for(groups: usize, key_bytes: usize, row_words: usize) -> Result<usize, ConfigError> {
     if !(1..u32::MAX as usize).contains(&groups) {
-        return Err(ConfigError::Invalid("groups"));
+        return Err(ConfigError::Invalid(Invalid::Groups));
     }
     if u32::try_from(key_bytes).is_err() {
-        return Err(ConfigError::Invalid("key_bytes"));
+        return Err(ConfigError::Invalid(Invalid::KeyArena));
     }
     let total = || {
         let offsets = groups.checked_add(1)?.checked_mul(4)?;
@@ -151,7 +150,7 @@ fn slot_count(groups: usize) -> Option<usize> {
 /// An error is terminal. The failing row's group is unchanged, but the rows before it were
 /// applied, so the table no longer corresponds to a prefix the caller tracks: the reducer must
 /// fail rather than spill or resume.
-pub fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<Consumed, AggError> {
+pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<Consumed, AggError> {
     let rw = t.row_words;
     debug_assert_eq!(row_words(aggs), rw);
     debug_assert_eq!(batch.rows.len(), batch.len() * rw);
@@ -180,13 +179,13 @@ pub fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<Consumed
 }
 
 /// Drop every group, keeping the buffers. Arena bytes stay but are unreachable.
-pub fn clear(t: &mut GroupTable) {
+pub(crate) fn clear(t: &mut GroupTable) {
     t.slots.fill(EMPTY);
     t.len = 0;
 }
 
 /// Keep only the groups `keep` accepts, in id order, and rebuild the index over them.
-pub fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
+pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
     let rw = t.row_words;
     let (mut kept, mut start) = (0, 0);
     for id in 0..t.len {
@@ -529,14 +528,14 @@ mod tests {
 
     #[test]
     fn capacity_arithmetic_is_checked() {
-        let invalid = Err(ConfigError::Invalid("groups"));
+        let invalid = Err(ConfigError::Invalid(Invalid::Groups));
         assert_eq!(bytes_for(0, 1, 1), invalid);
         assert_eq!(bytes_for(u32::MAX as usize, 1, 1), invalid);
         assert!(GroupTable::new(0, 1, 1).is_err());
         if let Ok(past) = usize::try_from(u64::from(u32::MAX) + 1) {
             assert_eq!(
                 bytes_for(1, past, 1),
-                Err(ConfigError::Invalid("key_bytes"))
+                Err(ConfigError::Invalid(Invalid::KeyArena))
             );
         }
         assert_eq!(bytes_for(8, 0, usize::MAX / 2), Err(ConfigError::TooLarge));

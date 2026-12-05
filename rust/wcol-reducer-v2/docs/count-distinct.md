@@ -85,8 +85,9 @@ the final sinks.
      already uses.
    A group is finished when a pair of another group arrives, or the pairs end, so a group never
    spans two frames and nothing needs coalescing. Intermediate passes (`Sink::Run`) write pairs
-   unfolded. `Phase::Emitting` and `rank::cut_table` stay for `Keys::Groups` only: the match on
-   the schema's keys makes the split explicit.
+   unfolded. Resident groups take the same final pass over the table, in table order, cut
+   first by `rank::cut_table` when ranked: `spill::output_table` matches on the schema's keys
+   to choose.
 5. **Ranking** (Q13) reuses the two passes: pass A observes folded counts and pass B admits
    folded groups, over the final runs or over `ws.order`. The rank aggregate is checked against
    the output schema. Ties at the cutoff are cut by the group's canonical key, as for every
@@ -130,7 +131,7 @@ the final sinks.
    contributions would count its value twice.
 4. **Resident pairs are sorted, and go through the spilled path's sinks.** That costs one sort
    of the pairs at finish, which spilling already pays for every run. It also means resident
-   distinct output needs no table-order emit or `cut_table` of its own. A second table keyed
+   distinct output needs no `cut_table` of its own. A second table keyed
    by group would need memory the budget does not have.
 5. **Approx distinct gets its own design.** Its sketch is up to 16 KiB per group and varies in
    size, and v2's rows are a fixed number of words. Once this design is done, A2 to A4 are the

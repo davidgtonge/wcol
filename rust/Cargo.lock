@@ -429,6 +429,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-scanner-v2"
+version = "0.1.0"
+dependencies = [
+ "compact-parquet-thrift",
+ "crc32fast",
+ "flate2",
+ "miniz_oxide",
+ "wcol-engine",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

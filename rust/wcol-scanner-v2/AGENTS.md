@@ -48,10 +48,10 @@ Later phases add their own here, as they are built and tested.
 - Before changing behaviour, check that a test fails when the change is broken (break it on purpose, then restore it).
 - Test data: `tests/fixtures/*.parquet` and `data/hits_subset_500k.parquet` at the repository root. Decode one column at a time, so that no test holds a whole decoded file.
 - Never run DuckDB on the full hits file without asking first: it once took down the machine. On the subset, cap its memory and cache its answers in the tests.
-- Commands, from this directory:
+- Commands, from this directory (a member of the `rust/` workspace, whose `target/` is `../target`):
   - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
   - Without gzip, as the engine's default build has it: `cargo test --no-default-features` and `cargo clippy --no-default-features --all-targets -- -D warnings`
-  - Baseline benchmark of the current scanner: `cargo run --release --example baseline --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1'`
+  - Baseline benchmark of the current scanner: `cargo run --release --example baseline` (the workspace's release profile: fat LTO, one codegen unit)
   - The scanner against it (`scan`), and under simulated read latency (`latency`): the same command with that example's name.
-  - Memory as Wasm: `cargo +stable build --release --example wasm_memory --target wasm32-wasip1`, then `wasmtime --dir=<repository root> target/wasm32-wasip1/release/examples/wasm_memory.wasm`.
+  - Memory as Wasm: `cargo +stable build --release --example wasm_memory --target wasm32-wasip1`, then `wasmtime --dir=<repository root> ../target/wasm32-wasip1/release/examples/wasm_memory.wasm`.
 - Benchmarks on battery or in Low Power Mode run about half speed, and their times swing too much to compare; a sleeping laptop stalls them.

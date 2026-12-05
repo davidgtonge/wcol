@@ -1,7 +1,10 @@
 # Scanner v2: integration plan (phase 6)
 
 Status: approved 2026-12-05, with its four decisions. Step 1 built and signed off 2026-12-05
-(see `rust/wcol-scanner-v2/docs/scanner.md`, "Changed for integration"). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
+(see `rust/wcol-scanner-v2/docs/scanner.md`, "Changed for integration"). Step 2 built on branch
+`scanner-v2-integration` and signed off 2026-12-05: the crate is a member of the `rust/` workspace, and
+the workspace builds it and its direct dependencies at opt-level 1 in dev, so that its
+differential tests finish inside their watchdog (sim: 26 s; at opt-level 0 it aborts). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on

@@ -1,7 +1,7 @@
 # Sparse sketches: design
 
-Status: approved; stages 1 to 3 built ([stage 1](#stage-1-results),
-[stages 2 and 3](#stages-2-and-3-results)). Replaces decision 1 of
+Status: approved; built ([stage 1](#stage-1-results),
+[stages 2 and 3](#stages-2-and-3-results), [stage 4](#stage-4-results)). Replaces decision 1 of
 [approx distinct](approx-distinct.md) (a sketch is 16 KiB of registers in every row).
 
 ## Why
@@ -148,7 +148,7 @@ group writes its encoding, so runs follow the data: decision 5 of approx distinc
 `table_size` splits the target between groups and the sketch arena with a constant expected
 size per sketch, as it already does for string keys (`STRING_KEY_BYTES = 64`). Too small and
 the arena fills first; too large and groups run out first; either way the table spills
-correctly. The constant is measured in stage 4 (proposed start: 1 KiB, about 340 entries).
+correctly. Stage 4 measured it: [256 bytes](#stage-4-results), about 80 entries.
 
 ### What does not change
 
@@ -266,8 +266,8 @@ group and the sink, so rows could not carry slots without those holders owning a
   re-pointed at the merge block (`locate_sketches`).
 - **The held and folded groups** (`lib.rs`, `spill.rs`) own two arenas each (above); the
   **sink** owns `MAX_PAYLOAD` bytes, cleared when a frame is sent.
-- **The engine** (`exec/reducer_v2/config.rs`) sizes `sketch_bytes` at 1 KiB a sketch a
-  group, at least one row's longest sketches: a first guess for stage 4 to measure.
+- **The engine** (`exec/reducer_v2/config.rs`) sized `sketch_bytes` at 1 KiB a sketch a
+  group, at least one row's longest sketches: a first guess, which stage 4 set to 256 bytes.
 
 **Tests**: 92 unit tests and 26 simulation tests; the unit tests also as 32-bit Wasm (89, and
 2 long ones ignored); the engine's 20 `reducer_v2` and 3 `stream_pool` tests. New: merges of rows
@@ -310,6 +310,81 @@ The dense check: the same build with the old check (two `any`) and the new fold,
 each, alternating, dense partials resident: 102–162 ms against 28–47 ms (the engine 145–222
 in the same runs). v2 is again about 5 times faster than the engine on dense partials, as
 before this change.
+
+## Stage 4 results
+
+**The constant.** On the 500k sample a group's sketch is small. These are encoded bytes,
+from DuckDB's distinct counts and the engine's sparse rule:
+
+| Query | Groups | Mean | Median | 90th percentile | Largest |
+| --- | --- | --- | --- | --- | --- |
+| A2, A3: `UserID` by `RegionID` | 755 | 107 | 14 | 127 | 16,385 |
+| A4: `ClientIP` by `OS` | 48 | 979 | 43 | 1,063 | 16,385 |
+| A4: `RegionID` by `OS` | 48 | 127 | 19 | 155 | 1,736 |
+
+A sketch takes up to about twice its encoding in the arena while it grows. The two errors
+cost differently:
+
+- **Too small a constant** makes the arena fill before the groups, after about the target in
+  sketch bytes: where the engine's reducer spills too, as it counts each sketch at its size.
+  What is lost is the unused group slots, about 50 bytes a group: at 256 bytes, at most a
+  sixth of the target.
+- **Too large a constant** reserves arena that small sketches never use, so the table holds
+  fewer groups than the engine's at the same target. At 1 KiB and the 64 KiB floor, v2 holds
+  about 60 groups of A2 where the engine holds about 300.
+
+`SKETCH_BYTES` is therefore 256, about 80 entries. On Miniflare (the 500k sample, 2 scans,
+2 reducers, the same build for both, 1 KiB built separately), at the 64 KiB floor:
+
+| Constant | A2 runs | A3 runs | A4 runs | Spill puts |
+| --- | --- | --- | --- | --- |
+| Engine | 7 | 13 | 3 | 23 |
+| v2, 1 KiB | 20 | 21 | 2 | 43 |
+| v2, 256 bytes | 6 | 8 | 2 | 16 |
+
+At the default target neither constant spills.
+
+**Miniflare**, 256 bytes, two rounds, engine and v2 alternating; every result matches
+DuckDB. Times in ms; other builds were running throughout:
+
+| | A2 | A3 | A4 |
+| --- | --- | --- | --- |
+| 2 reducers, engine | 438, 336 | 154, 162 | 118, 124 |
+| 2 reducers, v2 | 432, 348 | 167, 158 | 135, 124 |
+| At the floor, engine | 487, 378 | 208, 193 | 136, 128 |
+| At the floor, v2 | 392, 376 | 166, 168 | 123, 127 |
+| 8 reducers, engine | 391 | 207 | 168 |
+| 8 reducers, v2 | 390 | 199 | 182 |
+
+v2 now runs A2 to A4 as fast as the engine's reducer, and at the floor writes fewer runs.
+Before sparse sketches (stage 4 of approx distinct), v2 took 522, 328 and 82 ms against
+218, 105 and 79, and at the floor 1,009, 1,478 and 384 against 357, 171 and 130, writing
+410 runs. A reducer's Wasm memory is 10 to 11 MiB (was 15 to 17) against the engine's 3 to
+4: v2 reserves its streams, merge blocks and table up front.
+
+**Native bench** (scale 1, ms, two runs; load average about 8). A resident shape now gives
+v2 room for every group's sketches, as the engine's reducer has with spill off; a spilling
+shape plans sketches as the engine's config does:
+
+| Shape | Engine | v2 |
+| --- | --- | --- |
+| A2, 2,000 groups | 62, 72 | 67, 76 |
+| A3, 2,000 groups | 101, 97 | 73, 66 |
+| A4, 2,000 groups | 155, 178 | 122, 137 |
+| A2, 200 groups, every partial dense | 196, 194 | 23, 26 |
+| A2, 25% resident | 71, 68 (no spill) | 103, 104 (18 MB spilled) |
+| Dense, 25% resident | 208, 272 (no spill) | 131, 141 (328 MB spilled) |
+
+On shapes without sketches v2 is 1.2 to 6 times faster than the engine. In the spilling
+approx shapes the engine's target is all of v2's `bytes_for`, streams and merge blocks
+included, so it holds every group; v2's table has 500 groups (50 dense) and a quarter of a
+KiB a sketch. With the target in bytes, as the engine's config gives it, the floor above is
+the like-for-like comparison.
+
+**The node Wasm** grew by 11,849 bytes with stages 1 to 3 (1,350,507 to 1,362,356; gzipped
+494,852), past the default build's ceiling of 1,360,000 in `scripts/build-split-wasm.mjs`, which is
+now 1,365,000. The gzipped size (ceiling 495,000) and the codec builds' ceilings still hold.
+Removing the engine's reducer and the old scanner will give the room back.
 
 ## Tests
 

@@ -21,10 +21,12 @@ const MAX_RUNS: usize = 64;
 /// Key bytes planned per group beyond the fixed part when the key has strings. A longer key
 /// only fills the arena sooner, which spills sooner.
 const STRING_KEY_BYTES: usize = 64;
-/// Sketch bytes planned per group for each approx distinct: about 340 sparse entries. A
-/// group's sketch costs its encoding, up to 16 KiB; larger ones only fill the arena sooner,
-/// which spills sooner (`wcol-reducer-v2/docs/sparse-sketches.md`).
-const SKETCH_BYTES: usize = 1024;
+/// Sketch bytes planned per group for each approx distinct: about 80 sparse entries. A group's
+/// sketch costs its encoding, up to 16 KiB, and up to about twice that while it grows. Larger
+/// sketches only fill the arena before the groups, near the target as the engine's reducer
+/// spills; a larger constant would leave the arena unused when sketches are small, holding
+/// fewer groups than the engine's reducer (`wcol-reducer-v2/docs/sparse-sketches.md`, stage 4).
+const SKETCH_BYTES: usize = 256;
 /// The least group target, as the engine's reducer's.
 const MIN_TARGET: u64 = 64 * 1024;
 

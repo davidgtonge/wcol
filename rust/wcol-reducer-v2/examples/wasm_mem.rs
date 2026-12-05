@@ -262,7 +262,7 @@ fn clickbench_schemas() {
     };
     let a3 = vec![q9[1], q9[2], q9[3], approx(4)];
     // (name, key parts, with a COUNT(DISTINCT)'s value last, string mask, aggregates, groups).
-    // A group's sketches take 1 KiB each of arena (`host::config`), so fewer groups.
+    // A group's sketches take 256 bytes each of arena (`host::config`), so fewer groups.
     let shapes = [
         ("Q4: global", 1, 0, vec![distinct], 100_000),
         ("Q8: one int group", 2, 0, vec![distinct], 100_000),

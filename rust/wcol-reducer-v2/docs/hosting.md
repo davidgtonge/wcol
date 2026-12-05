@@ -117,7 +117,7 @@ read-ahead learns to serve reads of varying length (decision 7).
    state, not its rings or merge reads. v2 gets the same: `groups`, `key_bytes` and
    `sketch_bytes` are the largest whose table fits the target (`key_bytes` = `groups` × (fixed
    key + 64) for string keys, at least one longest key; `sketch_bytes` = `groups` × sketches ×
-   1 KiB, at least one longest row's sketches, a first guess at the constant: see
+   256 bytes, at least one longest row's sketches, measured on the 500k sample: see
    [sparse sketches](sparse-sketches.md)). The rest is fixed: `stream_bytes` one frame per input,
    `io_bytes` 256 KiB (the engine's smallest run read), `fan_in` 16, `max_runs` 64. With 128
    inputs that is about 8 MiB of streams, 4.25 MiB of merge blocks and the driver's 5 MiB part

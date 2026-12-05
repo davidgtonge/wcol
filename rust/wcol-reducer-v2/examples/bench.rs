@@ -653,9 +653,17 @@ fn main() {
         let schema = Schema::new(key_parts(&shape).into(), floats, strings, specs).unwrap();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
+        let planned = host::config(schema.clone(), shape.inputs, groups);
+        // A resident shape's table holds every group with its sketches, whatever their size, as
+        // the engine's does with spill off; a spilling one plans sketches as the engine's config.
+        let sketch_bytes = match spills {
+            true => planned.sketch_bytes,
+            false => groups.saturating_mul(schema.max_sketch_bytes()),
+        };
         let config = wcol_reducer_v2::Config {
             limit: shape.limit,
-            ..host::config(schema.clone(), shape.inputs, groups)
+            sketch_bytes,
+            ..planned
         };
         let reserved = Reducer::bytes_for(&config).expect("a config that fits");
         if std::env::var_os("BENCH_PROFILE").is_some() {

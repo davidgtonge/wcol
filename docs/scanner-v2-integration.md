@@ -53,8 +53,8 @@ These facts shape the design.
   - A row-id column is added when the fragment asks for one.
 - **Build.** gzip and zstd are optional engine features: gzip through `miniz_oxide`, zstd
   through `ruzstd`. The node Wasm has size ceilings in `scripts/build-split-wasm.mjs`. The
-  default Snappy build must stay under 1,360,000 bytes (495,000 gzipped); it measures
-  1,332,292.
+  default Snappy build had to stay under 1,360,000 bytes (495,000 gzipped) when this was
+  planned; it measured 1,332,292. "Wasm sizes" below has the current ceilings.
 
 ## Design
 
@@ -293,24 +293,24 @@ day.
 
 ### Wasm sizes
 
-Built with `scripts/build-split-wasm.mjs` before (`6ecd607`), after step 3, and after its page
-budgets, bytes / gzipped:
+Built with `scripts/build-split-wasm.mjs` before (`6ecd607`), after step 3, after its page
+budgets (`c1e04ee`), and with `reducer-v2` merged (`b18975a`), bytes / gzipped:
 
-| Build | Before | Step 3 | With page budgets | Ceiling |
-|---|---|---|---|---|
-| coordinator | 2,063,800 / 763,665 | 2,090,174 / 773,210 | 2,090,368 / 773,506 | none |
-| node | 1,356,202 / 492,151 | 1,359,220 / 493,524 | **1,360,097** / 493,754 | 1,360,000 / 495,000 |
-| node gzip | 1,401,246 / 521,265 | 1,404,259 / 522,514 | 1,405,136 / 522,762 | 1,420,000 / 525,000 |
-| node zstd | 1,459,050 / 521,317 | 1,462,125 / 522,633 | 1,463,002 / 522,861 | 1,480,000 / 530,000 |
-| node gzip, zstd | 1,503,934 / 550,428 | 1,506,803 / 551,941 | 1,507,680 / 552,141 | 1,530,000 / 560,000 |
+| Build | Before | Step 3 | With page budgets | Merged | Ceiling |
+|---|---|---|---|---|---|
+| coordinator | 2,063,800 / 763,665 | 2,090,174 / 773,210 | 2,090,368 / 773,506 | 2,104,822 / 778,412 | none |
+| node | 1,356,202 / 492,151 | 1,359,220 / 493,524 | 1,360,097 / 493,754 | 1,374,696 / 498,981 | 1,380,000 / 501,000 |
+| node gzip | 1,401,246 / 521,265 | 1,404,259 / 522,514 | 1,405,136 / 522,762 | 1,419,750 / 528,258 | 1,425,000 / 531,000 |
+| node zstd | 1,459,050 / 521,317 | 1,462,125 / 522,633 | 1,463,002 / 522,861 | 1,477,601 / 528,138 | 1,480,000 / 530,000 |
+| node gzip, zstd | 1,503,934 / 550,428 | 1,506,803 / 551,941 | 1,507,680 / 552,141 | 1,522,280 / 557,537 | 1,530,000 / 560,000 |
 
 - **The coordinator grows 26 KB (9.5 KB gzipped):** scanner v2's footer and sizing code, which
   it runs to size scans. It has no ceiling. `docs/architecture.md` says it has no scan code;
   it still decodes no pages.
-- **The node grows 3.9 KB in each build:** the wire's scan and chunk fields. The default
-  build is 97 bytes over its raw ceiling, so `build-split-wasm.mjs node` fails. The ceiling
-  is not raised here: it is set once, measured, after the `reducer-v2` merge, which raises it
-  too. The other builds stay under theirs. Step 4 brings
+- **The node grows 3.9 KB in each build:** the wire's scan and chunk fields. That put the
+  default build 97 bytes over its raw ceiling. Once `reducer-v2` was merged, the default and
+  gzip ceilings were raised, with sign-off, to 1,380,000 / 501,000 and 1,425,000 / 531,000:
+  about 5 KB / 2 KB over what they measure. The zstd builds stay under theirs. The other builds stay under theirs. Step 4 brings
   scanner v2's decoder to the node, so it raises them in any case.
 
 ### The ClickBench listing

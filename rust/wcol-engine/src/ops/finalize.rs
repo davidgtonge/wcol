@@ -21,7 +21,7 @@ impl FinalizeOp {
         }
     }
 
-    pub fn finalize_partial(state: &PartialStateWcol) -> Result<WcolStreamItem, String> {
+    pub fn finalize_partial(state: &PartialStateWcol) -> Result<WcolStreamItem<'static>, String> {
         let snap = partial_snapshot_from_state(state)?;
         Ok(WcolStreamItem::from_row_batch(finalized_groups_batch(
             &snap,
@@ -251,7 +251,7 @@ impl Operator for FinalizeOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.finished {
             return Ok(StreamProgress::Finished);
         }

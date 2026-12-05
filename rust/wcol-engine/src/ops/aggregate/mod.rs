@@ -7,7 +7,7 @@ use crate::ops::query::batch::BatchQuery;
 use crate::ops::query::SelectionMask;
 use crate::spill::SpillProgress;
 use crate::stream::partials::PartialStateWcol;
-use crate::stream::OwnedWcolBatch;
+use crate::stream::{OwnedWcolBatch, WcolBatch};
 
 pub struct AggregateOp {
     query: BatchQuery,
@@ -205,8 +205,16 @@ impl AggregateOp {
         mask: &SelectionMask,
     ) -> Result<SpillProgress<()>, String> {
         let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        if matches!(self.query.consume(&view, mask)?, SpillProgress::AwaitHost) {
+        self.consume_rows(&batch.view_with(&mut col_view), mask)
+    }
+
+    /// Fold the rows of `view` that `mask` selects into the groups.
+    pub fn consume_rows(
+        &mut self,
+        view: &WcolBatch<'_>,
+        mask: &SelectionMask,
+    ) -> Result<SpillProgress<()>, String> {
+        if matches!(self.query.consume(view, mask)?, SpillProgress::AwaitHost) {
             return Ok(SpillProgress::AwaitHost);
         }
         if let Some(budget) = self.group_budget {
@@ -383,7 +391,7 @@ impl Operator for AggregateOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.finished {
             return Ok(StreamProgress::Finished);
         }
@@ -397,12 +405,14 @@ impl Operator for AggregateOp {
                     SpillProgress::AwaitHost => return Ok(StreamProgress::Blocked),
                 }
             }
-            let Some(batch) = input.as_row_batch() else {
+            if input.is_partial_batch() {
                 return Err("aggregate expects row batches".to_string());
-            };
-            let consumed = match batch.selection_mask() {
-                Some(mask) => self.consume_row_batch(batch, mask)?,
-                None => self.consume_row_batch(batch, &SelectionMask::all(batch.row_count()))?,
+            }
+            let mut col_view = Vec::new();
+            let view = input.view(&mut col_view);
+            let consumed = match input.selection() {
+                Some(mask) => self.consume_rows(&view, mask)?,
+                None => self.consume_rows(&view, &SelectionMask::all(view.row_count))?,
             };
             if matches!(consumed, SpillProgress::AwaitHost) {
                 return Ok(StreamProgress::Blocked);

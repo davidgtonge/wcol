@@ -53,7 +53,7 @@ impl Operator for ReduceOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.finished {
             return Ok(StreamProgress::Finished);
         }

@@ -1,7 +1,7 @@
 //! Project: keep `SELECT` columns in list order. Rows stay dense; the selection mask is copied.
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-use crate::stream::{OwnedWcolBatch, WcolColumn};
+use crate::stream::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct ProjectOp {
     output_ids: Vec<u32>,
@@ -19,48 +19,39 @@ impl ProjectOp {
         &self.output_ids
     }
 
-    /// Copy selected columns. Does not compact rows; the selection mask is preserved.
-    pub fn project_batch(&self, batch: &OwnedWcolBatch) -> Result<OwnedWcolBatch, String> {
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        let mut out = OwnedWcolBatch::empty();
-        out.set_scope(view.dict_scope);
-        for id in &self.output_ids {
-            let col = view
-                .columns
-                .iter()
-                .find(|col| column_id(col) == *id)
-                .ok_or_else(|| format!("project column {id} was not decoded"))?;
-            match col {
-                WcolColumn::I64 { values, nulls, .. } => {
-                    out.push_i64_column(*id, values.to_vec(), nulls.to_vec())
-                }
-                WcolColumn::F64 { values, nulls, .. } => {
-                    out.push_f64_column(*id, values.to_vec(), nulls.to_vec())
-                }
-                WcolColumn::DictId {
-                    ids,
-                    nulls,
-                    dictionary,
-                    ..
-                } => out.push_dict_id_column(
-                    *id,
-                    ids.to_vec(),
-                    nulls.to_vec(),
-                    (*dictionary).clone(),
-                ),
-                WcolColumn::Utf8 {
-                    offsets,
-                    bytes,
-                    nulls,
-                    ..
-                } => out.push_utf8_column(*id, offsets.to_vec(), bytes.to_vec(), nulls.to_vec()),
-            }
+    /// Copy the output columns of `view`, every row, and `selection` with them. It is the one
+    /// copy of a lent batch's rows: the partitioned sink reads its rows by their place in the
+    /// input.
+    pub fn project(
+        &self,
+        view: &WcolBatch<'_>,
+        selection: Option<&SelectionMask>,
+    ) -> Result<OwnedWcolBatch, String> {
+        let columns = self
+            .output_ids
+            .iter()
+            .map(|id| {
+                view.columns
+                    .iter()
+                    .find(|col| column_id(col) == *id)
+                    .copied()
+                    .ok_or_else(|| format!("project column {id} was not decoded"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let kept = WcolBatch {
+            columns: &columns,
+            ..*view
+        };
+        let mut out = OwnedWcolBatch::from_view(&kept, None)?;
+        if let Some(mask) = selection {
+            out.set_selection_mask(mask.clone());
         }
-        out.set_row_count(batch.row_count())
-            .map_err(|e| e.to_string())?;
-        out.set_selection_mask(batch.effective_selection_mask());
         Ok(out)
+    }
+
+    fn project_item(&self, item: &WcolStreamItem<'_>) -> Result<OwnedWcolBatch, String> {
+        let mut col_view = Vec::new();
+        self.project(&item.view(&mut col_view), item.selection())
     }
 }
 
@@ -82,19 +73,17 @@ impl Operator for ProjectOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if !io.output_slot_free() {
             return Ok(StreamProgress::Blocked);
         }
         if let Some(slot) = io.input_slot.as_mut() {
             if let Some(item) = slot.take() {
-                let projected = self.project_batch(item.batch())?;
-                *io.output = Some(WcolStreamItem::from_row_batch(projected));
+                *io.output = Some(WcolStreamItem::from_row_batch(self.project_item(&item)?));
                 return Ok(StreamProgress::HaveOutput);
             }
         } else if let Some(item) = io.input {
-            let projected = self.project_batch(item.batch())?;
-            *io.output = Some(WcolStreamItem::from_row_batch(projected));
+            *io.output = Some(WcolStreamItem::from_row_batch(self.project_item(item)?));
             return Ok(StreamProgress::HaveOutput);
         }
         if io.input_eof {
@@ -165,8 +154,9 @@ mod tests {
         batch.push_i64_column(2, vec![11, 21, 31, 41], vec![1, 1, 1, 1]);
         batch.push_i64_column(3, vec![1, 2, 3, 4], vec![1, 1, 1, 1]);
         batch.set_row_count(4).unwrap();
-        filter.apply_filter_in_place(&mut batch).unwrap();
-        let out = project.project_batch(&batch).unwrap();
+        let mut item = WcolStreamItem::from_row_batch(batch);
+        filter.apply(&mut item).unwrap();
+        let out = project.project_item(&item).unwrap();
         assert_eq!(out.row_count(), 4);
         assert_eq!(out.effective_selection_mask().selected_count(), 2);
         let cols = out.export_i64_columns().unwrap();

@@ -22,14 +22,17 @@ impl LimitOp {
         }
     }
 
-    fn take_rows(&mut self, batch: &OwnedWcolBatch) -> Result<Option<OwnedWcolBatch>, String> {
+    /// Copy the rows of `item` it keeps; it keeps nothing of `item` itself.
+    fn take_rows(&mut self, item: &WcolStreamItem<'_>) -> Result<Option<OwnedWcolBatch>, String> {
         if self.done {
             return Ok(None);
         }
-        let mask = batch.effective_selection_mask();
+        let mut col_view = Vec::new();
+        let view = item.view(&mut col_view);
+        let selection = item.selection();
         let mut keep = Vec::new();
-        for row in 0..batch.row_count() {
-            if !mask.is_selected(row) {
+        for row in 0..view.row_count {
+            if selection.is_some_and(|mask| !mask.is_selected(row)) {
                 continue;
             }
             if self.seen < self.skip {
@@ -51,7 +54,7 @@ impl LimitOp {
             return Ok(None);
         }
         let mut out = OwnedWcolBatch::empty();
-        out.append_rows_from(batch, &keep)?;
+        out.append_rows_from(&view, &keep)?;
         Ok(Some(out))
     }
 }
@@ -65,7 +68,7 @@ impl Operator for LimitOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.done {
             return Ok(StreamProgress::Finished);
         }
@@ -74,7 +77,7 @@ impl Operator for LimitOp {
         }
         if let Some(slot) = io.input_slot.as_mut() {
             if let Some(item) = slot.take() {
-                if let Some(batch) = self.take_rows(&item.into_batch())? {
+                if let Some(batch) = self.take_rows(&item)? {
                     *io.output = Some(WcolStreamItem::from_row_batch(batch));
                     return Ok(StreamProgress::HaveOutput);
                 }

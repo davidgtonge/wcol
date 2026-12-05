@@ -66,7 +66,7 @@ pub struct LinearColocatedGraph {
     stream_ops: Vec<Box<dyn Operator>>,
     tail_ops: Vec<Box<dyn Operator>>,
     sink: Option<Box<dyn Operator>>,
-    sink_batch: Option<WcolStreamItem>,
+    sink_batch: Option<WcolStreamItem<'static>>,
     sink_queue: std::collections::VecDeque<OwnedWcolBatch>,
     /// A row batch reached the sink, so an empty fallback batch is unnecessary.
     sink_fed: bool,
@@ -163,7 +163,7 @@ impl LinearColocatedGraph {
         }
         for item in items {
             if self.sink.is_some() {
-                self.enqueue_sink_batch(item.into_batch())?;
+                self.enqueue_sink_batch(item.into_owned()?)?;
             } else {
                 self.queue_row_item(item)?;
             }
@@ -555,7 +555,7 @@ impl LinearColocatedGraph {
                 let batch = out_item
                     .take()
                     .ok_or("source emitted no batch")?
-                    .into_batch();
+                    .into_owned()?;
                 if batch.is_partial_batch() {
                     return Err("source emitted partial batch".to_string());
                 }
@@ -599,7 +599,7 @@ impl LinearColocatedGraph {
         }
         if self.sink.is_some() {
             for item in items {
-                self.enqueue_sink_batch(item.into_batch())?;
+                self.enqueue_sink_batch(item.into_owned()?)?;
             }
             return Ok(());
         }
@@ -615,28 +615,22 @@ impl LinearColocatedGraph {
         Ok(())
     }
 
-    fn queue_row_item(&mut self, item: WcolStreamItem) -> Result<(), String> {
-        let batch = item.into_batch();
-        if !batch.is_row_batch() {
+    /// Keep a row fragment's output past the route, its selected rows only.
+    fn queue_row_item(&mut self, item: WcolStreamItem<'_>) -> Result<(), String> {
+        if item.is_partial_batch() {
             return Err("row fragment emitted a partial".to_string());
         }
-        if batch.row_count() == 0 {
-            return Ok(());
+        let batch = item.into_owned()?;
+        let kept = match batch.selection_mask() {
+            None => batch,
+            Some(mask) => {
+                let mut col_view = Vec::new();
+                OwnedWcolBatch::from_view(&batch.view_with(&mut col_view), Some(mask))?
+            }
+        };
+        if kept.row_count() > 0 {
+            self.pending_rows.push_back(kept);
         }
-        let mask = batch.effective_selection_mask();
-        if mask.all_selected() {
-            self.pending_rows.push_back(batch);
-            return Ok(());
-        }
-        let rows: Vec<usize> = (0..batch.row_count())
-            .filter(|&row| mask.is_selected(row))
-            .collect();
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut kept = OwnedWcolBatch::empty();
-        kept.append_rows_from(&batch, &rows)?;
-        self.pending_rows.push_back(kept);
         Ok(())
     }
 
@@ -713,7 +707,7 @@ impl LinearColocatedGraph {
             StreamProgress::HaveOutput => {}
             other => return Err(format!("finalize did not emit result: {other:?}")),
         }
-        let batch = out.ok_or("finalize missing output")?.into_batch();
+        let batch = out.ok_or("finalize missing output")?.into_owned()?;
         if batch.is_partial_batch() {
             return Err("finalize output was not a row batch".to_string());
         }
@@ -820,7 +814,7 @@ mod tests {
             fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
                 self
             }
-            fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+            fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
                 if !io.output_slot_free() {
                     return Ok(StreamProgress::Blocked);
                 }

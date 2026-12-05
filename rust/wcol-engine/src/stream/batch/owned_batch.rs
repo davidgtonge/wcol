@@ -368,47 +368,101 @@ impl OwnedWcolBatch {
 }
 
 impl OwnedWcolBatch {
-    /// Append row indices from `src` (ignores `src` selection mask; caller filters rows).
-    pub fn append_rows_from(&mut self, src: &OwnedWcolBatch, rows: &[usize]) -> Result<(), String> {
+    /// The rows of `view` that `selection` selects, or all of them without one, copied into a
+    /// batch with no mask. Dictionaries are shared, not copied.
+    pub fn from_view(
+        view: &WcolBatch<'_>,
+        selection: Option<&SelectionMask>,
+    ) -> Result<Self, String> {
+        let mut out = Self::empty();
+        let Some(mask) = selection else {
+            out.dict_scope = view.dict_scope;
+            for col in view.columns {
+                match *col {
+                    WcolColumn::I64 {
+                        column,
+                        values,
+                        nulls,
+                    } => out.push_i64_column(column, values.to_vec(), nulls.to_vec()),
+                    WcolColumn::F64 {
+                        column,
+                        values,
+                        nulls,
+                    } => out.push_f64_column(column, values.to_vec(), nulls.to_vec()),
+                    WcolColumn::DictId {
+                        column,
+                        ids,
+                        nulls,
+                        dictionary,
+                    } => out.push_dict_id_column(
+                        column,
+                        ids.to_vec(),
+                        nulls.to_vec(),
+                        dictionary.clone(),
+                    ),
+                    WcolColumn::Utf8 {
+                        column,
+                        offsets,
+                        bytes,
+                        nulls,
+                    } => out.push_utf8_column(
+                        column,
+                        offsets.to_vec(),
+                        bytes.to_vec(),
+                        nulls.to_vec(),
+                    ),
+                }
+            }
+            out.set_row_count(view.row_count)
+                .map_err(|e| e.to_string())?;
+            return Ok(out);
+        };
+        out.init_columns_like(view);
+        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+            out.push_row_from_view(view, row)?;
+        }
+        Ok(out)
+    }
+
+    /// Append rows `rows` of `src`, whatever it selects; the caller chose them.
+    pub fn append_rows_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
         if rows.is_empty() {
             return Ok(());
         }
         if self.columns.is_empty() && self.row_count == 0 {
-            self.init_columns_like(src)?;
+            self.init_columns_like(src);
         }
-        let mut col_view = Vec::new();
-        let view = src.view_with(&mut col_view);
         for &row in rows {
-            if row >= view.row_count {
+            if row >= src.row_count {
                 return Err("gather row out of range".to_string());
             }
-            self.push_row_from_view(&view, row)?;
+            self.push_row_from_view(src, row)?;
         }
         Ok(())
     }
 
-    fn init_columns_like(&mut self, template: &OwnedWcolBatch) -> Result<(), String> {
-        if !self.columns.is_empty() {
-            return Err("gather target already has columns".to_string());
-        }
+    /// Empty columns of `template`'s kinds, ids and dictionaries, for an empty batch.
+    fn init_columns_like(&mut self, template: &WcolBatch<'_>) {
+        debug_assert!(self.columns.is_empty());
         self.dict_scope = template.dict_scope;
-        for col in &template.columns {
-            match col {
-                OwnedColumn::I64 { column, .. } => {
-                    self.push_i64_column(*column, Vec::new(), Vec::new());
+        for col in template.columns {
+            match *col {
+                WcolColumn::I64 { column, .. } => {
+                    self.push_i64_column(column, Vec::new(), Vec::new());
                 }
-                OwnedColumn::F64 { column, .. } => {
-                    self.push_f64_column(*column, Vec::new(), Vec::new());
+                WcolColumn::F64 { column, .. } => {
+                    self.push_f64_column(column, Vec::new(), Vec::new());
                 }
-                OwnedColumn::DictId { column, dict, .. } => {
-                    self.push_dict_id_column(*column, Vec::new(), Vec::new(), dict.clone());
+                WcolColumn::DictId {
+                    column, dictionary, ..
+                } => {
+                    self.push_dict_id_column(column, Vec::new(), Vec::new(), dictionary.clone());
                 }
-                OwnedColumn::Utf8 { column, .. } => {
-                    self.push_utf8_column(*column, vec![0], Vec::new(), Vec::new());
+                WcolColumn::Utf8 { column, .. } => {
+                    self.push_utf8_column(column, vec![0], Vec::new(), Vec::new());
                 }
             }
         }
-        Ok(())
     }
 
     fn push_row_from_view(&mut self, view: &WcolBatch<'_>, row: usize) -> Result<(), String> {

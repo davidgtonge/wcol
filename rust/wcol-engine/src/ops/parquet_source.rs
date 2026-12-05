@@ -344,7 +344,7 @@ impl Operator for ParquetSourceOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if !io.output_slot_free() {
             return Ok(StreamProgress::Blocked);
         }

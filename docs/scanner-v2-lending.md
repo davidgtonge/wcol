@@ -5,7 +5,8 @@ the dictionaries' share of the scan limit, a check of real footers before `Undec
 decision 5 reversed, widening measured before sign-off, and the order of steps). Step 1 is built
 on branch `scanner-v2-integration` and signed off 2026-12-05, but for values room and
 `UndeclaredValues`, which wait for the Common Crawl footer check (see
-`rust/wcol-scanner-v2/docs/scanner.md`, "Changed for lending"). It changes step 4
+`rust/wcol-scanner-v2/docs/scanner.md`, "Changed for lending"). Step 2 is built on the same
+branch and signed off 2026-12-05 (see "Step 2 as built" below). It changes step 4
 of `docs/scanner-v2-integration.md` (the engine adapter) and adds two steps that go in before
 it. The integration's other steps are unchanged.
 
@@ -164,6 +165,26 @@ pub enum WcolStreamItem<'r> {
   copy goes, and the keeper's stays.
 - **Partial states stay `Owned`.** Reducers, coordinators and the WCS input path change only by
   the lifetime parameter.
+
+**Step 2 as built (signed off 2026-12-05).**
+
+- `WcolStreamItem<'r>` has the two kinds above. `view`, `selection` and `set_selection` read and
+  mask either kind; `into_owned` gives an owned item as it is, mask and all, and copies a lent
+  one's selected rows; `owned` is for the two Parquet sinks, which only take owned batches and
+  are fed from the sink queue, so they never see a lent item. `OperatorIo` carries `'r`.
+- **One copy routine.** `OwnedWcolBatch::from_view(view, selection)` copies whole columns, or
+  gathers the selected rows; dictionaries are shared, not copied, so the caches' `Arc::ptr_eq`
+  still holds. `append_rows_from` gathers from a view, so the exchanges build one view per
+  split instead of one per partition.
+- **The keepers.** `pending_rows` and the sink queue call `into_owned`; `pending_rows` then
+  compacts an owned item's mask, as before. `SortOp` buffers `into_owned`. `TopKOp` reads a
+  view and copies the rows it keeps, and no longer clones its first batch: it keeps an empty
+  batch of the output's columns instead. `LimitOp` reads a view.
+- **`ProjectOp` reads a view rather than calling `into_owned`.** It copies its columns, every
+  row, and the mask with them, as before: the partitioned Parquet sink reads its projected rows
+  by their place in the input. For a lent item this is still the one copy.
+- **Not changed:** the reducer's and finalizer's partial states, which a lent item never is
+  (`try_partial_state` and `into_partial_state` refuse one).
 
 ### 3. The scan is the graph's source, not an operator
 

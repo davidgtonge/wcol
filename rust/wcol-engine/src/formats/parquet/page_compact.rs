@@ -208,7 +208,7 @@ impl PageCompact {
 
     fn flush_pending_port(
         &mut self,
-        io: &mut OperatorIo<'_, '_>,
+        io: &mut OperatorIo<'_, '_, '_>,
     ) -> Result<StreamProgress, String> {
         let Some(port) = io.output_port.as_mut() else {
             return Err("page compact requires output port".to_string());
@@ -415,7 +415,7 @@ impl Operator for PageCompact {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if matches!(self.phase, Phase::Done) {
             if !self.pending.is_empty() {
                 return self.flush_pending_port(io);

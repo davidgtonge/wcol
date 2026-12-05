@@ -168,7 +168,7 @@ fn fetch_plan_row_count_matches_legacy_ingest_on_q1() {
             match source.poll(&mut io).unwrap() {
                 StreamProgress::Finished => break,
                 StreamProgress::HaveOutput => {
-                    rows += out.unwrap().into_batch().row_count() as u64;
+                    rows += out.unwrap().into_owned().unwrap().row_count() as u64;
                 }
                 StreamProgress::NeedHostRead {
                     ticket,

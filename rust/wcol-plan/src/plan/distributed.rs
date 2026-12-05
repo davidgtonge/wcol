@@ -194,7 +194,7 @@ pub fn attempt_object_key(job_id: &str, task_id: &TaskId, attempt: u32, file_nam
 /// Coordinator tail after reduce (row result batch for sinks that expect finalized rows).
 pub fn coordinator_reduce_finalize_rows(
     worker_partials: Vec<PartialStateWcol>,
-) -> Result<WcolStreamItem, String> {
+) -> Result<WcolStreamItem<'static>, String> {
     let reduced = coordinator_reduce_partials(worker_partials)?;
     let mut finalize = FinalizeOp::new();
     let out = drive_operator(

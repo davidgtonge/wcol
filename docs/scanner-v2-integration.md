@@ -8,7 +8,8 @@ differential tests finish inside their watchdog (sim: 26 s; at opt-level 0 it ab
 Step 4 is to be built as `docs/scanner-v2-lending.md` describes (approved 2026-12-05): the
 scanner lends each batch to the engine instead of copying it. That note's step 1, the scanner
 writing the engine's column shapes, comes before step 3; it is built and signed off 2026-12-05,
-but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
+but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Its
+step 2, lent items in the engine, is built and signed off 2026-12-05. Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on
@@ -242,8 +243,23 @@ Each step ends with fmt, clippy, tests, deliberate breaks and sign-off.
   `wcol-plan` (config, fragments), `scripts/build-split-wasm.mjs` and
   `scripts/cf-clickbench-miniflare.ts`. All have uncommitted changes in this checkout from
   other work, including reducer v2's.
-- **Branch (agreed 2026-12-05).** Phase 6 runs on its own branch, cut from `reducer-v2` once
-  reducer v2's session has committed its work, with one session changing these files at a time.
+- **Branch (agreed 2026-12-05).** Phase 6 runs on its own branch, `scanner-v2-integration`,
+  cut from `reducer-v2` at `fcce18d`.
+- **Overlap (decided 2026-12-05, replacing "one session changing these files at a time").**
+  Reducer v2's session commits its uncommitted work on `reducer-v2` in one commit, once its
+  sparse-sketch stages 2 and 3 are signed off. Phase 6 does not wait for it: step 3 goes ahead,
+  and `reducer-v2` is merged into this branch before step 6, so that its runs of both scanners
+  with both reducers use the current reducer. The merge's conflicts are expected in
+  `wcol-plan`:
+  - `physical_plan/config.rs`, `hash_scan_combines`: with reducer v2 a scan always combines,
+    and approx distinct is no longer left out of `v2_reduces`;
+  - `execution_graph/tests.rs`, `clickbench_reducers_run_v2_where_it_can_when_a_job_asks`:
+    A2 to A4 move to reducer v2, and none stays on the engine's reducer;
+  - `physical_plan/tests/sizing.rs`: the test becomes
+    `a_job_that_asks_for_v2_combines_a_near_unique_key`, and approx distinct combines.
+
+  Reducer v2's engine changes (`exec/stream_pool.rs`, whose output frames now share a slot,
+  and `exec/reducer_v2/`) matter to step 7 and the Miniflare runs, not to step 3.
 - **Step 7** changes the stream pool FFI that reducer v2 drives, so it goes in after reducer
   v2's work there settles.
 

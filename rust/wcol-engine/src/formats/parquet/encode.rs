@@ -299,7 +299,7 @@ impl ParquetEncode {
 
     fn flush_pending_port(
         &mut self,
-        io: &mut OperatorIo<'_, '_>,
+        io: &mut OperatorIo<'_, '_, '_>,
     ) -> Result<StreamProgress, String> {
         *io.bytes_written = 0;
         if self.pending.is_empty() {
@@ -1623,7 +1623,7 @@ impl Operator for ParquetEncode {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if matches!(self.phase, Phase::Done) {
             if !self.pending.is_empty() {
                 return self.flush_pending_port(io);
@@ -1644,12 +1644,12 @@ impl Operator for ParquetEncode {
         }
 
         if let Some(item) = io.input_slot.as_mut().and_then(|s| s.take()) {
-            let batch = item.into_batch();
+            let batch = item.into_owned()?;
             self.validate_batch(&batch)?;
             self.schema_checked = true;
             self.append_batch(&batch)?;
         } else if let Some(item) = io.input {
-            let batch = item.batch();
+            let batch = item.owned()?;
             self.validate_batch(batch)?;
             self.schema_checked = true;
             self.append_batch(batch)?;

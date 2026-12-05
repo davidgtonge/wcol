@@ -51,13 +51,13 @@ impl Operator for SortOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.done {
             return Ok(StreamProgress::Finished);
         }
         if let Some(slot) = io.input_slot.as_mut() {
             if let Some(item) = slot.take() {
-                let batch = item.into_batch();
+                let batch = item.into_owned()?;
                 let next = self
                     .buffered_bytes
                     .saturating_add(batch_payload_bytes(&batch));

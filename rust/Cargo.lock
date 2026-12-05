@@ -391,6 +391,7 @@ dependencies = [
  "ruzstd",
  "thiserror",
  "wcol-reducer-v2",
+ "wcol-scanner-v2",
  "xxhash-rust",
 ]
 

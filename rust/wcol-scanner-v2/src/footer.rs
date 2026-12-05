@@ -255,14 +255,20 @@ fn add(
 /// The file's magic comes before any page.
 const FIRST_PAGE: u64 = 4;
 
+/// Where a column chunk's pages start, from its first data page's offset and the footer's
+/// dictionary page offset. Some writers set a dictionary offset on chunks without a dictionary
+/// page (0, for one); as parquet-java does, it counts only after the magic and before the
+/// first data page.
+pub fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
+    dictionary
+        .filter(|dictionary| (FIRST_PAGE..data).contains(dictionary))
+        .unwrap_or(data)
+}
+
 fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> {
     let offset = |value: Option<i64>| value.and_then(|v| u64::try_from(v).ok());
     let data = offset(info.data_page_offset)?;
-    // Some writers set a dictionary offset on chunks without a dictionary page (0, for one).
-    // As parquet-java does, it counts only before the first data page.
-    let start = offset(info.dictionary_page_offset)
-        .filter(|dictionary| (FIRST_PAGE..data).contains(dictionary))
-        .unwrap_or(data);
+    let start = chunk_start(data, offset(info.dictionary_page_offset));
     let len = offset(info.compressed_size)?;
     let end = start.checked_add(len)?;
     let inside = start >= FIRST_PAGE && data < end && end <= data_end;

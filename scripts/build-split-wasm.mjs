@@ -3,7 +3,13 @@
  * `rust/.cargo/config.toml` sets panic=abort for wasm32.
  *
  *   node scripts/build-split-wasm.mjs node
+ *   node scripts/build-split-wasm.mjs node gzip
+ *   node scripts/build-split-wasm.mjs node zstd
+ *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
+ *
+ * `gzip` and `zstd` enable those Parquet page decoders. They apply to the node Wasm
+ * only: the coordinator does not scan pages. The default node build leaves both off.
  */
 import { execFileSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
@@ -15,9 +21,32 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
+const NODE_CODECS = ["gzip", "zstd"];
 
-if (which !== "node" && which !== "coordinator") {
-  console.error("usage: build-split-wasm.mjs node|coordinator");
+function nodeFeatures(arg) {
+  if (arg === undefined) return [];
+  const names = arg
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const unique = new Set(names);
+  if (
+    names.length === 0 ||
+    unique.size !== names.length ||
+    names.some((name) => !NODE_CODECS.includes(name))
+  ) {
+    return null;
+  }
+  return names;
+}
+
+const features = nodeFeatures(process.argv[3]);
+if ((which !== "node" && which !== "coordinator") || features === null) {
+  console.error("usage: build-split-wasm.mjs node|coordinator [gzip|zstd|gzip,zstd]");
+  process.exit(2);
+}
+if (features.length && which !== "node") {
+  console.error("page codecs are a node wasm feature: the coordinator does not scan parquet");
   process.exit(2);
 }
 
@@ -33,6 +62,9 @@ const cargo = [
   "--release",
   "--offline",
 ];
+if (features.length) {
+  cargo.push("--features", features.join(","));
+}
 // wasm-opt rewrites the release artifact in place.
 const built = path.join(rustDir, "target/wasm32-unknown-unknown/release", artifact);
 const optOut = built;
@@ -85,11 +117,23 @@ if (which === "node") {
   // Resident K-means load/round exports add a small amount of node runtime code; raised
   // from 416,000 with the combiner and from 432,000 with the partitioned sink.
   //
-  // Every ceiling was then raised by 110,000 / 47,000 for reducer v2 and its stream pool
-  // driver (`exec/reducer_v2`), which runs `OP_HASH_REDUCER_V2` programs: about 118,000 /
-  // 43,000 (measured 1,332,292 / 483,466).
-  const budget = 1_360_000;
-  const gzipBudget = 495_000;
+  // Every ceiling was then raised by 110,000-120,000 / 40,000-47,000 for reducer v2 and its
+  // stream pool driver (`exec/reducer_v2`), which runs `OP_HASH_REDUCER_V2` programs: about
+  // 118,000 / 43,000 in each build.
+  //
+  // Optional page codecs keep their own ceilings so the default Snappy build stays at
+  // 1,360,000 / 495,000 (measured 1,332,292 / 483,466).
+  // gzip (miniz_oxide): 1,377,343 / 512,339.
+  // zstd (ruzstd): 1,435,122 / 512,852.
+  // gzip and zstd together: 1,480,014 / 541,308.
+  const codecKey = [...features].sort().join(",");
+  const ceilings = {
+    "": [1_360_000, 495_000],
+    gzip: [1_420_000, 525_000],
+    zstd: [1_480_000, 530_000],
+    "gzip,zstd": [1_530_000, 560_000],
+  };
+  const [budget, gzipBudget] = ceilings[codecKey];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

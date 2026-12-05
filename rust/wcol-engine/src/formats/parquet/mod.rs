@@ -24,7 +24,7 @@ pub use ingest_memory::{
     ScanMemoryBudget,
 };
 pub use numeric_scan::{DictIdBatch, NumericBatch, NumericScan, ScanValueMode};
-pub use page_cursor::{inflate_page_body, Flow, PageCursor, PageStep};
+pub use page_cursor::{inflate_page_body, owned_cursor_supports_page, Flow, PageCursor, PageStep};
 pub use page_scratch::PageScratch;
 pub use partitioned::{
     partition_path_value, PartitionValue, PartitionedParquetEncode, FRAME_CLOSE, FRAME_DATA,

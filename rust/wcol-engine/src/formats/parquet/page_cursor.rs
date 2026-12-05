@@ -1018,11 +1018,37 @@ fn push_byte_event(out: &mut Vec<Vec<u8>>, current: &mut Vec<u8>, event: ByteArr
     }
 }
 
+/// Codecs this build can inflate. Gzip (codec 2) and zstd (codec 6) are compiled in only with
+/// their features, so the default node Wasm stays Snappy-only.
+pub(super) fn page_codec_supported(codec: i32) -> bool {
+    if codec == 0 || codec == 1 {
+        return true;
+    }
+    #[cfg(feature = "gzip")]
+    if codec == 2 {
+        return true;
+    }
+    #[cfg(feature = "zstd")]
+    if codec == 6 {
+        return true;
+    }
+    false
+}
+
+pub(super) fn unsupported_page_codec() -> Error {
+    Error::Message(match (cfg!(feature = "gzip"), cfg!(feature = "zstd")) {
+        (false, false) => "only uncompressed and snappy pages are supported",
+        (true, false) => "only uncompressed, snappy and gzip pages are supported",
+        (false, true) => "only uncompressed, snappy and zstd pages are supported",
+        (true, true) => "only uncompressed, snappy, gzip and zstd pages are supported",
+    })
+}
+
 /// Decompress one owned page body into the same layout [`PageAssembler`] uses:
-/// V2 copies raw definition/repetition level prefix, then Snappy-expands only the values section.
-/// Parquet `uncompressed_page_size` is the full logical page size (levels + values for V2); shorter
-/// Snappy output is invalid unless the values section alone is shorter because levels are uncompressed
-/// in the page body — never accept truncated output without matching `page_layout` section lengths.
+/// V2 copies the raw definition/repetition level prefix, then expands only the values
+/// section. Parquet `uncompressed_page_size` is the full logical page size (levels + values
+/// for V2). Shorter codec output is invalid. Never accept truncated output without matching
+/// `page_layout` section lengths.
 pub fn inflate_page_body(
     header: PageHeader,
     spec: ColumnSpec,
@@ -1044,10 +1070,8 @@ pub fn inflate_page_body(
         }
         return Ok(body.to_vec());
     }
-    if codec != 1 {
-        return Err(Error::Message(
-            "only uncompressed and snappy pages are supported",
-        ));
+    if !page_codec_supported(codec) {
+        return Err(unsupported_page_codec());
     }
     let mut plain = vec![0u8; total];
     let levels = layout.v2_levels_bytes;
@@ -1059,7 +1083,8 @@ pub fn inflate_page_body(
         let values_expected = total - levels;
         let tail = &body[levels..];
         if layout.values_compressed {
-            let written = snappy_decompress_into(tail, &mut plain[levels..], values_expected)?;
+            let written =
+                decompress_compressed(codec, tail, &mut plain[levels..], values_expected)?;
             if written != values_expected {
                 return Err(Error::Message(
                     "V2 data page: decompressed values length does not match header (check level prefix + values section)",
@@ -1079,13 +1104,119 @@ pub fn inflate_page_body(
         plain.copy_from_slice(body);
         return Ok(plain);
     }
-    let written = snappy_decompress_into(body, &mut plain, total)?;
+    let written = decompress_compressed(codec, body, &mut plain, total)?;
     if written != total {
         return Err(Error::Message(
             "V1/dictionary page: decompressed length does not match uncompressed_page_size",
         ));
     }
     Ok(plain)
+}
+
+fn decompress_compressed(
+    codec: i32,
+    body: &[u8],
+    plain: &mut [u8],
+    expected: usize,
+) -> Result<usize, Error> {
+    match codec {
+        1 => snappy_decompress_into(body, plain, expected),
+        #[cfg(feature = "gzip")]
+        2 => gzip_decompress_into(body, plain, expected),
+        #[cfg(feature = "zstd")]
+        6 => zstd_decompress_into(body, plain, expected),
+        _ => Err(unsupported_page_codec()),
+    }
+}
+
+/// One Parquet gzip member (RFC 1952, the Java `GZIPOutputStream` Spark writes) into `plain`.
+/// The decoded length must be `expected`; a short member is returned so the caller can name
+/// the page kind, and a longer member or trailing bytes is rejected here.
+#[cfg(feature = "gzip")]
+fn gzip_decompress_into(body: &[u8], plain: &mut [u8], expected: usize) -> Result<usize, Error> {
+    use std::io::{Cursor, Read};
+
+    let corrupt = || Error::Message("gzip block is corrupt");
+    if expected > plain.len() {
+        return Err(Error::Page(PageError::LengthMismatch));
+    }
+    let mut cursor = Cursor::new(body);
+    let mut filled = 0usize;
+    let position = {
+        let mut decoder = flate2::bufread::GzDecoder::new(&mut cursor);
+        while filled < expected {
+            match decoder.read(&mut plain[filled..expected]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return Err(corrupt()),
+            }
+        }
+        let mut extra = [0u8; 1];
+        match decoder.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => return Err(Error::Page(PageError::LengthMismatch)),
+            Err(_) => return Err(corrupt()),
+        }
+        drop(decoder);
+        cursor.position()
+    };
+    if position != body.len() as u64 {
+        return Err(corrupt());
+    }
+    Ok(filled)
+}
+
+/// One Parquet zstd frame (RFC 8878, the frame Spark writes per compressed section) into `plain`.
+/// The decoded length must be `expected`; a short frame is returned so the caller can name the
+/// page kind, and a longer frame, a bad content checksum, or trailing bytes is rejected here.
+/// A frame whose window is above [`ZSTD_MAX_WINDOW_SIZE`] is rejected: that buffer is allocated
+/// up front, and a page is untrusted input.
+#[cfg(feature = "zstd")]
+const ZSTD_MAX_WINDOW_SIZE: u64 = 32 * 1024 * 1024;
+
+#[cfg(feature = "zstd")]
+fn zstd_decompress_into(body: &[u8], plain: &mut [u8], expected: usize) -> Result<usize, Error> {
+    use std::io::{Cursor, Read};
+
+    let corrupt = || Error::Message("zstd block is corrupt");
+    if expected > plain.len() {
+        return Err(Error::Page(PageError::LengthMismatch));
+    }
+    let mut cursor = Cursor::new(body);
+    let mut filled = 0usize;
+    let checksums = {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            &mut cursor,
+            ZSTD_MAX_WINDOW_SIZE,
+        )
+        .map_err(|_| corrupt())?;
+        while filled < expected {
+            match decoder.read(&mut plain[filled..expected]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return Err(corrupt()),
+            }
+        }
+        let mut extra = [0u8; 1];
+        match decoder.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => return Err(Error::Page(PageError::LengthMismatch)),
+            Err(_) => return Err(corrupt()),
+        }
+        (
+            decoder.decoder.get_checksum_from_data(),
+            decoder.decoder.get_calculated_checksum(),
+        )
+    };
+    if cursor.position() != body.len() as u64 {
+        return Err(corrupt());
+    }
+    match checksums {
+        (Some(stored), Some(calculated)) if stored != calculated => return Err(corrupt()),
+        (Some(_), None) => return Err(corrupt()),
+        _ => {}
+    }
+    Ok(filled)
 }
 
 /// Decompress one whole Snappy block into `plain`; returns the decoded length.
@@ -1243,5 +1374,249 @@ mod snappy_tests {
         ] {
             assert!(decode(block, 8).is_err(), "{block:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use compact_parquet_thrift::pages::Physical;
+    use compact_parquet_thrift::parquet::PageHeader;
+
+    use super::super::decode::ScanLimits;
+    use super::super::page_scratch::PageScratch;
+    use super::*;
+
+    fn inflate(codec: i32, header: PageHeader, body: &[u8]) -> Result<Vec<u8>, Error> {
+        inflate_column(codec, header, body, false)
+    }
+
+    /// `optional` sets one definition level, which is what lets a V2 page carry a level prefix.
+    fn inflate_column(
+        codec: i32,
+        header: PageHeader,
+        body: &[u8],
+        optional: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut spec = ColumnSpec::flat(Physical::Int64, codec);
+        if optional {
+            spec = spec.optional();
+        }
+        let mut scratch = PageScratch::for_limits(&ScanLimits::for_batch_rows(64));
+        inflate_page_body(header, spec, codec, body, &mut scratch)
+    }
+
+    fn v1(compressed: usize, uncompressed: usize) -> PageHeader {
+        PageHeader {
+            page_type: Some(0),
+            uncompressed_size: Some(uncompressed as i32),
+            compressed_size: Some(compressed as i32),
+            data_v1_num_values: Some(1),
+            data_v1_encoding: Some(0),
+            ..PageHeader::default()
+        }
+    }
+
+    #[test]
+    fn gzip_codec_follows_the_feature() {
+        let err = inflate(2, v1(4, 4), b"nope").unwrap_err();
+        let message = err.to_string();
+        if cfg!(feature = "gzip") {
+            assert!(message.contains("corrupt"), "{message}");
+        } else {
+            assert!(message.contains("snappy"), "{message}");
+        }
+        let rejected = inflate(6, v1(4, 4), b"nope").unwrap_err();
+        let message = rejected.to_string();
+        if cfg!(feature = "zstd") {
+            assert!(message.contains("corrupt"), "{message}");
+        } else {
+            assert!(message.contains("supported"), "{message}");
+        }
+    }
+
+    #[cfg(feature = "gzip")]
+    fn gzip_member(plain: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(plain).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn gzip_v1_page_roundtrips_and_rejects_a_bad_member() {
+        let plain = b"hello gzip page";
+        let member = gzip_member(plain);
+        let out = inflate(2, v1(member.len(), plain.len()), &member).unwrap();
+        assert_eq!(out, plain);
+
+        let mut flipped = member.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        assert!(inflate(2, v1(flipped.len(), plain.len()), &flipped).is_err());
+
+        let mut trailing = member.clone();
+        trailing.push(0);
+        assert!(inflate(2, v1(trailing.len(), plain.len()), &trailing).is_err());
+
+        assert!(inflate(2, v1(member.len(), plain.len() - 1), &member).is_err());
+        assert!(inflate(2, v1(member.len(), plain.len() + 1), &member).is_err());
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn gzip_v2_page_leaves_the_level_prefix_uncompressed() {
+        let levels = [9u8, 8, 7, 6];
+        let values = b"values-section";
+        let member = gzip_member(values);
+        let mut body = Vec::with_capacity(levels.len() + member.len());
+        body.extend_from_slice(&levels);
+        body.extend_from_slice(&member);
+        let header = PageHeader {
+            page_type: Some(3),
+            uncompressed_size: Some((levels.len() + values.len()) as i32),
+            compressed_size: Some(body.len() as i32),
+            data_v2: Some(compact_parquet_thrift::parquet::DataPageV2 {
+                num_values: Some(1),
+                num_nulls: Some(0),
+                num_rows: Some(1),
+                encoding: Some(0),
+                definition_levels_bytes: Some(levels.len() as i32),
+                repetition_levels_bytes: Some(0),
+                is_compressed: true,
+            }),
+            ..PageHeader::default()
+        };
+        let out = inflate_column(2, header, &body, true).unwrap();
+        assert_eq!(&out[..levels.len()], &levels);
+        assert_eq!(&out[levels.len()..], values);
+    }
+}
+
+#[cfg(test)]
+mod zstd_tests {
+    use compact_parquet_thrift::pages::Physical;
+    use compact_parquet_thrift::parquet::PageHeader;
+
+    use super::super::decode::ScanLimits;
+    use super::super::page_scratch::PageScratch;
+    use super::*;
+
+    fn inflate(codec: i32, header: PageHeader, body: &[u8]) -> Result<Vec<u8>, Error> {
+        inflate_column(codec, header, body, false)
+    }
+
+    fn inflate_column(
+        codec: i32,
+        header: PageHeader,
+        body: &[u8],
+        optional: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut spec = ColumnSpec::flat(Physical::Int64, codec);
+        if optional {
+            spec = spec.optional();
+        }
+        let mut scratch = PageScratch::for_limits(&ScanLimits::for_batch_rows(64));
+        inflate_page_body(header, spec, codec, body, &mut scratch)
+    }
+
+    fn v1(compressed: usize, uncompressed: usize) -> PageHeader {
+        PageHeader {
+            page_type: Some(0),
+            uncompressed_size: Some(uncompressed as i32),
+            compressed_size: Some(compressed as i32),
+            data_v1_num_values: Some(1),
+            data_v1_encoding: Some(0),
+            ..PageHeader::default()
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    fn frame(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn zstd_codec_follows_the_feature() {
+        let err = inflate(6, v1(4, 4), b"nope").unwrap_err();
+        let message = err.to_string();
+        if cfg!(feature = "zstd") {
+            assert!(message.contains("corrupt"), "{message}");
+        } else {
+            assert!(message.contains("snappy"), "{message}");
+        }
+    }
+
+    /// Official `zstd` 1.5.7 frames, so this is not a round-trip through our own encoder.
+    /// Level 3 is the level parquet-mr uses. `wlog=26` is a 64 MiB window, above the cap.
+    #[cfg(feature = "zstd")]
+    const COMPRESSED_VALUES: &str =
+        "28b52ffd0458ad00007076616c7565732d73656374696f6e010093a14e25374db9c2";
+    #[cfg(feature = "zstd")]
+    const UNCHECKED_HELLO: &str = "28b52ffd005879000068656c6c6f207a7374642070616765";
+    #[cfg(feature = "zstd")]
+    const HUGE_WINDOW_HELLO: &str = "28b52ffd048079000068656c6c6f207a7374642070616765a6448641";
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_v1_page_roundtrips_an_official_frame_and_rejects_a_bad_one() {
+        let plain = b"values-section".repeat(30);
+        let member = frame(COMPRESSED_VALUES);
+        let out = inflate(6, v1(member.len(), plain.len()), &member).unwrap();
+        assert_eq!(out, plain);
+
+        let hello = b"hello zstd page";
+        let unchecked = frame(UNCHECKED_HELLO);
+        assert_eq!(
+            inflate(6, v1(unchecked.len(), hello.len()), &unchecked).unwrap(),
+            hello
+        );
+
+        let mut flipped = member.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        assert!(inflate(6, v1(flipped.len(), plain.len()), &flipped).is_err());
+
+        let mut trailing = member.clone();
+        trailing.push(0);
+        assert!(inflate(6, v1(trailing.len(), plain.len()), &trailing).is_err());
+
+        assert!(inflate(6, v1(member.len(), plain.len() - 1), &member).is_err());
+        assert!(inflate(6, v1(member.len(), plain.len() + 1), &member).is_err());
+
+        let huge = frame(HUGE_WINDOW_HELLO);
+        assert!(inflate(6, v1(huge.len(), hello.len()), &huge).is_err());
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_v2_page_leaves_the_level_prefix_uncompressed() {
+        let levels = [9u8, 8, 7, 6];
+        let values = b"values-section".repeat(30);
+        let member = frame(COMPRESSED_VALUES);
+        let mut body = Vec::with_capacity(levels.len() + member.len());
+        body.extend_from_slice(&levels);
+        body.extend_from_slice(&member);
+        let header = PageHeader {
+            page_type: Some(3),
+            uncompressed_size: Some((levels.len() + values.len()) as i32),
+            compressed_size: Some(body.len() as i32),
+            data_v2: Some(compact_parquet_thrift::parquet::DataPageV2 {
+                num_values: Some(1),
+                num_nulls: Some(0),
+                num_rows: Some(1),
+                encoding: Some(0),
+                definition_levels_bytes: Some(levels.len() as i32),
+                repetition_levels_bytes: Some(0),
+                is_compressed: true,
+            }),
+            ..PageHeader::default()
+        };
+        let out = inflate_column(6, header, &body, true).unwrap();
+        assert_eq!(&out[..levels.len()], &levels);
+        assert_eq!(&out[levels.len()..], values);
     }
 }

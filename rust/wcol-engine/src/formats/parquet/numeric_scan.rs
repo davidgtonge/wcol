@@ -1299,10 +1299,8 @@ fn validate_leaf(
     if leaf.max_rep != 0 || leaf.max_def > 1 {
         return Err(Error::Message("nested parquet columns are not supported"));
     }
-    if codec != 0 && codec != 1 {
-        return Err(Error::Message(
-            "only uncompressed and snappy pages are supported",
-        ));
+    if !super::page_cursor::page_codec_supported(codec) {
+        return Err(super::page_cursor::unsupported_page_codec());
     }
     match leaf.physical {
         0 | 1 | 2 | 4 | 5 => {}
@@ -1349,7 +1347,23 @@ fn page_value_count(header: &PageHeader) -> Result<usize, Error> {
 mod tests {
     use super::super::ingest_memory::ScanMemoryBudget;
     use super::super::schema::Leaf;
-    use super::{NumericScan, ScanLimits};
+    use super::{NumericScan, ScanLimits, ScanValueMode};
+
+    #[test]
+    fn gzip_codec_follows_the_feature() {
+        let leaf = Leaf {
+            name: "a".into(),
+            physical: 2,
+            type_length: 0,
+            max_def: 0,
+            max_rep: 0,
+        };
+        let limits = ScanLimits::default();
+        let gzip = super::validate_leaf(&leaf, 2, &limits, ScanValueMode::MaterializedI64);
+        assert_eq!(gzip.is_ok(), cfg!(feature = "gzip"));
+        let zstd = super::validate_leaf(&leaf, 6, &limits, ScanValueMode::MaterializedI64);
+        assert_eq!(zstd.is_ok(), cfg!(feature = "zstd"));
+    }
 
     #[test]
     fn reserved_input_fills_the_compressed_window() {

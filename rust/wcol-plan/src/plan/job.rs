@@ -22,7 +22,7 @@ pub enum ObjectLocation {
 }
 
 /// The single table a json or parquet job reads: one object, or several with one schema
-/// (`"keys": [...]` in one bucket). Order is the job's source order.
+/// (`"keys": [...]` in one bucket, or http(s) URLs with no bucket). Order is the job's source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedObject {
     pub table: String,
@@ -381,7 +381,7 @@ fn one_source(sources: BTreeMap<String, Vec<ObjectLocation>>) -> Result<NamedObj
     Ok(NamedObject { table, locations })
 }
 
-/// `{bucket, key}`, `{key: url}`, or `{bucket, keys: [...]}`: a table's objects, in order.
+/// `{bucket, key}`, `{key: url}`, `{bucket, keys: [...]}`, or `{keys: [url, ...]}`.
 fn parse_table_objects(value: &Value, what: &str) -> Result<Vec<ObjectLocation>, String> {
     let Some(keys) = value.get("keys") else {
         return Ok(vec![parse_object(value, what)?]);
@@ -389,16 +389,16 @@ fn parse_table_objects(value: &Value, what: &str) -> Result<Vec<ObjectLocation>,
     if value.get("key").is_some() {
         return Err(format!("{what} takes key or keys, not both"));
     }
-    let bucket = value
-        .get("bucket")
-        .ok_or_else(|| format!("{what}.keys needs a bucket"))?;
     let keys = keys
         .as_array()
         .filter(|keys| !keys.is_empty())
         .ok_or_else(|| format!("{what}.keys must be a non-empty list"))?;
     let mut locations = Vec::with_capacity(keys.len());
     for key in keys {
-        let object = serde_json::json!({ "bucket": bucket, "key": key });
+        let object = match value.get("bucket") {
+            Some(bucket) => serde_json::json!({ "bucket": bucket, "key": key }),
+            None => serde_json::json!({ "key": key }),
+        };
         let location = parse_object(&object, &format!("{what}.keys"))?;
         if locations.contains(&location) {
             return Err(format!("{what}.keys lists {key} twice"));
@@ -554,12 +554,26 @@ mod tests {
                 },
             ]
         );
+        let JobRequest::Json { source, .. } = parse_job_request(&body(
+            r#"{"keys":["https://data.example/a.parquet","http://data.example/b.parquet"]}"#,
+        ))
+        .unwrap() else {
+            panic!("not json");
+        };
+        assert_eq!(
+            source.locations,
+            vec![
+                ObjectLocation::Url("https://data.example/a.parquet".into()),
+                ObjectLocation::Url("http://data.example/b.parquet".into()),
+            ]
+        );
         for bad in [
             r#"{"bucket":"b","keys":[]}"#,
             r#"{"keys":["p/0.parquet"]}"#,
             r#"{"bucket":"b","key":"a","keys":["c"]}"#,
             r#"{"bucket":"b","keys":["p/0.parquet","p/0.parquet"]}"#,
             r#"{"bucket":"b","keys":["p/*"]}"#,
+            r#"{"keys":["https://data.example/a.parquet","https://data.example/a.parquet"]}"#,
         ] {
             assert!(parse_job_request(&body(bad)).is_err(), "{bad}");
         }

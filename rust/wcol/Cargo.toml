@@ -24,6 +24,8 @@ compact-parquet-thrift = "0.4.0"
 [features]
 default = []
 alloc-track-native = ["wcol-engine/alloc-track-native"]
+gzip = ["wcol-engine/gzip"]
+zstd = ["wcol-engine/zstd"]
 memory-plateau = ["alloc-track-native", "wcol-engine/memory-plateau"]
 native = []
 

@@ -52,6 +52,8 @@ npm run lint:rust      # rustfmt and clippy
 
 `npm run test:slow` runs the long spill tests. `npm run clickbench:local` runs ClickBench queries on Miniflare against a local Parquet file: `data/hits_subset_500k.parquet` by default, or a path passed after `--`. The repository includes that 500k-row sample of the ClickBench hits table.
 
+`npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). `npm run build:node-wasm:zstd` builds it with Parquet zstd pages (codec 6, from CC-MAIN-2026-30). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The same decoders are `wcol-engine` features: `cargo test -p wcol-engine --features gzip` and `--features zstd`. Pass `gzip,zstd` to the build script for both.
+
 ## Deploy to Cloudflare
 
 You need a Cloudflare account with Workers Paid (Durable Objects with SQLite storage, and Containers), an R2 bucket, and Docker to build the reducer image.

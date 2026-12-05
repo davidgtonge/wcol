@@ -27,7 +27,7 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 }
 ```
 
-- `sources` maps each table name to one object. It can be `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), or a URL. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`.
+- `sources` maps each table name to one object. It can be `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`.
 - `sql` is optional for a Parquet export. Without it, the export copies every row and column. `FROM` must name a table in `sources`. A job reads one table: joins are not supported yet.
 - `idempotencyKey` is optional. A repeated key with the same body returns the first job instead of starting another; with a different body it answers `409`.
 - `jobId` is optional and names the job (it must match `[A-Za-z0-9_-]{1,64}`, or the request gets `400`). Without it, the job id comes from `idempotencyKey`, or is random. Reusing a `jobId` with a different body answers `409`.

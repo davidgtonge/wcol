@@ -33,10 +33,11 @@ impl PageScratch {
         }
     }
 
-    /// Reject a Snappy page whose uncompressed size exceeds the codec budget.
+    /// Reject a compressed page whose uncompressed size exceeds the codec budget.
+    /// Uncompressed pages (codec 0) are copied, so they are not capped here.
     pub fn begin_page_decode(&self, codec: i32, uncompressed_size: usize) -> WcolResult<()> {
-        if codec == 1 && uncompressed_size > self.codec_cap {
-            return Err(WcolError::from("snappy scratch exceeds codec budget"));
+        if codec != 0 && uncompressed_size > self.codec_cap {
+            return Err(WcolError::from("compressed page exceeds codec budget"));
         }
         Ok(())
     }
@@ -54,6 +55,10 @@ mod tests {
         let cap = scratch.codec_cap;
         assert!(scratch.begin_page_decode(1, cap + 1).is_err());
         assert!(scratch.begin_page_decode(1, cap).is_ok());
+        assert!(scratch.begin_page_decode(2, cap + 1).is_err());
+        assert!(scratch.begin_page_decode(2, cap).is_ok());
+        assert!(scratch.begin_page_decode(6, cap + 1).is_err());
+        assert!(scratch.begin_page_decode(6, cap).is_ok());
         assert!(scratch.begin_page_decode(0, cap + 1).is_ok());
     }
 }

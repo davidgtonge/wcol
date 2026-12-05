@@ -14,6 +14,13 @@ hashbrown = { version = "0.15", default-features = false, features = ["inline-mo
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Hash reducer programs with `OP_HASH_REDUCER_V2` run on it (`exec::reducer_v2`).
 wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
+# Parquet gzip pages (RFC 1952). Off unless a crate asks for it: the default node Wasm
+# stays inside its size budget, and `miniz_oxide` (via flate2's Rust backend) is pure Rust
+# so the same decoder builds for Wasm and for native.
+flate2 = { version = "1.1", optional = true, default-features = false, features = ["rust_backend"] }
+# Parquet zstd pages (RFC 8878). Same reason: pure Rust, and only linked when asked.
+# `hash` checks the frame content checksum. `std` is the `Read` impl the page decoder uses.
+ruzstd = { version = "0.9.1", optional = true, default-features = false, features = ["std", "hash"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
@@ -23,6 +30,11 @@ dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
 default = ["sqlite"]
+# Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33). The default
+# build is Snappy only.
+gzip = ["dep:flate2"]
+# Decode Parquet zstd pages (Common Crawl URL index from CC-MAIN-2026-30). Off by default.
+zstd = ["dep:ruzstd"]
 # The SQLite spill store (native only). The container reducer leaves it off, so it builds as a
 # static binary with no C toolchain.
 sqlite = ["dep:rusqlite"]

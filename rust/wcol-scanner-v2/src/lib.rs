@@ -26,8 +26,7 @@ use std::ops::Range;
 use arena::Arena;
 use codec::Decompressor;
 use column::{
-    Column, ColumnError, Context, Data, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
-    Values,
+    ChunkReader, ColumnError, Context, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
 };
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
@@ -148,13 +147,46 @@ pub enum Action<'a> {
     Failed(Error),
 }
 
-/// What an output's rows index, as its mode says: nothing else for numbers' values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lookup<'a> {
-    /// Byte arrays' values, back to back, which the output's ends index.
-    Strings(&'a [u8]),
-    /// The dictionary the output's ids index.
-    Dictionary(Entries<'a>),
+/// A batch's rows of one column, in the engine's shapes, each slice of the batch's rows: its
+/// values, or its dictionary ids. Whether each row is present (1) or NULL (0) is `present`; a
+/// NULL row's value is zero, or empty, and its id 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Column<'a> {
+    /// Booleans, INT32 and INT64.
+    Int64 {
+        values: &'a [i64],
+        present: &'a [u8],
+    },
+    /// FLOAT and DOUBLE.
+    Double {
+        values: &'a [f64],
+        present: &'a [u8],
+    },
+    /// Byte arrays: row `r` is `bytes[offsets[r]..offsets[r + 1]]`, with one more offset than
+    /// rows, the first 0.
+    Bytes {
+        offsets: &'a [u32],
+        bytes: &'a [u8],
+        present: &'a [u8],
+    },
+    /// Dictionary ids, and the dictionary they index.
+    Ids {
+        ids: &'a [u32],
+        present: &'a [u8],
+        dictionary: Entries<'a>,
+    },
+}
+
+impl<'a> Column<'a> {
+    /// Whether each row is present (1) or NULL (0).
+    pub fn present(&self) -> &'a [u8] {
+        match *self {
+            Column::Int64 { present, .. }
+            | Column::Double { present, .. }
+            | Column::Bytes { present, .. }
+            | Column::Ids { present, .. } => present,
+        }
+    }
 }
 
 /// A batch: `rows` rows of row group `row_group`, in each planned column.
@@ -162,7 +194,7 @@ pub struct Batch<'a> {
     pub row_group: usize,
     pub rows: usize,
     outputs: &'a [Output],
-    columns: &'a [Column],
+    columns: &'a [ChunkReader],
     dictionaries: &'a Dictionaries,
     strings: &'a [u8],
     regions: &'a [Range<usize>],
@@ -178,23 +210,11 @@ impl std::fmt::Debug for Batch<'_> {
 }
 
 impl Batch<'_> {
-    /// Planned column `k`'s output, whose first [`Batch::rows`] rows are the batch's, and what
-    /// its rows index.
-    pub fn column(&self, k: usize) -> (&Output, Option<Lookup<'_>>) {
-        let output = &self.outputs[k];
-        let lookup = match output.data() {
-            Data::Ids(_) => {
-                let dictionary = self.columns[k].dictionary(self.dictionaries);
-                Some(Lookup::Dictionary(
-                    dictionary.expect("ids index a dictionary"),
-                ))
-            }
-            Data::Values(Values::Bytes { used, .. }) => Some(Lookup::Strings(
-                &self.strings[self.regions[k].start..][..*used],
-            )),
-            Data::Values(_) => None,
-        };
-        (output, lookup)
+    /// Planned column `k`'s rows.
+    pub fn column(&self, k: usize) -> Column<'_> {
+        let strings = &self.strings[self.regions[k].clone()];
+        let dictionary = self.columns[k].dictionary(self.dictionaries);
+        self.outputs[k].view(self.rows, strings, dictionary)
     }
 }
 
@@ -237,7 +257,7 @@ pub struct Scanner {
     /// group of no rows has empty chunks: none of its bytes are read.
     chunks: Vec<Chunk>,
     /// The first row group's columns, and its rows given in batches.
-    columns: Vec<Column>,
+    columns: Vec<ChunkReader>,
     done: u64,
     /// The order the batch rule fills columns in: the first `bytes_columns` hold byte arrays.
     order: Vec<usize>,
@@ -278,7 +298,7 @@ pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
         bytes::<Output>(n),
         config.string_bytes,
         bytes::<Range<usize>>(n),
-        bytes::<Column>(n),
+        bytes::<ChunkReader>(n),
         // The fill order and the load queue.
         bytes::<usize>(n).saturating_mul(2),
         bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
@@ -672,7 +692,7 @@ impl Scanner {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
                 self.columns
-                    .push(Column::new(index, g, slot, column, chunk, rows));
+                    .push(ChunkReader::new(index, g, slot, column, chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self
@@ -857,7 +877,7 @@ enum Decode {
 /// rest have taken none. From the footer, not `chunks`, which a drop changes while this is
 /// held.
 fn taken<'a>(
-    columns: &'a [Column],
+    columns: &'a [ChunkReader],
     footer: &'a Footer,
     row_groups: &'a [usize],
     config: &'a Config,

@@ -26,9 +26,9 @@ how many bytes it used; if not, it says how many it needs (the header's length, 
 How those bytes arrive, and what happens when a page straddles two reads, is phase 4's
 scheduler's question. This keeps `column.rs` free of read buffers.
 
-*Superseded in phase 4 (`scanner.md` §1 and §5):* pages now stream in. `Column::load` takes
+*Superseded in phase 4 (`scanner.md` §1 and §5):* pages now stream in. `ChunkReader::load` takes
 whatever of its next page the bytes at hand hold, gathering a cut header in the scan's header
-buffer and decompressing the body as it arrives, and `Column::fill` reads rows from the loaded
+buffer and decompressing the body as it arrives, and `ChunkReader::fill` reads rows from the loaded
 page. `column.rs` is still free of read buffers.
 
 ### 2. A page arena of its own: `arena.rs`
@@ -62,8 +62,8 @@ A column fills a batch's rows into:
 
 - **its present flags;**
 - **values** of its type: booleans, `i32`, `i64`, `f32` and `f64`, numbers from a dictionary
-  resolved;
-- **or byte arrays**, as ends and data;
+  resolved (since lending step 1, widened as they are decoded: `i64` and `f64` only);
+- **or byte arrays**, as ends and data (since lending step 1, `rows + 1` offsets from 0);
 - **or, for byte arrays with a dictionary, ids** plus the lent dictionary.
 
 A batch of a byte-array column is in id mode when it starts on a dictionary-encoded page. On a

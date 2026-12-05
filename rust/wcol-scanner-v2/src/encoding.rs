@@ -98,18 +98,19 @@ pub fn plain<T, const N: usize>(
 }
 
 /// Fill `out` with PLAIN booleans (0 or 1), bit-packed least-significant bit first, from bit
-/// `*bit` of `input[..end]`, advancing `*bit`.
-pub fn plain_bools(
+/// `*bit` of `input[..end]`, advancing `*bit`. `out` is bytes for a dictionary, 64-bit integers
+/// for a batch.
+pub fn plain_bools<T: From<u8>>(
     input: &[u8],
     bit: &mut usize,
     end: usize,
-    out: &mut [u8],
+    out: &mut [T],
 ) -> Result<(), Malformed> {
     let last = *bit + out.len();
     take(input, &mut 0, end, last.div_ceil(8))?;
     for (i, v) in out.iter_mut().enumerate() {
         let b = *bit + i;
-        *v = input[b / 8] >> (b % 8) & 1;
+        *v = T::from(input[b / 8] >> (b % 8) & 1);
     }
     *bit = last;
     Ok(())
@@ -190,7 +191,7 @@ impl RleBools {
     }
 
     /// Fill `out` with the next booleans (0 or 1).
-    pub fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Result<(), Malformed> {
+    pub fn decode<T: From<u8>>(&mut self, input: &[u8], out: &mut [T]) -> Result<(), Malformed> {
         self.hybrid.decode_bytes(input, out)
     }
 }

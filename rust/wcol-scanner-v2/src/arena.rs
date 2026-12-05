@@ -224,17 +224,18 @@ mod tests {
             .unwrap()
             .copy_from_slice(&bytes[len..]);
         let mut reader = DataPage::new(arena.page(0).unwrap(), data, None).unwrap();
-        let (mut present, mut out) = ([0u8; 4], [0i32; 4]);
+        let (mut present, mut out) = ([0u8; 4], [0i64; 4]);
+        let wide = |v: &[i32]| v.iter().map(|&v| i64::from(v)).collect::<Vec<_>>();
         let page = arena.page(0).unwrap();
-        assert_eq!(reader.read(page, &mut present, Out::Int32(&mut out)), Ok(4));
-        assert_eq!(out, values[..4]);
+        assert_eq!(reader.read(page, &mut present, Out::Int64(&mut out)), Ok(4));
+        assert_eq!(out[..], wide(&values[..4]));
         // Slot 2 fits only once slot 0's page moves to the front, over slot 1's.
         arena.free(1);
         arena.place(2, 50).unwrap().fill(0xee);
         assert_eq!(arena.pages[0], Some(0..40));
         let page = arena.page(0).unwrap();
-        assert_eq!(reader.read(page, &mut present, Out::Int32(&mut out)), Ok(4));
-        assert_eq!(out, values[4..8]);
+        assert_eq!(reader.read(page, &mut present, Out::Int64(&mut out)), Ok(4));
+        assert_eq!(out[..], wide(&values[4..8]));
         assert_eq!(arena.page(2), Some(&[0xee; 50][..]));
     }
 

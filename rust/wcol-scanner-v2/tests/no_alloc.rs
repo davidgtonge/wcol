@@ -19,12 +19,12 @@ use std::path::PathBuf;
 use support::{file, Rng};
 use wcol_scanner_v2::arena::Arena;
 use wcol_scanner_v2::codec::{Codec, Decompressor};
-use wcol_scanner_v2::column::{Data, Entries};
+use wcol_scanner_v2::column::Entries;
 use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::footer::{self, Footer};
 use wcol_scanner_v2::page::{self, ColumnType, DataPage, Kind, Out};
 use wcol_scanner_v2::schedule::Op;
-use wcol_scanner_v2::{bytes_for, Action, Config, Event, Lookup, Scanner};
+use wcol_scanner_v2::{bytes_for, Action, Column, Config, Event, Scanner};
 
 struct Counting;
 
@@ -63,10 +63,7 @@ const BYTES: usize = 1 << 20;
 /// One read's output buffers, for every type.
 struct Buffers {
     present: Vec<u8>,
-    bools: Vec<u8>,
-    int32: Vec<i32>,
     int64: Vec<i64>,
-    float: Vec<f32>,
     double: Vec<f64>,
     ids: Vec<u32>,
     ends: Vec<u32>,
@@ -79,10 +76,7 @@ impl Buffers {
     fn new() -> Self {
         Self {
             present: vec![0; ROWS],
-            bools: vec![0; ROWS],
-            int32: vec![0; ROWS],
             int64: vec![0; ROWS],
-            float: vec![0.0; ROWS],
             double: vec![0.0; ROWS],
             ids: vec![0; ROWS],
             ends: vec![0; ROWS],
@@ -97,11 +91,10 @@ impl Buffers {
         self.used = 0;
         let out = match (ids, physical) {
             (true, _) => Out::Ids(&mut self.ids),
-            (_, Physical::Boolean) => Out::Bools(&mut self.bools),
-            (_, Physical::Int32) => Out::Int32(&mut self.int32),
-            (_, Physical::Int64) => Out::Int64(&mut self.int64),
-            (_, Physical::Float) => Out::Float(&mut self.float),
-            (_, Physical::Double) => Out::Double(&mut self.double),
+            (_, Physical::Boolean | Physical::Int32 | Physical::Int64) => {
+                Out::Int64(&mut self.int64)
+            }
+            (_, Physical::Float | Physical::Double) => Out::Double(&mut self.double),
             (_, _) => Out::Bytes {
                 ends: &mut self.ends,
                 data: &mut self.data,
@@ -209,9 +202,8 @@ fn fixtures() -> Vec<PathBuf> {
 #[derive(Debug, Default)]
 struct Seen {
     batches: usize,
-    /// Batches byte arrays cut short, and columns that kept rows for the next.
+    /// Batches byte arrays cut short.
     short: usize,
-    kept: usize,
     /// Batch columns of dictionary ids: byte arrays', and numbers'.
     ids: usize,
     number_ids: usize,
@@ -252,12 +244,13 @@ fn scan(
             Action::Batch(batch) => {
                 seen.batches += 1;
                 for k in 0..columns {
-                    let (out, lookup) = batch.column(k);
-                    seen.kept += usize::from(out.rows() > batch.rows);
-                    if let Data::Ids(_) = out.data() {
-                        let bytes = matches!(lookup, Some(Lookup::Dictionary(Entries::Bytes(..))));
-                        seen.ids += usize::from(bytes);
-                        seen.number_ids += usize::from(!bytes);
+                    match batch.column(k) {
+                        Column::Ids {
+                            dictionary: Entries::Bytes(..),
+                            ..
+                        } => seen.ids += 1,
+                        Column::Ids { .. } => seen.number_ids += 1,
+                        _ => {}
                     }
                 }
                 let g = batch.row_group;
@@ -364,14 +357,13 @@ fn scanning_synthetic_files_allocates_only_when_built() {
     }
     let Seen {
         short,
-        kept,
         ids,
         number_ids,
         drops,
         ..
     } = seen;
     assert!(
-        short > 300 && kept > 100 && ids > 300 && number_ids > 300 && drops > 0,
+        short > 300 && ids > 300 && number_ids > 300 && drops > 0,
         "{seen:?}"
     );
 }

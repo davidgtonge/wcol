@@ -4,7 +4,11 @@ Status: approved 2026-12-05, with its four decisions. Step 1 built and signed of
 (see `rust/wcol-scanner-v2/docs/scanner.md`, "Changed for integration"). Step 2 built on branch
 `scanner-v2-integration` and signed off 2026-12-05: the crate is a member of the `rust/` workspace, and
 the workspace builds it and its direct dependencies at opt-level 1 in dev, so that its
-differential tests finish inside their watchdog (sim: 26 s; at opt-level 0 it aborts). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
+differential tests finish inside their watchdog (sim: 26 s; at opt-level 0 it aborts).
+Step 4 is to be built as `docs/scanner-v2-lending.md` describes (approved 2026-12-05): the
+scanner lends each batch to the engine instead of copying it. That note's step 1, the scanner
+writing the engine's column shapes, comes before step 3; it is built and signed off 2026-12-05,
+but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on

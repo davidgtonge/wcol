@@ -15,11 +15,12 @@ use support::{Rng, Value};
 use wcol_scanner_v2::arena::Arena;
 use wcol_scanner_v2::codec::{Codec, Decompressor};
 use wcol_scanner_v2::column::{
-    Column, Context, Data, Dictionaries, Fill, IdRoom, Load, Output, Problem,
+    ChunkReader, Context, Dictionaries, Fill, IdRoom, Load, Output, Problem,
 };
 use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::footer::Chunk;
 use wcol_scanner_v2::page::ColumnType;
+use wcol_scanner_v2::Column;
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -207,7 +208,7 @@ fn read_chunk(
         header: &mut header,
         strings: &mut strings,
     };
-    let mut reader = Column::new(0, 0, 0, column, at, rows);
+    let mut reader = ChunkReader::new(0, 0, 0, column, at, rows);
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     let mut asks = Vec::new();
     let (mut input, mut input_at): (&[u8], u64) = (&[], 0);
@@ -339,7 +340,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         strings: &mut strings,
     };
     for (slot, start) in [(0, 4), (1, 4 + page.len() as u64)] {
-        let mut reader = Column::new(slot, 0, slot, column, chunk(start), 100);
+        let mut reader = ChunkReader::new(slot, 0, slot, column, chunk(start), 100);
         let mut out = Output::new(column.physical, 100, IdRoom::Rows).unwrap();
         assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
         assert_eq!(reader.fill(100, &mut out, &mut cx), Ok(Fill::Reached));
@@ -460,7 +461,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
             header: &mut header,
             strings: &mut [],
         };
-        let mut reader = Column::new(0, 0, 0, column, at, rows as u64);
+        let mut reader = ChunkReader::new(0, 0, 0, column, at, rows as u64);
         let mut out = Output::new(column.physical, batch, IdRoom::Rows).unwrap();
         let mut got = rows::empty(column.physical);
         while reader.rows_left() > 0 {
@@ -469,20 +470,15 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
                 assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
             }
             assert_eq!(out.rows(), batch.min(left));
-            let dictionary = reader.dictionary(cx.dictionaries);
-            rows::append(
-                &mut got,
-                &out,
-                out.rows(),
-                rows::lookup(&out, &[], dictionary),
-            );
+            let view = out.view(out.rows(), &[], reader.dictionary(cx.dictionaries));
+            rows::append(&mut got, view);
             if whole {
                 let is_ids = |&(_, code): &(i32, i32)| {
                     Encoding::from_code(code) == Some(Encoding::Dictionary)
                 };
                 let data = &chunk.encodings[1..];
                 let values = data.iter().filter(|page| !is_ids(page)).count();
-                let in_ids = matches!(out.data(), Data::Ids(_));
+                let in_ids = matches!(view, Column::Ids { .. });
                 assert_eq!(in_ids, values == 0, "{:?}", chunk.encodings);
                 ids_only += usize::from(in_ids);
                 ids_first += usize::from(is_ids(&data[0]) && values > 0);
@@ -519,7 +515,7 @@ fn ids_without_room_are_an_error() {
         header: &mut header,
         strings: &mut [],
     };
-    let mut reader = Column::new(0, 0, 0, column, at, 300);
+    let mut reader = ChunkReader::new(0, 0, 0, column, at, 300);
     let mut out = Output::new(column.physical, 300, IdRoom::None).unwrap();
     let failed = loop {
         match reader.fill(300, &mut out, &mut cx) {
@@ -542,7 +538,7 @@ fn any_bytes_may_be_given_at_any_time() {
     let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
     let mut decompressor = Decompressor::default();
     let (mut header, mut strings) = (vec![0; HEADER_BYTES], vec![0; 1 << 16]);
-    let mut reader = Column::new(0, 0, 0, column, at, 500);
+    let mut reader = ChunkReader::new(0, 0, 0, column, at, 500);
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     let mut rows = rows::empty(column.physical);
     let (mut batches, mut pages) = (0, 0);
@@ -564,9 +560,10 @@ fn any_bytes_may_be_given_at_any_time() {
             assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
             pages += 1;
         }
-        let dictionary = reader.dictionary(&dictionaries);
-        let indexed = rows::lookup(&out, &strings, dictionary);
-        rows::append(&mut rows, &out, out.rows(), indexed);
+        rows::append(
+            &mut rows,
+            out.view(out.rows(), &strings, reader.dictionary(&dictionaries)),
+        );
         out.keep_from(out.rows(), &mut strings);
         batches += 1;
     }
@@ -592,7 +589,7 @@ fn a_row_group_of_no_rows_is_not_read() {
         header: &mut header,
         strings: &mut strings,
     };
-    let mut reader = Column::new(0, 0, 0, column, at, 0);
+    let mut reader = ChunkReader::new(0, 0, 0, column, at, 0);
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     assert_eq!(reader.load(&[], 0, &mut cx), Ok(Load::Ready));
     assert_eq!(reader.fill(MOST, &mut out, &mut cx), Ok(Fill::Reached));

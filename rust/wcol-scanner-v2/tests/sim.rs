@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 
 use oracle::{first_difference, Column as Rows};
 use support::{file, watchdog, Rng};
-use wcol_scanner_v2::column::{ColumnError, Data, Entries, Problem};
+use wcol_scanner_v2::column::{ColumnError, Entries, Problem};
 use wcol_scanner_v2::footer::{self, Footer, Unsupported};
 use wcol_scanner_v2::schedule::Op;
-use wcol_scanner_v2::{bytes_for, Action, Batch, Config, Error, Event, Lookup, Scanner, Setting};
+use wcol_scanner_v2::{bytes_for, Action, Batch, Column, Config, Error, Event, Scanner, Setting};
 
 /// The header buffer: room for every test file's page headers, the largest 70 bytes.
 const HEADER_BYTES: usize = 128;
@@ -36,9 +36,8 @@ const HEADER_BYTES: usize = 128;
 struct Seen {
     scans: usize,
     batches: usize,
-    /// Batches byte arrays cut short, and columns that kept rows for the next.
+    /// Batches byte arrays cut short.
     short: usize,
-    kept: usize,
     /// Batch columns of dictionary ids: byte arrays', and numbers'.
     ids: usize,
     number_ids: usize,
@@ -110,12 +109,13 @@ fn scan(
                 seen.batches += 1;
                 seen.short += usize::from(batch.rows < asked_rows);
                 for k in 0..columns {
-                    let (out, lookup) = batch.column(k);
-                    seen.kept += usize::from(out.rows() > batch.rows);
-                    if let Data::Ids(_) = out.data() {
-                        let bytes = matches!(lookup, Some(Lookup::Dictionary(Entries::Bytes(..))));
-                        seen.ids += usize::from(bytes);
-                        seen.number_ids += usize::from(!bytes);
+                    match batch.column(k) {
+                        Column::Ids {
+                            dictionary: Entries::Bytes(..),
+                            ..
+                        } => seen.ids += 1,
+                        Column::Ids { .. } => seen.number_ids += 1,
+                        _ => {}
                     }
                 }
                 to(&batch);
@@ -265,8 +265,7 @@ fn synthetic_files_decode_to_what_was_written() {
             false,
             |batch| {
                 for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-                    let (out, strings) = batch.column(k);
-                    rows::append(ours, out, batch.rows, strings);
+                    rows::append(ours, batch.column(k));
                 }
             },
         )
@@ -292,7 +291,6 @@ fn synthetic_files_decode_to_what_was_written() {
     let Seen {
         batches,
         short,
-        kept,
         ids,
         number_ids,
         full,
@@ -302,7 +300,7 @@ fn synthetic_files_decode_to_what_was_written() {
         ..
     } = seen;
     assert!(
-        batches > 3000 && short > 500 && kept > 300 && ids > 500 && number_ids > 500,
+        batches > 3000 && short > 500 && ids > 500 && number_ids > 500,
         "{seen:?}"
     );
     assert!(
@@ -345,8 +343,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             seen,
             false,
             |batch| {
-                let (out, strings) = batch.column(0);
-                rows::append(&mut ours, out, batch.rows, strings);
+                rows::append(&mut ours, batch.column(0));
             },
         )
         .unwrap();

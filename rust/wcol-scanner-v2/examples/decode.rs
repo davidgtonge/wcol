@@ -4,11 +4,10 @@
 //! physical type and encoding.
 //!
 //! The engine resolves dictionary-encoded numbers to their values and keeps byte arrays as
-//! dictionary ids, so v2 does the same: what the column phase will do with `page.rs`.
+//! dictionary ids, so v2 does the same, numbers widened to `i64` and `f64` as a batch has them.
 //!
 //! ```text
-//! cargo run --release --example decode --config 'profile.release.lto="fat"' \
-//!     --config 'profile.release.codegen-units=1' [-- file.parquet]
+//! cargo run --release --example decode [-- file.parquet]
 //! ```
 
 #[allow(dead_code)]
@@ -34,19 +33,15 @@ struct Buffers {
     page: Vec<u8>,
     present: Vec<u8>,
     ids: Vec<u32>,
-    bools: Vec<u8>,
-    int32: Vec<i32>,
     int64: Vec<i64>,
-    float: Vec<f32>,
     double: Vec<f64>,
     ends: Vec<u32>,
     data: Vec<u8>,
     previous: Vec<u8>,
-    /// The chunk's dictionary, for the numeric types.
-    dict32: Vec<i32>,
-    dict64: Vec<i64>,
-    dict_f32: Vec<f32>,
-    dict_f64: Vec<f64>,
+    /// The chunk's dictionary, for the numeric types, widened. A page of `n` bytes holds at
+    /// most `n` entries but for booleans, whose dictionaries hold two.
+    dict_int: Vec<i64>,
+    dict_float: Vec<f64>,
     dict_ends: Vec<u32>,
     dict_data: Vec<u8>,
 }
@@ -57,18 +52,13 @@ impl Buffers {
             page: vec![0; page],
             present: vec![0; ROWS],
             ids: vec![0; ROWS],
-            bools: vec![0; ROWS],
-            int32: vec![0; ROWS],
             int64: vec![0; ROWS],
-            float: vec![0.0; ROWS],
             double: vec![0.0; ROWS],
             ends: vec![0; ROWS],
             data: vec![0; BYTES],
             previous: vec![0; page],
-            dict32: vec![0; page / 4],
-            dict64: vec![0; page / 8],
-            dict_f32: vec![0.0; page / 4],
-            dict_f64: vec![0.0; page / 8],
+            dict_int: vec![0; page],
+            dict_float: vec![0.0; page],
             dict_ends: vec![0; page],
             dict_data: vec![0; page],
         }
@@ -89,11 +79,10 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
             Kind::Dictionary { entries: n } => {
                 let (k, mut used) = (n as usize, 0);
                 let out = match column.physical {
-                    Physical::Int32 => Out::Int32(&mut b.dict32[..k]),
-                    Physical::Int64 => Out::Int64(&mut b.dict64[..k]),
-                    Physical::Float => Out::Float(&mut b.dict_f32[..k]),
-                    Physical::Double => Out::Double(&mut b.dict_f64[..k]),
-                    Physical::Boolean => Out::Bools(&mut b.bools[..k]),
+                    Physical::Boolean | Physical::Int32 | Physical::Int64 => {
+                        Out::Int64(&mut b.dict_int[..k])
+                    }
+                    Physical::Float | Physical::Double => Out::Double(&mut b.dict_float[..k]),
                     _ => Out::Bytes {
                         ends: &mut b.dict_ends[..k],
                         data: &mut b.dict_data,
@@ -113,11 +102,10 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
             let mut used = 0;
             let out = match (ids, column.physical) {
                 (true, _) => Out::Ids(&mut b.ids),
-                (_, Physical::Boolean) => Out::Bools(&mut b.bools),
-                (_, Physical::Int32) => Out::Int32(&mut b.int32),
-                (_, Physical::Int64) => Out::Int64(&mut b.int64),
-                (_, Physical::Float) => Out::Float(&mut b.float),
-                (_, Physical::Double) => Out::Double(&mut b.double),
+                (_, Physical::Boolean | Physical::Int32 | Physical::Int64) => {
+                    Out::Int64(&mut b.int64)
+                }
+                (_, Physical::Float | Physical::Double) => Out::Double(&mut b.double),
                 (_, _) => Out::Bytes {
                     ends: &mut b.ends,
                     data: &mut b.data,
@@ -132,16 +120,15 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
             if ids {
                 let ids = &b.ids[..rows];
                 match column.physical {
-                    Physical::Int32 => gather(ids, &b.dict32, &mut b.int32),
-                    Physical::Int64 => gather(ids, &b.dict64, &mut b.int64),
-                    Physical::Float => gather(ids, &b.dict_f32, &mut b.float),
-                    Physical::Double => gather(ids, &b.dict_f64, &mut b.double),
+                    Physical::Boolean | Physical::Int32 | Physical::Int64 => {
+                        gather(ids, &b.dict_int, &mut b.int64)
+                    }
+                    Physical::Float | Physical::Double => gather(ids, &b.dict_float, &mut b.double),
                     _ => {}
                 }
             }
             // Every output counts as read, so that none of the work can be optimised away.
-            black_box((&b.present, &b.ids, &b.bools, &b.int32, &b.int64));
-            black_box((&b.float, &b.double, &b.ends, &b.data));
+            black_box((&b.present, &b.ids, &b.int64, &b.double, &b.ends, &b.data));
         }
     }
 }

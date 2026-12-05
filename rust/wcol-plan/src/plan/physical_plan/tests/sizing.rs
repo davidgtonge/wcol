@@ -201,7 +201,7 @@ fn a_hash_scan_combines_unless_its_key_is_provably_near_unique() {
 }
 
 #[test]
-fn a_job_that_asks_for_v2_combines_a_near_unique_key_unless_v2_cannot_reduce_it() {
+fn a_job_that_asks_for_v2_combines_a_near_unique_key() {
     use crate::program::HashReducer::{Engine, V2};
     let mut meta = catalog(Vec::new());
     // Column 1 is near-unique.
@@ -224,7 +224,7 @@ fn a_job_that_asks_for_v2_combines_a_near_unique_key_unless_v2_cannot_reduce_it(
     assert!(hash_scan_combines(&sum, &meta, rows, V2));
     let distinct = |kind| spec(vec![agg(AggKind::CountStar, None), agg(kind, Some(0))]);
     let combines = |kind| hash_scan_combines(&distinct(kind), &meta, rows, V2);
-    // v2 reduces COUNT(DISTINCT)'s (group, value) pairs, but not approx distinct's sketches.
+    // v2 reduces COUNT(DISTINCT)'s (group, value) pairs and approx distinct's sketches.
     assert!(combines(AggKind::CountDistinct));
-    assert!(!combines(AggKind::ApproxDistinct));
+    assert!(combines(AggKind::ApproxDistinct));
 }

@@ -608,6 +608,9 @@ impl StreamPoolSession {
 
     /// Answer v2's actions until it waits on the host: for input, for the output slot, or for
     /// a spill operation (`true`). Every input port is one of its streams.
+    ///
+    /// Output frames share the slot, as the engine's do, and the slot is published when the
+    /// next frame does not fit or v2 stops: each published slot is a round trip to the host.
     fn step_reducer_v2_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
@@ -617,10 +620,7 @@ impl StreamPoolSession {
     ) -> (u32, bool) {
         use wcol_reducer_v2::{step, Action as V2, Event};
         let mut work = 0;
-        while work < max_work && !v2.finished {
-            if v2.spill.op_code() != 0 {
-                return (work as u32, true);
-            }
+        while work < max_work && !v2.finished && v2.spill.op_code() == 0 {
             let event = std::mem::replace(&mut v2.next, Event::Poll);
             let done = |moved: &mut usize, n: usize, len: usize, op| {
                 *moved += n;
@@ -634,15 +634,19 @@ impl StreamPoolSession {
                     .map(|event| event.map(|event| v2.next = event).is_some()),
                 V2::Output { op, bytes } => {
                     let out = &mut outputs[0];
-                    if out.full {
+                    let (rest, room) = (&bytes[v2.moved..], out.buf.data.len() - out.len);
+                    if out.full || (rest.len() > room && out.len > 0) {
+                        // A frame that does not fit what is left waits for an empty slot.
+                        out.full = true;
                         break;
                     }
-                    let n = (bytes.len() - v2.moved).min(out.buf.data.len());
+                    let n = rest.len().min(room);
                     if n == 0 {
                         Err(WcolError::from("reducer v2 output slot has no room"))
                     } else {
-                        out.buf.data[..n].copy_from_slice(&bytes[v2.moved..v2.moved + n]);
-                        (out.buf.len, out.len, out.full) = (n, n, true);
+                        out.buf.data[out.len..out.len + n].copy_from_slice(&rest[..n]);
+                        out.len += n;
+                        (out.buf.len, out.full) = (out.len, out.len == out.buf.data.len());
                         if let Some(event) = done(&mut v2.moved, n, bytes.len(), op) {
                             v2.next = event;
                         }
@@ -691,6 +695,9 @@ impl StreamPoolSession {
                 }
             }
         }
+        // v2 waits on the host, so the frames it has written go now.
+        let out = &mut outputs[0];
+        out.full |= out.len > 0;
         (work as u32, v2.spill.op_code() != 0)
     }
 

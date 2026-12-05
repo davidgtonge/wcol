@@ -5,7 +5,9 @@
 //! Ranked shapes (`ORDER BY count DESC LIMIT n`) also time v2 without the cut, and compare the
 //! two reducers modulo the groups tied at the cutoff, which each breaks by its own key order.
 //! COUNT(DISTINCT) shapes send (group, value) pairs, as the scans' combiners do, and compare
-//! the groups both reducers fold them into.
+//! the groups both reducers fold them into. Approx distinct shapes send HLL sketches, now and
+//! then one dense enough to make its group's sketch dense, and compare the merged sketches byte
+//! for byte.
 //!
 //! In-memory shapes run the hash reducer with spill off. Spilling shapes give it v2's memory
 //! (its spill target is v2's `bytes_for`, its ceiling twice that), and both keep spill runs in
@@ -27,6 +29,7 @@ use wcol_engine::exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_engine::ir::{CatalogColumn, ColumnKind};
+use wcol_engine::ops::query::hll::Hll;
 use wcol_engine::ops::query::{
     PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
 };
@@ -79,6 +82,8 @@ struct Shape {
     /// `Some(n)`: aggregate 0 is a COUNT(DISTINCT), and each row is a (group, value) pair, the
     /// `k`th being group `k / n` (no group for `Key::None`) with value `k`: `n` values a group.
     count_distinct: Option<usize>,
+    /// One row in this many carries a heavy sketch.
+    heavy_one_in: usize,
 }
 
 /// The GROUP BY key.
@@ -139,8 +144,22 @@ fn key_parts(shape: &Shape) -> u8 {
     shape.key.masks().0 + u8::from(shape.count_distinct.is_some())
 }
 
-fn stat(agg: Agg, count: u64, v: i64) -> PartialStat {
-    let int = matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
+/// Values a heavy row inserts into a sketch: more than the sparse limit (5,461 registers).
+const HEAVY: i64 = 8_000;
+
+/// A stat of `count` rows holding `v`; a sketch holds `count` values from `v` on, or [`HEAVY`].
+fn stat(agg: Agg, count: u64, v: i64, heavy: bool) -> PartialStat {
+    let int = matches!(
+        agg,
+        Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt | Agg::Sketch
+    );
+    let sketch = (agg == Agg::Sketch).then(|| {
+        let mut hll = Hll::new();
+        let start = v * 1_000;
+        let n = if heavy { HEAVY } else { count as i64 };
+        (start..start + n).for_each(|v| hll.insert_i64(v));
+        hll
+    });
     let v = if agg == Agg::Count { 1 } else { v };
     PartialStat {
         count,
@@ -155,7 +174,7 @@ fn stat(agg: Agg, count: u64, v: i64) -> PartialStat {
         max_i: v.into(),
         min_f: v as f64,
         max_f: v as f64,
-        sketch: None,
+        sketch,
     }
 }
 
@@ -169,10 +188,11 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
             let k = rng.below(shape.distinct);
             let key = row_key(shape, k);
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
+            let heavy = rng.below(shape.heavy_one_in) == 0;
             let stats = shape
                 .aggs
                 .iter()
-                .map(|&(_, _, a)| stat(a, count, v))
+                .map(|&(_, _, a)| stat(a, count, v, heavy))
                 .collect();
             groups.insert(key.clone(), PartialGroup { key, stats });
         }
@@ -260,6 +280,7 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
                 3 => AggKind::Avg,
                 4 => AggKind::Min,
                 5 => AggKind::Max,
+                6 => AggKind::ApproxDistinct,
                 _ => AggKind::CountDistinct,
             },
             column: (c != u32::MAX).then_some(c),
@@ -374,7 +395,14 @@ fn run_hash(program: &[u8], inputs: &[Vec<u8>]) -> (Vec<u8>, usize) {
 // --- Checking ---------------------------------------------------------------------------------
 
 /// Every output group's key and, per aggregate, its count and the field finalisation reads.
-type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, i128)>>;
+type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, Field)>>;
+
+#[derive(Clone, PartialEq, Debug)]
+enum Field {
+    Word(i128),
+    /// The engine's encoding of a sketch.
+    Sketch(Vec<u8>),
+}
 
 fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
     let mut summary = Summary::new();
@@ -389,14 +417,18 @@ fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
                     .zip(&g.stats)
                     .map(|(agg, s)| {
                         let value = match agg {
-                            Agg::Count => 0,
-                            Agg::SumInt => s.sum_i,
-                            Agg::MinInt => s.min_i,
-                            Agg::MaxInt => s.max_i,
-                            Agg::SumFloat => s.sum_f.to_bits().into(),
-                            Agg::MinFloat => s.min_f.to_bits().into(),
-                            Agg::MaxFloat => s.max_f.to_bits().into(),
-                            Agg::Sketch => unimplemented!("v2 takes sketches from stage 2"),
+                            Agg::Count => Field::Word(0),
+                            Agg::SumInt => Field::Word(s.sum_i),
+                            Agg::MinInt => Field::Word(s.min_i),
+                            Agg::MaxInt => Field::Word(s.max_i),
+                            Agg::SumFloat => Field::Word(s.sum_f.to_bits().into()),
+                            Agg::MinFloat => Field::Word(s.min_f.to_bits().into()),
+                            Agg::MaxFloat => Field::Word(s.max_f.to_bits().into()),
+                            Agg::Sketch => {
+                                let mut bytes = Vec::new();
+                                s.sketch.as_ref().expect("a sketch").encode(&mut bytes);
+                                Field::Sketch(bytes)
+                            }
                         };
                         (s.count, value)
                     })
@@ -464,6 +496,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
         resident,
         limit: Limit::default(),
         count_distinct: None,
+        heavy_one_in: 400,
     };
     // 100,000 pairs (times `scale`), `per_group` values a group.
     let distinct = |name, key, per_group, resident| Shape {
@@ -472,6 +505,23 @@ fn shapes(scale: usize) -> Vec<Shape> {
         count_distinct: Some(per_group),
         ..base(name, 100_000, resident)
     };
+    // 2,000 groups (times `scale`), as approx distinct's stage 4 measured them.
+    let approx = |name, aggs, resident| Shape {
+        key: Key::Int,
+        aggs,
+        ..base(name, 2_000, resident)
+    };
+    let sketch = |column| (6, column, Agg::Sketch);
+    let a2 = || vec![sketch(0)];
+    let a3 = || {
+        vec![
+            (2, 1, Agg::SumInt),
+            (0, u32::MAX, Agg::Count),
+            (3, 2, Agg::SumInt),
+            sketch(0),
+        ]
+    };
+    let a4 = || vec![sketch(0), sketch(1)];
     let top = |skip, fetch| Limit {
         skip,
         fetch: Some(fetch),
@@ -542,6 +592,27 @@ fn shapes(scale: usize) -> Vec<Shape> {
             name: "distinct: top 10, 25% (Q13)",
             limit: top(0, 10),
             ..distinct("", Key::StringInt, 10, 0.25)
+        },
+        approx("approx: 1 sketch (A2)", a2(), 1.0),
+        approx("approx: 1 sketch, 25% (A2)", a2(), 0.25),
+        approx("approx: 3 aggs + 1 (A3)", a3(), 1.0),
+        approx("approx: 3 aggs + 1, 25%", a3(), 0.25),
+        approx("approx: 2 sketches (A4)", a4(), 1.0),
+        approx("approx: 2 sketches, 25%", a4(), 0.25),
+        // Every partial dense, as a big region's is: 200 groups, each in every frame.
+        Shape {
+            name: "approx: dense partials (A2)",
+            groups_per_frame: 200 * scale,
+            distinct: 200 * scale,
+            heavy_one_in: 1,
+            ..approx("", a2(), 1.0)
+        },
+        Shape {
+            name: "approx: dense partials, 25%",
+            groups_per_frame: 200 * scale,
+            distinct: 200 * scale,
+            heavy_one_in: 1,
+            ..approx("", a2(), 0.25)
         },
     ]
 }

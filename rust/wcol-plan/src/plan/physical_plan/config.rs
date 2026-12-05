@@ -259,24 +259,19 @@ pub fn estimated_distinct_groups(
     groups.min(source_rows)
 }
 
-/// Whether a hash scan combines. A job that asks for reducer v2 combines whenever v2 could
-/// reduce the aggregate, near-unique key or not: v2 reads only partials, so a scan that sent
-/// rows would leave its reducers to the engine. A combiner's table is bounded, so this costs
-/// scan CPU, not memory. Whether v2 runs is still decided once the reducers' programs exist
-/// ([`crate::plan::execution_graph::hash_reducer_for`]).
+/// Whether a hash scan combines. A job that asks for reducer v2 always combines, near-unique
+/// key or not: v2 reads only partials, so a scan that sent rows would leave its reducers to the
+/// engine. A combiner's table is bounded, so this costs scan CPU, not memory. Whether v2 runs is
+/// still decided once the reducers' programs exist
+/// ([`crate::plan::execution_graph::hash_reducer_for`]); when it cannot (four sketches, say),
+/// the engine's reducer reads the partials as well.
 pub(super) fn hash_scan_combines(
     agg: &AggSpec,
     metadata: &ParquetMetadataCatalog,
     source_rows: u64,
     reducer: crate::program::HashReducer,
 ) -> bool {
-    let v2_reduces = || {
-        agg.aggregates
-            .iter()
-            .all(|a| a.kind != AggKind::ApproxDistinct)
-    };
-    (reducer == crate::program::HashReducer::V2 && v2_reduces())
-        || scan_combines(agg, metadata, source_rows)
+    reducer == crate::program::HashReducer::V2 || scan_combines(agg, metadata, source_rows)
 }
 
 /// A hash scan keeps its partial aggregate (a combiner) and sends partial states instead of

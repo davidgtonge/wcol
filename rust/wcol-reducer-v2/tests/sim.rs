@@ -736,16 +736,19 @@ fn host_run(
 
 /// A config whose spill writes and merge reads are `io` bytes more than one longest run record.
 /// Numeric keys make every record one length, so most `io` cut records at block ends. The key
-/// arena holds `groups` longest keys, or 4 MiB if less (every test's keys fit that easily), so
-/// groups run out first; the cap keeps string schemas, with 64 KiB longest keys, small.
+/// and sketch arenas hold `groups` longest keys and sketches, or 4 MiB if less (every test's
+/// keys and sketches fit that easily), so groups run out first; the cap keeps string schemas,
+/// with 64 KiB longest keys, and sketches, 16 KiB longest, small.
 fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize) -> Config {
-    let max_key = schema.max_key_bytes();
+    let (max_key, max_sketches) = (schema.max_key_bytes(), schema.max_sketch_bytes());
+    let arena = |longest: usize| groups.saturating_mul(longest).min(4 << 20).max(longest);
     let record = Config::min_io_bytes(&schema);
     Config {
         inputs,
         stream_bytes: MAX_FRAME + 100,
         groups,
-        key_bytes: groups.saturating_mul(max_key).min(4 << 20).max(max_key),
+        key_bytes: arena(max_key),
+        sketch_bytes: arena(max_sketches),
         io_bytes: record.saturating_add(io),
         fan_in,
         max_runs: 10_000,
@@ -1783,6 +1786,57 @@ fn approx_output(shape: Approx, bytes: &[u8]) -> (Summary, u64) {
     (summary, snaps.iter().map(|snap| snap.passed_rows).sum())
 }
 
+/// Groups with a few values each fill frames as their encoded sketches allow, resident and from
+/// a merge: frames pack by their sketches' encoded size, not the longest a sketch can be.
+#[test]
+fn small_sketches_fill_output_frames() {
+    let shape = Approx::A2;
+    let mut rng = Rng(97);
+    let snaps = (0..4).map(|_| {
+        let mut snap = sketch_snapshot(&mut rng, shape, 8_000, 6_000);
+        for group in &mut snap.groups {
+            let values = 1 + rng.below(4) as i64;
+            let mut hll = Hll::new();
+            (0..values).for_each(|v| hll.insert_i64(v * 7_919 + rng.below(100) as i64));
+            group.stats[0] = PartialStat {
+                sketch: Some(hll),
+                ..int_stat(values as u64, 1)
+            };
+        }
+        snap
+    });
+    let (bytes, payloads) = stream_of(snaps.collect());
+    let (expect, expect_passed, held) = approx_oracle(shape, &payloads);
+    // A frame holds as many groups as fit their encoded sketches: between as many as fit
+    // with the shortest output sketch, and with the longest.
+    let schema = shape.schema();
+    let fit = |sketch: usize| {
+        let fits = |n: usize| pwcl::fits_frame(&schema, n, n * schema.key_fixed(), n * sketch);
+        (1..).take_while(|&n| fits(n)).count()
+    };
+    let lengths = expect
+        .values()
+        .flatten()
+        .filter_map(|(_, value)| match value {
+            Some(Value::Sketch(bytes)) => Some(bytes.len()),
+            _ => None,
+        });
+    let (shortest, longest) = lengths.fold((usize::MAX, 0), |(a, b), n| (a.min(n), b.max(n)));
+    assert!(longest < 100, "small sketches: at most {longest} bytes");
+    let (most, least) = (fit(shortest), fit(longest));
+    assert!(held > 2 * most, "{held} groups, {most} a frame");
+    for groups in [10_000, 500] {
+        let r = Reducer::new(config(shape.schema(), 1, groups, 64, 8)).unwrap();
+        let (out, stats) = run(r, vec![bytes.clone()], 3, 1 << 20, NEVER).unwrap();
+        let (got, passed, frames) = read_output(&shape.aggs(), &out);
+        assert_same(&got, &expect, &format!("{groups} groups"));
+        assert_eq!(passed, expect_passed);
+        assert_eq!(groups < held, stats.reads > 0, "{groups} groups: spilled?");
+        let packed = held.div_ceil(most)..=held.div_ceil(least);
+        assert!(packed.contains(&frames), "{groups} groups: {frames} frames");
+    }
+}
+
 #[test]
 fn approx_distinct_matches_the_engine_resident_and_spilled() {
     let shapes = [Approx::A2, Approx::A3, Approx::A4, Approx::Pairs];
@@ -1807,22 +1861,30 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
         let pairs = matches!(shape, Approx::Pairs);
         assert_eq!(tags, if pairs { [].into() } else { [0, 1].into() });
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-        // (groups, io, fan_in, max_chunk): resident, whole and fragmented; spilled into one
-        // final pass; and into several, records cut at every block.
+        // (groups, io, fan_in, max_chunk, least arena): resident, whole and fragmented;
+        // spilled into one final pass; into several, records cut at every block; and spilled
+        // for want of sketch bytes, the arena holding only one row's longest sketches.
         let cases = [
-            (1_000, 64, 8, 1 << 20),
-            (1_000, 64, 8, 777),
-            (25, 7, 16, 5_000),
-            (3, 1, 2, 3_000),
+            (1_000, 64, 8, 1 << 20, false),
+            (1_000, 64, 8, 777, false),
+            (25, 7, 16, 5_000, false),
+            (3, 1, 2, 3_000, false),
+            (1_000, 3, 4, 5_000, true),
         ];
-        for (i, (groups, io, fan_in, chunk)) in cases.into_iter().enumerate() {
-            let r = Reducer::new(config(shape.schema(), 3, groups, io, fan_in)).unwrap();
+        for (i, (groups, io, fan_in, chunk, least)) in cases.into_iter().enumerate() {
+            let mut c = config(shape.schema(), 3, groups, io, fan_in);
+            if least {
+                c.sketch_bytes = shape.schema().max_sketch_bytes();
+            }
+            let r = Reducer::new(c).unwrap();
             let (out, stats) = run(r, bytes.clone(), i as u64 + 1, chunk, NEVER).unwrap();
-            let case = format!("{shape:?}, {groups} groups, fan_in {fan_in}, chunk {chunk}");
+            let case = format!(
+                "{shape:?}, {groups} groups, fan_in {fan_in}, chunk {chunk}, least arena {least}"
+            );
             let (got, passed) = approx_output(shape, &out);
             assert_same(&got, &expect, &case);
             assert_eq!(passed, expect_passed, "{case}");
-            assert_eq!(groups < held, stats.reads > 0, "{case}: spilled?");
+            assert_eq!(groups < held || least, stats.reads > 0, "{case}: spilled?");
         }
     }
 }
@@ -1917,7 +1979,12 @@ fn a_config_below_the_longest_key_or_record_is_invalid() {
             Invalid::IoBytes,
         ),
     ];
-    for (c, why) in cases {
+    let sketched = config(Approx::A4.schema(), 1, 4, 0, 2);
+    let below = Config {
+        sketch_bytes: sketched.schema.max_sketch_bytes() - 1,
+        ..sketched
+    };
+    for (c, why) in cases.into_iter().chain([(below, Invalid::SketchBytes)]) {
         assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
         let before = allocs();
         assert!(matches!(Reducer::new(c), Err(ConfigError::Invalid(_))));

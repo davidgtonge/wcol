@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use crate::agg::{self, Agg};
+use crate::sketch::Slot;
 use crate::table::Batch;
 
 /// A xorshift generator: deterministic, so a failing case runs the same again.
@@ -25,12 +27,14 @@ impl Rng {
     }
 }
 
-/// Owned groups, keys and rows of `row_words` words, laid out as a [`Batch`].
+/// Owned groups, keys and rows of `row_words` words and their sketches, laid out as a
+/// [`Batch`].
 #[derive(Debug, PartialEq)]
 pub struct Groups {
     pub offsets: Vec<u32>,
     pub keys: Vec<u8>,
     pub rows: Vec<u64>,
+    pub sketches: Vec<u8>,
     row_words: usize,
 }
 
@@ -40,6 +44,7 @@ impl Groups {
             offsets: vec![0],
             keys: Vec::new(),
             rows: Vec::new(),
+            sketches: Vec::new(),
             row_words,
         }
     }
@@ -49,6 +54,19 @@ impl Groups {
         self.keys.extend_from_slice(key);
         self.offsets.push(self.keys.len() as u32);
         self.rows.extend_from_slice(row);
+    }
+
+    /// Push `row` of `aggs`, copying its sketches from `from`, its holder's bytes.
+    pub fn push_sketched(&mut self, aggs: &[Agg], key: &[u8], row: &[u64], from: &[u8]) {
+        self.push(key, row);
+        let at = self.rows.len() - row.len();
+        for (_, span) in agg::spans(aggs).filter(|(g, _)| *g == Agg::Sketch) {
+            let w = &mut self.rows[at..][span];
+            let sketch = agg::sketch_in(w, from);
+            let start = self.sketches.len();
+            self.sketches.extend_from_slice(sketch);
+            w[1] = Slot::of(start..self.sketches.len()).word();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -68,6 +86,7 @@ impl Groups {
             key_offsets: &self.offsets[ids.start..=ids.end],
             keys: &self.keys,
             rows: &self.rows[ids.start * self.row_words..ids.end * self.row_words],
+            sketches: &self.sketches,
         }
     }
 

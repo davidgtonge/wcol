@@ -241,18 +241,24 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
         let program = program(group_by, aggregates);
         let target = (16 << 20) / share as usize;
         let c = config(&program, share).unwrap();
-        let rows = c.schema.row_words();
-        let table = |groups, key_bytes| table::bytes_for(groups, key_bytes, rows).unwrap();
-        assert!(table(c.groups, c.key_bytes) <= target);
-        let strings = if c.schema.string_parts() > 0 {
+        let s = &c.schema;
+        let table = |groups, keys, sketches| {
+            table::bytes_for(groups, keys, sketches, s.row_words()).unwrap()
+        };
+        assert!(table(c.groups, c.key_bytes, c.sketch_bytes) <= target);
+        let strings = if s.string_parts() > 0 {
             STRING_KEY_BYTES
         } else {
             0
         };
-        let per_group = c.schema.key_fixed() + strings;
-        let next_key_bytes = ((c.groups + 1) * per_group).max(c.schema.max_key_bytes());
-        assert!(table(c.groups + 1, next_key_bytes) > target);
-        assert!(c.key_bytes >= c.schema.max_key_bytes());
+        let per_group = s.key_fixed() + strings;
+        let next_keys = ((c.groups + 1) * per_group).max(s.max_key_bytes());
+        // Each group plans 1 KiB a sketch.
+        let next_sketches =
+            ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
+        assert!(table(c.groups + 1, next_keys, next_sketches) > target);
+        assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
+        assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
     }
 }
@@ -264,7 +270,8 @@ fn a_tiny_target_gets_the_engines_floor_which_holds_the_longest_keys() {
     let c = config(&program, 8).unwrap();
     assert!(c.groups > 1);
     assert_eq!(c.key_bytes, c.schema.max_key_bytes());
-    let table = table::bytes_for(c.groups, c.key_bytes, c.schema.row_words()).unwrap();
+    let row_words = c.schema.row_words();
+    let table = table::bytes_for(c.groups, c.key_bytes, c.sketch_bytes, row_words).unwrap();
     assert!(table <= MIN_TARGET as usize);
 }
 

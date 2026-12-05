@@ -11,6 +11,9 @@
 //! sink once a different key arrives; if it does not fit the sink's buffer, the buffer is sent
 //! first. After a pass the merged runs are discarded.
 //!
+//! A record's sketches are read where they lie in its merge block; a held group copies them
+//! into its own arena ([`crate::Group`]).
+//!
 //! A run counts only once the host has sealed it. Until then, what it holds is still held
 //! elsewhere: the resident groups are cleared, or a pass's inputs discarded, only after the
 //! seal completes.
@@ -34,7 +37,7 @@
 
 use core::cmp::Ordering;
 
-use crate::agg::merge_row;
+use crate::agg::{self, merge_row, Agg, AggError};
 use crate::fold;
 use crate::heap::{sift_down, sift_up};
 use crate::key;
@@ -43,8 +46,8 @@ use crate::rank;
 use crate::run::{self, Next};
 use crate::table::{clear, GroupTable};
 use crate::{
-    encode_output, issue, AfterSeal, Error, Io, Merge, Phase, Reducer, Run, Sink, Source, Stage,
-    Then,
+    encode_output, issue, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
+    Stage, Then,
 };
 
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
@@ -82,9 +85,11 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
         return Ok(());
     }
     let (mut filled, mut groups) = (0, 0);
+    let aggs = r.config.schema.aggs();
     for &id in &r.ws.order[written..len] {
         let (key, row) = (r.table.key(id as usize), r.table.row(id as usize));
-        match run::put(&mut r.ws.spill[filled..], key, row) {
+        let sketches = agg::row_sketches(aggs, row, r.table.sketches());
+        match run::put(&mut r.ws.spill[filled..], key, row, sketches) {
             Some(record) => (filled, groups) = (filled + record, groups + 1),
             None => break,
         }
@@ -160,7 +165,7 @@ pub(crate) fn output_table(r: &mut Reducer) {
                     rank.word,
                     &mut ws.top,
                     &mut ws.order,
-                    &mut ws.held_key,
+                    &mut ws.held.key,
                 );
             }
             table_order(&mut ws.order[..r.table.len()]);
@@ -297,29 +302,62 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
 /// put the held group and hold this one. False, having taken nothing, when putting the held
 /// group sent the buffer instead.
 fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
-    let d = r.dims;
     let base = c * r.config.io_bytes;
     // An input in the heap has a whole record at its position.
-    let (key, row, end) = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, d.row_words);
+    let p = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, shape(r));
     let same = m
         .held
-        .is_some_and(|held| r.ws.held_key[..held] == r.ws.merge[key.clone()]);
-    if same {
-        let ws = &mut r.ws;
-        run::get_row(&ws.merge[row.clone()], &mut ws.record);
-        let aggs = r.config.schema.aggs();
-        merge_row(aggs, &mut ws.held_row, &ws.record).map_err(Error::Aggregate)?;
-    } else {
-        if m.held.is_some() && !put_held(r, m)? {
-            return Ok(false);
-        }
-        let ws = &mut r.ws;
-        ws.held_key[..key.len()].copy_from_slice(&ws.merge[key.clone()]);
-        run::get_row(&ws.merge[row.clone()], &mut ws.held_row);
-        m.held = Some(key.len());
+        .is_some_and(|held| r.ws.held.key[..held] == r.ws.merge[p.key.clone()]);
+    if !same && m.held.is_some() && !put_held(r, m)? {
+        return Ok(false);
     }
-    r.ws.inputs[c].pos = end - base;
+    let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
+    run::get_row(&ws.merge[p.row.clone()], &mut ws.record);
+    let sketches = &ws.merge[p.sketches.clone()];
+    agg::locate_sketches(aggs, &mut ws.record, sketches);
+    if same {
+        merge_into(aggs, &mut ws.held, &ws.record, sketches)?;
+    } else {
+        ws.held.key[..p.key.len()].copy_from_slice(&ws.merge[p.key.clone()]);
+        hold(aggs, &mut ws.held, &ws.record, sketches)?;
+        m.held = Some(p.key.len());
+    }
+    r.ws.inputs[c].pos = p.end - base;
     Ok(true)
+}
+
+/// Start `g` afresh on `row`, whose sketches are in `sketches`; the caller sets its key.
+fn hold(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
+    g.row.copy_from_slice(row);
+    g.sketches.clear();
+    agg::copy_sketches(aggs, &mut g.row, sketches, &mut g.sketches)
+        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
+}
+
+/// Merge `row`, whose sketches are in `sketches`, into `g`, moving `g`'s sketches to its spare
+/// arena first when its own is full.
+fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
+    match merge_row(aggs, &mut g.row, &mut g.sketches, row, sketches) {
+        Err(AggError::Full) => {}
+        result => return result.map_err(Error::Aggregate),
+    }
+    g.spare.clear();
+    agg::copy_sketches(aggs, &mut g.row, g.sketches.bytes(), &mut g.spare)
+        .map_err(|_| Error::Internal("a group's sketches do not fit its spare arena"))?;
+    core::mem::swap(&mut g.sketches, &mut g.spare);
+    merge_row(aggs, &mut g.row, &mut g.sketches, row, sketches).map_err(|error| match error {
+        AggError::Full => Error::Internal("a group's moved sketches leave no room to merge"),
+        error => Error::Aggregate(error),
+    })
+}
+
+/// What the runs' records hold.
+fn shape(r: &Reducer) -> run::Shape {
+    run::Shape {
+        row_words: r.dims.row_words,
+        sketches: r.config.schema.sketches(),
+        max_key: r.dims.max_key,
+    }
 }
 
 /// Hold the resident group `next` in key order, putting the held one first. A resident group is
@@ -330,9 +368,9 @@ fn take_resident(r: &mut Reducer, m: &mut Merge, next: usize) -> Result<bool, Er
         return Ok(false);
     }
     let id = r.ws.order[next] as usize;
-    let key = r.table.key(id);
-    r.ws.held_key[..key.len()].copy_from_slice(key);
-    r.ws.held_row.copy_from_slice(r.table.row(id));
+    let (key, aggs) = (r.table.key(id), r.config.schema.aggs());
+    r.ws.held.key[..key.len()].copy_from_slice(key);
+    hold(aggs, &mut r.ws.held, r.table.row(id), r.table.sketches())?;
     m.held = Some(key.len());
     Ok(true)
 }
@@ -444,10 +482,10 @@ fn end_pass(r: &mut Reducer, m: Merge) {
 
 /// What input `c`'s block holds next.
 fn next(r: &Reducer, c: usize) -> Next {
-    let (cursor, d) = (r.ws.inputs[c], r.dims);
+    let cursor = r.ws.inputs[c];
     let unread = &r.ws.merge[c * r.config.io_bytes..][cursor.pos..cursor.end];
     let more = cursor.fetched < r.runs[c].bytes;
-    run::next(unread, more, d.row_words, d.max_key)
+    run::next(unread, more, shape(r))
 }
 
 fn read_block(r: &mut Reducer, c: usize) {
@@ -470,7 +508,7 @@ fn read_block(r: &mut Reducer, c: usize) {
 /// Input `c`'s heap entry, for the whole record at its position.
 fn entry(r: &Reducer, c: usize) -> Entry {
     let at = c * r.config.io_bytes + r.ws.inputs[c].pos;
-    let (key, ..) = run::parts(&r.ws.merge, at, r.dims.row_words);
+    let key = run::parts(&r.ws.merge, at, shape(r)).key;
     Entry {
         input: c,
         key_start: key.start,
@@ -498,7 +536,7 @@ enum Held {
 /// was sent instead.
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
-    let value_at = r.config.schema.pair_value_at(&r.ws.held_key[..held]);
+    let value_at = r.config.schema.pair_value_at(&r.ws.held.key[..held]);
     let (Sink::Output { folded, .. }, Some(value_at)) = (m.sink, value_at) else {
         let put = put(r, m, Held::Merged(held))?;
         if put {
@@ -507,20 +545,21 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
         return Ok(put);
     };
     let ws = &r.ws;
-    let same = folded == Some(value_at) && ws.folded_key[..value_at] == ws.held_key[..value_at];
+    let same = folded == Some(value_at) && ws.folded.key[..value_at] == ws.held.key[..value_at];
     if let Some(folded) = folded.filter(|_| !same) {
         if !put(r, m, Held::Folded(folded))? {
             return Ok(false);
         }
     }
     let (ws, schema) = (&mut r.ws, &r.config.schema);
-    let pair = &ws.held_key[..held];
-    fold::contribute(schema, pair, value_at, &mut ws.held_row);
+    let (pair, held) = (&ws.held.key[..held], &mut ws.held.row);
+    fold::contribute(schema, pair, value_at, held);
+    let (held, sketches) = (&ws.held.row, ws.held.sketches.bytes());
     if same {
-        merge_row(schema.aggs(), &mut ws.folded_row, &ws.held_row).map_err(Error::Aggregate)?;
+        merge_into(schema.aggs(), &mut ws.folded, held, sketches)?;
     } else {
-        ws.folded_key[..value_at].copy_from_slice(&pair[..value_at]);
-        ws.folded_row.copy_from_slice(&ws.held_row);
+        ws.folded.key[..value_at].copy_from_slice(&pair[..value_at]);
+        hold(schema.aggs(), &mut ws.folded, held, sketches)?;
     }
     m.held = None;
     set_folded(m, Some(value_at));
@@ -539,20 +578,28 @@ fn set_folded(m: &mut Merge, to: Option<usize>) {
 fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     let (d, n) = (r.dims, m.buffered);
     let ws = &mut r.ws;
-    let (key, row) = match which {
-        Held::Merged(len) => (&ws.held_key[..len], &ws.held_row[..]),
-        Held::Folded(len) => (&ws.folded_key[..len], &ws.folded_row[..]),
+    let (key, group) = match which {
+        Held::Merged(len) => (&ws.held.key[..len], &ws.held),
+        Held::Folded(len) => (&ws.folded.key[..len], &ws.folded),
     };
+    let (row, sketches, aggs) = (
+        &group.row[..],
+        group.sketches.bytes(),
+        r.config.schema.aggs(),
+    );
     // Without a rank, the sink is a run or frames under `Cut::All`: neither reads the count.
     let count = d.rank.map_or(0, |rank| row[rank.word]);
     let put = match &mut m.sink {
-        Sink::Run { filled, .. } => match run::put(&mut ws.spill[*filled..], key, row) {
-            Some(len) => {
-                *filled += len;
-                true
+        Sink::Run { filled, .. } => {
+            let record = agg::row_sketches(aggs, row, sketches);
+            match run::put(&mut ws.spill[*filled..], key, row, record) {
+                Some(len) => {
+                    *filled += len;
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         Sink::Output {
             stage: Stage::Counts { len },
             ..
@@ -572,14 +619,19 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             }
             let start = ws.key_offsets[n] as usize;
             let end = start + key.len();
-            let fits = pwcl::fits_frame(r.config.schema.output(), n + 1, end);
+            let out = r.config.schema.output();
+            let frame_sketches = ws.sink.used() + pwcl::row_sketch_bytes(out, row, sketches);
+            let fits = pwcl::fits_frame(out, n + 1, end, frame_sketches);
             if fits {
-                // A frame's groups fit the workspace: at most `frame_rows` of them, and their
-                // string values within a payload.
+                // A frame's groups fit the workspace: at most `frame_rows` of them, their
+                // string values and sketches within a payload.
                 debug_assert!(n < d.frame_rows && end <= ws.keys.len());
                 ws.keys[start..end].copy_from_slice(key);
                 ws.key_offsets[n + 1] = end as u32;
-                ws.rows[n * d.row_words..][..d.row_words].copy_from_slice(row);
+                let dst = &mut ws.rows[n * d.row_words..][..d.row_words];
+                dst.copy_from_slice(row);
+                agg::copy_sketches(out.aggs(), dst, sketches, &mut ws.sink)
+                    .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
                 *cut = after;
             }
             fits
@@ -641,7 +693,10 @@ fn table_order(order: &mut [u32]) {
 
 #[cfg(test)]
 mod tests {
+    use wcol_engine::ops::query::hll::Hll;
+
     use super::*;
+    use crate::sketch::Slot;
 
     /// Runs of these sizes, oldest first, with ids from 0.
     fn runs(sizes: &[u64]) -> Vec<Run> {
@@ -681,5 +736,53 @@ mod tests {
     fn when_every_tier_differs_a_pass_takes_the_two_smallest() {
         // Tiers in powers of 2: 9, 1 and 5.
         assert_eq!(ordered(&[1000, 3, 50], 2), (vec![1, 2], vec![0]));
+    }
+
+    /// A group taking two small sketches of new values at a time, each growing from empty to
+    /// dense, abandons a slot at every doubling and fills its arena: the sketches move to the
+    /// spare and the merge goes on. At every step they are the engine's sketches of their values.
+    #[test]
+    fn a_group_whose_arena_fills_moves_its_sketches_to_the_spare_and_merges_on() {
+        let spec = |column| pwcl::AggSpec {
+            kind: pwcl::APPROX_DISTINCT,
+            column,
+            agg: Agg::Sketch,
+        };
+        let schema = pwcl::Schema::new(1, 0, 0, vec![spec(1), spec(2)]).unwrap();
+        let aggs = schema.aggs();
+        let mut g = Group::new(Some(8), &schema).unwrap();
+        let (mut all, mut moves) = ([Hll::new(), Hll::new()], 0);
+        for i in 0..1_000 {
+            let (mut row, mut sketches) = (Vec::new(), Vec::new());
+            for (j, all) in all.iter_mut().enumerate() {
+                let mut part = Hll::new();
+                for v in 8 * i..8 * i + 8 {
+                    let v = v + j as i64 * 1_000_000;
+                    part.insert_i64(v);
+                    all.insert_i64(v);
+                }
+                let sketch = encoded(&part);
+                let at = sketches.len();
+                row.extend([1, Slot::of(at..at + sketch.len()).word()]);
+                sketches.extend(sketch);
+            }
+            let arena = g.sketches.bytes().as_ptr();
+            match i {
+                0 => hold(aggs, &mut g, &row, &sketches),
+                _ => merge_into(aggs, &mut g, &row, &sketches),
+            }
+            .unwrap();
+            moves += usize::from(g.sketches.bytes().as_ptr() != arena);
+            let got: Vec<_> = agg::row_sketches(aggs, &g.row, g.sketches.bytes()).collect();
+            assert_eq!(got, all.each_ref().map(encoded), "after {i} merges");
+        }
+        assert_eq!(encoded(&all[0])[0], 1, "the sketches end dense");
+        assert!(moves >= 2, "the arena filled {moves} times");
+    }
+
+    fn encoded(hll: &Hll) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        hll.encode(&mut bytes);
+        bytes
     }
 }

@@ -241,18 +241,17 @@ fn clickbench_reducers_run_v2_where_it_can_when_a_job_asks() {
         labels.sort_unstable();
         labels
     }
-    // v2 keeps every aggregate but approx distinct, and the scans combine even a
-    // high-cardinality key for it (Q14 to Q16, Q30 to Q32, Q40, Q41, D5, S7 send rows to the
-    // engine's reducers), COUNT(DISTINCT)'s (group, value) pairs included (Q4, Q8 to Q11, Q13).
+    // v2 keeps every aggregate, and the scans combine even a high-cardinality key for it (Q14
+    // to Q16, Q30 to Q32, Q40, Q41, D5, S7 send rows to the engine's reducers), COUNT(DISTINCT)'s
+    // (group, value) pairs (Q4, Q8 to Q11, Q13) and approx distinct's sketches (A2 to A4)
+    // included.
     let v2 = [
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
         "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
-        "S4", "S7", "S10",
+        "S4", "S7", "S10", "A2", "A3", "A4",
     ];
     assert_eq!(sorted(labels(true)), sorted(v2.to_vec()));
-    // Approx distinct: its sketches do not fit v2's fixed-size rows.
-    let engine = ["A2", "A3", "A4"];
-    assert_eq!(sorted(labels(false)), sorted(engine.to_vec()));
+    assert_eq!(labels(false), Vec::<&str>::new(), "nothing is left on the engine's reducer");
 }
 
 #[test]

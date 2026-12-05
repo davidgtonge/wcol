@@ -62,8 +62,11 @@ read-ahead learns to serve reads of varying length (decision 7).
      partition never opens that edge, and sealing the reducer marks its port absent. v2 takes
      such a stream as ended with nothing in it, and rejects one that had input
      (`StreamError::AbsentAfterInput`): only a stream that never existed may lack its End.
-   - `Action::Output` bytes are copied into the output slot, a slot at a time (WCS1 is a byte
-     stream; the next hop reassembles frames), then `Event::Done`.
+   - `Action::Output` bytes are appended to the output slot (WCS1 is a byte stream; the next
+     hop reassembles frames), then `Event::Done`. Frames share a slot, as the engine's do: the
+     slot is published when the next frame does not fit what is left, or when v2 waits on
+     anything else, since each published slot is a round trip to the host. A frame longer
+     than the slot is split across empty slots.
    - `Write` bytes are appended to one 5 MiB part buffer, allocated at the first spill; a full part goes to the host as a
      non-last `RUN_PUT` only once more bytes arrive, so `Seal` always has a non-empty last part
      (or the whole run as one put). `Seal` then issues `RUN_COMMIT`.
@@ -77,7 +80,7 @@ read-ahead learns to serve reads of varying length (decision 7).
      the same session (partition + 1), shared as one function.
 4. **Planner**: a job hint `"reducer": "v2"` sets `HashAggregateConfig::reducer`. A pure
    function decides per plan whether v2 can run its reducers: grouped, every scan sends
-   partials, no approx distinct, only supported key and value types, spill
+   partials, only supported key and value types (at most three approx distinct sketches), spill
    on. When it can, the reducers get `OP_HASH_REDUCER_V2`; the plan records which reducer ran
    (decision 2): the job record's `hashReducer`, read from the reducer programs' opcode, which
    is also how the coordinator tells a reducer task from a scan.
@@ -89,8 +92,8 @@ read-ahead learns to serve reads of varying length (decision 7).
 
    On the ClickBench catalog (the 500k sample's footer, 4 nodes) v2 ran 22 queries: Q7, Q12,
    Q14–Q16, Q30–Q33, Q36–Q38, Q40, Q41, D1, D3–D5, S3, S4, S7 and S10. With COUNT(DISTINCT)
-   ([count-distinct.md](count-distinct.md)) it runs 30; the 3 that keep the engine's reducer
-   (A2 to A4) use approx distinct.
+   ([count-distinct.md](count-distinct.md)) it runs 30, and with approx distinct
+   ([approx-distinct.md](approx-distinct.md)) all 33: none keeps the engine's reducer.
 5. **Harness**: `CLICKBENCH_REDUCER=v2 npm run clickbench:local` sends the hint and prints
    which reducer each query used.
 
@@ -111,9 +114,11 @@ read-ahead learns to serve reads of varying length (decision 7).
    delete operation to the host is possible later, if R2 storage during long merges matters.
 4. **Sizing: the planned group target buys v2's table; everything else is fixed and counted.**
    The engine's target (16 MiB by default, divided by `budget_share`) is accounted group
-   state, not its rings or merge reads. v2 gets the same: `groups` and `key_bytes` are the
-   largest whose table fits the target (`key_bytes` = `groups` × (fixed key + 64) for string
-   keys, at least one longest key). The rest is fixed: `stream_bytes` one frame per input,
+   state, not its rings or merge reads. v2 gets the same: `groups`, `key_bytes` and
+   `sketch_bytes` are the largest whose table fits the target (`key_bytes` = `groups` × (fixed
+   key + 64) for string keys, at least one longest key; `sketch_bytes` = `groups` × sketches ×
+   256 bytes, at least one longest row's sketches, measured on the 500k sample: see
+   [sparse sketches](sparse-sketches.md)). The rest is fixed: `stream_bytes` one frame per input,
    `io_bytes` 256 KiB (the engine's smallest run read), `fan_in` 16, `max_runs` 64. With 128
    inputs that is about 8 MiB of streams, 4.25 MiB of merge blocks and the driver's 5 MiB part
    buffer, comparable to the engine's rings, merge budget and part buffer. Every task reports
@@ -229,6 +234,6 @@ query where v2 is no better: it writes 87 MB of runs against 36.5 (the merge rew
 
 ## Not in scope
 
-Containers (the native reducer binary), approx distinct in v2 (COUNT(DISTINCT) is in
-[count-distinct.md](count-distinct.md)), several
-spill operations in flight (phase 4), and making v2 the default.
+Containers (the native reducer binary), several spill operations in flight (phase 4), and
+making v2 the default. COUNT(DISTINCT) and approx distinct came later
+([count-distinct.md](count-distinct.md), [approx-distinct.md](approx-distinct.md)).

@@ -122,13 +122,15 @@ if (which === "node") {
   // 118,000 / 43,000 in each build.
   //
   // Optional page codecs keep their own ceilings so the default Snappy build stays at
-  // 1,360,000 / 495,000 (measured 1,332,292 / 483,466).
+  // 1,360,000 / 495,000 (measured 1,332,292 / 483,466). Its byte ceiling was then raised to
+  // 1,365,000 for reducer v2's approx distinct and sparse sketches (galloping sparse merges,
+  // sketch arenas, sketches in spill runs): measured 1,362,356 / 494,852.
   // gzip (miniz_oxide): 1,377,343 / 512,339.
   // zstd (ruzstd): 1,435,122 / 512,852.
   // gzip and zstd together: 1,480,014 / 541,308.
   const codecKey = [...features].sort().join(",");
   const ceilings = {
-    "": [1_360_000, 495_000],
+    "": [1_365_000, 495_000],
     gzip: [1_420_000, 525_000],
     zstd: [1_480_000, 530_000],
     "gzip,zstd": [1_530_000, 560_000],

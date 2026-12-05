@@ -181,6 +181,8 @@ struct Host {
     fail_put: Option<usize>,
     /// Flip a byte in the read with this index.
     corrupt_read: Option<usize>,
+    /// The bytes of each output slot the session published.
+    slots: Vec<usize>,
 }
 
 impl Host {
@@ -280,6 +282,7 @@ fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut Host) -> Result<Vec<u
             // SAFETY: the slot holds `len` readable bytes until `output_release`.
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(s.output_ptr(0), len) });
             s.output_release(0).unwrap();
+            host.slots.push(len);
         } else if status & STEP_FINISHED != 0 {
             assert_eq!(s.output_done(0), 1);
             return Ok(out);
@@ -416,6 +419,20 @@ fn compare(v2: Run, inputs: &[Vec<u8>]) -> (Host, Summary) {
         got.len()
     );
     (host, got)
+}
+
+/// Output frames share slots: a slot is published short only when the next frame does not
+/// fit, so no two neighbours would fit one. Only while v2 waits on nothing but the slot, as a
+/// resident reducer's output does.
+fn assert_slots_are_packed(host: &Host) {
+    assert!(!host.slots.is_empty());
+    for pair in host.slots.windows(2) {
+        assert!(
+            pair[0] + pair[1] > OUTPUT_SLOT_BYTES as usize,
+            "slots of {:?} bytes",
+            host.slots
+        );
+    }
 }
 
 /// Every run's parts are numbered from 1, equal and full but the last.
@@ -598,6 +615,9 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
         for run in [V2_RESIDENT, V2_SPILLED] {
             let (host, got) = compare(Run { query, ..run }, &inputs);
             assert_eq!(host.puts.is_empty(), run.spill == V2_RESIDENT.spill);
+            if run.spill == V2_RESIDENT.spill {
+                assert_slots_are_packed(&host);
+            }
             tags.extend(got.values().flatten().filter_map(|(_, value)| match value {
                 Value::Sketch(bytes) => Some(bytes[0]),
                 Value::Word(_) => None,

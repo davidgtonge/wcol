@@ -11,8 +11,8 @@
 //!   its stream until every row of it has been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
 //!   Nothing else tracks input progress. The frame is decoded a slice of rows at a time into
-//!   `ws.key_offsets`/`ws.keys`/`ws.rows`; which slice is held there is a cache, re-derivable
-//!   from the frame.
+//!   `ws.key_offsets`/`ws.keys`/`ws.rows`, whose sketches stay in the frame; which slice is
+//!   held there is a cache, re-derivable from the frame.
 //! - `table`: resident groups. `runs`: committed spill runs, oldest first, but for a pass's
 //!   inputs, which it moves to the front.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
@@ -28,6 +28,7 @@ mod key;
 pub mod pwcl;
 mod rank;
 mod run;
+pub mod sketch;
 mod spill;
 pub mod stream;
 pub mod table;
@@ -37,6 +38,7 @@ mod testutil;
 use agg::AggError;
 pub use key::Layout;
 use pwcl::{DecodeError, Keys, Schema};
+use sketch::Arena;
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
@@ -53,6 +55,9 @@ pub struct Config {
     /// Bytes of resident keys, at least [`Schema::max_key_bytes`]; a spill also starts when a
     /// new group's key does not fit.
     pub key_bytes: usize,
+    /// Bytes of resident sketches, at least a longest sketch of each approx_count_distinct; a
+    /// spill also starts when a row's sketches need more.
+    pub sketch_bytes: usize,
     /// Bytes per spill write and per merge read, at least one longest run record (a longest
     /// key and a row).
     pub io_bytes: usize,
@@ -204,6 +209,8 @@ pub enum Invalid {
     KeyArena,
     /// `io_bytes` is below the longest run record.
     IoBytes,
+    /// `sketch_bytes` is below a longest sketch of each aggregate that has one.
+    SketchBytes,
     /// `groups` is outside `1..u32::MAX`.
     Groups,
     /// The rank names something other than a COUNT of a grouped query.
@@ -235,8 +242,7 @@ pub struct Reducer {
 struct Merge {
     source: Source,
     sink: Sink,
-    /// A group still taking contributions, in `ws.held_key` (this many bytes) and
-    /// `ws.held_row`.
+    /// A group still taking contributions, in `ws.held` (its key this many bytes).
     held: Option<usize>,
     /// Groups in the sink's buffer, not yet sent.
     buffered: usize,
@@ -272,6 +278,8 @@ struct Dims {
     label: pwcl::Label,
     /// For pairs, the longest key of a group they fold into.
     folded_key: Option<usize>,
+    /// Bytes of an output frame's sketches: within its payload.
+    sink_sketches: usize,
     /// The cut to the top groups, when the query ranks them.
     rank: Option<Rank>,
 }
@@ -351,7 +359,7 @@ enum Sink {
     /// room for: resuming receiving, or finishing.
     Run { run: Run, filled: usize, then: Then },
     /// The final pass's output. Only it folds pairs: `folded` is the group the held pairs fold
-    /// into, in `ws.folded_key` (this many bytes) and `ws.folded_row`.
+    /// into, in `ws.folded` (its key this many bytes).
     Output { stage: Stage, folded: Option<usize> },
 }
 
@@ -403,14 +411,48 @@ enum Io {
     },
 }
 
+/// A group a pass holds while it takes contributions: its key, its row, and its sketches.
+/// When a merge finds `sketches` full, the group's sketches move to `spare`, which then holds
+/// only them, and the two swap: each holds a row's longest sketches twice, the group's and the
+/// most a merge adds, so the merge then fits.
+struct Group {
+    key: Box<[u8]>,
+    row: Box<[u64]>,
+    sketches: Arena,
+    spare: Arena,
+}
+
+impl Group {
+    /// For a key of at most `key` bytes and rows of `schema`, if `key` is `Some`.
+    fn new(key: Option<usize>, schema: &Schema) -> Result<Self, ConfigError> {
+        let (key_bytes, words, sketches) = group_sizes(key, schema);
+        Ok(Self {
+            key: filled(key_bytes, 0)?,
+            row: filled(words, 0)?,
+            sketches: Arena::new(sketches)?,
+            spare: Arena::new(sketches)?,
+        })
+    }
+}
+
+/// A [`Group`]'s key bytes, row words and bytes of each of its arenas.
+fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
+    match key {
+        Some(key) => (key, schema.row_words(), 2 * schema.max_sketch_bytes()),
+        None => (0, 0, 0),
+    }
+}
+
 struct Workspace {
     /// Where the pending frame's next rows are decoded from.
     cursor: pwcl::Cursor,
-    /// A decoded slice of the pending frame; in the final merge, the groups of the next output
-    /// frame. At most `frame_rows` rows, laid out as a [`Batch`]; `key_offsets[0]` is always 0.
+    /// A decoded slice of the pending frame, its sketches in the frame; in the final merge, the
+    /// groups of the next output frame, their sketches in `sink`. At most `frame_rows` rows,
+    /// laid out as a [`Batch`]; `key_offsets[0]` is always 0.
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
+    sink: Arena,
     /// Resident group ids: sorted by key while spilling and to output pairs, in table order to
     /// output groups.
     order: Box<[u32]>,
@@ -418,13 +460,11 @@ struct Workspace {
     spill: Box<[u8]>,
     /// One read block per merge input.
     merge: Box<[u8]>,
-    /// The merge's current group: its key and row.
-    held_key: Box<[u8]>,
-    held_row: Box<[u64]>,
-    /// The group a final pass folds pairs into: its key and row. Empty unless rows are pairs.
-    folded_key: Box<[u8]>,
-    folded_row: Box<[u64]>,
-    /// The row of the run record being merged.
+    /// The merge's current group.
+    held: Group,
+    /// The group a final pass folds pairs into. Empty unless rows are pairs.
+    folded: Group,
+    /// The row of the run record being merged; its sketches stay in the record.
     record: Box<[u64]>,
     /// One output frame and an End frame.
     frame: Box<[u8]>,
@@ -443,7 +483,8 @@ struct Workspace {
 impl Config {
     /// The least `io_bytes` for `schema`: one longest run record.
     pub fn min_io_bytes(schema: &Schema) -> usize {
-        run::record_len(schema.max_key_bytes(), schema.row_words())
+        let sketches = schema.max_sketch_bytes();
+        run::record_len(schema.max_key_bytes(), schema.row_words(), sketches)
     }
 }
 
@@ -463,19 +504,18 @@ impl Reducer {
         for _ in 0..config.inputs {
             streams.push(StreamState::new(filled(config.stream_bytes, 0)?));
         }
-        let table = GroupTable::new(config.groups, config.key_bytes, rw)?;
+        let table = GroupTable::new(config.groups, config.key_bytes, config.sketch_bytes, rw)?;
         let ws = Workspace {
             cursor: pwcl::Cursor::new(s)?,
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
             rows: filled(dims.frame_rows * rw, 0)?,
+            sink: Arena::new(dims.sink_sketches)?,
             order: filled(config.groups, 0)?,
             spill: filled(config.io_bytes, 0)?,
             merge: filled(config.fan_in * config.io_bytes, 0)?,
-            held_key: filled(dims.max_key, 0)?,
-            held_row: filled(rw, 0)?,
-            folded_key: filled(dims.folded_key.unwrap_or(0), 0)?,
-            folded_row: filled(dims.folded_key.map_or(0, |_| rw), 0)?,
+            held: Group::new(Some(dims.max_key), s)?,
+            folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             frame: filled(MAX_FRAME + HEADER_BYTES, 0)?,
             cells: filled(dims.frame_rows * pwcl::cell_columns(s.output()), 0)?,
@@ -514,18 +554,23 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
         ),
         (
             1,
-            table::bytes_for(config.groups, config.key_bytes, d.row_words)?,
+            table::bytes_for(
+                config.groups,
+                config.key_bytes,
+                config.sketch_bytes,
+                d.row_words,
+            )?,
         ),
         (1, pwcl::Cursor::bytes_for(s)),
-        // A decoded slice's key offsets, keys and rows; then `held_key`.
+        // A decoded slice's key offsets, keys, rows and output sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
         (1, d.slice_keys),
         (d.frame_rows, mul(d.row_words, 8)?),
-        (1, d.max_key),
-        // `held_row` and `record`.
-        (2, mul(d.row_words, 8)?),
-        (1, d.folded_key.unwrap_or(0)),
-        (d.folded_key.map_or(0, |_| d.row_words), 8),
+        (1, d.sink_sketches),
+        // `record`.
+        (1, mul(d.row_words, 8)?),
+        (1, group_bytes(Some(d.max_key), s)?),
+        (1, group_bytes(d.folded_key, s)?),
         (config.groups, size_of::<u32>()),
         // The merge blocks and the spill block.
         (add(config.fan_in, 1)?, config.io_bytes),
@@ -550,6 +595,12 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     Ok(total)
 }
 
+/// Bytes [`Group::new`] allocates.
+fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
+    let (key, words, sketches) = group_sizes(key, schema);
+    add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)
+}
+
 /// The config's checks and the sizes derived from it.
 fn dims(config: &Config) -> Result<Dims, ConfigError> {
     let invalid = ConfigError::Invalid;
@@ -569,6 +620,9 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     }
     if config.io_bytes < Config::min_io_bytes(s) {
         return Err(invalid(Invalid::IoBytes));
+    }
+    if config.sketch_bytes < s.max_sketch_bytes() {
+        return Err(invalid(Invalid::SketchBytes));
     }
     let limit = config.limit;
     if let Some(rank) = limit.rank {
@@ -619,6 +673,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
         label,
         folded_key,
+        sink_sketches: if out.sketches() > 0 { MAX_PAYLOAD } else { 0 },
         rank,
     })
 }
@@ -714,6 +769,7 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         }
         (Phase::Merging(m), Io::Output { .. }) => {
             m.buffered = 0;
+            r.ws.sink.clear();
             r.frame_sent = true;
         }
         (&mut Phase::Sealing { run, after }, Io::Seal { .. }) => spill::sealed(r, run, after),
@@ -882,10 +938,12 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         key_offsets: &r.ws.key_offsets[from..=to],
         keys: &r.ws.keys,
         rows: &r.ws.rows[from * rw..to * rw],
+        sketches: stream::payload(&r.streams[f.stream], f.frame),
     };
     let applied = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
         Ok(Consumed::All) => to - from,
-        // `key_bytes` holds a longest key, so an empty table takes any row.
+        // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
+        // table takes any row.
         Ok(Consumed::Full(0)) if r.table.is_empty() => {
             return Err(Error::Internal("an empty table took no row"))
         }
@@ -941,6 +999,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
             key_offsets: &[0, len as u32],
             keys: &ws.keys,
             rows: zeros,
+            sketches: &[],
         };
         upsert(&mut r.table, schema.aggs(), one).map_err(Error::Aggregate)?;
     }
@@ -977,6 +1036,7 @@ fn encode_output(r: &mut Reducer, n: usize) -> usize {
         key_offsets: &ws.key_offsets[..=n],
         keys: &ws.keys,
         rows: &ws.rows[..n * rw],
+        sketches: ws.sink.bytes(),
     };
     let schema = r.config.schema.output();
     pwcl::encode(

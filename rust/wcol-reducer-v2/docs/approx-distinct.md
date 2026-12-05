@@ -1,7 +1,10 @@
 # Approx distinct: design
 
-Status: approved. Stages 1 to 3 are built; see [Stage 1 results](#stage-1-results),
-[Stage 2 results](#stage-2-results) and [Stage 3 results](#stage-3-results).
+Status: approved. Stages 1 to 4 are built; see [Stage 1 results](#stage-1-results),
+[Stage 2 results](#stage-2-results), [Stage 3 results](#stage-3-results) and
+[Stage 4 results](#stage-4-results). Stage 4 measured decisions 4 and 5. Frames now pack by
+their sketches' encoded size ([Packing frames](#packing-frames)); spill runs are still
+uncompressed, and on the 500k sample 16 KiB rows make v2 spill where the engine does not.
 
 ## Why
 
@@ -89,7 +92,7 @@ for.
    per row, so `max_frame_rows` is 3 for one sketch and 1 for three. `Schema::new` already
    rejects a schema whose single row cannot fit a frame, so four sketches are rejected there
    and the planner keeps the engine for them. A decoded slice is `frame_rows` rows, so its
-   buffer stays about 50 KiB.
+   buffer stays about 50 KiB. (Stage 4 replaced this; see [Packing frames](#packing-frames).)
 6. **Spill runs hold rows as they are**, 16 KiB per sketch. A run record is already a key and a
    fixed row; nothing changes in `run.rs` or `spill.rs`.
 7. **The engine's host** maps `AggKind::ApproxDistinct` to `Agg::Sketch` in
@@ -109,8 +112,10 @@ final answer instead.
 
 - `agg.rs`: `Agg::Sketch`, its words, its merge (count and byte-wise maximum).
 - `pwcl.rs`: the sketch section's decode, encode and worst-case size; `Schema::new`'s checks.
-- `lib.rs`, `table.rs`, `spill.rs`, `run.rs`, `fold.rs`, `rank.rs`: unchanged.
-- `wcol-engine`: `exec/reducer_v2/config.rs`.
+- `lib.rs`, `table.rs`, `spill.rs`, `run.rs`, `fold.rs`, `rank.rs`: unchanged. (Packing
+  frames, in stage 4, adds the output sink's running sketch bytes to `lib.rs` and `spill.rs`.)
+- `wcol-engine`: `exec/reducer_v2/config.rs`; in stage 4, the pool's output slot
+  (`exec/stream_pool.rs`).
 - `wcol-plan`: `hash_scan_combines`, the ClickBench lists.
 
 ## Decisions to approve
@@ -126,6 +131,7 @@ final answer instead.
 4. **Frames and slices are sized for the worst case**, as for every other column: output
    frames carry at most 3 groups with one sketch. Packing frames by actual size would cut A2's
    output frames but adds a second sizing rule; measure in stage 4 before considering it.
+   Measured, and replaced: see [Packing frames](#packing-frames).
 5. **Spill runs are not compressed.** Writing sparse sketches into runs would cut spilled bytes
    for small groups, but makes run records variable. Measure in stage 4 first.
 
@@ -235,6 +241,119 @@ final answer instead.
   - A fourth, densifying one register early, needs a sketch of exactly 5,461 registers, which
     the stage 2 unit tests catch and the pool's data does not have.
 
+## Stage 4 results
+
+- **The planner** lets the scans combine whenever the job asks for v2
+  (`hash_scan_combines`), so A2 to A4 run on v2; four sketches still fail v2's config and keep
+  the engine's reducer. The sizing test asserts approx distinct combines under v2, and the
+  ClickBench list leaves nothing on the engine. Restoring the old gate fails the sizing test.
+- **Miniflare, the 500k sample, 2 scans and 2 reducers.** A2, A3 and A4 run on v2 and match
+  DuckDB, resident and at `CLICKBENCH_TARGET_GROUP_BYTES=65536`. The sample's sketches are
+  small, a few hundred bytes a group. Before packing frames, against the engine's reducer on
+  the same build:
+
+  | | A2 | A3 | A4 |
+  | --- | --- | --- | --- |
+  | Default target, engine | 533 ms | 241 ms | 187 ms |
+  | Default target, v2 | 910 ms | 575 ms | 163 ms |
+  | Spilled, engine (runs) | 585 ms (7) | 287 ms (13) | 206 ms (3) |
+  | Spilled, v2 (runs) | 1,867 ms (410) | 1,474 ms (410) | 448 ms (88) |
+
+  What it showed:
+  - **Output frames (decision 4).** Sized for the worst case, a frame carried at most 3
+    groups with a sketch: about 250 frames a reducer where the engine sends a few, and 1.5 to
+    2 times the engine's output bytes. Fixed; see [Packing frames](#packing-frames).
+  - **Spill runs (decision 5).** v2 writes every sketch as 16 KiB, so at the floor it writes
+    410 runs where the engine writes 7, with a peak of 4.8 MB of live spill bytes against
+    87 KB. The engine sizes a sketch by its encoding, so it spills far less.
+  - **The default target spills too.** With 2 reducers, A2's and A3's v2 reducers each spill
+    7.5 to 9 MB to R2 (3 puts, 32 to 37 reads) at the default target: a reducer's share holds
+    a few hundred 16 KiB groups. The engine's stay resident. This, not v2's steps (4 to 13 ms
+    a reducer), is most of the gap that remains.
+  - **Memory.** A reducer's Wasm memory is 15 to 17 MiB against the engine's 4 MiB: 16 KiB a
+    sketch per group, as the planner plans for.
+- **Native bench**, before packing frames (`examples/bench.rs`, 8 inputs; sketch shapes
+  compared byte for byte):
+
+  | Shape | Engine | v2 |
+  | --- | --- | --- |
+  | A2, 2,000 groups, partials of 1 to 8 values | 75 ms | 204 ms |
+  | Same, 25% resident | 90 ms, no spill | 1,089 ms, 2.1 GB spilled |
+  | A4, 2,000 groups | 186 ms | 398 ms |
+  | Same, 25% resident | 206 ms, no spill | 3,089 ms, 4.0 GB spilled |
+  | A2, 200 groups, every partial dense | 105 ms | 34 ms |
+  | Same, 25% resident | 113 ms, no spill | 65 ms, 85 MB spilled |
+
+  With dense partials v2 is about 3 times faster. With small ones, every row decodes into
+  16 KiB of zeroed registers and merges all 2,048 words into a table row: `merge_row` is
+  70% of the time and the decode's memset 15%. Skipping each 8 words of the partial that set
+  no register cut small partials by 10 to 20% but slowed dense ones by about 15%, so it is not
+  kept. Below the target, the engine counts sparse sketches at their size and never spills;
+  v2 spills 280 times its input.
+
+## Packing frames
+
+Stage 4 replaced decision 4's worst-case frames:
+
+- **A frame counts each sketch at its encoded size**, as it counts string values: the trailer
+  costs 4 bytes a row, and the sketches' bytes are added like string bytes. A row's worst
+  case (`Schema::new`, `max_key_bytes`) still counts a longest sparse sketch.
+- **The rows a frame buffers are bounded** by `FRAME_ROW_BYTES` (1 MiB decoded): rows are
+  fixed size, so a frame of empty sketches would otherwise need a workspace of about 24 MiB.
+  `max_frame_rows` is 63 groups with one sketch and 21 with three; rows without sketches
+  never reach the bound, so other schemas are unchanged (the bench's reservations and outputs
+  are the same).
+  [Sparse sketches](sparse-sketches.md) later removed the bound: a row holds a 2-word slot,
+  and a frame holds as many rows as fit its payload at 5 bytes a sketch.
+- **The output sink keeps the buffered groups' sketch bytes** beside its cut, so `put` asks
+  `fits_frame` with one more group's sketches, which `row_sketch_bytes` counts.
+- **The pool packs frames into its output slot**, as the engine's driver does: it publishes the
+  slot when the next frame does not fit or v2 waits on anything else
+  (`exec/stream_pool.rs`). Each published slot is a round trip to the host.
+- `bytes_for` stays exact in Wasm: A2 reserves 50.4 MiB at 2,000 groups (was 49.5 MiB).
+- **Tests.**
+  - pwcl's `sketch_frames_pack_by_encoded_size`: 130 small sketches pack 63, 63 and 4 to a
+    frame; 3,005-byte sketches pack 21, exactly where the payload ends.
+  - The simulation's `small_sketches_fill_output_frames`: about 300 groups of small sketches
+    come out in `ceil(groups / 63)` frames, resident and from a merge, and match the engine.
+  - The engine's pool test asserts no two neighbouring output slots would have fit one.
+  - Five deliberate breaks are caught:
+    - no row bound (the pwcl test and the simulation);
+    - pricing every sketch at its worst case again (the pwcl test);
+    - never resetting the sink's sketch bytes, and leaving the new group's sketch out of them
+      (the simulation);
+    - one frame a slot (the pool test).
+- **Native bench**, one run (`hash` is the engine's reducer):
+
+  | Shape | Engine | v2 |
+  | --- | --- | --- |
+  | A2, 2,000 groups, partials of 1 to 8 values | 38 ms | 113 ms |
+  | Same, 25% resident | 48 ms, no spill | 534 ms, 2.1 GB spilled |
+  | A4, 2,000 groups | 92 ms | 224 ms |
+  | A2, 200 groups, every partial dense | 88 ms | 17 ms |
+
+  The machine ran about twice as fast as for the table above, so only the ratios compare.
+  v2's output is now the engine's size (4.9 MB for A2, was 5.0 MB).
+- **Miniflare** (same build for both; ms):
+
+  | | A2 | A3 | A4 |
+  | --- | --- | --- | --- |
+  | 2 reducers, engine | 218 | 105 | 79 |
+  | 2 reducers, v2 | 522 | 328 | 82 |
+  | 2 reducers, at the floor, engine | 357 | 171 | 130 |
+  | 2 reducers, at the floor, v2 | 1,009 | 1,478 | 384 |
+  | 8 reducers, engine | 245 | 117 | 93 |
+  | 8 reducers, v2 | 507 | 160 | 94 |
+
+  v2's output bytes now match the engine's (A2's reducers: 30.5 and 59.1 KB against 29.6 and
+  58.4 KB). With 2 reducers, A2 and A3 still spill to R2 at the default target, so they stay
+  slower. With 8, A3 and A4 nearly reach the engine. A2 still does not: one reducer spilled,
+  and Miniflare runs every isolate in one process, so 8 reducers each zeroing about 15 MiB
+  slow the scans (200 ms against 132 ms).
+- **What remains** is decision 1's cost on small sketches: 16 KiB a group in memory, in spill
+  runs and per merged row. Fixing it needs sparse sketches in rows or runs, a change to
+  option A.
+
 ## Stages
 
 1. **The state.** `Agg::Sketch` and its merge, against the engine's `Hll`; whether
@@ -245,7 +364,8 @@ final answer instead.
 3. **Hosting.** The engine's config; pool tests against the engine's reducer on the same
    partials.
 4. **Planner and Miniflare.** The scans combine, so A2 to A4 run on v2; the 500k sample,
-   resident and at the smallest spill target; the native bench gains sketch shapes.
+   resident and at the smallest spill target; the native bench gains sketch shapes. Done; see
+   [Stage 4 results](#stage-4-results).
 
 ## Tests
 

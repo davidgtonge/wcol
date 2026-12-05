@@ -2,9 +2,10 @@
 //! over the keys.
 //!
 //! Group `id`'s key is `keys[key_offsets[id]..key_offsets[id + 1]]`, and its aggregate row is
-//! `row_words` words at `id * row_words` in `rows` (laid out by [`crate::agg`]). Ids are dense
-//! and assigned in insertion order; only ids below [`GroupTable::len`] are readable. Keys are
-//! appended to the arena and dropped only all at once, so its used length is `key_offsets[len]`.
+//! `row_words` words at `id * row_words` in `rows` (laid out by [`crate::agg`]), its sketches
+//! in the `sketches` arena. Ids are dense and assigned in insertion order; only ids below
+//! [`GroupTable::len`] are readable. Keys are appended to the arena and dropped only all at
+//! once, so its used length is `key_offsets[len]`; sketches likewise, with [`clear`].
 //!
 //! Keys are [`crate::key`]'s canonical bytes, built once by the decoder: the table, spill runs
 //! and merges all agree on identity by comparing them, without re-encoding.
@@ -19,6 +20,7 @@
 
 use crate::agg::{merge_row, row_words, Agg, AggError};
 use crate::bytes::le_u64;
+use crate::sketch::Arena;
 use crate::{filled, ConfigError, Invalid};
 
 const EMPTY: u64 = u64::MAX;
@@ -31,19 +33,21 @@ pub(crate) struct GroupTable {
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
+    sketches: Arena,
     slots: Box<[u64]>,
 }
 
 /// Rows and their keys: row `i`'s key is `keys[key_offsets[i]..key_offsets[i + 1]]`, and its
-/// states are `row_words` words at `i * row_words` in `rows`. Offsets index `keys` as given, so
-/// a range of a larger batch is a batch without rebasing. The decoder builds batches of the
-/// table's row width with non-decreasing offsets; [`upsert`] relies on that and only checks the
-/// width in debug builds.
+/// states are `row_words` words at `i * row_words` in `rows`, their sketches in `sketches`.
+/// Offsets index `keys` as given, so a range of a larger batch is a batch without rebasing.
+/// The decoder builds batches of the table's row width with non-decreasing offsets; [`upsert`]
+/// relies on that and only checks the width in debug builds.
 #[derive(Clone, Copy)]
 pub struct Batch<'a> {
     pub key_offsets: &'a [u32],
     pub keys: &'a [u8],
     pub rows: &'a [u64],
+    pub sketches: &'a [u8],
 }
 
 impl<'a> Batch<'a> {
@@ -64,15 +68,20 @@ impl<'a> Batch<'a> {
 pub(crate) enum Consumed {
     All,
     /// The table is full: this many leading rows were applied, and the next one needs a new
-    /// group that does not fit, for want of either a group or arena bytes. Nothing from it or
-    /// any later row was applied.
+    /// group that does not fit, for want of a group or key bytes, or its sketches need more
+    /// arena than is left. Nothing from it or any later row was applied.
     Full(usize),
 }
 
 impl GroupTable {
     /// Fails as [`bytes_for`] does, or with `OutOfMemory`.
-    pub fn new(groups: usize, key_bytes: usize, row_words: usize) -> Result<Self, ConfigError> {
-        bytes_for(groups, key_bytes, row_words)?;
+    pub fn new(
+        groups: usize,
+        key_bytes: usize,
+        sketch_bytes: usize,
+        row_words: usize,
+    ) -> Result<Self, ConfigError> {
+        bytes_for(groups, key_bytes, sketch_bytes, row_words)?;
         Ok(Self {
             row_words,
             len: 0,
@@ -80,6 +89,7 @@ impl GroupTable {
             key_offsets: filled(groups + 1, 0)?,
             keys: filled(key_bytes, 0)?,
             rows: filled(groups * row_words, 0)?,
+            sketches: Arena::new(sketch_bytes)?,
             slots: filled(slot_count(groups).ok_or(ConfigError::TooLarge)?, EMPTY)?,
         })
     }
@@ -101,6 +111,11 @@ impl GroupTable {
         &self.rows[..self.len * self.row_words][id * self.row_words..][..self.row_words]
     }
 
+    /// The bytes the rows' sketches are in.
+    pub fn sketches(&self) -> &[u8] {
+        self.sketches.bytes()
+    }
+
     /// The groups in `ids`, as a [`Batch`].
     #[cfg(test)]
     pub fn groups(&self, ids: core::ops::Range<usize>) -> Batch<'_> {
@@ -109,22 +124,32 @@ impl GroupTable {
             key_offsets: &self.key_offsets[..=self.len][ids.start..=ids.end],
             keys: &self.keys,
             rows: &self.rows[..self.len * rw][ids.start * rw..ids.end * rw],
+            sketches: self.sketches.bytes(),
         }
     }
 }
 
 /// Bytes [`GroupTable::new`] allocates. [`Invalid::Groups`] when `groups` is outside
 /// `1..u32::MAX` (ids must leave room for the empty slot marker), [`Invalid::KeyArena`] when
-/// arena offsets would not fit a `u32`, and `TooLarge` when the size overflows.
+/// key offsets would not fit a `u32`, and `TooLarge` when sketch slots would not, or the size
+/// overflows.
 ///
-/// The caller makes `key_bytes` hold the longest key, so every row fits an empty table and a
-/// spill always makes progress.
-pub fn bytes_for(groups: usize, key_bytes: usize, row_words: usize) -> Result<usize, ConfigError> {
+/// The caller makes `key_bytes` hold the longest key, and `sketch_bytes` a longest sketch of
+/// each aggregate, so every row fits an empty table and a spill always makes progress.
+pub fn bytes_for(
+    groups: usize,
+    key_bytes: usize,
+    sketch_bytes: usize,
+    row_words: usize,
+) -> Result<usize, ConfigError> {
     if !(1..u32::MAX as usize).contains(&groups) {
         return Err(ConfigError::Invalid(Invalid::Groups));
     }
     if u32::try_from(key_bytes).is_err() {
         return Err(ConfigError::Invalid(Invalid::KeyArena));
+    }
+    if u32::try_from(sketch_bytes).is_err() {
+        return Err(ConfigError::TooLarge);
     }
     let total = || {
         let offsets = groups.checked_add(1)?.checked_mul(4)?;
@@ -133,6 +158,7 @@ pub fn bytes_for(groups: usize, key_bytes: usize, row_words: usize) -> Result<us
             .checked_add(slot_count(groups)?)?;
         offsets
             .checked_add(key_bytes)?
+            .checked_add(sketch_bytes)?
             .checked_add(words.checked_mul(8)?)
     };
     total().ok_or(ConfigError::TooLarge)
@@ -143,9 +169,9 @@ fn slot_count(groups: usize) -> Option<usize> {
     groups.checked_mul(2)?.checked_next_power_of_two()
 }
 
-/// Merge each row of `batch` into its key's group, inserting groups while both the groups and
-/// the arena have room. A row that needs a new group is checked against both before anything
-/// changes, so an existing group still merges when either has run out.
+/// Merge each row of `batch` into its key's group, inserting groups while the groups, the key
+/// arena and the sketch arena have room. A row is checked against what it needs before anything
+/// changes, so an existing group without sketches to grow still merges when they have run out.
 ///
 /// An error is terminal. The failing row's group is unchanged, but the rows before it were
 /// applied, so the table no longer corresponds to a prefix the caller tracks: the reducer must
@@ -157,22 +183,28 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
     for i in 0..batch.len() {
         let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
         let hash = hash_key(key);
-        match find(t, key, hash) {
-            Ok(id) => merge_row(aggs, &mut t.rows[id * rw..][..rw], row)?,
-            Err(slot) => {
-                let id = t.len;
-                let start = t.key_offsets[id] as usize;
-                let end = start + key.len();
-                if id + 1 == t.key_offsets.len() || end > t.keys.len() {
-                    return Ok(Consumed::Full(i));
-                }
-                t.keys[start..end].copy_from_slice(key);
-                // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
-                t.key_offsets[id + 1] = end as u32;
-                t.rows[id * rw..][..rw].copy_from_slice(row);
-                t.slots[slot] = (hash & TAG) | id as u64;
-                t.len += 1;
+        let found = find(t, key, hash);
+        let id = found.unwrap_or(t.len);
+        let start = t.key_offsets[t.len] as usize;
+        let end = start + key.len();
+        if found.is_err() {
+            if id + 1 == t.key_offsets.len() || end > t.keys.len() {
+                return Ok(Consumed::Full(i));
             }
+            // A new group's states are all empty: the row merges in whole, its sketches copied.
+            t.rows[id * rw..][..rw].fill(0);
+        }
+        let dst = &mut t.rows[id * rw..][..rw];
+        match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
+            Err(AggError::Full) => return Ok(Consumed::Full(i)),
+            result => result?,
+        }
+        if let Err(slot) = found {
+            t.keys[start..end].copy_from_slice(key);
+            // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
+            t.key_offsets[id + 1] = end as u32;
+            t.slots[slot] = (hash & TAG) | id as u64;
+            t.len += 1;
         }
     }
     Ok(Consumed::All)
@@ -181,10 +213,12 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
 /// Drop every group, keeping the buffers. Arena bytes stay but are unreachable.
 pub(crate) fn clear(t: &mut GroupTable) {
     t.slots.fill(EMPTY);
+    t.sketches.clear();
     t.len = 0;
 }
 
-/// Keep only the groups `keep` accepts, in id order, and rebuild the index over them.
+/// Keep only the groups `keep` accepts, in id order, and rebuild the index over them. Sketches
+/// stay where they are: their slots move with their rows.
 pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
     let rw = t.row_words;
     let (mut kept, mut start) = (0, 0);
@@ -297,7 +331,8 @@ mod tests {
         let mut out: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
         for i in 0..batch.len() {
             let acc = out.entry(batch.key(i).to_vec()).or_insert(vec![0; RW]);
-            merge_row(&AGGS, acc, &batch.rows[i * RW..][..RW]).unwrap();
+            let mut none = Arena::new(0).unwrap();
+            merge_row(&AGGS, acc, &mut none, &batch.rows[i * RW..][..RW], &[]).unwrap();
         }
         out.into_iter()
             .map(|(k, r)| (k, (0..AGGS.len()).map(|i| read_at(&AGGS, &r, i)).collect()))
@@ -317,7 +352,7 @@ mod tests {
         let rows = input(3, 2000, 300);
         let expect = reference(rows.all());
         for size in [1, 7, 64, 2000] {
-            let mut t = GroupTable::new(300, 300 * 14, RW).unwrap();
+            let mut t = GroupTable::new(300, 300 * 14, 0, RW).unwrap();
             for start in (0..2000).step_by(size) {
                 let batch = rows.batch(start..(start + size).min(2000));
                 assert_eq!(upsert(&mut t, &AGGS, batch), Ok(Consumed::All));
@@ -350,7 +385,7 @@ mod tests {
     #[test]
     fn a_table_out_of_groups_stops_at_the_first_new_key() {
         let rows = input(5, 500, 100);
-        let mut t = GroupTable::new(10, 10_000, RW).unwrap();
+        let mut t = GroupTable::new(10, 10_000, 0, RW).unwrap();
         fill_until_full(&mut t, &rows);
         assert_eq!(t.len(), 10);
     }
@@ -358,7 +393,7 @@ mod tests {
     #[test]
     fn a_table_out_of_arena_stops_at_the_first_key_that_does_not_fit() {
         let rows = input(7, 500, 100);
-        let mut t = GroupTable::new(100, 60, RW).unwrap();
+        let mut t = GroupTable::new(100, 60, 0, RW).unwrap();
         let n = fill_until_full(&mut t, &rows);
         assert!(t.len() < 100);
         assert!(key_bytes_used(&t) + rows.all().key(n).len() > 60);
@@ -370,7 +405,7 @@ mod tests {
         let distinct = reference(rows.all());
         let exact_arena = distinct.keys().map(Vec::len).sum();
         for (groups_cap, key_bytes) in [(distinct.len(), 1000), (100, exact_arena)] {
-            let mut t = GroupTable::new(groups_cap, key_bytes, RW).unwrap();
+            let mut t = GroupTable::new(groups_cap, key_bytes, 0, RW).unwrap();
             assert_eq!(upsert(&mut t, &AGGS, rows.all()), Ok(Consumed::All));
             assert_eq!(t.len(), distinct.len());
             assert_eq!(upsert(&mut t, &AGGS, rows.all()), Ok(Consumed::All));
@@ -384,6 +419,52 @@ mod tests {
         }
     }
 
+    /// A group of a count and a sketch, keyed `k`, its sketch the engine's of `values`.
+    fn sketched(k: u64, values: core::ops::Range<i64>) -> (Vec<u8>, [u64; 3], Vec<u8>) {
+        let mut hll = wcol_engine::ops::query::hll::Hll::new();
+        values.for_each(|v| hll.insert_i64(v));
+        let mut sketch = Vec::new();
+        hll.encode(&mut sketch);
+        let slot = crate::sketch::Slot::of(0..sketch.len());
+        (key(k), [1, 1, slot.word()], sketch)
+    }
+
+    #[test]
+    fn a_table_out_of_sketch_arena_stops_at_the_first_row_whose_sketches_do_not_fit() {
+        fn apply(
+            t: &mut GroupTable,
+            (key, row, sketch): (Vec<u8>, [u64; 3], Vec<u8>),
+        ) -> Result<Consumed, AggError> {
+            let mut g = Groups::new(3);
+            g.push(&key, &row);
+            let one = Batch {
+                sketches: &sketch,
+                ..g.all()
+            };
+            upsert(t, &[Agg::Count, Agg::Sketch], one)
+        }
+        let sketches = |t: &GroupTable, id: usize| {
+            crate::agg::sketch_in(&t.row(id)[1..], t.sketches()).to_vec()
+        };
+        // Room for two small sketches' slots and no more.
+        let mut t = GroupTable::new(10, 1000, 2 * 17, 3).unwrap();
+        assert_eq!(apply(&mut t, sketched(1, 0..3)), Ok(Consumed::All));
+        assert_eq!(apply(&mut t, sketched(2, 0..2)), Ok(Consumed::All));
+        // A new group, and an existing one whose sketch must move, are both full, and change
+        // nothing.
+        let before = (t.len(), t.row(0).to_vec(), sketches(&t, 0));
+        assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::Full(0)));
+        assert_eq!(apply(&mut t, sketched(1, 3..20)), Ok(Consumed::Full(0)));
+        assert_eq!((t.len(), t.row(0).to_vec(), sketches(&t, 0)), before);
+        // One that grows in place still merges.
+        assert_eq!(apply(&mut t, sketched(1, 0..4)), Ok(Consumed::All));
+        assert_eq!(sketches(&t, 0), sketched(1, 0..4).2);
+        // Clearing frees the arena.
+        clear(&mut t);
+        assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::All));
+        assert_eq!(apply(&mut t, sketched(4, 0..4)), Ok(Consumed::All));
+    }
+
     #[test]
     fn a_cleared_table_behaves_like_a_new_one() {
         // Long keys first, so the arena holds stale bytes past the short keys that follow.
@@ -391,14 +472,14 @@ mod tests {
         for k in 0..64u64 {
             long.push(&[k as u8; 40], &row(1, 1));
         }
-        let mut used = GroupTable::new(64, 64 * 40, RW).unwrap();
+        let mut used = GroupTable::new(64, 64 * 40, 0, RW).unwrap();
         upsert(&mut used, &AGGS, long.all()).unwrap();
         clear(&mut used);
         let short = input(13, 50, 40);
         upsert(&mut used, &AGGS, short.all()).unwrap();
         clear(&mut used);
         upsert(&mut used, &AGGS, short.all()).unwrap();
-        let mut fresh = GroupTable::new(64, 64 * 40, RW).unwrap();
+        let mut fresh = GroupTable::new(64, 64 * 40, 0, RW).unwrap();
         upsert(&mut fresh, &AGGS, short.all()).unwrap();
         assert_eq!(groups(&used), groups(&fresh));
         assert_eq!(key_bytes_used(&used), key_bytes_used(&fresh));
@@ -408,7 +489,7 @@ mod tests {
     #[test]
     fn retained_groups_keep_their_order_and_their_index() {
         let rows = input(17, 3000, 400);
-        let mut t = GroupTable::new(400, 400 * 14, RW).unwrap();
+        let mut t = GroupTable::new(400, 400 * 14, 0, RW).unwrap();
         upsert(&mut t, &AGGS, rows.all()).unwrap();
         // Keep every group with more than 7 rows: some runs of kept groups, some of dropped.
         let kept = |row: &[u64]| row[0] > 7;
@@ -428,7 +509,7 @@ mod tests {
         );
         // The index finds every kept group and no dropped one: the rows again merge into the
         // kept groups and recreate the dropped ones, as they would into the kept groups alone.
-        let mut expect_table = GroupTable::new(400, 400 * 14, RW).unwrap();
+        let mut expect_table = GroupTable::new(400, 400 * 14, 0, RW).unwrap();
         let mut survivors = Groups::new(RW);
         for (key, row) in &expect {
             survivors.push(key, row);
@@ -448,7 +529,7 @@ mod tests {
             rows.push(key, &row(1, i as i128));
             rows.push(key, &row(1, i as i128));
         }
-        let mut t = GroupTable::new(8, 64, RW).unwrap();
+        let mut t = GroupTable::new(8, 64, 0, RW).unwrap();
         assert_eq!(upsert(&mut t, &AGGS, rows.all()), Ok(Consumed::All));
         assert_eq!(t.len(), keys.len());
         assert_eq!(groups(&t), reference(rows.all()));
@@ -457,9 +538,9 @@ mod tests {
     #[test]
     fn groups_read_back_as_a_batch() {
         let rows = input(15, 300, 120);
-        let mut t = GroupTable::new(120, 120 * 14, RW).unwrap();
+        let mut t = GroupTable::new(120, 120 * 14, 0, RW).unwrap();
         upsert(&mut t, &AGGS, rows.all()).unwrap();
-        let mut copy = GroupTable::new(120, 120 * 14, RW).unwrap();
+        let mut copy = GroupTable::new(120, 120 * 14, 0, RW).unwrap();
         for start in (0..t.len()).step_by(17) {
             let batch = t.groups(start..(start + 17).min(t.len()));
             assert_eq!(upsert(&mut copy, &AGGS, batch), Ok(Consumed::All));
@@ -476,7 +557,7 @@ mod tests {
         for _ in 0..100 {
             rows.push(&[], &row(1, 1));
         }
-        let mut t = GroupTable::new(1, 0, RW).unwrap();
+        let mut t = GroupTable::new(1, 0, 0, RW).unwrap();
         assert_eq!(upsert(&mut t, &AGGS, rows.all()), Ok(Consumed::All));
         assert_eq!(t.len(), 1);
         assert_eq!(read_at(&AGGS, t.row(0), 0), State::Count(100));
@@ -486,7 +567,7 @@ mod tests {
     fn an_overflowing_row_fails_without_changing_its_group() {
         let mut rows = Groups::new(RW);
         rows.push(&[7], &row(1, i128::MAX));
-        let mut t = GroupTable::new(4, 8, RW).unwrap();
+        let mut t = GroupTable::new(4, 8, 0, RW).unwrap();
         upsert(&mut t, &AGGS, rows.all()).unwrap();
         let before = t.row(0).to_vec();
         assert_eq!(upsert(&mut t, &AGGS, rows.all()), Err(AggError::Overflow));
@@ -508,7 +589,7 @@ mod tests {
         for (key, n) in [(a, 1), (b, 2), (a, 10), (b, 20)] {
             rows.push(&key.to_le_bytes(), &row(n, 0));
         }
-        let mut t = GroupTable::new(4, 32, RW).unwrap();
+        let mut t = GroupTable::new(4, 32, 0, RW).unwrap();
         for i in 0..rows.len() {
             assert_eq!(
                 upsert(&mut t, &AGGS, rows.batch(i..i + 1)),
@@ -529,24 +610,28 @@ mod tests {
     #[test]
     fn capacity_arithmetic_is_checked() {
         let invalid = Err(ConfigError::Invalid(Invalid::Groups));
-        assert_eq!(bytes_for(0, 1, 1), invalid);
-        assert_eq!(bytes_for(u32::MAX as usize, 1, 1), invalid);
-        assert!(GroupTable::new(0, 1, 1).is_err());
+        assert_eq!(bytes_for(0, 1, 0, 1), invalid);
+        assert_eq!(bytes_for(u32::MAX as usize, 1, 0, 1), invalid);
+        assert!(GroupTable::new(0, 1, 0, 1).is_err());
         if let Ok(past) = usize::try_from(u64::from(u32::MAX) + 1) {
             assert_eq!(
-                bytes_for(1, past, 1),
+                bytes_for(1, past, 0, 1),
                 Err(ConfigError::Invalid(Invalid::KeyArena))
             );
+            assert_eq!(bytes_for(1, 0, past, 1), Err(ConfigError::TooLarge));
         }
-        assert_eq!(bytes_for(8, 0, usize::MAX / 2), Err(ConfigError::TooLarge));
-        // 4 offsets, 10 arena bytes, then 3 rows of 4 words and 8 slots.
-        assert_eq!(bytes_for(3, 10, 4), Ok(4 * 4 + 10 + 8 * (3 * 4 + 8)));
+        assert_eq!(
+            bytes_for(8, 0, 0, usize::MAX / 2),
+            Err(ConfigError::TooLarge)
+        );
+        // 4 offsets, 10 key bytes, 5 sketch bytes, then 3 rows of 4 words and 8 slots.
+        assert_eq!(bytes_for(3, 10, 5, 4), Ok(4 * 4 + 10 + 5 + 8 * (3 * 4 + 8)));
     }
 
     #[test]
     #[should_panic]
     fn inactive_groups_are_not_readable() {
-        let t = GroupTable::new(4, 8, RW).unwrap();
+        let t = GroupTable::new(4, 8, 0, RW).unwrap();
         t.key(0);
     }
 }

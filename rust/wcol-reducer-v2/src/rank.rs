@@ -206,7 +206,7 @@ mod tests {
             if keep > 0 {
                 expect.truncate(keep);
             }
-            let mut t = GroupTable::new(n, n * 10, 1).unwrap();
+            let mut t = GroupTable::new(n, n * 10, 0, 1).unwrap();
             upsert(&mut t, &[Agg::Count], rows.all()).unwrap();
             let (mut heap, mut ids, mut last) = (vec![0; keep], vec![0; n], vec![0; 10]);
             cut_table(&mut t, 0, &mut heap, &mut ids, &mut last);

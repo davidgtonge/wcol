@@ -21,6 +21,12 @@ const MAX_RUNS: usize = 64;
 /// Key bytes planned per group beyond the fixed part when the key has strings. A longer key
 /// only fills the arena sooner, which spills sooner.
 const STRING_KEY_BYTES: usize = 64;
+/// Sketch bytes planned per group for each approx distinct: about 80 sparse entries. A group's
+/// sketch costs its encoding, up to 16 KiB, and up to about twice that while it grows. Larger
+/// sketches only fill the arena before the groups, near the target as the engine's reducer
+/// spills; a larger constant would leave the arena unused when sketches are small, holding
+/// fewer groups than the engine's reducer (`wcol-reducer-v2/docs/sparse-sketches.md`, stage 4).
+const SKETCH_BYTES: usize = 256;
 /// The least group target, as the engine's reducer's.
 const MIN_TARGET: u64 = 64 * 1024;
 
@@ -46,7 +52,8 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
     let schema = schema(program)?;
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
-    let (groups, key_bytes) = table_size(&schema, usize::try_from(target).unwrap_or(usize::MAX));
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    let (groups, key_bytes, sketch_bytes) = table_size(&schema, target);
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         schema,
@@ -54,6 +61,7 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
         stream_bytes: MAX_FRAME,
         groups,
         key_bytes,
+        sketch_bytes,
         fan_in: FAN_IN,
         max_runs: MAX_RUNS,
         limit: Limit {
@@ -127,9 +135,10 @@ fn schema(program: &HashReducerProgram) -> Result<Schema, Unsupported> {
     Schema::new(keys.len(), float_keys, string_keys, specs).map_err(Unsupported::Config)
 }
 
-/// The most groups, and their key arena, whose table fits `target` bytes. [`MIN_TARGET`] holds
-/// several of the longest keys; one group is the bound below which a spill could not progress.
-fn table_size(schema: &Schema, target: usize) -> (usize, usize) {
+/// The most groups, and their key and sketch arenas, whose table fits `target` bytes.
+/// [`MIN_TARGET`] holds several of the longest keys; one group with a longest key and
+/// sketches is the bound below which a spill could not progress.
+fn table_size(schema: &Schema, target: usize) -> (usize, usize, usize) {
     let strings = if schema.string_parts() > 0 {
         STRING_KEY_BYTES
     } else {
@@ -137,8 +146,13 @@ fn table_size(schema: &Schema, target: usize) -> (usize, usize) {
     };
     let per_group = schema.key_fixed() + strings;
     let key_bytes = |groups: usize| groups.saturating_mul(per_group).max(schema.max_key_bytes());
+    let sketch_bytes = |groups: usize| {
+        let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
+        planned.max(schema.max_sketch_bytes())
+    };
     let fits = |groups: usize| {
-        table::bytes_for(groups, key_bytes(groups), schema.row_words())
+        let (keys, sketches) = (key_bytes(groups), sketch_bytes(groups));
+        table::bytes_for(groups, keys, sketches, schema.row_words())
             .is_ok_and(|bytes| bytes <= target)
     };
     // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`.
@@ -151,7 +165,7 @@ fn table_size(schema: &Schema, target: usize) -> (usize, usize) {
             hi = mid - 1;
         }
     }
-    (lo, key_bytes(lo))
+    (lo, key_bytes(lo), sketch_bytes(lo))
 }
 
 #[cfg(test)]

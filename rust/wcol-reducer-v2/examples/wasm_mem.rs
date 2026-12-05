@@ -122,6 +122,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
                 key_offsets: &offsets[first..=end],
                 keys: &keys,
                 rows: &rows[first * rw..end * rw],
+                sketches: &[],
             };
             let n = pwcl::frame_rows(schema, batch(shape.groups_per_frame));
             let label = pwcl::Label::NONE;
@@ -261,15 +262,15 @@ fn clickbench_schemas() {
     };
     let a3 = vec![q9[1], q9[2], q9[3], approx(4)];
     // (name, key parts, with a COUNT(DISTINCT)'s value last, string mask, aggregates, groups).
-    // A sketch takes 16 KiB of a group's row, so a reducer holds few groups with one.
+    // A group's sketches take 256 bytes each of arena (`host::config`), so fewer groups.
     let shapes = [
         ("Q4: global", 1, 0, vec![distinct], 100_000),
         ("Q8: one int group", 2, 0, vec![distinct], 100_000),
         ("Q9: Q8 and 3 aggregates", 2, 0, q9, 100_000),
         ("Q13: string group", 2, 0b01, vec![distinct], 100_000),
-        ("A2: one sketch", 1, 0, vec![approx(4)], 2_000),
-        ("A3: A2 and 3 aggregates", 1, 0, a3, 2_000),
-        ("A4: two sketches", 1, 0, vec![approx(4), approx(5)], 2_000),
+        ("A2: one sketch", 1, 0, vec![approx(4)], 20_000),
+        ("A3: A2 and 3 aggregates", 1, 0, a3, 20_000),
+        ("A4: two sketches", 1, 0, vec![approx(4), approx(5)], 20_000),
     ];
     println!("{:<24} {:>9} {:>9}", "shape", "bytes_for", "new heap");
     for (name, parts, strings, specs, groups) in shapes {

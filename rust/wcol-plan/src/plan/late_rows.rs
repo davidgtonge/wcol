@@ -17,21 +17,30 @@ use crate::formats::parquet::Plan;
 use crate::plan::execution_graph::{execution_plan_for, ExecutionPlan, TaskWork};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
 use crate::plan::physical_plan::{LogicalOp, PhysicalPlannerConfig, WcolLogicalPlan};
-use crate::plan::query_dispatch::{dispatch_prepared, same_schema, NodeProgram, QueryDispatch};
+use crate::plan::query_dispatch::{
+    dispatch_prepared, same_schema, scans_whole, NodeProgram, QueryDispatch,
+};
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
 use crate::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use crate::program::types::{Literal, Predicate, SortKey, SortTarget};
-use crate::program::NodeId;
+use crate::program::{NodeId, ParquetScanner};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
+
+/// Rows in a read-back scan's batches under scanner v2, which holds a batch of every column it
+/// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
+/// of the rows it drops.
+pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
 /// Memory bounds that decide when and how a row top-k reads its printed columns late.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateRowsConfig {
     /// Uncompressed bytes of the printed-only columns in one row group above which a query
-    /// reads them late. Below it, one pass decodes them alongside the filter.
+    /// reads them late with the engine's scanner. Below it, one pass decodes them alongside the
+    /// filter. Scanner v2 reads them late when one pass does not fit it whole
+    /// (`query_dispatch::scans_whole`).
     pub wide_bytes: u64,
     /// Uncompressed bytes per row group that one second-graph scan decodes. A larger column
     /// gets a scan of its own.
@@ -131,13 +140,15 @@ fn predicate_column(predicate: &Predicate) -> u32 {
     }
 }
 
-/// Whether `query` over `objects` reads its printed columns late: a small top-k, rows that
-/// fit a row id, and printed-only columns too large to decode with the filter.
+/// Whether `query` (`logical`) over `objects` reads its printed columns late: a small top-k,
+/// rows that fit a row id, and printed-only columns too large to decode with the filter.
 fn worth_reading_late(
     query: &LateQuery,
+    logical: &WcolLogicalPlan,
     objects: &[(&str, &Plan)],
-    config: &LateRowsConfig,
-) -> bool {
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<bool, String> {
     let wide: Vec<u32> = query
         .projection
         .iter()
@@ -150,15 +161,20 @@ fn worth_reading_late(
                 chunk.row_group < MAX_ROW_GROUPS && (chunk.rows.max(0) as u64) < MAX_GROUP_ROWS
             })
         });
-    let widest = objects
-        .iter()
-        .flat_map(|(_, footer)| group_bytes(footer, &wide, |_| true))
-        .max()
-        .unwrap_or(0);
-    query.skip.saturating_add(query.fetch) <= LATE_MAX_ROWS
-        && !wide.is_empty()
-        && fits_ids
-        && widest > config.wide_bytes
+    if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
+        return Ok(false);
+    }
+    match config.parquet_scanner {
+        ParquetScanner::Engine => {
+            let widest = objects
+                .iter()
+                .flat_map(|(_, footer)| group_bytes(footer, &wide, |_| true))
+                .max()
+                .unwrap_or(0);
+            Ok(widest > config.late_rows.wide_bytes)
+        }
+        ParquetScanner::V2 => Ok(!scans_whole(logical, objects, batch_rows, config)?),
+    }
 }
 
 /// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
@@ -185,14 +201,17 @@ type Late = (LateQuery, Vec<OutputItem>);
 fn late_query(
     sql: &str,
     objects: &[(&str, &Plan)],
-    config: &LateRowsConfig,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
 ) -> Result<Option<Late>, String> {
     let footer = same_schema(objects)?;
     let (logical, output) = logical_plan_and_output_from_footer(sql, footer)?;
     let row_id = footer.leaves.len() as u32;
-    Ok(row_topk(&logical.root, row_id)
-        .filter(|query| worth_reading_late(query, objects, config))
-        .map(|query| (query, output)))
+    let Some(query) = row_topk(&logical.root, row_id) else {
+        return Ok(None);
+    };
+    let late = worth_reading_late(&query, &logical, objects, batch_rows, config)?;
+    Ok(late.then_some((query, output)))
 }
 
 /// `Project(project) ← Filter(predicates) ← Scan(project ∪ read)`, the filter left out when
@@ -271,7 +290,7 @@ pub fn plan_late_pick(
     )>,
     String,
 > {
-    let Some((query, _)) = late_query(sql, objects, &config.late_rows)? else {
+    let Some((query, _)) = late_query(sql, objects, batch_rows, config)? else {
         return Ok(None);
     };
     let (dispatch, plan) =
@@ -300,8 +319,12 @@ pub fn plan_late_read(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<LateRead, String> {
-    let (query, output) = late_query(sql, objects, &config.late_rows)?
+    let (query, output) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
+    let read_back_rows = match config.parquet_scanner {
+        ParquetScanner::Engine => batch_rows,
+        ParquetScanner::V2 => batch_rows.min(READ_BACK_BATCH_ROWS),
+    };
     let columns = row_result_columns(&output)?;
     let ids = i64_column_values(picked, query.row_id)?;
     if ids.is_empty() {
@@ -345,7 +368,7 @@ pub fn plan_late_read(
     for (index, group) in groups.into_iter().enumerate() {
         let logical = query.read_back(&group, &ids);
         let (dispatch, plan) =
-            dispatch_prepared(&logical, &narrowed, holders, batch_rows, &group_config)?;
+            dispatch_prepared(&logical, &narrowed, holders, read_back_rows, &group_config)?;
         let QueryDispatch::Rows {
             nodes: programs, ..
         } = dispatch

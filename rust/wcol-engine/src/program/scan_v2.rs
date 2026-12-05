@@ -75,7 +75,8 @@ pub enum ScanV2Error {
     Footer(FooterError),
     /// A column or chunk scanner v2 cannot scan, such as a zstd chunk; or settings it refuses.
     Scanner(Error),
-    /// A scan that needs `bytes`, its limit or more, before it has room for any page.
+    /// A scan that needs `bytes`, its limit or more, before it has room for any page or
+    /// dictionary.
     TooLarge {
         bytes: usize,
         limit: usize,
@@ -95,8 +96,8 @@ impl fmt::Display for ScanV2Error {
             Self::Scanner(err) => write!(f, "scanner v2 cannot scan the fragment: {err:?}"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
-                "resource limit: scanner v2 needs {bytes} bytes for the scan before its pages, \
-                 and the limit is {limit}"
+                "resource limit: scanner v2 needs {bytes} bytes for the scan before its pages \
+                 and dictionaries, and the limit is {limit}"
             ),
         }
     }
@@ -186,14 +187,17 @@ pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
 }
 
 /// Size scanner v2's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads as
-/// given, its dictionaries and strings as the footer bounds them, and what is left of `limit`
-/// for its pages, up to the footer's bound.
+/// given, its string buffer as the footer bounds it, and its pages and dictionaries in what
+/// that leaves, each up to the footer's bound.
 ///
-/// The footer bounds a page only by its whole chunk, which holds many pages, so the scan does
-/// not wait for that: a page larger than the room left for it fails the scan when it comes
-/// (`Problem::PageTooLarge`), as the engine's scanner fails a page over its cap. An error if
-/// the scan needs `limit` before its pages, or scanner v2 cannot scan it; neither falls back to
-/// the engine's scanner.
+/// The footer bounds a page only by its whole chunk, which holds many pages, and a dictionary
+/// by what its page on disk could decompress to, so neither waits for its bound. Where both do
+/// not fit, the pages get at most half the room, the dictionaries what that leaves, and the
+/// pages then what the dictionaries leave. A page or dictionary larger than its budget fails
+/// the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as the
+/// engine's scanner fails a page over its cap. An error if the scan needs `limit` before its
+/// pages and dictionaries, or scanner v2 cannot scan it; neither falls back to the engine's
+/// scanner.
 pub fn size_scan(
     footer: &FragmentFooter,
     reads: Reads,
@@ -203,23 +207,58 @@ pub fn size_scan(
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let budgets = footer_budgets(&footer.footer, &columns).map_err(ScanV2Error::Scanner)?;
     let wide = |bytes: usize| bytes as u64;
-    let no_pages = ScanV2 {
+    let fixed = ScanV2 {
         page_bytes: 0,
-        dictionary_bytes: wide(budgets.dictionary_bytes),
+        dictionary_bytes: 0,
         string_bytes: wide(budgets.string_bytes),
         window: reads.window,
         read_bytes: reads.read_bytes,
         gap_bytes: reads.gap_bytes,
     };
-    // `bytes_for` grows by exactly the page budget, so the pages get what this leaves.
-    let bytes = scan_bytes(footer, &no_pages, batch_rows)?;
+    let bytes = scan_bytes(footer, &fixed, batch_rows)?;
     if bytes >= limit {
         return Err(ScanV2Error::TooLarge { bytes, limit });
     }
+    let room = limit - bytes;
+    // The dictionaries' charge grows in steps with their budget (`bytes_for`), so it is
+    // searched; the pages' charge is exactly their budget.
+    let charge = |dictionary_bytes: usize| {
+        let scan = ScanV2 {
+            dictionary_bytes: wide(dictionary_bytes),
+            ..fixed
+        };
+        Ok(scan_bytes(footer, &scan, batch_rows)? - bytes)
+    };
+    let dictionary_room = room - budgets.page_bytes.min(room / 2);
+    let dictionary_bytes = largest(budgets.dictionary_bytes, |dictionary_bytes| {
+        Ok(charge(dictionary_bytes)? <= dictionary_room)
+    })?;
     Ok(ScanV2 {
-        page_bytes: wide(budgets.page_bytes.min(limit - bytes)),
-        ..no_pages
+        page_bytes: wide(budgets.page_bytes.min(room - charge(dictionary_bytes)?)),
+        dictionary_bytes: wide(dictionary_bytes),
+        ..fixed
     })
+}
+
+/// The largest of `0..=most` that `fits`, which holds for 0 and, once false, stays false.
+fn largest(
+    most: usize,
+    fits: impl Fn(usize) -> Result<bool, ScanV2Error>,
+) -> Result<usize, ScanV2Error> {
+    if fits(most)? {
+        return Ok(most);
+    }
+    // `fits(low)` and not `fits(high)`.
+    let (mut low, mut high) = (0, most);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid)? {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
 }
 
 /// The memory scanner v2's scan of every column of `footer` with `scan` needs ([`bytes_for`]).

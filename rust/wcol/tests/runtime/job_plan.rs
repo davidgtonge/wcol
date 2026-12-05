@@ -671,12 +671,99 @@ fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
         }
     }
     assert!(dictionaries > 0, "SearchPhrase's chunks have dictionaries");
-    // Every column at once is over the limit on any node.
-    let refused = scans(q23, &config).unwrap_err();
+    // A scan whose reads and batch outputs alone reach the limit is refused: every column, in
+    // batches of 65,536 rows.
+    let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
     assert!(
         refused.contains("resource limit: scanner v2 needs"),
         "{refused}"
     );
+}
+
+/// Scanner v2 reads a wide row top-k late when one pass does not fit it whole, where the
+/// engine's scanner goes by `wide_bytes`, and reads its rows back in small batches.
+#[test]
+fn scanner_v2_reads_wide_rows_late_when_one_pass_does_not_fit() {
+    use wcol::exec::operators::RowBatchWcsEgress;
+    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead, READ_BACK_BATCH_ROWS};
+    use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
+    use wcol::program::row_id::{row_id, RowPosition};
+    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let objects = [("hits", &footer)];
+    let engine = PhysicalPlannerConfig::for_coordinator(32);
+    let v2 = PhysicalPlannerConfig {
+        parquet_scanner: ParquetScanner::V2,
+        ..engine.clone()
+    };
+    let late = |sql, config| plan_late_pick(sql, &objects, 32_768, config).unwrap();
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
+    // The subset's printed-only columns are under `wide_bytes`, but scanner v2 cannot hold
+    // every column's pages and dictionaries at once.
+    assert!(late(q23, &engine).is_none());
+    let (_, _, pick) = late(q23, &v2).expect("scanner v2 reads Q23 late");
+    assert!(late(narrow, &v2).is_none(), "a narrow top-k is one pass");
+
+    // A pick of a row in every row group: each read-back scan is scanner v2's, in small batches.
+    let mut row_groups: Vec<u32> = footer.chunks.iter().map(|c| c.row_group).collect();
+    row_groups.dedup();
+    let ids: Vec<i64> = row_groups
+        .iter()
+        .map(|&row_group| {
+            row_id(RowPosition {
+                source: 0,
+                row_group,
+                row: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    let mut batch = wcol::OwnedWcolBatch::empty();
+    let rows = ids.len();
+    batch.push_i64_column(pick[0].column, ids, vec![1; rows]);
+    batch.set_row_count(rows).unwrap();
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(batch).unwrap();
+    egress.push_end().unwrap();
+    let (mut picked, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
+    while egress.has_pending_output() {
+        let n = egress.poll_write(&mut buf).unwrap();
+        picked.extend_from_slice(&buf[..n]);
+    }
+    let read_back = |config| {
+        let LateRead::Graph(
+            ExecutionPlan::Graph {
+                tasks,
+                root_task_id,
+                ..
+            },
+            _,
+        ) = plan_late_read(q23, &objects, &picked, 32_768, config).unwrap()
+        else {
+            panic!("a read-back graph");
+        };
+        let scans: Vec<_> = tasks
+            .iter()
+            .filter(|task| task.id != root_task_id)
+            .map(|task| decode_node_fragment_program(&task.program).unwrap())
+            .collect();
+        assert!(scans.len() > 1, "column groups");
+        scans
+    };
+    for (batch_rows, _, fragment) in read_back(&v2) {
+        assert_eq!(batch_rows, READ_BACK_BATCH_ROWS);
+        assert!(matches!(fragment.scan, Scan::V2(_)));
+    }
+    // The engine's scanner reads back in the job's batches.
+    let mut wide = engine.clone();
+    wide.late_rows.wide_bytes = 0;
+    for (batch_rows, _, fragment) in read_back(&wide) {
+        assert_eq!(batch_rows, 32_768);
+        assert_eq!(fragment.scan, Scan::Engine);
+    }
 }
 
 /// Distinct exchange keys on the full hits footer at the hosted shape (32 scans, 64 reducers).

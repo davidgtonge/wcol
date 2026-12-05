@@ -16,7 +16,9 @@ use crate::plan::physical_plan::{
     SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
 };
 use crate::plan::result::{encode_result_columns, export_steps, result_columns, ResultColumn};
-use crate::program::{fragment_footer, size_scan, ParquetScanner, Reads, Scan, SCAN_BYTES_LIMIT};
+use crate::program::{
+    fragment_footer, size_scan, ParquetScanner, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+};
 use crate::stream::partial_wcs::partial_state_to_wcs_payload;
 
 /// One worker slot's program and the reads the plan expects it to make.
@@ -131,6 +133,27 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> Result<&'a Plan, 
     Ok(first)
 }
 
+/// The planner's fetch settings, as scanner v2 takes them.
+fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
+    Ok(Reads {
+        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
+        read_bytes: config.max_request_bytes,
+        gap_bytes: config.max_gap_bytes,
+    })
+}
+
+/// `fragment`'s scanner v2 scan, sized from its own chunks in at most `limit` bytes.
+fn size_fragment(
+    fragment: &NodeFragment,
+    catalog: &[CatalogColumn],
+    reads: Reads,
+    batch_rows: u32,
+    limit: usize,
+) -> Result<ScanV2, ScanV2Error> {
+    let footer = fragment_footer(fragment, catalog)?;
+    size_scan(&footer, reads, batch_rows as usize, limit)
+}
+
 /// Size each node's scanner v2 scan from its own chunks, or refuse the plan: a node scanner v2
 /// cannot scan does not fall back to the engine's scanner.
 fn size_scans(
@@ -139,17 +162,35 @@ fn size_scans(
     config: &PhysicalPlannerConfig,
     batch_rows: u32,
 ) -> Result<(), String> {
-    let reads = Reads {
-        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
-        read_bytes: config.max_request_bytes,
-        gap_bytes: config.max_gap_bytes,
-    };
+    let reads = scan_reads(config)?;
     for (node, fragment) in fragments.iter_mut() {
-        let scan = fragment_footer(fragment, catalog)
-            .and_then(|footer| size_scan(&footer, reads, batch_rows as usize, SCAN_BYTES_LIMIT));
+        let scan = size_fragment(fragment, catalog, reads, batch_rows, SCAN_BYTES_LIMIT);
         fragment.scan = Scan::V2(scan.map_err(|err| format!("node {}: {err}", node.0))?);
     }
     Ok(())
+}
+
+/// Whether scanner v2 scans `logical` in one pass with room for each page and dictionary
+/// bound: whether one node scanning every row group it reads gets the footer's bounds within
+/// the limit. A plan over more nodes needs no more on any node, and the node holding the row
+/// group that needs the most needs as much. `false` too when scanner v2 cannot scan it, which
+/// planning the scan reports.
+pub(crate) fn scans_whole(
+    logical: &WcolLogicalPlan,
+    objects: &[(&str, &Plan)],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<bool, String> {
+    let catalog = catalog_from_footer(same_schema(objects)?);
+    let metadata = ParquetMetadataCatalog::from_footers(scan_table_name(&logical.root), objects);
+    let plan =
+        lower_to_physical(logical, &metadata, &[NodeId(0)], config).map_err(|e| e.to_string())?;
+    let fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
+    let reads = scan_reads(config)?;
+    Ok(fragments.values().all(|fragment| {
+        let sized = |limit| size_fragment(fragment, &catalog, reads, batch_rows, limit);
+        matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
+    }))
 }
 
 pub(crate) fn dispatch_prepared(

@@ -10,8 +10,8 @@ scanner lends each batch to the engine instead of copying it. That note's step 1
 writing the engine's column shapes, comes before step 3; it is built and signed off 2026-12-05,
 but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Its
 step 2, lent items in the engine, is built and signed off 2026-12-05. Step 3 is built and
-signed off 2026-12-05, and so is its page budget (option A), built after it ("Step 3 as
-built"). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
+signed off 2026-12-05, and so are what was built after it: its page budget (option A), pages
+and dictionaries sharing the room, and late rows sized by scanner v2 ("Step 3 as built"). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on
@@ -242,8 +242,8 @@ Each step ends with fmt, clippy, tests, deliberate breaks and sign-off.
 
 ## Step 3 as built
 
-Built and signed off 2026-12-05; its page budgets were built after it and signed off the same
-day.
+Built and signed off 2026-12-05. Its page budgets, then the shared room and late rows under
+scanner v2, were built after it and signed off the same day.
 
 - **Scanner choice.** `PhysicalPlannerConfig::parquet_scanner` (`Engine` by default), set by a
   job's `"scanner": "engine" | "v2"`; anything else is an error, as for `"reducer"`. Each
@@ -257,17 +257,32 @@ day.
   sizes with it, and the node will scan with it (step 4). The engine depends on
   `wcol-scanner-v2` for it.
 - **Sizing at dispatch.** With `V2`, `dispatch_prepared` sizes each node's scan
-  (`size_scan`): dictionary and string budgets from `footer_budgets`, reads from
-  `fetch_depth`, `max_request_bytes` and `max_gap_bytes`, and pages what `SCAN_BYTES_LIMIT`
-  (60 MiB) leaves, up to the footer's bound (below). A scan with no room left for pages, or
-  a chunk scanner v2 cannot decode (zstd), is a plan error naming the node. Nothing falls back
-  to the engine's scanner.
-- **Page budgets (option A).** The footer bounds a page only by its whole chunk: on full
-  hits, URL's largest chunk is 145.8 MiB and its largest measured page 1.43 MiB. So a scan's pages get the rest of the limit rather than
-  that bound, and a page larger than that fails the scan when it comes
-  (`Problem::PageTooLarge`), as the engine's scanner fails a page over its 32 MiB codec
-  scratch. `bytes_for` grows by exactly the page budget, so the scan then needs exactly the
-  limit.
+  (`size_scan`): its string buffer from `footer_budgets`, reads from `fetch_depth`,
+  `max_request_bytes` and `max_gap_bytes`, and its pages and dictionaries in what
+  `SCAN_BYTES_LIMIT` (60 MiB) leaves (below). A scan whose reads, strings and batch outputs
+  reach the limit, or a chunk scanner v2 cannot decode (zstd), is a plan error naming the node.
+  Nothing falls back to the engine's scanner.
+- **Pages and dictionaries share the room.** The footer bounds a page only by its whole
+  chunk (on full hits, URL's largest chunk is 145.8 MiB and its largest page 1.43 MiB), and a
+  dictionary by what its page on disk could decompress to (below). So neither waits for its
+  bound. Where both do not fit, the pages get at most half the room, the dictionaries the
+  largest budget whose charge fits the rest (searched, as `bytes_for` charges it in steps),
+  and the pages then what the dictionaries leave. A page or dictionary larger than its budget
+  fails the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as
+  the engine's scanner fails a page over its 32 MiB codec scratch. Option A gave the pages all
+  the room and charged the dictionaries their bound; that left Q31 and S9 over.
+- **Late rows under scanner v2.** A wide row top-k is read late (`late_rows.rs`) when one
+  pass does not fit scanner v2 whole (`query_dispatch::scans_whole`): when one node scanning
+  every row group it reads would get less than the footer's page or dictionary bound. The
+  engine's scanner still goes by `LateRowsConfig::wide_bytes`. Read-back scans run in batches
+  of `READ_BACK_BATCH_ROWS` (4,096) under scanner v2: a read-back keeps at most 1,024 rows, so
+  a larger batch only holds more of the rows it drops, in every column it reads.
+- **Open: no least room.** A scan is refused only when its reads, strings and batch outputs
+  reach the limit. One that falls just short plans with almost nothing for its pages and
+  dictionaries, and fails when its first page comes. On the 500k subset, Q23 in one pass
+  (`plan_query_job`, which does not read late) gets 0.4 MiB for pages and 0.2 MiB for
+  dictionaries across 105 columns. Jobs read
+  it late; a least room would refuse such a scan at planning.
 - **Dictionary bound.** A chunk's dictionary is charged the smaller of its chunk's
   decompressed size and the most its dictionary page on disk can decompress to: the page
   itself uncompressed, 64/3 times it with Snappy (a 3-byte copy of 64 bytes), and no bound
@@ -316,30 +331,30 @@ budgets (`c1e04ee`), and with `reducer-v2` merged (`b18975a`), bytes / gzipped:
 ### The ClickBench listing
 
 `scan_v2_sizes` (a `wcol` bin, planner only, kept out of `execution_graph/tests.rs`, which
-the `reducer-v2` merge touches) plans every query in
-`scripts/clickbench-queries.tsv` at the hosted shape (32 slots, 32,768 batch rows), sizes
-each node's scan as dispatch does, and prints the node with least room for pages. It reads
-footers only: the 500k subset, and the full hits footer (`data/hits.footer.bin`, read from
-the main checkout). A scan *fits* when the room holds the footer's page bound, is
-*page-limited* when a page larger than the room would fail it, and is *over* when no room is
-left.
+the `reducer-v2` merge touches) plans every query in `scripts/clickbench-queries.tsv` at the
+hosted shape (32 slots, 32,768 batch rows) with scanner v2, as a JSON job plans it. A row
+top-k over wide rows is read late: its scans are its pick's and its read-back's, the
+read-back sized for a pick in every row group, the most any pick can make it read. It prints
+the scan with least room: what it needs before its pages and dictionaries, and the budgets
+dispatch gave them against the footer's bounds. A query *fits* when every scan has both
+bounds, and is *limited* when one has less. It reads footers only: the 500k subset, and the
+full hits footer (`data/hits.footer.bin`, read from the main checkout).
 
 - **Floor.** Any scan holds 8 reads of 2 MiB: one INT column needs 16.5 MiB.
-- **500k subset: 50 fit, 1 over.** Q23 (every column) needs 63.0 MiB before its pages. The
-  largest that fits needs 22.3 MiB before its pages (Q38, S9). Two queries have no scan (Q0,
-  Q6), and three do not plan (Q18, Q35, Q42).
-- **Full hits: 25 fit, 23 page-limited, 3 over.**
-  - Page-limited: every query that reads URL (13.5 MiB of room against a 145.8 MiB bound),
-    SearchPhrase (15.3 against 18.3), or several string columns. The least room is Q24 and
-    Q26's 5.5 MiB.
-  - Over: Q31 needs 60.3 MiB before its pages, S9 91.8 and Q23 259.8 (105 columns).
-- **Before the page budget** full hits had 25 fit and 26 over: URL alone needed 457.7 MiB,
-  SearchPhrase 75.4.
+- **500k subset: 51 fit.** Q23 is read late there under scanner v2 (not under the engine's
+  scanner, whose `wide_bytes` it is under). Two queries have no scan (Q0, Q6), and three do not
+  plan (Q18, Q35, Q42).
+- **Full hits: 25 fit, 26 limited, none over.** The tightest scan of each limited query gets
+  18.3 to 19.8 MiB for pages and 9.4 to 10.7 MiB for dictionaries. Q23 is read late in 62 scans, its widest a
+  read-back group of 46 columns.
+- **Before.** With option A, full hits had 25 fit, 23 page-limited and 3 over: Q31 (60.3 MiB
+  before its pages), S9 (91.8) and Q23 (69.0, its 46-column group at 32,768 rows). Before
+  option A, 26 were over: URL alone needed 457.7 MiB, SearchPhrase 75.4.
 
 **Measured pages.** Full hits is public (`datasets.clickhouse.com/hits_compatible/hits.parquet`,
 14,779,976,446 bytes; its footer is byte-identical to `data/hits.footer.bin`). Its pages were
-walked by HTTP range reads of their headers in row groups 0, 112 and 225: 1,011 pages, each
-header agreeing with the footer.
+walked by HTTP range reads of their headers in row groups 0, 112 and 225: all 1,011 pages of
+their 315 chunks, each chunk's pages ending where the footer says it ends.
 
 | Measured | Largest |
 |---|---|
@@ -348,15 +363,14 @@ header agreeing with the footer.
 | Page header | 1,980 bytes |
 | Every column's largest data page, one row group | 11.0 to 15.7 MiB |
 
-Every page-limited query has at least 4.7 times the room its largest measured page needs: the
-tightest are Q24 and Q26, 5.5 MiB against 1.18 MiB. Full hits is Snappy only and has no page
-index.
+Every limited scan has at least 3.4 times the page and dictionary room that its columns'
+largest pages and dictionaries in those row groups need. The tightest are S9 (dictionaries
+9.8 MiB against 2.87) and Q23's 46-column read-back group (10.5 MiB against 2.70; pages 20.9
+against 5.23). Full hits is Snappy only and has no page index.
 
-**Why three are still over.** Not their pages: Q31's measured largest pages are 1.67 MiB and
-its dictionaries 1.99 MiB, S9's 2.87 and 2.91 MiB. What they need before pages is mostly their
-reads (16 MiB), their string buffers, and their dictionaries' bound. The Snappy bound on a
-dictionary is 64/3 times its page; measured dictionaries reach 3.96 times, so the bound is
-about 5 to 10 times too large on full hits.
+The bounds are far above what is measured: the Snappy bound on a dictionary is 64/3 times its
+page, and measured dictionaries reach 3.96 times. That is why sharing the room, rather than
+charging dictionaries their bound, brought Q31 and S9 in.
 
 - **The 4 MiB string buffer** (`STRING_BYTES`) is the examples' constant, not a derived rule.
   It is in every scan of a string column above.

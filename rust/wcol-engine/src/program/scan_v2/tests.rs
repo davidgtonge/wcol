@@ -218,36 +218,63 @@ fn a_sized_scan_is_the_footers_budgets_and_the_planners_reads() {
 }
 
 #[test]
-fn the_pages_get_what_the_limit_leaves_up_to_the_footers_bound() {
+fn pages_and_dictionaries_share_what_the_limit_leaves() {
     let footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
     let sized = |limit| size_scan(&footer, reads(), 1024, limit);
     let full = sized(SCAN_BYTES_LIMIT).unwrap();
-    let bytes = scan_bytes(&footer, &full, 1024).unwrap();
-    // Within the limit, the pages get the footer's bound, and no more.
-    assert_eq!(sized(bytes), Ok(full));
-    let pages = full.page_bytes as usize;
-    assert!(pages > 2);
-    // Below it, the rest of the limit, so the scan needs exactly the limit.
-    for limit in [bytes - 1, bytes - pages + 1] {
+    let bytes = |scan: &ScanV2| scan_bytes(&footer, scan, 1024).unwrap();
+    let fixed = ScanV2 {
+        page_bytes: 0,
+        dictionary_bytes: 0,
+        ..full
+    };
+    let charge = |dictionary_bytes: u64| {
+        bytes(&ScanV2 {
+            dictionary_bytes,
+            ..fixed
+        }) - bytes(&fixed)
+    };
+    let (pages, dictionaries) = (full.page_bytes as usize, full.dictionary_bytes);
+    assert!(pages > 2 && dictionaries > 2);
+    let mut both_short = 0;
+    for limit in bytes(&fixed) + 1..=bytes(&full) + 1 {
         let scan = sized(limit).unwrap();
-        assert_eq!(scan.page_bytes as usize, pages - (bytes - limit));
+        // Only the pages and dictionaries change, each up to its bound, and the scan fits.
         assert_eq!(
-            scan,
             ScanV2 {
-                page_bytes: scan.page_bytes,
-                ..full
-            }
+                page_bytes: 0,
+                dictionary_bytes: 0,
+                ..scan
+            },
+            fixed
         );
-        assert_eq!(scan_bytes(&footer, &scan, 1024), Ok(limit));
+        assert!(scan.page_bytes as usize <= pages && scan.dictionary_bytes <= dictionaries);
+        assert!(bytes(&scan) <= limit);
+        if limit >= bytes(&full) {
+            assert_eq!(scan, full);
+            continue;
+        }
+        // The pages get at least half the room, or their bound.
+        let room = limit - bytes(&fixed);
+        let page_share = pages.min(room / 2);
+        assert!(scan.page_bytes as usize >= page_share);
+        // The dictionaries get the most the rest holds, or their bound.
+        let next = scan.dictionary_bytes + 1;
+        assert!(scan.dictionary_bytes == dictionaries || charge(next) > room - page_share);
+        // And the pages what the dictionaries leave: nothing is left over below a bound.
+        assert!(scan.page_bytes as usize == pages || bytes(&scan) == limit);
+        both_short +=
+            usize::from(scan.page_bytes < full.page_bytes && scan.dictionary_bytes < dictionaries);
     }
-    // A limit that leaves no room for pages is an error.
-    let before_pages = bytes - pages;
+    assert!(both_short > 0, "some limits hold neither bound");
+    // A limit that leaves no room for pages or dictionaries is an error.
     let too_large = |limit| ScanV2Error::TooLarge {
-        bytes: before_pages,
+        bytes: bytes(&fixed),
         limit,
     };
-    assert_eq!(sized(before_pages), Err(too_large(before_pages)));
-    assert_eq!(sized(before_pages - 1), Err(too_large(before_pages - 1)));
+    let before = bytes(&fixed);
+    assert_eq!(sized(before), Err(too_large(before)));
+    assert_eq!(sized(before - 1), Err(too_large(before - 1)));
 }
 
 #[test]

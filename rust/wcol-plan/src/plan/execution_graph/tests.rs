@@ -179,3 +179,87 @@ fn same_slot_uses_in_process_transport() {
         EdgeTransport::InProcess
     );
 }
+
+/// The hash reducer opcodes of a ClickBench query's plan on the 500k sample with four nodes and
+/// four reducers; `None` when it does not plan or has no hash reducer.
+fn clickbench_reducers(config: &PhysicalPlannerConfig) -> Option<Vec<(String, u8)>> {
+    use crate::program::stream_program::{OP_HASH_REDUCER, OP_HASH_REDUCER_V2};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    if !path.exists() {
+        eprintln!("hits_subset_500k.parquet missing: skipped");
+        return None;
+    }
+    let (_, footer) = open_plan(&path).unwrap();
+    let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
+    let mut reducers = Vec::new();
+    for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
+        let Ok((dispatch, plan)) = plan_query_dispatch(sql, "hits", &footer, 4, 8192, config)
+        else {
+            continue;
+        };
+        let Ok(ExecutionPlan::Graph { tasks, .. }) =
+            execution_plan_from_dispatch(&dispatch, &plan, config)
+        else {
+            continue;
+        };
+        let mut ops: Vec<u8> = tasks
+            .iter()
+            .map(|task| task.program[5])
+            .filter(|&op| op == OP_HASH_REDUCER || op == OP_HASH_REDUCER_V2)
+            .collect();
+        ops.dedup();
+        assert!(ops.len() <= 1, "{label}: one reducer per plan, not {ops:?}");
+        reducers.extend(ops.first().map(|&op| (label.to_string(), op)));
+    }
+    Some(reducers)
+}
+
+#[test]
+fn clickbench_reducers_run_v2_where_it_can_when_a_job_asks() {
+    use crate::program::stream_program::OP_HASH_REDUCER_V2;
+    use crate::program::HashReducer;
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(4);
+    let Some(engine) = clickbench_reducers(&config) else {
+        return;
+    };
+    assert!(engine.iter().all(|(_, op)| *op != OP_HASH_REDUCER_V2));
+    config.hash_aggregate.reducer = HashReducer::V2;
+    let asked = clickbench_reducers(&config).unwrap();
+    let labels = |op_is_v2: bool| {
+        asked
+            .iter()
+            .filter(|(_, op)| (*op == OP_HASH_REDUCER_V2) == op_is_v2)
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>()
+    };
+    let all =
+        |reducers: &[(String, u8)]| reducers.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
+    assert_eq!(all(&asked), all(&engine));
+    fn sorted(mut labels: Vec<&str>) -> Vec<&str> {
+        labels.sort_unstable();
+        labels
+    }
+    // v2 keeps every aggregate but approx distinct, and the scans combine even a
+    // high-cardinality key for it (Q14 to Q16, Q30 to Q32, Q40, Q41, D5, S7 send rows to the
+    // engine's reducers), COUNT(DISTINCT)'s (group, value) pairs included (Q4, Q8 to Q11, Q13).
+    let v2 = [
+        "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
+        "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
+        "S4", "S7", "S10",
+    ];
+    assert_eq!(sorted(labels(true)), sorted(v2.to_vec()));
+    // Approx distinct: its sketches do not fit v2's fixed-size rows.
+    let engine = ["A2", "A3", "A4"];
+    assert_eq!(sorted(labels(false)), sorted(engine.to_vec()));
+}
+
+#[test]
+fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
+    assert!(v2_rank_fits(0, Some(10)));
+    assert!(v2_rank_fits(31_072, Some(100_000)));
+    assert!(!v2_rank_fits(31_073, Some(100_000)));
+    assert!(!v2_rank_fits(u64::MAX, Some(1)));
+    assert!(!v2_rank_fits(0, None));
+}

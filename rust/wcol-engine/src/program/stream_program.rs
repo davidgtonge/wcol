@@ -18,6 +18,8 @@ pub const OP_WCS_PARTIAL_REDUCE: u8 = 14;
 pub const OP_FINALIZE_FRAGMENT: u8 = 15;
 /// One hash-partition reducer: row batches in, a final partial for that key range out.
 pub const OP_HASH_REDUCER: u8 = 16;
+/// [`OP_HASH_REDUCER`]'s program run by reducer v2 (`exec::reducer_v2`): partials only.
+pub const OP_HASH_REDUCER_V2: u8 = 18;
 /// One reducer's Parquet shard: its final partial in (every group complete and once), rows
 /// through the coordinator steps (no sort or limit) and out as Parquet as each frame arrives.
 pub const OP_SHARD_EXPORT: u8 = 17;

@@ -332,6 +332,7 @@ dependencies = [
  "rusqlite",
  "rustc-hash",
  "thiserror",
+ "wcol-reducer-v2",
  "xxhash-rust",
 ]
 
@@ -359,6 +360,13 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "httparse",
+ "wcol-engine",
+]
+
+[[package]]
+name = "wcol-reducer-v2"
+version = "0.1.0"
+dependencies = [
  "wcol-engine",
 ]
 

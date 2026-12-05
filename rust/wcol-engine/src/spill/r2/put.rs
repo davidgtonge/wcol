@@ -3,7 +3,7 @@
 use super::super::host::{
     await_host, HostSpillRequest, SpillProgress, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
 };
-use super::codec::{encode_run_put_open, RunPutPlan, RUN_PART_BYTES};
+use super::codec::{encode_run_put_open, run_object_key, RunPutPlan, RUN_PART_BYTES};
 use super::{CommittedRunMeta, HostR2SortedRunStore};
 
 /// The part buffer: one part plus room for the page that overflows it. Pages are bounded by
@@ -31,8 +31,7 @@ pub(super) enum PutPhase {
 
 impl HostR2SortedRunStore {
     pub(super) fn object_key(&self, seq: u32) -> String {
-        let session = self.bridge.borrow().session_id();
-        format!("wcol-spill/{session:016x}/run-{seq:06}.bin")
+        run_object_key(self.bridge.borrow().session_id(), seq.into())
     }
 
     pub(super) fn commit_staged_run(&mut self) -> Result<(), String> {

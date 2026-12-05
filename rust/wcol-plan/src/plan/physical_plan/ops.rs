@@ -54,10 +54,9 @@ pub(super) fn build_ops(
         estimated_row_bytes,
         metadata,
     )?;
-    let partial = shape
-        .aggregate
-        .as_ref()
-        .filter(|agg| hash_parts.is_none() || scan_combines(agg, metadata, source_rows));
+    let partial = shape.aggregate.as_ref().filter(|agg| {
+        hash_parts.is_none() || hash_scan_combines(agg, metadata, source_rows, hash.reducer)
+    });
     // Raw rows to reducers carry only the reducer columns; a combiner sends partials.
     let raw_rows = hash_parts.as_ref().and(shape.aggregate.as_ref());
     let side = Side {

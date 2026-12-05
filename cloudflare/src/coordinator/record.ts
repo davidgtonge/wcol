@@ -1,6 +1,7 @@
 /** Job records, their storage keys and limits. No R2 or SQLite calls. */
 import type { ContainerInstance } from "../node/containers.ts";
 import type { ReducerRuntime } from "../node/session.ts";
+import type { HashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2Env, R2OutputBucket } from "../r2.ts";
@@ -149,6 +150,8 @@ export type GraphJobRecord = {
   reducerReason?: string;
   /** Instance type for container reducers. Omitted: the container class's default. */
   reducerInstance?: ContainerInstance;
+  /** Which reducer the planner gave the job's hash reducers (the `reducer` hint). Omitted: none. */
+  hashReducer?: HashReducer;
   /** SHA-256 of the claimed request body. A second body for this job id is rejected. */
   requestFingerprint?: string;
   /** SHA-256 of the graph bytes. Locates the content-addressed R2 objects. */

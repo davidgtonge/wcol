@@ -29,6 +29,7 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 - Every encoded frame fits the payload limit in the worst case (`pwcl::fits_frame`), and every encoding decodes with both v2 and the engine.
 - Every key is canonical bytes (numeric parts, then string parts), at most `Schema::max_key_bytes` long: a longer one fails decoding, so every group fits a frame of its own. String keys match the engine's merge under the same fragmentation, small arenas and spills as numeric keys.
 - Every output partial carries the label `Config::limit` implies, stamped as the engine's reducer stamps it; inputs' labels are ignored, as the engine ignores them.
+- COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the engine's reducer outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the engine stamps it: no limit, offset 0.
 - A ranked query outputs exactly the groups the engine's reducer keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go to the smaller canonical key; nothing is cut when the engine cuts nothing.
 - A spill run read back with a key too long for any group, a record whose check does not match, or a record it ends partway through fails the job with `Error::CorruptRun` before that record is used.
 

@@ -6,6 +6,7 @@ members = [
   "wcol-node-wasm",
   "wcol-coordinator-wasm",
   "wcol-reducer",
+  "wcol-reducer-v2",
 ]
 resolver = "2"
 

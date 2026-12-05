@@ -12,11 +12,33 @@ export const WHOLE_STREAM = 0xffff_ffff;
 
 export const COORDINATOR_SLOT = 0xffff_ffff;
 
-/** Rust `OP_HASH_REDUCER`: a program that reduces one hash partition. */
+/** Rust `OP_HASH_REDUCER` and `OP_HASH_REDUCER_V2`: programs that reduce one hash partition. */
 const OP_HASH_REDUCER = 16;
+const OP_HASH_REDUCER_V2 = 18;
+
+/** Which reducer runs a hash reducer program: the engine's, or reducer v2. */
+export type HashReducer = "engine" | "v2";
+
+export function hashReducerOf(program: Uint8Array): HashReducer | undefined {
+  switch (program[5]) {
+    case OP_HASH_REDUCER:
+      return "engine";
+    case OP_HASH_REDUCER_V2:
+      return "v2";
+    default:
+      return undefined;
+  }
+}
 
 export function isHashReducer(program: Uint8Array): boolean {
-  return program[5] === OP_HASH_REDUCER;
+  return hashReducerOf(program) !== undefined;
+}
+
+/** The reducer a plan's hash reducers run, which the planner picks once per plan; none without them. */
+export function planHashReducer(tasks: readonly { program: Uint8Array }[]): HashReducer | undefined {
+  const reducers = new Set(tasks.map((task) => hashReducerOf(task.program)).filter((kind) => kind !== undefined));
+  if (reducers.size > 1) throw new Error("a plan's hash reducers must all run the same reducer");
+  return reducers.values().next().value;
 }
 
 export type EdgeTransport = "in_process" | "do_rpc_wcs" | "do_fetch_wcs" | "colocated";

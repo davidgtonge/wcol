@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::error::{WcolError, WcolResult};
 use crate::ir::CatalogColumn;
 use crate::ir::Scalar;
 use crate::program::codec::{
@@ -18,7 +19,9 @@ use crate::program::codec::{
     read_var_u32, LogicalWireError,
 };
 use crate::program::ingest::{IngestGroup, IngestGroupChunk};
-use crate::program::stream_program::{encode_catalog, PlanCursor, OP_NODE_FRAGMENT, PLAN_V2};
+use crate::program::stream_program::{
+    encode_catalog, PlanCursor, OP_HASH_REDUCER, OP_HASH_REDUCER_V2, OP_NODE_FRAGMENT, PLAN_V2,
+};
 use crate::program::types::{
     AggExpr, ClaimUnit, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId, Predicate,
     SortKey,
@@ -243,8 +246,18 @@ pub fn resident_node_program(
     ))
 }
 
+/// Which reducer runs a hash reducer program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashReducer {
+    /// The engine's `AggregateOp`, in `GraphHost`.
+    Engine,
+    /// `wcol-reducer-v2`, in the stream pool: partials only.
+    V2,
+}
+
 /// Settings for one hash reducer program.
 pub struct HashReducerSpec<'a> {
+    pub reducer: HashReducer,
     /// Number of scan streams the reducer reads.
     pub producer_count: u32,
     pub catalog: &'a [CatalogColumn],
@@ -263,6 +276,7 @@ pub struct HashReducerSpec<'a> {
 /// Program for one hash reducer.
 pub fn encode_hash_reducer_program(spec: &HashReducerSpec<'_>) -> Vec<u8> {
     let &HashReducerSpec {
+        reducer,
         producer_count,
         catalog,
         group_by,
@@ -278,7 +292,10 @@ pub fn encode_hash_reducer_program(spec: &HashReducerSpec<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(PLAN_V2);
     out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(crate::program::stream_program::OP_HASH_REDUCER);
+    out.push(match reducer {
+        HashReducer::Engine => OP_HASH_REDUCER,
+        HashReducer::V2 => OP_HASH_REDUCER_V2,
+    });
     push_u32(&mut out, producer_count);
     encode_catalog(&mut out, catalog);
     push_u32(&mut out, group_by.len() as u32);
@@ -308,6 +325,67 @@ pub fn encode_hash_reducer_program(spec: &HashReducerSpec<'_>) -> Vec<u8> {
         push_u32(&mut out, partition);
     }
     out
+}
+
+/// A hash reducer program as [`decode_hash_reducer_program`] reads it: [`HashReducerSpec`]'s
+/// settings, owned.
+#[derive(Clone, Debug)]
+pub struct HashReducerProgram {
+    pub producer_count: u32,
+    pub catalog: Vec<CatalogColumn>,
+    pub group_by: Vec<u32>,
+    pub aggregates: Vec<AggExpr>,
+    pub skip: u64,
+    pub fetch: Option<u64>,
+    pub rank: Option<u32>,
+    pub group_budget: u64,
+    /// The spill target and the partition, when spill is on.
+    pub spill: Option<(u64, u32)>,
+}
+
+/// The body of a hash reducer program, after its opcode: the same for both reducers.
+pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashReducerProgram> {
+    let producer_count = cur.u32()?;
+    if producer_count == 0 {
+        return Err(WcolError::from("hash reducer has no scan producers"));
+    }
+    let catalog = cur.catalog()?;
+    let group_by = cur.list(PlanCursor::u32)?;
+    let agg_bytes = cur.u32()? as usize;
+    let mut agg_cur = cur.bytes(agg_bytes)?;
+    let aggregates = read_list(&mut agg_cur, decode_agg)
+        .map_err(|err| WcolError::msg(format!("hash reducer aggregate: {err:?}")))?;
+    if !agg_cur.is_empty() {
+        return Err(WcolError::from("trailing bytes in hash reducer aggregates"));
+    }
+    let skip = cur.u64()?;
+    let fetch = match cur.u8()? {
+        0 => None,
+        _ => Some(cur.u64()?),
+    };
+    let rank = match cur.u32()? {
+        u32::MAX => None,
+        rank => Some(rank),
+    };
+    let group_budget = cur.u64()?;
+    let spill = match cur.u8()? {
+        0 => None,
+        _ => Some((cur.u64()?, cur.u32()?)),
+    };
+    if !cur.exhausted() {
+        return Err(WcolError::from("trailing bytes after hash reducer"));
+    }
+    Ok(HashReducerProgram {
+        producer_count,
+        catalog,
+        group_by,
+        aggregates,
+        skip,
+        fetch,
+        rank,
+        group_budget,
+        spill,
+    })
 }
 
 /// One program per row group for a partial aggregate. The coordinator adds the counts.

@@ -13,7 +13,7 @@ mod put;
 
 pub use codec::{
     decode_run_put_open, decode_run_read_open, encode_run_put_open, encode_run_read_open,
-    RunPutPlan, RunReadPlan, RUN_PART_BYTES, RUN_READ_CHUNK,
+    reducer_spill_session, run_object_key, RunPutPlan, RunReadPlan, RUN_PART_BYTES, RUN_READ_CHUNK,
 };
 use merge::{MergeCursor, MergePhase, RunReader};
 use put::PutPhase;

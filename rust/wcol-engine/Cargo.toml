@@ -12,6 +12,8 @@ rustc-hash = "2.0"
 # Slot-only index for two-key groups (keys stored once). Already in the lockfile.
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Hash reducer programs with `OP_HASH_REDUCER_V2` run on it (`exec::reducer_v2`).
+wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }

@@ -199,3 +199,32 @@ fn a_hash_scan_combines_unless_its_key_is_provably_near_unique() {
     assert!(!scan_combines(&spec(vec![0], distinct(1)), &meta, rows));
     assert!(scan_combines(&spec(vec![], distinct(2)), &meta, rows));
 }
+
+#[test]
+fn a_job_that_asks_for_v2_combines_a_near_unique_key_unless_v2_cannot_reduce_it() {
+    use crate::program::HashReducer::{Engine, V2};
+    let mut meta = catalog(Vec::new());
+    // Column 1 is near-unique.
+    meta.leaf_distinct_upper = vec![Some(40), Some(1_000_000)];
+    let agg = |kind, column| AggExpr {
+        kind,
+        column,
+        offset: 0,
+    };
+    let spec = |aggregates| AggSpec {
+        group_by: vec![1],
+        aggregates,
+    };
+    let rows = 1_000;
+    let sum = spec(vec![
+        agg(AggKind::CountStar, None),
+        agg(AggKind::Sum, Some(0)),
+    ]);
+    assert!(!hash_scan_combines(&sum, &meta, rows, Engine));
+    assert!(hash_scan_combines(&sum, &meta, rows, V2));
+    let distinct = |kind| spec(vec![agg(AggKind::CountStar, None), agg(kind, Some(0))]);
+    let combines = |kind| hash_scan_combines(&distinct(kind), &meta, rows, V2);
+    // v2 reduces COUNT(DISTINCT)'s (group, value) pairs, but not approx distinct's sketches.
+    assert!(combines(AggKind::CountDistinct));
+    assert!(!combines(AggKind::ApproxDistinct));
+}

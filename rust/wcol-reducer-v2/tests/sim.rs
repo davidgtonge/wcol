@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_engine::ops::query::{
-    merge_partial_snapshots, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
-    PartialStat,
+    distinct_counts_snapshot, merge_partial_snapshots, PartialAggSpec, PartialGroup,
+    PartialKeyPart, PartialSnapshot, PartialStat,
 };
 use wcol_engine::stream::partials::{
     partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
@@ -537,6 +537,7 @@ const INTACT: Tamper = |_, _| {};
 const MAX_STEPS: usize = 10_000_000;
 
 struct Host {
+    /// Each stream's bytes. An empty one is a producer that never opened its stream.
     inputs: Vec<Vec<u8>>,
     fed: Vec<usize>,
     ended: Vec<bool>,
@@ -550,6 +551,10 @@ impl Host {
         let n = self.inputs.len();
         let start = self.rng.below(n.max(1));
         for s in (0..n).map(|i| (start + i) % n).filter(|&s| !self.ended[s]) {
+            if self.inputs[s].is_empty() {
+                self.ended[s] = true;
+                return Some(Event::InputAbsent { stream: s });
+            }
             let left = self.inputs[s].len() - self.fed[s];
             if left == 0 {
                 self.ended[s] = true;
@@ -788,6 +793,37 @@ fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
 }
 
 #[test]
+fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
+    // Nearly every key is new, so a table of 8 groups spills about a thousand runs.
+    let mut rng = Rng(5);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 10, 400, 1_000_000))
+        .collect();
+    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let aggs = grouped_aggs();
+    let (expect, _) = oracle(&aggs, &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let spilled = |max_runs| {
+        let mut c = config(grouped_schema(), 2, 8, 64, 4);
+        c.max_runs = max_runs;
+        let (out, stats) = run(Reducer::new(c).unwrap(), bytes.clone(), 1, 100_000, NEVER).unwrap();
+        assert_same(
+            &read_output(&aggs, &out).0,
+            &expect,
+            &format!("runs {max_runs}"),
+        );
+        stats.spilled_bytes
+    };
+    let free = spilled(100_000);
+    let limited = spilled(16);
+    // About 1.3 times. Merging the oldest runs instead writes about 8 times as much.
+    assert!(
+        limited <= 2 * free,
+        "{limited} bytes written with 16 runs, {free} with no limit"
+    );
+}
+
+#[test]
 fn string_keys_match_the_engine_through_spills_and_small_arenas() {
     let mut rng = Rng(77);
     let keys = Keys::Strings;
@@ -930,7 +966,7 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
 fn a_key_longer_than_any_group_fails_the_reducer() {
     let keys = Keys::Strings;
     let schema = keys.schema();
-    let over = schema.max_key_bytes() - schema.key_layout().fixed() + 1;
+    let over = schema.max_key_bytes() - schema.key_fixed() + 1;
     let key = vec![
         PartialKeyPart::Bytes(vec![b'k'; over]),
         PartialKeyPart::Null,
@@ -1224,9 +1260,33 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None), (0, None)])]);
     for inputs in [0, 2] {
-        let r = Reducer::new(config(schema.clone(), inputs, 1, 4, 2)).unwrap();
-        let (out, _) = run(r, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
-        assert_eq!(read_output(&aggs, &out), (empty_row.clone(), 0, 1));
+        // Streams of only an End frame, or producers that never opened theirs.
+        for stream in [end.clone(), Vec::new()] {
+            let r = Reducer::new(config(schema.clone(), inputs, 1, 4, 2)).unwrap();
+            let (out, _) = run(r, vec![stream; inputs], 1, 9, NEVER).unwrap();
+            assert_eq!(read_output(&aggs, &out), (empty_row.clone(), 0, 1));
+        }
+    }
+}
+
+#[test]
+fn a_producer_that_never_opened_its_stream_contributes_nothing() {
+    let mut rng = Rng(31);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 100, 80))
+        .collect();
+    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let aggs = grouped_aggs();
+    let (expect, expect_passed) = oracle(&aggs, &payloads);
+    let [(first, _), (second, _)] = <[_; 2]>::try_from(streams).unwrap();
+    // Resident, and spilled through a small table.
+    for groups in [100_000, 7] {
+        let c = config(grouped_schema(), 4, groups, 16, 2);
+        let inputs = vec![Vec::new(), first.clone(), Vec::new(), second.clone()];
+        let (out, _) = run(Reducer::new(c).unwrap(), inputs, 3, 500, NEVER).unwrap();
+        let (got, passed, _) = read_output(&aggs, &out);
+        assert_same(&got, &expect, &format!("groups {groups}"));
+        assert_eq!(passed, expect_passed);
     }
 }
 
@@ -1335,6 +1395,229 @@ fn an_overflowing_sum_fails_the_reducer() {
     );
 }
 
+// --- COUNT(DISTINCT) ---------------------------------------------------------------------------
+
+/// COUNT(DISTINCT) of the last key part, beside COUNT(*), SUM(int) and MIN(float) as in Q9.
+const DISTINCT_KINDS: [(u8, u32, Agg); 4] = [
+    (pwcl::COUNT_DISTINCT, 9, Agg::Count),
+    (0, u32::MAX, Agg::Count),
+    (2, 1, Agg::SumInt),
+    (4, 2, Agg::MinFloat),
+];
+
+fn distinct_aggs() -> [Agg; 4] {
+    DISTINCT_KINDS.map(|(_, _, agg)| agg)
+}
+
+/// What a COUNT(DISTINCT)'s pairs are keyed by: their group's parts, then the counted value.
+#[derive(Clone, Copy, Debug)]
+enum Pairs {
+    /// No GROUP BY and an integer value: Q4, and Q5 and S2 with their text hashed.
+    Ungrouped,
+    /// [`Keys::Numeric`] groups and an integer value, as Q8 to Q11.
+    Numeric,
+    /// [`Keys::Strings`] groups and a string value: a group's pairs differ only past parts of
+    /// varying length.
+    Strings,
+}
+
+impl Pairs {
+    /// Key parts, float parts and string parts, the value last.
+    fn wire(self) -> (usize, u32, u32) {
+        match self {
+            Pairs::Ungrouped => (1, 0, 0),
+            Pairs::Numeric => (3, 0b010, 0),
+            Pairs::Strings => (4, 0, 0b1101),
+        }
+    }
+
+    fn schema(self) -> Schema {
+        let specs = DISTINCT_KINDS.map(|(kind, column, agg)| AggSpec { kind, column, agg });
+        let (parts, floats, strings) = self.wire();
+        Schema::new(parts, floats, strings, specs.to_vec()).unwrap()
+    }
+
+    /// The keys of the groups the pairs fold into, which a rank's ties are cut by.
+    fn groups(self) -> Option<Keys> {
+        match self {
+            Pairs::Ungrouped => None,
+            Pairs::Numeric => Some(Keys::Numeric),
+            Pairs::Strings => Some(Keys::Strings),
+        }
+    }
+
+    /// Group `a`'s key, as [`Keys::key`] picks it, then value `v`, `None` being NULL.
+    fn key(self, rng: &mut Rng, a: usize, v: Option<usize>) -> Vec<PartialKeyPart> {
+        let mut parts = self.groups().map_or(Vec::new(), |keys| keys.key(rng, a));
+        parts.push(match (self, v) {
+            (_, None) => PartialKeyPart::Null,
+            (Pairs::Strings, Some(v)) => {
+                PartialKeyPart::Bytes(format!("u{v}").repeat(1 + v % 3).into_bytes())
+            }
+            (_, Some(v)) => PartialKeyPart::Int(v as i128 - 50),
+        });
+        parts
+    }
+}
+
+/// A node's partial of `rows` rows, of `groups` groups and `values` values: one row per pair, as
+/// a scan sends them.
+fn distinct_snapshot(
+    rng: &mut Rng,
+    pairs: Pairs,
+    rows: usize,
+    groups: usize,
+    values: usize,
+) -> PartialSnapshot {
+    let mut seen = BTreeMap::new();
+    for _ in 0..rows {
+        let a = rng.below(groups);
+        let value = (rng.below(8) != 0).then(|| rng.below(values));
+        let key = pairs.key(rng, a, value);
+        let count = 1 + rng.below(4) as u64;
+        let v = rng.below(2000) as i64 - 1000;
+        let min = [f64::NAN, -0.0, 0.5, v as f64][rng.below(4)];
+        // A COUNT(DISTINCT) counts the rows whose value is not NULL.
+        let distinct = if value.is_some() { count } else { 0 };
+        let stats = vec![
+            int_stat(distinct, 1),
+            int_stat(count, 1),
+            int_stat(count, v),
+            float_stat(count, min),
+        ];
+        // A node's partial has each key once.
+        seen.entry(key.clone())
+            .or_insert(PartialGroup { key, stats });
+    }
+    let (key_len, key_float_mask, key_string_mask) = pairs.wire();
+    PartialSnapshot {
+        grouped: pairs.groups().is_some(),
+        order_groups_by_count: false,
+        limit: u32::MAX,
+        offset: 0,
+        passed_rows: rng.below(1000) as u64,
+        aggs: DISTINCT_KINDS
+            .iter()
+            .map(|&(kind, column, _)| PartialAggSpec { kind, column })
+            .collect(),
+        groups: seen.into_values().collect(),
+        key_len: key_len as u8,
+        key_float_mask,
+        key_string_mask,
+    }
+}
+
+/// The groups the engine's reducer outputs for these pair partials: it merges them, then folds
+/// each group's pairs. Also how many pairs there are.
+fn distinct_oracle(payloads: &[Vec<u8>]) -> (Summary, u64, usize) {
+    let mut snaps = payloads
+        .iter()
+        .map(|p| partial_snapshot_from_wire(p).unwrap());
+    let first = snaps.next().unwrap();
+    let merged = snaps.fold(first, |acc, s| merge_partial_snapshots(&acc, &s).unwrap());
+    let folded = distinct_counts_snapshot(&merged).unwrap();
+    let mut summary = Summary::new();
+    summarize(&distinct_aggs(), &folded.groups, &mut summary);
+    (summary, folded.passed_rows, merged.groups.len())
+}
+
+#[test]
+fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
+    let unranked = Limit::default();
+    let top = Limit {
+        skip: 3,
+        fetch: Some(10),
+        rank: Some(0),
+    };
+    for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rng = Rng(70 + seed as u64);
+        // Few values and frames from every stream, so each pair is in many inputs and runs,
+        // and many groups tie on their distinct count.
+        let snaps = |rng: &mut Rng| {
+            let snaps = (0..3).map(|_| distinct_snapshot(rng, pairs, 150, 40, 30));
+            stream_of(snaps.collect())
+        };
+        let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
+        let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (all, expect_passed, all_pairs) = distinct_oracle(&payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        let limits = match pairs.groups() {
+            Some(_) => vec![unranked, top],
+            None => vec![unranked],
+        };
+        // (groups, io, fan_in): resident; spilled into one final pass; and into several.
+        for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
+            for (i, &limit) in limits.iter().enumerate() {
+                let mut c = config(pairs.schema(), 3, groups, io, fan_in);
+                c.limit = limit;
+                let r = Reducer::new(c).unwrap();
+                let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
+                let (got, passed, _) = read_output(&distinct_aggs(), &out);
+                let case = format!("{pairs:?}, {limit:?}, {groups} groups, fan_in {fan_in}");
+                let expect = match pairs.groups() {
+                    Some(keys) => ranked(keys, &all, limit),
+                    None => all.clone(),
+                };
+                assert_same(&got, &expect, &case);
+                assert_eq!(passed, expect_passed, "{case}");
+                assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
+                // Stamped as the engine stamps folded counts: no limit, no offset.
+                let label = (u32::MAX, 0, limit.rank.is_some());
+                assert!(output_labels(&out).iter().all(|&l| l == label), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_count_distinct_over_no_rows_outputs_what_the_engine_does() {
+    let mut end = vec![0; HEADER_BYTES];
+    encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
+    let empty_row = Summary::from([(vec![], vec![(0, None); 4])]);
+    for pairs in [Pairs::Ungrouped, Pairs::Numeric] {
+        let expect = match pairs.groups() {
+            Some(_) => Summary::new(),
+            None => empty_row.clone(),
+        };
+        for inputs in [0, 2] {
+            let r = Reducer::new(config(pairs.schema(), inputs, 1, 4, 2)).unwrap();
+            let (out, _) = run(r, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
+            assert_eq!(read_output(&distinct_aggs(), &out), (expect.clone(), 0, 1));
+        }
+    }
+}
+
+#[test]
+fn a_count_distinct_schema_needs_its_value_and_one_column() {
+    let spec = |kind, column| AggSpec {
+        kind,
+        column,
+        agg: Agg::Count,
+    };
+    let distinct = pwcl::COUNT_DISTINCT;
+    assert!(Schema::new(0, 0, 0, vec![spec(distinct, 4)]).is_err());
+    assert!(Schema::new(2, 0, 0, vec![spec(distinct, 4), spec(distinct, 5)]).is_err());
+    let s = Schema::new(2, 0b10, 0, vec![spec(distinct, 4), spec(distinct, 4)]).unwrap();
+    assert!(s.pairs() && s.grouped());
+    let out = s.output();
+    assert!(!out.pairs() && out.grouped());
+    assert_eq!(
+        out.specs(),
+        [spec(1, 4), spec(1, 4)],
+        "COUNT(DISTINCT)s output as COUNTs"
+    );
+    assert_eq!(
+        (s.max_key_bytes(), out.max_key_bytes()),
+        (24, 12),
+        "the group's mask and word, then the value's"
+    );
+    let ungrouped = Schema::new(1, 0, 0b1, vec![spec(distinct, 4)]).unwrap();
+    assert!(ungrouped.pairs() && !ungrouped.grouped() && !ungrouped.output().grouped());
+}
+
 fn assert_same(got: &Summary, expect: &Summary, case: &str) {
     let missing: Vec<_> = expect
         .keys()
@@ -1362,18 +1645,20 @@ fn assert_same(got: &Summary, expect: &Summary, case: &str) {
 
 #[test]
 fn bytes_for_is_what_new_allocates() {
-    for keys in [Keys::Numeric, Keys::Strings] {
+    let schemas = [Keys::Numeric.schema(), Keys::Strings.schema()];
+    let pairs = [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings].map(Pairs::schema);
+    for schema in schemas.into_iter().chain(pairs) {
         let cases = [
             (0, 1, 1, 2, None),
             (3, 100, 64, 8, None),
             (8, 5_000, 7, 3, Some(50)),
         ];
         for (inputs, groups, io, fan_in, fetch) in cases {
-            let mut c = config(keys.schema(), inputs, groups, io, fan_in);
+            let mut c = config(schema.clone(), inputs, groups, io, fan_in);
             c.limit = Limit {
                 skip: 9,
                 fetch,
-                rank: Some(0),
+                rank: schema.grouped().then_some(0),
             };
             let expect = Reducer::bytes_for(&c).unwrap();
             let before = live_bytes();

@@ -230,7 +230,7 @@ pub fn plan_job(
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig::for_coordinator(workers.max(1));
-            apply_planner_hints(&mut config, job_body);
+            apply_planner_hints(&mut config, job_body)?;
             if let Some(reducers) = hash_reducers {
                 config.hash_aggregate.reducers = Some(reducers);
             }
@@ -295,7 +295,7 @@ fn job_config(
     job_body: &str,
 ) -> Result<PhysicalPlannerConfig, String> {
     let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, job_body);
+    apply_planner_hints(&mut config, job_body)?;
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
             return Err("min_bytes_per_node must be at least 1".into());
@@ -647,10 +647,22 @@ pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) {
+fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return;
+        return Ok(());
     };
+    // Unlike the sizes below, a reducer the job names must not quietly become another.
+    if let Some(reducer) = value.get("reducer") {
+        config.hash_aggregate.reducer = match reducer.as_str() {
+            Some("engine") => crate::program::HashReducer::Engine,
+            Some("v2") => crate::program::HashReducer::V2,
+            _ => {
+                return Err(format!(
+                    "reducer must be \"engine\" or \"v2\", not {reducer}"
+                ))
+            }
+        };
+    }
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -682,6 +694,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) {
             config.hash_aggregate.reducers = Some(reducers as u32);
         }
     }
+    Ok(())
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
@@ -731,10 +744,14 @@ fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
 mod tests {
     use super::*;
 
-    fn spill_after(body: &str) -> bool {
+    fn hinted(body: &str) -> Result<crate::plan::physical_plan::HashAggregateConfig, String> {
         let mut config = PhysicalPlannerConfig::default();
-        apply_planner_hints(&mut config, body);
-        config.hash_aggregate.group_spill_enabled
+        apply_planner_hints(&mut config, body)?;
+        Ok(config.hash_aggregate)
+    }
+
+    fn spill_after(body: &str) -> bool {
+        hinted(body).unwrap().group_spill_enabled
     }
 
     #[test]
@@ -742,5 +759,16 @@ mod tests {
         assert!(spill_after(r#"{"sql":"SELECT 1"}"#));
         assert!(spill_after(r#"{"groupSpill":true}"#));
         assert!(!spill_after(r#"{"groupSpill":false}"#));
+    }
+
+    #[test]
+    fn the_reducer_is_the_engines_unless_a_job_names_v2() {
+        use crate::program::HashReducer;
+        let reducer = |body| hinted(body).map(|config| config.reducer);
+        assert_eq!(reducer(r#"{"sql":"SELECT 1"}"#), Ok(HashReducer::Engine));
+        assert_eq!(reducer(r#"{"reducer":"engine"}"#), Ok(HashReducer::Engine));
+        assert_eq!(reducer(r#"{"reducer":"v2"}"#), Ok(HashReducer::V2));
+        assert!(reducer(r#"{"reducer":"V2"}"#).is_err());
+        assert!(reducer(r#"{"reducer":2}"#).is_err());
     }
 }

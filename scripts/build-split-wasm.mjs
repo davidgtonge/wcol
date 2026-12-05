@@ -82,10 +82,14 @@ if (which === "node") {
   // partial columns, reducers merging partial states), then from 1,160,000 for the
   // partitioned Parquet sink (`partitionBy`), then from 1,190,000 for dlmalloc's in-place
   // realloc (about 96 KB), which keeps a growing buffer from holding two copies at once.
-  const budget = 1_250_000;
   // Resident K-means load/round exports add a small amount of node runtime code; raised
   // from 416,000 with the combiner and from 432,000 with the partitioned sink.
-  const gzipBudget = 448_000;
+  //
+  // Every ceiling was then raised by 110,000 / 47,000 for reducer v2 and its stream pool
+  // driver (`exec/reducer_v2`), which runs `OP_HASH_REDUCER_V2` programs: about 118,000 /
+  // 43,000 (measured 1,332,292 / 483,466).
+  const budget = 1_360_000;
+  const gzipBudget = 495_000;
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

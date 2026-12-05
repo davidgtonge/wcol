@@ -492,6 +492,25 @@ pub(crate) fn distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, Str
     Ok(column)
 }
 
+/// Whether a scan keys `distinct`, the column its `COUNT(DISTINCT)`s count, by 64-bit hashes of
+/// its values rather than the strings: a text column with no GROUP BY and nothing but
+/// `COUNT(DISTINCT)`s. Only how many values there are is needed, and the value is folded away.
+/// A reducer of those partials must type the value as an integer.
+pub(crate) fn hashes_text_distinct(
+    group_by: &[u32],
+    aggregates: &[AggExpr],
+    distinct: Option<u32>,
+    catalog: &[CatalogColumn],
+) -> bool {
+    group_by.is_empty()
+        && aggregates
+            .iter()
+            .all(|agg| agg.kind == AggKind::CountDistinct)
+        && distinct
+            .and_then(|column| catalog.get(column as usize))
+            .is_some_and(|column| column.kind == ColumnKind::Text)
+}
+
 /// Reject an aggregate the batch kernels cannot run. Row projection is a planner concern.
 pub fn validate_aggregate(
     group_by: &[u32],
@@ -599,7 +618,7 @@ pub const KIND_APPROX_DISTINCT: u8 = 6;
 /// `COUNT(DISTINCT col)`: in a partial, a count of non-null rows per (groups.., col) key.
 pub const KIND_COUNT_DISTINCT: u8 = 7;
 
-fn kind_tag(kind: AggKind) -> u8 {
+pub(crate) fn kind_tag(kind: AggKind) -> u8 {
     match kind {
         AggKind::CountStar => KIND_COUNT_STAR,
         AggKind::Count => KIND_COUNT,

@@ -92,15 +92,19 @@ export type RunRangeRead = (key: string, offset: number, length: number) => Prom
 
 /**
  * Reads each run's next chunk while the merge works through the current one. The merge
- * reads a run front to back in equal chunks, one request at a time, so on Cloudflare it
- * spent almost all its time waiting on R2 (about 70 sequential reads of 60-150 ms each per
- * reducer). After serving `(key, offset, length)` this starts `(key, offset + length)`.
- * At most one chunk per run is ahead, so the extra memory is the merge's read budget.
- * A request that does not match the chunk ahead (the chunk size changes as runs finish)
- * reads directly, and a failed read-ahead is retried as a direct read.
+ * reads a run front to back, one request at a time, so on Cloudflare it spent almost all its
+ * time waiting on R2 (about 70 sequential reads of 60-150 ms each per reducer). After
+ * serving `(key, offset, length)` this starts the chunk from `offset + length`, as long as
+ * the longest request that run has made. A request that lies inside the chunk ahead is served
+ * from it: the engine's merge asks for equal chunks, which match it exactly, and reducer v2
+ * asks for a block less the partial record it kept, which is a prefix of it. At most one
+ * chunk per run is ahead, so the extra memory is the merge's read budget. A request outside
+ * the chunk ahead (the engine's chunk size grows as runs finish) reads directly, and a failed
+ * read-ahead is retried as a direct read.
  */
 export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
-  const ahead = new Map<string, { offset: number; length: number; bytes: Promise<Uint8Array> }>();
+  type Ahead = { offset: number; length: number; longest: number; bytes: Promise<Uint8Array> };
+  const ahead = new Map<string, Ahead>();
   return {
     async read(
       key: string,
@@ -113,21 +117,23 @@ export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
       // Held by the read-ahead from landing until it leaves the map, used or not.
       void next?.bytes.then((bytes) => hostBytes?.add("spillPrefetch", -bytes.byteLength), () => undefined);
       let bytes: Uint8Array | undefined;
-      if (next && next.offset === offset && next.length === length) {
-        bytes = await next.bytes.catch(() => undefined);
+      if (next && next.offset <= offset && offset + length <= next.offset + next.length) {
+        const from = offset - next.offset;
+        bytes = (await next.bytes.catch(() => undefined))?.subarray(from, from + length);
       }
       const prefetched = bytes !== undefined;
       bytes ??= await read(key, offset, length);
+      const longest = Math.max(length, next?.longest ?? 0);
       const after = offset + length;
-      const nextLength = Math.min(length, byteLength - after);
+      const nextLength = Math.min(longest, byteLength - after);
       if (nextLength > 0) {
         const pending = read(key, after, nextLength).then((bytes) => {
           hostBytes?.add("spillPrefetch", bytes.byteLength);
           return bytes;
         });
-        // Awaited by the next request for this run, if one matches; never unhandled.
+        // Awaited by the next request for this run, if it lies inside; never unhandled.
         pending.catch(() => undefined);
-        ahead.set(key, { offset: after, length: nextLength, bytes: pending });
+        ahead.set(key, { offset: after, length: nextLength, longest, bytes: pending });
       }
       return { bytes, prefetched };
     },

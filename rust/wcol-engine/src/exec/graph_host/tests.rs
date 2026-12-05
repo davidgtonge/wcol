@@ -110,7 +110,7 @@ fn fragmented_frame_completes_across_arbitrary_chunks() {
 fn hash_reducer(producers: u32) -> GraphHost {
     use crate::ir::{CatalogColumn, ColumnKind};
     use crate::program::types::{AggExpr, AggKind};
-    use crate::program::{encode_hash_reducer_program, HashReducerSpec};
+    use crate::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Text,
@@ -120,6 +120,7 @@ fn hash_reducer(producers: u32) -> GraphHost {
         max_rep: 0,
     }];
     let program = encode_hash_reducer_program(&HashReducerSpec {
+        reducer: HashReducer::Engine,
         producer_count: producers,
         catalog: &catalog,
         group_by: &[],
@@ -213,7 +214,7 @@ fn pump(host: &mut GraphHost) {
 fn grouped_text_reducer(producers: u32) -> GraphHost {
     use crate::ir::{CatalogColumn, ColumnKind};
     use crate::program::types::{AggExpr, AggKind};
-    use crate::program::{encode_hash_reducer_program, HashReducerSpec};
+    use crate::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Text,
@@ -223,6 +224,7 @@ fn grouped_text_reducer(producers: u32) -> GraphHost {
         max_rep: 0,
     }];
     let program = encode_hash_reducer_program(&HashReducerSpec {
+        reducer: HashReducer::Engine,
         producer_count: producers,
         catalog: &catalog,
         group_by: &[0],

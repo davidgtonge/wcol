@@ -5,7 +5,11 @@
 //! cargo build --release --example wasm_mem --target wasm32-wasip1
 //! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm [scale] [shape]
 //! wasmtime -W max-memory-size=134217728 target/wasm32-wasip1/release/examples/wasm_mem.wasm oom
+//! wasmtime target/wasm32-wasip1/release/examples/wasm_mem.wasm distinct
 //! ```
+//!
+//! `distinct` checks only what `new` takes for COUNT(DISTINCT) schemas: v2 encodes groups, not
+//! (group, value) pairs, so it cannot build their inputs; `examples/bench.rs` times those.
 //!
 //! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one
 //! shape per instance gives that shape's own high-water mark. Inputs are encoded by v2 itself, so nothing from the engine (which installs its own Wasm
@@ -94,7 +98,8 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
 
 /// One input stream of Partial frames, encoded by v2, then End.
 fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
-    let (rw, layout) = (schema.row_words(), schema.key_layout());
+    let layout = schema.key_layout().expect("a group schema");
+    let rw = schema.row_words();
     let mut cells = vec![0; pwcl::cell_columns(schema) * pwcl::max_frame_rows(schema)];
     let mut frame = vec![0; MAX_FRAME];
     let mut out = Vec::new();
@@ -204,8 +209,10 @@ fn measure_shapes(scale: usize, only: &str) {
 
         let config = host::config(schema.clone(), INPUTS, groups);
         let expect = Reducer::bytes_for(&config).expect("a config that fits");
+        // Cloned first: the reducer keeps its config, whose heap `bytes_for` does not count.
+        let owned = config.clone();
         let (heap, mem) = (host::live(), memory());
-        let r = Reducer::new(config.clone()).expect("memory for the reducer");
+        let r = Reducer::new(owned).expect("memory for the reducer");
         let (new_heap, new_mem) = (host::live() - heap, memory() - mem);
         assert_eq!(new_heap, expect, "{}: new allocates bytes_for", shape.name);
         drop(r);
@@ -228,6 +235,52 @@ fn measure_shapes(scale: usize, only: &str) {
             mib(out.len()),
             mib(stats.spilled),
         );
+    }
+}
+
+/// For ClickBench's COUNT(DISTINCT) shapes, what `new` takes against `bytes_for`.
+fn distinct_schemas() {
+    let distinct = AggSpec {
+        kind: pwcl::COUNT_DISTINCT,
+        column: 0,
+        agg: Agg::Count,
+    };
+    let q9 = vec![
+        distinct,
+        AggSpec {
+            kind: 2,
+            column: 1,
+            agg: Agg::SumInt,
+        },
+        AggSpec {
+            kind: 0,
+            column: u32::MAX,
+            agg: Agg::Count,
+        },
+        AggSpec {
+            kind: 3,
+            column: 2,
+            agg: Agg::SumInt,
+        },
+    ];
+    // (name, key parts with the value last, string mask, aggregates)
+    let shapes = [
+        ("Q4: global", 1, 0, vec![distinct]),
+        ("Q8: one int group", 2, 0, vec![distinct]),
+        ("Q9: Q8 and 3 aggregates", 2, 0, q9),
+        ("Q13: string group", 2, 0b01, vec![distinct]),
+    ];
+    println!("{:<24} {:>9} {:>9}", "shape", "bytes_for", "new heap");
+    for (name, parts, strings, specs) in shapes {
+        let schema = Schema::new(parts, 0, strings, specs).expect("a valid schema");
+        let config = host::config(schema, INPUTS, 100_000);
+        let expect = Reducer::bytes_for(&config).expect("a config that fits");
+        let heap = host::live();
+        let r = Reducer::new(config).expect("memory for the reducer");
+        let new_heap = host::live() - heap;
+        assert_eq!(new_heap, expect, "{name}: new allocates bytes_for");
+        drop(r);
+        println!("{name:<24} {:>8.1}M {:>8.1}M", mib(expect), mib(new_heap));
     }
 }
 
@@ -264,6 +317,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("oom") => out_of_memory(),
+        Some("distinct") => distinct_schemas(),
         scale => {
             let scale = scale.map_or(1, |s| s.parse().expect("scale"));
             measure_shapes(scale, args.get(2).map_or("", String::as_str));

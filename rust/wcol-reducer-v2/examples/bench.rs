@@ -4,6 +4,8 @@
 //!
 //! Ranked shapes (`ORDER BY count DESC LIMIT n`) also time v2 without the cut, and compare the
 //! two reducers modulo the groups tied at the cutoff, which each breaks by its own key order.
+//! COUNT(DISTINCT) shapes send (group, value) pairs, as the scans' combiners do, and compare
+//! the groups both reducers fold them into.
 //!
 //! In-memory shapes run the hash reducer with spill off. Spilling shapes give it v2's memory
 //! (its spill target is v2's `bytes_for`, its ceiling twice that), and both keep spill runs in
@@ -29,7 +31,7 @@ use wcol_engine::ops::query::{
     PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
 };
 use wcol_engine::program::types::{AggExpr, AggKind};
-use wcol_engine::program::{encode_hash_reducer_program, HashReducerSpec};
+use wcol_engine::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
 use wcol_engine::spill::{SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ};
 use wcol_engine::stream::partials::{
     partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
@@ -85,11 +87,16 @@ struct Shape {
     resident: f64,
     /// The reducer spec's LIMIT; a rank names the COUNT, aggregate 0.
     limit: Limit,
+    /// `Some(n)`: aggregate 0 is a COUNT(DISTINCT), and each row is a (group, value) pair, the
+    /// `k`th being group `k / n` (no group for `Key::None`) with value `k`: `n` values a group.
+    count_distinct: Option<usize>,
 }
 
 /// The GROUP BY key.
 #[derive(Clone, Copy)]
 enum Key {
+    /// No GROUP BY.
+    None,
     Int,
     IntFloat,
     /// A URL-like string of about 30 bytes, then an integer.
@@ -100,6 +107,7 @@ impl Key {
     /// Its parts, float mask and string mask.
     fn masks(self) -> (u8, u32, u32) {
         match self {
+            Key::None => (0, 0, 0),
             Key::Int => (1, 0, 0),
             Key::IntFloat => (2, 0b10, 0),
             Key::StringInt => (2, 0, 0b01),
@@ -109,6 +117,7 @@ impl Key {
     fn parts(self, k: usize) -> Vec<PartialKeyPart> {
         let int = PartialKeyPart::Int(k as i128);
         match self {
+            Key::None => vec![],
             Key::Int => vec![int],
             Key::IntFloat => vec![
                 int,
@@ -123,6 +132,23 @@ impl Key {
 }
 
 const INT_FLAGS: u8 = 1 | 4;
+
+/// A row's key: its group's parts, then for a COUNT(DISTINCT) the counted value.
+fn row_key(shape: &Shape, k: usize) -> Vec<PartialKeyPart> {
+    match shape.count_distinct {
+        None => shape.key.parts(k),
+        Some(n) => {
+            let mut key = shape.key.parts(k / n);
+            key.push(PartialKeyPart::Int(k as i128));
+            key
+        }
+    }
+}
+
+/// Key parts, the counted value included.
+fn key_parts(shape: &Shape) -> u8 {
+    shape.key.masks().0 + u8::from(shape.count_distinct.is_some())
+}
 
 fn stat(agg: Agg, count: u64, v: i64) -> PartialStat {
     let int = matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
@@ -152,7 +178,7 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
         let mut groups = BTreeMap::new();
         for _ in 0..shape.groups_per_frame {
             let k = rng.below(shape.distinct);
-            let key = shape.key.parts(k);
+            let key = row_key(shape, k);
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let stats = shape
                 .aggs
@@ -163,7 +189,7 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
         }
         rows += groups.len();
         let snap = PartialSnapshot {
-            grouped: true,
+            grouped: shape.key.masks().0 > 0,
             order_groups_by_count: false,
             limit: u32::MAX,
             offset: 0,
@@ -174,7 +200,7 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
                 .map(|&(kind, column, _)| PartialAggSpec { kind, column })
                 .collect(),
             groups: groups.into_values().collect(),
-            key_len: shape.key.masks().0,
+            key_len: key_parts(shape),
             key_float_mask: shape.key.masks().1,
             key_string_mask: shape.key.masks().2,
         };
@@ -221,6 +247,7 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
         }
     }
     let keys = match shape.key {
+        Key::None => vec![],
         Key::Int => vec![column("k0".into(), INT64)],
         Key::IntFloat => vec![column("k0".into(), INT64), column("k1".into(), DOUBLE)],
         Key::StringInt => vec![
@@ -243,13 +270,15 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
                 2 => AggKind::Sum,
                 3 => AggKind::Avg,
                 4 => AggKind::Min,
-                _ => AggKind::Max,
+                5 => AggKind::Max,
+                _ => AggKind::CountDistinct,
             },
             column: (c != u32::MAX).then_some(c),
             offset: 0,
         })
         .collect();
     encode_hash_reducer_program(&HashReducerSpec {
+        reducer: HashReducer::Engine,
         producer_count: shape.inputs as u32,
         catalog: &catalog,
         group_by: &group_by,
@@ -444,6 +473,14 @@ fn shapes(scale: usize) -> Vec<Shape> {
         aggs: narrow.clone(),
         resident,
         limit: Limit::default(),
+        count_distinct: None,
+    };
+    // 100,000 pairs (times `scale`), `per_group` values a group.
+    let distinct = |name, key, per_group, resident| Shape {
+        key,
+        aggs: vec![(7, 0, Agg::Count)],
+        count_distinct: Some(per_group),
+        ..base(name, 100_000, resident)
     };
     let top = |skip, fetch| Limit {
         skip,
@@ -492,6 +529,30 @@ fn shapes(scale: usize) -> Vec<Shape> {
             limit: top(0, 10),
             ..base("", 100_000, 0.25)
         },
+        distinct("distinct: global (Q4)", Key::None, 1, 1.0),
+        distinct("distinct: global, 25% res.", Key::None, 1, 0.25),
+        distinct("distinct: 1k groups (Q8)", Key::Int, 100, 1.0),
+        distinct("distinct: 1k groups, 25%", Key::Int, 100, 0.25),
+        Shape {
+            name: "distinct + 3 aggs (Q9), 25%",
+            aggs: vec![
+                (7, 0, Agg::Count),
+                (2, 1, Agg::SumInt),
+                (0, u32::MAX, Agg::Count),
+                (3, 2, Agg::SumInt),
+            ],
+            ..distinct("", Key::Int, 100, 0.25)
+        },
+        Shape {
+            name: "distinct: top 10 (Q13)",
+            limit: top(0, 10),
+            ..distinct("", Key::StringInt, 10, 1.0)
+        },
+        Shape {
+            name: "distinct: top 10, 25% (Q13)",
+            limit: top(0, 10),
+            ..distinct("", Key::StringInt, 10, 0.25)
+        },
     ]
 }
 
@@ -531,8 +592,8 @@ fn main() {
             .iter()
             .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
             .collect();
-        let (parts, floats, strings) = shape.key.masks();
-        let schema = Schema::new(parts.into(), floats, strings, specs).unwrap();
+        let (_, floats, strings) = shape.key.masks();
+        let schema = Schema::new(key_parts(&shape).into(), floats, strings, specs).unwrap();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
         let config = wcol_reducer_v2::Config {

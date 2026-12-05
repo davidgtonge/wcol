@@ -12,7 +12,7 @@ pub use profile::{
     clear_spill_boundaries, last_resident_group_bytes, last_resident_groups,
     last_spill_groups_flushed, last_spill_peak_interner_bytes, last_spill_peak_live_bytes,
     last_spill_runs, note_spill_merge_scan_begin, note_spill_merge_step, note_spill_serialize,
-    phase_timers, reset_phase_timers, spill_boundary_wire, SpillBoundary,
+    phase_timers, publish_reducer_v2_spill, reset_phase_timers, spill_boundary_wire, SpillBoundary,
 };
 use profile::{
     note_spill_boundary, phase, phase_on, publish_spill_stats, reset_flush_probe,
@@ -37,10 +37,11 @@ use std::sync::Arc;
 use super::float_key::{canonical_f64, float_key, key_to_f64, nan_key};
 use super::hll::Hll;
 use super::{
-    count_stat, distinct_column, empty_stat, exact_f64, reject_unsupported_predicates, shell,
-    stat_to_partial, validate_aggregate, AggRef, CatalogColumn, Partial, PartialAggSpec,
-    PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat, Stat, KIND_APPROX_DISTINCT,
-    KIND_COUNT, KIND_COUNT_DISTINCT, KIND_COUNT_STAR, KIND_MAX, KIND_MIN,
+    count_stat, distinct_column, empty_stat, exact_f64, hashes_text_distinct,
+    reject_unsupported_predicates, shell, stat_to_partial, validate_aggregate, AggRef,
+    CatalogColumn, Partial, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
+    PartialStat, Stat, KIND_APPROX_DISTINCT, KIND_COUNT, KIND_COUNT_DISTINCT, KIND_COUNT_STAR,
+    KIND_MAX, KIND_MIN,
 };
 use crate::ir::{AggExpr, ColumnKind, Predicate};
 use crate::spill::{encode_canonical_key, encode_partial_group_payload, SpillProgress};
@@ -368,9 +369,8 @@ impl BatchQuery {
         // key, and `finalize_groups` folds it away after partials are merged. The partial
         // header stays ungrouped when that hidden key is the only one.
         let mut keys = group_by.to_vec();
-        if let Some(column) = distinct_column(aggregates)? {
-            keys.push(column);
-        }
+        let distinct = distinct_column(aggregates)?;
+        keys.extend(distinct);
         if keys.len() > MAX_KEYS {
             return Err(format!(
                 "GROUP BY plus COUNT(DISTINCT) uses more than {MAX_KEYS} key columns"
@@ -387,16 +387,7 @@ impl BatchQuery {
                 }
             }
         }
-        // Only the count of distinct values is needed, and the hash key is folded away with the
-        // rest of the distinct key. So a global text distinct stores 64-bit hashes, not strings.
-        let text_distinct = group_by.is_empty()
-            && !keys.is_empty()
-            && aggregates
-                .iter()
-                .all(|agg| agg.kind == crate::ir::AggKind::CountDistinct)
-            && catalog
-                .get(keys[0] as usize)
-                .is_some_and(|column| column.kind == ColumnKind::Text);
+        let text_distinct = hashes_text_distinct(group_by, aggregates, distinct, catalog);
         if text_distinct {
             group_key_text = 0;
         }

@@ -171,6 +171,7 @@ mod spill;
 mod tests;
 mod wcs_input;
 
+pub(crate) use hash::shared_spill_budget;
 use hash::*;
 
 impl GraphHost {

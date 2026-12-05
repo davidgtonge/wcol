@@ -18,6 +18,17 @@ pub fn run_read_chunk(open_runs: usize, budget: u64) -> u32 {
 /// equal sizes for all of them; the smallest legal part keeps the least run in Wasm memory.
 pub const RUN_PART_BYTES: usize = 5 * 1024 * 1024;
 
+/// The spill session of the hash reducer for `partition`: its runs' keys are its own.
+pub fn reducer_spill_session(partition: u32) -> u64 {
+    u64::from(partition) + 1
+}
+
+/// A run's object key: under `wcol-spill/`, which the host sweeps when the task ends, and
+/// within its reducer's [`reducer_spill_session`].
+pub fn run_object_key(session: u64, run: u64) -> String {
+    format!("wcol-spill/{session:016x}/run-{run:06}.bin")
+}
+
 /// One part of a run upload. A run that fits in one part is a single put; a longer one is a
 /// multipart upload the host opens at part 1 and completes at the last part.
 #[derive(Clone, Debug)]

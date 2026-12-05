@@ -11,7 +11,7 @@ pub fn aggregates(aggregates: &[physical_plan::AggExpr]) -> Result<Vec<AggExpr>,
     aggregates.iter().map(aggregate).collect()
 }
 
-pub fn aggregate(agg: &physical_plan::AggExpr) -> Result<AggExpr, String> {
+fn aggregate(agg: &physical_plan::AggExpr) -> Result<AggExpr, String> {
     let kind = match agg.kind {
         physical_plan::AggKind::CountStar => ir::AggKind::CountStar,
         physical_plan::AggKind::Count => ir::AggKind::Count,

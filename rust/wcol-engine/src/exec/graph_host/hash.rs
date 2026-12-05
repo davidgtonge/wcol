@@ -72,7 +72,7 @@ pub(super) fn fanout_plan_of(
 /// The runtime can place several Durable Objects in one isolate; the planned budget assumes
 /// the isolate is the reducer's own. Only the flush target shrinks: the hard ceiling stays,
 /// so a grouping that fits alone is never rejected for sharing.
-pub(super) fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
+pub(crate) fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
     planned / u64::from(budget_share.max(1))
 }
 
@@ -84,41 +84,17 @@ impl GraphHost {
         budget_share: u32,
     ) -> WcolResult<Self> {
         crate::exec::dict_traffic::reset();
-        let producer_count = cur.u32()?;
-        if producer_count == 0 {
-            return Err(WcolError::from("hash reducer has no scan producers"));
-        }
-        let catalog = cur.catalog()?;
-        let group_by = cur.list(PlanCursor::u32)?;
-        let agg_bytes = cur.u32()? as usize;
-        let mut agg_cur = cur.bytes(agg_bytes)?;
-        let aggregates =
-            crate::program::codec::read_list(&mut agg_cur, crate::program::codec::decode_agg)
-                .map_err(|err| WcolError::msg(format!("hash reducer aggregate: {err:?}")))?;
-        if !agg_cur.is_empty() {
-            return Err(WcolError::from("trailing bytes in hash reducer aggregates"));
-        }
-        let skip = cur.u64()?;
-        let fetch = match cur.u8()? {
-            0 => None,
-            _ => Some(cur.u64()?),
-        };
-        let rank_raw = cur.u32()?;
-        let rank = if rank_raw == u32::MAX {
-            None
-        } else {
-            Some(rank_raw)
-        };
-        let group_budget = cur.u64()?;
-        let group_spill = cur.u8()? != 0;
-        let (spill_combined, partition) = if group_spill {
-            (cur.u64()?, cur.u32()?)
-        } else {
-            (0, 0)
-        };
-        if !cur.exhausted() {
-            return Err(WcolError::from("trailing bytes after hash reducer"));
-        }
+        let crate::program::HashReducerProgram {
+            producer_count,
+            catalog,
+            group_by,
+            aggregates,
+            skip,
+            fetch,
+            rank,
+            group_budget,
+            spill,
+        } = crate::program::decode_hash_reducer_program(cur)?;
         let limit = fetch.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let offset = u32::try_from(skip).unwrap_or(u32::MAX);
         let ir = crate::program::to_ir::aggregates(&aggregates).map_err(WcolError::msg)?;
@@ -149,7 +125,7 @@ impl GraphHost {
             aggregate.set_group_budget(group_budget);
         }
         let graph = LinearColocatedGraph::from_plan_parts(None, vec![], vec![], false);
-        if group_spill {
+        if let Some((spill_combined, partition)) = spill {
             let combined = shared_spill_budget(spill_combined, budget_share).max(64 * 1024);
             // A small encode reserve, so the flush starts near the target.
             // The hard ceiling is `group_budget`, above this target.
@@ -162,7 +138,7 @@ impl GraphHost {
                 scratch_reserve_bytes: scratch,
                 ..crate::spill::SpillConfig::default()
             };
-            let session = u64::from(partition) + 1;
+            let session = crate::spill::reducer_spill_session(partition);
             let bridge = Rc::new(RefCell::new(HostSpillBridge::new(session)));
             let store: Box<dyn crate::spill::SpillStore> =
                 Box::new(HostR2SortedRunStore::new(bridge.clone()));

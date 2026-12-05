@@ -58,6 +58,9 @@ pub struct HashAggregateConfig {
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
     /// default so a skewed reducer degrades to runs rather than failing the job.
     pub group_spill_enabled: bool,
+    /// The reducer to run where it can: `V2` runs reducer v2 when a plan's reducers can
+    /// ([`crate::plan::execution_graph::hash_reducer_for`]), the engine's reducer otherwise.
+    pub reducer: crate::program::HashReducer,
 }
 
 impl Default for PhysicalPlannerConfig {
@@ -94,6 +97,7 @@ impl Default for HashAggregateConfig {
             shuffle_buffer_bytes: 1024 * 1024,
             reducers: None,
             group_spill_enabled: true,
+            reducer: crate::program::HashReducer::Engine,
         }
     }
 }
@@ -253,6 +257,26 @@ pub fn estimated_distinct_groups(
         }
     }
     groups.min(source_rows)
+}
+
+/// Whether a hash scan combines. A job that asks for reducer v2 combines whenever v2 could
+/// reduce the aggregate, near-unique key or not: v2 reads only partials, so a scan that sent
+/// rows would leave its reducers to the engine. A combiner's table is bounded, so this costs
+/// scan CPU, not memory. Whether v2 runs is still decided once the reducers' programs exist
+/// ([`crate::plan::execution_graph::hash_reducer_for`]).
+pub(super) fn hash_scan_combines(
+    agg: &AggSpec,
+    metadata: &ParquetMetadataCatalog,
+    source_rows: u64,
+    reducer: crate::program::HashReducer,
+) -> bool {
+    let v2_reduces = || {
+        agg.aggregates
+            .iter()
+            .all(|a| a.kind != AggKind::ApproxDistinct)
+    };
+    (reducer == crate::program::HashReducer::V2 && v2_reduces())
+        || scan_combines(agg, metadata, source_rows)
 }
 
 /// A hash scan keeps its partial aggregate (a combiner) and sends partial states instead of

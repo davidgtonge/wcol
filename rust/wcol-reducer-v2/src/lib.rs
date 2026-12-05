@@ -13,7 +13,8 @@
 //!   Nothing else tracks input progress. The frame is decoded a slice of rows at a time into
 //!   `ws.key_offsets`/`ws.keys`/`ws.rows`; which slice is held there is a cache, re-derivable
 //!   from the frame.
-//! - `table`: resident groups. `runs`: committed spill runs, oldest first.
+//! - `table`: resident groups. `runs`: committed spill runs, oldest first, but for a pass's
+//!   inputs, which it moves to the front.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
 //! Every buffer is allocated by [`Reducer::new`]; [`step`] does not allocate.
@@ -21,6 +22,7 @@
 
 pub mod agg;
 mod bytes;
+mod fold;
 mod heap;
 pub mod key;
 pub mod pwcl;
@@ -55,7 +57,7 @@ pub struct Config {
     pub io_bytes: usize,
     /// Runs merged at once, at least 2. More runs than this are merged in several passes.
     pub fan_in: usize,
-    /// Runs that may exist at once. Reaching it merges the oldest runs before the next spill;
+    /// Runs that may exist at once. Reaching it merges runs of like size before the next spill;
     /// with fewer than two, there is nothing to merge and the spill fails.
     pub max_runs: usize,
     /// The query's LIMIT, from the reducer's spec.
@@ -74,7 +76,8 @@ pub struct Config {
 pub struct Limit {
     pub skip: u64,
     pub fetch: Option<u64>,
-    /// An index into the schema's aggregates, which must be a COUNT of a grouped query.
+    /// An index into the schema's aggregates, which must be a COUNT or COUNT(DISTINCT) of a
+    /// grouped query.
     pub rank: Option<usize>,
 }
 
@@ -91,6 +94,10 @@ pub enum Event {
         len: usize,
     },
     InputEnded {
+        stream: usize,
+    },
+    /// `stream`'s producer never opened it: it contributes nothing and sends no End frame.
+    InputAbsent {
         stream: usize,
     },
     Done(Op),
@@ -190,13 +197,10 @@ pub struct Reducer {
     ws: Workspace,
 }
 
-/// A merge pass over the oldest `inputs` runs.
+/// A pass: groups from `source`, in key order, into `sink`.
 #[derive(Clone, Copy)]
 struct Merge {
-    inputs: usize,
-    /// Inputs whose first block has been read; the pass chooses records once all have.
-    opened: usize,
-    heap_len: usize,
+    source: Source,
     sink: Sink,
     /// A group still taking contributions, in `ws.held_key` (this many bytes) and
     /// `ws.held_row`.
@@ -205,6 +209,22 @@ struct Merge {
     buffered: usize,
     /// What the merge is for: making room to spill and resume receiving, or finishing.
     then: Then,
+}
+
+/// Where a pass's groups come from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The first `inputs` runs, which [`spill::order_pass`] chose. The pass takes records once
+    /// every input's first block has been read (`opened` of them); `heap_len` of them have a
+    /// record buffered.
+    Runs {
+        inputs: usize,
+        opened: usize,
+        heap_len: usize,
+    },
+    /// The resident groups, in `ws.order` from `next`: pairs that never spilled, output in key
+    /// order so that each group's pairs fold.
+    Table { next: usize },
 }
 
 /// Sizes derived once from the config.
@@ -221,6 +241,8 @@ struct Dims {
     slice_keys: usize,
     /// What every output partial's header says about the LIMIT.
     label: pwcl::Label,
+    /// For pairs, the longest key of a group they fold into.
+    folded_key: Option<usize>,
     /// The cut to the top groups, when the query ranks them.
     rank: Option<Rank>,
 }
@@ -267,12 +289,14 @@ enum Phase {
         run: Run,
         after: AfterSeal,
     },
-    /// Discarding the `left` oldest runs, which the last pass merged; then continuing `then`.
+    /// Discarding the `left` runs at the front, which the last pass merged; then continuing
+    /// `then`.
     Discarding {
         left: usize,
         then: Then,
     },
-    /// Sending resident groups from `next` as output frames (there are no runs).
+    /// Sending resident groups from `next`, in table order, as output frames: there are no
+    /// runs, and the rows are groups, not pairs.
     Emitting {
         next: usize,
     },
@@ -286,7 +310,7 @@ enum Phase {
 enum AfterSeal {
     /// Clear the resident groups, then continue `then`.
     Spill(Then),
-    /// Discard the pass's `inputs` oldest runs, then continue `then`.
+    /// Discard the pass's `inputs` runs, at the front, then continue `then`.
     Pass { inputs: usize, then: Then },
 }
 
@@ -296,14 +320,30 @@ enum Then {
     Finish,
 }
 
+/// Where a pass puts its groups. The output sinks, which end the final passes, alone fold pairs:
+/// `folded` is the group the held pairs fold into, in `ws.folded_key` (this many bytes) and
+/// `ws.folded_row`.
 #[derive(Clone, Copy)]
 enum Sink {
     /// A new run, and the bytes of records buffered in `ws.spill` for it.
     Run { run: Run, filled: usize },
     /// Pass A of a ranked final merge: each group's count goes into `ws.top[..len]`.
-    Counts { len: usize },
+    Counts { len: usize, folded: Option<usize> },
     /// Output frames of the groups `cut` admits.
-    Frames { cut: rank::Cut },
+    Frames {
+        cut: rank::Cut,
+        folded: Option<usize>,
+    },
+}
+
+impl Sink {
+    /// The group pairs fold into, for an output sink; a run's pairs are not folded.
+    fn folded(&mut self) -> Option<&mut Option<usize>> {
+        match self {
+            Sink::Run { .. } => None,
+            Sink::Counts { folded, .. } | Sink::Frames { folded, .. } => Some(folded),
+        }
+    }
 }
 
 /// An operation, carrying what its completion advances by.
@@ -344,7 +384,7 @@ struct Workspace {
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
-    /// Resident group ids sorted by key, while spilling.
+    /// Resident group ids sorted by key: while spilling, and to output resident pairs.
     order: Box<[u32]>,
     /// One spill write.
     spill: Box<[u8]>,
@@ -353,6 +393,9 @@ struct Workspace {
     /// The merge's current group: its key and row.
     held_key: Box<[u8]>,
     held_row: Box<[u64]>,
+    /// The group a final pass folds pairs into: its key and row. Empty unless rows are pairs.
+    folded_key: Box<[u8]>,
+    folded_row: Box<[u64]>,
     /// The row of the run record being merged.
     record: Box<[u64]>,
     /// One output frame and an End frame.
@@ -399,11 +442,16 @@ impl Reducer {
             (1, d.max_key),
             // `held_row` and `record`.
             (2, mul(d.row_words, 8)?),
+            (1, d.folded_key.unwrap_or(0)),
+            (d.folded_key.map_or(0, |_| d.row_words), 8),
             (config.groups, size_of::<u32>()),
             // The merge blocks and the spill block.
             (add(config.fan_in, 1)?, d.block),
             (1, MAX_FRAME + HEADER_BYTES),
-            (mul(d.frame_rows, pwcl::cell_columns(s))?, size_of::<i64>()),
+            (
+                mul(d.frame_rows, pwcl::cell_columns(s.output()))?,
+                size_of::<i64>(),
+            ),
             (add(config.max_runs, 1)?, size_of::<Run>()),
             (
                 config.fan_in,
@@ -440,9 +488,11 @@ impl Reducer {
             merge: filled(config.fan_in * dims.block, 0)?,
             held_key: filled(dims.max_key, 0)?,
             held_row: filled(rw, 0)?,
+            folded_key: filled(dims.folded_key.unwrap_or(0), 0)?,
+            folded_row: filled(dims.folded_key.map_or(0, |_| rw), 0)?,
             record: filled(rw, 0)?,
             frame: filled(MAX_FRAME + HEADER_BYTES, 0)?,
-            cells: filled(dims.frame_rows * pwcl::cell_columns(s), 0)?,
+            cells: filled(dims.frame_rows * pwcl::cell_columns(s.output()), 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
@@ -476,9 +526,8 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.fan_in < 2 || config.max_runs == 0 {
         return Err(invalid("fan_in or max_runs"));
     }
-    let s = &config.schema;
-    let (row_words, max_key, fixed_key) =
-        (s.row_words(), s.max_key_bytes(), s.key_layout().fixed());
+    let (s, out) = (&config.schema, config.schema.output());
+    let (row_words, max_key, fixed_key) = (s.row_words(), s.max_key_bytes(), s.key_fixed());
     if config.key_bytes < max_key {
         return Err(invalid("key_bytes is below the longest key"));
     }
@@ -487,11 +536,12 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     }
     let limit = config.limit;
     if let Some(rank) = limit.rank {
-        if !s.grouped() || s.aggs().get(rank) != Some(&agg::Agg::Count) {
+        if !out.grouped() || out.aggs().get(rank) != Some(&agg::Agg::Count) {
             return Err(invalid("rank must name a COUNT of a grouped query"));
         }
     }
-    let frame_rows = pwcl::max_frame_rows(s);
+    // Input frames hold pairs, output frames the groups they fold into: rows of either fit.
+    let frame_rows = pwcl::max_frame_rows(s).max(pwcl::max_frame_rows(out));
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     // As the engine stamps it: counts past `u32` saturate.
@@ -513,6 +563,16 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
         _ => None,
     };
+    // The engine stamps folded COUNT(DISTINCT)s with no limit or offset: a group's values may be
+    // spread over reducers, each sending its own count for the finalizer to sum.
+    let label = match s.pairs() {
+        true => pwcl::Label {
+            limit: u32::MAX,
+            offset: 0,
+            ..label
+        },
+        false => label,
+    };
     Ok(Dims {
         row_words,
         max_key,
@@ -520,6 +580,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         frame_rows,
         slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
         label,
+        folded_key: s.pairs().then(|| out.max_key_bytes()),
         rank,
     })
 }
@@ -559,6 +620,13 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                     .get_mut(stream)
                     .ok_or(Error::NoSuchStream(stream))?,
             );
+        }
+        Event::InputAbsent { stream } => {
+            let s = r
+                .streams
+                .get_mut(stream)
+                .ok_or(Error::NoSuchStream(stream))?;
+            stream::absent(s).map_err(|error| Error::Stream { stream, error })?;
         }
         Event::Done(op) => {
             if let Some((_, io)) = r.pending.filter(|(pending, _)| *pending == op) {
@@ -602,7 +670,6 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         ) => {
             let mut m = *m;
             r.ws.inputs[cursor] = run::after_read(r.ws.inputs[cursor], keep, len);
-            m.opened = m.opened.max(cursor + 1);
             spill::push_input(r, &mut m, cursor)?;
             r.phase = Phase::Merging(m);
         }
@@ -828,18 +895,24 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
 
 /// Every stream has ended: output the resident groups, or spill them and merge every run.
 fn finish(r: &mut Reducer) -> Result<(), Error> {
-    if !r.config.schema.grouped() && r.table.is_empty() {
-        // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL.
-        let zeros = &mut r.ws.rows[..r.dims.row_words];
+    let schema = &r.config.schema;
+    if !schema.grouped() && r.table.is_empty() {
+        // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
+        // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
+        let ws = &mut r.ws;
+        let len = pwcl::null_key(schema, &mut ws.keys);
+        let zeros = &mut ws.rows[..r.dims.row_words];
         zeros.fill(0);
         let one = Batch {
-            key_offsets: &[0, 0],
-            keys: &[],
+            key_offsets: &[0, len as u32],
+            keys: &ws.keys,
             rows: zeros,
         };
-        upsert(&mut r.table, r.config.schema.aggs(), one).map_err(Error::Aggregate)?;
+        upsert(&mut r.table, schema.aggs(), one).map_err(Error::Aggregate)?;
     }
-    if r.runs.is_empty() {
+    if r.runs.is_empty() && r.config.schema.pairs() {
+        spill::fold_table(r);
+    } else if r.runs.is_empty() {
         if let Some(rank) = r.dims.rank {
             let ws = &mut r.ws;
             rank::cut_table(
@@ -864,7 +937,7 @@ fn emit(r: &mut Reducer, next: usize) -> Result<(), Error> {
         r.phase = Phase::Closing;
         return Ok(());
     }
-    let schema = &r.config.schema;
+    let schema = r.config.schema.output();
     let n = pwcl::frame_rows(schema, r.table.groups(next..r.table.len()));
     // Decoding bounds every key, so every group fits a frame of its own.
     if n == 0 {
@@ -889,7 +962,7 @@ fn close(r: &mut Reducer) {
         len = pwcl::encode(
             &mut r.ws.frame,
             &mut r.ws.cells,
-            &r.config.schema,
+            r.config.schema.output(),
             r.dims.label,
             r.passed_rows,
             empty,

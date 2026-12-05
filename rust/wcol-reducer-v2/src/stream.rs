@@ -62,6 +62,8 @@ pub enum StreamError {
     Overfilled,
     /// The host committed bytes after [`end`].
     InputAfterEof,
+    /// The host reported a stream [`absent`] after it committed bytes to it or ended it.
+    AbsentAfterInput,
 }
 
 pub struct StreamState {
@@ -74,6 +76,8 @@ pub struct StreamState {
     eof: bool,
     /// The End frame has been consumed.
     saw_end: bool,
+    /// The host has committed bytes, so the stream exists and must end with an End frame.
+    received: bool,
 }
 
 impl StreamState {
@@ -90,6 +94,7 @@ impl StreamState {
             write: 0,
             eof: false,
             saw_end: false,
+            received: false,
         }
     }
 }
@@ -156,12 +161,24 @@ pub fn commit(s: &mut StreamState, n: usize) -> Result<(), StreamError> {
         return Err(StreamError::Overfilled);
     }
     s.write += n;
+    s.received |= n > 0;
     Ok(())
 }
 
 /// The host's transport has closed; no more bytes will be committed.
 pub fn end(s: &mut StreamState) {
     s.eof = true;
+}
+
+/// The producer never opened this stream, so it sends nothing, not even an End frame: a
+/// producer with no rows for this reducer. Only a stream that has had no input can be absent.
+pub fn absent(s: &mut StreamState) -> Result<(), StreamError> {
+    if s.eof || s.received {
+        return Err(StreamError::AbsentAfterInput);
+    }
+    s.eof = true;
+    s.saw_end = true;
+    Ok(())
 }
 
 /// Write a frame header for a `len`-byte payload into `out[..HEADER_BYTES]`.
@@ -394,5 +411,30 @@ mod tests {
         assert_eq!(inspect(&s), StreamStatus::Ended);
         assert!(spare(&mut s).is_empty());
         assert_eq!(commit(&mut s, 0), Err(StreamError::InputAfterEof));
+    }
+
+    #[test]
+    fn an_absent_stream_has_ended_but_only_a_stream_without_input_can_be_absent() {
+        let new = || StreamState::new(vec![0; MAX_FRAME].into_boxed_slice());
+        let mut s = new();
+        absent(&mut s).unwrap();
+        assert_eq!(inspect(&s), StreamStatus::Ended);
+        assert!(spare(&mut s).is_empty());
+        assert_eq!(absent(&mut s), Err(StreamError::AbsentAfterInput));
+
+        let mut ended = new();
+        end(&mut ended);
+        assert_eq!(absent(&mut ended), Err(StreamError::AbsentAfterInput));
+
+        // Bytes already consumed still count: the stream existed, and its End is missing.
+        let mut fed = new();
+        let bytes = frame(4, b"rows");
+        spare(&mut fed)[..bytes.len()].copy_from_slice(&bytes);
+        commit(&mut fed, bytes.len()).unwrap();
+        let StreamStatus::FrameReady(f) = inspect(&fed) else {
+            panic!()
+        };
+        consume(&mut fed, f);
+        assert_eq!(absent(&mut fed), Err(StreamError::AbsentAfterInput));
     }
 }

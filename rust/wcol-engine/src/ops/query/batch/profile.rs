@@ -264,6 +264,16 @@ pub fn spill_boundary_wire() -> (*const u8, u32) {
     })
 }
 
+/// A reducer v2 task's spill totals: its sealed runs (merged runs too) and the bytes it
+/// allocated, as the peak live bytes. v2 does not count flushed groups.
+pub fn publish_reducer_v2_spill(runs: u64, bytes: usize) {
+    publish_spill_stats(group_spill::FlushStats {
+        runs,
+        peak_live_bytes: bytes as u64,
+        ..group_spill::FlushStats::default()
+    });
+}
+
 pub(super) fn publish_spill_stats(stats: group_spill::FlushStats) {
     SPILL_RUNS.with(|cell| cell.set(stats.runs));
     SPILL_GROUPS_FLUSHED.with(|cell| cell.set(stats.groups));

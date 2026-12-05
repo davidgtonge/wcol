@@ -35,7 +35,8 @@ pub use memory::{SpillConfig, SpillMemoryLedger, ESTIMATED_GROUP_BYTES};
 pub use memory_sorted_store::MemorySortedRunStore;
 pub use r2::{
     decode_run_put_open, decode_run_read_open, encode_run_put_open, encode_run_read_open,
-    HostR2SortedRunStore, RunPutPlan, RunReadPlan, RUN_READ_CHUNK,
+    reducer_spill_session, run_object_key, HostR2SortedRunStore, RunPutPlan, RunReadPlan,
+    RUN_PART_BYTES, RUN_READ_CHUNK,
 };
 pub use sorted_run::{
     decode_run, encode_record, encode_run, planned_run_bytes, RunRecord, RunStreamDecoder,

@@ -25,6 +25,8 @@ export type JobRecord = {
   outputObjects?: number;
   outputBytes?: number;
   schedule?: HashSchedule;
+  /** Which reducer the planner gave the job's hash reducers. */
+  hashReducer?: "engine" | "v2";
 };
 
 export type GetJob = (jobId: string) => Promise<JobRecord>;

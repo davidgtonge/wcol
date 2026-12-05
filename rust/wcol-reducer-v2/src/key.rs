@@ -10,6 +10,11 @@
 //! Numeric parts come first so that each sits at a fixed offset. Two keys are the same group
 //! exactly when their bytes are equal, whichever stream they came from, and spill runs are
 //! ordered by these bytes. [`crate::pwcl`] builds keys from frames and writes them back.
+//!
+//! A COUNT(DISTINCT)'s (group, value) pair is keyed by two canonical keys, one after the other:
+//! its group's, then its value's as a key of one part. A canonical key's length can be read
+//! from its bytes ([`Layout::len_of`]), so no key is a prefix of another of the same layout, and
+//! byte order keeps a group's pairs together.
 
 use core::cmp::Ordering;
 
@@ -34,6 +39,18 @@ impl Layout {
             0 => 0,
             _ => 4 + 8 * self.numeric + 4 * self.strings,
         }
+    }
+
+    /// The length of the canonical key at the start of `bytes`, which may run on past it: a
+    /// pair's key is its group's key followed by its value's.
+    pub fn len_of(self, bytes: &[u8]) -> usize {
+        let mut len = self.fixed();
+        let mut at = self.strings_at();
+        for _ in 0..self.strings {
+            let value = be_u32(bytes, at) as usize;
+            (len, at) = (len + value, at + 4 + value);
+        }
+        len
     }
 
     /// Where numeric part `q` starts, counting numeric parts only.
@@ -65,8 +82,13 @@ impl Layout {
         key[self.numeric_at(q)..][..8].copy_from_slice(&word.to_be_bytes());
     }
 
-    /// Write every string part's value, in part order, into `key`.
-    pub fn put_strings<'v>(self, key: &mut [u8], values: impl IntoIterator<Item = &'v [u8]>) {
+    /// Write every string part's value, in part order, into `key`, and return the key's length.
+    /// The layout has parts: a key of none has no mask, and no bytes.
+    pub fn put_strings<'v>(
+        self,
+        key: &mut [u8],
+        values: impl IntoIterator<Item = &'v [u8]>,
+    ) -> usize {
         let mut at = self.strings_at();
         for value in values {
             // A value is within a frame payload, so its length fits a `u32`.
@@ -74,6 +96,7 @@ impl Layout {
             key[at + 4..][..value.len()].copy_from_slice(value);
             at += 4 + value.len();
         }
+        at
     }
 }
 
@@ -126,10 +149,18 @@ mod tests {
         put_mask(&mut written, 0b0100);
         layout.put_numeric(&mut written, 1, 9);
         layout.put_numeric(&mut written, 0, 7);
-        layout.put_strings(&mut written, [&b"ab"[..], b""]);
+        let len = layout.put_strings(&mut written, [&b"ab"[..], b""]);
         assert_eq!(written, key, "written as built by hand");
+        assert_eq!(len, key.len(), "put_strings gives the key's length");
         assert_eq!(layout.fixed(), 4 + 16 + 8);
         assert_eq!(key.len() - layout.fixed(), 2);
+        let mut longer = key.clone();
+        longer.extend(b"next key");
+        assert_eq!(
+            layout.len_of(&longer),
+            key.len(),
+            "a key's length, read from its bytes"
+        );
         assert_eq!(mask(&key), 0b0100);
         assert_eq!((layout.numeric(&key, 0), layout.numeric(&key, 1)), (7, 9));
         assert_eq!(
@@ -141,6 +172,7 @@ mod tests {
     #[test]
     fn an_ungrouped_key_has_no_bytes() {
         assert_eq!(Layout::new(0, 0).fixed(), 0);
+        assert_eq!(Layout::new(0, 0).len_of(b"a pair's value"), 0);
     }
 
     #[test]

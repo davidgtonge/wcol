@@ -40,6 +40,29 @@ test("a request that misses the chunk ahead reads directly", async () => {
   assert.equal(runB.prefetched, true);
 });
 
+test("reads of varying length inside the chunk ahead are served from it", async () => {
+  // Reducer v2 reads a 10-byte block less the partial record it kept from the last one.
+  const runs = fakeRuns(40);
+  const prefetch = createRunPrefetch(runs.read);
+  const requests: [number, number][] = [[0, 10], [10, 7], [17, 9], [26, 10], [36, 4]];
+  for (const [i, [offset, length]] of requests.entries()) {
+    const { bytes, prefetched } = await prefetch.read("a", offset, length, runs.size);
+    assert.equal(prefetched, i > 0, `request ${i}`);
+    assert.deepEqual([...bytes], Array.from({ length }, (_, j) => (offset + j) % 251));
+  }
+  // Each chunk ahead is as long as the longest request, and stops at the end of the run.
+  assert.deepEqual(runs.calls, ["a@0+10", "a@10+10", "a@17+10", "a@26+10", "a@36+4"]);
+});
+
+test("a request that runs past the chunk ahead reads directly", async () => {
+  const runs = fakeRuns(40);
+  const prefetch = createRunPrefetch(runs.read);
+  await prefetch.read("a", 0, 10, runs.size);
+  const past = await prefetch.read("a", 12, 10, runs.size);
+  assert.equal(past.prefetched, false);
+  assert.deepEqual([...past.bytes], Array.from({ length: 10 }, (_, j) => (12 + j) % 251));
+});
+
 test("a failed read-ahead is retried as a direct read", async () => {
   let failNext = false;
   const calls: number[] = [];

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::plan::physical_plan::{AggKind, OpKind, SortTarget, WcolPhysicalPlan};
 use crate::program::types::{ClaimUnit, NodeId};
+use crate::program::Scan;
 
 /// Split a physical plan into node-local fragments (coordinator operators omitted).
 pub fn node_fragments(
@@ -41,6 +42,8 @@ pub fn node_fragments(
             // Set by `assign_sources` once the job's object order is known.
             source: 0,
             row_id: None,
+            // Set at dispatch when the plan scans with scanner v2.
+            scan: Scan::Engine,
             // Set by `add_claim_units` for scans that balance work at run time.
             claim_units: Vec::new(),
             own_units: Vec::new(),

@@ -341,16 +341,26 @@ fn holds_bytes(physical: Physical) -> bool {
     )
 }
 
-/// The page arena and dictionary budget a scan of `columns` needs, and whether it needs a
-/// string buffer, from the footer alone, as a planner sizes them.
+/// The page arena, dictionary and string budgets a scan of `columns` needs, from the footer
+/// alone, as a planner sizes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budgets {
     pub page_bytes: usize,
     pub dictionary_bytes: usize,
-    /// Some column may claim the string buffer ([`string_share`]): with none, `string_bytes`
-    /// can be 0.
-    pub strings: bool,
+    /// [`STRING_BYTES`] if some column may claim the string buffer ([`string_share`]), else 0.
+    pub string_bytes: usize,
 }
+
+/// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller
+/// buffer only cuts batches short; it must still hold the longest value in each column's
+/// region. 4 MiB is the rule the examples measured with (`docs/scanner.md`); the footer gives
+/// no longest value to size it from.
+pub const STRING_BYTES: usize = 4 << 20;
+
+/// A scan's header buffer, which holds a page header cut between two reads. A longer header is
+/// an error, and statistics can make a header long, so it is far larger than the test files'
+/// largest (70 bytes) and still small beside the rest of a scan.
+pub const HEADER_BYTES: usize = 64 << 10;
 
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
 /// alone, so that any file the footer describes fits:
@@ -358,10 +368,15 @@ pub struct Budgets {
 /// - each page at most its chunk's uncompressed size, or twice that where the column's type and
 ///   the footer allow DELTA_BYTE_ARRAY, whose pages keep their previous value beside them in the
 ///   arena;
-/// - each dictionary at most that size, times how many times its page's size the dictionary
-///   budget charges it ([`entry_factor`]).
+/// - each dictionary at most that size, and at most what its page on disk can decompress to
+///   ([`dictionary_bound`]), times how many times its page's size the dictionary budget charges
+///   it ([`entry_factor`]).
 ///
 /// Row groups of no rows are not read, so need nothing.
+///
+/// A page cannot be bounded tighter than its chunk without reading the file, and a chunk holds
+/// many pages, so the page budget is loose: a planner with a memory limit may give pages less
+/// ([`Problem::PageTooLarge`](column::Problem::PageTooLarge) if one does not fit).
 pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
     check_columns(footer, columns)?;
     let mut most = (0usize, 0usize);
@@ -373,7 +388,7 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
             let delta = Encoding::DeltaByteArray;
             let delta = encoding::supported(physical, delta) && chunk.may_use(delta);
             let page = size.saturating_mul(if delta { 2 } else { 1 });
-            let dictionary = size.saturating_mul(entry_factor(physical));
+            let dictionary = dictionary_bound(&chunk, size).saturating_mul(entry_factor(physical));
             group = (
                 group.0.saturating_add(page),
                 group.1.saturating_add(dictionary),
@@ -385,8 +400,32 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
     Ok(Budgets {
         page_bytes: most.0,
         dictionary_bytes: most.1,
-        strings: columns.iter().any(claims),
+        string_bytes: if columns.iter().any(claims) {
+            STRING_BYTES
+        } else {
+            0
+        },
     })
+}
+
+/// The most a chunk's dictionary page can decompress to, given its chunk's decompressed `size`:
+/// what its page on disk can decompress to where the footer places it. Without a dictionary
+/// offset, a chunk whose data pages may use a dictionary may still begin with one (some writers
+/// point the data page offset at it), so it may be the whole chunk; else there is none.
+fn dictionary_bound(chunk: &footer::Chunk, size: usize) -> usize {
+    match chunk.dictionary {
+        Some(page) => {
+            let most = chunk
+                .codec
+                .ok()
+                .and_then(|codec| codec.most_decompressed(page));
+            most.map_or(size, |most| {
+                size.min(usize::try_from(most).unwrap_or(usize::MAX))
+            })
+        }
+        None if chunk.may_use(Encoding::Dictionary) => size,
+        None => 0,
+    }
 }
 
 /// How many times its page's size a dictionary's charge can be: the charge is the larger of
@@ -466,7 +505,26 @@ fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check that `columns` are ascending, in the file, and can be decoded, with every chunk.
+/// Check that this build decompresses every chunk of `columns`, which [`check_columns`] passed.
+fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
+    for row_group in 0..footer.row_groups.len() {
+        for &column in columns {
+            if let Ok(codec) = footer.chunk(row_group, column).codec {
+                if !codec.decodes() {
+                    return Err(Error::Unsupported {
+                        column,
+                        row_group: Some(row_group),
+                        why: Unsupported::Codec(codec.code()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check that `columns` are ascending, in the file, and can be decoded in some build, with
+/// every chunk.
 fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
     let ascending = columns.windows(2).all(|w| w[0] < w[1]);
     if !ascending || columns.last().is_some_and(|&c| c >= footer.columns.len()) {
@@ -507,9 +565,12 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
 
 impl Scanner {
     /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer
-    /// the scan uses. Row groups are given as the scan asks for them.
+    /// the scan uses. Row groups are given as the scan asks for them. A chunk this build does
+    /// not decompress ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer and the sizing
+    /// functions accept it.
     pub fn new(footer: Footer, config: Config) -> Result<Self, Error> {
         check(&footer, &config)?;
+        check_decodes(&footer, &config.columns)?;
         let n = config.columns.len();
         let physical = |k: usize| physical(&footer, config.columns[k]);
         let id_room = |k: usize| id_room(&footer, config.columns[k]);
@@ -971,6 +1032,7 @@ mod tests {
             start: 4,
             len: 1,
             uncompressed,
+            dictionary: None,
             codec: Ok(codec::Codec::Uncompressed),
             encodings,
         };
@@ -989,33 +1051,66 @@ mod tests {
         let footer = sized([100, 10, 3, 7]);
         let budgets = |columns: &[usize]| footer_budgets(&footer, columns);
         let all = Budgets {
-            // 100 + 2 × 10 + 3 + 7; and 100 + 10 + 32 × 3 + 2 × 7.
+            // 100 + 2 × 10 + 3 + 7; and 100 + 32 × 3 + 2 × 7, column 1's pages using no
+            // dictionary.
             page_bytes: 130,
-            dictionary_bytes: 220,
-            strings: true,
+            dictionary_bytes: 210,
+            string_bytes: STRING_BYTES,
         };
         assert_eq!(budgets(&[0, 1, 2, 3]), Ok(all));
         let no_strings = Budgets {
             page_bytes: 103,
             dictionary_bytes: 196,
-            strings: false,
+            string_bytes: 0,
         };
         assert_eq!(budgets(&[0, 2]), Ok(no_strings));
         let none = Budgets {
             page_bytes: 0,
             dictionary_bytes: 0,
-            strings: false,
+            string_bytes: 0,
         };
         assert_eq!(budgets(&[]), Ok(none));
         // Row group 2 needs more than row group 0 for these.
         let small = sized([0, 0, 0, 0]);
         let last = footer_budgets(&small, &[1, 3]).unwrap();
-        assert_eq!((last.page_bytes, last.dictionary_bytes), (3, 3));
+        assert_eq!((last.page_bytes, last.dictionary_bytes), (3, 2));
         let huge = footer_budgets(&sized([u64::MAX, 1, 0, 0]), &[0, 1]).unwrap();
         assert_eq!(
             (huge.page_bytes, huge.dictionary_bytes),
             (usize::MAX, usize::MAX)
         );
+    }
+
+    #[test]
+    fn a_dictionary_is_bound_by_its_page_on_disk() {
+        let chunk = |codec, dictionary| footer::Chunk {
+            start: 4,
+            len: 100,
+            uncompressed: 1000,
+            dictionary,
+            codec,
+            encodings: Some(Encoding::Plain.codes()),
+        };
+        let bound = |codec, dictionary| dictionary_bound(&chunk(codec, dictionary), 1000);
+        let (plain, snappy) = (Ok(codec::Codec::Uncompressed), Ok(codec::Codec::Snappy));
+        assert_eq!(bound(plain, Some(30)), 30);
+        // Snappy decompresses at most 64 bytes from 3: 30 bytes to 640.
+        assert_eq!(bound(snappy, Some(30)), 640);
+        assert_eq!(bound(snappy, Some(60)), 1000);
+        assert_eq!(bound(Ok(codec::Codec::Gzip), Some(30)), 1000);
+        assert_eq!(bound(Err(Unsupported::Codec(6)), Some(30)), 1000);
+        // No dictionary offset: none, unless the data pages may use one.
+        assert_eq!(bound(snappy, None), 0);
+        let ids = footer::Chunk {
+            encodings: Some(Encoding::Dictionary.codes()),
+            ..chunk(snappy, None)
+        };
+        assert_eq!(dictionary_bound(&ids, 1000), 1000);
+        let unknown = footer::Chunk {
+            encodings: None,
+            ..chunk(snappy, None)
+        };
+        assert_eq!(dictionary_bound(&unknown, 1000), 1000);
     }
 
     #[test]

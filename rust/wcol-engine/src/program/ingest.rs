@@ -34,6 +34,15 @@ pub struct IngestGroupChunk {
     pub length: u32,
     /// Parquet column chunk includes a dictionary page (preserve `DictId` in decode).
     pub dict_encoded: bool,
+    /// The column chunk's pages once decompressed, headers included: the same on every read of
+    /// the chunk. Scanner v2 sizes its page arena from it.
+    pub uncompressed: u64,
+    /// The encodings the chunk's data pages may use, as scanner v2's footer has them
+    /// (`wcol_scanner_v2::footer::Chunk::encodings`): the same on every read of the chunk.
+    pub encodings: Option<u64>,
+    /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to
+    /// its first data page; `None` without one. The same on every read of the chunk.
+    pub dictionary_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +111,9 @@ pub fn ingest_groups_from_plan(plan: &Plan, column_ids: &[u32]) -> Vec<IngestGro
                     codec: chunk.codec,
                     length: chunk.compressed_size as u32,
                     dict_encoded: chunk.has_dictionary,
+                    uncompressed: chunk.uncompressed_size,
+                    encodings: chunk.encodings,
+                    dictionary_bytes: chunk.dictionary_bytes,
                 });
             }
         }
@@ -162,7 +174,17 @@ mod dict_plan_tests {
 
         let (_file, plan) = open_plan(&path).unwrap();
         let groups = ingest_groups_from_plan(&plan, &[0]);
-        assert!(groups[0].chunks[0].dict_encoded);
+        let (group, chunk) = (&groups[0].chunks[0], &plan.chunks[0]);
+        assert!(group.dict_encoded);
+        assert!(chunk.dictionary_bytes.is_some());
+        assert_eq!(
+            (group.uncompressed, group.encodings, group.dictionary_bytes),
+            (
+                chunk.uncompressed_size,
+                chunk.encodings,
+                chunk.dictionary_bytes
+            )
+        );
         let dict = dict_columns_from_ingest_groups(&groups);
         assert!(dict.contains(&0));
         let _ = std::fs::remove_file(path);

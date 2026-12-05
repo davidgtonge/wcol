@@ -9,7 +9,9 @@ Step 4 is to be built as `docs/scanner-v2-lending.md` describes (approved 2026-1
 scanner lends each batch to the engine instead of copying it. That note's step 1, the scanner
 writing the engine's column shapes, comes before step 3; it is built and signed off 2026-12-05,
 but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Its
-step 2, lent items in the engine, is built and signed off 2026-12-05. Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
+step 2, lent items in the engine, is built and signed off 2026-12-05. Step 3 is built and
+signed off 2026-12-05, and so is its page budget (option A), built after it ("Step 3 as
+built"). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on
@@ -96,8 +98,9 @@ Alternatives:
 - **What the fragment carries.** The budgets, plus `window`, `read_bytes` (2 MiB) and
   `gap_bytes` (128 KiB). `queued_row_groups` is set to `window`.
 - **A scan that cannot fit is a plan error,** with its `bytes_for` and the limit. It does not
-  fall back to the old scanner. Every hits column at once needs 203 MiB footer-sized, plus
-  16 MiB of reads, against the 60 MiB limit (decision 1).
+  fall back to the old scanner. Every hits column at once (Q23 on the 500k subset) needs
+  237.0 MiB footer-sized, its 16 MiB of reads included, against the 60 MiB limit (decision 1);
+  scanner v2's own `wasm_memory` measures 236.9 MiB.
 
 ### 4. Reads
 
@@ -236,6 +239,127 @@ Each step ends with fmt, clippy, tests, deliberate breaks and sign-off.
    - the scanner choice.
 
    Then lower the Wasm ceilings and run ClickBench again.
+
+## Step 3 as built
+
+Built and signed off 2026-12-05; its page budgets were built after it and signed off the same
+day.
+
+- **Scanner choice.** `PhysicalPlannerConfig::parquet_scanner` (`Engine` by default), set by a
+  job's `"scanner": "engine" | "v2"`; anything else is an error, as for `"reducer"`. Each
+  `NodeFragment` carries `scan: Scan`, `Engine` or `V2(ScanV2)`: the page, dictionary and
+  string budgets, `window`, `read_bytes` and `gap_bytes`. Fragment wire version 8.
+- **Chunk fields.** `LogicalRead` carries the chunk's `uncompressed` size, `encodings` and
+  `dictionary_bytes` (its dictionary page on disk). A chunk's reads must agree on them and on
+  the codec, or `ingest_groups` fails with `FragmentError::SplitChunk`.
+- **One footer builder,** `program::scan_v2::fragment_footer`: a scanner v2 `Footer` from a
+  fragment and its catalog, its columns ascending, its row groups in decode order. The planner
+  sizes with it, and the node will scan with it (step 4). The engine depends on
+  `wcol-scanner-v2` for it.
+- **Sizing at dispatch.** With `V2`, `dispatch_prepared` sizes each node's scan
+  (`size_scan`): dictionary and string budgets from `footer_budgets`, reads from
+  `fetch_depth`, `max_request_bytes` and `max_gap_bytes`, and pages what `SCAN_BYTES_LIMIT`
+  (60 MiB) leaves, up to the footer's bound (below). A scan with no room left for pages, or
+  a chunk scanner v2 cannot decode (zstd), is a plan error naming the node. Nothing falls back
+  to the engine's scanner.
+- **Page budgets (option A).** The footer bounds a page only by its whole chunk: on full
+  hits, URL's largest chunk is 145.8 MiB and its largest measured page 1.43 MiB. So a scan's pages get the rest of the limit rather than
+  that bound, and a page larger than that fails the scan when it comes
+  (`Problem::PageTooLarge`), as the engine's scanner fails a page over its 32 MiB codec
+  scratch. `bytes_for` grows by exactly the page budget, so the scan then needs exactly the
+  limit.
+- **Dictionary bound.** A chunk's dictionary is charged the smaller of its chunk's
+  decompressed size and the most its dictionary page on disk can decompress to: the page
+  itself uncompressed, 64/3 times it with Snappy (a 3-byte copy of 64 bytes), and no bound
+  with gzip. A chunk with no dictionary offset is charged its chunk if its encodings allow a
+  dictionary, else nothing. Scanner v2's `Chunk` keeps `dictionary`, the page's bytes on disk,
+  and `Footer::new` refuses a dictionary page that fills its chunk.
+- **Scanner changes.** The footer describes gzip chunks in every build; a scan without the
+  `gzip` feature refuses them when it starts (`Error::Unsupported`, `Codec(2)`). `Budgets`
+  gives `string_bytes`. `footer::layout`, `footer::chunk_start` and `footer::chunk_encodings`
+  are public, so the engine's footer reader applies the same rules.
+- **Chunk start, a fix to the engine's scanner.** Some writers give a chunk without a
+  dictionary page a dictionary offset of 0, and the engine read such a chunk from the file's
+  first byte. It now starts a chunk by scanner v2's rule: a dictionary offset counts only
+  between the magic and the data page. `has_dictionary` and `dictionary_bytes` follow the same
+  rule. A test writes such a file and sums its column
+  (`a_dictionary_offset_of_zero_is_no_dictionary`).
+- **Features.** The engine's `gzip` is its own scanner's gzip; `scanner-v2-gzip` is scanner
+  v2's. `wcol` and `wcol-node-wasm` turn on both with `gzip`. They are separate because
+  scanner v2's tests use the engine's scanner as their oracle with `gzip`, and still build
+  scanner v2 without it. They merge when the engine's scanner is deleted (step 8).
+- **One node program decoder,** `decode_node_fragment_program`, which `resident_node_program`
+  and the listing use.
+
+### Wasm sizes
+
+Built with `scripts/build-split-wasm.mjs` before (`6ecd607`), after step 3, and after its page
+budgets, bytes / gzipped:
+
+| Build | Before | Step 3 | With page budgets | Ceiling |
+|---|---|---|---|---|
+| coordinator | 2,063,800 / 763,665 | 2,090,174 / 773,210 | 2,090,368 / 773,506 | none |
+| node | 1,356,202 / 492,151 | 1,359,220 / 493,524 | **1,360,097** / 493,754 | 1,360,000 / 495,000 |
+| node gzip | 1,401,246 / 521,265 | 1,404,259 / 522,514 | 1,405,136 / 522,762 | 1,420,000 / 525,000 |
+| node zstd | 1,459,050 / 521,317 | 1,462,125 / 522,633 | 1,463,002 / 522,861 | 1,480,000 / 530,000 |
+| node gzip, zstd | 1,503,934 / 550,428 | 1,506,803 / 551,941 | 1,507,680 / 552,141 | 1,530,000 / 560,000 |
+
+- **The coordinator grows 26 KB (9.5 KB gzipped):** scanner v2's footer and sizing code, which
+  it runs to size scans. It has no ceiling. `docs/architecture.md` says it has no scan code;
+  it still decodes no pages.
+- **The node grows 3.9 KB in each build:** the wire's scan and chunk fields. The default
+  build is 97 bytes over its raw ceiling, so `build-split-wasm.mjs node` fails. The ceiling
+  is not raised here: it is set once, measured, after the `reducer-v2` merge, which raises it
+  too. The other builds stay under theirs. Step 4 brings
+  scanner v2's decoder to the node, so it raises them in any case.
+
+### The ClickBench listing
+
+`scan_v2_sizes` (a `wcol` bin, planner only, kept out of `execution_graph/tests.rs`, which
+the `reducer-v2` merge touches) plans every query in
+`scripts/clickbench-queries.tsv` at the hosted shape (32 slots, 32,768 batch rows), sizes
+each node's scan as dispatch does, and prints the node with least room for pages. It reads
+footers only: the 500k subset, and the full hits footer (`data/hits.footer.bin`, read from
+the main checkout). A scan *fits* when the room holds the footer's page bound, is
+*page-limited* when a page larger than the room would fail it, and is *over* when no room is
+left.
+
+- **Floor.** Any scan holds 8 reads of 2 MiB: one INT column needs 16.5 MiB.
+- **500k subset: 50 fit, 1 over.** Q23 (every column) needs 63.0 MiB before its pages. The
+  largest that fits needs 22.3 MiB before its pages (Q38, S9). Two queries have no scan (Q0,
+  Q6), and three do not plan (Q18, Q35, Q42).
+- **Full hits: 25 fit, 23 page-limited, 3 over.**
+  - Page-limited: every query that reads URL (13.5 MiB of room against a 145.8 MiB bound),
+    SearchPhrase (15.3 against 18.3), or several string columns. The least room is Q24 and
+    Q26's 5.5 MiB.
+  - Over: Q31 needs 60.3 MiB before its pages, S9 91.8 and Q23 259.8 (105 columns).
+- **Before the page budget** full hits had 25 fit and 26 over: URL alone needed 457.7 MiB,
+  SearchPhrase 75.4.
+
+**Measured pages.** Full hits is public (`datasets.clickhouse.com/hits_compatible/hits.parquet`,
+14,779,976,446 bytes; its footer is byte-identical to `data/hits.footer.bin`). Its pages were
+walked by HTTP range reads of their headers in row groups 0, 112 and 225: 1,011 pages, each
+header agreeing with the footer.
+
+| Measured | Largest |
+|---|---|
+| Data page, decompressed | 1.44 MiB (OriginalURL); URL 1.43, Title 1.18 |
+| Dictionary page, decompressed | 1.31 MiB, 3.96 times its page on disk |
+| Page header | 1,980 bytes |
+| Every column's largest data page, one row group | 11.0 to 15.7 MiB |
+
+Every page-limited query has at least 4.7 times the room its largest measured page needs: the
+tightest are Q24 and Q26, 5.5 MiB against 1.18 MiB. Full hits is Snappy only and has no page
+index.
+
+**Why three are still over.** Not their pages: Q31's measured largest pages are 1.67 MiB and
+its dictionaries 1.99 MiB, S9's 2.87 and 2.91 MiB. What they need before pages is mostly their
+reads (16 MiB), their string buffers, and their dictionaries' bound. The Snappy bound on a
+dictionary is 64/3 times its page; measured dictionaries reach 3.96 times, so the bound is
+about 5 to 10 times too large on full hits.
+
+- **The 4 MiB string buffer** (`STRING_BYTES`) is the examples' constant, not a derived rule.
+  It is in every scan of a string column above.
 
 ## Coordination
 

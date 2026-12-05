@@ -66,6 +66,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
         start: 4,
         len: chunk.bytes.len() as u64,
         uncompressed: chunk.uncompressed as u64,
+        dictionary: None,
         codec: Ok(column.codec),
         encodings: None,
     };
@@ -325,6 +326,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         start,
         len: page.len() as u64,
         uncompressed: page.len() as u64,
+        dictionary: None,
         codec: Ok(Codec::Uncompressed),
         encodings: None,
     };
@@ -370,6 +372,7 @@ fn dictionary_chunk(
         start: 4,
         len: chunk.bytes.len() as u64,
         uncompressed: chunk.uncompressed as u64,
+        dictionary: None,
         codec: Ok(column.codec),
         encodings: None,
     };

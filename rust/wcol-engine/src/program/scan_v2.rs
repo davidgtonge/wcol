@@ -1,0 +1,236 @@
+//! Scanner v2's side of a fragment: which scanner a fragment uses, the settings a planner
+//! sized for scanner v2, and the footer of the chunks the fragment reads. The footer is built
+//! from the fragment alone, so the planner that sizes a scan and the node that runs it see the
+//! same file.
+
+use std::fmt;
+
+use wcol_scanner_v2::codec::Codec;
+use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsupported};
+use wcol_scanner_v2::{bytes_for, footer_budgets, Config, Error, HEADER_BYTES};
+
+use crate::ir::CatalogColumn;
+use crate::program::{FragmentError, NodeFragment};
+
+/// The most memory a scanner v2 scan may need, decoding and reads together ([`bytes_for`]):
+/// what a node can give a scan (decision 1 in `docs/scanner-v2-integration.md`).
+pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
+
+/// Which scanner a planner asks its fragments to scan with. The choice exists only to compare
+/// the two while scanner v2 is brought up, and goes with the engine's scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParquetScanner {
+    Engine,
+    V2,
+}
+
+/// A fragment's scan: the engine's, or scanner v2's with the settings its planner sized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    Engine,
+    V2(ScanV2),
+}
+
+/// Scanner v2's settings for one fragment, besides its columns and batch size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanV2 {
+    pub page_bytes: u64,
+    pub dictionary_bytes: u64,
+    pub string_bytes: u64,
+    /// Reads in flight at once, and row groups queued.
+    pub window: u32,
+    pub read_bytes: u64,
+    pub gap_bytes: u64,
+}
+
+/// How a fragment's reads are made: the planner's fetch settings, as scanner v2 takes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reads {
+    pub window: u32,
+    pub read_bytes: u64,
+    pub gap_bytes: u64,
+}
+
+/// The footer of the chunks a fragment reads: its columns, ascending, by its row groups, in
+/// its decode order.
+pub struct FragmentFooter {
+    pub footer: Footer,
+    /// Each footer column's catalog id.
+    pub columns: Vec<u32>,
+    /// Each footer row group's row group in the file.
+    pub row_groups: Vec<u32>,
+}
+
+/// Why a fragment cannot be scanned with scanner v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanV2Error {
+    Fragment(FragmentError),
+    /// A row group in which the fragment does not read a column it reads in another.
+    MissingChunk {
+        row_group: u32,
+        column: u32,
+    },
+    /// A read of a column the catalog does not have.
+    UnknownColumn(u32),
+    Footer(FooterError),
+    /// A column or chunk scanner v2 cannot scan, such as a zstd chunk; or settings it refuses.
+    Scanner(Error),
+    /// A scan that needs `bytes`, its limit or more, before it has room for any page.
+    TooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+}
+
+impl fmt::Display for ScanV2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fragment(err) => write!(f, "scanner v2: {err}"),
+            Self::MissingChunk { row_group, column } => write!(
+                f,
+                "scanner v2: row group {row_group} does not read column {column}, which others do"
+            ),
+            Self::UnknownColumn(column) => write!(f, "scanner v2: no catalog column {column}"),
+            Self::Footer(err) => write!(f, "scanner v2: the fragment's footer: {err:?}"),
+            Self::Scanner(err) => write!(f, "scanner v2 cannot scan the fragment: {err:?}"),
+            Self::TooLarge { bytes, limit } => write!(
+                f,
+                "resource limit: scanner v2 needs {bytes} bytes for the scan before its pages, \
+                 and the limit is {limit}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScanV2Error {}
+
+/// The footer of the chunks `fragment` reads, its columns described by `catalog`.
+pub fn fragment_footer(
+    fragment: &NodeFragment,
+    catalog: &[CatalogColumn],
+) -> Result<FragmentFooter, ScanV2Error> {
+    let groups = fragment.ingest_groups().map_err(ScanV2Error::Fragment)?;
+    let mut columns: Vec<u32> = groups
+        .iter()
+        .flat_map(|group| group.chunks.iter().map(|chunk| chunk.column))
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let footer_columns = columns
+        .iter()
+        .map(|&id| {
+            let column = catalog
+                .get(id as usize)
+                .ok_or(ScanV2Error::UnknownColumn(id))?;
+            let layout = footer::layout(
+                column.physical,
+                Some(column.type_length),
+                column.max_def.into(),
+                column.max_rep.into(),
+            )
+            .map_err(ScanV2Error::Footer)?;
+            Ok(Column {
+                name: column.name.clone(),
+                layout,
+            })
+        })
+        .collect::<Result<Vec<_>, ScanV2Error>>()?;
+    let mut chunks = Vec::with_capacity(groups.len() * columns.len());
+    for group in &groups {
+        for &column in &columns {
+            let chunk = group
+                .chunks
+                .iter()
+                .find(|chunk| chunk.column == column)
+                .ok_or(ScanV2Error::MissingChunk {
+                    row_group: group.row_group,
+                    column,
+                })?;
+            chunks.push(Chunk {
+                start: chunk.offset,
+                len: u64::from(chunk.length),
+                uncompressed: chunk.uncompressed,
+                dictionary: chunk.dictionary_bytes,
+                codec: Codec::from_code(chunk.codec).ok_or(Unsupported::Codec(chunk.codec)),
+                encodings: chunk.encodings,
+            });
+        }
+    }
+    let rows = groups.iter().map(|group| group.rows).collect();
+    let footer = Footer::new(footer_columns, rows, chunks).map_err(ScanV2Error::Footer)?;
+    Ok(FragmentFooter {
+        footer,
+        columns,
+        row_groups: groups.iter().map(|group| group.row_group).collect(),
+    })
+}
+
+/// Scanner v2's config for a scan of every column of a fragment's footer, `columns` of them.
+/// It queues as many row groups as reads can be in flight, and reads ahead all but one.
+pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let window = scan.window as usize;
+    Config {
+        columns: (0..columns).collect(),
+        batch_rows,
+        page_bytes: size(scan.page_bytes),
+        dictionary_bytes: size(scan.dictionary_bytes),
+        string_bytes: size(scan.string_bytes),
+        window,
+        ahead: window.saturating_sub(1),
+        read_bytes: size(scan.read_bytes),
+        gap_bytes: scan.gap_bytes,
+        header_bytes: HEADER_BYTES,
+        queued_row_groups: window,
+    }
+}
+
+/// Size scanner v2's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads as
+/// given, its dictionaries and strings as the footer bounds them, and what is left of `limit`
+/// for its pages, up to the footer's bound.
+///
+/// The footer bounds a page only by its whole chunk, which holds many pages, so the scan does
+/// not wait for that: a page larger than the room left for it fails the scan when it comes
+/// (`Problem::PageTooLarge`), as the engine's scanner fails a page over its cap. An error if
+/// the scan needs `limit` before its pages, or scanner v2 cannot scan it; neither falls back to
+/// the engine's scanner.
+pub fn size_scan(
+    footer: &FragmentFooter,
+    reads: Reads,
+    batch_rows: usize,
+    limit: usize,
+) -> Result<ScanV2, ScanV2Error> {
+    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let budgets = footer_budgets(&footer.footer, &columns).map_err(ScanV2Error::Scanner)?;
+    let wide = |bytes: usize| bytes as u64;
+    let no_pages = ScanV2 {
+        page_bytes: 0,
+        dictionary_bytes: wide(budgets.dictionary_bytes),
+        string_bytes: wide(budgets.string_bytes),
+        window: reads.window,
+        read_bytes: reads.read_bytes,
+        gap_bytes: reads.gap_bytes,
+    };
+    // `bytes_for` grows by exactly the page budget, so the pages get what this leaves.
+    let bytes = scan_bytes(footer, &no_pages, batch_rows)?;
+    if bytes >= limit {
+        return Err(ScanV2Error::TooLarge { bytes, limit });
+    }
+    Ok(ScanV2 {
+        page_bytes: wide(budgets.page_bytes.min(limit - bytes)),
+        ..no_pages
+    })
+}
+
+/// The memory scanner v2's scan of every column of `footer` with `scan` needs ([`bytes_for`]).
+pub fn scan_bytes(
+    footer: &FragmentFooter,
+    scan: &ScanV2,
+    batch_rows: usize,
+) -> Result<usize, ScanV2Error> {
+    let config = scan_config(scan, footer.columns.len(), batch_rows);
+    bytes_for(&footer.footer, &config).map_err(ScanV2Error::Scanner)
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,18 +2,21 @@
 //! slot, or (for a footer-only count) the finished partial. This is the single entry hosts use;
 //! placement, reads and operators all come from [`lower_to_physical`].
 
+use std::collections::BTreeMap;
+
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::ops::AggregateOp;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
-use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments};
+use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
     lower_to_physical, LogicalOp, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
 };
 use crate::plan::result::{encode_result_columns, export_steps, result_columns, ResultColumn};
+use crate::program::{fragment_footer, size_scan, ParquetScanner, Reads, Scan, SCAN_BYTES_LIMIT};
 use crate::stream::partial_wcs::partial_state_to_wcs_payload;
 
 /// One worker slot's program and the reads the plan expects it to make.
@@ -128,6 +131,27 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> Result<&'a Plan, 
     Ok(first)
 }
 
+/// Size each node's scanner v2 scan from its own chunks, or refuse the plan: a node scanner v2
+/// cannot scan does not fall back to the engine's scanner.
+fn size_scans(
+    fragments: &mut BTreeMap<NodeId, NodeFragment>,
+    catalog: &[CatalogColumn],
+    config: &PhysicalPlannerConfig,
+    batch_rows: u32,
+) -> Result<(), String> {
+    let reads = Reads {
+        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
+        read_bytes: config.max_request_bytes,
+        gap_bytes: config.max_gap_bytes,
+    };
+    for (node, fragment) in fragments.iter_mut() {
+        let scan = fragment_footer(fragment, catalog)
+            .and_then(|footer| size_scan(&footer, reads, batch_rows as usize, SCAN_BYTES_LIMIT));
+        fragment.scan = Scan::V2(scan.map_err(|err| format!("node {}: {err}", node.0))?);
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_prepared(
     logical: &WcolLogicalPlan,
     objects: &[(&str, &Plan)],
@@ -195,6 +219,9 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
+    if config.parquet_scanner == ParquetScanner::V2 {
+        size_scans(&mut fragments, &catalog, config, batch_rows)?;
+    }
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {

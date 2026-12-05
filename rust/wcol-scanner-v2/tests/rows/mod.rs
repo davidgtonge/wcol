@@ -183,6 +183,7 @@ pub fn engine_rows(
         uncompressed_size: chunk.uncompressed as u64,
         has_dictionary: chunk.dictionary,
         dictionary_bytes: None,
+        encodings: None,
         has_page_index: false,
         rows: rows as i64,
         min_i64: None,

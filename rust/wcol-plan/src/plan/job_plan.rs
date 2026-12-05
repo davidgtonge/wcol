@@ -663,6 +663,18 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
             }
         };
     }
+    // Likewise a scanner: a scan scanner v2 cannot run is a plan error, not the engine's scan.
+    if let Some(scanner) = value.get("scanner") {
+        config.parquet_scanner = match scanner.as_str() {
+            Some("engine") => crate::program::ParquetScanner::Engine,
+            Some("v2") => crate::program::ParquetScanner::V2,
+            _ => {
+                return Err(format!(
+                    "scanner must be \"engine\" or \"v2\", not {scanner}"
+                ))
+            }
+        };
+    }
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -770,5 +782,22 @@ mod tests {
         assert_eq!(reducer(r#"{"reducer":"v2"}"#), Ok(HashReducer::V2));
         assert!(reducer(r#"{"reducer":"V2"}"#).is_err());
         assert!(reducer(r#"{"reducer":2}"#).is_err());
+    }
+
+    #[test]
+    fn the_scanner_is_the_engines_unless_a_job_names_v2() {
+        use crate::program::ParquetScanner;
+        let scanner = |body| {
+            let mut config = PhysicalPlannerConfig::default();
+            apply_planner_hints(&mut config, body).map(|()| config.parquet_scanner)
+        };
+        assert_eq!(scanner(r#"{"sql":"SELECT 1"}"#), Ok(ParquetScanner::Engine));
+        assert_eq!(
+            scanner(r#"{"scanner":"engine"}"#),
+            Ok(ParquetScanner::Engine)
+        );
+        assert_eq!(scanner(r#"{"scanner":"v2"}"#), Ok(ParquetScanner::V2));
+        assert!(scanner(r#"{"scanner":"V2"}"#).is_err());
+        assert!(scanner(r#"{"scanner":null}"#).is_err());
     }
 }

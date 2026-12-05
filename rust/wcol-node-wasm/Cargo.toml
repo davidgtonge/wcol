@@ -15,5 +15,5 @@ wcol-engine = { path = "../wcol-engine" }
 
 [features]
 # `node scripts/build-split-wasm.mjs node gzip` or `zstd`. The coordinator Wasm does not scan.
-gzip = ["wcol-engine/gzip"]
+gzip = ["wcol-engine/gzip", "wcol-engine/scanner-v2-gzip"]
 zstd = ["wcol-engine/zstd"]

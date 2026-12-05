@@ -14,8 +14,8 @@ hashbrown = { version = "0.15", default-features = false, features = ["inline-mo
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Hash reducer programs with `OP_HASH_REDUCER_V2` run on it (`exec::reducer_v2`).
 wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
-# Its footer rules, which the engine's footer reader applies too, so both scanners read the
-# same bytes. Without its features: the default Wasm stays Snappy only.
+# Fragments that choose scanner v2 are sized and scanned with it. Its gzip pages come with
+# `scanner-v2-gzip`, so the default Wasm stays Snappy only.
 wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 # Parquet gzip pages (RFC 1952). Off unless a crate asks for it: the default node Wasm
 # stays inside its size budget, and `miniz_oxide` (via flate2's Rust backend) is pure Rust
@@ -33,9 +33,13 @@ dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
 default = ["sqlite"]
-# Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33). The default
-# build is Snappy only.
+# Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33) with the
+# engine's scanner. The default build is Snappy only.
 gzip = ["dep:flate2"]
+# The same with scanner v2. Separate from `gzip` until the engine's scanner is deleted, because
+# scanner v2's tests use the engine's scanner as their oracle with `gzip`, and must still
+# build scanner v2 without gzip.
+scanner-v2-gzip = ["wcol-scanner-v2/gzip"]
 # Decode Parquet zstd pages (Common Crawl URL index from CC-MAIN-2026-30). Off by default.
 zstd = ["dep:ruzstd"]
 # The SQLite spill store (native only). The container reducer leaves it off, so it builds as a

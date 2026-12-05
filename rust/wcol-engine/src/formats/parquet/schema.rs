@@ -28,6 +28,9 @@ pub struct Chunk {
     /// offsets. A cardinality signal for keys without statistics: a few hundred distinct
     /// strings fit a small page, millions fill the writer's dictionary limit.
     pub dictionary_bytes: Option<u64>,
+    /// The encodings its data pages may use, as scanner v2's footer has them
+    /// (`wcol_scanner_v2::footer::Chunk::encodings`).
+    pub encodings: Option<u64>,
     /// Footer points at a column index, offset index or bloom filter. Readers ignore them;
     /// page-copy compaction rejects them because copied pages would make them stale.
     pub has_page_index: bool,
@@ -125,6 +128,7 @@ fn owned_chunk(column: &ColumnChunkInfo<'_>) -> Result<Chunk, Error> {
         uncompressed_size: column.uncompressed_size.unwrap_or(0) as u64,
         has_dictionary: start < data,
         dictionary_bytes: (start < data).then_some(data - start),
+        encodings: wcol_scanner_v2::footer::chunk_encodings(column),
         has_page_index: column.offset_index_offset.is_some()
             || column.column_index_offset.is_some()
             || column.bloom_filter_offset.is_some(),

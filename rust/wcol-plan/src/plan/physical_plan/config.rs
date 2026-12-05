@@ -33,6 +33,9 @@ pub struct PhysicalPlannerConfig {
     pub hash_aggregate: HashAggregateConfig,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
+    /// The Parquet scanner the nodes scan with. `V2` sizes each node's scan at dispatch and
+    /// refuses the plan when one cannot run; it never falls back to the engine's scanner.
+    pub parquet_scanner: crate::program::ParquetScanner,
 }
 
 /// Memory budget for a hash-partitioned `GROUP BY`. The planner picks a power-of-two
@@ -81,6 +84,7 @@ impl Default for PhysicalPlannerConfig {
             max_nodes: wcol_engine::exec::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
             late_rows: crate::plan::late_rows::LateRowsConfig::default(),
+            parquet_scanner: crate::program::ParquetScanner::Engine,
         }
     }
 }

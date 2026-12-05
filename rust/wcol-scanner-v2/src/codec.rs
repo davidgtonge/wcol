@@ -4,9 +4,11 @@
 //! [`Decompressor::feed`] takes each in turn, keeping between pieces only a few bytes of an
 //! element or header the piece cut. No compressed page is ever held whole.
 //!
-//! [`Codec`] holds only codecs that decode, so an unsupported one is rejected where its code is
-//! read, when a column is opened, and never reaches a [`Decompressor`]. gzip decodes only with
-//! the `gzip` feature; without it, gzip chunks are unsupported.
+//! [`Codec`] holds only codecs v2 decodes in some build, so a footer describes a gzip chunk
+//! whatever the build, and a planner without gzip can size its scan. Every other codec is
+//! rejected where its code is read. gzip decodes only with the `gzip` feature: without it,
+//! [`Codec::decodes`] is false, and a scan of a gzip chunk is refused when it starts, so it
+//! never reaches a [`Decompressor`].
 
 use crate::bytes::le;
 use crate::Malformed;
@@ -19,20 +21,46 @@ mod gzip;
 pub enum Codec {
     Uncompressed,
     Snappy,
-    #[cfg(feature = "gzip")]
     Gzip,
 }
 
 impl Codec {
-    /// `None` for a code v2 does not decode: GZIP (2) without the `gzip` feature, LZO (3),
-    /// BROTLI (4), LZ4 (5), ZSTD (6), LZ4_RAW (7), or none at all.
+    /// `None` for a code v2 decodes in no build: LZO (3), BROTLI (4), LZ4 (5), ZSTD (6),
+    /// LZ4_RAW (7), or none at all.
     pub fn from_code(code: i32) -> Option<Self> {
         match code {
             0 => Some(Self::Uncompressed),
             1 => Some(Self::Snappy),
-            #[cfg(feature = "gzip")]
             2 => Some(Self::Gzip),
             _ => None,
+        }
+    }
+
+    /// Its Thrift code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Uncompressed => 0,
+            Self::Snappy => 1,
+            Self::Gzip => 2,
+        }
+    }
+
+    /// The most bytes `compressed` bytes of a page can decompress to, or `None` if no useful
+    /// bound is known. Snappy's densest element is a copy of 64 bytes in 3; deflate's matches
+    /// expand over a thousand times, so a bound would be no use.
+    pub fn most_decompressed(self, compressed: u64) -> Option<u64> {
+        match self {
+            Self::Uncompressed => Some(compressed),
+            Self::Snappy => Some(compressed.saturating_mul(64).div_ceil(3)),
+            Self::Gzip => None,
+        }
+    }
+
+    /// Whether this build decodes it: gzip only with the `gzip` feature.
+    pub fn decodes(self) -> bool {
+        match self {
+            Self::Uncompressed | Self::Snappy => true,
+            Self::Gzip => cfg!(feature = "gzip"),
         }
     }
 }
@@ -88,13 +116,15 @@ struct Held {
 }
 
 impl Decompressor {
-    /// Begin a page of `codec`.
+    /// Begin a page of `codec`. Panics if this build does not decode it ([`Codec::decodes`]).
     pub fn start(&mut self, codec: Codec) {
         self.stage = match codec {
             Codec::Uncompressed => Stage::Copy,
             Codec::Snappy => Stage::Snappy(Snappy::Length { value: 0, shift: 0 }),
             #[cfg(feature = "gzip")]
             Codec::Gzip => Stage::Gzip(gzip::Stage::Header),
+            #[cfg(not(feature = "gzip"))]
+            Codec::Gzip => unreachable!("a scan refuses gzip chunks without the gzip feature"),
         };
         self.written = 0;
         self.held.len = 0;
@@ -598,10 +628,11 @@ mod tests {
         let codes: Vec<_> = (-1..=8).map(Codec::from_code).collect();
         let mut want = vec![None; 10];
         (want[1], want[2]) = (Some(Codec::Uncompressed), Some(Codec::Snappy));
-        #[cfg(feature = "gzip")]
-        {
-            want[3] = Some(Codec::Gzip);
-        }
+        want[3] = Some(Codec::Gzip);
         assert_eq!(codes, want);
+        for codec in codes.into_iter().flatten() {
+            assert_eq!(Codec::from_code(codec.code()), Some(codec));
+        }
+        assert_eq!(Codec::Gzip.decodes(), cfg!(feature = "gzip"));
     }
 }

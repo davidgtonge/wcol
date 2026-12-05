@@ -73,6 +73,38 @@ pub struct Layout {
     pub optional: bool,
 }
 
+/// A leaf's layout from its physical type's Thrift code, its `type_length`, and its maximum
+/// definition and repetition levels, as a footer reader that has walked the schema knows them:
+/// unsupported unless flat and at most optional. A fixed-length byte array without a positive
+/// length is a malformed schema.
+pub fn layout(
+    code: i32,
+    type_length: Option<i32>,
+    max_def: u32,
+    max_rep: u32,
+) -> Result<Result<Layout, Unsupported>, FooterError> {
+    let physical = match code {
+        0 => Physical::Boolean,
+        1 => Physical::Int32,
+        2 => Physical::Int64,
+        4 => Physical::Float,
+        5 => Physical::Double,
+        6 => Physical::ByteArray,
+        7 => match type_length.and_then(|len| usize::try_from(len).ok()) {
+            Some(width) if width > 0 => Physical::FixedLenByteArray(width),
+            _ => return Err(FooterError::Schema),
+        },
+        code => return Ok(Err(Unsupported::Physical(code))),
+    };
+    if max_rep > 0 || max_def > 1 {
+        return Ok(Err(Unsupported::Nested));
+    }
+    Ok(Ok(Layout {
+        physical,
+        optional: max_def == 1,
+    }))
+}
+
 /// Where a column chunk's pages are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -82,6 +114,9 @@ pub struct Chunk {
     pub len: u64,
     /// Its pages' bytes once decompressed, headers included.
     pub uncompressed: u64,
+    /// Its dictionary page's bytes in the file, header included: from `start` to its first data
+    /// page. `None` when the footer places no dictionary page before its data pages.
+    pub dictionary: Option<u64>,
     pub codec: Result<Codec, Unsupported>,
     /// The encodings its data pages may use, as a set: bit `n` for code `n`, and bit 63 for any
     /// code past 62. From the footer's `encoding_stats`, which count data pages' encodings,
@@ -136,8 +171,13 @@ impl Footer {
                 row_groups.len().min(chunks.len() / n),
             ));
         }
+        // A dictionary page leaves room for a data page after it.
         let placed = |chunk: &Chunk| {
-            chunk.start >= FIRST_PAGE && chunk.start.checked_add(chunk.len).is_some()
+            chunk.start >= FIRST_PAGE
+                && chunk.start.checked_add(chunk.len).is_some()
+                && chunk
+                    .dictionary
+                    .is_none_or(|dictionary| dictionary < chunk.len)
         };
         if let Some(at) = chunks.iter().position(|chunk| !placed(chunk)) {
             let (row_group, column) = (at / n, at % n);
@@ -265,6 +305,12 @@ pub fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
         .unwrap_or(data)
 }
 
+/// The encodings a column chunk's data pages may use ([`Chunk::encodings`]): the footer's page
+/// encoding stats where it has them, else the chunk's encodings.
+pub fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
+    info.data_page_encodings.or(info.encodings)
+}
+
 fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> {
     let offset = |value: Option<i64>| value.and_then(|v| u64::try_from(v).ok());
     let data = offset(info.data_page_offset)?;
@@ -280,8 +326,9 @@ fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> 
         start,
         len,
         uncompressed: offset(info.uncompressed_size)?,
+        dictionary: (start < data).then(|| data - start),
         codec: Codec::from_code(codec).ok_or(Unsupported::Codec(codec)),
-        encodings: info.data_page_encodings.or(info.encodings),
+        encodings: chunk_encodings(info),
     })
 }
 
@@ -363,32 +410,7 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
 fn leaf(element: &Element<'_>, def: u8, repeated: bool) -> Result<Leaf, FooterError> {
     let code = element.physical.ok_or(FooterError::Schema)?;
     let name = std::str::from_utf8(element.name).map_err(|_| FooterError::Schema)?;
-    let physical = match code {
-        0 => Ok(Physical::Boolean),
-        1 => Ok(Physical::Int32),
-        2 => Ok(Physical::Int64),
-        4 => Ok(Physical::Float),
-        5 => Ok(Physical::Double),
-        6 => Ok(Physical::ByteArray),
-        7 => {
-            let width = element
-                .type_length
-                .and_then(|len| usize::try_from(len).ok());
-            match width.filter(|&width| width > 0) {
-                Some(width) => Ok(Physical::FixedLenByteArray(width)),
-                None => return Err(FooterError::Schema),
-            }
-        }
-        code => Err(Unsupported::Physical(code)),
-    };
-    let layout = if repeated || def > 1 {
-        Err(Unsupported::Nested)
-    } else {
-        physical.map(|physical| Layout {
-            physical,
-            optional: def == 1,
-        })
-    };
+    let layout = layout(code, element.type_length, def.into(), repeated.into())?;
     Ok(Leaf {
         code,
         column: Column {
@@ -665,6 +687,13 @@ mod tests {
         let (columns, row_groups, mut chunks) = parts();
         chunks[4].len = u64::MAX;
         assert_eq!(Footer::new(columns, row_groups, chunks), bad);
+        // A dictionary page that fills the chunk leaves no room for its data pages.
+        let (columns, row_groups, mut chunks) = parts();
+        chunks[4].dictionary = Some(chunks[4].len);
+        assert_eq!(Footer::new(columns, row_groups, chunks), bad);
+        let (columns, row_groups, mut chunks) = parts();
+        chunks[4].dictionary = Some(chunks[4].len - 1);
+        assert!(Footer::new(columns, row_groups, chunks).is_ok());
         let (columns, mut row_groups, chunks) = parts();
         row_groups[1] = u64::MAX;
         assert_eq!(
@@ -697,6 +726,7 @@ mod tests {
             start: 354,
             len: 50,
             uncompressed: 100,
+            dictionary: None,
             codec: Ok(Codec::Snappy),
             encodings: Some(1 | 1 << 3),
         };
@@ -780,21 +810,24 @@ mod tests {
     fn a_dictionary_offset_counts_only_before_the_data_page() {
         let start = |dictionary| {
             let footer = read_flat(|_, groups| groups[0].1[1].dictionary = dictionary).unwrap();
-            footer.chunk(0, 1).start
+            let chunk = footer.chunk(0, 1);
+            (chunk.start, chunk.dictionary)
         };
-        assert_eq!(start(None), 104);
-        assert_eq!(start(Some(110)), 104);
-        assert_eq!(start(Some(0)), 104);
-        assert_eq!(start(Some(-5)), 104);
-        // A real one, before the data page; the chunk's length then counts from it.
+        assert_eq!(start(None), (104, None));
+        assert_eq!(start(Some(110)), (104, None));
+        assert_eq!(start(Some(0)), (104, None));
+        assert_eq!(start(Some(-5)), (104, None));
+        // A real one, before the data page; the chunk's length then counts from it, and its
+        // dictionary page is what lies before the data page.
         let footer = read_flat(|_, groups| {
             let c = &mut groups[0].1[1];
             (c.dictionary, c.data) = (Some(104), Some(150));
         })
         .unwrap();
+        let chunk = footer.chunk(0, 1);
         assert_eq!(
-            (footer.chunk(0, 1).start, footer.chunk(0, 1).len),
-            (104, 100)
+            (chunk.start, chunk.len, chunk.dictionary),
+            (104, 100, Some(46))
         );
     }
 

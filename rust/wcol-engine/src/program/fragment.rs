@@ -19,6 +19,7 @@ use crate::program::codec::{
     read_var_u32, LogicalWireError,
 };
 use crate::program::ingest::{IngestGroup, IngestGroupChunk};
+use crate::program::scan_v2::{Scan, ScanV2};
 use crate::program::stream_program::{
     encode_catalog, PlanCursor, OP_HASH_REDUCER, OP_HASH_REDUCER_V2, OP_NODE_FRAGMENT, PLAN_V2,
 };
@@ -27,7 +28,7 @@ use crate::program::types::{
     SortKey,
 };
 
-const FRAGMENT_WIRE_VERSION: u8 = 7;
+const FRAGMENT_WIRE_VERSION: u8 = 8;
 
 /// What one worker slot runs: reads, fetches, and operator steps in plan order.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +49,8 @@ pub struct NodeFragment {
     /// Column the scan fills with each row's [`row_id`](crate::program::row_id) (a late
     /// materialization pass reads rows back by it). `None`: no such column.
     pub row_id: Option<u32>,
+    /// The scanner this node scans with, and scanner v2's sized settings.
+    pub scan: Scan,
     /// Empty: decode every group in `decode`. Otherwise every unit of work this node could
     /// run (`decode` holds their groups), and it decodes only the units the coordinator gives it.
     pub claim_units: Vec<ClaimUnit>,
@@ -122,6 +125,10 @@ pub enum FragmentError {
     MissingRead {
         read: u32,
     },
+    /// A read of a column chunk whose codec, sizes or encodings differ from another read of it.
+    SplitChunk {
+        read: u32,
+    },
     /// A combiner exchanges on a column its partial key does not hold.
     ExchangeKeyNotGrouped {
         column: u32,
@@ -140,6 +147,12 @@ impl std::fmt::Display for FragmentError {
         match self {
             Self::NoNodeWork => write!(f, "plan has no node work"),
             Self::MissingRead { read } => write!(f, "fragment does not carry logical read {read}"),
+            Self::SplitChunk { read } => {
+                write!(
+                    f,
+                    "logical read {read} disagrees with its chunk's other read"
+                )
+            }
             Self::ExchangeKeyNotGrouped { column } => {
                 write!(
                     f,
@@ -167,6 +180,20 @@ impl NodeFragment {
                 let length = u32::try_from(read.length).unwrap_or(u32::MAX);
                 if let Some(chunk) = chunks.iter_mut().find(|chunk| chunk.column == read.column) {
                     // Dictionary page and data pages of one column chunk: one contiguous span.
+                    let same_chunk = (
+                        chunk.codec,
+                        chunk.uncompressed,
+                        chunk.encodings,
+                        chunk.dictionary_bytes,
+                    ) == (
+                        read.codec,
+                        read.uncompressed,
+                        read.encodings,
+                        read.dictionary_bytes,
+                    );
+                    if !same_chunk {
+                        return Err(FragmentError::SplitChunk { read: read.id });
+                    }
                     let start = chunk.offset.min(read.offset);
                     let end =
                         (chunk.offset + u64::from(chunk.length)).max(read.offset + read.length);
@@ -181,6 +208,9 @@ impl NodeFragment {
                     codec: read.codec,
                     length,
                     dict_encoded: read.dictionary,
+                    uncompressed: read.uncompressed,
+                    encodings: read.encodings,
+                    dictionary_bytes: read.dictionary_bytes,
                 });
             }
             out.push(IngestGroup {
@@ -213,26 +243,35 @@ pub fn encode_node_fragment_program(
     out
 }
 
-/// Mark a node program as resident; the existing graph host owns its terminal sink.
-pub fn resident_node_program(
+/// What [`encode_node_fragment_program`] encoded: the batch rows, catalog and fragment.
+pub fn decode_node_fragment_program(
     program: &[u8],
-    config: crate::ops::iterative::KMeansConfig,
-) -> Result<Vec<u8>, String> {
+) -> Result<(u32, Vec<CatalogColumn>, NodeFragment), String> {
     let mut cur = PlanCursor::new(program);
     if cur.u8().map_err(|e| e.to_string())? != PLAN_V2
         || cur.u32().map_err(|e| e.to_string())? != 1
         || cur.u8().map_err(|e| e.to_string())? != OP_NODE_FRAGMENT
     {
-        return Err("resident execution requires a node fragment".into());
+        return Err("not a node fragment program".into());
     }
     let batch_rows = cur.u32().map_err(|e| e.to_string())?;
     let catalog = cur.catalog().map_err(|e| e.to_string())?;
     let len = cur.u32().map_err(|e| e.to_string())? as usize;
-    let mut fragment = decode_node_fragment(cur.bytes(len).map_err(|e| e.to_string())?)
+    let fragment = decode_node_fragment(cur.bytes(len).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if !cur.exhausted() {
-        return Err("trailing resident program bytes".into());
+        return Err("trailing node fragment program bytes".into());
     }
+    Ok((batch_rows, catalog, fragment))
+}
+
+/// Mark a node program as resident; the existing graph host owns its terminal sink.
+pub fn resident_node_program(
+    program: &[u8],
+    config: crate::ops::iterative::KMeansConfig,
+) -> Result<Vec<u8>, String> {
+    let (batch_rows, catalog, mut fragment) = decode_node_fragment_program(program)
+        .map_err(|err| format!("resident execution requires a node fragment: {err}"))?;
     if fragment
         .steps
         .iter()
@@ -463,6 +502,8 @@ fn fragment_per_row_group(fragment: &NodeFragment) -> Vec<NodeFragment> {
                 fetch_depth: fragment.fetch_depth,
                 source: fragment.source,
                 row_id: fragment.row_id,
+                // A row group's scan needs no more than the fragment's, so its sizing holds.
+                scan: fragment.scan,
                 claim_units: Vec::new(),
                 own_units: Vec::new(),
             }
@@ -489,6 +530,7 @@ pub fn encode_node_fragment(fragment: &NodeFragment) -> Vec<u8> {
     out.push(u8::from(fragment.tail.final_aggregate));
     push_u32(&mut out, fragment.tail.rank_aggregate.unwrap_or(u32::MAX));
     push_u32(&mut out, fragment.row_id.unwrap_or(u32::MAX));
+    encode_scan(&fragment.scan, &mut out);
     let objects = object_table(fragment);
     push_var(&mut out, objects.len() as u64);
     for object in &objects {
@@ -545,6 +587,7 @@ pub fn decode_node_fragment(bytes: &[u8]) -> Result<NodeFragment, FragmentError>
     let rank = read_u32(&mut cur)?;
     let rank_aggregate = if rank == u32::MAX { None } else { Some(rank) };
     let row_id = Some(read_u32(&mut cur)?).filter(|&column| column != u32::MAX);
+    let scan = decode_scan(&mut cur)?;
     let objects = read_var_list(&mut cur, read_str)?;
     let object = |cur: &mut &[u8]| -> Result<String, LogicalWireError> {
         let index = usize::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
@@ -593,9 +636,40 @@ pub fn decode_node_fragment(bytes: &[u8]) -> Result<NodeFragment, FragmentError>
         fetch_depth,
         source,
         row_id,
+        scan,
         claim_units,
         own_units,
     })
+}
+
+fn encode_scan(scan: &Scan, out: &mut Vec<u8>) {
+    match scan {
+        Scan::Engine => out.push(0),
+        Scan::V2(v2) => {
+            out.push(1);
+            push_var(out, v2.page_bytes);
+            push_var(out, v2.dictionary_bytes);
+            push_var(out, v2.string_bytes);
+            push_var(out, u64::from(v2.window));
+            push_var(out, v2.read_bytes);
+            push_var(out, v2.gap_bytes);
+        }
+    }
+}
+
+fn decode_scan(cur: &mut &[u8]) -> Result<Scan, LogicalWireError> {
+    match read_u8(cur)? {
+        0 => Ok(Scan::Engine),
+        1 => Ok(Scan::V2(ScanV2 {
+            page_bytes: read_var(cur)?,
+            dictionary_bytes: read_var(cur)?,
+            string_bytes: read_var(cur)?,
+            window: read_var_u32(cur)?,
+            read_bytes: read_var(cur)?,
+            gap_bytes: read_var(cur)?,
+        })),
+        _ => Err(LogicalWireError::UnknownTag),
+    }
 }
 
 fn read_var_list<T>(
@@ -741,6 +815,9 @@ fn encode_read(read: &LogicalRead, object: u64, deltas: &mut Deltas, out: &mut V
     push_var(out, read.length);
     out.push(u8::from(read.dictionary));
     push_var_signed(out, i64::from(read.codec));
+    push_var(out, read.uncompressed);
+    push_optional_var(out, read.encodings);
+    push_optional_var(out, read.dictionary_bytes);
     deltas.fetch.push(out, u64::from(read.fetch_id));
     push_var(out, read.pieces.len() as u64);
     for piece in &read.pieces {
@@ -748,6 +825,24 @@ fn encode_read(read: &LogicalRead, object: u64, deltas: &mut Deltas, out: &mut V
         push_var(out, piece.fetch_offset);
         push_var(out, piece.read_offset);
         push_var(out, piece.length);
+    }
+}
+
+fn push_optional_var(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            push_var(out, value);
+        }
+    }
+}
+
+fn read_optional_var(cur: &mut &[u8]) -> Result<Option<u64>, LogicalWireError> {
+    match read_u8(cur)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_var(cur)?)),
+        _ => Err(LogicalWireError::UnknownTag),
     }
 }
 
@@ -768,6 +863,9 @@ fn decode_read(
         length: read_var(cur)?,
         dictionary: read_u8(cur)? != 0,
         codec: i32::try_from(read_var_signed(cur)?).map_err(|_| LogicalWireError::UnknownTag)?,
+        uncompressed: read_var(cur)?,
+        encodings: read_optional_var(cur)?,
+        dictionary_bytes: read_optional_var(cur)?,
         fetch_id: deltas.fetch.read_u32(cur)?,
         pieces: read_var_list(cur, |cur| {
             Ok(FetchPiece {

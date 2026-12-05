@@ -590,6 +590,95 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
     assert_eq!(hits_exchange_keys(q8).len(), 2);
 }
 
+/// A job that asks for scanner v2 has each node's scan sized at dispatch, from the node's own
+/// chunks and the planner's reads; a scan over the limit is a plan error, not the engine's scan.
+#[test]
+fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
+    use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
+    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let fragments = |sql: &str, config: &PhysicalPlannerConfig| {
+        let (dispatch, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, config)?;
+        let QueryDispatch::Nodes(programs) = dispatch else {
+            panic!("{sql}: node programs");
+        };
+        Ok::<_, String>(
+            programs
+                .iter()
+                .map(|p| decode_node_fragment_program(&p.program).unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let scans = |sql: &str, config: &PhysicalPlannerConfig| {
+        let fragments = fragments(sql, config)?;
+        Ok::<_, String>(
+            fragments
+                .into_iter()
+                .map(|(_, _, f)| f.scan)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let q1 = "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0";
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let mut config = PhysicalPlannerConfig::for_coordinator(32);
+    assert!(scans(q1, &config)
+        .unwrap()
+        .iter()
+        .all(|scan| *scan == Scan::Engine));
+
+    config.parquet_scanner = ParquetScanner::V2;
+    let sized = scans(q1, &config).unwrap();
+    assert!(!sized.is_empty());
+    for scan in sized {
+        let Scan::V2(scan) = scan else {
+            panic!("a v2 job's scans are v2's");
+        };
+        assert!(scan.page_bytes > 0);
+        // AdvEngineID holds numbers: the scan needs no string buffer.
+        assert_eq!(scan.string_bytes, 0);
+        let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
+        assert_eq!(reads, (8, 2 << 20, 128 << 10));
+    }
+    // Scanner v2's footer is built from the reads, so each read carries its chunk's footer
+    // fields as the file has them.
+    let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
+    let mut dictionaries = 0;
+    for (_, catalog, fragment) in fragments(q, &config).unwrap() {
+        for read in &fragment.logical_reads {
+            let name = &catalog[read.column as usize].name;
+            let leaf = footer
+                .leaves
+                .iter()
+                .position(|leaf| &leaf.name == name)
+                .unwrap();
+            let chunk = footer
+                .chunks
+                .iter()
+                .find(|c| c.row_group == read.row_group && c.leaf as usize == leaf)
+                .unwrap();
+            let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
+            assert_eq!(
+                fields,
+                (
+                    chunk.uncompressed_size,
+                    chunk.encodings,
+                    chunk.dictionary_bytes
+                )
+            );
+            dictionaries += usize::from(read.dictionary_bytes.is_some());
+        }
+    }
+    assert!(dictionaries > 0, "SearchPhrase's chunks have dictionaries");
+    // Every column at once is over the limit on any node.
+    let refused = scans(q23, &config).unwrap_err();
+    assert!(
+        refused.contains("resource limit: scanner v2 needs"),
+        "{refused}"
+    );
+}
+
 /// Distinct exchange keys on the full hits footer at the hosted shape (32 scans, 64 reducers).
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]

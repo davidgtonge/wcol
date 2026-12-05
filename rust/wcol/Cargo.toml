@@ -24,7 +24,7 @@ compact-parquet-thrift = "0.4.0"
 [features]
 default = []
 alloc-track-native = ["wcol-engine/alloc-track-native"]
-gzip = ["wcol-engine/gzip"]
+gzip = ["wcol-engine/gzip", "wcol-engine/scanner-v2-gzip"]
 zstd = ["wcol-engine/zstd"]
 memory-plateau = ["alloc-track-native", "wcol-engine/memory-plateau"]
 native = []
@@ -179,6 +179,11 @@ required-features = ["native"]
 [[bin]]
 name = "page_compact_plan"
 path = "src/bin/page_compact_plan.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "scan_v2_sizes"
+path = "src/bin/scan_v2_sizes.rs"
 required-features = ["native"]
 [[test]]
 name = "finalize_job"

@@ -11,11 +11,6 @@ use wcol_scanner_v2::{footer_budgets, Action, Batch, Config, Error, Event};
 
 /// Rows per batch, as the baseline reads them.
 pub const BATCH_ROWS: usize = 32_768;
-/// The scan's string buffer, which the byte-array columns whose pages may hold values share.
-/// Dictionary-encoded byte arrays are given as ids and do not use it.
-pub const STRING_BYTES: usize = 4 << 20;
-/// Room for every test file's page headers, the largest 70 bytes.
-pub const HEADER_BYTES: usize = 256;
 /// The engine's fetch plan: reads of up to 2 MiB, bridging gaps of up to 128 KiB, 8 in flight.
 pub const READ_BYTES: usize = 2 << 20;
 pub const GAP_BYTES: u64 = 128 << 10;
@@ -101,26 +96,26 @@ fn pages(bytes: &[u8], footer: &Footer, g: usize, c: usize) -> (usize, usize) {
     (largest, dictionary)
 }
 
-/// Settings for a scan of `columns`, with [`STRING_BYTES`] if any of them may need it, queueing
-/// as many row groups as reads can be in flight.
+/// Settings for a scan of `columns`, with the string buffer [`footer_budgets`] gives and the
+/// crate's header buffer, queueing as many row groups as reads can be in flight.
 pub fn config(
     footer: &Footer,
     columns: &[usize],
     budgets: (usize, usize),
     window: usize,
 ) -> Config {
-    let strings = footer_budgets(footer, columns).unwrap().strings;
+    let string_bytes = footer_budgets(footer, columns).unwrap().string_bytes;
     Config {
         columns: columns.to_vec(),
         batch_rows: BATCH_ROWS,
         page_bytes: budgets.0,
         dictionary_bytes: budgets.1,
-        string_bytes: if strings { STRING_BYTES } else { 0 },
+        string_bytes,
         window,
         ahead: window - 1,
         read_bytes: READ_BYTES,
         gap_bytes: GAP_BYTES,
-        header_bytes: HEADER_BYTES,
+        header_bytes: wcol_scanner_v2::HEADER_BYTES,
         queued_row_groups: window,
     }
 }

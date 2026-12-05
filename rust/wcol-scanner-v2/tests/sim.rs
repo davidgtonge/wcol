@@ -1,0 +1,868 @@
+//! The scanner, driven by a simulated host. The host completes reads late and out of order,
+//! repeats completions and sends stale ones, fails reads at random, and gives row groups in
+//! random units, sometimes late. Reads are small, so pages and headers straddle them; every
+//! bound is checked at every step.
+//!
+//! - Synthetic files of several row groups, given in any order, some columns planned and some
+//!   not: every planned column of every row group matches the values it was written from, and
+//!   the engine agrees on a third of the chunks.
+//! - Every column of every test file, each scanned alone: against the engine.
+//! - Every test file cut short, its footer intact and the bytes past the cut read as zeros,
+//!   ends in rows or an error, never a panic or a hang.
+//! - A failed read ends the scan in `Failed`; settings that cannot work, unsupported columns,
+//!   and row groups given wrongly are errors.
+
+#[allow(dead_code)]
+mod oracle;
+#[allow(dead_code)]
+mod rows;
+#[allow(dead_code)]
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use oracle::{first_difference, Column as Rows};
+use support::{file, watchdog, Rng};
+use wcol_scanner_v2::column::{ColumnError, Data, Entries, Problem};
+use wcol_scanner_v2::footer::{self, Footer, Unsupported};
+use wcol_scanner_v2::schedule::Op;
+use wcol_scanner_v2::{bytes_for, Action, Batch, Config, Error, Event, Lookup, Scanner, Setting};
+
+/// The header buffer: room for every test file's page headers, the largest 70 bytes.
+const HEADER_BYTES: usize = 128;
+
+/// What scans did, to show the tests reach every case.
+#[derive(Debug, Default)]
+struct Seen {
+    scans: usize,
+    batches: usize,
+    /// Batches byte arrays cut short, and columns that kept rows for the next.
+    short: usize,
+    kept: usize,
+    /// Batch columns of dictionary ids: byte arrays', and numbers'.
+    ids: usize,
+    number_ids: usize,
+    reads: usize,
+    /// Reads issued that filled the window.
+    full: usize,
+    /// Completions repeated or for reads no longer in flight, and row groups given late.
+    stale: usize,
+    late: usize,
+    drops: u64,
+}
+
+/// The host's next event, owning what it refers to.
+#[derive(Clone, Copy)]
+enum Next {
+    Poll,
+    Done(Op),
+    Failed(Op),
+    Give,
+    End,
+}
+
+/// Scan `bytes`, the file `footer` describes, through a simulated host that gives row groups
+/// `order` in random units. Each batch goes to `to`. With `fail`, the host may fail a read at
+/// random, and the scan must then end in that failure.
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    bytes: &[u8],
+    footer: Footer,
+    config: Config,
+    order: &[usize],
+    rng: &mut Rng,
+    seen: &mut Seen,
+    fail: bool,
+    mut to: impl FnMut(&Batch),
+) -> Result<(), Error> {
+    let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
+    let rows_of = footer.row_groups.clone();
+    let mut scanner = Scanner::new(footer, config)?;
+    let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
+    let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
+    let mut batched = vec![0u64; rows_of.len()];
+    let mut failing = None;
+    let mut next = Next::Poll;
+    seen.scans += 1;
+    loop {
+        let event = match next {
+            Next::Poll => Event::Poll,
+            Next::Done(op) => Event::Done(op),
+            Next::Failed(op) => Event::Failed(op),
+            Next::Give => Event::RowGroups(&answer),
+            Next::End => Event::NoMoreRowGroups,
+        };
+        let action = scanner.step(event);
+        let wait = matches!(action, Action::Wait);
+        match action {
+            Action::Read { op, offset, len } => {
+                assert!(in_flight.len() < window, "more than {window} reads");
+                // Filled when the read completes, which may be many steps later.
+                in_flight.push((op, &bytes[offset as usize..][..len]));
+                seen.reads += 1;
+                seen.full += usize::from(in_flight.len() == window);
+            }
+            Action::Batch(batch) => {
+                let g = batch.row_group;
+                let asked_rows = (rows_of[g] - batched[g]).min(batch_rows as u64) as usize;
+                assert!(batch.rows > 0 && batch.rows <= asked_rows, "{batch:?}");
+                batched[g] += batch.rows as u64;
+                seen.batches += 1;
+                seen.short += usize::from(batch.rows < asked_rows);
+                for k in 0..columns {
+                    let (out, lookup) = batch.column(k);
+                    seen.kept += usize::from(out.rows() > batch.rows);
+                    if let Data::Ids(_) = out.data() {
+                        let bytes = matches!(lookup, Some(Lookup::Dictionary(Entries::Bytes(..))));
+                        seen.ids += usize::from(bytes);
+                        seen.number_ids += usize::from(!bytes);
+                    }
+                }
+                to(&batch);
+            }
+            Action::NeedRowGroups { room } => {
+                assert!(room > 0);
+                asked = Some((room, 0));
+            }
+            Action::Wait => {}
+            Action::Done => {
+                assert_eq!(given, order.len(), "done before every row group was given");
+                assert!(in_flight.is_empty() && failing.is_none());
+                for &g in order {
+                    assert_eq!(batched[g], rows_of[g], "row group {g}");
+                }
+                seen.drops += scanner.drops();
+                return Ok(());
+            }
+            Action::Failed(error) => {
+                if let Some(op) = failing {
+                    assert_eq!(error, Error::Read(op));
+                }
+                let again = scanner.step(Event::Poll);
+                assert!(
+                    matches!(again, Action::Failed(e) if e == error),
+                    "{again:?}"
+                );
+                return Err(error);
+            }
+        }
+        // Row groups are given when the scan waits on them, or at random; reads complete when
+        // it waits on them, or at random.
+        next = if let Some((room, steps)) = asked {
+            match wait || rng.one_in(3) {
+                true => {
+                    asked = None;
+                    seen.late += usize::from(steps > 0);
+                    let n = (1 + rng.below(room as u64) as usize).min(order.len() - given);
+                    answer.clear();
+                    answer.extend(&order[given..given + n]);
+                    given += n;
+                    match n {
+                        0 => Next::End,
+                        _ => Next::Give,
+                    }
+                }
+                false => {
+                    asked = Some((room, steps + 1));
+                    Next::Poll
+                }
+            }
+        } else if !in_flight.is_empty() && (wait || rng.one_in(2)) {
+            let (op, read) = in_flight.swap_remove(rng.below(in_flight.len() as u64) as usize);
+            match fail && rng.one_in(30) {
+                true => {
+                    failing = Some(op);
+                    Next::Failed(op)
+                }
+                false => {
+                    let buf = scanner
+                        .read_buffer(op)
+                        .expect("a read in flight has its buffer");
+                    buf.copy_from_slice(read);
+                    finished.push(op);
+                    Next::Done(op)
+                }
+            }
+        } else if !finished.is_empty() && rng.one_in(6) {
+            seen.stale += 1;
+            let op = finished[rng.below(finished.len() as u64) as usize];
+            assert!(scanner.read_buffer(op).is_none(), "a done read's buffer");
+            match rng.one_in(2) {
+                true => Next::Done(op),
+                false => Next::Failed(op),
+            }
+        } else {
+            assert!(!wait, "the scan waits on nothing");
+            Next::Poll
+        };
+    }
+}
+
+/// Settings for a scan of `columns` with random windows and small reads.
+fn config(
+    rng: &mut Rng,
+    columns: Vec<usize>,
+    (page_bytes, dictionary_bytes, string_bytes): (usize, usize, usize),
+) -> Config {
+    let window = 1 + rng.below(6) as usize;
+    Config {
+        columns,
+        batch_rows: 1 + rng.below(400) as usize,
+        page_bytes,
+        dictionary_bytes,
+        string_bytes,
+        window,
+        ahead: rng.below(window as u64) as usize,
+        read_bytes: [7, 64, 500, 4096, 1 << 16][rng.below(5) as usize],
+        gap_bytes: rng.below(64),
+        header_bytes: HEADER_BYTES,
+        queued_row_groups: 1 + rng.below(3) as usize,
+    }
+}
+
+/// A synthetic file, settings for a scan of a random subset of its columns, and its row
+/// groups in a random order.
+fn synthetic(rng: &mut Rng) -> (file::File, Config, Vec<usize>) {
+    let file = file::file(rng);
+    let n = file.footer.columns.len();
+    let mut columns: Vec<usize> = (0..n).filter(|_| !rng.one_in(4)).collect();
+    if columns.is_empty() {
+        columns.push(0);
+    }
+    let strings = file.string_bytes(&columns, rng.below(2000) as usize);
+    let budgets = (file.page_bytes(), file.dictionary_bytes(), strings);
+    let config = config(rng, columns, budgets);
+    let mut order: Vec<usize> = (0..file.row_groups.len()).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    (file, config, order)
+}
+
+#[test]
+fn synthetic_files_decode_to_what_was_written() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(31);
+    let mut seen = Seen::default();
+    let mut engine_checked = 0;
+    for f in 0..300 {
+        let (file, config, order) = synthetic(&mut rng);
+        let planned = config.columns.clone();
+        let physical = |c: usize| file.footer.columns[c].layout.unwrap().physical;
+        let mut results: Vec<Vec<Rows>> = file
+            .row_groups
+            .iter()
+            .map(|_| planned.iter().map(|&c| rows::empty(physical(c))).collect())
+            .collect();
+        let footer = file.footer.clone();
+        scan(
+            &file.bytes,
+            footer,
+            config,
+            &order,
+            &mut rng,
+            &mut seen,
+            false,
+            |batch| {
+                for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
+                    let (out, strings) = batch.column(k);
+                    rows::append(ours, out, batch.rows, strings);
+                }
+            },
+        )
+        .unwrap();
+        for (g, group) in file.row_groups.iter().enumerate() {
+            for (k, &c) in planned.iter().enumerate() {
+                let want = rows::expected(physical(c), &group.truths[c]);
+                if let Some(diff) = first_difference(&results[g][k], &want) {
+                    panic!("file {f}, row group {g}, column {c}: {diff}");
+                }
+                if f % 3 == 0 && group.rows > 0 {
+                    let (chunk, start) = (&group.chunks[c], group.starts[c] as usize);
+                    let engine = rows::engine_rows(group.types[c], chunk, start, group.rows);
+                    if let Some(diff) = first_difference(&engine, &want) {
+                        panic!("file {f}, row group {g}: the engine on column {c}: {diff}");
+                    }
+                    engine_checked += 1;
+                }
+            }
+        }
+    }
+    println!("{seen:?}, {engine_checked} engine");
+    let Seen {
+        batches,
+        short,
+        kept,
+        ids,
+        number_ids,
+        full,
+        stale,
+        late,
+        drops,
+        ..
+    } = seen;
+    assert!(
+        batches > 3000 && short > 500 && kept > 300 && ids > 500 && number_ids > 500,
+        "{seen:?}"
+    );
+    assert!(
+        full > 1000 && stale > 1000 && late > 50 && drops > 0,
+        "{seen:?}"
+    );
+    assert!(engine_checked > 150);
+}
+
+/// Every column of `path`, each scanned alone over every row group, against the engine.
+fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
+    let (bytes, footer) = read_file(path);
+    let engine_file = oracle::engine::open(path).unwrap();
+    let order: Vec<usize> = (0..footer.row_groups.len()).collect();
+    for leaf in 0..footer.columns.len() {
+        let engine = oracle::column(&engine_file, leaf).unwrap();
+        let longest = match &engine.values {
+            oracle::Values::Bytes { offsets, .. } => offsets.windows(2).map(|w| w[1] - w[0]).max(),
+            _ => None,
+        };
+        let longest = longest.unwrap_or(0) as usize;
+        let largest = order
+            .iter()
+            .map(|&g| footer.chunk(g, leaf).uncompressed)
+            .max();
+        let largest = largest.unwrap_or(0) as usize;
+        let strings = longest.max(1) + rng.below(4 * longest as u64 + 64) as usize;
+        let config = config(rng, vec![leaf], (2 * largest, 8 * largest + 64, strings));
+        let config = Config {
+            read_bytes: config.read_bytes.max(1 << 10) * [1, 16][rng.below(2) as usize],
+            ..config
+        };
+        let mut ours = rows::empty(footer.columns[leaf].layout.unwrap().physical);
+        scan(
+            &bytes,
+            footer.clone(),
+            config,
+            &order,
+            rng,
+            seen,
+            false,
+            |batch| {
+                let (out, strings) = batch.column(0);
+                rows::append(&mut ours, out, batch.rows, strings);
+            },
+        )
+        .unwrap();
+        if let Some(diff) = first_difference(&ours, &engine) {
+            panic!("{} {}: {diff}", path.display(), engine.name);
+        }
+    }
+}
+
+fn fixtures() -> Vec<PathBuf> {
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let files: Vec<PathBuf> = [
+        here.join("../../tests/fixtures"),
+        here.join("tests/fixtures"),
+    ]
+    .iter()
+    .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+    .map(|entry| entry.unwrap().path())
+    .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
+    .collect();
+    assert_eq!(files.len(), 7);
+    files
+}
+
+#[test]
+fn every_fixture_column_matches_the_engine() {
+    let _watchdog = watchdog();
+    let (mut rng, mut seen) = (Rng(32), Seen::default());
+    for path in fixtures() {
+        check_file(&path, &mut rng, &mut seen);
+    }
+    println!("{seen:?}");
+}
+
+#[test]
+fn every_hits_column_matches_the_engine() {
+    let _watchdog = watchdog();
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = here.join("../../data/hits_subset_500k.parquet");
+    let (mut rng, mut seen) = (Rng(33), Seen::default());
+    check_file(&path, &mut rng, &mut seen);
+    println!("{seen:?}");
+}
+
+/// A test file's bytes and footer.
+fn read_file(path: &Path) -> (Vec<u8>, Footer) {
+    let bytes = std::fs::read(path).unwrap();
+    let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
+    let range = footer::metadata_range(bytes.len() as u64, tail).unwrap();
+    let metadata = &bytes[range.start as usize..range.end as usize];
+    let footer = footer::read(metadata, range.start).unwrap();
+    (bytes, footer)
+}
+
+/// Each test file cut short, its footer intact and the bytes past the cut zeros. The small
+/// files are cut at every byte, all their columns scanned; the others at the first 100 bytes of
+/// every chunk, where headers are cut, its column scanned alone, and at 200 places at random,
+/// all their columns scanned.
+#[test]
+fn truncated_files_end_in_rows_or_an_error() {
+    let _watchdog = watchdog();
+    let (mut rng, mut seen) = (Rng(37), Seen::default());
+    let (mut scans, mut errors) = (0, 0);
+    for path in fixtures() {
+        let (file, footer) = read_file(&path);
+        let (columns, groups) = (footer.columns.len(), footer.row_groups.len());
+        let chunks = || (0..groups).flat_map(|g| (0..columns).map(move |c| (g, c)));
+        let end = |(g, c)| footer.chunk(g, c).start + footer.chunk(g, c).len;
+        let data_end = chunks().map(end).max().unwrap();
+        let all: Vec<usize> = (0..columns).collect();
+        // Where to cut, and the columns to scan.
+        let cuts: Vec<(u64, Vec<usize>)> = match data_end < 2048 {
+            true => (4..data_end).map(|cut| (cut, all.clone())).collect(),
+            false => chunks()
+                .flat_map(|(g, c)| {
+                    let start = footer.chunk(g, c).start;
+                    (0..100).map(move |d| (start + d, vec![c]))
+                })
+                .chain((0..200).map(|_| (4 + rng.below(data_end - 4), all.clone())))
+                .collect(),
+        };
+        let largest = |c| {
+            (0..groups)
+                .map(|g| footer.chunk(g, c).uncompressed as usize)
+                .max()
+        };
+        let largest = |c| largest(c).unwrap();
+        let page_bytes = (0..columns).map(|c| 2 * largest(c)).sum();
+        let dictionary_bytes = (0..columns).map(|c| 8 * largest(c) + 64).sum();
+        let budgets = (page_bytes, dictionary_bytes, 1 << 16);
+        let base = config(&mut rng, Vec::new(), budgets);
+        let order: Vec<usize> = (0..groups).collect();
+        let mut cut_file = file.clone();
+        for (cut, planned) in cuts {
+            let cut = cut as usize;
+            let config = Config {
+                columns: planned,
+                read_bytes: base.read_bytes.max(1 << 10),
+                ..base.clone()
+            };
+            cut_file[cut..].fill(0);
+            let footer = footer.clone();
+            let scanned = scan(
+                &cut_file,
+                footer,
+                config,
+                &order,
+                &mut rng,
+                &mut seen,
+                false,
+                |_| {},
+            );
+            cut_file[cut..].copy_from_slice(&file[cut..]);
+            scans += 1;
+            errors += usize::from(scanned.is_err());
+        }
+    }
+    println!("{scans} scans, {errors} errors");
+    assert!(
+        scans > 5000 && errors * 10 > scans * 9,
+        "{scans} scans, {errors} errors"
+    );
+}
+
+/// A failed read ends the scan in `Failed`, and every later step says so again.
+#[test]
+fn a_failed_read_fails_the_scan() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(34);
+    let (mut seen, mut failed) = (Seen::default(), 0);
+    for _ in 0..200 {
+        let (file, config, order) = synthetic(&mut rng);
+        let scanned = scan(
+            &file.bytes,
+            file.footer,
+            config,
+            &order,
+            &mut rng,
+            &mut seen,
+            true,
+            |_| {},
+        );
+        match scanned {
+            Ok(()) => {}
+            Err(Error::Read(_)) => failed += 1,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(failed > 50, "{failed}");
+}
+
+/// A footer whose row group has a row more or fewer than its pages hold, as a writer can give
+/// while keeping the file's total, ends the scan in an error naming that row group: a row more
+/// is `Rows`; a row fewer is `Rows`, or `Bytes` if a page lies wholly past the rows; a row
+/// group that had none fails on its one empty page.
+#[test]
+fn rows_the_pages_do_not_hold_are_errors() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(38);
+    let mut seen = Seen::default();
+    let (mut more, mut fewer, mut empty) = (0, 0, 0);
+    for _ in 0..300 {
+        let (file, config, order) = synthetic(&mut rng);
+        let mut footer = file.footer;
+        let g = order[rng.below(order.len() as u64) as usize];
+        let written = footer.row_groups[g];
+        let fewer_rows = written > 1 && rng.one_in(2);
+        footer.row_groups[g] = match fewer_rows {
+            true => written - 1,
+            false => written + 1,
+        };
+        let expected = |problem| match (written, fewer_rows) {
+            (0, _) => true,
+            (_, true) => matches!(problem, Problem::Rows | Problem::Bytes),
+            (_, false) => problem == Problem::Rows,
+        };
+        (more, fewer, empty) = match (written, fewer_rows) {
+            (0, _) => (more, fewer, empty + 1),
+            (_, true) => (more, fewer + 1, empty),
+            (_, false) => (more + 1, fewer, empty),
+        };
+        let scanned = scan(
+            &file.bytes,
+            footer,
+            config,
+            &order,
+            &mut rng,
+            &mut seen,
+            false,
+            |_| {},
+        );
+        match scanned {
+            Err(Error::Column(ColumnError {
+                row_group, problem, ..
+            })) if row_group == g && expected(problem) => {}
+            other => panic!("row group {g} of {written} rows: {other:?}"),
+        }
+    }
+    assert!(
+        more > 100 && fewer > 50 && empty > 5,
+        "{more} more, {fewer} fewer, {empty} empty"
+    );
+}
+
+/// A footer saying a byte-array chunk's pages hold only dictionary ids, when some hold values,
+/// leaves its column no room in the string buffer: a value that is not empty is too long, an
+/// error naming the column and row group.
+#[test]
+fn a_footer_listing_too_little_leaves_values_no_room() {
+    let _watchdog = watchdog();
+    let (mut rng, mut seen) = (Rng(40), Seen::default());
+    let mut scans = 0;
+    while scans < 100 {
+        let (mut file, config, order) = synthetic(&mut rng);
+        let chunks: Vec<(usize, usize)> = config
+            .columns
+            .iter()
+            .flat_map(|&c| (0..file.row_groups.len()).map(move |g| (g, c)))
+            .filter(|&(g, c)| file.row_groups[g].chunks[c].value_bytes > 0)
+            .collect();
+        let Some(&(g, c)) = chunks.get(rng.below(chunks.len().max(1) as u64) as usize) else {
+            continue;
+        };
+        file.row_groups[g].listings[c] = file::Listing::Ids;
+        let footer = file::footer(&file);
+        scans += 1;
+        let scanned = scan(
+            &file.bytes,
+            footer,
+            config,
+            &order,
+            &mut rng,
+            &mut seen,
+            false,
+            |_| {},
+        );
+        let too_long = ColumnError {
+            column: c,
+            row_group: g,
+            problem: Problem::ValueTooLong,
+        };
+        assert_eq!(scanned, Err(Error::Column(too_long)));
+    }
+}
+
+/// A footer saying a column's pages hold no dictionary ids in any row group, when some do,
+/// leaves its output no room for them: an error naming the column and the first row group
+/// read whose pages hold them.
+#[test]
+fn a_footer_listing_no_ids_leaves_ids_no_room() {
+    let _watchdog = watchdog();
+    let (mut rng, mut seen) = (Rng(41), Seen::default());
+    let mut scans = 0;
+    while scans < 100 {
+        let (mut file, mut config, order) = synthetic(&mut rng);
+        let groups = &file.row_groups;
+        let ids = |g: usize, c: usize| groups[g].rows > 0 && groups[g].chunks[c].pages[2] > 0;
+        let columns: Vec<usize> = config
+            .columns
+            .iter()
+            .copied()
+            .filter(|&c| order.iter().any(|&g| ids(g, c)))
+            .collect();
+        let Some(&c) = columns.get(rng.below(columns.len().max(1) as u64) as usize) else {
+            continue;
+        };
+        let g = *order.iter().find(|&&g| ids(g, c)).unwrap();
+        for group in &mut file.row_groups {
+            group.listings[c] = file::Listing::Values;
+        }
+        file.footer = file::footer(&file);
+        config.string_bytes = file.string_bytes(&config.columns, 0);
+        scans += 1;
+        let scanned = scan(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            &order,
+            &mut rng,
+            &mut seen,
+            false,
+            |_| {},
+        );
+        let undeclared = ColumnError {
+            column: c,
+            row_group: g,
+            problem: Problem::UndeclaredIds,
+        };
+        assert_eq!(scanned, Err(Error::Column(undeclared)));
+    }
+}
+
+/// Settings that cannot work are errors when the scanner is built, and from `bytes_for`.
+#[test]
+fn settings_that_cannot_work_are_errors() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(35);
+    let (file, config, _) = synthetic(&mut rng);
+    let footer = &file.footer;
+    let n = footer.columns.len();
+    let cases = [
+        (
+            Config {
+                batch_rows: 0,
+                ..config.clone()
+            },
+            Setting::BatchRows,
+        ),
+        (
+            Config {
+                window: 0,
+                ahead: 0,
+                ..config.clone()
+            },
+            Setting::Window,
+        ),
+        (
+            Config {
+                ahead: config.window,
+                ..config.clone()
+            },
+            Setting::Ahead,
+        ),
+        (
+            Config {
+                read_bytes: 0,
+                ..config.clone()
+            },
+            Setting::ReadBytes,
+        ),
+        (
+            Config {
+                header_bytes: 0,
+                ..config.clone()
+            },
+            Setting::HeaderBytes,
+        ),
+        (
+            Config {
+                queued_row_groups: 0,
+                ..config.clone()
+            },
+            Setting::QueuedRowGroups,
+        ),
+        (
+            Config {
+                columns: vec![n],
+                ..config.clone()
+            },
+            Setting::Columns,
+        ),
+        (
+            Config {
+                columns: vec![0, 0],
+                ..config.clone()
+            },
+            Setting::Columns,
+        ),
+    ];
+    for (config, setting) in cases {
+        assert_eq!(bytes_for(footer, &config), Err(Error::Config(setting)));
+        let built = Scanner::new(footer.clone(), config).map(|_| ());
+        assert_eq!(built, Err(Error::Config(setting)));
+    }
+    assert!(bytes_for(footer, &config).is_ok());
+}
+
+/// A planned column v2 cannot decode, or one of its chunks, is an error naming it, found
+/// before anything is allocated; planning the other columns alone works.
+#[test]
+fn unsupported_columns_and_chunks_are_errors() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(37);
+    for _ in 0..50 {
+        let (file, config, _) = synthetic(&mut rng);
+        let planned = &config.columns;
+        let column = planned[rng.below(planned.len() as u64) as usize];
+        let row_group = rng.below(file.row_groups.len() as u64) as usize;
+        let cases = [
+            (
+                file::Unreadable::Physical { column, code: 3 },
+                None,
+                Unsupported::Physical(3),
+            ),
+            (
+                file::Unreadable::Codec {
+                    row_group,
+                    column,
+                    code: 6,
+                },
+                Some(row_group),
+                Unsupported::Codec(6),
+            ),
+        ];
+        for (unreadable, row_group, why) in cases {
+            let footer = file::footer_with(&file, unreadable);
+            let error = Err(Error::Unsupported {
+                column,
+                row_group,
+                why,
+            });
+            assert_eq!(bytes_for(&footer, &config).map(|_| ()), error);
+            assert_eq!(
+                Scanner::new(footer.clone(), config.clone()).map(|_| ()),
+                error
+            );
+            let others = Config {
+                columns: planned.iter().filter(|&&c| c != column).copied().collect(),
+                ..config.clone()
+            };
+            if !others.columns.is_empty() {
+                assert!(Scanner::new(footer, others).is_ok());
+            }
+        }
+    }
+}
+
+/// The scanner asks for the next row group as soon as it has room and nothing left to read, not
+/// once decoding waits, so that reads go on while it decodes. With two row groups queued and
+/// one read for both, it asks the moment the first one's last batch is out.
+#[test]
+fn row_groups_are_asked_for_as_soon_as_there_is_room() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(39);
+    let mut checked = 0;
+    while checked < 100 {
+        let (file, config, _) = synthetic(&mut rng);
+        let rows_of = file.footer.row_groups.clone();
+        let groups = rows_of.len();
+        if groups < 3 || rows_of.contains(&0) {
+            continue;
+        }
+        let config = Config {
+            batch_rows: 1 + rng.below(100) as usize,
+            window: 2,
+            ahead: 1,
+            read_bytes: file.bytes.len(),
+            gap_bytes: file.bytes.len() as u64,
+            queued_row_groups: 2,
+            ..config
+        };
+        let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+        let (mut given, mut answer) = (0, Vec::new());
+        let mut batched = vec![0u64; groups];
+        // A row group has ended, others are left, and the scanner has not yet asked.
+        let mut owed = false;
+        let mut next = Next::Poll;
+        loop {
+            let event = match next {
+                Next::Poll => Event::Poll,
+                Next::Done(op) => Event::Done(op),
+                Next::Give => Event::RowGroups(&answer),
+                Next::End => Event::NoMoreRowGroups,
+                Next::Failed(_) => unreachable!(),
+            };
+            next = match scanner.step(event) {
+                Action::Read { op, offset, len } => {
+                    let buf = scanner.read_buffer(op).expect("a read just asked for");
+                    buf.copy_from_slice(&file.bytes[offset as usize..][..len]);
+                    Next::Done(op)
+                }
+                Action::NeedRowGroups { room } => {
+                    checked += usize::from(owed);
+                    owed = false;
+                    let n = room.min(groups - given);
+                    answer.clear();
+                    answer.extend(given..given + n);
+                    given += n;
+                    match n {
+                        0 => Next::End,
+                        _ => Next::Give,
+                    }
+                }
+                Action::Batch(batch) => {
+                    let g = batch.row_group;
+                    assert!(!owed, "row group {g} decoded before the next was asked for");
+                    batched[g] += batch.rows as u64;
+                    owed = batched[g] == rows_of[g] && given < groups;
+                    Next::Poll
+                }
+                Action::Done => break,
+                other => panic!("{other:?}"),
+            };
+        }
+    }
+}
+
+/// The scanner of `file` with `config`, having asked for row groups.
+fn asking(file: &file::File, config: Config) -> (Scanner, usize) {
+    let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+    match scanner.step(Event::Poll) {
+        Action::NeedRowGroups { room } => (scanner, room),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Row groups beyond the room asked for, none, not in the file, or after there were to be no
+/// more are errors.
+#[test]
+fn row_groups_given_wrongly_are_errors() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(36);
+    let (file, config, _) = synthetic(&mut rng);
+    let groups = file.row_groups.len();
+    let failed = |action: Action<'_>| matches!(action, Action::Failed(Error::RowGroups));
+    let (mut scanner, room) = asking(&file, config.clone());
+    let too_many: Vec<usize> = (0..room + 1).map(|g| g % groups).collect();
+    assert!(failed(scanner.step(Event::RowGroups(&too_many))));
+    let (mut scanner, _) = asking(&file, config.clone());
+    assert!(failed(scanner.step(Event::RowGroups(&[]))));
+    let (mut scanner, _) = asking(&file, config.clone());
+    assert!(failed(scanner.step(Event::RowGroups(&[groups]))));
+    let (mut scanner, _) = asking(&file, config.clone());
+    assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
+    assert!(failed(scanner.step(Event::RowGroups(&[0]))));
+    // Given none at all, the scan is done at once.
+    let (mut scanner, _) = asking(&file, config);
+    assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
+}

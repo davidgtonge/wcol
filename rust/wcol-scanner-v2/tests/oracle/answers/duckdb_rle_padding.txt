@@ -1,0 +1,3 @@
+# DuckDB's answers for duckdb_rle_padding.parquet; see duckdb_answers.py.
+d|int|10000|245000|0
+p|int|10000|21471420284490|907857110

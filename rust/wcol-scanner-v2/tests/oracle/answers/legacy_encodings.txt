@@ -1,0 +1,7 @@
+# DuckDB's answers for legacy_encodings.parquet; see duckdb_answers.py.
+i32|int|8|129|-109
+i64|int|8|116|-38
+f32|float|8|-2.25|9.5
+f64|float|8|-0.5|8.125
+ba|bytes|8|18|8
+dba|bytes|8|29|8

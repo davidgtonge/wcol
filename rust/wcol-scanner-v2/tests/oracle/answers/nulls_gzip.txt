@@ -1,0 +1,10 @@
+# DuckDB's answers for nulls_gzip.parquet; see duckdb_answers.py.
+i32|int|25714|12845455|919
+i64|int|27272|408933959207276|3106375504
+f32|float|24000|0.25|24.75
+f64|float|27692|-99.875|3649.875
+b|int|20000|10000|0
+low|bytes|26666|67198|46
+high|bytes|28235|158955|28235
+u_low|bytes|28421|454736|40
+u_high|bytes|28695|459120|28695

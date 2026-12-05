@@ -1,0 +1,3 @@
+# DuckDB's answers for duckdb_nulls.parquet; see duckdb_answers.py.
+d|int|9411|230628|50
+p|int|9565|20542334111913|115816703

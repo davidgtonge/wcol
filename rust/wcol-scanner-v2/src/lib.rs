@@ -1,0 +1,1029 @@
+//! WCOL scanner v2: decodes Parquet column chunks into batches, with memory bounded by one
+//! scan-wide budget and sized exactly when the scanner is built.
+//!
+//! Sans-I/O. The host performs the reads the scanner asks for, into buffers the scanner lends
+//! it by operation id ([`Scanner::read_buffer`]), and reports each completion by that id. Pure
+//! kernels decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`, and the plan
+//! and its phases in `docs/scanner-v2-plan.md` at the repository root.
+#![forbid(unsafe_code)]
+
+pub mod arena;
+mod bytes;
+pub mod codec;
+pub mod column;
+pub mod delta;
+pub mod encoding;
+pub mod footer;
+pub mod levels;
+pub mod page;
+pub mod schedule;
+#[cfg(test)]
+mod testing;
+
+use std::collections::TryReserveError;
+use std::ops::Range;
+
+use arena::Arena;
+use codec::Decompressor;
+use column::{
+    Column, ColumnError, Context, Data, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
+    Values,
+};
+use encoding::{Encoding, Physical};
+use footer::{Footer, Unsupported};
+use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
+
+/// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The columns to decode, by index in the file, ascending.
+    pub columns: Vec<usize>,
+    /// The most rows a batch holds.
+    pub batch_rows: usize,
+    /// The page arena, holding each planned column's current page, decompressed.
+    pub page_bytes: usize,
+    /// A row group's dictionaries.
+    pub dictionary_bytes: usize,
+    /// Byte-array values, split afresh for each row group into a region for each column that
+    /// may need one (see [`string_share`]).
+    pub string_bytes: usize,
+    /// The most reads in flight, each into a buffer of `read_bytes`.
+    pub window: usize,
+    /// The most buffers holding only bytes read ahead; below `window`.
+    pub ahead: usize,
+    pub read_bytes: usize,
+    /// The widest gap between adjacent chunks that one read bridges.
+    pub gap_bytes: u64,
+    /// The longest page header.
+    pub header_bytes: usize,
+    /// The most row groups held at once: the one being decoded, and those read ahead. At least
+    /// `window`, so that reading ahead can fill it: a row group is asked for only once another
+    /// is decoded, which waits on its reads.
+    pub queued_row_groups: usize,
+}
+
+/// Why a scan fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A setting that cannot work.
+    Config(Setting),
+    /// A planned column, or one of its chunks, that v2 cannot decode; `row_group` is `None`
+    /// for the column itself.
+    Unsupported {
+        column: usize,
+        row_group: Option<usize>,
+        why: Unsupported,
+    },
+    /// The scan's memory could not be allocated.
+    OutOfMemory,
+    Column(ColumnError),
+    /// The host failed this read.
+    Read(Op),
+    /// Row groups given that the file does not have, none, more than the room asked for, or
+    /// after there were to be no more.
+    RowGroups,
+}
+
+/// A setting that cannot work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// Columns not ascending, or not in the file.
+    Columns,
+    BatchRows,
+    Window,
+    /// Not below the window.
+    Ahead,
+    ReadBytes,
+    /// No room for a page header.
+    HeaderBytes,
+    QueuedRowGroups,
+}
+
+impl From<TryReserveError> for Error {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<ColumnError> for Error {
+    fn from(error: ColumnError) -> Self {
+        Self::Column(error)
+    }
+}
+
+/// What the host tells the scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event<'a> {
+    Poll,
+    /// The read's buffer is filled.
+    Done(Op),
+    /// The read could not be done. The scan fails.
+    Failed(Op),
+    /// Row groups to scan, at least one and at most the room asked for, in any later step.
+    RowGroups(&'a [usize]),
+    /// No more row groups will be given.
+    NoMoreRowGroups,
+}
+
+/// What the scanner asks of the host.
+#[derive(Debug)]
+pub enum Action<'a> {
+    /// Read `len` bytes of the file from `offset` into [`Scanner::read_buffer`] for `op`, at
+    /// any time before saying [`Event::Done`] with `op`.
+    Read {
+        op: Op,
+        offset: u64,
+        len: usize,
+    },
+    /// The next rows, lent until the next step.
+    Batch(Batch<'a>),
+    /// Give up to `room` row groups, or say there are no more.
+    NeedRowGroups {
+        room: usize,
+    },
+    /// Reads are in flight, or row groups asked for, and nothing else can be done.
+    Wait,
+    Done,
+    /// The scan failed: every later step says so again.
+    Failed(Error),
+}
+
+/// What an output's rows index, as its mode says: nothing else for numbers' values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup<'a> {
+    /// Byte arrays' values, back to back, which the output's ends index.
+    Strings(&'a [u8]),
+    /// The dictionary the output's ids index.
+    Dictionary(Entries<'a>),
+}
+
+/// A batch: `rows` rows of row group `row_group`, in each planned column.
+pub struct Batch<'a> {
+    pub row_group: usize,
+    pub rows: usize,
+    outputs: &'a [Output],
+    columns: &'a [Column],
+    dictionaries: &'a Dictionaries,
+    strings: &'a [u8],
+    regions: &'a [Range<usize>],
+}
+
+impl std::fmt::Debug for Batch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            row_group, rows, ..
+        } = self;
+        write!(f, "Batch {{ row_group: {row_group}, rows: {rows} }}")
+    }
+}
+
+impl Batch<'_> {
+    /// Planned column `k`'s output, whose first [`Batch::rows`] rows are the batch's, and what
+    /// its rows index.
+    pub fn column(&self, k: usize) -> (&Output, Option<Lookup<'_>>) {
+        let output = &self.outputs[k];
+        let lookup = match output.data() {
+            Data::Ids(_) => {
+                let dictionary = self.columns[k].dictionary(self.dictionaries);
+                Some(Lookup::Dictionary(
+                    dictionary.expect("ids index a dictionary"),
+                ))
+            }
+            Data::Values(Values::Bytes { used, .. }) => Some(Lookup::Strings(
+                &self.strings[self.regions[k].start..][..*used],
+            )),
+            Data::Values(_) => None,
+        };
+        (output, lookup)
+    }
+}
+
+/// Whether row groups can be asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Supply {
+    Open,
+    Asked,
+    Ended,
+}
+
+/// Where the batch being built is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    /// No row group is being decoded.
+    Idle,
+    /// The batch rule is at column `order[at]`, with the batch at most `rows` rows.
+    Filling { at: usize, rows: usize },
+    /// A batch of `rows` rows is lent; the next step keeps the rows past it.
+    Lent { rows: usize },
+}
+
+/// What a step decided, before anything is lent.
+enum Step {
+    Read(Read),
+    Batch { rows: usize },
+    NeedRowGroups { room: usize },
+    Wait,
+    Done,
+}
+
+/// A scan of one file, driven by [`Scanner::step`].
+pub struct Scanner {
+    footer: Footer,
+    config: Config,
+    supply: Supply,
+    /// Row groups given, in order; the first is being decoded.
+    row_groups: Vec<usize>,
+    /// Their planned columns' chunks, row group by row group, each in planned order. A row
+    /// group of no rows has empty chunks: none of its bytes are read.
+    chunks: Vec<Chunk>,
+    /// The first row group's columns, and its rows given in batches.
+    columns: Vec<Column>,
+    done: u64,
+    /// The order the batch rule fills columns in: the first `bytes_columns` hold byte arrays.
+    order: Vec<usize>,
+    bytes_columns: usize,
+    outputs: Vec<Output>,
+    /// `string_bytes`, and each planned column's region of it in the row group being decoded.
+    strings: Vec<u8>,
+    regions: Vec<Range<usize>>,
+    progress: Progress,
+    /// Columns waiting for a page, the head loading.
+    queue: Vec<usize>,
+    arena: Arena,
+    dictionaries: Dictionaries,
+    decompressor: Decompressor,
+    header: Vec<u8>,
+    buffers: Vec<Buffer>,
+    /// `window` buffers of `read_bytes`, back to back.
+    data: Vec<u8>,
+    next_op: u64,
+    drops: u64,
+    failed: Option<Error>,
+}
+
+/// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
+pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
+    check(footer, config)?;
+    let n = config.columns.len();
+    let output = |&column: &usize| {
+        let (physical, rows) = (physical(footer, column), config.batch_rows);
+        Output::bytes_for(physical, rows, id_room(footer, column))
+    };
+    let outputs = config.columns.iter().map(output);
+    let parts = [
+        Arena::bytes_for(config.page_bytes, n),
+        Dictionaries::bytes_for(config.dictionary_bytes),
+        config.header_bytes,
+        outputs.fold(0, usize::saturating_add),
+        bytes::<Output>(n),
+        config.string_bytes,
+        bytes::<Range<usize>>(n),
+        bytes::<Column>(n),
+        // The fill order and the load queue.
+        bytes::<usize>(n).saturating_mul(2),
+        bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
+        bytes::<usize>(config.queued_row_groups),
+        bytes::<Buffer>(config.window),
+        config.window.saturating_mul(config.read_bytes),
+    ];
+    Ok(parts.into_iter().fold(0, usize::saturating_add))
+}
+
+/// Column `column`'s output has room for dictionary ids if its footer says its pages may hold
+/// them in a row group that is read: one of some rows.
+fn id_room(footer: &Footer, column: usize) -> IdRoom {
+    let ids = |g| footer.chunk(g, column).may_use(Encoding::Dictionary);
+    match read_row_groups(footer).any(ids) {
+        true => IdRoom::Rows,
+        false => IdRoom::None,
+    }
+}
+
+/// The row groups a scan reads: those of some rows.
+fn read_row_groups(footer: &Footer) -> impl Iterator<Item = usize> + Clone + '_ {
+    (0..footer.row_groups.len()).filter(|&g| footer.row_groups[g] > 0)
+}
+
+fn bytes<T>(len: usize) -> usize {
+    len.saturating_mul(size_of::<T>())
+}
+
+/// A planned column's physical type: [`check_columns`] found its layout supported.
+fn physical(footer: &Footer, column: usize) -> Physical {
+    let layout = footer.columns[column].layout;
+    layout.expect("checked").physical
+}
+
+fn holds_bytes(physical: Physical) -> bool {
+    matches!(
+        physical,
+        Physical::ByteArray | Physical::FixedLenByteArray(_)
+    )
+}
+
+/// The page arena and dictionary budget a scan of `columns` needs, and whether it needs a
+/// string buffer, from the footer alone, as a planner sizes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budgets {
+    pub page_bytes: usize,
+    pub dictionary_bytes: usize,
+    /// Some column may claim the string buffer ([`string_share`]): with none, `string_bytes`
+    /// can be 0.
+    pub strings: bool,
+}
+
+/// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
+/// alone, so that any file the footer describes fits:
+///
+/// - each page at most its chunk's uncompressed size, or twice that where the column's type and
+///   the footer allow DELTA_BYTE_ARRAY, whose pages keep their previous value beside them in the
+///   arena;
+/// - each dictionary at most that size, times how many times its page's size the dictionary
+///   budget charges it ([`entry_factor`]).
+///
+/// Row groups of no rows are not read, so need nothing.
+pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
+    check_columns(footer, columns)?;
+    let mut most = (0usize, 0usize);
+    for g in read_row_groups(footer) {
+        let mut group = (0usize, 0usize);
+        for &c in columns {
+            let (chunk, physical) = (footer.chunk(g, c), physical(footer, c));
+            let size = usize::try_from(chunk.uncompressed).unwrap_or(usize::MAX);
+            let delta = Encoding::DeltaByteArray;
+            let delta = encoding::supported(physical, delta) && chunk.may_use(delta);
+            let page = size.saturating_mul(if delta { 2 } else { 1 });
+            let dictionary = size.saturating_mul(entry_factor(physical));
+            group = (
+                group.0.saturating_add(page),
+                group.1.saturating_add(dictionary),
+            );
+        }
+        most = (most.0.max(group.0), most.1.max(group.1));
+    }
+    let claims = |&c: &usize| read_row_groups(footer).any(|g| string_share(footer, g, c).is_some());
+    Ok(Budgets {
+        page_bytes: most.0,
+        dictionary_bytes: most.1,
+        strings: columns.iter().any(claims),
+    })
+}
+
+/// How many times its page's size a dictionary's charge can be: the charge is the larger of
+/// that size and 4 bytes an entry, and an entry takes a bit in a PLAIN boolean page, `n` bytes
+/// for a fixed-length byte array of `n`, and at least 4 bytes for any other type.
+fn entry_factor(physical: Physical) -> usize {
+    match physical {
+        Physical::Boolean => 32,
+        Physical::FixedLenByteArray(n) => 4usize.div_ceil(n.max(1)),
+        _ => 1,
+    }
+}
+
+/// Column `column`'s claim on the string buffer in row group `row_group`: its chunk's
+/// uncompressed size, if it holds byte arrays and the footer says its data pages may hold values
+/// rather than dictionary ids. A column with no claim gets no region; a scan in which no column
+/// claims any needs no `string_bytes`. Panics if either index is out of range.
+pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<u64> {
+    let chunk = footer.chunk(row_group, column);
+    let values = [
+        Encoding::Plain,
+        Encoding::DeltaLengthByteArray,
+        Encoding::DeltaByteArray,
+    ];
+    let bytes = footer.columns[column]
+        .layout
+        .is_ok_and(|layout| holds_bytes(layout.physical));
+    let claims = bytes && values.iter().any(|&e| chunk.may_use(e));
+    claims.then_some(chunk.uncompressed)
+}
+
+/// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none,
+/// and the others all of `bytes`, in proportion to their sizes, so that their columns fill about
+/// the same rows. Allocates nothing given room for every share.
+fn split(
+    bytes: usize,
+    shares: impl Iterator<Item = Option<u64>> + Clone,
+    regions: &mut Vec<Range<usize>>,
+) {
+    let total: u128 = shares.clone().flatten().map(u128::from).sum();
+    // Sums scaled to below 2^64, so that `bytes` times one fits a u128.
+    let scale = 64u32.saturating_sub(total.leading_zeros());
+    let (mut sum, mut start) = (0u128, 0);
+    regions.clear();
+    regions.extend(shares.map(|share| {
+        sum += u128::from(share.unwrap_or(0));
+        // At most `bytes`, as `sum` is at most `total`, and all of it at the last share.
+        let fraction = (sum >> scale, total >> scale);
+        let end = (bytes as u128 * fraction.0)
+            .checked_div(fraction.1)
+            .unwrap_or(0) as usize;
+        let region = start..end;
+        start = end;
+        region
+    }));
+}
+
+/// Check that `config` can work on `footer`'s file, and that every planned column and chunk
+/// can be decoded.
+fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
+    check_columns(footer, &config.columns)?;
+    let fail = |setting| Err(Error::Config(setting));
+    match config {
+        Config { batch_rows: 0, .. } => return fail(Setting::BatchRows),
+        Config { window: 0, .. } => return fail(Setting::Window),
+        Config { ahead, window, .. } if ahead >= window => return fail(Setting::Ahead),
+        Config { read_bytes: 0, .. } => return fail(Setting::ReadBytes),
+        Config {
+            header_bytes: 0, ..
+        } => return fail(Setting::HeaderBytes),
+        Config {
+            queued_row_groups: 0,
+            ..
+        } => return fail(Setting::QueuedRowGroups),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Check that `columns` are ascending, in the file, and can be decoded, with every chunk.
+fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
+    let ascending = columns.windows(2).all(|w| w[0] < w[1]);
+    if !ascending || columns.last().is_some_and(|&c| c >= footer.columns.len()) {
+        return Err(Error::Config(Setting::Columns));
+    }
+    for &column in columns {
+        let unsupported = |row_group, why| Error::Unsupported {
+            column,
+            row_group,
+            why,
+        };
+        footer.columns[column]
+            .layout
+            .map_err(|why| unsupported(None, why))?;
+        for row_group in 0..footer.row_groups.len() {
+            footer
+                .column_type(row_group, column)
+                .map_err(|why| unsupported(Some(row_group), why))?;
+        }
+    }
+    Ok(())
+}
+
+/// An empty vector with room for exactly `len` items.
+fn room<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)?;
+    Ok(vec)
+}
+
+/// `len` copies of `value`, allocated exactly and fallibly: the scanner allocates only when it is
+/// built, and a budget too large for memory is an error, not an abort.
+pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserveError> {
+    let mut vec = room(len)?;
+    vec.resize(len, value);
+    Ok(vec)
+}
+
+impl Scanner {
+    /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer
+    /// the scan uses. Row groups are given as the scan asks for them.
+    pub fn new(footer: Footer, config: Config) -> Result<Self, Error> {
+        check(&footer, &config)?;
+        let n = config.columns.len();
+        let physical = |k: usize| physical(&footer, config.columns[k]);
+        let id_room = |k: usize| id_room(&footer, config.columns[k]);
+        let is_bytes = |k: usize| holds_bytes(physical(k));
+        let mut order = room(n)?;
+        order.extend((0..n).filter(|&k| is_bytes(k)));
+        let bytes_columns = order.len();
+        order.extend((0..n).filter(|&k| !is_bytes(k)));
+        let mut outputs = room(n)?;
+        for k in 0..n {
+            outputs.push(Output::new(physical(k), config.batch_rows, id_room(k))?);
+        }
+        Ok(Self {
+            supply: Supply::Open,
+            row_groups: room(config.queued_row_groups)?,
+            chunks: room(n.saturating_mul(config.queued_row_groups))?,
+            columns: room(n)?,
+            done: 0,
+            order,
+            bytes_columns,
+            outputs,
+            strings: filled(config.string_bytes, 0)?,
+            regions: room(n)?,
+            progress: Progress::Idle,
+            queue: room(n)?,
+            arena: Arena::new(config.page_bytes, n)?,
+            dictionaries: Dictionaries::new(config.dictionary_bytes)?,
+            decompressor: Decompressor::default(),
+            header: filled(config.header_bytes, 0)?,
+            buffers: filled(config.window, Buffer::Free)?,
+            data: filled(config.window.saturating_mul(config.read_bytes), 0)?,
+            next_op: 0,
+            drops: 0,
+            failed: None,
+            footer,
+            config,
+        })
+    }
+
+    /// The buffer read `op` fills, from when [`Action::Read`] asks for it until the host says
+    /// it is done: the host fills it whenever the bytes arrive. A buffer is reused only once its
+    /// read is done, so `None` means `op` is done or was never asked for.
+    pub fn read_buffer(&mut self, op: Op) -> Option<&mut [u8]> {
+        let (b, len) = self
+            .buffers
+            .iter()
+            .enumerate()
+            .find_map(|(b, buffer)| match buffer {
+                Buffer::Reading(read) if read.op == op => Some((b, read.len)),
+                _ => None,
+            })?;
+        Some(&mut self.data[b * self.config.read_bytes..][..len])
+    }
+
+    /// Buffers dropped so far because the queue's head would otherwise have waited forever.
+    pub fn drops(&self) -> u64 {
+        self.drops
+    }
+
+    /// Take the host's `event`, and say what the scan needs next. Allocates nothing.
+    pub fn step(&mut self, event: Event<'_>) -> Action<'_> {
+        if let Some(error) = self.failed {
+            return Action::Failed(error);
+        }
+        let step = match self.run(event) {
+            Ok(step) => step,
+            Err(error) => {
+                self.failed = Some(error);
+                return Action::Failed(error);
+            }
+        };
+        match step {
+            Step::Read(read) => Action::Read {
+                op: read.op,
+                offset: read.at,
+                len: read.len,
+            },
+            Step::Batch { rows } => Action::Batch(Batch {
+                row_group: self.row_groups[0],
+                rows,
+                outputs: &self.outputs,
+                columns: &self.columns,
+                dictionaries: &self.dictionaries,
+                strings: &self.strings,
+                regions: &self.regions,
+            }),
+            Step::NeedRowGroups { room } => Action::NeedRowGroups { room },
+            Step::Wait => Action::Wait,
+            Step::Done => Action::Done,
+        }
+    }
+
+    /// In order: keep the window full, ask for row groups, load what has arrived, decode.
+    fn run(&mut self, event: Event<'_>) -> Result<Step, Error> {
+        self.take(event)?;
+        if let Progress::Lent { rows } = self.progress {
+            self.keep(rows);
+        }
+        loop {
+            if let Some(step) = self.read() {
+                return Ok(step);
+            }
+            // Before decoding, so that reads go on while it decodes.
+            let room = self.config.queued_row_groups - self.row_groups.len();
+            let read_all = self.chunks.iter().all(|c| c.cursor == c.end);
+            if self.supply == Supply::Open && room > 0 && read_all {
+                self.supply = Supply::Asked;
+                return Ok(Step::NeedRowGroups { room });
+            }
+            if self.load()? {
+                continue;
+            }
+            match self.decode()? {
+                Decode::Batch(rows) => return Ok(Step::Batch { rows }),
+                Decode::Queued => continue,
+                Decode::Waiting => {}
+            }
+            let ended = self.supply == Supply::Ended && self.row_groups.is_empty();
+            return Ok(if ended { Step::Done } else { Step::Wait });
+        }
+    }
+
+    fn take(&mut self, event: Event<'_>) -> Result<(), Error> {
+        match event {
+            Event::Poll => {}
+            Event::Done(op) => {
+                schedule::complete(&mut self.buffers, op);
+            }
+            Event::Failed(op) => {
+                let in_flight = |b: &Buffer| matches!(b, Buffer::Reading(read) if read.op == op);
+                if self.buffers.iter().any(in_flight) {
+                    return Err(Error::Read(op));
+                }
+            }
+            Event::RowGroups(given) => self.admit(given)?,
+            Event::NoMoreRowGroups => self.supply = Supply::Ended,
+        }
+        Ok(())
+    }
+
+    /// Queue the row groups given, and begin the first if none is being decoded.
+    fn admit(&mut self, given: &[usize]) -> Result<(), Error> {
+        let room = self.config.queued_row_groups - self.row_groups.len();
+        let known = given.iter().all(|&g| g < self.footer.row_groups.len());
+        let counted = (1..=room).contains(&given.len());
+        if self.supply == Supply::Ended || !counted || !known {
+            return Err(Error::RowGroups);
+        }
+        self.supply = Supply::Open;
+        let idle = self.row_groups.is_empty();
+        for &g in given {
+            self.row_groups.push(g);
+            let rows = self.footer.row_groups[g];
+            for &column in &self.config.columns {
+                let chunk = self.footer.chunk(g, column);
+                let end = chunk.start + if rows == 0 { 0 } else { chunk.len };
+                self.chunks.push(Chunk::new(chunk.start, end));
+            }
+        }
+        if idle {
+            self.begin();
+        }
+        Ok(())
+    }
+
+    /// Begin decoding the first row group given, passing over those of no rows, and split the
+    /// string buffer for it. The outputs are empty, since batches end with row groups.
+    fn begin(&mut self) {
+        let n = self.config.columns.len();
+        self.progress = Progress::Idle;
+        while let Some(&g) = self.row_groups.first() {
+            let rows = self.footer.row_groups[g];
+            if rows == 0 {
+                self.row_groups.remove(0);
+                self.chunks.drain(..n);
+                continue;
+            }
+            self.columns.clear();
+            for (slot, &index) in self.config.columns.iter().enumerate() {
+                let column = self.footer.column_type(g, index).expect("checked");
+                let chunk = self.footer.chunk(g, index);
+                self.columns
+                    .push(Column::new(index, g, slot, column, chunk, rows));
+            }
+            debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
+            let shares = self
+                .config
+                .columns
+                .iter()
+                .map(|&c| string_share(&self.footer, g, c));
+            split(self.config.string_bytes, shares, &mut self.regions);
+            self.queue.clear();
+            self.queue.extend(0..n);
+            self.done = 0;
+            self.progress = self.filling(rows);
+            return;
+        }
+    }
+
+    /// The next batch of a row group of `rows` rows.
+    fn filling(&self, rows: u64) -> Progress {
+        let left = rows - self.done;
+        Progress::Filling {
+            at: 0,
+            rows: left.min(self.config.batch_rows as u64) as usize,
+        }
+    }
+
+    /// Keep the rows read past the lent batch of `rows` rows, and end the row group if the
+    /// batch was its last.
+    fn keep(&mut self, rows: usize) {
+        for (output, region) in self.outputs.iter_mut().zip(&self.regions) {
+            output.keep_from(rows, &mut self.strings[region.clone()]);
+        }
+        self.done += rows as u64;
+        let total = self.footer.row_groups[self.row_groups[0]];
+        if self.done < total {
+            self.progress = self.filling(total);
+            return;
+        }
+        self.dictionaries.clear();
+        self.row_groups.remove(0);
+        self.chunks.drain(..self.config.columns.len());
+        self.begin();
+    }
+
+    /// Free what buffers it can, and issue the next read, dropping buffers as the schedule
+    /// says.
+    fn read(&mut self) -> Option<Step> {
+        let limits = Limits {
+            read_bytes: self.config.read_bytes,
+            gap_bytes: self.config.gap_bytes,
+            ahead: self.config.ahead,
+        };
+        loop {
+            let taken = taken(&self.columns, &self.footer, &self.row_groups, &self.config);
+            schedule::release(&mut self.buffers, &self.chunks, &taken);
+            let next = schedule::next(&self.buffers, &self.chunks, &self.queue, &taken, limits);
+            match next? {
+                Next::Read { buffer, at, len } => {
+                    let read = Read {
+                        op: Op(self.next_op),
+                        at,
+                        len,
+                    };
+                    self.next_op += 1;
+                    schedule::issue(&mut self.buffers, &mut self.chunks, buffer, read);
+                    return Some(Step::Read(read));
+                }
+                Next::Drop { buffer } => {
+                    schedule::drop_read(&mut self.buffers, &mut self.chunks, buffer, taken);
+                    self.drops += 1;
+                }
+            }
+        }
+    }
+
+    /// Load the queue's pages from the filled buffers, head first, for as long as the head's
+    /// next bytes are in one. Whether any were taken.
+    fn load(&mut self) -> Result<bool, Error> {
+        let mut took = false;
+        while let Some(&k) = self.queue.first() {
+            let at = self.columns[k].at();
+            let filled = self
+                .buffers
+                .iter()
+                .enumerate()
+                .find_map(|(b, buffer)| match buffer {
+                    Buffer::Filled(read) if read.holds(at) => Some((b, *read)),
+                    _ => None,
+                });
+            let (input, input_at) = match filled {
+                Some((b, read)) => (
+                    &self.data[b * self.config.read_bytes..][..read.len],
+                    read.at,
+                ),
+                // A column at its chunk's end that waits for a page has rows its pages do not
+                // hold: given nothing, it says so. No read would ever reach it.
+                None if at == self.chunks[k].end => (&[][..], at),
+                None => break,
+            };
+            let mut cx = Context {
+                arena: &mut self.arena,
+                dictionaries: &mut self.dictionaries,
+                decompressor: &mut self.decompressor,
+                header: &mut self.header,
+                strings: &mut [],
+            };
+            took = true;
+            match self.columns[k].load(input, input_at, &mut cx)? {
+                Load::Ready => {
+                    self.queue.remove(0);
+                }
+                // A column takes all it can of the bytes it is given, and given none at its
+                // chunk's end, it fails.
+                Load::Need { at: next } => {
+                    let end = input_at + input.len() as u64;
+                    debug_assert!(!input.is_empty() && next >= end, "{next} past {end}");
+                }
+            }
+        }
+        Ok(took)
+    }
+
+    /// Go on with the batch rule: byte-array columns first, each to at most the rows the one
+    /// before reached, then the others to exactly the batch's rows.
+    fn decode(&mut self) -> Result<Decode, Error> {
+        let Progress::Filling { mut at, mut rows } = self.progress else {
+            return Ok(Decode::Waiting);
+        };
+        while let Some(&k) = self.order.get(at) {
+            let mut cx = Context {
+                arena: &mut self.arena,
+                dictionaries: &mut self.dictionaries,
+                decompressor: &mut self.decompressor,
+                header: &mut self.header,
+                strings: &mut self.strings[self.regions[k].clone()],
+            };
+            let out = &mut self.outputs[k];
+            match self.columns[k].fill(rows, out, &mut cx)? {
+                Fill::NeedPage => {
+                    self.progress = Progress::Filling { at, rows };
+                    if self.queue.contains(&k) {
+                        return Ok(Decode::Waiting);
+                    }
+                    self.queue.push(k);
+                    return Ok(Decode::Queued);
+                }
+                Fill::Reached => {
+                    let reached = out.rows().min(rows);
+                    // Byte arrays reach at least a row: one too long for its buffer is an
+                    // error. Other columns reach every row, since their pages hold the row
+                    // group's.
+                    match at < self.bytes_columns {
+                        true => rows = reached,
+                        false if reached < rows => {
+                            return Err(ColumnError {
+                                column: self.config.columns[k],
+                                row_group: self.row_groups[0],
+                                problem: Problem::Rows,
+                            }
+                            .into())
+                        }
+                        false => {}
+                    }
+                    at += 1;
+                }
+            }
+        }
+        self.progress = Progress::Lent { rows };
+        Ok(Decode::Batch(rows))
+    }
+}
+
+/// What the batch rule did.
+enum Decode {
+    Batch(usize),
+    /// A column was queued for its next page.
+    Queued,
+    /// It waits for a page already queued, or no row group is being decoded.
+    Waiting,
+}
+
+/// How far chunk `i`'s column has taken its bytes: the first row group's columns say; the
+/// rest have taken none. From the footer, not `chunks`, which a drop changes while this is
+/// held.
+fn taken<'a>(
+    columns: &'a [Column],
+    footer: &'a Footer,
+    row_groups: &'a [usize],
+    config: &'a Config,
+) -> impl Fn(usize) -> u64 + 'a {
+    let n = config.columns.len();
+    move |i| match i < n {
+        true => columns[i].at(),
+        false => footer.chunk(row_groups[i / n], config.columns[i % n]).start,
+    }
+}
+
+/// Why bytes in a page cannot be decoded. Kernels say what is wrong; the scanner adds where
+/// (the column and row group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// Data ends before what it declares.
+    Truncated,
+    /// A varint longer than its type.
+    Varint,
+    /// A bit width above what its encoding allows: 32 for levels and ids, 64 for deltas.
+    BitWidth(u8),
+    /// A repeated run's value has bits above its bit width.
+    LevelOverflow,
+    /// A dictionary id at or past the dictionary's end.
+    DictionaryId(u32),
+    /// A DELTA_BINARY_PACKED header with a block or miniblock size the format does not allow.
+    DeltaHeader,
+    /// A byte-array length that is negative or does not fit a `u32`.
+    Length,
+    /// A DELTA_BYTE_ARRAY prefix longer than the value before it.
+    Prefix,
+    /// A value longer than the buffer that must hold it.
+    ValueTooLong,
+    /// A Snappy element that copies from before the output's start, or past its end.
+    Snappy,
+    /// A page that decompresses to a size other than its header's.
+    PageSize,
+    /// A gzip member with a bad header, corrupt DEFLATE data, or bytes after it.
+    Gzip,
+    /// A checksum that does not match its data.
+    Checksum,
+    /// A page header that does not parse, lacks a field, or contradicts itself or its column.
+    Header,
+    /// An encoding, by its Thrift code, that the page's column cannot be decoded from.
+    Encoding(i32),
+    /// A dictionary-encoded page in a column chunk without a dictionary.
+    NoDictionary,
+    /// A V2 page whose definition levels hold a different number of NULLs from its header.
+    NullCount,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regions(bytes: usize, shares: &[Option<u64>]) -> Vec<Range<usize>> {
+        let mut regions = Vec::with_capacity(shares.len());
+        split(bytes, shares.iter().copied(), &mut regions);
+        regions
+    }
+
+    #[test]
+    fn the_string_buffer_splits_in_proportion_among_the_columns_that_claim_it() {
+        let split = regions(10, &[Some(1), None, Some(3), Some(1)]);
+        assert_eq!(split, [0..2, 2..2, 2..8, 8..10]);
+        assert_eq!(regions(10, &[None, Some(0), None]), [0..0, 0..0, 0..0]);
+        assert_eq!(regions(7, &[Some(5), None]), [0..7, 7..7]);
+        assert_eq!(regions(0, &[Some(5), Some(1)]), [0..0, 0..0]);
+        assert_eq!(regions(9, &[]), []);
+    }
+
+    /// Columns of Int64, DELTA_BYTE_ARRAY strings, booleans and 2-byte fixed-length arrays,
+    /// dictionary-encoded: row group 0 of the given sizes, an empty row group 1 of huge ones,
+    /// and row group 2 of 1 byte each.
+    fn sized(sizes: [u64; 4]) -> Footer {
+        let physicals = [
+            Physical::Int64,
+            Physical::ByteArray,
+            Physical::Boolean,
+            Physical::FixedLenByteArray(2),
+        ];
+        let column = |(i, physical)| footer::Column {
+            name: format!("c{i}"),
+            layout: Ok(footer::Layout {
+                physical,
+                optional: true,
+            }),
+        };
+        let encodings = [None, Some(Encoding::DeltaByteArray.codes()), None, Some(4)];
+        let chunk = |(uncompressed, encodings)| footer::Chunk {
+            start: 4,
+            len: 1,
+            uncompressed,
+            codec: Ok(codec::Codec::Uncompressed),
+            encodings,
+        };
+        let groups = [sizes, [u64::MAX; 4], [1; 4]];
+        let chunks = groups.iter().flat_map(|g| g.iter().copied().zip(encodings));
+        Footer::new(
+            physicals.into_iter().enumerate().map(column).collect(),
+            vec![10, 0, 5],
+            chunks.map(chunk).collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn footer_budgets_hold_the_row_group_that_needs_the_most() {
+        let footer = sized([100, 10, 3, 7]);
+        let budgets = |columns: &[usize]| footer_budgets(&footer, columns);
+        let all = Budgets {
+            // 100 + 2 × 10 + 3 + 7; and 100 + 10 + 32 × 3 + 2 × 7.
+            page_bytes: 130,
+            dictionary_bytes: 220,
+            strings: true,
+        };
+        assert_eq!(budgets(&[0, 1, 2, 3]), Ok(all));
+        let no_strings = Budgets {
+            page_bytes: 103,
+            dictionary_bytes: 196,
+            strings: false,
+        };
+        assert_eq!(budgets(&[0, 2]), Ok(no_strings));
+        let none = Budgets {
+            page_bytes: 0,
+            dictionary_bytes: 0,
+            strings: false,
+        };
+        assert_eq!(budgets(&[]), Ok(none));
+        // Row group 2 needs more than row group 0 for these.
+        let small = sized([0, 0, 0, 0]);
+        let last = footer_budgets(&small, &[1, 3]).unwrap();
+        assert_eq!((last.page_bytes, last.dictionary_bytes), (3, 3));
+        let huge = footer_budgets(&sized([u64::MAX, 1, 0, 0]), &[0, 1]).unwrap();
+        assert_eq!(
+            (huge.page_bytes, huge.dictionary_bytes),
+            (usize::MAX, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn footer_budgets_check_the_columns() {
+        let footer = sized([1; 4]);
+        let columns = Err(Error::Config(Setting::Columns));
+        assert_eq!(footer_budgets(&footer, &[1, 0]), columns);
+        assert_eq!(footer_budgets(&footer, &[1, 1]), columns);
+        assert_eq!(footer_budgets(&footer, &[4]), columns);
+        let mut unsupported = footer.clone();
+        unsupported.columns[2].layout = Err(Unsupported::Nested);
+        let nested = Err(Error::Unsupported {
+            column: 2,
+            row_group: None,
+            why: Unsupported::Nested,
+        });
+        assert_eq!(footer_budgets(&unsupported, &[2]), nested);
+        assert!(footer_budgets(&unsupported, &[3]).is_ok());
+    }
+
+    #[test]
+    fn shares_too_large_to_multiply_still_split_the_whole_buffer() {
+        let huge = Some(u64::MAX);
+        let split = regions(usize::MAX, &[huge, huge, huge, None, huge]);
+        let quarter = usize::MAX / 4;
+        assert_eq!(split[0], 0..quarter);
+        assert_eq!(split[3].len(), 0);
+        assert_eq!(split[4].end, usize::MAX);
+        assert!(split.windows(2).all(|w| w[0].end == w[1].start));
+    }
+}

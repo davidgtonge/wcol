@@ -1,0 +1,607 @@
+//! Page compression: the codecs v2 decodes, and decompression into the caller's page buffer.
+//!
+//! A page's stored bytes may arrive in pieces of any size, as reads complete:
+//! [`Decompressor::feed`] takes each in turn, keeping between pieces only a few bytes of an
+//! element or header the piece cut. No compressed page is ever held whole.
+//!
+//! [`Codec`] holds only codecs that decode, so an unsupported one is rejected where its code is
+//! read, when a column is opened, and never reaches a [`Decompressor`]. gzip decodes only with
+//! the `gzip` feature; without it, gzip chunks are unsupported.
+
+use crate::bytes::le;
+use crate::Malformed;
+
+#[cfg(feature = "gzip")]
+mod gzip;
+
+/// A column chunk's compression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    Uncompressed,
+    Snappy,
+    #[cfg(feature = "gzip")]
+    Gzip,
+}
+
+impl Codec {
+    /// `None` for a code v2 does not decode: GZIP (2) without the `gzip` feature, LZO (3),
+    /// BROTLI (4), LZ4 (5), ZSTD (6), LZ4_RAW (7), or none at all.
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Uncompressed),
+            1 => Some(Self::Snappy),
+            #[cfg(feature = "gzip")]
+            2 => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+}
+
+/// A page being decompressed from its stored bytes, given in pieces of any size, in order:
+/// what it keeps between pieces, and, with the `gzip` feature, the gzip decoder's tables
+/// (10.5 KB), held by value so that decompressing never allocates. One page at a time.
+#[derive(Default)]
+pub struct Decompressor {
+    #[cfg(feature = "gzip")]
+    inflate: miniz_oxide::inflate::core::DecompressorOxide,
+    stage: Stage,
+    /// Bytes of the page written.
+    written: usize,
+    held: Held,
+}
+
+/// Where decompression is in its page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// No page started.
+    #[default]
+    Idle,
+    Copy,
+    Snappy(Snappy),
+    #[cfg(feature = "gzip")]
+    Gzip(gzip::Stage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Snappy {
+    /// The block's uncompressed length, a varint: its value so far, and the next byte's shift.
+    Length {
+        value: u64,
+        shift: u32,
+    },
+    /// An element's tag, then the bytes after it that a copy or long literal needs.
+    Tag,
+    Extra {
+        tag: u8,
+    },
+    /// `left` bytes of a literal still to copy.
+    Literal {
+        left: usize,
+    },
+}
+
+/// The bytes of a short header (a Snappy element's, or gzip's) cut by the end of a piece.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    bytes: [u8; 10],
+    len: usize,
+}
+
+impl Decompressor {
+    /// Begin a page of `codec`.
+    pub fn start(&mut self, codec: Codec) {
+        self.stage = match codec {
+            Codec::Uncompressed => Stage::Copy,
+            Codec::Snappy => Stage::Snappy(Snappy::Length { value: 0, shift: 0 }),
+            #[cfg(feature = "gzip")]
+            Codec::Gzip => Stage::Gzip(gzip::Stage::Header),
+        };
+        self.written = 0;
+        self.held.len = 0;
+    }
+
+    /// Decompress the next piece of the page's stored bytes into `out`: the whole page, the
+    /// header's uncompressed size, holding what earlier pieces wrote. Bytes past the page's
+    /// end are an error.
+    pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<(), Malformed> {
+        let (held, written) = (&mut self.held, &mut self.written);
+        match &mut self.stage {
+            Stage::Idle => unreachable!("a page is started before it is fed"),
+            Stage::Copy => {
+                let end = *written + input.len();
+                let page = out.get_mut(*written..end).ok_or(Malformed::PageSize)?;
+                page.copy_from_slice(input);
+                *written = end;
+                Ok(())
+            }
+            Stage::Snappy(stage) => snappy(stage, held, written, input, out),
+            #[cfg(feature = "gzip")]
+            Stage::Gzip(stage) => gzip::feed(stage, &mut self.inflate, held, written, input, out),
+        }
+    }
+
+    /// Check the page is whole: every byte of it written and, for gzip, its trailer read.
+    pub fn finish(&mut self, out: &[u8]) -> Result<(), Malformed> {
+        let whole = match std::mem::take(&mut self.stage) {
+            Stage::Idle => unreachable!("a page is started before it is finished"),
+            Stage::Copy | Stage::Snappy(Snappy::Tag) => self.written == out.len(),
+            Stage::Snappy(_) => false,
+            #[cfg(feature = "gzip")]
+            Stage::Gzip(stage) => stage == gzip::Stage::End,
+        };
+        whole.then_some(()).ok_or(Malformed::Truncated)
+    }
+
+    /// Decompress a page's stored bytes, all of `input`, into all of `out`.
+    pub fn decompress(
+        &mut self,
+        codec: Codec,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), Malformed> {
+        self.start(codec);
+        self.feed(input, out)?;
+        self.finish(out)
+    }
+}
+
+/// The next `n` bytes, at most 10, from `input` after any held from earlier pieces; `None`,
+/// holding them, when `input` ends first.
+fn gather(held: &mut Held, input: &mut &[u8], n: usize) -> Option<[u8; 10]> {
+    let mut bytes = [0; 10];
+    if held.len == 0 {
+        if let Some((first, rest)) = input.split_at_checked(n) {
+            bytes[..n].copy_from_slice(first);
+            *input = rest;
+            return Some(bytes);
+        }
+    }
+    let k = (n - held.len).min(input.len());
+    held.bytes[held.len..held.len + k].copy_from_slice(&input[..k]);
+    (held.len, *input) = (held.len + k, &input[k..]);
+    if held.len < n {
+        return None;
+    }
+    held.len = 0;
+    Some(held.bytes)
+}
+
+/// Take what `input` holds of a raw Snappy block (the uncompressed length as a varint, then
+/// literal and copy elements) into `out` after its first `*written` bytes.
+fn snappy(
+    stage: &mut Snappy,
+    held: &mut Held,
+    written: &mut usize,
+    mut input: &[u8],
+    out: &mut [u8],
+) -> Result<(), Malformed> {
+    loop {
+        *stage = match *stage {
+            Snappy::Length { value, shift } => {
+                let Some((&byte, rest)) = input.split_first() else {
+                    return Ok(());
+                };
+                input = rest;
+                // Five bytes hold any `u32`; more would be silently dropped.
+                if shift == 28 && byte > 0xf {
+                    return Err(Malformed::Varint);
+                }
+                let value = value | u64::from(byte & 0x7f) << shift;
+                match byte & 0x80 {
+                    0 if value != out.len() as u64 => return Err(Malformed::PageSize),
+                    0 => Snappy::Tag,
+                    _ => Snappy::Length {
+                        value,
+                        shift: shift + 7,
+                    },
+                }
+            }
+            Snappy::Tag => {
+                let (used, next) = elements(input, written, out)?;
+                input = &input[used..];
+                // Anything left is an element whose header the piece cut.
+                match input.split_first() {
+                    Some((&tag, rest)) if next == Snappy::Tag => {
+                        input = rest;
+                        Snappy::Extra { tag }
+                    }
+                    _ => {
+                        *stage = next;
+                        return Ok(());
+                    }
+                }
+            }
+            Snappy::Extra { tag } => {
+                let n = extra(tag);
+                let Some(bytes) = gather(held, &mut input, n) else {
+                    return Ok(());
+                };
+                match element(tag, &bytes[..n], *written, out)? {
+                    Element::Literal(left) => Snappy::Literal { left },
+                    Element::Copied(len) => {
+                        *written += len;
+                        Snappy::Tag
+                    }
+                }
+            }
+            Snappy::Literal { left } => {
+                let n = left.min(input.len());
+                let (bytes, rest) = input.split_at(n);
+                out[*written..*written + n].copy_from_slice(bytes);
+                (*written, input) = (*written + n, rest);
+                match left - n {
+                    0 => Snappy::Tag,
+                    left => {
+                        *stage = Snappy::Literal { left };
+                        return Ok(());
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// Decompress the whole elements at the start of `input`, and what it holds of a literal after
+/// them, straight from `input`: the bytes used, and the stage they end in. The common case,
+/// kept free of the stages.
+fn elements(
+    input: &[u8],
+    written: &mut usize,
+    out: &mut [u8],
+) -> Result<(usize, Snappy), Malformed> {
+    let (mut at, mut pos) = (0, *written);
+    let mut next = Snappy::Tag;
+    while let Some(&tag) = input.get(at) {
+        let Some(bytes) = input.get(at + 1..at + 1 + extra(tag)) else {
+            break;
+        };
+        at += 1 + bytes.len();
+        match element(tag, bytes, pos, out)? {
+            Element::Literal(len) => {
+                let n = len.min(input.len() - at);
+                out[pos..pos + n].copy_from_slice(&input[at..at + n]);
+                (pos, at) = (pos + n, at + n);
+                if n < len {
+                    next = Snappy::Literal { left: len - n };
+                    break;
+                }
+            }
+            Element::Copied(len) => pos += len,
+        }
+    }
+    *written = pos;
+    Ok((at, next))
+}
+
+/// The bytes after an element's tag: a long literal's length less one in 1 to 4, a copy's
+/// offset in 1, 2 or 4.
+#[inline(always)]
+fn extra(tag: u8) -> usize {
+    match tag & 3 {
+        0 => usize::from(tag >> 2).saturating_sub(59),
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    }
+}
+
+/// What an element does at `written` in the page.
+enum Element {
+    /// A literal of this many bytes, checked to fit, follows.
+    Literal(usize),
+    /// A copy of this many bytes of earlier output, done.
+    Copied(usize),
+}
+
+/// One element, from its tag and the `bytes` after it.
+// Inlined into the element loop: out of line, the hits subset's Snappy pages take 17% longer.
+#[inline(always)]
+fn element(tag: u8, bytes: &[u8], written: usize, out: &mut [u8]) -> Result<Element, Malformed> {
+    let room = out.len() - written;
+    let (len, offset) = match tag & 3 {
+        0 => {
+            let len = match bytes {
+                [] => usize::from(tag >> 2),
+                _ => le(bytes) as usize,
+            };
+            // A four-byte length can reach `usize::MAX` on 32-bit targets.
+            return match len.checked_add(1) {
+                Some(len) if len <= room => Ok(Element::Literal(len)),
+                _ => Err(Malformed::Snappy),
+            };
+        }
+        1 => (
+            usize::from(tag >> 2 & 7) + 4,
+            usize::from(tag >> 5) << 8 | usize::from(bytes[0]),
+        ),
+        _ => (usize::from(tag >> 2) + 1, le(bytes) as usize),
+    };
+    if offset == 0 || offset > written || len > room {
+        return Err(Malformed::Snappy);
+    }
+    copy_back(out, written, offset, len);
+    Ok(Element::Copied(len))
+}
+
+/// Copy `len` bytes from `offset` back in `out` to `pos`. When the copy overlaps what it
+/// writes, it repeats the last `offset` bytes: one byte is a fill, and longer patterns are
+/// copied a whole period at a time, each from the same source.
+fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
+    let from = pos - offset;
+    if offset >= len {
+        out.copy_within(from..from + len, pos);
+    } else if offset == 1 {
+        let byte = out[from];
+        out[pos..pos + len].fill(byte);
+    } else {
+        let mut done = 0;
+        while done < len {
+            let n = offset.min(len - done);
+            out.copy_within(from..from + n, pos + done);
+            done += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Snappy block of `len` uncompressed bytes made of `elements`.
+    fn block(len: usize, elements: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut v = len as u64;
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out.extend(elements.concat());
+        out
+    }
+
+    /// A literal element, using the tag for up to 60 bytes and `extra` length bytes past it.
+    fn literal(bytes: &[u8], extra: usize) -> Vec<u8> {
+        let n = bytes.len() - 1;
+        let mut out = match extra {
+            0 => vec![(n as u8) << 2],
+            k => {
+                let mut t = vec![((59 + k) as u8) << 2];
+                t.extend(&(n as u32).to_le_bytes()[..k]);
+                t
+            }
+        };
+        out.extend(bytes);
+        out
+    }
+
+    /// A copy element with a 1-, 2- or 4-byte offset.
+    fn copy(len: usize, offset: usize, width: usize) -> Vec<u8> {
+        match width {
+            1 => vec![
+                (((offset >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1,
+                offset as u8,
+            ],
+            2 => [
+                vec![(((len - 1) as u8) << 2) | 2],
+                (offset as u16).to_le_bytes().to_vec(),
+            ]
+            .concat(),
+            _ => [
+                vec![(((len - 1) as u8) << 2) | 3],
+                (offset as u32).to_le_bytes().to_vec(),
+            ]
+            .concat(),
+        }
+    }
+
+    /// What a copy produces, a byte at a time.
+    fn reference(out: &mut Vec<u8>, len: usize, offset: usize) {
+        for _ in 0..len {
+            out.push(out[out.len() - offset]);
+        }
+    }
+
+    #[test]
+    fn literals_of_every_length_form_decompress() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        for (n, extra) in [(1, 0), (60, 0), (61, 1), (256, 2), (300, 3), (300, 4)] {
+            let input = block(n, &[literal(&data[..n], extra)]);
+            let mut out = vec![0; n];
+            assert_eq!(
+                Decompressor::default().decompress(Codec::Snappy, &input, &mut out),
+                Ok(()),
+                "{n}, {extra}"
+            );
+            assert_eq!(out, &data[..n]);
+        }
+    }
+
+    #[test]
+    fn copies_repeat_earlier_output_with_any_overlap() {
+        let seed = b"abcdefghij".to_vec();
+        for width in [1, 2, 4] {
+            for (len, offset) in [
+                (4, 10),
+                (11, 10),
+                (4, 1),
+                (64, 1),
+                (9, 2),
+                (12, 3),
+                (40, 7),
+                (8, 8),
+            ] {
+                if width == 1 && !(4..=11).contains(&len) {
+                    continue;
+                }
+                let input = block(10 + len, &[literal(&seed, 0), copy(len, offset, width)]);
+                let mut want = seed.clone();
+                reference(&mut want, len, offset);
+                let mut out = vec![0; want.len()];
+                assert_eq!(
+                    Decompressor::default().decompress(Codec::Snappy, &input, &mut out),
+                    Ok(())
+                );
+                assert_eq!(out, want, "len {len}, offset {offset}, width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_blocks_are_rejected() {
+        let seed = literal(b"abcd", 0);
+        let cases = [
+            (
+                block(8, &[seed.clone(), copy(4, 0, 2)]),
+                Malformed::Snappy,
+                "offset 0",
+            ),
+            (
+                block(8, &[seed.clone(), copy(4, 5, 2)]),
+                Malformed::Snappy,
+                "offset before the start",
+            ),
+            (
+                block(6, &[seed.clone(), copy(4, 4, 2)]),
+                Malformed::Snappy,
+                "copy past the end",
+            ),
+            (
+                block(3, std::slice::from_ref(&seed)),
+                Malformed::Snappy,
+                "literal past the end",
+            ),
+            (
+                block(9, &[seed.clone(), copy(4, 4, 2)]),
+                Malformed::Truncated,
+                "output short of its length",
+            ),
+        ];
+        for (input, want, why) in cases {
+            let len = usize::from(input[0]);
+            assert_eq!(
+                Decompressor::default().decompress(Codec::Snappy, &input, &mut vec![0; len]),
+                Err(want),
+                "{why}"
+            );
+        }
+        let input = block(8, &[seed, copy(4, 4, 2)]);
+        assert_eq!(
+            Decompressor::default().decompress(Codec::Snappy, &input, &mut [0; 7]),
+            Err(Malformed::PageSize),
+            "declared longer than the page"
+        );
+        let exact = block(4, &[literal(b"abcd", 0)]);
+        assert_eq!(
+            Decompressor::default().decompress(Codec::Snappy, &exact, &mut [0; 5]),
+            Err(Malformed::PageSize),
+            "declared shorter than the page"
+        );
+        assert_eq!(
+            Decompressor::default().decompress(Codec::Uncompressed, b"abc", &mut [0; 2]),
+            Err(Malformed::PageSize)
+        );
+    }
+
+    #[test]
+    fn every_truncation_fails() {
+        let data: Vec<u8> = (0..200u32).map(|i| (i % 13) as u8).collect();
+        let input = block(270, &[literal(&data, 2), copy(30, 13, 2), copy(40, 7, 4)]);
+        let mut out = vec![0; 270];
+        assert_eq!(
+            Decompressor::default().decompress(Codec::Snappy, &input, &mut out),
+            Ok(())
+        );
+        for end in 0..input.len() {
+            assert!(
+                Decompressor::default()
+                    .decompress(Codec::Snappy, &input[..end], &mut out)
+                    .is_err(),
+                "{end} bytes"
+            );
+        }
+    }
+
+    /// Decompress `input` fed in the pieces that `cuts` (positions in it, ascending) make.
+    pub(super) fn in_pieces(
+        codec: Codec,
+        input: &[u8],
+        cuts: &[usize],
+        len: usize,
+    ) -> Result<Vec<u8>, Malformed> {
+        let mut out = vec![0; len];
+        let mut d = Decompressor::default();
+        d.start(codec);
+        let mut from = 0;
+        for &cut in cuts.iter().chain([&input.len()]) {
+            d.feed(&input[from..cut], &mut out)?;
+            from = cut;
+        }
+        d.finish(&out)?;
+        Ok(out)
+    }
+
+    /// Small pages of each codec, with every Snappy element form and every gzip header field.
+    fn small_pages() -> Vec<(Codec, Vec<u8>, Vec<u8>)> {
+        let data: Vec<u8> = (0..400u32).map(|i| (i % 13) as u8).collect();
+        let mut want = data[..200].to_vec();
+        reference(&mut want, 30, 13);
+        reference(&mut want, 9, 1);
+        reference(&mut want, 40, 7);
+        reference(&mut want, 5, 200);
+        let elements = [
+            literal(&data[..3], 0),
+            literal(&data[3..70], 1),
+            literal(&data[70..200], 4),
+            copy(30, 13, 2),
+            copy(9, 1, 1),
+            copy(40, 7, 4),
+            copy(5, 200, 2),
+        ];
+        let snappy = block(want.len(), &elements);
+        vec![
+            (Codec::Snappy, snappy, want),
+            #[cfg(feature = "gzip")]
+            (
+                Codec::Gzip,
+                gzip::tests::with_header_crc(&data),
+                data.clone(),
+            ),
+            (Codec::Uncompressed, data.clone(), data),
+        ]
+    }
+
+    #[test]
+    fn pages_decompress_from_pieces_cut_anywhere() {
+        for (codec, input, want) in small_pages() {
+            let n = input.len();
+            for cut in 0..=n {
+                let out = in_pieces(codec, &input, &[cut], want.len());
+                assert_eq!(out.as_ref(), Ok(&want), "{codec:?} cut at {cut}");
+            }
+            let every: Vec<usize> = (1..n).collect();
+            assert_eq!(
+                in_pieces(codec, &input, &every, want.len()),
+                Ok(want.clone())
+            );
+            // Cut short anywhere, a byte at a time: an error, never a panic.
+            for end in 0..n {
+                let cuts: Vec<usize> = (1..end).collect();
+                let short = in_pieces(codec, &input[..end], &cuts, want.len());
+                assert!(short.is_err(), "{codec:?} {end} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn only_decoded_codecs_have_a_codec() {
+        let codes: Vec<_> = (-1..=8).map(Codec::from_code).collect();
+        let mut want = vec![None; 10];
+        (want[1], want[2]) = (Some(Codec::Uncompressed), Some(Codec::Snappy));
+        #[cfg(feature = "gzip")]
+        {
+            want[3] = Some(Codec::Gzip);
+        }
+        assert_eq!(codes, want);
+    }
+}

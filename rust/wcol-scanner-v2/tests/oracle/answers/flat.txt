@@ -1,0 +1,7 @@
+# DuckDB's answers for flat.parquet; see duckdb_answers.py.
+a|int|3|20|14
+b|bytes|3|6|2
+c|float|4|1.5|4.0
+d|int|4|3|1
+e|int|4|10|4
+big|int|4|43|-43

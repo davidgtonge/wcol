@@ -650,6 +650,41 @@ approved, with the changes below folded in.
        combine of one-row partials, since Q1, which combines only the rows its filter keeps,
        scans in 4 ms. Not yet measured apart. Row queries (Q19–Q26) are 1.5–2.2×, in the scan.
      - Edge copies are small at these sizes, so buffer moves (stage 1) wait.
+   - **After the first speed-ups** (2026-12-06, 4c85b1e; same machine and method, on battery
+     with Low Power Mode off, load about 2.3):
+     - **What changed:**
+       - the scan folds an ungrouped batch into one partial (1b788c5);
+       - it builds grouped partials column by column (53c4a2d);
+       - it copies Snappy's short elements in 16-byte pieces (0723f2b);
+       - reducers open at 4,096 groups and grow only the part that runs out (a1f6236).
+     - **Correct:** all 33 match DuckDB on both subsets, at 1, 2 and 4 scans. The workspace
+       and native tests pass.
+     - **Time:** v2 takes 2.2× DuckDB's total on `hits_subset_2m` (2.7 s against 1.2 s;
+       geometric mean 2.1×) and 2.3× on 500k (0.63 s against 0.27 s), from 5.6× and 6.0×.
+     - **Where v2's time went (2m):**
+       - scans 4.4 s → 2.0 s;
+       - opening sessions 1.3 s → 70 ms;
+       - reducers 555 → 464 ms;
+       - the rest of the host 577 → 127 ms.
+
+       Peak memory fell from 1.5 GiB to 333 MiB. Nothing spilled.
+     - **Q29:** 1.8 s → 8 ms, against DuckDB's 9 ms.
+     - **Snappy:**
+       - On the same pages, the fast path runs at about 0.7× the speed of `snap` 1.1.2's raw
+         decoder.
+       - `snap` is not taken: it decodes only a whole page. At 2 MiB reads, only 13–17% of
+         the decode-bound queries' Snappy bytes arrive in one read.
+       - A prototype that brings more of snap's techniques into the streaming decoder, in
+         safe Rust, reaches about 0.95× snap on whole and split pages alike. It is not
+         applied yet.
+     - **Largest gaps left (2m):**
+       - **Q32:** 389 ms against 101, with reducers at 177 ms over about 2m groups.
+       - **Q33:** 350 ms against 160, with reducers at 93 ms, partly rehashing long URL keys
+         at each doubling.
+       - **Q20 and Q23** (URL LIKE): 184 and 279 ms against 129 and 180, mostly the filter.
+       - **Q9 and Q16:** in the grouped build, mostly encoding keys one row at a time.
+       - **Q36–Q41 at 500k:** 3–14 ms against DuckDB's 1 ms. They filter on CounterID and a
+         date range. Whether v2 skips row groups by their statistics is not yet checked.
    - **Deferred past the first numbers:**
      - the reviews' structural findings (2026-12-06), unless one blocks the path;
      - TypeScript (v2-host stage 5);
@@ -725,6 +760,15 @@ approved, with the changes below folded in.
    - in the host: the pool, `grant` as `request <= pool`, temporary bytes returned after the
      growing step, and each freed allocation credited back when it is freed;
    - reducers opened at the table size stage 4 picks.
+   - **Done 2026-12-06 (a1f6236), without the pool or `Grow`:**
+     - reducers open at 4,096 groups;
+     - a full table says which part ran out, and that part doubles up to the planned size;
+     - the old index is freed before the new one is built;
+     - `bytes_for` counts the one old buffer a doubling holds;
+     - spill points are unchanged.
+
+     The pool, grants and credits are still to build. Until they are, a reducer cannot grow
+     past its planned size into memory finished scans have freed.
    - Tests:
      - `grant` and the pool on small cases: refusals, temporary bytes returned, credits only
        on release;

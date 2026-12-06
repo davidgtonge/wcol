@@ -24,16 +24,20 @@ const APPROX_SLACK = 2;
 export function oracleFor(sql: string): Oracle {
   const estimates = selectList(sql).flatMap((item, index) => (/\bapprox_count_distinct\s*\(/i.test(item) ? [index] : []));
   const ordered = /\border\s+by\b/i.test(sql);
-  let oracle = sql.replace(/\bapprox_count_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count(DISTINCT $1)");
-  oracle = oracle.replace(
-    /(EventDate\s*(?:>=|<=|<>|=|<|>)\s*)'(\d{4}-\d{2}-\d{2})'/g,
-    (_, head: string, date: string) => `${head}${Date.parse(`${date}T00:00:00Z`) / 86_400_000}`,
-  );
+  let oracle = duckSql(sql).replace(/\bapprox_count_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count(DISTINCT $1)");
   if (ordered && /\blimit\b/i.test(oracle)) oracle = withTieBreak(oracle);
   // An order by estimates is not one DuckDB's exact counts must share, and rows tied on a
   // key that is not an output column may come in any order, so neither is checked in place.
   const checkOrder = ordered && estimates.length === 0 && orderKeysSelected(sql);
   return { sql: oracle, ordered: checkOrder, estimates };
+}
+
+/** `sql` as DuckDB runs it on this file, unchanged otherwise: date literals as day numbers. */
+export function duckSql(sql: string): string {
+  return sql.replace(
+    /(EventDate\s*(?:>=|<=|<>|=|<|>)\s*)'(\d{4}-\d{2}-\d{2})'/g,
+    (_, head: string, date: string) => `${head}${Date.parse(`${date}T00:00:00Z`) / 86_400_000}`,
+  );
 }
 
 /** Whether every top-level ORDER BY key is an output column: an ordinal, alias or item. */

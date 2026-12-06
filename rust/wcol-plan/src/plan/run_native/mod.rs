@@ -18,12 +18,15 @@
 //! - **Order** is tier priority (scans first), or a seeded random choice that also delays each
 //!   read and spill op by a few steps: a simulator of other interleavings.
 //! - **Reads** come from `sources`, claims from [`claims`], and spill runs from memory.
+//! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
+//!   host's copies on edges (`native_bench`, native-host.md stage 0).
 
 mod claims;
 mod run;
 mod wiring;
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use wcol_engine::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
 use wcol_engine::spill::{
@@ -69,6 +72,12 @@ pub struct NativeRun {
     pub sinks: Vec<SinkOutput>,
     /// Bytes the tasks put in spill runs.
     pub spilled_bytes: u64,
+    /// Time opening every task's session: programs decoded, slots and tables allocated.
+    pub open_time: Duration,
+    /// Time in each task's steps, in plan order.
+    pub step_time: Vec<Duration>,
+    /// Time the host spent moving bytes on edges: the copies stage 1 removes.
+    pub edge_time: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,9 +140,11 @@ pub fn run_native(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
+    let opening = Instant::now();
     let mut executor = Executor::open(tasks, wiring.tasks, wiring.wires, sources, order)?;
+    let open_time = opening.elapsed();
     executor.run()?;
-    Ok(executor.into_run())
+    Ok(executor.into_run(open_time))
 }
 
 struct Task {
@@ -147,6 +158,7 @@ struct Task {
     spilling: bool,
     /// What a sink wrote.
     output: Vec<u8>,
+    step_time: Duration,
 }
 
 /// An edge's progress through the producer's current output slot.
@@ -190,6 +202,7 @@ struct Executor<'a> {
     /// Spill runs by task and run key.
     runs: HashMap<(usize, String), Vec<u8>>,
     spilled_bytes: u64,
+    edge_time: Duration,
 }
 
 impl<'a> Executor<'a> {
@@ -225,6 +238,7 @@ impl<'a> Executor<'a> {
                 completions: VecDeque::new(),
                 spilling: false,
                 output: Vec::new(),
+                step_time: Duration::ZERO,
             });
         }
         let mut incident = vec![Vec::new(); tasks.len()];
@@ -248,6 +262,7 @@ impl<'a> Executor<'a> {
             },
             runs: HashMap::new(),
             spilled_bytes: 0,
+            edge_time: Duration::ZERO,
         })
     }
 
@@ -290,7 +305,9 @@ impl<'a> Executor<'a> {
         loop {
             let mut progress = self.apply_completions(at)?;
             progress |= self.move_edges(at)?;
+            let stepped = Instant::now();
             let status = self.tasks[at].session.step(STEP_WORK);
+            self.tasks[at].step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
                 let task = &self.tasks[at];
                 return Err(NativeError::Task {
@@ -428,9 +445,12 @@ impl<'a> Executor<'a> {
     }
 
     fn move_edge(&mut self, wire: usize) -> Result<bool, NativeError> {
+        let moving = Instant::now();
         let ends = self.wires[wire];
         let (producer, consumer) = pair_mut(&mut self.tasks, ends.from, ends.to);
-        move_edge(ends, &mut self.edges[wire], producer, consumer)
+        let moved = move_edge(ends, &mut self.edges[wire], producer, consumer);
+        self.edge_time += moving.elapsed();
+        moved
     }
 
     /// Take the read task `at` offers: a claim is answered at once, a source read submitted.
@@ -521,7 +541,8 @@ impl<'a> Executor<'a> {
         Ok(true)
     }
 
-    fn into_run(self) -> NativeRun {
+    fn into_run(self, open_time: Duration) -> NativeRun {
+        let step_time = self.tasks.iter().map(|task| task.step_time).collect();
         NativeRun {
             sinks: self
                 .tasks
@@ -533,6 +554,9 @@ impl<'a> Executor<'a> {
                 })
                 .collect(),
             spilled_bytes: self.spilled_bytes,
+            open_time,
+            step_time,
+            edge_time: self.edge_time,
         }
     }
 }

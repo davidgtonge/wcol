@@ -191,6 +191,11 @@ required-features = ["native"]
 name = "scan_v2_sizes"
 path = "src/bin/scan_v2_sizes.rs"
 required-features = ["native"]
+
+[[bin]]
+name = "native_bench"
+path = "src/bin/native_bench.rs"
+required-features = ["native", "alloc-track-native"]
 [[test]]
 name = "finalize_job"
 path = "tests/runtime/finalize_job.rs"

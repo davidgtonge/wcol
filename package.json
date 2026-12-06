@@ -21,6 +21,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
     "clickbench:local": "tsx scripts/cf-clickbench-miniflare.ts",
+    "bench:native": "tsx scripts/native-bench.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
     "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs"
   },

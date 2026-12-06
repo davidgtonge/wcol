@@ -6,7 +6,7 @@ pub mod ingest_memory;
 pub mod schema;
 pub mod stream_wcs;
 
-pub(crate) mod alloc_track;
+pub mod alloc_track;
 mod dictionary;
 mod encode;
 mod numeric_scan;

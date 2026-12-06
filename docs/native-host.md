@@ -254,7 +254,8 @@ fn park(run: Run) -> Run
   - give an empty input port a published buffer and its length;
   - take a consumed input buffer.
 
-  The node Wasm, about 127 KB over its ceiling today (v2-host.md decision 7), does not grow.
+  The node Wasm, about 173 KB over its ceiling after sync 1 (1,553,055 bytes against
+  1,380,000), does not grow.
 - **One buffer size per edge.** Workers sizes a scan's output slots and a reducer's input slots
   separately, because it streams bytes between them. Moved buffers must be the same size, so a
   native edge uses the smaller of the two port-budget shares:
@@ -610,7 +611,8 @@ approved, with the changes below folded in.
         The reducer commits the finaliser's merge, coordinator spill, one-producer streaming
         and single frame reader, and the spill key-order check. `scanner-v2-integration` is
         merged into `reducer-v2`, which removes `ScanTaskNotBuilt`, and the fork
-        fast-forwards to the result.
+        fast-forwards to the result. **Done 2026-12-06:** the scanner's dce3732 (step 3 and
+        range sorts) and d2af63c (string rule (a)), merged as 51e4600.
      2. **In parallel:**
         - the scanner's step 4, Combine with the frame cap;
         - the finaliser's tail as direct operator calls, sharing the scan task's row output;
@@ -619,15 +621,43 @@ approved, with the changes below folded in.
      4. **Correctness, then timing.** Every ClickBench query the v2 host plans must match the
         cached DuckDB answers before any time is reported. Queries it refuses are listed with
         their `V2Refusal`.
-   - **The harness:** a native binary beside `query_bench`.
-     - It plans each query with `"host": "v2"` and holds the file in memory.
-     - It runs `run_native` in tier order, reporting time, peak engine memory, spilled bytes and
-       the per-task split.
-     - It runs DuckDB's CLI on the same file with `SET threads = 1` and a `memory_limit`.
+   - **The harness** (built 2026-12-06): `npm run bench:native -- <file>`.
+     - `native_bench`, beside `query_bench`, plans each query with `"host": "v2"`, holds the
+       file in memory, and runs `run_native` in tier order. It reports each run's time, peak
+       engine memory (live heap above the run's start, by `alloc_track`), spilled bytes, and
+       the split: opening the sessions, steps by task kind, the host's copies on edges, and
+       the rest.
+     - `scripts/native-bench.ts` checks each answer against DuckDB by the ladder's oracle rules
+       (`clickbench-oracle.ts`), and times only answers that match. DuckDB (node API) runs the
+       query with `SET threads = 1` and a `memory_limit`, reading the same file.
+     - Refusals are listed with the v2 host's reason. Files over 1 GiB are refused: DuckDB on
+       full hits needs the user's OK.
+     - Not yet split: the combiner per row, and frame encode and decode, inside a scan's steps.
+   - **First numbers** (2026-12-06, 889dbb7, Apple M4, one thread each, fastest of 5, on
+     battery with Low Power Mode off; reports in `data/native-bench/`):
+     - **Correct:** all 33 supported ClickBench queries match DuckDB on both subsets, at 1, 2
+       and 4 scans. None is refused.
+     - **Time:** over the 31 that run tasks (Q0 and Q6 are footer answers), v2 takes 5.6×
+       DuckDB's total on `hits_subset_2m` (6.8 s against 1.2 s; geometric mean 5.2×), and
+       6.0× on 500k. Without Q29, 4.2×.
+     - **Where v2's time goes (2m):** scans 64%, opening sessions 19%, reducers 8%, the rest
+       of the host 8%, edge copies 0.5%, finalisers 0.2%. Nothing spilled.
+     - **Q29** alone is 1.8 s against 9 ms: the scan evaluates its 90 `SUM(ResolutionWidth +
+       k)` row by row.
+     - **Hash jobs open 64 reducers at 2m on one scan** (66 tasks): 65–80 ms and 1.2–1.5 GiB
+       before a row is read, 60% of Q10's time. Scan and finaliser jobs peak near 45 MiB.
+     - **Ungrouped aggregates** (Q2, Q3) are 8–12×, all in the scan's steps; most likely the
+       combine of one-row partials, since Q1, which combines only the rows its filter keeps,
+       scans in 4 ms. Not yet measured apart. Row queries (Q19–Q26) are 1.5–2.2×, in the scan.
+     - Edge copies are small at these sizes, so buffer moves (stage 1) wait.
    - **Deferred past the first numbers:**
      - the reviews' structural findings (2026-12-06), unless one blocks the path;
      - TypeScript (v2-host stage 5);
-     - buffer moves (stage 1 here).
+     - buffer moves (stage 1 here);
+     - **Workers and the node Wasm,** as the user set on 2026-12-06 ("focussing on native now,
+       not wasm"). That means no Wasm builds, ceiling changes, Miniflare or Workers TS tests;
+       checks are Rust only, plus a TS typecheck where TS changes. The node Wasm budget check
+       fails meanwhile.
 1. **Core and single-thread executor:**
    - the run states, `wake` and `park` behind one mutex;
    - the park rule and the `Stalled` error;

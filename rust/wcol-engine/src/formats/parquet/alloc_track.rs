@@ -1,6 +1,6 @@
 //! Temporary allocator probe. Live bytes are what Rust still holds. Peak is the
-//! highest live total since the module started. `memory` is the Wasm buffer,
-//! which stays at its high-water mark after those allocations are freed.
+//! highest live total since the module started, or since [`reset_peak`]. `memory` is the
+//! Wasm buffer, which stays at its high-water mark after those allocations are freed.
 
 #[cfg(target_arch = "wasm32")]
 mod tracking {
@@ -21,6 +21,10 @@ mod tracking {
 
     pub fn memory_bytes() -> usize {
         core::arch::wasm32::memory_size(0) * 65536
+    }
+
+    pub fn reset_peak() {
+        PEAK.store(live(), Ordering::Relaxed);
     }
 
     fn add(size: usize) {
@@ -93,6 +97,8 @@ mod tracking {
     pub fn memory_bytes() -> usize {
         0
     }
+
+    pub fn reset_peak() {}
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "alloc-track-native"))]
@@ -113,6 +119,10 @@ mod tracking {
 
     pub fn memory_bytes() -> usize {
         0
+    }
+
+    pub fn reset_peak() {
+        PEAK.store(live(), Ordering::Relaxed);
     }
 
     fn add(size: usize) {
@@ -154,6 +164,17 @@ mod tracking {
             }
             ptr
         }
+
+        // Forwarded so a growing buffer can grow in place, as on Wasm: the default copies,
+        // which slows what a benchmark times and counts old and new together at the peak.
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let grown = std::alloc::System.realloc(ptr, layout, new_size);
+            if !grown.is_null() {
+                sub(layout.size());
+                add(new_size);
+            }
+            grown
+        }
     }
 
     #[global_allocator]
@@ -165,6 +186,11 @@ pub struct MemorySnapshot {
     pub live_bytes: usize,
     pub peak_bytes: usize,
     pub wasm_linear_bytes: usize,
+}
+
+/// Start a new peak at what is live now.
+pub fn reset_peak() {
+    tracking::reset_peak();
 }
 
 pub fn snapshot() -> MemorySnapshot {

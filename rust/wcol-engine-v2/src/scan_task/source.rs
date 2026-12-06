@@ -1,9 +1,8 @@
-//! Scanner v2 as a node fragment's source (`docs/scanner-v2-lending.md` §3).
+//! Scanner v2 as the scan task's source (`docs/scanner-v2-lending.md` §3, `docs/scan-task.md`).
 //!
-//! The scanner lends each batch until its next step, and an [`Operator`](crate::exec::operator::Operator)'s
-//! output must outlive its poll, so this is not an operator: the graph holds it concretely,
-//! and routes each batch it lends before stepping it again. [`ParquetScanV2::next`] makes at
-//! most one scanner step, so that a lent batch is returned out of no loop.
+//! The scanner lends each batch until its next step, so the task routes each batch it lends
+//! before stepping it again. [`ParquetScanV2::next`] makes at most one scanner step, so that a
+//! lent batch is returned out of no loop.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -13,12 +12,14 @@ use wcol_scanner_v2::column::{ColumnError, Entries};
 use wcol_scanner_v2::schedule::Op;
 use wcol_scanner_v2::{Action, Batch, Column, Error, Event, Scanner};
 
-use crate::ir::CatalogColumn;
-use crate::ops::parquet_source::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
-use crate::program::row_id::{row_id, RowPosition};
-use crate::program::scan_v2::{scan_config, ScanSource};
-use crate::program::ClaimUnit;
-use crate::stream::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_engine::for_v2::program::ClaimUnit;
+use wcol_engine::for_v2::scan::{
+    row_id, scan_config, RowPosition, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT,
+};
+use wcol_engine::for_v2::stream::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+
+use super::program::ScanSource;
 
 /// The tickets of this scan's reads, apart from claim tickets and the engine scanner's.
 const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;

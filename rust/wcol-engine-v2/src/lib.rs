@@ -9,4 +9,5 @@
 pub mod ffi;
 pub mod port_budget;
 pub mod reducer_v2;
+pub mod scan_task;
 pub mod stream_pool;

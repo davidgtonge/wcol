@@ -632,7 +632,7 @@ fn decode_scan(cur: &mut &[u8]) -> Result<Scan, LogicalWireError> {
     }
 }
 
-pub(crate) fn encode_scan_v2(v2: &ScanV2, out: &mut Vec<u8>) {
+pub fn encode_scan_v2(v2: &ScanV2, out: &mut Vec<u8>) {
     push_var(out, v2.page_bytes);
     push_var(out, v2.dictionary_bytes);
     push_var(out, v2.string_bytes);
@@ -641,7 +641,7 @@ pub(crate) fn encode_scan_v2(v2: &ScanV2, out: &mut Vec<u8>) {
     push_var(out, v2.gap_bytes);
 }
 
-pub(crate) fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError> {
+pub fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError> {
     Ok(ScanV2 {
         page_bytes: read_var(cur)?,
         dictionary_bytes: read_var(cur)?,
@@ -652,7 +652,7 @@ pub(crate) fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError
     })
 }
 
-pub(crate) fn read_var_list<T>(
+pub fn read_var_list<T>(
     cur: &mut &[u8],
     mut item: impl FnMut(&mut &[u8]) -> Result<T, LogicalWireError>,
 ) -> Result<Vec<T>, LogicalWireError> {

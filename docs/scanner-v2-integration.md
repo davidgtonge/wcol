@@ -392,7 +392,7 @@ Built as `docs/scanner-v2-lending.md` §3 (its step 3), 2026-12-05.
 the scanner choice in `open_fragment_graph`. What stays:
 
 - `ParquetScanV2`, now opened from a `ScanSource`, with its reads, dictionaries, row ids and
-  unit tests;
+  unit tests. It has since moved to `wcol-engine-v2`'s `scan_task/source.rs`;
 - `scan_bytes` and the sizing;
 - the `Batch::column` lifetime.
 

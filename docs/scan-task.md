@@ -48,7 +48,7 @@ Checked in `wcol-phase6`:
 ## Decisions to approve
 
 1. **A Sans-I/O core with a thin driver.**
-   - `exec/scan_task/` holds `ScanTask`, with no I/O.
+   - `wcol-engine-v2`'s `scan_task/` holds `ScanTask`, with no I/O.
    - It has `open(program, budget)` and `step(&mut task, Event) -> Action`, the same shape as
      `wcol_reducer_v2::step`.
      - Events: `Poll`, `ReadDone(ticket)`, `ReadFailed(ticket)`, `Sent(port)`.
@@ -141,12 +141,12 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
 
 ## Step 1 as built
 
-- **`program/scan_task.rs`**:
+- **`program/scan_task.rs`** (now `wcol-engine-v2`'s `scan_task/program.rs`):
   - `ScanProgram`, `ScanOutput`, `Combine`, `Rows`, `TopK`, `RowSend`, and their wire under
     `OP_SCAN_V2` (19), with its own version byte;
   - `scan_program(batch_rows, catalog, fragment, table_bytes)`, which refuses with
     `ScanProgramError`.
-- **`ScanSource`** (`program/scan_v2.rs`): what a scan reads (object, row groups as
+- **`ScanSource`** (now in `scan_task/program.rs`): what a scan reads (object, row groups as
   `IngestGroup`s, row id, sizing, claim units).
   - `ParquetScanV2::open` takes it instead of a node fragment.
   - Its footer and `fragment_footer` share one builder and one `chunk_columns`.
@@ -171,13 +171,12 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   - `Rows.columns` matches the engine. A scan with no projection may copy columns the
     coordinator doesn't need; trimming them is a later planner change.
   - The table size is a byte count (`table_bytes: u64`), not a `TableSize` type.
-- It lives in `wcol-engine` until it moves to `wcol-engine-v2`, unchanged but for its header,
-  which `plan_header(OP_SCAN_V2)` will write.
+- It moved to `wcol-engine-v2` after the merge below, unchanged but for its header, which
+  `plan_header(OP_SCAN_V2)` writes.
 
 ## Merged with reducer-v2 (`a56abb3`), 2026-12-06
 
-- **`wcol-engine-v2` and `wcol_engine::for_v2`** now exist on this branch. Step 1 and
-  `ParquetScanV2` move there next.
+- **`wcol-engine-v2` and `wcol_engine::for_v2`** now exist on this branch.
 - **Two hints that choose v2:**
   - `"host"` chooses the host. A `"host": "v2"` job still fails planning with
     `V2Refusal::ScanTaskNotBuilt`, which `scan_program` replaces.
@@ -187,7 +186,26 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   When the refusal goes, the v2 host always scans with scanner v2. That makes the `"scanner"`
   hint redundant; it is for decision then.
 - **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
-  program shares. A test will pin it when the encoder moves.
+  program shares. `the_graph_reads_a_scan_programs_catalog` pins it.
+
+## Moved to `wcol-engine-v2`, 2026-12-06
+
+- **`scan_task/program.rs`**: the program, its wire and `ScanSource`.
+- **`scan_task/source.rs`**: `ParquetScanV2`.
+- **Kept in the engine,** because the planner sizes scans with them:
+  - the sizing (`size_scan`, `scan_bytes`, `scan_config`);
+  - the footer builder `groups_footer`, which `fragment_footer` and `ScanSource::footer`
+    share;
+  - `chunk_columns`;
+  - the fragment wire's `encode_scan_v2` / `decode_scan_v2`.
+- **What `for_v2` gained:**
+  - a `scan` module: sizing and footer, claim tickets, row ids;
+  - in `program`: the codec, the fragment types and `OP_SCAN_V2`;
+  - in `stream`: the lent batch types;
+  - `ir::Scalar`.
+- **The tests' fragment and catalog** moved from `scan_v2/tests.rs` to `scan_v2/fixtures.rs`.
+  The engine compiles them for its own tests, and for the v2 crate's tests through a
+  `test-fixtures` feature that only its dev-dependency turns on.
 
 ## Open questions
 

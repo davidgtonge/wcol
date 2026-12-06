@@ -340,3 +340,37 @@ fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
     assert!(!v2_rank_fits(u64::MAX, Some(1)));
     assert!(!v2_rank_fits(0, None));
 }
+
+#[test]
+fn the_graph_reads_a_scan_programs_catalog() {
+    use crate::program::ScanV2;
+    use wcol_engine_v2::scan_task::program::{
+        encode_scan_program, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
+    };
+    let catalog = crate::plan::catalog_from_footer(&flat_footer());
+    let program = ScanProgram {
+        batch_rows: 512,
+        catalog: catalog.clone(),
+        source: ScanSource {
+            source: 0,
+            groups: Vec::new(),
+            row_id: None,
+            scan: ScanV2 {
+                page_bytes: 1 << 20,
+                dictionary_bytes: 1 << 20,
+                string_bytes: 1 << 20,
+                window: 4,
+                read_bytes: 1 << 20,
+                gap_bytes: 1 << 10,
+            },
+            claim_units: Vec::new(),
+        },
+        filter: Vec::new(),
+        output: ScanOutput::Rows(Rows {
+            columns: vec![0],
+            top_k: None,
+            send: RowSend::Coordinator,
+        }),
+    };
+    assert_eq!(catalog_of(&encode_scan_program(&program)), Ok(catalog));
+}

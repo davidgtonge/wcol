@@ -14,7 +14,7 @@ use crate::stream::OwnedWcolBatch;
 pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
 /// Claim tickets sit between decode slice tickets and fetch tickets.
-pub(crate) const CLAIM_TICKETS: std::ops::Range<u32> =
+pub const CLAIM_TICKETS: std::ops::Range<u32> =
     0x2000_0000..crate::exec::fetch_stage::FETCH_TICKET_BASE;
 const CLAIM_TICKET_BASE: u32 = CLAIM_TICKETS.start;
 /// A claiming scan asks for another unit while its granted fetches number fewer than the

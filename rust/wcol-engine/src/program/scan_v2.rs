@@ -10,7 +10,6 @@ use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsuppor
 use wcol_scanner_v2::{bytes_for, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::ir::CatalogColumn;
-use crate::program::types::ClaimUnit;
 use crate::program::{FragmentError, IngestGroup, NodeFragment};
 
 /// The most memory a scanner v2 scan may hold ([`scan_bytes`]): what a node can give a scan
@@ -108,37 +107,6 @@ impl fmt::Display for ScanV2Error {
 
 impl std::error::Error for ScanV2Error {}
 
-/// What one scanner v2 scan reads: its object, its row groups' chunks, the settings it was
-/// sized with, and the units of work it may claim.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScanSource {
-    /// ReadAt source (index into the job's sources) of the object it reads.
-    pub source: u16,
-    pub groups: Vec<IngestGroup>,
-    /// Column the scan fills with each row's [`row_id`](crate::program::row_id), if any.
-    pub row_id: Option<u32>,
-    pub scan: ScanV2,
-    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
-    pub claim_units: Vec<ClaimUnit>,
-}
-
-impl ScanSource {
-    /// What `fragment`, sized as `scan`, reads.
-    pub fn of(fragment: &NodeFragment, scan: ScanV2) -> Result<Self, FragmentError> {
-        Ok(Self {
-            source: fragment.source,
-            groups: fragment.ingest_groups()?,
-            row_id: fragment.row_id,
-            scan,
-            claim_units: fragment.claim_units.clone(),
-        })
-    }
-
-    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<FragmentFooter, ScanV2Error> {
-        footer_of(&self.groups, self.row_id, catalog)
-    }
-}
-
 /// The columns `groups` read chunks of, ascending: a scan's footer columns.
 pub fn chunk_columns(groups: &[IngestGroup]) -> Vec<u32> {
     let mut columns: Vec<u32> = groups
@@ -156,11 +124,11 @@ pub fn fragment_footer(
     catalog: &[CatalogColumn],
 ) -> Result<FragmentFooter, ScanV2Error> {
     let groups = fragment.ingest_groups().map_err(ScanV2Error::Fragment)?;
-    footer_of(&groups, fragment.row_id, catalog)
+    groups_footer(&groups, fragment.row_id, catalog)
 }
 
 /// The footer of `groups`' chunks: their columns, ascending, by row group in `groups`' order.
-fn footer_of(
+pub fn groups_footer(
     groups: &[IngestGroup],
     row_id: Option<u32>,
     catalog: &[CatalogColumn],
@@ -335,5 +303,7 @@ pub fn scan_bytes(
 /// A row id's value and its present byte.
 const ROW_ID_BYTES: usize = std::mem::size_of::<i64>() + 1;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

@@ -15,7 +15,6 @@ pub mod filter;
 pub mod finalize;
 pub mod iterative;
 pub mod limit;
-pub mod parquet_scan_v2;
 pub mod parquet_source;
 pub mod project;
 pub mod query;

@@ -6,7 +6,6 @@ pub mod fragment;
 pub mod ingest;
 pub mod page_copy;
 pub mod row_id;
-pub mod scan_task;
 pub mod scan_v2;
 pub mod stream_program;
 pub mod to_ir;
@@ -27,13 +26,9 @@ pub use ingest::{
     IngestGroup, IngestGroupChunk, IngestMemoryProfile,
 };
 pub use page_copy::{CopySegment, MergedColumnPlan, MergedRowGroupPlan};
-pub use scan_task::{
-    decode_scan_program, encode_scan_program, scan_program, Combine, RowSend, Rows, ScanOutput,
-    ScanProgram, ScanProgramError, TopK,
-};
 pub use scan_v2::{
     fragment_footer, scan_bytes, scan_config, size_scan, FragmentFooter, ParquetScanner, Reads,
-    Scan, ScanSource, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+    Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
 pub use stream_program::PlanCursor;
 pub use types::{ClaimUnit, FetchRequest, LogicalRead, NodeId};

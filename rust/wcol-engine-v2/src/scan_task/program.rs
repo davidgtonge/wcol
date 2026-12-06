@@ -4,23 +4,55 @@
 
 use std::fmt;
 
-use crate::error::{WcolError, WcolResult};
-use crate::ir::{CatalogColumn, Scalar};
-use crate::program::codec::{
+use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_engine::for_v2::ir::{CatalogColumn, Scalar};
+use wcol_engine::for_v2::program::codec::{
     decode_agg, decode_predicate, decode_scalar_list, decode_sort_key, encode_agg,
     encode_predicate, encode_scalar_list, encode_sort_key, push_u32, push_u64, push_var,
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_signed,
     read_var_u32, LogicalWireError,
 };
-use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
-use crate::program::scan_v2::{chunk_columns, Scan, ScanSource};
-use crate::program::stream_program::{encode_catalog, PlanCursor, OP_SCAN_V2, PLAN_V2};
-use crate::program::types::{AggExpr, ClaimUnit, Predicate, SortKey};
-use crate::program::{
+use wcol_engine::for_v2::program::{
+    decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, ClaimUnit,
     FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, NodeFragment, PartitionInput,
+    PlanCursor, Predicate, SortKey, OP_SCAN_V2,
+};
+use wcol_engine::for_v2::scan::{
+    chunk_columns, groups_footer, FragmentFooter, Scan, ScanV2, ScanV2Error,
 };
 
 const SCAN_WIRE_VERSION: u8 = 1;
+
+/// What one scanner v2 scan reads: its object, its row groups' chunks, the settings it was
+/// sized with, and the units of work it may claim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanSource {
+    /// ReadAt source (index into the job's sources) of the object it reads.
+    pub source: u16,
+    pub groups: Vec<IngestGroup>,
+    /// Column the scan fills with each row's row id, if any.
+    pub row_id: Option<u32>,
+    pub scan: ScanV2,
+    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
+    pub claim_units: Vec<ClaimUnit>,
+}
+
+impl ScanSource {
+    /// What `fragment`, sized as `scan`, reads.
+    pub fn of(fragment: &NodeFragment, scan: ScanV2) -> Result<Self, FragmentError> {
+        Ok(Self {
+            source: fragment.source,
+            groups: fragment.ingest_groups()?,
+            row_id: fragment.row_id,
+            scan,
+            claim_units: fragment.claim_units.clone(),
+        })
+    }
+
+    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<FragmentFooter, ScanV2Error> {
+        groups_footer(&self.groups, self.row_id, catalog)
+    }
+}
 
 /// One scan of the v2 host: its source, the rows it keeps, and what it makes of them.
 #[derive(Clone, Debug, PartialEq)]
@@ -279,10 +311,7 @@ pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
         encode_predicate(predicate, &mut body);
     }
     encode_output(&program.output, &mut body);
-    let mut out = Vec::with_capacity(body.len() + 64);
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_SCAN_V2);
+    let mut out = plan_header(OP_SCAN_V2);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());

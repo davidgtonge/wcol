@@ -1,9 +1,8 @@
 use super::*;
-use crate::exec::wcol_session::plan_operator;
-use crate::ir::Scalar;
-use crate::program::scan_v2::tests::{catalog, two_row_groups};
-use crate::program::scan_v2::{fragment_footer, ScanV2};
-use crate::program::types::{AggKind, CmpOp, Compare, Literal, SortTarget};
+use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
+use wcol_engine::for_v2::graph::plan_operator;
+use wcol_engine::for_v2::program::{AggKind, CmpOp, Compare, KMeansConfig, Literal, SortTarget};
+use wcol_engine::for_v2::scan::fragment_footer;
 
 const SIZED: ScanV2 = ScanV2 {
     page_bytes: 1 << 20,
@@ -204,7 +203,7 @@ fn top_k_and_ranges_carry_over() {
 
 #[test]
 fn fragments_the_v2_host_does_not_run_are_refused() {
-    let resident = FragmentStep::Resident(crate::ops::iterative::KMeansConfig {
+    let resident = FragmentStep::Resident(KMeansConfig {
         clusters: 2,
         dimensions: 2,
         max_iterations: 1,

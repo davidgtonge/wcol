@@ -46,5 +46,7 @@ sqlite = ["dep:rusqlite"]
 # Streaming `wcol_reduce_*` exports. The node cdylib leaves this off.
 coordinator-iterative-ffi = []
 alloc-track-native = []
+# Scanner v2's test fragment and catalog (`program::scan_v2::fixtures`), for the v2 crate's tests.
+test-fixtures = []
 memory-plateau = ["alloc-track-native"]
 native = []

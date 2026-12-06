@@ -3,8 +3,9 @@
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--hints '{"hashReducers": 4}']
 //! ```
+//! `--hints` adds planner hints to each job's body, as a job request would carry them.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the v2 host's refusal, or the error that stopped it; with each run's time,
 //! peak engine memory (live heap above the run's start), spilled bytes, and where the time
@@ -45,6 +46,7 @@ struct Args {
     path: String,
     runs: usize,
     nodes: u32,
+    hints: Map<String, Value>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -52,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
     let mut path = None;
     let mut runs = 3;
     let mut nodes = 1;
+    let mut hints = Map::new();
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -61,6 +64,12 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--runs" => runs = number(args.next(), "--runs")?,
             "--nodes" => nodes = number(args.next(), "--nodes")? as u32,
+            "--hints" => {
+                hints = args
+                    .next()
+                    .and_then(|v| serde_json::from_str(&v).ok())
+                    .ok_or("--hints needs a JSON object")?
+            }
             _ if path.is_none() => path = Some(arg),
             other => return Err(format!("unexpected argument {other}")),
         }
@@ -68,8 +77,14 @@ fn parse_args() -> Result<Args, String> {
     if runs == 0 || nodes == 0 {
         return Err("--runs and --nodes must be positive".into());
     }
-    let path = path.ok_or("usage: native_bench <file.parquet> [--runs N] [--nodes N]")?;
-    Ok(Args { path, runs, nodes })
+    let path =
+        path.ok_or("usage: native_bench <file.parquet> [--runs N] [--nodes N] [--hints JSON]")?;
+    Ok(Args {
+        path,
+        runs,
+        nodes,
+        hints,
+    })
 }
 
 fn main() {
@@ -128,13 +143,20 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
 
 /// Plan `sql` on the v2 host and run it `args.runs` times: the report, and the answer's JSON.
 fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<String>) {
-    let body = json!({
-        "sources": {"hits": {"key": "http://x/hits.parquet"}},
-        "sql": sql,
-        "output": {"format": "json", "rowCap": ROW_CAP},
-        "host": "v2",
-    })
-    .to_string();
+    let mut body = args.hints.clone();
+    body.extend([
+        (
+            "sources".into(),
+            json!({"hits": {"key": "http://x/hits.parquet"}}),
+        ),
+        ("sql".into(), json!(sql)),
+        (
+            "output".into(),
+            json!({"format": "json", "rowCap": ROW_CAP}),
+        ),
+        ("host".into(), json!("v2")),
+    ]);
+    let body = Value::Object(body).to_string();
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,

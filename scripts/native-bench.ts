@@ -4,7 +4,8 @@
  *   npm run bench:native -- [file.parquet]      (default data/hits_subset_500k.parquet)
  *
  * Env: `RUNS` (3), `NODES` (scans to plan, 1), `ONLY` (`Q1,Q2`), `ORACLE_MEMORY` (DuckDB's
- * memory_limit, 4GB).
+ * memory_limit, 4GB), `HINTS` (planner hints added to each job's body, as JSON, such as
+ * `{"hashReducers":4,"targetGroupBytes":268435456}`).
  *
  * `native_bench` plans each supported ClickBench query with `"host":"v2"` and runs it
  * through `run_native` with the file in memory, on one thread. Each answer is checked against
@@ -44,6 +45,7 @@ const file = path.resolve(ROOT, process.argv[2] ?? "data/hits_subset_500k.parque
 const runs = Number(process.env.RUNS ?? 3);
 const nodes = Number(process.env.NODES ?? 1);
 const only = new Set((process.env.ONLY ?? "").split(",").filter((name) => name.length > 0));
+const hints = process.env.HINTS ? (JSON.parse(process.env.HINTS) as Record<string, unknown>) : {};
 assert(fs.existsSync(file), `missing ${file}`);
 assert(fs.statSync(file).size <= MAX_FILE_BYTES, `${file} is over 1 GiB: ask before running DuckDB on it`);
 assert(runs > 0 && nodes > 0, "RUNS and NODES must be positive");
@@ -55,7 +57,7 @@ const rust = path.join(ROOT, "rust");
 const features = ["--features", "native,alloc-track-native"];
 execFileSync("cargo", ["build", "--release", "-p", "wcol", ...features, "--bin", "native_bench"], { cwd: rust, stdio: "inherit" });
 const target = process.env.CARGO_TARGET_DIR ?? path.join(rust, "target");
-const bench = spawnSync(path.join(target, "release/native_bench"), [file, "--runs", String(runs), "--nodes", String(nodes)], {
+const bench = spawnSync(path.join(target, "release/native_bench"), [file, "--runs", String(runs), "--nodes", String(nodes), "--hints", JSON.stringify(hints)], {
   input: queries.map((query) => JSON.stringify(query)).join("\n"),
   maxBuffer: 256 << 20,
   encoding: "utf8",
@@ -96,7 +98,8 @@ for (const query of reported) {
 
 const fixed = (ms: number) => (ms < 10 ? ms.toFixed(2) : ms.toFixed(0));
 const mib = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
-console.log(`\n${path.basename(file)}: ${runs} runs, ${nodes} scan(s), one thread; fastest run shown`);
+const hinted = Object.keys(hints).length > 0 ? `, hints ${JSON.stringify(hints)}` : "";
+console.log(`\n${path.basename(file)}: ${runs} runs, ${nodes} scan(s), one thread${hinted}; fastest run shown`);
 console.log("query  v2 ms  duckdb ms  v2/duckdb  peak MiB  spilled MiB  tasks  split ms");
 for (const outcome of outcomes) {
   if (outcome.status !== "ok") {
@@ -130,5 +133,5 @@ console.log(
 const out = path.join(ROOT, "data/native-bench");
 fs.mkdirSync(out, { recursive: true });
 const report = path.join(out, `${path.basename(file, ".parquet")}-${new Date().toISOString().replaceAll(":", "-")}.json`);
-fs.writeFileSync(report, JSON.stringify({ file, runs, nodes, outcomes }, null, 2));
+fs.writeFileSync(report, JSON.stringify({ file, runs, nodes, hints, outcomes }, null, 2));
 console.log(`report: ${report}`);

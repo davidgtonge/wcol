@@ -209,12 +209,15 @@ impl std::fmt::Debug for Batch<'_> {
     }
 }
 
-impl Batch<'_> {
-    /// Planned column `k`'s rows.
-    pub fn column(&self, k: usize) -> Column<'_> {
-        let strings = &self.strings[self.regions[k].clone()];
-        let dictionary = self.columns[k].dictionary(self.dictionaries);
-        self.outputs[k].view(self.rows, strings, dictionary)
+impl<'a> Batch<'a> {
+    /// Planned column `k`'s rows, lent as long as the batch is: a host may keep views of
+    /// every column without keeping the `Batch`.
+    pub fn column(&self, k: usize) -> Column<'a> {
+        let strings: &'a [u8] = self.strings;
+        let outputs: &'a [Output] = self.outputs;
+        let columns: &'a [ChunkReader] = self.columns;
+        let dictionary = columns[k].dictionary(self.dictionaries);
+        outputs[k].view(self.rows, &strings[self.regions[k].clone()], dictionary)
     }
 }
 

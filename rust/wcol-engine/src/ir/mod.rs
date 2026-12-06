@@ -11,7 +11,7 @@ pub enum ColumnKind {
 }
 
 /// One catalog column. `physical` is the Parquet physical type tag.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogColumn {
     pub name: String,
     pub kind: ColumnKind,

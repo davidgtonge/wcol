@@ -7,7 +7,7 @@ use wcol_scanner_v2::encoding::Physical;
 const SNAPPY: i32 = 1;
 const ZSTD: i32 = 6;
 
-fn catalog() -> Vec<CatalogColumn> {
+pub(crate) fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str, kind, physical, max_def| CatalogColumn {
         name: name.into(),
         kind,
@@ -80,7 +80,7 @@ fn fragment(decode: Vec<DecodeGroup>, logical_reads: Vec<LogicalRead>) -> NodeFr
 
 /// Row groups 5 then 3 (decode order), each reading `url` as a dictionary read and a data read,
 /// and `id`, in that order.
-fn two_row_groups() -> NodeFragment {
+pub(crate) fn two_row_groups() -> NodeFragment {
     let dictionary = |id, row_group, offset| LogicalRead {
         dictionary: true,
         ..read(id, row_group, 2, offset, 100)
@@ -215,6 +215,24 @@ fn a_sized_scan_is_the_footers_budgets_and_the_planners_reads() {
         (8, 7, 8)
     );
     assert_eq!(config.header_bytes, HEADER_BYTES);
+}
+
+#[test]
+fn a_scan_holds_the_scanner_the_engines_dictionaries_and_its_row_ids() {
+    let mut footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
+    let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
+    let scanner = bytes_for(&footer.footer, &scan_config(&scan, 2, 1024)).unwrap();
+    let dictionaries = 2 * scan.dictionary_bytes as usize;
+    assert!(dictionaries > 0);
+    assert_eq!(
+        scan_bytes(&footer, &scan, 1024).unwrap(),
+        scanner + dictionaries
+    );
+    footer.row_id = Some(3);
+    assert_eq!(
+        scan_bytes(&footer, &scan, 1024).unwrap(),
+        scanner + dictionaries + 1024 * 9
+    );
 }
 
 #[test]

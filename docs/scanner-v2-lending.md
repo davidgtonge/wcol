@@ -6,7 +6,8 @@ decision 5 reversed, widening measured before sign-off, and the order of steps).
 on branch `scanner-v2-integration` and signed off 2026-12-05, but for values room and
 `UndeclaredValues`, which wait for the Common Crawl footer check (see
 `rust/wcol-scanner-v2/docs/scanner.md`, "Changed for lending"). Step 2 is built on the same
-branch and signed off 2026-12-05 (see "Step 2 as built" below). It changes step 4
+branch and signed off 2026-12-05 (see "Step 2 as built" below). Step 3 is built on the same
+branch (see the integration's "Step 4 as built"), awaiting sign-off. It changes step 4
 of `docs/scanner-v2-integration.md` (the engine adapter) and adds two steps that go in before
 it. The integration's other steps are unchanged.
 

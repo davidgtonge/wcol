@@ -647,12 +647,7 @@ fn encode_scan(scan: &Scan, out: &mut Vec<u8>) {
         Scan::Engine => out.push(0),
         Scan::V2(v2) => {
             out.push(1);
-            push_var(out, v2.page_bytes);
-            push_var(out, v2.dictionary_bytes);
-            push_var(out, v2.string_bytes);
-            push_var(out, u64::from(v2.window));
-            push_var(out, v2.read_bytes);
-            push_var(out, v2.gap_bytes);
+            encode_scan_v2(v2, out);
         }
     }
 }
@@ -660,19 +655,32 @@ fn encode_scan(scan: &Scan, out: &mut Vec<u8>) {
 fn decode_scan(cur: &mut &[u8]) -> Result<Scan, LogicalWireError> {
     match read_u8(cur)? {
         0 => Ok(Scan::Engine),
-        1 => Ok(Scan::V2(ScanV2 {
-            page_bytes: read_var(cur)?,
-            dictionary_bytes: read_var(cur)?,
-            string_bytes: read_var(cur)?,
-            window: read_var_u32(cur)?,
-            read_bytes: read_var(cur)?,
-            gap_bytes: read_var(cur)?,
-        })),
+        1 => Ok(Scan::V2(decode_scan_v2(cur)?)),
         _ => Err(LogicalWireError::UnknownTag),
     }
 }
 
-fn read_var_list<T>(
+pub(crate) fn encode_scan_v2(v2: &ScanV2, out: &mut Vec<u8>) {
+    push_var(out, v2.page_bytes);
+    push_var(out, v2.dictionary_bytes);
+    push_var(out, v2.string_bytes);
+    push_var(out, u64::from(v2.window));
+    push_var(out, v2.read_bytes);
+    push_var(out, v2.gap_bytes);
+}
+
+pub(crate) fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError> {
+    Ok(ScanV2 {
+        page_bytes: read_var(cur)?,
+        dictionary_bytes: read_var(cur)?,
+        string_bytes: read_var(cur)?,
+        window: read_var_u32(cur)?,
+        read_bytes: read_var(cur)?,
+        gap_bytes: read_var(cur)?,
+    })
+}
+
+pub(crate) fn read_var_list<T>(
     cur: &mut &[u8],
     mut item: impl FnMut(&mut &[u8]) -> Result<T, LogicalWireError>,
 ) -> Result<Vec<T>, LogicalWireError> {

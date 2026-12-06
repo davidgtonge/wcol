@@ -26,7 +26,7 @@ impl IngestMemoryProfile {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroupChunk {
     pub column: u32,
     pub offset: u64,
@@ -45,7 +45,7 @@ pub struct IngestGroupChunk {
     pub dictionary_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroup {
     pub row_group: u32,
     pub rows: u64,

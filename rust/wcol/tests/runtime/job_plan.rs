@@ -594,6 +594,7 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
 /// chunks and the planner's reads; a scan over the limit is a plan error, not the engine's scan.
 #[test]
 fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
+    use wcol::exec::colocated_plan::{open_fragment_graph, SCANNER_V2_ON_OLD_HOST};
     use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
     use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
     let path =
@@ -641,6 +642,10 @@ fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
         let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
         assert_eq!(reads, (8, 2 << 20, 128 << 10));
     }
+    // Only the v2 host's scan task runs them: GraphHost refuses, and does not scan them its way.
+    let (_, catalog, fragment) = fragments(q1, &config).unwrap().remove(0);
+    let opened = open_fragment_graph(32_768, catalog, &fragment, Default::default());
+    assert_eq!(opened.err().as_deref(), Some(SCANNER_V2_ON_OLD_HOST));
     // Scanner v2's footer is built from the reads, so each read carries its chunk's footer
     // fields as the file has them.
     let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";

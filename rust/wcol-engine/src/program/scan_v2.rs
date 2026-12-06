@@ -10,10 +10,11 @@ use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsuppor
 use wcol_scanner_v2::{bytes_for, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::ir::CatalogColumn;
-use crate::program::{FragmentError, NodeFragment};
+use crate::program::types::ClaimUnit;
+use crate::program::{FragmentError, IngestGroup, NodeFragment};
 
-/// The most memory a scanner v2 scan may need, decoding and reads together ([`bytes_for`]):
-/// what a node can give a scan (decision 1 in `docs/scanner-v2-integration.md`).
+/// The most memory a scanner v2 scan may hold ([`scan_bytes`]): what a node can give a scan
+/// (decision 1 in `docs/scanner-v2-integration.md`).
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
 
 /// Which scanner a planner asks its fragments to scan with. The choice exists only to compare
@@ -59,6 +60,8 @@ pub struct FragmentFooter {
     pub columns: Vec<u32>,
     /// Each footer row group's row group in the file.
     pub row_groups: Vec<u32>,
+    /// The column the scan fills with each row's id, if the fragment asks for one.
+    pub row_id: Option<u32>,
 }
 
 /// Why a fragment cannot be scanned with scanner v2.
@@ -105,18 +108,64 @@ impl fmt::Display for ScanV2Error {
 
 impl std::error::Error for ScanV2Error {}
 
-/// The footer of the chunks `fragment` reads, its columns described by `catalog`.
-pub fn fragment_footer(
-    fragment: &NodeFragment,
-    catalog: &[CatalogColumn],
-) -> Result<FragmentFooter, ScanV2Error> {
-    let groups = fragment.ingest_groups().map_err(ScanV2Error::Fragment)?;
+/// What one scanner v2 scan reads: its object, its row groups' chunks, the settings it was
+/// sized with, and the units of work it may claim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanSource {
+    /// ReadAt source (index into the job's sources) of the object it reads.
+    pub source: u16,
+    pub groups: Vec<IngestGroup>,
+    /// Column the scan fills with each row's [`row_id`](crate::program::row_id), if any.
+    pub row_id: Option<u32>,
+    pub scan: ScanV2,
+    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
+    pub claim_units: Vec<ClaimUnit>,
+}
+
+impl ScanSource {
+    /// What `fragment`, sized as `scan`, reads.
+    pub fn of(fragment: &NodeFragment, scan: ScanV2) -> Result<Self, FragmentError> {
+        Ok(Self {
+            source: fragment.source,
+            groups: fragment.ingest_groups()?,
+            row_id: fragment.row_id,
+            scan,
+            claim_units: fragment.claim_units.clone(),
+        })
+    }
+
+    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<FragmentFooter, ScanV2Error> {
+        footer_of(&self.groups, self.row_id, catalog)
+    }
+}
+
+/// The columns `groups` read chunks of, ascending: a scan's footer columns.
+pub fn chunk_columns(groups: &[IngestGroup]) -> Vec<u32> {
     let mut columns: Vec<u32> = groups
         .iter()
         .flat_map(|group| group.chunks.iter().map(|chunk| chunk.column))
         .collect();
     columns.sort_unstable();
     columns.dedup();
+    columns
+}
+
+/// The footer of the chunks `fragment` reads, its columns described by `catalog`.
+pub fn fragment_footer(
+    fragment: &NodeFragment,
+    catalog: &[CatalogColumn],
+) -> Result<FragmentFooter, ScanV2Error> {
+    let groups = fragment.ingest_groups().map_err(ScanV2Error::Fragment)?;
+    footer_of(&groups, fragment.row_id, catalog)
+}
+
+/// The footer of `groups`' chunks: their columns, ascending, by row group in `groups`' order.
+fn footer_of(
+    groups: &[IngestGroup],
+    row_id: Option<u32>,
+    catalog: &[CatalogColumn],
+) -> Result<FragmentFooter, ScanV2Error> {
+    let columns = chunk_columns(groups);
     let footer_columns = columns
         .iter()
         .map(|&id| {
@@ -137,7 +186,7 @@ pub fn fragment_footer(
         })
         .collect::<Result<Vec<_>, ScanV2Error>>()?;
     let mut chunks = Vec::with_capacity(groups.len() * columns.len());
-    for group in &groups {
+    for group in groups {
         for &column in &columns {
             let chunk = group
                 .chunks
@@ -163,6 +212,7 @@ pub fn fragment_footer(
         footer,
         columns,
         row_groups: groups.iter().map(|group| group.row_group).collect(),
+        row_id,
     })
 }
 
@@ -261,15 +311,29 @@ fn largest(
     Ok(low)
 }
 
-/// The memory scanner v2's scan of every column of `footer` with `scan` needs ([`bytes_for`]).
+/// The memory a scanner v2 scan of every column of `footer` with `scan` holds: the scanner's
+/// ([`bytes_for`]), the engine's copy of a row group's dictionaries, and the row-id column.
+///
+/// The copy is at most twice `dictionary_bytes`. The scanner charges a dictionary at least
+/// 4 bytes an entry, and the engine holds a number entry in 8 and a byte array as the
+/// scanner does, with one more offset.
 pub fn scan_bytes(
     footer: &FragmentFooter,
     scan: &ScanV2,
     batch_rows: usize,
 ) -> Result<usize, ScanV2Error> {
     let config = scan_config(scan, footer.columns.len(), batch_rows);
-    bytes_for(&footer.footer, &config).map_err(ScanV2Error::Scanner)
+    let scanner = bytes_for(&footer.footer, &config).map_err(ScanV2Error::Scanner)?;
+    let dictionaries = config.dictionary_bytes.saturating_mul(2);
+    let row_ids = match footer.row_id {
+        Some(_) => batch_rows.saturating_mul(ROW_ID_BYTES),
+        None => 0,
+    };
+    Ok(scanner.saturating_add(dictionaries).saturating_add(row_ids))
 }
 
+/// A row id's value and its present byte.
+const ROW_ID_BYTES: usize = std::mem::size_of::<i64>() + 1;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

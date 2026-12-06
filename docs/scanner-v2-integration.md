@@ -11,8 +11,11 @@ writing the engine's column shapes, comes before step 3; it is built and signed 
 but for values room and `UndeclaredValues`, which wait for the Common Crawl footer check. Its
 step 2, lent items in the engine, is built and signed off 2026-12-05. Step 3 is built and
 signed off 2026-12-05, and so are what was built after it: its page budget (option A), pages
-and dictionaries sharing the room, and late rows sized by scanner v2 ("Step 3 as built"). Follows `docs/scanner-v2-plan.md`, whose phases 1 to 5
-are built and signed off.
+and dictionaries sharing the room, and late rows sized by scanner v2 ("Step 3 as built"). Step 4
+was built, then its GraphHost wiring was reverted on 2026-12-06: scanner v2 now runs only in
+the v2 host's scan task (`docs/scan-task.md`). Its source, `ParquetScanV2`, stays ("Step 4 as
+built"). Follows `docs/scanner-v2-plan.md`, whose phases
+1 to 5 are built and signed off.
 
 **Goal.** `ParquetSourceOp`'s work is done by scanner v2. ClickBench gives the same answers on
 Miniflare with either reducer. Then the old decode path is deleted.
@@ -131,9 +134,13 @@ committing. Phase 6 adds no recovery path, retry or fallback.
 
 ### 5. Claims
 
-- **Claiming scans.** `Action::NeedRowGroups { room }` becomes one `CLAIM_SOURCE` read, made
-  only when `room` holds the largest unit left.
-  - The unit's row groups go to the scanner as one `Event::RowGroups`.
+- **Claiming scans.** `Action::NeedRowGroups { room }` is answered with row groups already
+  claimed and not yet given, up to `room`; only when none are left does it become one
+  `CLAIM_SOURCE` read.
+  - A unit larger than `room` is given across asks. The scanner says its room only when it
+    asks, so waiting until `room` held the largest unit left, as first planned, could not be
+    done (changed in step 4, 2026-12-05). A scan holds at most one unit it has not passed on:
+    its ids, not memory.
   - `NO_UNIT` becomes `Event::NoMoreRowGroups`.
 - **Unclaimed scans.** They give their planned groups in order.
 - **The engine's three claim heuristics go** (decision 4). The scanner asks once it has room
@@ -145,7 +152,8 @@ committing. Phase 6 adds no recovery path, retry or fallback.
 
 ### 6. Batches
 
-An adapter op, in a new `ops/parquet_scan_v2.rs`, turns each `Batch` into an `OwnedWcolBatch`:
+The adapter, `ops/parquet_scan_v2.rs`, lends each `Batch` to the graph in the engine's column
+shapes (`docs/scanner-v2-lending.md` §3):
 
 | scanner v2 output | engine column |
 |---|---|
@@ -160,10 +168,10 @@ An adapter op, in a new `ops/parquet_scan_v2.rs`, turns each `Batch` into an `Ow
 engine's group-by, filters and exchange are faster on numeric `DictId`, so v2 is to give them as
 ids, as the engine does (decision 2).
 
-**Copies.** The adapter allocates each batch's vectors and copies the batch into them, as the
-engine's `fill_batch` does today. `OwnedWcolBatch` is moved downstream each batch, so this is
-the engine's existing contract, not a new cost. It is still against the rule to avoid copying
-on streaming paths, and stays as debt (see Debt left after phase 6).
+**Copies.** None for an aggregate fragment: the scan lends its outputs. What a row fragment
+passes on past its route is copied, its selected rows only, since the scanner's next step
+overwrites the rows it lent. Each row group's dictionaries are copied once into the engine's
+`DictEntries`.
 
 **Errors.** A scan error becomes the op's error, naming the column (catalog name) and the row
 group.
@@ -375,6 +383,81 @@ charging dictionaries their bound, brought Q31 and S9 in.
 - **The 4 MiB string buffer** (`STRING_BYTES`) is the examples' constant, not a derived rule.
   It is in every scan of a string column above.
 
+## Step 4 as built
+
+Built as `docs/scanner-v2-lending.md` §3 (its step 3), 2026-12-05.
+
+**Reverted 2026-12-06.** Scanner v2 runs only in the v2 host's scan task
+(`docs/scan-task.md`), so the wiring into GraphHost went: `GraphSource`, the lending pump and
+the scanner choice in `open_fragment_graph`. What stays:
+
+- `ParquetScanV2`, now opened from a `ScanSource`, with its reads, dictionaries, row ids and
+  unit tests;
+- `scan_bytes` and the sizing;
+- the `Batch::column` lifetime.
+
+`open_fragment_graph` now refuses a `Scan::V2` fragment with `SCANNER_V2_ON_OLD_HOST`. Before
+step 4 it ran such a fragment on the engine's scanner without saying so. The eight tests that
+ran v2 through GraphHost went with the wiring:
+
+- v2 rows (the fixtures, Q23's late rows) and exports;
+- the ClickBench aggregate equivalence;
+- the source's reads in parts, out of order, and cancelled.
+
+The scan task's steps 2 to 4 rebuild them. The Wasm sizes below were measured with the wiring
+in and have not been measured since the revert.
+
+The rest of this section describes what was built and reverted.
+
+- **The source.** `LinearColocatedGraph`'s source is a `GraphSource`: `Operator`, the
+  engine's scanner or a test's, or `V2(ParquetScanV2)`. `open_fragment_graph` picks it from
+  `fragment.scan`. Before this step a fragment planned with `Scan::V2` ran on the engine's
+  scanner.
+- **Lending.** For a v2 scan, `pump` makes one scanner step (`ParquetScanV2::next`). On a
+  batch it routes a `Lent` item through the stream operators, at most one item from each
+  (`route`, over `poll_once`, which `drive_operator` now also uses), and copies what is
+  passed on before the scanner steps again. A step returns a lent batch out of no loop, which
+  the borrow checker requires, so internal steps (an ask for row groups, a read finished)
+  are `GraphPump::Progress`.
+- **Reads.** Each scanner op has a ticket in `0x6000_0000..0x8000_0000`, apart from claims.
+  A host may give a read's bytes in parts, as the native host does through its 256 KiB input
+  ring; they are copied into `Scanner::read_buffer`, and the read is done once it is full. A
+  read the host gives up on fails the scan; a claim it gives up on is asked again.
+- **Batches.** The pure mappings are `column_view` and `dictionary_entries` (numbers widened,
+  byte arrays' ends given a leading 0). Dictionaries are built at a row group's first batch
+  of ids, scoped by the row group in the file; row ids come from a buffer allocated at open.
+  Errors name the catalog column and the row group in the file.
+- **Scanner change.** `Batch::column` lends for the batch's lifetime, not the `Batch`
+  value's, so a host can keep views of every column.
+- **The limit counts the engine's copies.** `scan_bytes` is `bytes_for`, twice
+  `dictionary_bytes`, and 9 bytes a batch row for a row-id column. The sizing searches with
+  it, so dictionaries get about half the budget they had. The listing, again:
+  - **500k subset:** 49 fit, 2 limited (S9: pages 36.3 MiB of a 36.7 bound; Q23 read late:
+    pages 28.2 of 28.9).
+  - **Full hits:** 24 fit, 27 limited, none over. The tightest limited scans get 18.3 to
+    19.8 MiB for pages and 4.7 to 5.3 MiB for dictionaries (9.4 to 10.7 before): the
+    measured dictionaries (see "Measured pages") have about 1.7 times their need where they
+    had 3.4. Q32 is now limited by its dictionaries (8.1 MiB of an 8.9 bound).
+- **Wasm.** Scanner v2's decoder is now linked into every build, beside the engine's
+  scanner, bytes / gzipped:
+
+  | Build | Merged (`b18975a`) | Step 4 | Growth | Ceiling |
+  |---|---|---|---|---|
+  | coordinator | 2,104,822 / 778,412 | 2,221,631 / 822,385 | 116,809 / 43,973 | none |
+  | node | 1,374,696 / 498,981 | 1,506,843 / 548,069 | 132,147 / 49,088 | 1,380,000 / 501,000 |
+  | node gzip | 1,419,750 / 528,258 | 1,554,506 / 578,873 | 134,756 / 50,615 | 1,425,000 / 531,000 |
+  | node zstd | 1,477,601 / 528,138 | 1,613,932 / 577,456 | 136,331 / 49,318 | 1,480,000 / 530,000 |
+  | node gzip, zstd | 1,522,280 / 557,537 | 1,661,401 / 608,405 | 139,121 / 50,868 | 1,530,000 / 560,000 |
+
+  Every node build is over its ceiling; raising them is for sign-off. The coordinator grows
+  because its stream session opens fragment graphs too (`graph_host/open.rs`). Step 8 removes
+  the engine's scanner and lowers the ceilings.
+- **S9 on the 500k subset fails at run time, one node.** Its SearchPhrase pages need
+  38.3 MB of an arena of 38.1 MB (`PageTooLarge`): that subset's pages come close to the
+  footer's bound, which the copies' charge now takes 0.4 MiB from. On three nodes it fits.
+  This is the designed failure for a limited scan, and is for decision with "Open: no least
+  room".
+
 ## Coordination
 
 - **Shared files.** Phase 6 changes `wcol-engine` (ops, program wire, `colocated_plan.rs`),
@@ -446,6 +529,8 @@ Reported here so that it is not mistaken for done.
     through it. That is its own piece of work after phase 6.
   - Until then, the planner applies scanner v2's rules to the footer it builds (section 2), so
     no rule is written twice.
-- **Per-batch allocation and copying** into `OwnedWcolBatch` (section 6). Removing it means
-  the engine's batches borrowing the scanner's outputs, or a pool of batch buffers returned
-  from downstream: a change to the engine's batch contract, not to the scanner.
+- **Dictionary copies.** Each row group's dictionaries are copied into the engine's
+  `DictEntries`, as a new `Arc`, because the kernels tell dictionaries apart by pointer. The
+  copies count against the scan's limit (twice `dictionary_bytes`). Keying the kernels' caches
+  on `(dict_scope, column)` would let them be lent too (`docs/scanner-v2-lending.md`, Not in
+  scope).

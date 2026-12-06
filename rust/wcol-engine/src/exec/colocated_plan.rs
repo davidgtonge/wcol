@@ -9,6 +9,9 @@ use crate::ops::{AggregateOp, FilterOp, ParquetSourceOp};
 use crate::program::to_ir;
 use crate::program::IngestMemoryProfile;
 
+/// Why a fragment sized for scanner v2 does not open on this host.
+pub const SCANNER_V2_ON_OLD_HOST: &str = "scanner v2 runs on the v2 host, not GraphHost";
+
 /// One node's share of a physical plan: plan fetches → decode → the fragment's operators.
 /// The output is the node's partial state; the coordinator merges partials.
 pub fn open_fragment_graph(
@@ -19,6 +22,10 @@ pub fn open_fragment_graph(
 ) -> Result<LinearColocatedGraph, String> {
     use crate::program::FragmentStep;
 
+    // Scanner v2 runs only in the v2 host's scan task (`docs/scan-task.md`), never here.
+    if let crate::program::Scan::V2(_) = fragment.scan {
+        return Err(SCANNER_V2_ON_OLD_HOST.to_string());
+    }
     let mut predicates = Vec::new();
     let mut aggregate = None;
     let mut project_ids = None;

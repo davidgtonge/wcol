@@ -577,10 +577,47 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   regression.
   - S1's `COUNT(URL)` cannot skip decompression: v1 pages compress the definition levels
     together with the values.
-  - **Candidate, not started (needs the user's file sign-off):** a fast path in the element
-    loop. With at least 16 bytes of room in both input and output, a short literal or a
-    non-overlapping copy becomes a fixed 16-byte copy, falling back to the general path for
-    tails and overlaps.
+- **The Snappy fast path (approved after item 1; `codec.rs` awaits the user's file
+  sign-off).**
+  - Literals of up to 64 bytes, and copies from at least 16 bytes back, are moved in whole
+    16-byte pieces (`PIECE`). That is a fixed-size copy the compiler inlines, where before
+    there was one `memmove` call per element.
+  - This applies only where every piece fits: in the piece's input for a literal, and before
+    the page's end for both.
+  - A piece may write past its element, into bytes no element has written yet. Later
+    elements write those bytes, and nothing reads a page before it is whole.
+  - Copies from closer back than 16 bytes, longer literals, and tails keep the general path.
+    It is safe Rust: a copy is a `split_at_mut` of written bytes and the rest, so an overlap
+    cannot be expressed.
+  - **Tests:** every scanner suite passes in both builds (215 tests: codec_check, page_check,
+    the oracle, no_alloc, sim). A new unit test checks that pieces never run past a page, at
+    every page length up to 40.
+  - **Breaks:** 9, all caught, eight before the new test:
+    - each room check off by one (copy, literal input, literal page);
+    - a copy overlapping its piece;
+    - a copy a byte too early or too late;
+    - one piece only, for a copy or for a literal;
+    - a literal read from its tag.
+
+    The literal page-room off-by-one passed every suite until the new test: valid pages
+    rarely leave more input than output at their end.
+  - **Measured on AC power, Low Power Mode off, load about 5, alternating.** The `codecs`
+    example on the 2m subset goes from 0.99–1.00 GB/s to 1.65; the engine is at 0.97–0.99.
+    `scan_split` source time, 1 node, in ms: S1 222–228 → 123–127, S9 461–467 → 279–280,
+    Q20 222–226 → 125–127, Q33 221–230 → 127–129. Q20's LIKE filter is 106–110 ms of what
+    remains.
+  - `docs/large-pages.md`'s streaming plan, a 64 KiB history window, would need the piece's
+    overrun to stay within its window.
+  - **`snap` was measured and not taken.**
+    - The review session's harness ran `snap` 1.1.2's raw decoder on the same pages, at load
+      about 4.7, with byte-identical output. It ran about 1.4× faster than the fast path:
+      2.12–2.13 GB/s against 1.49–1.53 on the 2m subset, and 2.73 against 1.98 on 500k.
+    - But it decodes only a page whose stored bytes arrive in one read. Temporary counters,
+      now removed, measured how often that happens at the scan's 2 MiB reads. On the 2m
+      subset, 96% of Snappy pages arrive whole but only 36% of their stored bytes do, and
+      only 13–17% of the decode-bound queries' bytes (URL's and Title's pages average about
+      3 MiB compressed).
+    - The fast path works on any pieces.
 - **Candidate, not started: a smaller open.** With the fold, Q2, Q3 and Q29 at one scan
   have no reducers, and the scan task's own open is 1.7–2.0 ms of 12–18 ms (peak about 42
   MiB): its buffers are zero-filled at open. Opening small and growing on use, as in the

@@ -536,17 +536,55 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   - resuming from the batch start;
   - NULLs folded;
   - empty states written.
-- **Proposed for grouped queries (not done; to approve):**
-  1. **A columnar build.** Today a build reads each row's value through a `match` on the
-     column's shape, makes a `State` and writes it, aggregate by aggregate. Writing each
-     aggregate's states for the whole build in one loop over its column would take the
-     shape `match` out of the row loop. Build is 40–60% of Q9, Q16, D1, D4 and D5.
-  2. **Sketch inserts (reducer crate; ask the reducer session).** A2–A4 spend 70–75% in
-     merge, merging a one-value sketch per row into sparse sketches. An insert of one
-     `(register, rank)`, and for keyless A1 an encode-from-registers so a sketch can fold,
-     belong in `wcol-reducer-v2::sketch`.
-  3. **Decode-bound queries** (S1, S2, S8–S11, Q20, Q33) are the scanner's, not the
-     combine's: string columns dominate.
+- **Grouped queries, proposed then (items 1–3).** The user approved items 1 and 3; item 2,
+  sketch inserts in `wcol-reducer-v2::sketch`, waits for the reducer's option A, which is
+  changing `sketch.rs`. Items 1 and 3 are below.
+
+## Grouped builds column by column; decode measured (2026-12-06)
+
+- **What build spent its time on.** `sample` on a symbolized `scan_split` (2m subset, Q16
+  and D4) put build's time in four places, each paid per row and per aggregate: `value`,
+  `state`, `agg::write`, and a zero-fill of each aggregate's words. `put_key` was the rest.
+  Merge was `merge_row` and `upsert`.
+- **The build now goes column by column (`combine.rs`).** `keys` takes rows one at a time,
+  because each key decides whether its row fits by rows and key bytes. Then `states` fills
+  one aggregate's states across all the built rows in a single loop. The words are zeroed
+  once per build, so a frame's bytes depend only on its states.
+  - The row build is gone. The fold (keyless) and this build are the two cases, and approx
+    distinct still gets a partial per row in this one.
+  - Before deleting the row build, a temporary differential test compared the two over
+    grouped, pair and keyless-distinct schemas with sketches, NULLs, offsets and filters,
+    across several builds of a batch. They had the same rows, keys, states and sketch bytes.
+  - Matching each column's shape once per aggregate, for integer and dictionary columns,
+    gained nothing beyond the noise, so every shape still reads through `value`.
+  - Build drops about 10–30%. Q9 129 → 88–104 ms, D4 123–135 → 90–96, Q32 99–102 →
+    75–87, A3 106–144 → 74–89. That's the 2m subset at 1 node, on AC power with Low Power
+    Mode off, but the machine was busy (load about 6), so read these as relative.
+  - What remains of build is mostly `put_key`, the reducer's row-at-a-time key encoder.
+- **Equality.** All 46 equal the engine host at 1, 2 and 4 nodes, and a zero-tolerance run
+  is bit-exact. Grouped partials are still one per row, so float sums merge in the same
+  order as before.
+- **Breaks:** 6. Five are caught by the unit tests: states read by build index instead of
+  batch row, the offset ignored, the sketch slot not set, sketch bytes not advanced, and
+  COUNT(*) read as a column's count. The sixth, words not zeroed, passes every test. That
+  is by design: `agg::slot` and `read` ignore an empty state's other words. The fill stays
+  only so frames are deterministic.
+- **Decode (item 3), measured and not changed.** Decode-bound scans (S1, S9, Q33) spend
+  80–85% of their samples in Snappy decompression: `codec.rs`'s element loop, plus one
+  `memmove` call per element (`copy_from_slice` for literals, `copy_within` in
+  `copy_back`). The crate's `codecs` example on the 2m subset (869 MiB raw, on AC power):
+  v2 decodes at 0.86 GB/s, the engine's `inflate_page_body` at 0.83. So this is not a v2
+  regression.
+  - S1's `COUNT(URL)` cannot skip decompression: v1 pages compress the definition levels
+    together with the values.
+  - **Candidate, not started (needs the user's file sign-off):** a fast path in the element
+    loop. With at least 16 bytes of room in both input and output, a short literal or a
+    non-overlapping copy becomes a fixed 16-byte copy, falling back to the general path for
+    tails and overlaps.
+- **Candidate, not started: a smaller open.** With the fold, Q2, Q3 and Q29 at one scan
+  have no reducers, and the scan task's own open is 1.7–2.0 ms of 12–18 ms (peak about 42
+  MiB): its buffers are zero-filled at open. Opening small and growing on use, as in the
+  reducer's option A, would cut that. Ask before starting.
 
 ## Deferred while the native host comes first (2026-12-06)
 

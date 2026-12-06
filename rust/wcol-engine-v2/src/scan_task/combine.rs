@@ -446,6 +446,9 @@ fn state(agg: Agg, input: Option<Value<'_>>, offset: i8) -> Result<(State, Optio
 
 /// Build the partials of the rows `selection` keeps in `rows`, into `built`, until it is full.
 /// Returns the row after the last built: `rows.end` when every kept row was.
+///
+/// Keys go a row at a time, as they decide which rows fit; then each aggregate's states go in
+/// one loop over the built rows, its column's shape and the aggregate the same throughout.
 fn build(
     built: &mut Built,
     schema: &Schema,
@@ -454,7 +457,31 @@ fn build(
     selection: Option<&SelectionMask>,
     rows: std::ops::Range<usize>,
 ) -> Result<usize, String> {
-    let (n_keys, rw) = (inputs.keys.len(), built.row_words);
+    let next = keys(built, schema, inputs, columns, selection, rows)?;
+    let (n, rw) = (built.rows, built.row_words);
+    // An empty state's other words are never read; zeroed, a frame's bytes are its states'.
+    built.words[..n * rw].fill(0);
+    for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
+        let offset = inputs.aggs[a].offset;
+        match columns.agg(a) {
+            None => states(built, agg, span, offset, |_| None)?,
+            Some(column) => states(built, agg, span, offset, |row| Some(value(column, row)))?,
+        }
+    }
+    Ok(next)
+}
+
+/// Key the rows `selection` keeps in `rows`, into `built`, until its rows or key bytes are
+/// full: the rows a build holds. Returns the row after the last keyed.
+fn keys(
+    built: &mut Built,
+    schema: &Schema,
+    inputs: &Inputs,
+    columns: Columns<'_, '_>,
+    selection: Option<&SelectionMask>,
+    rows: std::ops::Range<usize>,
+) -> Result<usize, String> {
+    let n_keys = inputs.keys.len();
     let capacity = built.from.len();
     let mut parts = [Part::Null; MAX_PARTS];
     (built.rows, built.key_len, built.sketch_len) = (0, 0, 0);
@@ -481,27 +508,37 @@ fn build(
         }
         let len = put_key(schema, &parts[..n_keys], key_room)
             .map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
-        let words = &mut built.words[built.rows * rw..][..rw];
-        for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
-            let input = columns.agg(a).map(|column| value(column, row));
-            let (state, sketched) = state(agg, input, inputs.aggs[a].offset)?;
-            let w = &mut words[span];
-            w.fill(0);
-            agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
-            if let Some(v) = sketched {
-                let one = sketch::of_value(v);
-                let at = built.sketch_len;
-                built.sketches[at..at + one.len()].copy_from_slice(&one);
-                w[1] = Slot::of(at..at + one.len()).word();
-                built.sketch_len += one.len();
-            }
-        }
         built.key_len += len;
         built.from[built.rows] = row as u32;
         built.rows += 1;
         built.key_offsets[built.rows] = built.key_len as u32;
     }
     Ok(rows.end)
+}
+
+/// One aggregate's state in each built row, its words at `span`, from `input` (none for
+/// COUNT(*)) of the row's batch row.
+fn states<'v>(
+    built: &mut Built,
+    agg: Agg,
+    span: std::ops::Range<usize>,
+    offset: i8,
+    input: impl Fn(usize) -> Option<Value<'v>>,
+) -> Result<(), String> {
+    let rw = built.row_words;
+    for (i, &row) in built.from[..built.rows].iter().enumerate() {
+        let (state, sketched) = state(agg, input(row as usize), offset)?;
+        let w = &mut built.words[i * rw..][span.clone()];
+        agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
+        if let Some(v) = sketched {
+            let one = sketch::of_value(v);
+            let at = built.sketch_len;
+            built.sketches[at..at + one.len()].copy_from_slice(&one);
+            w[1] = Slot::of(at..at + one.len()).word();
+            built.sketch_len += one.len();
+        }
+    }
+    Ok(())
 }
 
 /// The bytes `put_key` writes for `parts`.

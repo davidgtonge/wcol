@@ -274,6 +274,8 @@ job's root is the engine's coordinator program, so only its scans change.
   - `STEP_PROGRESS` whenever the task did work.
   - `output(port)`: a safe view of a full slot, for the native host and tests, where the Wasm
     host uses `output_ptr`.
+    `run_native`'s sink drain and edge copies read through it, so only the input side of an
+    edge copy is still `unsafe`.
 - **Planner (`query_dispatch.rs`):** on `"host":"v2"`, every node's program is
   `v2_scan_program`, and scans are always sized for scanner v2.
   - `task::sent_rows` says whether the task can send a program's output yet; the planner asks
@@ -284,12 +286,19 @@ job's root is the engine's coordinator program, so only its scans change.
   - `a_v2_row_job_gives_the_engine_hosts_rows`: four row queries (all rows, a filter, top-k
     with offset, a limit) at 1 and 3 nodes. Scan tasks run in a `StreamPoolSession` that
     answers every read and claim; the root runs as before. Rows equal the engine host's.
+  - `run_native_runs_v2_row_jobs_to_the_engine_hosts_rows`, after merging `run_native`
+    (`ce3cd5a`): four row queries at 1 and 3 nodes, in all 21 of `run_native`'s orders, give
+    the engine host's rows, in the same order when ordered. Unordered answers stay under the
+    1000-row cap, which may keep any of their rows.
   - `a_v2_aggregate_job_is_refused_at_planning`.
   - The test helper `job` now passes the body as the hints, as `plan_job_wire` does; it
     passed `"{}"` before, which would have run a v2 test on the engine host.
 - **Breaks:** 4, all caught: an offered read overwritten before it is taken; the last
   part-filled slot not published; v2 dispatch sending node fragment programs; a v2 aggregate
-  falling back to the engine.
+  falling back to the engine. After the merge, 3 more: an edge copying from its slot's start
+  each piece and a scan read completed with half its bytes, both caught; `output` showing a
+  slot not yet full, missed and unobservable today, since every driver publishes its slots
+  before `step` returns. The guard stays so `output` agrees with `output_len`.
 - **Not yet:** Q23 read late through a whole job; aggregates (step 4, after the combiner's
   frame cap and the finaliser driver); exports and range sorts (step 3).
 

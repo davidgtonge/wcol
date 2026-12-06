@@ -22,6 +22,7 @@ pub mod query_dispatch;
 pub mod range_sample;
 pub mod range_sort;
 pub mod result;
+pub mod run_native;
 pub mod sql_parser;
 pub mod to_ir;
 
@@ -83,5 +84,6 @@ pub use query_dispatch::{
     catalog_from_footer, plan_query_dispatch, plan_query_dispatch_wire, plan_query_job,
     NodeProgram, QueryDispatch,
 };
+pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use stream_program::PlanCursor;
 pub use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};

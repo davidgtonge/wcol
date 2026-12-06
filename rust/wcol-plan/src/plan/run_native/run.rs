@@ -1,0 +1,74 @@
+//! A task's run state (`docs/native-host.md`, section 3), apart from its session: the pure
+//! transitions every executor makes, so the invariants hold whatever synchronises them.
+//!
+//! - A task is never queued twice: only `wake` on `Idle` enqueues it.
+//! - A wakeup is never lost: a wake while it runs is kept as `Notified`, and `park` then runs
+//!   it again instead of idling it.
+//! - A finished task never runs again: nothing leaves `Finished`.
+//!
+//! A failed task ends the whole run, so there is no failed state here. The threaded executor,
+//! which must cancel other workers' tasks, adds one.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// Blocked, and not queued.
+    Idle,
+    /// On the ready queue, once.
+    Queued,
+    Running,
+    /// Running, and woken since it started: it runs again before it idles.
+    Notified,
+    Finished,
+}
+
+/// Whether a wake put the task on the ready queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Enqueue {
+    Yes,
+    No,
+}
+
+/// An executor asked for a transition its task's state does not allow: a scheduler bug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadTransition {
+    pub from: Run,
+    pub to: &'static str,
+}
+
+/// An event for the task: an edge moved, an input ended, or I/O completed. Spurious wakes are
+/// fine: the task steps, makes no progress, and parks.
+pub(super) fn wake(run: Run) -> (Run, Enqueue) {
+    match run {
+        Run::Idle => (Run::Queued, Enqueue::Yes),
+        Run::Running => (Run::Notified, Enqueue::No),
+        Run::Queued | Run::Notified | Run::Finished => (run, Enqueue::No),
+    }
+}
+
+/// An executor took the task from the ready queue.
+pub(super) fn start(run: Run) -> Result<Run, BadTransition> {
+    match run {
+        Run::Queued => Ok(Run::Running),
+        from => Err(BadTransition { from, to: "start" }),
+    }
+}
+
+/// The task is blocked. It idles, unless an event came while it ran: then it runs again.
+pub(super) fn park(run: Run) -> Result<Run, BadTransition> {
+    match run {
+        Run::Running => Ok(Run::Idle),
+        Run::Notified => Ok(Run::Running),
+        from => Err(BadTransition { from, to: "park" }),
+    }
+}
+
+/// The task's session finished and every output it holds is taken.
+pub(super) fn finish(run: Run) -> Result<Run, BadTransition> {
+    match run {
+        Run::Running | Run::Notified => Ok(Run::Finished),
+        from => Err(BadTransition { from, to: "finish" }),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -25,6 +25,10 @@ const MAX_RUNS: usize = 64;
 /// Key bytes planned per group beyond the fixed part when the key has strings. A longer key
 /// only fills the arena sooner, which spills sooner.
 const STRING_KEY_BYTES: usize = 64;
+/// The fewest groups a string-keyed table plans, whatever its target. Its key arena holds a
+/// longest key on top of the per-group plan, so one long key cannot leave the arena room for
+/// one group alone, a table that would spill at each new group.
+const MIN_STRING_GROUPS: usize = 64;
 /// Sketch bytes planned per group for each approx distinct: about 80 sparse entries. A group's
 /// sketch costs its encoding, up to 16 KiB, and up to about twice that while it grows. Larger
 /// sketches only fill the arena before the groups, near the target as the engine's reducer
@@ -229,30 +233,29 @@ pub fn schema(
 }
 
 /// The most groups, and their key and sketch arenas, for which `bytes` (of groups, key bytes
-/// and sketch bytes) fits `target`; at least one group. One group with a longest key and
-/// sketches is the bound below which a spill could not progress, and [`MIN_TARGET`] holds it:
-/// a table at the floor may spill at each new group of the longest keys, but always progresses.
+/// and sketch bytes) fits `target`; at least one group, or [`MIN_STRING_GROUPS`] with string
+/// keys, past the target if need be. One group with a longest key and sketches is the bound
+/// below which a spill could not progress, and [`MIN_TARGET`] holds it for fixed keys.
 fn table_size(
     schema: &Schema,
     target: usize,
     mut bytes: impl FnMut(usize, usize, usize) -> Result<usize, ConfigError>,
 ) -> (usize, usize, usize) {
-    let strings = if schema.string_parts() > 0 {
-        STRING_KEY_BYTES
-    } else {
-        0
-    };
-    let per_group = schema.key_fixed() + strings;
-    let key_bytes = |groups: usize| groups.saturating_mul(per_group).max(schema.max_key_bytes());
     let sketch_bytes = |groups: usize| {
         let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
         planned.max(schema.max_sketch_bytes())
     };
     let mut fits = |groups: usize| {
-        bytes(groups, key_bytes(groups), sketch_bytes(groups)).is_ok_and(|bytes| bytes <= target)
+        bytes(groups, key_bytes(schema, groups), sketch_bytes(groups))
+            .is_ok_and(|bytes| bytes <= target)
     };
-    // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`.
-    let (mut lo, mut hi) = (1, u32::MAX as usize - 1);
+    // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`, or the
+    // floor `lo` when nothing fits.
+    let least = match schema.string_parts() {
+        0 => 1,
+        _ => MIN_STRING_GROUPS,
+    };
+    let (mut lo, mut hi) = (least, u32::MAX as usize - 1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid) {
@@ -261,7 +264,18 @@ fn table_size(
             hi = mid - 1;
         }
     }
-    (lo, key_bytes(lo), sketch_bytes(lo))
+    (lo, key_bytes(schema, lo), sketch_bytes(lo))
+}
+
+/// The key arena planned for `groups` groups: a fixed key's bytes a group, and with string
+/// keys [`STRING_KEY_BYTES`] more a group and one longest key on top.
+fn key_bytes(schema: &Schema, groups: usize) -> usize {
+    let planned = |per_group: usize| groups.saturating_mul(schema.key_fixed() + per_group);
+    match schema.string_parts() {
+        // A fixed key is `max_key_bytes` long, so a group's share holds it.
+        0 => planned(0),
+        _ => planned(STRING_KEY_BYTES).saturating_add(schema.max_key_bytes()),
+    }
 }
 
 #[cfg(test)]

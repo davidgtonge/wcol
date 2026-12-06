@@ -238,13 +238,7 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
             table::bytes_for(groups, keys, sketches, s.row_words()).unwrap()
         };
         assert!(table(c.groups, c.key_bytes, c.sketch_bytes) <= target);
-        let strings = if s.string_parts() > 0 {
-            STRING_KEY_BYTES
-        } else {
-            0
-        };
-        let per_group = s.key_fixed() + strings;
-        let next_keys = ((c.groups + 1) * per_group).max(s.max_key_bytes());
+        let next_keys = key_bytes(s, c.groups + 1);
         // Each group plans `SKETCH_BYTES` a sketch.
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
@@ -279,14 +273,38 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
 
 #[test]
 fn a_tiny_target_gets_the_engines_floor_which_holds_a_longest_key() {
-    let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
+    let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
     program.spill = Some((1, 0));
     let c = config(&program, 8).unwrap();
     assert!(c.groups >= 1);
-    assert_eq!(c.key_bytes, c.schema.max_key_bytes());
+    assert!(c.key_bytes >= c.schema.max_key_bytes());
+    assert!(c.sketch_bytes >= c.schema.max_sketch_bytes());
     let row_words = c.schema.row_words();
     let table = table::bytes_for(c.groups, c.key_bytes, c.sketch_bytes, row_words).unwrap();
     assert!(table <= MIN_TARGET as usize);
+}
+
+/// A longest string key nearly fills a 64 KiB arena by itself, so a table sized only to the
+/// target would hold one group of long keys and spill at each new one.
+#[test]
+fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_top() {
+    let mut program = program(&[REGION, URL], vec![agg(Kind::CountStar, None)]);
+    program.spill = Some((1, 0));
+    let c = config(&program, 8).unwrap();
+    let s = &c.schema;
+    assert!(s.max_key_bytes() > (MIN_TARGET / 2) as usize);
+    assert!(c.groups >= MIN_STRING_GROUPS, "{} groups", c.groups);
+    let per_group = s.key_fixed() + STRING_KEY_BYTES;
+    assert_eq!(c.key_bytes, c.groups * per_group + s.max_key_bytes());
+    assert!(Reducer::new(c.clone()).is_ok());
+    let combiner = combiner_config(s.clone(), MIN_TARGET as usize, 1, Route::Group, MAX_FRAME);
+    assert_eq!(
+        combiner.map(|c| c.groups),
+        Err(Unsupported::Budget(least_combiner(s)))
+    );
+    let combiner = combiner_config(s.clone(), 1 << 20, 1, Route::Key, MAX_FRAME).unwrap();
+    assert!(combiner.groups >= MIN_STRING_GROUPS);
+    assert_eq!(combiner.key_bytes, key_bytes(s, combiner.groups));
 }
 
 #[test]
@@ -382,12 +400,7 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
         assert!(Combiner::bytes_for(&c).unwrap() <= budget);
         let mut more = c.clone();
         more.groups += 1;
-        let strings = if s.string_parts() > 0 {
-            STRING_KEY_BYTES
-        } else {
-            0
-        };
-        more.key_bytes = (more.groups * (s.key_fixed() + strings)).max(s.max_key_bytes());
+        more.key_bytes = key_bytes(&s, more.groups);
         more.sketch_bytes = (more.groups * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
         assert!(Combiner::bytes_for(&more).unwrap() > budget);
         assert_eq!((c.partitions, c.route), (partitions, Route::Key));
@@ -400,18 +413,26 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
     }
 }
 
-#[test]
-fn a_combiner_budget_below_one_group_or_with_no_partitions_is_rejected() {
-    let s = schema(&[URL], &[agg(Kind::CountStar, None)], &catalog()).unwrap();
-    let least = {
-        let c = combiner_config(s.clone(), usize::MAX >> 8, 1, Route::Group, MAX_FRAME).unwrap();
-        let one = CombinerConfig {
-            groups: 1,
-            key_bytes: s.max_key_bytes(),
-            ..c
-        };
-        Combiner::bytes_for(&one).unwrap()
+/// A combiner's least table: one group, or the string floor's groups and a longest key on top.
+fn least_combiner(s: &Schema) -> usize {
+    let c = combiner_config(s.clone(), usize::MAX >> 8, 1, Route::Group, MAX_FRAME).unwrap();
+    let groups = match s.string_parts() {
+        0 => 1,
+        _ => MIN_STRING_GROUPS,
     };
+    let least = CombinerConfig {
+        groups,
+        key_bytes: key_bytes(s, groups),
+        sketch_bytes: s.max_sketch_bytes(),
+        ..c
+    };
+    Combiner::bytes_for(&least).unwrap()
+}
+
+#[test]
+fn a_combiner_budget_below_its_least_table_or_with_no_partitions_is_rejected() {
+    let s = schema(&[URL], &[agg(Kind::CountStar, None)], &catalog()).unwrap();
+    let least = least_combiner(&s);
     assert_eq!(
         combiner_config(s.clone(), least - 1, 1, Route::Group, MAX_FRAME).unwrap_err(),
         Unsupported::Budget(least)

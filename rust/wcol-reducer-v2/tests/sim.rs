@@ -551,6 +551,11 @@ type Tamper = fn(u64, &mut Vec<u8>);
 
 const INTACT: Tamper = |_, _| {};
 
+/// Where the host reads a run from when asked for an offset: a store with an offset bug.
+type ReadAt = fn(u64, usize) -> usize;
+
+const AS_ASKED: ReadAt = |_, offset| offset;
+
 /// Far more steps than any test needs: a reducer that never finishes fails instead of hanging.
 const MAX_STEPS: usize = 10_000_000;
 
@@ -604,10 +609,11 @@ fn run(
     max_chunk: usize,
     fail: FailWhen,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    run_tampered(r, inputs, seed, max_chunk, fail, INTACT)
+    run_tampered(r, inputs, seed, max_chunk, fail, INTACT, AS_ASKED)
 }
 
-/// [`run`], with `tamper` applied to every run as it is sealed.
+/// [`run`], with `tamper` applied to every run as it is sealed, and reads served from the
+/// offset `read_at` gives.
 ///
 /// The host runs on its own thread with a deadline: a reducer that loops inside one `step`
 /// never returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
@@ -619,8 +625,9 @@ fn run_tampered(
     max_chunk: usize,
     fail: FailWhen,
     tamper: Tamper,
+    read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(move || host_run(r, inputs, seed, max_chunk, fail, tamper));
+    let host = thread::spawn(move || host_run(r, inputs, seed, max_chunk, fail, tamper, read_at));
     let deadline = Instant::now() + WATCHDOG;
     while !host.is_finished() {
         assert!(
@@ -643,6 +650,7 @@ fn host_run(
     max_chunk: usize,
     fail: FailWhen,
     tamper: Tamper,
+    read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
     let n = inputs.len();
     let mut host = Host {
@@ -720,7 +728,7 @@ fn host_run(
                 run, offset, buf, ..
             } => {
                 assert!(sealed.contains(&run), "read unsealed run {run}");
-                let offset = offset as usize;
+                let offset = read_at(run, offset as usize);
                 buf.copy_from_slice(&runs[&run][offset..offset + buf.len()]);
                 stats.reads += 1;
             }
@@ -921,6 +929,7 @@ fn a_corrupt_run_fails_the_reducer() {
             1_000,
             NEVER,
             tamper,
+            AS_ASKED,
         )
     };
     assert!(attempt(INTACT).is_ok());
@@ -975,14 +984,62 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 100, 4);
-    let got = run_tampered(Reducer::new(c).unwrap(), vec![bytes], 3, 1_000, NEVER, last);
+    let got = run_tampered(
+        Reducer::new(c).unwrap(),
+        vec![bytes],
+        3,
+        1_000,
+        NEVER,
+        last,
+        AS_ASKED,
+    );
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "after refills");
     // A string-keyed run that fits one block: the last record follows others in it.
     let (bytes, _) = input(&mut rng, Keys::Strings, 2, 100, 400);
     let mut c = config(Keys::Strings.schema(), 1, 20, 0, 4);
     c.key_bytes = Keys::Strings.schema().max_key_bytes();
-    let got = run_tampered(Reducer::new(c).unwrap(), vec![bytes], 3, 1_000, NEVER, last);
+    let got = run_tampered(
+        Reducer::new(c).unwrap(),
+        vec![bytes],
+        3,
+        1_000,
+        NEVER,
+        last,
+        AS_ASKED,
+    );
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
+}
+
+#[test]
+fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
+    // Numeric records, every one the length of a block: each read is one whole record, so a
+    // replayed one passes its check and only its order gives it away.
+    let record = Config::min_io_bytes(&Keys::Numeric.schema());
+    let mut rng = Rng(15);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
+    let c = config(Keys::Numeric.schema(), 1, 20, 0, 4);
+    assert_eq!(c.io_bytes, record);
+    let attempt = |read_at: ReadAt| {
+        run_tampered(
+            Reducer::new(c.clone()).unwrap(),
+            vec![bytes.clone()],
+            3,
+            1_000,
+            NEVER,
+            INTACT,
+            read_at,
+        )
+    };
+    assert!(attempt(AS_ASKED).is_ok());
+    // Run 0's third record read as its second again.
+    let replay: ReadAt = |run, offset| {
+        let record = Config::min_io_bytes(&Keys::Numeric.schema());
+        match run == 0 && offset == 2 * record {
+            true => record,
+            false => offset,
+        }
+    };
+    assert_eq!(attempt(replay).err(), Some(Error::CorruptRun(0)));
 }
 
 #[test]

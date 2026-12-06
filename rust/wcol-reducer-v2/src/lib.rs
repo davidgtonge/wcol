@@ -261,11 +261,12 @@ struct Merge {
 enum Source {
     /// The first `inputs` runs, which [`spill::order_pass`] chose. The pass takes records once
     /// every input's first block has been read (`opened` of them); `heap_len` of them have a
-    /// record buffered.
+    /// record buffered. While a group is held, `last` is the input of the record taken last.
     Runs {
         inputs: usize,
         opened: usize,
         heap_len: usize,
+        last: usize,
     },
     /// The resident groups, none of which spilled, in `ws.order` from `next`: pairs in key
     /// order, so that each group's pairs fold, and groups in table order.

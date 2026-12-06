@@ -31,7 +31,7 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 - Every output partial carries the label `Config::limit` implies, stamped as the engine's reducer stamps it; inputs' labels are ignored, as the engine ignores them.
 - COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the engine's reducer outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the engine stamps it: no limit, offset 0.
 - A ranked query outputs exactly the groups the engine's reducer keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go to the smaller canonical key; nothing is cut when the engine cuts nothing.
-- A spill run read back with a key too long for any group, a record whose check does not match, or a record it ends partway through fails the job with `Error::CorruptRun` before that record is used.
+- A spill run read back with a key too long for any group, a record whose check does not match, a record it ends partway through, or a record out of merge order (a block read from the wrong place) fails the job with `Error::CorruptRun` before that record is used.
 
 ## Working on this crate
 

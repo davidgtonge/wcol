@@ -33,7 +33,8 @@
 //! as a spill sorts them, groups in table order.
 //!
 //! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
-//! match, or a run that ends partway through a record) fails the job before it is used.
+//! match, or a run that ends partway through a record) fails the job before it is used, and so
+//! does a record out of merge order, which a block read from the wrong place gives.
 
 use core::cmp::Ordering;
 
@@ -145,6 +146,7 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         inputs,
         opened: 0,
         heap_len: 0,
+        last: 0,
     };
     r.phase = pass(r, source, sink);
 }
@@ -259,6 +261,7 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
             inputs,
             opened,
             heap_len,
+            ..
         } => {
             let c = r.ws.heap[0].input;
             if take_record(r, &mut m, c)? {
@@ -267,6 +270,7 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
                     inputs,
                     opened,
                     heap_len,
+                    last: c,
                 };
             }
         }
@@ -303,10 +307,21 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
 /// Take input `c`'s next record: merge it into the held group if their keys are equal, or else
 /// put the held group and hold this one. False, having taken nothing, when putting the held
 /// group sent the buffer instead.
+///
+/// Records leave the heap in strictly increasing (key, input) order, as every run is sorted by
+/// key and a read waits for its block. A record that is not after the one taken last was read
+/// from the wrong place, such as an earlier block: the run is corrupt, as merging it would
+/// count its groups twice.
 fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
     let base = c * r.config.io_bytes;
     // An input in the heap has a whole record at its position.
     let p = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, shape(r));
+    if let (Some(held), Source::Runs { last, .. }) = (m.held, m.source) {
+        let order = key::cmp(&r.ws.merge[p.key.clone()], &r.ws.held.key[..held]);
+        if order.then(c.cmp(&last)) != Ordering::Greater {
+            return Err(Error::CorruptRun(r.runs[c].id));
+        }
+    }
     let same = m
         .held
         .is_some_and(|held| r.ws.held.key[..held] == r.ws.merge[p.key.clone()]);
@@ -449,6 +464,7 @@ fn end_pass(r: &mut Reducer, m: Merge) {
                 inputs,
                 opened: 0,
                 heap_len: 0,
+                last: 0,
             },
         ),
         Source::Table { .. } => (0, Source::Table { next: 0 }),

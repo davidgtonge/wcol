@@ -5,7 +5,7 @@ use crate::agg::{self, Agg, State};
 use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
-use crate::stream::HEADER_BYTES;
+use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::testutil::{spec, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
@@ -23,15 +23,25 @@ const WORDS: [&[u8]; 3] = [b"", b"alpha", b"a much longer string value"];
 
 /// `n` rows of `schema()` as one-row partials, over `distinct` groups.
 fn rows(seed: u64, n: usize, distinct: u64) -> Groups {
-    let s = schema();
     let mut rng = Rng::new(seed);
+    rows_of((0..n).map(|_| {
+        let k = rng.below(distinct);
+        (
+            k as i64,
+            WORDS[k as usize % 3],
+            rng.below(1000) as i64 - 500,
+        )
+    }))
+}
+
+/// One-row partials of `schema()`: each a key's int and string, and the value its SUM, MIN
+/// and approx distinct see.
+fn rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
+    let s = schema();
     let mut g = Groups::new(s.row_words());
     let mut key = vec![0; s.max_key_bytes()];
-    for _ in 0..n {
-        let k = rng.below(distinct);
-        let parts = [Part::Int(k as i64), Part::Bytes(WORDS[k as usize % 3])];
-        let len = put_key(&s, &parts, &mut key).unwrap();
-        let v = rng.below(1000) as i64 - 500;
+    for (int, string, v) in rows {
+        let len = put_key(&s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
         let mut row = vec![0; s.row_words()];
         let states = [
             State::Count(1),
@@ -91,6 +101,7 @@ fn config(groups: usize, partitions: u32) -> CombinerConfig {
         groups,
         partitions,
         route: Route::Key,
+        frame_bytes: MAX_FRAME,
     }
 }
 
@@ -190,6 +201,7 @@ fn a_flush_sends_each_partition_in_full_frames_in_order() {
             let sketch_bytes = g.sketches.len() + sketch::MAX_SKETCH;
             assert!(!frame::fits(
                 &s,
+                MAX_PAYLOAD,
                 g.len() + 1,
                 g.keys.len() + s.max_key_bytes(),
                 sketch_bytes
@@ -240,6 +252,7 @@ fn pairs_route_by_their_group_or_by_the_whole_pair() {
             sketch_bytes: 0,
             partitions: 8,
             route,
+            frame_bytes: MAX_FRAME,
         };
         let mut c = Combiner::new(config).unwrap();
         let sent = combine(&mut c, &input, 800);
@@ -352,4 +365,116 @@ fn configs_that_cannot_work_are_rejected() {
     for (config, what) in cases {
         assert_eq!(invalid(config), ConfigError::Invalid(what));
     }
+}
+
+#[test]
+fn capped_frames_fit_their_cap_and_merge_to_the_same_groups() {
+    let s = schema();
+    let input = rows(6, 6000, 3000);
+    let expect = merged(&s, [input.all()]);
+    let mut frames = Vec::new();
+    for cap in [MAX_FRAME, 48 << 10, 32 << 10, 24 << 10] {
+        let mut c = Combiner::new(CombinerConfig {
+            frame_bytes: cap,
+            ..config(4096, 3)
+        })
+        .unwrap();
+        let sent = combine(&mut c, &input, input.len());
+        for (_, payload) in &sent {
+            assert!(
+                HEADER_BYTES + payload.len() <= cap,
+                "{} > {cap}",
+                payload.len()
+            );
+        }
+        let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
+        assert_eq!(got, expect, "cap {cap}");
+        frames.push(sent.len());
+    }
+    // A smaller cap sends the same groups in more frames.
+    assert!(frames.is_sorted() && frames[0] < frames[3], "{frames:?}");
+}
+
+#[test]
+fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
+    // A string key and a sketch; and a sketch alone.
+    let strings = schema();
+    let sketch_only = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+    for s in [&strings, &sketch_only] {
+        let smallest = HEADER_BYTES + frame::bytes(s, 1, s.key_fixed(), s.max_sketch_bytes());
+        let at = |frame_bytes| CombinerConfig {
+            schema: s.clone(),
+            groups: 4,
+            key_bytes: s.max_key_bytes(),
+            sketch_bytes: 4 * s.max_sketch_bytes(),
+            partitions: 1,
+            route: Route::Key,
+            frame_bytes,
+        };
+        assert!(Combiner::bytes_for(&at(smallest)).is_ok());
+        for refused in [smallest - 1, MAX_FRAME + 1] {
+            assert_eq!(
+                Combiner::bytes_for(&at(refused)).map(|_| ()),
+                Err(ConfigError::Invalid(Invalid::FrameBytes)),
+                "{refused}"
+            );
+        }
+        // A smaller frame takes less memory.
+        assert!(
+            Combiner::bytes_for(&at(smallest)).unwrap()
+                < Combiner::bytes_for(&at(MAX_FRAME)).unwrap()
+        );
+    }
+    // One group of `strings`, an empty string in its key, whose values set the most registers a
+    // sparse sketch holds: its sketch is the largest, and still goes in a frame of the
+    // smallest cap.
+    let s = &strings;
+    let smallest = HEADER_BYTES + frame::bytes(s, 1, s.key_fixed(), s.max_sketch_bytes());
+    let mut registers = BTreeSet::new();
+    let values = (0..)
+        .filter(|&v| registers.insert(sketch::of_value(v)[5..7].to_vec()))
+        .take(sketch::SPARSE_MAX);
+    let one_group = rows_of(values.map(|v| (7, &b""[..], v)));
+    // Room for the sketch's sparse and dense forms at once, so the one add takes every row.
+    let mut c = Combiner::new(CombinerConfig {
+        frame_bytes: smallest,
+        sketch_bytes: 4 * s.max_sketch_bytes(),
+        ..config(4, 1)
+    })
+    .unwrap();
+    assert_eq!(c.add(one_group.all()), Ok(one_group.len()));
+    let mut sent = Vec::new();
+    c.flush();
+    while let Some((p, frame)) = c.next_frame().unwrap() {
+        assert!(frame.len() <= smallest);
+        sent.push((p, frame[HEADER_BYTES..].to_vec()));
+    }
+    let [(_, payload)] = sent.as_slice() else {
+        panic!("one frame");
+    };
+    let header = open(payload, s).unwrap();
+    assert_eq!(header.sketches(payload).len(), s.max_sketch_bytes());
+    assert_eq!(
+        merged(s, [decoded(s, &sent)[0].1.all()]),
+        merged(s, [one_group.all()])
+    );
+}
+
+#[test]
+fn a_key_longer_than_the_cap_holds_is_refused_and_nothing_of_its_batch_applied() {
+    let s = schema();
+    let smallest = HEADER_BYTES + frame::bytes(&s, 1, s.key_fixed(), s.max_sketch_bytes());
+    // Room for string values of up to 10 bytes.
+    let mut c = Combiner::new(CombinerConfig {
+        frame_bytes: smallest + 10,
+        ..config(16, 2)
+    })
+    .unwrap();
+    let short = rows_of([(1, &b"alpha"[..], 3)]);
+    let long = rows_of([(2, &b"alpha"[..], 3), (3, &b"eleven char"[..], 4)]);
+    assert_eq!(c.add(long.all()), Err(CombineError::KeyTooLong));
+    assert!(c.is_empty());
+    assert_eq!(c.add(short.all()), Ok(1));
+    let at_limit = rows_of([(4, &b"ten chars!"[..], 5)]);
+    assert_eq!(c.add(at_limit.all()), Ok(1));
 }

@@ -25,7 +25,7 @@ use std::time::Instant;
 use wcol_reducer_v2::agg::{self, Agg, State};
 use wcol_reducer_v2::frame::{self, Label};
 use wcol_reducer_v2::schema::{self, AggSpec, Part, Schema};
-use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_reducer_v2::table::Batch;
 use wcol_reducer_v2::Reducer;
 
@@ -124,7 +124,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
                 sketches: &[],
             };
             // Keys are fixed width, so every frame but the last holds `max_rows`.
-            let n = frame::max_rows(schema).min(shape.groups_per_frame - first);
+            let n = frame::max_rows(schema, MAX_PAYLOAD).min(shape.groups_per_frame - first);
             let len = frame::encode(&mut frame, schema, Label::NONE, 1, batch(first + n));
             out.extend_from_slice(&frame[..len]);
             first += n;

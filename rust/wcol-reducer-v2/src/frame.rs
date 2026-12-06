@@ -102,15 +102,22 @@ pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize
     HEADER + rows * 8 * schema.row_words() + 4 * (rows + 1) + key_bytes + sketch_bytes
 }
 
-/// Whether such a frame fits a payload.
-pub fn fits(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize) -> bool {
-    bytes(schema, rows, key_bytes, sketch_bytes) <= MAX_PAYLOAD
+/// Whether such a frame fits a payload of `payload` bytes, at most [`MAX_PAYLOAD`].
+pub fn fits(
+    schema: &Schema,
+    payload: usize,
+    rows: usize,
+    key_bytes: usize,
+    sketch_bytes: usize,
+) -> bool {
+    bytes(schema, rows, key_bytes, sketch_bytes) <= payload
 }
 
-/// The most rows a frame of `schema` holds: each with a shortest key and no sketches.
-pub fn max_rows(schema: &Schema) -> usize {
+/// The most rows a frame of `schema` holds in `payload` bytes: each with a shortest key and no
+/// sketches.
+pub fn max_rows(schema: &Schema, payload: usize) -> usize {
     let row = 8 * schema.row_words() + 4 + schema.key_fixed();
-    (MAX_PAYLOAD - HEADER - 4) / row
+    payload.saturating_sub(HEADER + 4) / row
 }
 
 /// The sketch bytes `row`, whose sketches are in `sketches`, adds to a frame: its non-empty
@@ -132,11 +139,12 @@ pub struct Staged<'a> {
 }
 
 /// Add the group `key`, `row` (its sketches in `sketches`) to `frame`, which holds `n` rows of
-/// `schema`, when a frame of one more row still [`fits`]. `Ok(false)`, with nothing changed,
-/// when it does not. The buffers hold a frame's most rows, keys and sketches, so whatever fits
-/// a frame fits them; `Full` means they do not.
+/// `schema`, when a frame of one more row still [`fits`] `payload`. `Ok(false)`, with nothing
+/// changed, when it does not. The buffers hold such a frame's most rows, keys and sketches, so
+/// whatever fits the frame fits them; `Full` means they do not.
 pub fn stage(
     schema: &Schema,
+    payload: usize,
     frame: &mut Staged,
     n: usize,
     key: &[u8],
@@ -146,7 +154,7 @@ pub fn stage(
     let start = frame.key_offsets[n] as usize;
     let end = start + key.len();
     let sketch_bytes = frame.sketches.used() + row_sketch_bytes(schema, row, sketches);
-    if !fits(schema, n + 1, end, sketch_bytes) {
+    if !fits(schema, payload, n + 1, end, sketch_bytes) {
         return Ok(false);
     }
     frame.keys[start..end].copy_from_slice(key);

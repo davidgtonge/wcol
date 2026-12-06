@@ -1,4 +1,5 @@
 use wcol_reducer_v2::frame::open;
+use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::Invalid;
 
 use super::*;
@@ -377,7 +378,7 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
     ];
     for (group_by, aggregates, budget, partitions) in cases {
         let s = schema(group_by, &aggregates, &catalog()).unwrap();
-        let c = combiner_config(s.clone(), budget, partitions, Route::Key).unwrap();
+        let c = combiner_config(s.clone(), budget, partitions, Route::Key, MAX_FRAME).unwrap();
         assert!(Combiner::bytes_for(&c).unwrap() <= budget);
         let mut more = c.clone();
         more.groups += 1;
@@ -390,6 +391,11 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
         more.sketch_bytes = (more.groups * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
         assert!(Combiner::bytes_for(&more).unwrap() > budget);
         assert_eq!((c.partitions, c.route), (partitions, Route::Key));
+        // A smaller frame leaves no less of the budget for groups: not always more, as the
+        // table's index doubles at each power of two.
+        let small = combiner_config(s.clone(), budget, partitions, Route::Key, 48 << 10).unwrap();
+        assert_eq!(small.frame_bytes, 48 << 10);
+        assert!(small.groups >= c.groups, "{} < {}", small.groups, c.groups);
         assert!(Combiner::new(c).is_ok());
     }
 }
@@ -398,7 +404,7 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
 fn a_combiner_budget_below_one_group_or_with_no_partitions_is_rejected() {
     let s = schema(&[URL], &[agg(Kind::CountStar, None)], &catalog()).unwrap();
     let least = {
-        let c = combiner_config(s.clone(), usize::MAX >> 8, 1, Route::Group).unwrap();
+        let c = combiner_config(s.clone(), usize::MAX >> 8, 1, Route::Group, MAX_FRAME).unwrap();
         let one = CombinerConfig {
             groups: 1,
             key_bytes: s.max_key_bytes(),
@@ -407,12 +413,12 @@ fn a_combiner_budget_below_one_group_or_with_no_partitions_is_rejected() {
         Combiner::bytes_for(&one).unwrap()
     };
     assert_eq!(
-        combiner_config(s.clone(), least - 1, 1, Route::Group).unwrap_err(),
+        combiner_config(s.clone(), least - 1, 1, Route::Group, MAX_FRAME).unwrap_err(),
         Unsupported::Budget(least)
     );
-    assert!(combiner_config(s.clone(), least, 1, Route::Group).is_ok());
+    assert!(combiner_config(s.clone(), least, 1, Route::Group, MAX_FRAME).is_ok());
     assert_eq!(
-        combiner_config(s, 64 << 20, 0, Route::Group).unwrap_err(),
+        combiner_config(s, 64 << 20, 0, Route::Group, MAX_FRAME).unwrap_err(),
         Unsupported::Config(ConfigError::Invalid(Invalid::Partitions))
     );
 }

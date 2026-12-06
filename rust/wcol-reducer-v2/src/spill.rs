@@ -45,6 +45,7 @@ use crate::key;
 use crate::rank;
 use crate::run::{self, Next};
 use crate::schema::Keys;
+use crate::stream::MAX_PAYLOAD;
 use crate::table::{clear, GroupTable};
 use crate::{
     encode_output, issue, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
@@ -626,8 +627,16 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
                 rows: &mut ws.rows,
                 sketches: &mut ws.sink,
             };
-            let fits = frame::stage(r.config.schema.output(), &mut frame, n, key, row, sketches)
-                .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
+            let fits = frame::stage(
+                r.config.schema.output(),
+                MAX_PAYLOAD,
+                &mut frame,
+                n,
+                key,
+                row,
+                sketches,
+            )
+            .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
             if fits {
                 *cut = after;
             }

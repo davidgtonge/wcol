@@ -83,12 +83,14 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
 }
 
 /// The config of a scan's combiner that holds at most `budget` bytes in all
-/// ([`Combiner::bytes_for`]): the most groups that fit, planned as the reducer's table is.
+/// ([`Combiner::bytes_for`]): the most groups that fit, planned as the reducer's table is. Its
+/// frames are at most `frame_bytes`, the host's output slot.
 pub fn combiner_config(
     schema: Schema,
     budget: usize,
     partitions: u32,
     route: Route,
+    frame_bytes: usize,
 ) -> Result<CombinerConfig, Unsupported> {
     let mut config = CombinerConfig {
         schema: schema.clone(),
@@ -97,6 +99,7 @@ pub fn combiner_config(
         sketch_bytes: 0,
         partitions,
         route,
+        frame_bytes,
     };
     let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
         (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);

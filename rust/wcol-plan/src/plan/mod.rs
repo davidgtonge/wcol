@@ -50,7 +50,6 @@ pub use execution_graph::{
     WIRE_TAG_METADATA_PARTIAL,
 };
 pub use hash_group::{run_hash_aggregate, HashAggregateStats};
-pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use job::{
     bind_partition_columns, manifest_object_key, parse_job_request, AttemptLog, AttemptReport,
     IdempotencyTable, JobRequest, NamedObject, ObjectLocation,
@@ -85,5 +84,6 @@ pub use query_dispatch::{
     catalog_from_footer, plan_query_dispatch, plan_query_dispatch_wire, plan_query_job,
     NodeProgram, QueryDispatch,
 };
+pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use stream_program::PlanCursor;
 pub use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};

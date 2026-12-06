@@ -220,6 +220,9 @@ pub enum Invalid {
     Rank,
     /// A combiner with no partitions to send to.
     Partitions,
+    /// A combiner's `frame_bytes` is past [`stream::MAX_FRAME`], or below a frame of one group
+    /// with no string values and its sketches at their largest.
+    FrameBytes,
 }
 
 pub struct Reducer {
@@ -624,7 +627,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
     }
     // Input frames hold pairs, output frames the groups they fold into: rows of either fit.
-    let frame_rows = frame::max_rows(s).max(frame::max_rows(out));
+    let frame_rows = frame::max_rows(s, MAX_PAYLOAD).max(frame::max_rows(out, MAX_PAYLOAD));
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     // As the engine stamps it: counts past `u32` saturate.

@@ -14,7 +14,7 @@ use crate::agg::AggError;
 use crate::frame::{self, Label, Staged};
 use crate::schema::Schema;
 use crate::sketch::Arena;
-use crate::stream::{MAX_FRAME, MAX_PAYLOAD};
+use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, upsert, Batch, Consumed, GroupTable};
 use crate::{filled, ConfigError, Invalid};
 
@@ -34,13 +34,19 @@ pub struct CombinerConfig {
     pub schema: Schema,
     /// Groups the table holds, at least 1.
     pub groups: usize,
-    /// Bytes of keys the table holds, at least [`Schema::max_key_bytes`].
+    /// Bytes of keys the table holds, at least the longest key a frame of `frame_bytes` holds
+    /// ([`Schema::max_key_bytes_in`] its payload).
     pub key_bytes: usize,
     /// Bytes of sketches the table holds, at least [`Schema::max_sketch_bytes`].
     pub sketch_bytes: usize,
     /// Reducers, at least 1.
     pub partitions: u32,
     pub route: Route,
+    /// The longest frame [`Combiner::next_frame`] writes, header included: the slot a host
+    /// copies frames into whole. At most [`MAX_FRAME`], and at least a frame of one group with
+    /// no string values and its sketches at their largest. A smaller frame costs less memory
+    /// and holds shorter string keys.
+    pub frame_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +55,9 @@ pub enum CombineError {
     Flushing,
     /// A state overflowed. Terminal, as in the reducer: rows before it were applied.
     Agg(AggError),
+    /// A key longer than a frame of `frame_bytes` holds: a string value too long for the
+    /// host's slot. Terminal; nothing of its batch was applied.
+    KeyTooLong,
     /// A group did not fit an empty frame's buffers.
     Internal(&'static str),
 }
@@ -76,6 +85,7 @@ pub struct Combiner {
 
 /// The sizes [`Combiner::new`] allocates, after its checks.
 struct Sizes {
+    payload: usize,
     frame_rows: usize,
     frame_keys: usize,
     frame_sketches: usize,
@@ -87,21 +97,23 @@ fn sizes(c: &CombinerConfig) -> Result<Sizes, ConfigError> {
     if c.partitions == 0 {
         return invalid(Invalid::Partitions);
     }
-    if c.key_bytes < s.max_key_bytes() {
+    let smallest = HEADER_BYTES + frame::bytes(s, 1, s.key_fixed(), s.max_sketch_bytes());
+    if !(smallest..=MAX_FRAME).contains(&c.frame_bytes) {
+        return invalid(Invalid::FrameBytes);
+    }
+    let payload = c.frame_bytes - HEADER_BYTES;
+    if c.key_bytes < s.max_key_bytes_in(payload) {
         return invalid(Invalid::KeyBytes);
     }
     if c.sketch_bytes < s.max_sketch_bytes() {
         return invalid(Invalid::SketchBytes);
     }
-    let frame_rows = frame::max_rows(s);
+    let frame_rows = frame::max_rows(s, payload);
     // A frame's string values and its sketches are within its payload.
-    let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
-    let sketches = if s.max_sketch_bytes() > 0 {
-        MAX_PAYLOAD
-    } else {
-        0
-    };
+    let strings = if s.string_parts() > 0 { payload } else { 0 };
+    let sketches = if s.max_sketch_bytes() > 0 { payload } else { 0 };
     Ok(Sizes {
+        payload,
         frame_rows,
         frame_keys: frame_rows * s.key_fixed() + strings,
         frame_sketches: sketches,
@@ -128,7 +140,7 @@ impl Combiner {
                 .checked_add(z.frame_keys)?
                 .checked_add(rows)?
                 .checked_add(z.frame_sketches)?
-                .checked_add(MAX_FRAME)
+                .checked_add(z.payload + HEADER_BYTES)
         };
         words().ok_or(ConfigError::TooLarge)
     }
@@ -148,7 +160,7 @@ impl Combiner {
             keys: filled(z.frame_keys, 0)?,
             rows: filled(z.frame_rows * rw, 0)?,
             sink: Arena::new(z.frame_sketches)?,
-            frame: filled(MAX_FRAME, 0)?,
+            frame: filled(z.payload + HEADER_BYTES, 0)?,
             config,
         })
     }
@@ -164,6 +176,13 @@ impl Combiner {
     pub fn add(&mut self, batch: Batch) -> Result<usize, CombineError> {
         if self.flush.is_some() {
             return Err(CombineError::Flushing);
+        }
+        let schema = &self.config.schema;
+        if schema.string_parts() > 0 {
+            let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
+            if (0..batch.len()).any(|i| batch.key(i).len() > longest) {
+                return Err(CombineError::KeyTooLong);
+            }
         }
         match upsert(&mut self.table, self.config.schema.aggs(), batch) {
             Ok(Consumed::All) => Ok(batch.len()),
@@ -215,7 +234,7 @@ impl Combiner {
     }
 
     /// The flush's next frame: its partition, and the frame (header and payload), at most
-    /// [`MAX_FRAME`] bytes. The last frame ends the flush, the table empty again; `None` when
+    /// `frame_bytes`. The last frame ends the flush, the table empty again; `None` when
     /// no flush has frames left.
     pub fn next_frame(&mut self) -> Result<Option<(u32, &[u8])>, CombineError> {
         let Some((mut next, passed)) = self.flush else {
@@ -237,8 +256,17 @@ impl Combiner {
                 break;
             }
             let (key, row) = (self.table.key(id), self.table.row(id));
-            let fits = frame::stage(schema, &mut staged, n, key, row, self.table.sketches())
-                .map_err(|_| CombineError::Internal("a frame's sketches do not fit its sink"))?;
+            let payload = self.config.frame_bytes - HEADER_BYTES;
+            let fits = frame::stage(
+                schema,
+                payload,
+                &mut staged,
+                n,
+                key,
+                row,
+                self.table.sketches(),
+            )
+            .map_err(|_| CombineError::Internal("a frame's sketches do not fit its sink"))?;
             if !fits {
                 break;
             }

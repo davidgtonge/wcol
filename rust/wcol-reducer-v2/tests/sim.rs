@@ -900,7 +900,9 @@ fn string_output_fills_frames_by_bytes_in_the_final_merge() {
     assert_eq!(passed, expect_passed);
     assert!(stats.reads > 0, "expected the output to come from a merge");
     // More frames than the rows alone need: string bytes fill them first.
-    let by_rows = got.len().div_ceil(frame::max_rows(&keys.schema()));
+    let by_rows = got
+        .len()
+        .div_ceil(frame::max_rows(&keys.schema(), MAX_PAYLOAD));
     assert!(frames > by_rows, "{frames} frames for {} groups", got.len());
 }
 
@@ -1140,7 +1142,7 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
     let (bytes, payloads) = stream_of(&grouped_schema(), vec![snap]);
     let aggs = grouped_aggs();
     let (all, _) = oracle(&aggs, &payloads);
-    let keep = 2 * frame::max_rows(&grouped_schema()) + 1;
+    let keep = 2 * frame::max_rows(&grouped_schema(), MAX_PAYLOAD) + 1;
     assert!(keep < all.len(), "{keep} of {} groups", all.len());
     let limit = Limit {
         skip: 0,
@@ -1837,7 +1839,8 @@ fn small_sketches_fill_output_frames() {
     // with the shortest output sketch, and with the longest.
     let schema = shape.schema();
     let fit = |sketch: usize| {
-        let fits = |n: usize| frame::fits(&schema, n, n * schema.key_fixed(), n * sketch);
+        let fits =
+            |n: usize| frame::fits(&schema, MAX_PAYLOAD, n, n * schema.key_fixed(), n * sketch);
         (1..).take_while(|&n| fits(n)).count()
     };
     let lengths = expect
@@ -2080,6 +2083,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
         groups: 64,
         partitions: 4,
         route: Route::Key,
+        frame_bytes: MAX_FRAME,
     };
     let expect = Combiner::bytes_for(&config).unwrap();
     let before = live_bytes();

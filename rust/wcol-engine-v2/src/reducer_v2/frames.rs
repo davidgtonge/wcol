@@ -6,7 +6,7 @@ use wcol_reducer_v2::agg::{self, Agg, State};
 use wcol_reducer_v2::frame::{self, Label};
 use wcol_reducer_v2::schema::{put_key, read_key, Part, Schema};
 use wcol_reducer_v2::sketch::{self, Slot};
-use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME};
+use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_reducer_v2::table::Batch;
 
 use wcol_engine::for_v2::query::Hll;
@@ -52,7 +52,7 @@ pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<
             pending.keys.len() + len,
             pending.sketches.len() + sketches.len(),
         );
-        if rows > 0 && !frame::fits(schema, rows + 1, keys, all) {
+        if rows > 0 && !frame::fits(schema, MAX_PAYLOAD, rows + 1, keys, all) {
             encode(&mut pending, &mut payloads);
         }
         // Point the row's sketches at where they will lie.

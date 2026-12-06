@@ -193,12 +193,24 @@ fn an_empty_frame_round_trips() {
 #[test]
 fn frames_hold_max_rows_shortest_rows_and_a_longest_key_alone() {
     let s = Schema::new(2, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
-    let n = max_rows(&s);
-    assert!(fits(&s, n, n * s.key_fixed(), 0));
-    assert!(!fits(&s, n + 1, (n + 1) * s.key_fixed(), 0));
+    let n = max_rows(&s, MAX_PAYLOAD);
+    assert!(fits(&s, MAX_PAYLOAD, n, n * s.key_fixed(), 0));
+    assert!(!fits(&s, MAX_PAYLOAD, n + 1, (n + 1) * s.key_fixed(), 0));
     let s = schema();
-    assert!(fits(&s, 1, s.max_key_bytes(), s.max_sketch_bytes()));
-    assert!(!fits(&s, 1, s.max_key_bytes() + 1, s.max_sketch_bytes()));
+    assert!(fits(
+        &s,
+        MAX_PAYLOAD,
+        1,
+        s.max_key_bytes(),
+        s.max_sketch_bytes()
+    ));
+    assert!(!fits(
+        &s,
+        MAX_PAYLOAD,
+        1,
+        s.max_key_bytes() + 1,
+        s.max_sketch_bytes()
+    ));
 }
 
 #[test]

@@ -93,7 +93,13 @@ impl Schema {
             aggs,
             keys,
         };
-        if !frame::fits(&schema, 1, schema.key_fixed(), schema.max_sketch_bytes()) {
+        if !frame::fits(
+            &schema,
+            MAX_PAYLOAD,
+            1,
+            schema.key_fixed(),
+            schema.max_sketch_bytes(),
+        ) {
             return Err(ConfigError::Invalid(Invalid::RowTooLarge));
         }
         Ok(schema)
@@ -196,10 +202,15 @@ impl Schema {
 
     /// The longest key: one whose row alone fills a frame in the worst case.
     pub fn max_key_bytes(&self) -> usize {
-        let fixed = self.key_fixed();
+        self.max_key_bytes_in(MAX_PAYLOAD)
+    }
+
+    /// The longest key a frame of `payload` bytes holds, its row's sketches at their largest.
+    /// Without string parts every key is [`Schema::key_fixed`] long, whatever the payload.
+    pub fn max_key_bytes_in(&self, payload: usize) -> usize {
         match self.string_keys {
-            0 => fixed,
-            _ => MAX_PAYLOAD - frame::bytes(self, 1, 0, self.max_sketch_bytes()),
+            0 => self.key_fixed(),
+            _ => payload.saturating_sub(frame::bytes(self, 1, 0, self.max_sketch_bytes())),
         }
     }
 

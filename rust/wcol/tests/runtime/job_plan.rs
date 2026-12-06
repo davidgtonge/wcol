@@ -14,9 +14,10 @@ use wcol::plan::result::rows_json;
 use wcol::plan::{ExecutionPlan, RootOutputKind};
 use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
 use wcol::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, PLAN_V2,
+    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_SCAN_V2, PLAN_V2,
 };
 use wcol::stream::core::Action;
+use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
 const RING: usize = 256 * 1024;
 
@@ -114,11 +115,60 @@ fn run_task(sources: &[&[u8]], program: &[u8], own_units: &[u32], wires: &[Vec<u
     }
 }
 
+/// A JSON job's body: `sql` over table `t`, on `host`'s tasks.
+fn body_on(sql: &str, host: &str) -> String {
+    format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"host":{host:?},"output":{{"format":"json"}}}}"#
+    )
+}
+
+/// How many of `plan`'s tasks run a v2 scan program.
+fn scan_programs(plan: &JobPlan) -> usize {
+    let JobPlan::Json {
+        exec: ExecutionPlan::Graph { tasks, .. },
+        ..
+    } = plan
+    else {
+        return 0;
+    };
+    tasks.iter().filter(|t| t.program[5] == OP_SCAN_V2).count()
+}
+
+/// Run a v2 scan task in a stream pool, as Workers and `run_native` do: every read it offers
+/// is taken and answered, and its output slot drained, until it finishes.
+fn run_scan_task(file: &[u8], program: &[u8], own_units: &[u32]) -> Vec<u8> {
+    let mut claims = claims::Claims::new(own_units);
+    let mut pool =
+        StreamPoolSession::open_graph(program, RING, 0, 1, 64 << 10, 64 << 10, 1).unwrap();
+    let mut out = Vec::new();
+    loop {
+        let status = pool.step(100);
+        assert_eq!(status & STEP_FAILED, 0, "{:?}", pool.error());
+        if !pool.output(0).is_empty() {
+            out.extend_from_slice(pool.output(0));
+            pool.output_release(0).unwrap();
+        }
+        let (ticket, source, offset, length) = pool.read_at();
+        if ticket != 0 {
+            pool.take_read_at();
+            let bytes = match claims.answer(source) {
+                Some(unit) => unit.to_vec(),
+                None => file[offset as usize..][..length as usize].to_vec(),
+            };
+            pool.complete_read_at(ticket, bytes).unwrap();
+        } else if status & STEP_FINISHED != 0 && pool.output(0).is_empty() {
+            return out;
+        } else {
+            assert_ne!(status & STEP_PROGRESS, 0, "the scan task is stuck");
+        }
+    }
+}
+
 fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
     let (request, sources) = job_sources(body).unwrap();
     assert_eq!(sources.len(), files.len());
     let footers: Vec<JobFooter> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, 1024, None, None, "{}").unwrap()
+    plan_job(&request, &footers, nodes, 1024, None, None, body).unwrap()
 }
 
 /// Run a graph: (root output, or each task's output when there are no edges).
@@ -152,12 +202,12 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
     let mut wires = Vec::new();
     for edge in edges.iter().filter(|e| e.to == *root_task_id) {
         let task = tasks.iter().find(|t| t.id == edge.from).unwrap();
-        wires.push(run_task(
-            &[file],
-            &task.program,
-            task.work.as_ref().map_or(&[][..], |work| &work.own_units),
-            &[],
-        ));
+        let own_units = task.work.as_ref().map_or(&[][..], |work| &work.own_units);
+        wires.push(if task.program[5] == OP_SCAN_V2 {
+            run_scan_task(file, &task.program, own_units)
+        } else {
+            run_task(&[file], &task.program, own_units, &[])
+        });
     }
     let root = tasks.iter().find(|t| t.id == *root_task_id).unwrap();
     (
@@ -168,10 +218,12 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
 
 /// JSON for `sql` over `file` (table `t`).
 fn query(file: &[u8], sql: &str, nodes: u32) -> String {
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
-    );
-    match job(&body, &[file], nodes) {
+    query_on(file, sql, nodes, "engine")
+}
+
+/// JSON for `sql` over `file` (table `t`) on `host`'s tasks.
+fn query_on(file: &[u8], sql: &str, nodes: u32, host: &str) -> String {
+    match job(&body_on(sql, host), &[file], nodes) {
         JobPlan::Json {
             exec: ExecutionPlan::MetadataPartial(partial),
             columns,
@@ -1068,4 +1120,45 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     // Anything the footer cannot answer still reads rows.
     assert!(!footer_only("SELECT SUM(d) FROM t"));
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));
+}
+
+/// A v2 job's row queries give the engine host's rows: its scans are the v2 host's scan tasks,
+/// run in a stream pool, on one node and on three that claim their units.
+#[test]
+fn a_v2_row_job_gives_the_engine_hosts_rows() {
+    let file = fixture();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT p, d FROM t WHERE d > 30",
+        "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
+        "SELECT d FROM t WHERE p < 5000000 LIMIT 20",
+    ] {
+        for nodes in [1, 3] {
+            let engine = query_on(&file, sql, nodes, "engine");
+            assert!(engine.len() > 10, "{sql}: {engine}");
+            let v2 = job(&body_on(sql, "v2"), &[&file], nodes);
+            assert!(scan_programs(&v2) > 0, "{sql}: no scan task on the v2 host");
+            assert_eq!(
+                query_on(&file, sql, nodes, "v2"),
+                engine,
+                "{sql} on {nodes} nodes"
+            );
+        }
+    }
+}
+
+/// A v2 job whose scans would combine fails planning: the scan task cannot send partial
+/// states yet, and the job never runs on the engine's host instead.
+#[test]
+fn a_v2_aggregate_job_is_refused_at_planning() {
+    let file = fixture();
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) FROM t GROUP BY d","host":"v2","output":{"format":"json"}}"#;
+    let (request, _) = job_sources(body).unwrap();
+    let Err(err) = plan_job(&request, &[footer(&file)], 2, 1024, None, None, body) else {
+        panic!("a v2 aggregate job planned");
+    };
+    assert!(
+        err.contains("cannot send partial states to reducers"),
+        "{err}"
+    );
 }

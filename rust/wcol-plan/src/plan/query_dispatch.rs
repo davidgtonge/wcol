@@ -9,6 +9,7 @@ use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::ops::AggregateOp;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
+use crate::plan::host::{Host, V2Refusal};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
 use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
@@ -193,6 +194,21 @@ pub(crate) fn scans_whole(
     }))
 }
 
+/// The v2 host's scan task program for `fragment`, or why the task cannot run it yet. A job
+/// it cannot run fails here, before any program is encoded, never on the engine's host.
+fn v2_scan_program(
+    batch_rows: u32,
+    catalog: &[CatalogColumn],
+    fragment: &NodeFragment,
+) -> Result<Vec<u8>, V2Refusal> {
+    use wcol_engine_v2::scan_task::program::{encode_scan_program, scan_program};
+    // The combiner's table is sized with the scan task's Combine output (`docs/scan-task.md`,
+    // step 4), which the task refuses until then.
+    let program = scan_program(batch_rows, catalog, fragment, 0).map_err(V2Refusal::ScanProgram)?;
+    wcol_engine_v2::scan_task::task::sent_rows(&program.output).map_err(V2Refusal::ScanTask)?;
+    Ok(encode_scan_program(&program))
+}
+
 pub(crate) fn dispatch_prepared(
     logical: &WcolLogicalPlan,
     objects: &[(&str, &Plan)],
@@ -260,21 +276,23 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
-    if config.parquet_scanner == ParquetScanner::V2 {
+    // The v2 host scans only with scanner v2, so its scans are always sized for it.
+    let host = config.host;
+    if config.parquet_scanner == ParquetScanner::V2 || host == Host::V2 {
         size_scans(&mut fragments, &catalog, config, batch_rows)?;
-    }
-    // The v2 scan task's program arrives with the scanner fork's merge (`v2-host.md`, stage 1
-    // decision 6); until then a v2 job fails here, before any program is encoded.
-    if config.host == crate::plan::host::Host::V2 {
-        return Err(crate::plan::host::V2Refusal::ScanTaskNotBuilt.to_string());
     }
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == fragment.node);
-            NodeProgram {
+            let program = match host {
+                Host::Engine => encode_node_fragment_program(batch_rows, &catalog, fragment),
+                Host::V2 => v2_scan_program(batch_rows, &catalog, fragment)
+                    .map_err(|refusal| refusal.to_string())?,
+            };
+            Ok(NodeProgram {
                 node: fragment.node,
-                program: encode_node_fragment_program(batch_rows, &catalog, fragment),
+                program,
                 request_count: metrics.map_or(0, |m| m.request_count),
                 fetched_bytes: metrics.map_or(0, |m| m.fetched_bytes),
                 work: (!fragment.own_units.is_empty()).then(|| {
@@ -283,9 +301,9 @@ pub(crate) fn dispatch_prepared(
                         own_units: fragment.own_units.clone(),
                     }
                 }),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     if programs_write_parquet(&plan) {
         return Ok((QueryDispatch::Parquet(programs), plan));
     }

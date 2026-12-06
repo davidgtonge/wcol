@@ -329,7 +329,11 @@ fn a_v2_job_fails_planning_before_any_program() {
         &config,
     )
     .unwrap_err();
-    assert_eq!(err, V2Refusal::ScanTaskNotBuilt.to_string());
+    // Its scans would combine, which the scan task cannot send yet (`docs/scan-task.md`).
+    let refusal = V2Refusal::ScanTask(wcol_engine_v2::scan_task::task::ScanTaskError::NotBuilt(
+        "partial states to reducers",
+    ));
+    assert_eq!(err, refusal.to_string());
 }
 
 #[test]

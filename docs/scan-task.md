@@ -1,7 +1,8 @@
 # The v2 host's scan task: design
 
 Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 built and signed off
-2026-12-06. Stage 3 of
+2026-12-06. Step 5 built for rows to the coordinator, ahead of steps 3 and 4, so the native host
+can run v2 row jobs first; not yet signed off. Stage 3 of
 [v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
@@ -257,6 +258,40 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
 - **The tests' fragment and catalog** moved from `scan_v2/tests.rs` to `scan_v2/fixtures.rs`.
   The engine compiles them for its own tests, and for the v2 crate's tests through a
   `test-fixtures` feature that only its dev-dependency turns on.
+
+## Step 5 (rows to the coordinator) as built, 2026-12-06
+
+Built ahead of steps 3 and 4 so `run_native` can run v2 jobs as soon as it lands: a v2 row
+job's root is the engine's coordinator program, so only its scans change.
+
+- **`stream_pool.rs`: `Driver::ScanV2`,** opened by `open_graph` on `OP_SCAN_V2`.
+  - Each `step(max_work)` steps the task until it offers a read, waits, finishes, or meets a
+    full slot. An offered read stays in `read_at` until `take_read_at`; no step runs while
+    it is there.
+  - `Write` copies into port 0's slot; a slot partly filled is published at the end of the
+    step, so frames go out as the scan goes.
+  - `complete_read_at` gives the bytes to the task by ticket.
+  - `STEP_PROGRESS` whenever the task did work.
+  - `output(port)`: a safe view of a full slot, for the native host and tests, where the Wasm
+    host uses `output_ptr`.
+- **Planner (`query_dispatch.rs`):** on `"host":"v2"`, every node's program is
+  `v2_scan_program`, and scans are always sized for scanner v2.
+  - `task::sent_rows` says whether the task can send a program's output yet; the planner asks
+    before encoding, so an aggregate, export or range sort fails planning with
+    `V2Refusal::ScanTask`, never runs on the engine's host instead.
+  - `V2Refusal::ScanTaskNotBuilt` became `ScanProgram(..)` and `ScanTask(..)`.
+- **Tests (`wcol/tests/runtime/job_plan.rs`):**
+  - `a_v2_row_job_gives_the_engine_hosts_rows`: four row queries (all rows, a filter, top-k
+    with offset, a limit) at 1 and 3 nodes. Scan tasks run in a `StreamPoolSession` that
+    answers every read and claim; the root runs as before. Rows equal the engine host's.
+  - `a_v2_aggregate_job_is_refused_at_planning`.
+  - The test helper `job` now passes the body as the hints, as `plan_job_wire` does; it
+    passed `"{}"` before, which would have run a v2 test on the engine host.
+- **Breaks:** 4, all caught: an offered read overwritten before it is taken; the last
+  part-filled slot not published; v2 dispatch sending node fragment programs; a v2 aggregate
+  falling back to the engine.
+- **Not yet:** Q23 read late through a whole job; aggregates (step 4, after the combiner's
+  frame cap and the finaliser driver); exports and range sorts (step 3).
 
 ## Open questions
 

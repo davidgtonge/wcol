@@ -87,10 +87,7 @@ const _: fn() = || {
 
 impl ScanTask {
     pub fn open(program: &ScanProgram) -> Result<Self, ScanTaskError> {
-        let ScanOutput::Rows(rows) = &program.output else {
-            return Err(ScanTaskError::NotBuilt("partial states to reducers"));
-        };
-        let rows = RowOutput::open(rows)?;
+        let rows = RowOutput::open(sent_rows(&program.output)?)?;
         let filter = filter(&program.filter, &program.catalog).map_err(ScanTaskError::Open)?;
         let batch_rows = program.batch_rows as usize;
         let source = ParquetScanV2::open(&program.source, &program.catalog, batch_rows)
@@ -178,6 +175,19 @@ impl ScanTask {
     }
 }
 
+/// The rows `output` sends, if this task can send them yet: so far, rows to the coordinator.
+/// The planner asks before it encodes a program, so a job it cannot run fails planning.
+pub fn sent_rows(output: &ScanOutput) -> Result<&Rows, ScanTaskError> {
+    match output {
+        ScanOutput::Rows(rows) => match rows.send {
+            RowSend::Coordinator => Ok(rows),
+            RowSend::Ranges { .. } => Err(ScanTaskError::NotBuilt("rows to ranges")),
+            RowSend::Parquet { .. } => Err(ScanTaskError::NotBuilt("rows to Parquet")),
+        },
+        ScanOutput::Combine(_) => Err(ScanTaskError::NotBuilt("partial states to reducers")),
+    }
+}
+
 /// The program's filter, or none: an empty filter passes every row, so it is not run.
 fn filter(
     predicates: &[Predicate],
@@ -193,11 +203,6 @@ fn filter(
 
 impl RowOutput {
     fn open(rows: &Rows) -> Result<Self, ScanTaskError> {
-        match rows.send {
-            RowSend::Coordinator => {}
-            RowSend::Ranges { .. } => return Err(ScanTaskError::NotBuilt("rows to ranges")),
-            RowSend::Parquet { .. } => return Err(ScanTaskError::NotBuilt("rows to Parquet")),
-        }
         let columns = ProjectOp::from_columns(rows.columns.clone()).map_err(ScanTaskError::Open)?;
         let top_k = rows
             .top_k

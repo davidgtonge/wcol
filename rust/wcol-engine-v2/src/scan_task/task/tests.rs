@@ -1,5 +1,5 @@
 use super::*;
-use crate::scan_task::program::{scan_program, ScanProgram};
+use crate::scan_task::program::{scan_program, RowSend, ScanProgram};
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
 use wcol_engine::for_v2::ir::Scalar;
 use wcol_engine::for_v2::program::{

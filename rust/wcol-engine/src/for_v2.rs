@@ -17,7 +17,7 @@ pub mod graph {
 }
 
 pub mod ir {
-    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Scalar};
+    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Scalar, SortKey};
 }
 
 /// The scan task's test fragment and catalog.
@@ -30,7 +30,8 @@ pub mod program {
     pub use crate::ops::iterative::KMeansConfig;
     pub use crate::program::codec;
     pub use crate::program::coordinator::{
-        encode_coordinator_steps, encode_finalize_program, ExportColumn,
+        encode_coordinator_steps, encode_finalize_program, encode_shard_export_program,
+        ExportColumn,
     };
     pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
     pub use crate::program::stream_program::{
@@ -67,8 +68,10 @@ pub mod query {
 pub mod rows {
     pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
     pub use crate::formats::parquet::{
-        sink_columns, ParquetEncode, ParquetEncodeConfig, PartitionedParquetEncode,
+        export_sink_columns, sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
+        PartitionedParquetEncode,
     };
+    pub use crate::ops::sort::sort_rows;
     pub use crate::ops::{
         split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,
     };

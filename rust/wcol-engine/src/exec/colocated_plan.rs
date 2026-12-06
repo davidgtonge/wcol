@@ -207,18 +207,8 @@ pub fn open_coordinator_graph(
                 target_row_group_rows,
                 columns,
             } => {
-                let columns = columns
-                    .iter()
-                    .map(|column| crate::formats::parquet::ParquetSinkColumn {
-                        name: column.name.clone(),
-                        optional: column.optional,
-                        physical: column.physical,
-                        type_length: column.type_length,
-                        date: false,
-                    })
-                    .collect();
                 parquet = Some(crate::formats::parquet::ParquetEncode::open_typed(
-                    columns,
+                    crate::formats::parquet::export_sink_columns(columns),
                     crate::formats::parquet::ParquetEncodeConfig {
                         max_row_group_rows: *target_row_group_rows as usize,
                         max_row_groups: 8_192,

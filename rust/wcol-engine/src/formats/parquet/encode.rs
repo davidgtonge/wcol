@@ -1562,6 +1562,22 @@ fn split_bytes(offsets: &[u32], bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
+/// The sink columns a coordinator's Parquet step names, in order.
+pub fn export_sink_columns(
+    columns: &[crate::program::coordinator::ExportColumn],
+) -> Vec<ParquetSinkColumn> {
+    columns
+        .iter()
+        .map(|column| ParquetSinkColumn {
+            name: column.name.clone(),
+            optional: column.optional,
+            physical: column.physical,
+            type_length: column.type_length,
+            date: false,
+        })
+        .collect()
+}
+
 /// The sink columns for catalog columns `ids`, in order.
 pub fn sink_columns(
     catalog: &[crate::ir::CatalogColumn],

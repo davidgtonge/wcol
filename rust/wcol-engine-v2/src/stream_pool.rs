@@ -5,12 +5,12 @@ use crate::finalise::{
     decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Streamed,
 };
 use crate::reducer_v2::ReducerV2;
+use crate::row_sink::RowSink;
 use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as Scan, ScanTask};
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
 use wcol_engine::for_v2::program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
-use wcol_engine::for_v2::rows::RowBatchWcsEgress;
 use wcol_engine::for_v2::stream::Action;
 use wcol_reducer_v2::stream::{self, StreamState};
 
@@ -814,8 +814,8 @@ impl StreamPoolSession {
     ) -> (u32, bool) {
         let (mut work, mut spill) = (0, false);
         while work < max_work && error.is_none() {
-            let result = if f.rows.has_pending_output() {
-                Self::write_rows(&mut outputs[0], &mut f.rows).map_err(WcolError::from)
+            let result = if f.tail.sink.pending_port().is_some() {
+                Self::write_tail(&mut outputs[0], &mut f.tail.sink).map_err(WcolError::from)
             } else if f.ended {
                 break;
             } else {
@@ -836,11 +836,11 @@ impl StreamPoolSession {
                         }
                         continue;
                     }
-                    Input::Merge(m) => m.finish(&mut f.rows).map(|()| {
+                    Input::Merge(m) => m.finish(&mut f.tail).map(|()| {
                         f.ended = true;
                         true
                     }),
-                    Input::Stream(s) => match s.next(&mut f.rows) {
+                    Input::Stream(s) => match s.next(&mut f.tail) {
                         Ok(Streamed::Frame) => Ok(true),
                         Ok(Streamed::Ended) => {
                             f.ended = true;
@@ -864,15 +864,15 @@ impl StreamPoolSession {
         (work as u32, spill)
     }
 
-    /// Write queued rows into port 0's slot: whether any went.
-    fn write_rows(out: &mut OutPort, rows: &mut RowBatchWcsEgress) -> Result<bool, FinaliseError> {
+    /// Write the tail's queued bytes into port 0's slot: whether any went.
+    fn write_tail(out: &mut OutPort, sink: &mut RowSink) -> Result<bool, FinaliseError> {
         if out.full || out.len == out.buf.data.len() {
             out.full = true;
             return Ok(false);
         }
-        let n = rows
-            .poll_write(&mut out.buf.data[out.len..])
-            .map_err(|e| FinaliseError::Rows(e.as_str().to_string()))?;
+        let n = sink
+            .write(0, &mut out.buf.data[out.len..])
+            .map_err(FinaliseError::Tail)?;
         out.len += n;
         (out.buf.len, out.full) = (out.len, out.len == out.buf.data.len());
         Ok(n > 0)

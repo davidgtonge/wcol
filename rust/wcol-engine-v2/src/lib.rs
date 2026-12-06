@@ -10,6 +10,7 @@ pub mod ffi;
 pub mod finalise;
 pub mod port_budget;
 pub mod reducer_v2;
+mod row_sink;
 pub mod scan_task;
 pub mod stream_pool;
 #[cfg(test)]

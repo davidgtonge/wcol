@@ -1,10 +1,12 @@
 //! The v2 host's finaliser program, `OP_FINALISE_V2` (`wcol-reducer-v2/docs/v2-host.md`, stage
 //! 1 decision 4): v2 frames in, from the reducers or, in a gather, from the scans; the row tail
-//! out. Its task (stage 4) is in [`task`], and its groups' values in [`values`].
+//! out. Its task (stage 4) is in [`task`], its groups' values in [`values`], and its row tail in
+//! [`tail`].
 //!
 //! The schema inputs are what its frames hold: the reducers' output (see
 //! [`crate::reducer_v2::folded`]) or the scans' partials.
 
+mod tail;
 mod task;
 mod values;
 

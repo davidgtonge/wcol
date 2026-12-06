@@ -14,7 +14,10 @@ use crate::testutil::{
     agg, catalog, reframe, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS,
     INPUTS, PRICE, REGION, URL, USER,
 };
-use wcol_engine::for_v2::program::{encode_finalize_program, AggExpr, AggKind, CoordinatorStep};
+use wcol_engine::for_v2::program::{
+    encode_finalize_program, encode_shard_export_program, AggExpr, AggKind, CoordinatorStep,
+    ExportColumn, SortKey, SortTarget,
+};
 use wcol_engine::for_v2::rows::RowBatchWcsIngress;
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
 use wcol_engine::for_v2::stream::{encode_frame, OwnedWcolBatch, FRAME_END};
@@ -194,21 +197,141 @@ fn a_key_column_of_only_nulls_is_an_integer_one_as_the_engines() {
 }
 
 #[test]
-fn a_finaliser_with_steps_or_the_wrong_ports_is_refused() {
-    let mut p = program(GROUPS);
-    p.steps = vec![CoordinatorStep::Limit {
-        skip: 0,
-        fetch: Some(10),
-    }];
-    let absent = vec![Vec::new(); INPUTS];
-    let error = run_pool(&encode_finalise_program(&p), &absent, no_spill);
-    assert!(error.unwrap_err().contains("Steps(1)"));
+fn a_finaliser_on_the_wrong_ports_is_refused() {
     let p = FinaliseProgram {
         producer_count: INPUTS as u32 + 1,
         ..program(GROUPS)
     };
-    let error = run_pool(&encode_finalise_program(&p), &absent, no_spill);
+    let error = run_pool(
+        &encode_finalise_program(&p),
+        &vec![Vec::new(); INPUTS],
+        no_spill,
+    );
     assert!(error.unwrap_err().contains("input ports"));
+}
+
+/// Both finalisers' output for `query` over `inputs`, then `steps`: the same bytes.
+fn assert_same_tail(query: Query, steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
+    let engine = encode_finalize_program(inputs.len() as u32, &steps);
+    let (expected, _) = run_pool(&engine, inputs, no_spill).unwrap();
+    let p = FinaliseProgram {
+        steps,
+        ..program(query)
+    };
+    assert_eq!(v2_rows_of(&p, inputs, no_spill).unwrap(), expected);
+    expected
+}
+
+fn sort(column: u32, descending: bool) -> SortKey {
+    SortKey {
+        target: SortTarget::Column(column),
+        descending,
+        nulls_first: false,
+    }
+}
+
+#[test]
+fn a_projection_sort_and_limit_equal_the_engines() {
+    // GROUP BY URL, REGION: keys at 0 and 1, COUNT(*) at 2, MAX(PRICE) at 5.
+    let inputs = scans(GROUPS, 3, 5000);
+    let limits = [(3, Some(10)), (0, None), (0, Some(0)), (1 << 40, Some(5))];
+    for (skip, fetch) in limits {
+        let steps = vec![
+            CoordinatorStep::Project(vec![1, 0, 2, 5]),
+            CoordinatorStep::Sort(vec![sort(2, true), sort(0, false)]),
+            CoordinatorStep::Limit { skip, fetch },
+        ];
+        assert_same_tail(GROUPS, steps, &inputs);
+    }
+}
+
+/// GROUP BY REGION, COUNT(*) and SUM(PRICE), and the Parquet step writing all three.
+fn parquet_query() -> (Query, CoordinatorStep) {
+    let q = query(&[REGION], || {
+        vec![
+            agg(AggKind::CountStar, None),
+            agg(AggKind::Sum, Some(PRICE)),
+        ]
+    });
+    let column = |name: &str, physical| ExportColumn {
+        name: name.into(),
+        optional: true,
+        physical,
+        type_length: 0,
+    };
+    let parquet = CoordinatorStep::Parquet {
+        target_row_group_rows: 2,
+        columns: vec![column("RegionID", 2), column("c", 2), column("s", 5)],
+    };
+    (q, parquet)
+}
+
+#[test]
+fn parquet_bytes_equal_the_engines_with_rows_and_without() {
+    let (q, parquet) = parquet_query();
+    let steps = vec![
+        CoordinatorStep::Sort(vec![sort(1, true)]),
+        CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(5),
+        },
+        parquet,
+    ];
+    let bytes = assert_same_tail(q, steps.clone(), &scans(q, 2, 5000));
+    assert_eq!(&bytes[..4], b"PAR1");
+    let mut empty = OwnedWcolBatch::empty();
+    empty.set_row_count(0).unwrap();
+    let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
+    assert_same_tail(q, steps, &passed_none);
+}
+
+#[test]
+fn a_streamed_shard_export_equals_the_engines() {
+    // One reducer's final groups: each USER once, a batch of 300 per frame.
+    let q = query(&[USER], || {
+        vec![
+            agg(AggKind::CountStar, None),
+            agg(AggKind::Sum, Some(REGION)),
+        ]
+    });
+    let column = |name: &str| ExportColumn {
+        name: name.into(),
+        optional: true,
+        physical: 2,
+        type_length: 0,
+    };
+    let parquet = CoordinatorStep::Parquet {
+        target_row_group_rows: 64,
+        columns: vec![column("UserID"), column("c"), column("s")],
+    };
+    let batches = (0..3).map(|b| batch(300, move |r| Some((b * 300 + r) as i64)));
+    let input = vec![stream_of(q, batches)];
+    let steps = vec![CoordinatorStep::Project(vec![0, 1, 2]), parquet];
+    let (expected, _) = run_pool(&encode_shard_export_program(&steps), &input, no_spill).unwrap();
+    let p = FinaliseProgram {
+        steps,
+        ..stream_program(q)
+    };
+    assert_eq!(v2_rows_of(&p, &input, no_spill).unwrap(), expected);
+}
+
+#[test]
+fn a_streamed_finaliser_that_sorts_or_limits_is_refused() {
+    let steps = [
+        CoordinatorStep::Sort(vec![sort(0, false)]),
+        CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(1),
+        },
+    ];
+    for step in steps {
+        let p = FinaliseProgram {
+            steps: vec![step],
+            ..stream_program(GROUPS)
+        };
+        let error = v2_rows_of(&p, &[Vec::new()], no_spill).unwrap_err();
+        assert!(error.contains("StreamSortsOrLimits"), "{error}");
+    }
 }
 
 /// GROUP BY (USER, REGION) over scans far apart, near-unique groups, and a merging finaliser

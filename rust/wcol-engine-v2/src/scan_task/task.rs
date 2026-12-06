@@ -7,14 +7,12 @@ use std::fmt;
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::{to_ir, Predicate};
 use wcol_engine::for_v2::query::BatchFilter;
-use wcol_engine::for_v2::rows::{
-    sink_columns, split_owned_batch, BatchPartitionPlan, ParquetEncode, ParquetEncodeConfig,
-    PartitionedParquetEncode, ProjectOp, RangePartitionPlan, RowBatchWcsEgress, TopKOp,
-};
+use wcol_engine::for_v2::rows::{ProjectOp, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
-use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
+use super::program::{Rows, ScanOutput, ScanProgram};
 use super::source::{Next, ParquetScanV2};
+use crate::row_sink::RowSink;
 
 /// What the task needs of its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,62 +79,6 @@ struct RowOutput {
     top_k: Option<TopKOp>,
     sink: RowSink,
 }
-
-/// Where rows go (`RowSend`), each holding what waits for its ports. Each writes the bytes
-/// the engine's host writes for the same fragment, so the tasks downstream read them as they
-/// do today.
-enum RowSink {
-    /// Row frames on port 0.
-    Coordinator(RowBatchWcsEgress),
-    /// Row frames tagged with their range, one port per range. A range no row reaches sends
-    /// nothing, not even its end: its port just finishes.
-    Ranges {
-        plan: BatchPartitionPlan,
-        ports: Vec<RangePort>,
-    },
-    /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
-    Parquet {
-        file: ParquetFile,
-        bytes: Vec<u8>,
-        sent: usize,
-    },
-}
-
-struct RangePort {
-    egress: RowBatchWcsEgress,
-    opened: bool,
-}
-
-enum ParquetFile {
-    One(ParquetEncode),
-    Partitioned(PartitionedParquetEncode),
-}
-
-impl ParquetFile {
-    fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        match self {
-            Self::One(encode) => encode.push_rows(batch),
-            Self::Partitioned(encode) => encode.push_rows(batch),
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), String> {
-        match self {
-            Self::One(encode) => encode.finish_file(),
-            Self::Partitioned(encode) => encode.finish(),
-        }
-    }
-
-    fn take_output(&mut self, out: &mut Vec<u8>) {
-        match self {
-            Self::One(encode) => encode.take_output(out),
-            Self::Partitioned(encode) => encode.take_output(out),
-        }
-    }
-}
-
-/// The engine's sink's limit, which a task would reach only past 8,192 row groups.
-const MAX_ROW_GROUPS: usize = 8_192;
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
 const _: fn() = || {
@@ -316,148 +258,6 @@ impl RowOutput {
             return Ok(());
         }
         self.sink.push(batch)
-    }
-}
-
-impl RowSink {
-    /// The sink for `send`, writing catalog `columns`: the program's, in order.
-    fn open(send: &RowSend, columns: &[u32], catalog: &[CatalogColumn]) -> Result<Self, String> {
-        Ok(match send {
-            RowSend::Coordinator => Self::Coordinator(RowBatchWcsEgress::new()),
-            RowSend::Ranges { keys, splits } => {
-                let partitions = u32::try_from(splits.len() + 1)
-                    .map_err(|_| format!("{} range splits do not fit", splits.len()))?;
-                let splits = splits
-                    .iter()
-                    .map(|split| split.iter().cloned().map(Some).collect())
-                    .collect();
-                let plan = RangePartitionPlan::new(keys.clone(), partitions, splits)?;
-                Self::Ranges {
-                    plan: BatchPartitionPlan::Range(plan),
-                    ports: (0..partitions)
-                        .map(|_| RangePort {
-                            egress: RowBatchWcsEgress::new(),
-                            opened: false,
-                        })
-                        .collect(),
-                }
-            }
-            RowSend::Parquet {
-                row_group_rows,
-                partition_columns,
-            } => {
-                let config = ParquetEncodeConfig {
-                    max_row_group_rows: *row_group_rows as usize,
-                    max_row_groups: MAX_ROW_GROUPS,
-                };
-                let sink = sink_columns(catalog, columns)?;
-                let file = if partition_columns.is_empty() {
-                    ParquetFile::One(ParquetEncode::open_typed(sink, config)?)
-                } else {
-                    ParquetFile::Partitioned(PartitionedParquetEncode::open(
-                        sink,
-                        columns,
-                        partition_columns,
-                        config,
-                    )?)
-                };
-                Self::Parquet {
-                    file,
-                    bytes: Vec::new(),
-                    sent: 0,
-                }
-            }
-        })
-    }
-
-    fn ports(&self) -> u32 {
-        match self {
-            Self::Ranges { ports, .. } => ports.len() as u32,
-            Self::Coordinator(_) | Self::Parquet { .. } => 1,
-        }
-    }
-
-    fn push(&mut self, batch: OwnedWcolBatch) -> Result<(), String> {
-        match self {
-            Self::Coordinator(egress) => egress.push_batch(batch).map_err(|err| err.to_string()),
-            Self::Ranges { plan, ports } => {
-                for (part, (rows, port)) in split_owned_batch(plan, &batch)?
-                    .into_iter()
-                    .zip(ports.iter_mut())
-                    .enumerate()
-                {
-                    if rows.row_count() == 0 {
-                        continue;
-                    }
-                    port.egress
-                        .push_batch_partition(rows, part as u32)
-                        .map_err(|err| err.to_string())?;
-                    port.opened = true;
-                }
-                Ok(())
-            }
-            Self::Parquet { file, bytes, .. } => {
-                file.push_rows(&batch)?;
-                file.take_output(bytes);
-                Ok(())
-            }
-        }
-    }
-
-    fn end(&mut self) -> Result<(), String> {
-        match self {
-            Self::Coordinator(egress) => egress.push_end().map_err(|err| err.to_string()),
-            Self::Ranges { ports, .. } => {
-                for (part, port) in ports.iter_mut().enumerate() {
-                    if port.opened {
-                        port.egress
-                            .push_end_partition(part as u32)
-                            .map_err(|err| err.to_string())?;
-                    }
-                }
-                Ok(())
-            }
-            Self::Parquet { file, bytes, .. } => {
-                file.finish()?;
-                file.take_output(bytes);
-                Ok(())
-            }
-        }
-    }
-
-    /// The first port with bytes waiting.
-    fn pending_port(&self) -> Option<u32> {
-        match self {
-            Self::Coordinator(egress) => egress.has_pending_output().then_some(0),
-            Self::Ranges { ports, .. } => ports
-                .iter()
-                .position(|port| port.egress.has_pending_output())
-                .map(|port| port as u32),
-            Self::Parquet { bytes, sent, .. } => (*sent < bytes.len()).then_some(0),
-        }
-    }
-
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
-        match self {
-            Self::Coordinator(egress) if port == 0 => {
-                egress.poll_write(out).map_err(|err| err.to_string())
-            }
-            Self::Ranges { ports, .. } if (port as usize) < ports.len() => ports[port as usize]
-                .egress
-                .poll_write(out)
-                .map_err(|err| err.to_string()),
-            Self::Parquet { bytes, sent, .. } if port == 0 => {
-                let n = (bytes.len() - *sent).min(out.len());
-                out[..n].copy_from_slice(&bytes[*sent..*sent + n]);
-                *sent += n;
-                if *sent == bytes.len() {
-                    bytes.clear();
-                    *sent = 0;
-                }
-                Ok(n)
-            }
-            _ => Err(format!("the scan sends no port {port}")),
-        }
     }
 }
 

@@ -510,18 +510,23 @@ Asked for by the fork's scan-task design (`wcol-phase6/docs/scan-task.md`), sign
 
 ## Stage 4 detail: the finaliser task
 
-Started 2026-12-06. The merge, the final values and the task are built; the row tail is not.
+Started 2026-12-06. The merge, the final values, the task and the row tail are built. A v2
+aggregate job reaches the finaliser through `run_native` once the scan task sends partials
+(scanner step 4, sync 2).
 
 - **The row tail is direct calls, not the engine's graph** (amends decision 3's "factored out
   of `GraphHostCore`"). The coordinator graph (`LinearColocatedGraph`) holds its operators as
   `Box<dyn Operator>`. Requiring `Send` there fails at the node fragment's aggregate, whose
   spill store sits behind `Rc<RefCell<HostSpillBridge>>`, so a finaliser holding the graph
-  could not be `Send` before cut-over. The tail's four steps have `Send` operators:
-  `ProjectOp`, `SortOp`, `LimitOp` and `ParquetEncode`, with `RowBatchWcsEgress` for rows. The
-  finaliser calls them in plan order, as the scan task's `Rows` output does, and shares that
-  output's row and Parquet sinks. It is built once the scan task's step 3 is merged here, so
-  the sinks exist once. Until then a finaliser with steps is refused
-  (`FinaliseError::Steps`).
+  could not be `Send` before cut-over. The tail (`finalise/tail.rs`) calls the same kernels in
+  plan order: `ProjectOp::project`, `sort_rows` and a row range for the limit, then writes
+  through `RowSink` (`row_sink.rs`), moved out of the scan task so that rows and Parquet are
+  written in one place: row frames on port 0, or one Parquet file of the step's columns
+  (`export_sink_columns`, which the engine's coordinator graph now uses too). A merge pushes
+  every group as one batch, so its sort and limit see them all; a stream pushes a frame at a
+  time and refuses a sort or limit (`StreamSortsOrLimits`), as the engine's shard export
+  does. The planner streams only a Parquet export with neither. The engine's sort budget
+  (`SORT_TOO_LARGE`, 64 MiB) is not applied: the merge's output is already in memory.
 - **Two input kinds**, carried in the program (`FinaliseInput`), as the planner knows where the
   frames come from:
   - **`Merge { partition }`**: partials that may share groups, a gather's scans (a scan flushes
@@ -586,6 +591,13 @@ Started 2026-12-06. The merge, the final values and the task are built; the row 
 
   A merge's floor is a reducer's at the same target: the table, plus about 9.6 MB of spill
   buffers (merge blocks and the run part buffer). A stream's is one frame.
+- **Tail tests:** a projection, sort and limit (skip and fetch, past the end, fetch 0), and
+  Parquet bytes with rows and without, against the engine's finaliser over the same scans,
+  byte for byte; a streamed shard export against the engine's (`OP_SHARD_EXPORT`), byte for
+  byte; a stream that sorts or limits refused. A tail that skips its sort, or limits a row
+  short, fails them.
+- **Deferred, Workers only** (after the native numbers): the items below, and the Workers
+  frame and slot sizing for the finaliser's output.
 - **Stage 5, TypeScript:** the coordinator serves a v2 finaliser's spill with the reducers'
   driver (`spill-r2-pool-driver.ts`), and the 8 MiB finaliser input guard
   (`FINALIZER_INPUT_BYTES`, `finalizerInputGuard`) no longer applies to v2 finalisers: their

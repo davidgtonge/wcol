@@ -1,0 +1,755 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#071018" />
+  <meta name="description" content="How data moves between every file of WCOL scanner v2 and reducer v2, and how the engine drives them." />
+  <title>WCOL / Scanner v2 and reducer v2: data flow by file</title>
+  <style>
+:root{color-scheme:dark;--bg:#070f16;--panel:#0c1721;--panel2:#0e1a25;--line:#213541;--line2:#182b35;--white:#eef6f7;--text:#b4c5cb;--muted:#7e939e;--faint:#56717d;--teal:#51d5c3;--blue:#79a9ff;--amber:#e9b575;--red:#f09586;--green:#a7dd85;--violet:#c3a6ff;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;--sans:Inter,'Segoe UI',system-ui,-apple-system,BlinkMacSystemFont,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;color:var(--text);background:var(--bg);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:var(--teal)}
+code{font-family:var(--mono);color:#b3e4db;font-size:.92em}
+button{font:inherit;cursor:pointer}
+.shell{max-width:1240px;margin:0 auto;padding:0 28px}
+header.top{display:flex;justify-content:space-between;align-items:center;padding:18px 0;border-bottom:1px solid var(--line2);font:700 11px var(--mono);letter-spacing:.1em;color:var(--muted)}
+header.top a{color:var(--muted);text-decoration:none}
+header.top a:hover{color:var(--teal)}
+.hero{padding:56px 0 8px}
+.eyebrow{color:var(--teal);font:700 11px var(--mono);letter-spacing:.16em}
+h1{margin:16px 0 16px;font-size:clamp(34px,4.6vw,58px);line-height:1.05;letter-spacing:-.06em;color:var(--white);font-weight:650}
+h1 em{font-style:normal;color:var(--teal)}
+.lead{max-width:820px;margin:0;font-size:16px;line-height:1.75;color:#9db4be}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:32px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.facts div{padding:16px 0 16px 18px;border-left:1px solid var(--line2)}
+.facts div:first-child{padding-left:0;border-left:0}
+.facts strong{display:block;color:var(--white);font:650 24px/1.15 var(--sans);letter-spacing:-.04em}
+.facts span{display:block;margin-top:4px;font:700 10px var(--mono);letter-spacing:.08em;color:var(--muted)}
+section.block{padding-top:72px}
+.intro{max-width:900px;margin-bottom:20px}
+.intro .idx{font:700 10px var(--mono);color:var(--teal);letter-spacing:.1em}
+.intro h2{margin:10px 0 10px;color:var(--white);font-size:clamp(26px,3vw,38px);line-height:1.15;letter-spacing:-.05em;font-weight:620}
+.intro p{margin:0 0 8px;color:#94aab4;line-height:1.75}
+.legend{display:flex;flex-wrap:wrap;gap:8px 18px;margin:0 0 12px;font:600 11px var(--mono);color:var(--muted)}
+.legend i{display:inline-block;width:22px;height:0;border-top:2px solid;vertical-align:middle;margin-right:6px}
+.legend b{display:inline-block;width:14px;height:10px;border:1px solid;border-radius:3px;vertical-align:middle;margin-right:6px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border:1px solid var(--line);border-radius:20px;background:var(--panel);color:var(--text);font:700 11px var(--mono);letter-spacing:.04em}
+.chip::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c)}
+.chip[aria-pressed="true"]{border-color:var(--c);color:var(--white);background:#10202b}
+.chip.reset::before{display:none}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}
+.diagram{display:block;width:100%;height:auto;background:radial-gradient(ellipse at 50% 0%,rgba(81,213,195,.04),transparent 60%)}
+.detail{min-height:92px;padding:14px 18px;border-top:1px solid var(--line2);background:var(--panel2);font-size:13.5px;line-height:1.65}
+.detail .k{font:700 10px var(--mono);letter-spacing:.08em;color:var(--muted);margin-right:8px}
+.detail strong{color:var(--white)}
+.detail .hint{color:var(--faint)}
+.flow{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:4px 26px;margin:18px 0 0;padding:0;list-style:none}
+.flow h4{grid-column:1/-1;margin:14px 0 2px;font:700 11px var(--mono);letter-spacing:.1em;color:var(--c)}
+.flow li{display:grid;grid-template-columns:28px 1fr;gap:8px;padding:6px 8px;border-radius:6px;font-size:13px;line-height:1.55;cursor:default}
+.flow li:hover,.flow li.on{background:#10202b}
+.flow li .n{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:var(--c);color:#06121a;font:800 10.5px var(--mono)}
+.flow li .t{color:var(--text)}
+.flow li .t b{color:var(--white);font-weight:600}
+table.files{width:100%;border-collapse:collapse;font-size:13px}
+table.files th{text-align:left;font:700 10px var(--mono);letter-spacing:.08em;color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line)}
+table.files td{padding:9px 12px;border-bottom:1px solid var(--line2);vertical-align:top;line-height:1.55}
+table.files td:first-child{font-family:var(--mono);color:var(--white);white-space:nowrap}
+table.files td.num{font-family:var(--mono);color:var(--muted);text-align:right}
+table.files tr.sub td{padding-top:14px;font:700 11px var(--mono);letter-spacing:.1em;color:var(--teal);border-bottom:1px solid var(--line)}
+.note{margin-top:12px;font-size:13px;color:var(--muted)}
+footer{padding:64px 0 48px;color:var(--faint);font:600 11px var(--mono)}
+
+/* SVG */
+.lane{fill:#0a141d;stroke:var(--line2)}
+.lane-t{font:700 10px var(--mono);letter-spacing:.12em;fill:var(--faint)}
+.divider{stroke:var(--line);stroke-dasharray:4 6}
+.node rect{fill:#0e1b26;stroke:#2a4452;stroke-width:1.2}
+.node.k-entry rect{stroke:var(--teal);stroke-width:1.6;fill:#0d1f27}
+.node.k-host rect{stroke:var(--blue);fill:#0d1726}
+.node.k-planned rect{stroke:var(--amber);stroke-dasharray:6 4;fill:#17160f}
+.node.k-ext rect{stroke:#47606c;stroke-dasharray:3 3;fill:#0b141c}
+.node.k-util rect{stroke:#34505c;fill:#0b161e}
+.node.k-crate rect{stroke:var(--violet);fill:#120f22}
+.node.k-state rect{stroke:#3b5866;fill:#0e1b26}
+.node.k-end rect{stroke:var(--teal)}
+.node.k-fail rect{stroke:var(--red)}
+.n-title{font:700 13px var(--mono);fill:var(--white)}
+.n-lines{font:600 10px var(--mono);fill:var(--faint)}
+.n-role{font:500 11.5px var(--sans);fill:#a9bcc3}
+.n-item{font:500 10.5px var(--mono);fill:#8ec4bb}
+.node.k-host .n-item{fill:#9db7e6}
+.node.k-planned .n-item,.node.k-planned .n-title{fill:#efcd9c}
+.node.k-crate .n-item{fill:#cdb9f5}
+.edge path{fill:none;stroke-width:1.7}
+.edge.util path{stroke-dasharray:2 4;stroke-width:1.2}
+.edge.planned path{stroke-dasharray:7 5}
+.badge circle{stroke:#06121a;stroke-width:2}
+.badge text{font:800 10px var(--mono);fill:#06121a;text-anchor:middle;dominant-baseline:central}
+.elabel{font:600 10.5px var(--mono);paint-order:stroke;stroke:#08121a;stroke-width:4px;stroke-linejoin:round}
+.node,.edge,.badge,.elabel{transition:opacity .15s}
+svg.focus .node.dim,svg.focus .edge.dim,svg.focus .badge.dim,svg.focus .elabel.dim{opacity:.13}
+svg.focus .edge.hot path{stroke-width:2.6}
+.node{cursor:pointer}
+.badge{cursor:pointer}
+@media (max-width:760px){.facts{grid-template-columns:repeat(2,1fr)}.flow{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="top">
+      <a href="index.html">← WCOL EXPLAINERS</a>
+      <span>SCANNER v2 @ 6ecd607 · REDUCER v2 @ 6af6d1d</span>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow">DATA FLOW · FILE BY FILE</div>
+      <h1>Scanner v2 and reducer v2, <em>every file and every hand-off</em></h1>
+      <p class="lead">Both crates are Sans-I/O: the host calls <code>step(Event)</code> and performs the <code>Action</code> it returns. Neither crate reads a file, sends a frame or allocates after it is built. These diagrams follow the bytes from R2 through the scanner, across a WCS edge, through the reducer and its spill runs, and name the file that owns each step. Hover a file or a number to trace it; pick a phase to see only its hand-offs.</p>
+      <div class="facts">
+        <div><strong>13 files</strong><span>SCANNER v2 · 7,462 LINES</span></div>
+        <div><strong>14 files</strong><span>REDUCER v2 · 8,590 LINES</span></div>
+        <div><strong>0 deps</strong><span>REDUCER v2 · SCANNER: THRIFT, + GZIP</span></div>
+        <div><strong>1 owner</strong><span>EACH CRATE: Scanner / Reducer</span></div>
+      </div>
+    </section>
+
+    <!-- 01 -->
+    <section class="block" id="system">
+      <div class="intro">
+        <div class="idx">01 · THE WHOLE PATH</div>
+        <h2>Where the two crates sit</h2>
+        <p>A scan slot decodes Parquet and sends partial aggregates; a reducer slot merges them. The scanner's engine adapter is not built yet: it is integration step 4, so its edges are dashed. Reducer v2 runs in the engine today, on the stream pool, with spill runs in R2.</p>
+      </div>
+      <div class="legend">
+        <span><b style="border-color:var(--blue)"></b>JS host</span>
+        <span><b style="border-color:#2a4452"></b>wcol-engine file</span>
+        <span><b style="border-color:var(--amber);border-style:dashed"></b>planned</span>
+        <span><b style="border-color:var(--violet)"></b>crate</span>
+        <span><i style="border-color:var(--amber);border-top-style:dashed"></i>planned hand-off</span>
+      </div>
+      <div class="chips" data-for="sys"></div>
+      <div class="panel">
+        <svg class="diagram" id="sys" role="img" aria-label="System data flow: R2, host reads, scanner v2, engine operators, WCS edge, stream pool, reducer v2, spill to R2"></svg>
+        <div class="detail" id="sys-detail"></div>
+      </div>
+      <ol class="flow" id="sys-flow"></ol>
+    </section>
+
+    <!-- 02 -->
+    <section class="block" id="scanner">
+      <div class="intro">
+        <div class="idx">02 · SCANNER v2 · rust/wcol-scanner-v2/src</div>
+        <h2>From read buffers to a lent batch</h2>
+        <p><code>lib.rs</code> owns every buffer: the read window, the page arena, the dictionaries, the string budget and the outputs. Each <code>step</code> runs <code>take → keep → read → load → decode</code> until it needs the host. <code>schedule.rs</code> makes the read decisions as pure functions. <code>column.rs</code> walks one chunk's pages, and <code>page.rs</code> hands each page to the codecs and decoders below it. A batch's columns are slices of the outputs, lent to the host until its next step.</p>
+      </div>
+      <div class="legend">
+        <span><b style="border-color:var(--teal)"></b>entry point</span>
+        <span><b style="border-color:#2a4452"></b>module</span>
+        <span><b style="border-color:#47606c;border-style:dashed"></b>external crate</span>
+        <span><i style="border-color:var(--faint);border-top-style:dotted"></i>uses (helpers, types)</span>
+      </div>
+      <div class="chips" data-for="scan"></div>
+      <div class="panel">
+        <svg class="diagram" id="scan" role="img" aria-label="Scanner v2 data flow between its source files"></svg>
+        <div class="detail" id="scan-detail"></div>
+      </div>
+      <ol class="flow" id="scan-flow"></ol>
+    </section>
+
+    <!-- 03 -->
+    <section class="block" id="reducer">
+      <div class="intro">
+        <div class="idx">03 · REDUCER v2 · rust/wcol-reducer-v2/src</div>
+        <h2>From WCS frames to merged partials</h2>
+        <p><code>lib.rs</code> owns all state: input streams, the frame being applied, the group table, the committed runs, the phase and the one pending operation. Input frames are decoded a slice at a time by <code>pwcl.rs</code> into canonical keys and rows, and upserted into <code>table.rs</code>. When the table fills, <code>spill.rs</code> sorts it into a run. Once every input ends, merge passes read runs back in blocks, through a heap, into new runs or into output frames.</p>
+      </div>
+      <div class="chips" data-for="red"></div>
+      <div class="panel">
+        <svg class="diagram" id="red" role="img" aria-label="Reducer v2 data flow between its source files"></svg>
+        <div class="detail" id="red-detail"></div>
+      </div>
+      <ol class="flow" id="red-flow"></ol>
+    </section>
+
+    <!-- 04 -->
+    <section class="block" id="phases">
+      <div class="intro">
+        <div class="idx">04 · REDUCER v2 · Phase</div>
+        <h2>The reducer's phases</h2>
+        <p>Phase changes happen in <code>lib.rs</code> (<code>receive</code>, <code>finish</code>, <code>close</code>) and in <code>spill.rs</code> (<code>start_spill</code>, <code>sealed</code>, <code>start_pass</code>, <code>end_pass</code>, <code>discard</code>). While an operation is pending the phase cannot change, so each completion lands in the phase that issued it. A run counts only once it is sealed: the table is cleared, or a pass's inputs discarded, only after that.</p>
+      </div>
+      <div class="panel">
+        <svg class="diagram" id="ph" role="img" aria-label="Reducer v2 phase transitions"></svg>
+        <div class="detail" id="ph-detail"></div>
+      </div>
+    </section>
+
+    <!-- 05 -->
+    <section class="block" id="files">
+      <div class="intro">
+        <div class="idx">05 · INDEX</div>
+        <h2>Every file, what it owns, who calls it</h2>
+        <p>Line counts include each file's unit tests.</p>
+      </div>
+      <div class="panel">
+        <table class="files" id="file-table">
+          <thead><tr><th>FILE</th><th style="text-align:right">LINES</th><th>ROLE</th><th>KEY ITEMS</th><th>CALLED BY</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="note">Outside <code>src</code>, both crates have the same shape: <code>docs/</code> (design notes), <code>examples/</code> (hosts and benchmarks), and <code>tests/</code> (a simulated host in <code>sim.rs</code>, plus differential checks against wcol-engine as a dev-dependency). Scanner v2 also has <code>tests/no_alloc.rs</code> and DuckDB oracle answers in <code>tests/oracle/</code>.</p>
+    </section>
+
+    <footer>Drawn from scanner v2 at 6ecd607 and reducer v2 at 6af6d1d (branch reducer-v2; its src is unchanged since dc532c1). Not part of the chapter sequence.</footer>
+  </div>
+
+<script>
+(() => {
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+const C = {teal:"#51d5c3", blue:"#79a9ff", amber:"#e9b575", red:"#f09586", green:"#a7dd85", violet:"#c3a6ff", grey:"#56717d"};
+
+/* ---------- 01 system ---------- */
+const SYS = {
+  w: 1200, h: 610,
+  lanes: [
+    {y: 8, h: 122, t: "JS HOST"},
+    {y: 146, h: 254, t: "WCOL-ENGINE · WASM"},
+    {y: 416, h: 186, t: "CRATES"},
+  ],
+  divider: {x: 605, y1: 8, y2: 400, a: "SCAN SLOT", b: "REDUCER SLOT"},
+  phases: [
+    {id: "scan", label: "Scan", c: C.amber},
+    {id: "edge", label: "WCS edge", c: C.teal},
+    {id: "reduce", label: "Reduce", c: C.blue},
+    {id: "spill", label: "Spill", c: C.red},
+    {id: "plan", label: "Plan", c: C.violet},
+  ],
+  nodes: {
+    r2p:   {x: 30,  y: 42,  w: 130, h: 70, k: "host", t: "R2", role: "Parquet object"},
+    fetch: {x: 200, y: 42,  w: 340, h: 70, k: "host", t: "host reads", role: "range GETs into Wasm memory", items: ["step 7: wcs_sp_read_at_dest (planned)"]},
+    out:   {x: 640, y: 42,  w: 190, h: 70, k: "host", t: "output port", role: "frames → finalizer slot"},
+    drv:   {x: 850, y: 42,  w: 210, h: 70, k: "host", t: "spill-r2-pool-driver.ts", role: "R2 run puts, commits, reads"},
+    r2s:   {x: 1090,y: 42,  w: 90, h: 70, k: "host", t: "R2", role: "spill runs"},
+    adapt: {x: 30,  y: 176, w: 230, h: 210, k: "planned", t: "ops/parquet_scan_v2.rs", role: "planned engine adapter (step 4)", items: ["Action::Read → host read", "NeedRowGroups → CLAIM_SOURCE", "Footer + budgets from the", "  program (steps 2–3)", "Batch → OwnedWcolBatch", "  (copied, as fill_batch does)"]},
+    ops:   {x: 320, y: 176, w: 250, h: 95, k: "mod", t: "exec/operator.rs + ops/*", role: "filter · project · partial aggregate", items: ["WcolStreamItem::{Owned, Lent}", "(lending landed in 6ecd607)"]},
+    egress:{x: 320, y: 292, w: 250, h: 94, k: "mod", t: "operators/wcs_row_stream", role: "scan egress", items: ["partials → PWCL v5 → WCS1 frames", "hash_write_partition per reducer"]},
+    pool:  {x: 640, y: 176, w: 270, h: 210, k: "mod", t: "exec/stream_pool.rs", role: "Driver::ReducerV2 on the pool", items: ["next_reducer_v2_input:", "  port slot → input_spare (copy)", "step_reducer_v2_ports:", "  Output → output slot (copy)", "  Write/Seal/Read → Spill", "  Discard → spill.discard"]},
+    spl:   {x: 970, y: 176, w: 210, h: 95, k: "mod", t: "exec/reducer_v2/spill.rs", role: "runs as R2 run operations", items: ["5 MiB equal parts, last on seal", "one host op at a time"]},
+    rv2:   {x: 970, y: 292, w: 210, h: 94, k: "mod", t: "exec/reducer_v2/mod.rs", role: "+ config.rs: program → Config", items: ["config(spec, budget share)", "bytes_for → Reducer::new"]},
+    scan:  {x: 30,  y: 450, w: 250, h: 130, k: "crate", t: "wcol-scanner-v2", role: "13 files · Sans-I/O", items: ["Scanner::step(Event) → Action", "read_buffer(op) · Batch::column", "dep: compact-parquet-thrift", "gzip feature: miniz_oxide, crc32fast"]},
+    red:   {x: 640, y: 450, w: 290, h: 130, k: "crate", t: "wcol-reducer-v2", role: "14 files · Sans-I/O · no dependencies", items: ["step(&mut Reducer, Event) → Action", "input_spare(r, stream)", "Reducer::bytes_for · new"]},
+    plan:  {x: 960, y: 450, w: 220, h: 130, k: "crate", t: "wcol-plan", role: "planner", items: ["builders.rs: OP_HASH_REDUCER_V2", "  if scans send partials", "physical_plan/config.rs:", "  16 MiB group target"]},
+  },
+  edges: [
+    {n: 1, ph: "scan", planned: 1, from: "adapt", fs: "t", ff: .35, to: "fetch", ts: "b", tf: .07, s: "reads · claims", lp: "l", t: .45,
+      d: "<b>Action::Read{op, offset, len}</b> becomes a host read, and <b>Action::NeedRowGroups{room}</b> one <code>CLAIM_SOURCE</code> read, made only when <code>room</code> holds the largest unit left."},
+    {n: 2, ph: "scan", from: "r2p", fs: "r", ff: .5, to: "fetch", ts: "l", tf: .5, s: "bytes", lp: "a",
+      d: "R2 range GETs. The scanner plans its own reads: at most <code>window</code> in flight, each into a buffer of <code>read_bytes</code> (2 MiB), one read bridging gaps of up to <code>gap_bytes</code> (128 KiB) between adjacent chunks."},
+    {n: 3, ph: "scan", planned: 1, from: "fetch", fs: "b", ff: .2, to: "adapt", ts: "t", tf: .92, s: "bytes → read_buffer(op)", lp: "r", t: .55,
+      d: "Until step 7 the adapter copies each completed <code>Vec</code> into <code>Scanner::read_buffer(op)</code>, then sends <b>Event::Done(op)</b>. Step 7 has JS write straight into that buffer (<code>wcs_sp_read_at_dest</code>), so read memory is all inside <code>bytes_for</code>."},
+    {n: 4, ph: "scan", planned: 1, from: "adapt", fs: "b", ff: .3, to: "scan", ts: "t", tf: .3, s: "step(Event)", lp: "l",
+      d: "<b>Event::{Poll, Done(op), Failed(op), RowGroups(&amp;[g]), NoMoreRowGroups}</b>. Today the only hosts are <code>tests/sim.rs</code> and <code>examples/scan.rs</code>."},
+    {n: 5, ph: "scan", planned: 1, from: "scan", fs: "t", ff: .7, to: "adapt", ts: "b", tf: .7, s: "Action::Batch (lent)", lp: "r",
+      d: "<b>Action::Batch(Batch)</b>: each <code>Batch::column(k)</code> is a <code>Column::{Int64, Double, Bytes, Ids}</code> borrowing the scanner's outputs until the next <code>step</code>."},
+    {n: 6, ph: "scan", planned: 1, from: "adapt", fs: "r", ff: .25, to: "ops", ts: "l", tf: .5, s: "batch", lp: "a",
+      d: "The adapter converts a batch to an <code>OwnedWcolBatch</code>: ints widened to <code>I64</code>, doubles <code>F64</code>, strings <code>Utf8</code>, dictionary ids <code>DictId</code> over entries built once per row group. Operators can already read lent rows (<code>WcolStreamItem::Lent</code>, 6ecd607)."},
+    {n: 7, ph: "scan", from: "ops", fs: "b", ff: .5, to: "egress", ts: "t", tf: .5, s: "partial state", lp: "r",
+      d: "The scan's partial aggregate, per group, goes to the egress, which encodes PWCL v5 partials and splits them by key hash, one stream per reducer."},
+    {n: 8, ph: "edge", from: "egress", fs: "r", ff: .5, to: "pool", ts: "l", tf: .78, s: "WCS1 frames", lp: "a",
+      d: "WCS1 frames (32-byte header, at most 64 KiB payload) over the graph edge's transport: <code>DoRpcWcs</code> or <code>DoFetchWcs</code> between Durable Objects, <code>InProcess</code> or <code>Colocated</code> within one."},
+    {n: 9, ph: "reduce", from: "pool", fs: "b", ff: .3, to: "red", ts: "t", tf: .3, s: "input_spare ← port", lp: "l",
+      d: "When v2 says <b>NeedInput</b>, <code>next_reducer_v2_input</code> copies a full port slot into <code>input_spare(r, port)</code> and steps with <b>Event::Input{stream, len}</b>. Each input port is one of v2's streams."},
+    {n: 10, ph: "reduce", from: "red", fs: "t", ff: .72, to: "pool", ts: "b", tf: .72, s: "Action", lp: "r",
+      d: "<b>Output</b> frames are copied into the shared output slot; <b>Write</b>, <b>Seal</b> and <b>Read</b> go to the spill adapter; <b>Discard</b> is answered at once (the host sweeps runs when the task ends)."},
+    {n: 11, ph: "reduce", from: "pool", fs: "t", ff: .31, to: "out", ts: "b", tf: .47, s: "output frames", lp: "r",
+      d: "The slot is published when the next frame does not fit or v2 stops: each publish is a round trip to the host."},
+    {n: 12, ph: "spill", from: "pool", fs: "r", ff: .2, to: "spl", ts: "l", tf: .45, s: "run ops", lp: "a",
+      d: "<code>Spill::write(run, bytes)</code> collects v2's writes in one part buffer; <code>seal</code> sends the last part; <code>read(run, offset, len)</code> adds the run's length, which only the writes know."},
+    {n: 13, ph: "spill", from: "spl", fs: "t", ff: .2, to: "drv", ts: "b", tf: .87, s: "SPILL_OP_RUN_*", lp: "l",
+      d: "<code>SPILL_OP_RUN_PUT</code> (5), <code>SPILL_OP_RUN_COMMIT</code> (6), <code>SPILL_OP_RUN_READ</code> (7). R2 multipart parts must be equal and at least 5 MiB but the last, so a full part goes only once more bytes follow."},
+    {n: 14, ph: "spill", from: "drv", fs: "r", ff: .5, to: "r2s", ts: "l", tf: .5,
+      d: "Multipart upload of each run's parts, completed on commit; range reads for merge blocks."},
+    {n: 15, ph: "spill", from: "drv", fs: "b", ff: .99, to: "spl", ts: "t", tf: .6, s: "completion", lp: "r", t: .5,
+      d: "The host reports the operation's result (<code>complete(ok)</code>); a read's bytes land in v2's merge block."},
+    {n: 16, ph: "spill", from: "spl", fs: "l", ff: .8, to: "pool", ts: "r", tf: .52, s: "Done", lp: "b",
+      d: "<code>Spill::complete</code> gives <code>Next::{Done, Continue, Failed, Host}</code>: the pool answers the waiting v2 operation with <b>Event::Done(op)</b> or <b>IoFailed(op)</b>."},
+    {n: 17, ph: "plan", from: "plan", fs: "t", ff: .5, to: "rv2", ts: "b", tf: .5, s: "hash reducer program", lp: "l",
+      d: "The planner emits <code>OP_HASH_REDUCER_V2</code> when the scans send partials and v2 can size the program; the program carries the spill partition and the producer count."},
+    {n: 18, ph: "plan", from: "rv2", fs: "l", ff: .5, to: "pool", ts: "r", tf: .85, s: "open", lp: "a",
+      d: "<code>ReducerV2::open</code> decodes the program, sizes v2 with <code>config(spec, budget_share)</code> (<code>table_size</code> → groups, key and sketch bytes), allocates it once with <code>Reducer::new</code>, and hands it to the pool as its driver."},
+  ],
+};
+
+/* ---------- 02 scanner ---------- */
+const SCAN = {
+  w: 1200, h: 1050,
+  phases: [
+    {id: "claim", label: "Claim row groups", c: C.blue},
+    {id: "read", label: "Read", c: C.amber},
+    {id: "load", label: "Load pages", c: C.teal},
+    {id: "decode", label: "Decode", c: C.green},
+    {id: "lend", label: "Lend", c: C.red},
+    {id: "util", label: "Helpers", c: C.grey},
+  ],
+  nodes: {
+    host:   {x: 20,  y: 16,  w: 1160, h: 62, k: "host", t: "host", role: "Steps the scanner, does its reads into its buffers, takes lent batches. Today: tests/sim.rs, examples/scan.rs. Planned: wcol-engine ops/parquet_scan_v2.rs."},
+    footer: {x: 20,  y: 200, w: 280, h: 126, k: "mod", t: "footer.rs", lines: 971, role: "checked metadata the scan trusts", items: ["metadata_range · read → Footer", "chunk(g, c) · column_type · rows", "Chunk{start, len, codec, …}", "Chunk::may_use · Unsupported"]},
+    lib:    {x: 350, y: 190, w: 500, h: 146, k: "entry", t: "lib.rs", lines: 1049, role: "Scanner: owns every buffer; step → run", items: ["run: take · keep · read · load · decode", "data (window × read_bytes) · header · strings", "outputs · arena · dictionaries · decompressor", "bytes_for · footer_budgets · string_share · split", "Batch::column(k) → Column::{Int64,Double,Bytes,Ids}"]},
+    sched:  {x: 920, y: 200, w: 260, h: 126, k: "mod", t: "schedule.rs", lines: 623, role: "pure read decisions", items: ["next → Next::Read{buffer,at,len}", "         | Next::Drop{buffer}", "issue · complete · release · drop_read", "Buffer::{Free, Reading, Filled}"]},
+    column: {x: 380, y: 430, w: 440, h: 126, k: "mod", t: "column.rs", lines: 914, role: "one chunk across its pages → a batch column", items: ["ChunkReader::load → Load::{Ready, Need{at}}", "ChunkReader::fill → Fill::{NeedPage, Reached}", "Output · keep_from · Dictionaries · Entries", "resolve / gather: numeric ids → values"]},
+    arena:  {x: 920, y: 430, w: 260, h: 110, k: "mod", t: "arena.rs", lines: 273, role: "one buffer: each column's current page", items: ["place(slot, len) · page · page_mut", "free · live pages move to the front", "  when the end is reached"]},
+    thrift: {x: 20,  y: 630, w: 280, h: 96, k: "ext", t: "compact-parquet-thrift", role: "crate 0.4 · allocation-free reader", items: ["page_header · scan_footer", "footer_range · ColumnChunkInfo"]},
+    page:   {x: 380, y: 630, w: 440, h: 126, k: "mod", t: "page.rs", lines: 1023, role: "header, decompression, rows into the batch", items: ["header → Header (checked vs ColumnType)", "Header::start · feed · finish", "DataPage::new · read(bytes, present, Out)", "dictionary → entries · Out::{Int64,Double,Ids,…}"]},
+    codec:  {x: 920, y: 630, w: 260, h: 110, k: "mod", t: "codec.rs", lines: 607, role: "Codec + Decompressor", items: ["Codec::{Uncompressed, Snappy, Gzip}", "start · feed · finish: pieces in,", "  a few bytes held between them"]},
+    gzip:   {x: 920, y: 810, w: 260, h: 96, k: "mod", t: "codec/gzip.rs", lines: 328, role: "gzip members · feature gzip", items: ["miniz_oxide core inflate → page", "crc32fast trailer check"]},
+    levels: {x: 330, y: 830, w: 170, h: 96, k: "mod", t: "levels.rs", lines: 348, role: "RLE / bit-packed", items: ["Hybrid: levels,", "ids, booleans"]},
+    enc:    {x: 515, y: 830, w: 170, h: 96, k: "mod", t: "encoding.rs", lines: 438, role: "PLAIN, ids, bools", items: ["plain · plain_bytes", "Ids · RleBools"]},
+    delta:  {x: 700, y: 830, w: 170, h: 96, k: "mod", t: "delta.rs", lines: 641, role: "DELTA_* encodings", items: ["DeltaInts", "DeltaLengthBytes · DeltaBytes"]},
+    bytes:  {x: 20,  y: 980, w: 1160, h: 52, k: "util", t: "bytes.rs", lines: 202, role: "take · le · append · uleb128 · unzigzag · unpack8: bounds-checked reads every decoder shares (levels, encoding, delta, codec, gzip)"},
+  },
+  edges: [
+    {n: 1, ph: "claim", from: "lib", fs: "t", ff: .10, to: "host", ts: "b", tf: .3276, s: "NeedRowGroups{room}", lp: "r", by: 94,
+      d: "<b>Action::NeedRowGroups{room}</b> once every chunk queued has been read and <code>queued_row_groups</code> has room. Asked before decoding, so reads go on while it decodes."},
+    {n: 2, ph: "claim", from: "host", fs: "b", ff: .3966, to: "lib", ts: "t", tf: .26, s: "RowGroups(&[g])", lp: "r", by: 110,
+      d: "<b>Event::RowGroups(&amp;[usize])</b>, at least one and at most <code>room</code>, or <b>NoMoreRowGroups</b>. <code>admit</code> queues each row group's planned chunks as <code>schedule::Chunk</code>s; an empty row group's chunks are empty, so none of its bytes are read."},
+    {n: 3, ph: "claim", from: "footer", fs: "r", ff: .4, to: "lib", ts: "l", tf: .4, s: "Footer", lp: "a",
+      d: "The <code>Footer</code> gives each chunk's range, codec and encodings, the column types, and each row group's rows. <code>begin</code> builds one <code>ChunkReader</code> per planned column and <code>split</code>s the string budget by <code>string_share</code>. <code>bytes_for</code> and <code>footer_budgets</code> size the scanner from the footer alone."},
+    {n: 4, ph: "read", from: "lib", fs: "r", ff: .3, to: "sched", ts: "l", tf: .3, s: "next(…)", lp: "a",
+      d: "<code>read()</code> calls <code>release</code> (free each filled buffer holding no byte a column has yet to take), then <code>next(buffers, chunks, queue, taken, Limits{read_bytes, gap_bytes, ahead})</code>."},
+    {n: 5, ph: "read", from: "sched", fs: "l", ff: .72, to: "lib", ts: "r", tf: .72, s: "Next", lp: "b",
+      d: "<b>Next::Read{buffer, at, len}</b>: <code>issue</code> marks the buffer <code>Reading</code>. <b>Next::Drop{buffer}</b>: <code>drop_read</code> gives up the latest read's buffer, moving back the cursor of each chunk whose last read bytes it held, so the bytes are read again later. Drops are counted."},
+    {n: 6, ph: "read", from: "lib", fs: "t", ff: .42, to: "host", ts: "b", tf: .4655, s: "Action::Read{op,offset,len}", lp: "r", by: 126,
+      d: "<b>Action::Read{op, offset, len}</b>. It lends nothing: the host may fill the buffer at any time before it says <code>Done(op)</code>."},
+    {n: 7, ph: "read", from: "host", fs: "b", ff: .5345, to: "lib", ts: "t", tf: .58, s: "bytes → read_buffer · Done", lp: "r", by: 142,
+      d: "The host writes into <code>Scanner::read_buffer(op)</code>, a slice of <code>data</code>, then steps with <b>Event::Done(op)</b>; <code>schedule::complete</code> marks the buffer <code>Filled</code>. <b>Failed(op)</b> fails the scan."},
+    {n: 8, ph: "load", from: "lib", fs: "b", ff: .40, to: "column", ts: "t", tf: .386, s: "load(slice, at, cx)", lp: "l", by: 356,
+      d: "<code>load()</code> takes the queue's head column and the filled buffer holding its next bytes: <code>ChunkReader::load(input, at, Context{arena, dictionaries, decompressor, header})</code> → <b>Load::Ready</b> or <b>Load::Need{at}</b>."},
+    {n: 9, ph: "load", from: "column", fs: "b", ff: .30, to: "page", ts: "t", tf: .30, s: "header bytes", lp: "l", by: 572,
+      d: "The page header's bytes are gathered into <code>header</code> (they may span reads) and parsed by <code>page::header</code> with compact-parquet-thrift, then checked against the column's <code>ColumnType</code>."},
+    {n: 10, ph: "load", from: "column", fs: "r", ff: .45, to: "arena", ts: "l", tf: .45, s: "place(slot)", lp: "a",
+      d: "<code>arena.place(slot, room)</code> reserves the page's uncompressed size in the column's slot. Columns ask by slot, never by offset, so pages can move."},
+    {n: 11, ph: "load", from: "page", fs: "r", ff: .35, to: "codec", ts: "l", tf: .35, s: "stored pieces", lp: "a",
+      d: "<code>Header::start</code>, then <code>feed(piece, fed, page, decompressor)</code> for each piece of stored bytes as reads bring them, then <code>finish</code>."},
+    {n: 12, ph: "load", from: "codec", fs: "b", ff: .5, to: "gzip", ts: "t", tf: .5, s: "gzip member", lp: "r",
+      d: "With the <code>gzip</code> feature: the member's header and trailer are read here, its DEFLATE stream inflated straight into the page, and the CRC-32 checked."},
+    {n: 13, ph: "load", from: "codec", fs: "t", ff: .5, to: "arena", ts: "b", tf: .5, s: "page bytes → slot", lp: "r",
+      d: "Decompression writes into the column's page in the arena (<code>page_mut(slot)</code>). Uncompressed pages are copied in; Snappy and gzip decode straight into the slot."},
+    {n: 14, ph: "load", from: "page", fs: "t", ff: .72, to: "column", ts: "b", tf: .72, s: "dictionary → add", lp: "r", by: 614,
+      d: "A dictionary page goes to <code>Dictionaries::add</code>, which decodes it with <code>page::dictionary</code> into the dictionary buffer; the arena slot is freed. Dictionaries are cleared when the row group ends."},
+    {n: 15, ph: "decode", from: "lib", fs: "b", ff: .56, to: "column", ts: "t", tf: .568, s: "fill(rows, out, cx)", lp: "r", by: 383,
+      d: "The batch rule: byte-array columns first, each to at most the rows the one before reached, then the others to exactly the batch's rows. <b>Fill::NeedPage</b> queues the column for its next page."},
+    {n: 16, ph: "decode", from: "column", fs: "b", ff: .50, to: "page", ts: "t", tf: .50, s: "DataPage::read", lp: "r", by: 593,
+      d: "<code>DataPage::new(page, data, entries)</code> once per page; <code>read(bytes, present, Out)</code> per fill, writing values, ids or byte arrays into the column's <code>Output</code> and its region of <code>strings</code>."},
+    {n: 17, ph: "decode", from: "page", fs: "b", ff: .15, to: "levels", ts: "t", tf: .5, s: "def levels", lp: "l",
+      d: "Definition levels through <code>Hybrid</code> become <code>present</code> (1 or 0 per row); values are decoded densely and spread out to the present rows."},
+    {n: 18, ph: "decode", from: "page", fs: "b", ff: .5, to: "enc", ts: "t", tf: .5, s: "values", lp: "r",
+      d: "PLAIN (<code>plain</code>, <code>plain_bytes</code>, <code>plain_bools</code>), dictionary ids (<code>Ids</code>) and RLE booleans (<code>RleBools</code>)."},
+    {n: 19, ph: "decode", from: "page", fs: "b", ff: .85, to: "delta", ts: "t", tf: .5, s: "DELTA_*", lp: "r",
+      d: "DELTA_BINARY_PACKED (<code>DeltaInts</code>), DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY."},
+    {n: 20, ph: "decode", from: "column", fs: "t", ff: .75, to: "lib", ts: "b", tf: .72, s: "Output", lp: "r", by: 410,
+      d: "The column's <code>Output</code>: values or ids, <code>present</code>, and byte arrays in its string region. Numeric dictionary ids are resolved to values by <code>resolve</code> / <code>gather</code> (integration decision 2 changes this to give them as ids)."},
+    {n: 21, ph: "lend", from: "lib", fs: "t", ff: .74, to: "host", ts: "b", tf: .6034, s: "Action::Batch(Batch)", lp: "r", by: 158,
+      d: "<b>Action::Batch(Batch)</b>: <code>Batch::column(k)</code> → <code>Column::{Int64{values, present}, Double, Bytes, Ids}</code>, slices of the outputs, lent until the next step."},
+    {n: 22, ph: "lend", from: "host", fs: "b", ff: .6724, to: "lib", ts: "t", tf: .90, s: "next step → keep", lp: "r", by: 174,
+      d: "The next <code>step</code> calls <code>keep(rows)</code>: <code>Output::keep_from</code> moves rows decoded past the batch to the front. When the row group is done, its chunks and dictionaries are dropped and <code>begin</code> starts the next."},
+    {ph: "util", util: 1, from: "footer", fs: "b", ff: .5, to: "thrift", ts: "t", tf: .5, d: "footer.rs reads the footer with <code>scan_footer</code> / <code>footer_range</code>."},
+    {ph: "util", util: 1, from: "page", fs: "l", ff: .3, to: "thrift", ts: "r", tf: .5, d: "page.rs parses page headers with <code>page_header</code>."},
+    {ph: "util", util: 1, from: "enc", fs: "l", ff: .7, to: "levels", ts: "r", tf: .7, d: "<code>Ids</code> and <code>RleBools</code> are built on <code>levels::Hybrid</code>."},
+    {ph: "util", util: 1, from: "levels", fs: "b", ff: .5, to: "bytes", ts: "t", tf: .3405, d: "bounds-checked reads, ULEB128, bit unpacking."},
+    {ph: "util", util: 1, from: "enc", fs: "b", ff: .5, to: "bytes", ts: "t", tf: .5, d: "bounds-checked reads."},
+    {ph: "util", util: 1, from: "delta", fs: "b", ff: .5, to: "bytes", ts: "t", tf: .6595, d: "ULEB128, zigzag, bit unpacking."},
+    {ph: "util", util: 1, from: "gzip", fs: "b", ff: .5, to: "bytes", ts: "t", tf: .8966, d: "little-endian trailer fields."},
+  ],
+};
+
+/* ---------- 03 reducer ---------- */
+const RED = {
+  w: 1200, h: 950,
+  phases: [
+    {id: "receive", label: "Receive", c: C.teal},
+    {id: "spill", label: "Spill", c: C.amber},
+    {id: "merge", label: "Merge", c: C.blue},
+    {id: "output", label: "Output", c: C.red},
+  ],
+  nodes: {
+    host:   {x: 20,  y: 16,  w: 1160, h: 62, k: "host", t: "host", role: "wcol-engine exec/stream_pool.rs (step_reducer_v2_ports) with exec/reducer_v2/spill.rs; tests/sim.rs and examples/common/host.rs."},
+    stream: {x: 20,  y: 200, w: 250, h: 130, k: "mod", t: "stream.rs", lines: 467, role: "WCS1 framing, one per input", items: ["spare · commit · end · absent", "inspect → FrameReady | NeedBytes", "        | Ended | Invalid", "payload · consume · write_header"]},
+    lib:    {x: 340, y: 190, w: 480, h: 160, k: "entry", t: "lib.rs", lines: 1074, role: "Reducer: owns all state; step → apply · drive · action", items: ["input_spare · bytes_for · new (all allocation)", "receive · take_frame · decode_slice · apply_slice", "release_frame · finish · close · encode_output", "Phase · pending: Option<(Op, Io)>", "ws: keys · rows · spill · merge · frame · held · top"]},
+    pwcl:   {x: 20,  y: 430, w: 270, h: 150, k: "mod", t: "pwcl.rs", lines: 3092, role: "PWCL v5 ⇄ canonical keys + rows", items: ["open → Header{rows, passed_rows}", "decode_rows(slice) → keys · rows", "encode · null_key · frame_rows", "Schema · Keys::{Groups, Pairs}"]},
+    table:  {x: 370, y: 420, w: 280, h: 120, k: "mod", t: "table.rs", lines: 637, role: "resident groups + hash index", items: ["upsert(Batch) → Consumed::", "  {All, Full(n)}", "clear · retain · GroupTable"]},
+    spill:  {x: 700, y: 430, w: 240, h: 170, k: "mod", t: "spill.rs", lines: 788, role: "spilling and merging, as phases", items: ["start_spill · spill · sealed", "start_pass · order_pass", "merge · push_input · put", "flush · discard · end_pass", "output_table · sort_groups"]},
+    run:    {x: 1030,y: 400, w: 150, h: 120, k: "mod", t: "run.rs", lines: 482, role: "records, block reads", items: ["put · parts · get_row", "next → Next", "refill · after_read"]},
+    heap:   {x: 1030,y: 540, w: 150, h: 74, k: "mod", t: "heap.rs", lines: 62, role: "binary min-heap", items: ["sift_up · sift_down"]},
+    fold:   {x: 1030,y: 630, w: 150, h: 74, k: "mod", t: "fold.rs", lines: 119, role: "COUNT(DISTINCT) pairs", items: ["contribute"]},
+    rank:   {x: 1030,y: 724, w: 150, h: 104, k: "mod", t: "rank.rs", lines: 220, role: "top-k by count", items: ["observe · cut · admit", "cut_table"]},
+    key:    {x: 20,  y: 680, w: 180, h: 100, k: "mod", t: "key.rs", lines: 196, role: "canonical key bytes", items: ["Layout · mask", "put_mask · cmp"]},
+    sketch: {x: 260, y: 670, w: 220, h: 120, k: "mod", t: "sketch.rs", lines: 608, role: "HLL, sparse or dense", items: ["Arena · merge · copy", "Full · len · framed_len"]},
+    agg:    {x: 520, y: 670, w: 220, h: 120, k: "mod", t: "agg.rs", lines: 705, role: "partial state as u64 words", items: ["merge_row · read · write", "row_sketches · copy_sketches", "locate_sketches"]},
+    bytes:  {x: 20,  y: 870, w: 1160, h: 52, k: "util", t: "bytes.rs", lines: 44, role: "le_u32 · le_u64 · be_u32 · be_u64, used by stream, pwcl, key, table, run and sketch. testutil.rs (96 lines) is test-only."},
+  },
+  edges: [
+    {n: 1, ph: "receive", from: "lib", fs: "t", ff: .08, to: "host", ts: "b", tf: .3086, s: "Action::NeedInput", lp: "r", by: 94,
+      d: "<b>Action::NeedInput</b> once every open stream is waiting for bytes. <code>receive</code> looks at streams round-robin from <code>next_stream</code>, so every stream gets a turn."},
+    {n: 2, ph: "receive", from: "host", fs: "b", ff: .1164, to: "stream", ts: "t", tf: .54, s: "bytes → input_spare · Input", lp: "r", t: .5,
+      d: "The host copies a port's bytes into <code>input_spare(r, stream)</code> (<code>stream::spare</code>), then steps with <b>Event::Input{stream, len}</b> → <code>stream::commit</code>. <b>InputEnded</b> → <code>end</code>; <b>InputAbsent</b> (a producer that never opened) → <code>absent</code>."},
+    {n: 3, ph: "receive", from: "stream", fs: "r", ff: .3, to: "lib", ts: "l", tf: .28, s: "FrameReady", lp: "a",
+      d: "<code>inspect</code> → <b>StreamStatus::FrameReady(Frame)</b>. A frame stays in its stream, borrowed through <code>payload(frame)</code>, until every row of it has been applied: the stream's read cursor is its only progress."},
+    {n: 4, ph: "receive", from: "lib", fs: "l", ff: .9, to: "pwcl", ts: "t", tf: .9, s: "open · decode_rows", lp: "l", by: 400,
+      d: "<code>take_frame</code>: <code>pwcl::open(payload)</code> → <code>Header{rows, passed_rows}</code>. <code>decode_slice</code>: <code>decode_rows(payload, schema, cursor, next..next+n)</code> into <code>ws.key_offsets</code>, <code>ws.keys</code>, <code>ws.rows</code>, <code>frame_rows</code> rows at a time."},
+    {n: 5, ph: "receive", from: "pwcl", fs: "b", ff: .3, to: "key", ts: "t", tf: .45, s: "canonical key", lp: "r",
+      d: "Each key becomes one byte string: a big-endian NULL mask, each integer or canonical float as 8 big-endian bytes, then each string as a big-endian <code>u32</code> length and its bytes. Two keys are the same group exactly when their bytes are equal; spill runs are ordered by these bytes."},
+    {n: 6, ph: "receive", from: "pwcl", fs: "r", ff: .86, to: "agg", ts: "t", tf: .15, s: "agg::write(State)", lp: "a", t: .55,
+      d: "Each aggregate's state is written into its words of the row: count first (zero means empty), then sums, min/max, or a sketch slot."},
+    {n: 7, ph: "receive", from: "pwcl", fs: "b", ff: .75, to: "sketch", ts: "t", tf: .3, s: "sketch slot", lp: "r",
+      d: "approx_count_distinct sketches are checked in place and stay in the frame's payload: the row holds a <code>Slot</code> word pointing at them."},
+    {n: 8, ph: "receive", from: "lib", fs: "b", ff: .36, to: "table", ts: "t", tf: .5, s: "upsert(Batch)", lp: "r", t: .45,
+      d: "<code>apply_slice</code>: <code>upsert(table, aggs, Batch{key_offsets, keys, rows, sketches: payload})</code> → <b>Consumed::All</b>, or <b>Full(n)</b> when a new group, its key or its sketches do not fit."},
+    {n: 9, ph: "receive", from: "table", fs: "b", ff: .7, to: "agg", ts: "t", tf: .45, s: "merge_row", lp: "r", t: .45,
+      d: "A key already resident merges with <code>agg::merge_row</code>; a new key is copied into the key arena and its row into the row array."},
+    {n: 10, ph: "receive", from: "agg", fs: "l", ff: .5, to: "sketch", ts: "r", tf: .5, s: "merge", lp: "a",
+      d: "<code>apply_sketch</code> → <code>sketch::merge</code> / <code>copy</code> into the table's <code>Arena</code>; <code>Full</code> when it has no room, which starts a spill."},
+    {n: 11, ph: "receive", from: "lib", fs: "l", ff: .55, to: "stream", ts: "r", tf: .7, s: "consume", lp: "b",
+      d: "<code>release_frame</code>: every row applied, so <code>stream::consume(frame)</code> lets the stream move on; the frame's <code>passed_rows</code> are added to the total sent with the first output."},
+    {n: 12, ph: "spill", from: "lib", fs: "b", ff: .9, to: "spill", ts: "t", tf: .29, s: "Full → start_spill", lp: "r", t: .45,
+      d: "<b>Full(n)</b> → <code>start_spill(Then::Receive)</code>. When every stream has ended, <code>finish</code> calls <code>output_table</code> (nothing spilled), <code>start_pass(Then::Finish)</code> (table empty) or <code>start_spill(Then::Finish)</code>. At <code>max_runs</code> a spill first merges runs to make room."},
+    {n: 13, ph: "spill", from: "spill", fs: "l", ff: .3, to: "table", ts: "r", tf: .5, s: "sort", lp: "a",
+      d: "<code>sort_groups</code> orders the resident groups by <code>key::cmp</code> into <code>ws.order</code>; <code>agg::row_sketches</code> finds each group's sketches. The table is <code>clear</code>ed only once the run is sealed."},
+    {n: 14, ph: "spill", from: "spill", fs: "r", ff: .08, to: "run", ts: "l", tf: .3, s: "put", lp: "a",
+      d: "<code>run::put(key, row, sketches)</code> appends a record (key length, key, row words, sketches, check) to <code>ws.spill</code>, as many whole records as fit."},
+    {n: 15, ph: "spill", from: "lib", fs: "t", ff: .25, to: "host", ts: "b", tf: .3793, s: "Action::Write · Seal", lp: "r", by: 110,
+      d: "<b>Action::Write{op, run, bytes: ws.spill[..len]}</b> per buffer, then <b>Seal{op, run}</b>: durable and readable. The resident groups are released only once the seal completes."},
+    {n: 16, ph: "spill", from: "host", fs: "b", ff: .45, to: "lib", ts: "t", tf: .42, s: "Done(op) · IoFailed(op)", lp: "r", by: 126,
+      d: "<b>Event::Done(op)</b> completes the pending operation in the phase that issued it; a stale or duplicate completion is ignored. <b>IoFailed(op)</b> fails the reducer."},
+    {n: 17, ph: "merge", from: "spill", fs: "r", ff: .28, to: "run", ts: "l", tf: .72, s: "refill · next", lp: "b",
+      d: "<code>order_pass</code> picks up to <code>fan_in</code> runs of like size. <code>read_block</code> → <code>run::refill(block, cursor)</code> keeps a cut-off record's bytes and asks for the rest; <code>run::next</code> → <code>Next</code> finds whole records; <code>parts</code> / <code>get_row</code> split one."},
+    {n: 18, ph: "merge", from: "lib", fs: "t", ff: .59, to: "host", ts: "b", tf: .5200, s: "Action::Read{buf} · Discard", lp: "r", by: 142,
+      d: "<b>Action::Read{op, run, offset, buf}</b> lends that input's block of <code>ws.merge</code>. After a pass, <b>Discard{op, run}</b> for each merged run."},
+    {n: 19, ph: "merge", from: "host", fs: "b", ff: .5903, to: "lib", ts: "t", tf: .76, s: "buf filled · Done", lp: "r", by: 158,
+      d: "<b>Done(op)</b> → <code>run::after_read</code> advances that input's cursor → <code>spill::push_input</code> puts its next record in the heap."},
+    {n: 20, ph: "merge", from: "spill", fs: "r", ff: .6, to: "heap", ts: "l", tf: .5, s: "sift", lp: "b",
+      d: "A min-heap of inputs on <code>ws.heap</code>, ordered by <code>key::cmp</code>, then by input, so ties go to the oldest run and the merge is deterministic."},
+    {n: 21, ph: "merge", from: "spill", fs: "b", ff: .15, to: "agg", ts: "t", tf: .85, s: "held Group", lp: "r",
+      d: "The held <code>Group</code> takes each record with an equal key: <code>locate_sketches</code>, then <code>merge_row</code>; <code>copy_sketches</code> into its spare arena and swap when its sketches are full."},
+    {n: 22, ph: "merge", from: "spill", fs: "r", ff: .84, to: "fold", ts: "l", tf: .5, s: "contribute", lp: "b",
+      d: "Final pass only: each complete (group, value) pair folds into its group, adding 1 to each COUNT(DISTINCT) when its value is present and it counted a row."},
+    {n: 23, ph: "merge", from: "spill", fs: "b", ff: .9, to: "rank", ts: "l", tf: .45, s: "observe · cut · admit", lp: "l", t: .62,
+      d: "Ranked output: pass A <code>observe</code>s every group's count into <code>ws.top</code>; <code>cut</code> gives the threshold; pass B <code>admit</code>s groups. With nothing spilled, <code>cut_table</code> prunes the table with <code>table::retain</code>."},
+    {n: 24, ph: "output", from: "lib", fs: "b", ff: .03, to: "pwcl", ts: "r", tf: .2, s: "encode", lp: "r", t: .5,
+      d: "<code>encode_output(n)</code> → <code>pwcl::encode(ws.frame, ws.cells, output schema, label, passed_rows, batch)</code>. Only the first output frame carries <code>passed_rows</code>."},
+    {n: 25, ph: "output", from: "pwcl", fs: "t", ff: .25, to: "stream", ts: "b", tf: .27, s: "write_header", lp: "r", by: 352,
+      d: "<code>stream::write_header(Partial, len)</code> for each output frame; <code>close</code> writes the <code>End</code> frame, after an empty partial if nothing was sent."},
+    {n: 26, ph: "output", from: "lib", fs: "t", ff: .93, to: "host", ts: "b", tf: .6607, s: "Action::Output{bytes}", lp: "r", by: 174,
+      d: "<b>Action::Output{op, bytes: ws.frame[..len]}</b>, whole WCS1 frames. After the End frame's <code>Done</code>, <b>Finished</b>."},
+  ],
+};
+
+/* ---------- 04 phases ---------- */
+const PH = {
+  w: 1200, h: 480,
+  phases: [],
+  nodes: {
+    recv:  {x: 40,  y: 150, w: 170, h: 60, k: "state", t: "Receiving", role: "lib.rs receive"},
+    spl:   {x: 290, y: 40,  w: 170, h: 60, k: "state", t: "Spilling", role: "spill::spill"},
+    seal:  {x: 560, y: 150, w: 170, h: 60, k: "state", t: "Sealing", role: "issue Io::Seal"},
+    merge: {x: 290, y: 260, w: 170, h: 60, k: "state", t: "Merging", role: "spill::merge"},
+    disc:  {x: 800, y: 260, w: 170, h: 60, k: "state", t: "Discarding", role: "spill::discard"},
+    close: {x: 1030,y: 260, w: 140, h: 60, k: "state", t: "Closing", role: "lib.rs close"},
+    fin:   {x: 1030,y: 370, w: 140, h: 60, k: "end", t: "Finished", role: "Action::Finished"},
+    fail:  {x: 1030,y: 40,  w: 140, h: 60, k: "fail", t: "Failed(Error)", role: "from any phase"},
+  },
+  edges: [
+    {n: "a", from: "recv", fs: "t", ff: .5, to: "spl", ts: "l", tf: .5, s: "table full · or ended", lp: "l", c: C.amber,
+      d: "<code>apply_slice</code> got <b>Full</b>: <code>start_spill(Receive)</code>. Or every stream ended with runs and a non-empty table: <code>start_spill(Finish)</code>."},
+    {n: "b", from: "spl", fs: "r", ff: .75, to: "seal", ts: "t", tf: .3, s: "every group written", lp: "r", c: C.amber,
+      d: "<code>spill</code> issues <code>Io::Write</code> per buffer of records; when <code>written == table.len()</code>, <code>Sealing{after: Spill(then)}</code>."},
+    {n: "c", from: "seal", fs: "l", ff: .5, to: "recv", ts: "r", tf: .5, s: "Spill(Receive): table cleared", lp: "a", c: C.teal,
+      d: "<code>sealed</code>: the run joins <code>runs</code>, the table is <code>clear</code>ed, and receiving resumes on the same frame."},
+    {n: "d", from: "recv", fs: "b", ff: .5, to: "merge", ts: "l", tf: .5, s: "ended · or run limit", lp: "b", c: C.blue,
+      d: "Every stream ended: <code>output_table</code> (nothing spilled; a pass over the table) or <code>start_pass(Finish)</code> (table empty). Or a spill at <code>max_runs</code>: <code>start_pass</code> first, to make room."},
+    {n: "e", from: "seal", fs: "b", ff: .2, to: "merge", ts: "r", tf: .3, s: "Spill(Finish)", lp: "a", c: C.blue,
+      d: "The last spill is sealed: <code>start_pass(Finish)</code>."},
+    {n: "f", from: "merge", fs: "r", ff: .7, to: "seal", ts: "b", tf: .5, s: "pass into a run ends", lp: "r", c: C.amber,
+      d: "<code>end_pass</code> with <code>Sink::Run</code>: <code>Sealing{after: Pass{inputs, then}}</code>. A rank's pass A ends by starting pass B over the same groups, still <code>Merging</code>."},
+    {n: "g", from: "seal", fs: "r", ff: .5, to: "disc", ts: "t", tf: .3, s: "Pass", lp: "r", c: C.amber,
+      d: "<code>AfterSeal::Pass</code>: discard the pass's <code>inputs</code> runs, at the front."},
+    {n: "h", from: "merge", fs: "b", ff: .7, to: "disc", ts: "b", tf: .3, s: "output pass ends", lp: "a", k: .15, c: C.red,
+      d: "<code>end_pass</code> with <code>Stage::Frames</code>: <code>Discarding{left: inputs, then: Finish}</code>."},
+    {n: "i", from: "disc", fs: "b", ff: .7, to: "merge", ts: "b", tf: .3, s: "Finish, runs left", lp: "b", k: .25, c: C.blue,
+      d: "<code>discard</code> with nothing left to discard, runs remaining and the table empty: <code>start_pass(Finish)</code>."},
+    {n: "j", from: "disc", fs: "t", ff: .7, to: "spl", ts: "r", tf: .25, s: "table not empty", lp: "r", t: .3, c: C.amber,
+      d: "A pass made room: <code>start_spill(then)</code> spills the table it was making room for."},
+    {n: "k", from: "disc", fs: "r", ff: .5, to: "close", ts: "l", tf: .5, s: "no runs", lp: "a", c: C.red,
+      d: "Every run discarded: <code>Closing</code>."},
+    {n: "l", from: "close", fs: "b", ff: .5, to: "fin", ts: "t", tf: .5, s: "End sent", lp: "r", c: C.red,
+      d: "<code>close</code> writes the End frame (after an empty partial if no frame was sent); its <code>Done</code> → <code>Finished</code>."},
+  ],
+};
+
+/* ---------- renderer ---------- */
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function anchor(n, side, f) {
+  switch (side) {
+    case "t": return {x: n.x + n.w * f, y: n.y, dx: 0, dy: -1};
+    case "b": return {x: n.x + n.w * f, y: n.y + n.h, dx: 0, dy: 1};
+    case "l": return {x: n.x, y: n.y + n.h * f, dx: -1, dy: 0};
+    default:  return {x: n.x + n.w, y: n.y + n.h * f, dx: 1, dy: 0};
+  }
+}
+function geometry(e, nodes) {
+  const a = anchor(nodes[e.from], e.fs, e.ff), b = anchor(nodes[e.to], e.ts, e.tf);
+  const d = Math.max(16, Math.hypot(b.x - a.x, b.y - a.y) * (e.k || 0.4));
+  return {a, b, c1: {x: a.x + a.dx * d, y: a.y + a.dy * d}, c2: {x: b.x + b.dx * d, y: b.y + b.dy * d}};
+}
+function point(g, t) {
+  const u = 1 - t;
+  return {
+    x: u*u*u*g.a.x + 3*u*u*t*g.c1.x + 3*u*t*t*g.c2.x + t*t*t*g.b.x,
+    y: u*u*u*g.a.y + 3*u*u*t*g.c1.y + 3*u*t*t*g.c2.y + t*t*t*g.b.y,
+  };
+}
+
+// The t at which a curve that only rises or only falls reaches height y.
+function tAtY(g, y) {
+  let lo = 0, hi = 1;
+  const up = g.b.y < g.a.y;
+  for (let i = 0; i < 30; i++) {
+    const mid = (lo + hi) / 2;
+    if ((point(g, mid).y > y) === up) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+function draw(id, spec) {
+  const svg = document.getElementById(id);
+  svg.setAttribute("viewBox", `0 0 ${spec.w} ${spec.h}`);
+  const color = e => e.c || (spec.phases.find(p => p.id === e.ph) || {c: C.grey}).c;
+  const defs = el("defs", {}, svg);
+  const markers = new Map();
+  const marker = c => {
+    if (!markers.has(c)) {
+      const mid = `${id}-m${markers.size}`;
+      const m = el("marker", {id: mid, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse"}, defs);
+      el("path", {d: "M0,0 L10,5 L0,10 z", fill: c}, m);
+      markers.set(c, mid);
+    }
+    return markers.get(c);
+  };
+
+  (spec.lanes || []).forEach(l => {
+    el("rect", {class: "lane", x: 6, y: l.y, width: spec.w - 12, height: l.h, rx: 8}, svg);
+    const cy = l.y + l.h / 2;
+    el("text", {class: "lane-t", x: 19, y: cy, "text-anchor": "middle", transform: `rotate(-90 19 ${cy})`}, svg, l.t);
+  });
+  if (spec.divider) {
+    const v = spec.divider;
+    el("line", {class: "divider", x1: v.x, x2: v.x, y1: v.y1 + 24, y2: v.y2}, svg);
+    el("text", {class: "lane-t", x: v.x - 12, y: v.y1 + 34, "text-anchor": "end"}, svg, v.a);
+    el("text", {class: "lane-t", x: v.x + 12, y: v.y1 + 34}, svg, v.b);
+  }
+
+  const gEdges = el("g", {}, svg), gNodes = el("g", {}, svg), gLabels = el("g", {}, svg), gBadges = el("g", {}, svg);
+  const edges = spec.edges.map((e, i) => {
+    const g = geometry(e, spec.nodes), c = color(e);
+    const cls = "edge" + (e.util ? " util" : "") + (e.planned ? " planned" : "");
+    const eg = el("g", {class: cls}, gEdges);
+    el("path", {d: `M${g.a.x},${g.a.y} C${g.c1.x},${g.c1.y} ${g.c2.x},${g.c2.y} ${g.b.x},${g.b.y}`, stroke: c, "marker-end": `url(#${marker(c)})`}, eg);
+    const rec = {e, i, g: eg, c};
+    if (e.n != null) {
+      const p = point(g, e.by != null ? tAtY(g, e.by) : e.t ?? 0.5);
+      if (e.s) {
+        const off = {r: [15, 4, "start"], l: [-15, 4, "end"], a: [0, -15, "middle"], b: [0, 24, "middle"]}[e.lp || "r"];
+        rec.label = el("text", {class: "elabel", x: p.x + off[0], y: p.y + off[1], "text-anchor": off[2], fill: c}, gLabels, e.s);
+      }
+      rec.badge = el("g", {class: "badge", transform: `translate(${p.x},${p.y})`, tabindex: 0}, gBadges);
+      el("circle", {r: 10, fill: c}, rec.badge);
+      el("text", {}, rec.badge, String(e.n));
+    }
+    return rec;
+  });
+
+  const nodes = {};
+  for (const [nid, n] of Object.entries(spec.nodes)) {
+    const g = el("g", {class: `node k-${n.k}`, tabindex: 0}, gNodes);
+    el("rect", {x: n.x, y: n.y, width: n.w, height: n.h, rx: 7}, g);
+    const wide = n.h <= 62;
+    el("text", {class: "n-title", x: n.x + 12, y: n.y + 21}, g, n.t);
+    if (n.lines) el("text", {class: "n-lines", x: n.x + n.w - 10, y: n.y + 20, "text-anchor": "end"}, g, `${n.lines} lines`);
+    if (n.role) {
+      if (wide && n.w > 600) el("text", {class: "n-role", x: n.x + 12 + (n.t.length * 8.2) + 12, y: n.y + 21}, g, n.role);
+      else el("text", {class: "n-role", x: n.x + 12, y: n.y + 39}, g, n.role);
+    }
+    (n.items || []).forEach((s, j) => el("text", {class: "n-item", x: n.x + 12, y: n.y + 58 + j * 15, "xml:space": "preserve"}, g, s));
+    nodes[nid] = {g, n};
+  }
+
+  const detail = document.getElementById(`${id}-detail`);
+  const flow = document.getElementById(`${id}-flow`);
+  const chips = document.querySelector(`.chips[data-for="${id}"]`);
+  const name = nid => spec.nodes[nid].t;
+  const idle = spec.phases.length
+    ? '<span class="hint">Hover a file or a number. Pick a phase above to show only its hand-offs.</span>'
+    : '<span class="hint">Hover a phase or a transition.</span>';
+  let phase = null;
+
+  function paint(sel) {
+    // sel: {edges:Set<i>, nodes:Set<nid>} or null
+    svg.classList.toggle("focus", !!sel);
+    edges.forEach(r => {
+      const on = !sel || sel.edges.has(r.i);
+      r.g.classList.toggle("dim", !on);
+      r.g.classList.toggle("hot", !!sel && on);
+      r.badge && r.badge.classList.toggle("dim", !on);
+      r.label && r.label.classList.toggle("dim", !on);
+    });
+    for (const [nid, x] of Object.entries(nodes)) x.g.classList.toggle("dim", !!sel && !sel.nodes.has(nid));
+  }
+  function phaseSel(p) {
+    const s = {edges: new Set(), nodes: new Set()};
+    edges.forEach(r => { if (r.e.ph === p) { s.edges.add(r.i); s.nodes.add(r.e.from); s.nodes.add(r.e.to); } });
+    return s;
+  }
+  function restore() {
+    paint(phase ? phaseSel(phase) : null);
+    detail.innerHTML = phase ? phaseText(phase) : idle;
+    flow && flow.querySelectorAll("li").forEach(li => li.classList.remove("on"));
+  }
+  function phaseText(p) {
+    const ph = spec.phases.find(x => x.id === p);
+    const ns = edges.filter(r => r.e.ph === p && r.e.n != null).map(r => r.e.n);
+    return `<span class="k" style="color:${ph.c}">PHASE</span><strong>${ph.label}</strong>${ns.length ? ` · steps ${ns[0]}–${ns[ns.length - 1]}` : ""}. Hover a number for the detail.`;
+  }
+  function focusEdge(r) {
+    paint({edges: new Set([r.i]), nodes: new Set([r.e.from, r.e.to])});
+    const tag = r.e.n != null ? `<span class="k" style="color:${r.c}">${r.e.n}</span>` : `<span class="k">USES</span>`;
+    detail.innerHTML = `${tag}<strong>${name(r.e.from)} → ${name(r.e.to)}</strong>${r.e.s ? ` · <code>${esc(r.e.s)}</code>` : ""}<br>${r.e.d || ""}`;
+    flow && flow.querySelectorAll("li").forEach(li => li.classList.toggle("on", li.dataset.i === String(r.i)));
+  }
+  function focusNode(nid) {
+    const s = {edges: new Set(), nodes: new Set([nid])};
+    const ins = [], outs = [];
+    edges.forEach(r => {
+      if (r.e.from === nid || r.e.to === nid) {
+        s.edges.add(r.i); s.nodes.add(r.e.from); s.nodes.add(r.e.to);
+        if (r.e.n != null) (r.e.from === nid ? outs : ins).push(r.e.n);
+      }
+    });
+    paint(s);
+    const n = spec.nodes[nid];
+    const io = [ins.length ? `in: ${ins.join(", ")}` : "", outs.length ? `out: ${outs.join(", ")}` : ""].filter(Boolean).join(" · ");
+    detail.innerHTML = `<span class="k">${n.lines ? n.lines + " LINES" : n.k.toUpperCase()}</span><strong>${esc(n.t)}</strong>${n.role ? ` · ${esc(n.role)}` : ""}${io ? `<br><span class="hint">Hand-offs ${io}</span>` : ""}`;
+  }
+  edges.forEach(r => {
+    [r.badge, r.label, r.g].filter(Boolean).forEach(x => {
+      x.addEventListener("mouseenter", () => focusEdge(r));
+      x.addEventListener("mouseleave", restore);
+    });
+    r.badge && r.badge.addEventListener("focus", () => focusEdge(r));
+    r.badge && r.badge.addEventListener("blur", restore);
+  });
+  for (const [nid, x] of Object.entries(nodes)) {
+    x.g.addEventListener("mouseenter", () => focusNode(nid));
+    x.g.addEventListener("mouseleave", restore);
+    x.g.addEventListener("focus", () => focusNode(nid));
+    x.g.addEventListener("blur", restore);
+  }
+
+  if (chips) {
+    const all = el2("button", {class: "chip reset", "aria-pressed": "true"}, chips, "All");
+    const btns = spec.phases.map(p => {
+      const b = el2("button", {class: "chip", "aria-pressed": "false", style: `--c:${p.c}`}, chips, p.label);
+      b.addEventListener("click", () => { phase = phase === p.id ? null : p.id; sync(); });
+      return [p.id, b];
+    });
+    all.addEventListener("click", () => { phase = null; sync(); });
+    function sync() {
+      all.setAttribute("aria-pressed", String(!phase));
+      btns.forEach(([pid, b]) => b.setAttribute("aria-pressed", String(pid === phase)));
+      restore();
+    }
+  }
+
+  if (flow) {
+    spec.phases.forEach(p => {
+      const rs = edges.filter(r => r.e.ph === p.id && r.e.n != null);
+      if (!rs.length) return;
+      el2("h4", {style: `--c:${p.c}`}, flow, p.label.toUpperCase());
+      rs.forEach(r => {
+        const li = el2("li", {style: `--c:${r.c}`, "data-i": r.i}, flow);
+        li.innerHTML = `<span class="n">${r.e.n}</span><span class="t"><b>${esc(name(r.e.from))} → ${esc(name(r.e.to))}</b>${r.e.s ? ` · <code>${esc(r.e.s)}</code>` : ""}<br>${r.e.d}</span>`;
+        li.addEventListener("mouseenter", () => { focusEdge(r); });
+        li.addEventListener("mouseleave", restore);
+      });
+    });
+  }
+  restore();
+}
+function el2(tag, attrs, parent, text) {
+  const e = document.createElement(tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  parent.appendChild(e);
+  return e;
+}
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+draw("sys", SYS);
+draw("scan", SCAN);
+draw("red", RED);
+draw("ph", PH);
+
+/* ---------- file index ---------- */
+const FILES = [
+  ["SCANNER v2 · rust/wcol-scanner-v2/src"],
+  ["lib.rs", 1049, "Scanner, Config, Event, Action, Batch, Column; the step loop and sizing", "step · read_buffer · bytes_for · footer_budgets · string_share", "host"],
+  ["schedule.rs", 623, "Pure read decisions over the window, chunks and load queue", "next · issue · complete · release · drop_read · Buffer · Limits", "lib.rs read(), take()"],
+  ["footer.rs", 971, "Checked footer: columns, row groups, chunk ranges, codecs, encodings", "read · metadata_range · Footer · Chunk::may_use · Unsupported", "lib.rs, host (Footer::new planned)"],
+  ["column.rs", 914, "One chunk across its pages into one batch column; dictionaries", "ChunkReader::load/fill · Output::keep_from · Dictionaries · gather", "lib.rs load(), decode(), keep()"],
+  ["page.rs", 1023, "Page header, decompression in pieces, decoding a page's rows", "header · Header::start/feed/finish · DataPage::read · dictionary", "column.rs"],
+  ["codec.rs", 607, "Codecs and the Decompressor that takes stored bytes in pieces", "Codec · Decompressor::start/feed/finish · Snappy", "page.rs"],
+  ["codec/gzip.rs", 328, "gzip members: framing, inflate into the page, CRC-32", "framing · inflate_piece", "codec.rs (feature gzip)"],
+  ["arena.rs", 273, "The page arena: each column's current page by slot", "Arena::place · page · page_mut · free", "column.rs, codec writes through page_mut"],
+  ["levels.rs", 348, "RLE/bit-packed hybrid: definition levels, ids, booleans", "Hybrid", "page.rs, encoding.rs"],
+  ["encoding.rs", 438, "Encodings per physical type; PLAIN, ids, RLE booleans", "Physical · Encoding · plain · plain_bytes · Ids · RleBools", "page.rs, column.rs, footer.rs"],
+  ["delta.rs", 641, "DELTA_BINARY_PACKED and the two delta byte-array encodings", "DeltaInts · DeltaLengthBytes · DeltaBytes", "page.rs"],
+  ["bytes.rs", 202, "Bounds-checked slices, little-endian ints, ULEB128, bit unpacking", "take · le · append · uleb128 · unzigzag · unpack8", "levels, encoding, delta, codec, gzip"],
+  ["testing.rs", 45, "Unit-test helpers: a deterministic RNG and input encoders", "Rng · uleb · pack · bit_packed", "unit tests only"],
+  ["REDUCER v2 · rust/wcol-reducer-v2/src"],
+  ["lib.rs", 1074, "Reducer, Config, Event, Action, Phase; the step loop, receiving and output", "step · input_spare · bytes_for · new · receive · finish · close", "host (stream_pool.rs)"],
+  ["stream.rs", 467, "WCS1 framing for one input stream", "spare · commit · end · absent · inspect · payload · consume · write_header", "lib.rs, pwcl.rs"],
+  ["pwcl.rs", 3092, "PWCL v5 partials decoded into canonical keys and rows, and encoded back", "Schema · open · decode_rows · encode · null_key · Keys", "lib.rs, spill.rs, fold.rs, engine config.rs"],
+  ["key.rs", 196, "The canonical key byte string and its order", "Layout · mask · put_mask · cmp", "pwcl, spill, rank, fold"],
+  ["table.rs", 637, "Resident groups: key arena, rows, sketch arena, hash index", "GroupTable · upsert · Consumed · clear · retain · bytes_for", "lib.rs, spill.rs, rank.rs"],
+  ["agg.rs", 705, "Aggregate state layout in u64 words, and the merge kernel", "Agg · merge_row · read · write · row_sketches · copy_sketches", "pwcl, table, spill"],
+  ["sketch.rs", 608, "HLL sketches (sparse or dense) and the arena that holds them", "Arena · merge · copy · len · framed_len · Slot", "agg, pwcl, run, table"],
+  ["spill.rs", 788, "Spilling and merging, as reducer phases", "start_spill · spill · sealed · start_pass · order_pass · merge · output_table", "lib.rs drive(), complete(), finish()"],
+  ["run.rs", 482, "Spill run records, and reading a run through a fixed block", "put · parts · get_row · next · refill · after_read · Shape · Cursor", "spill.rs, lib.rs complete()"],
+  ["heap.rs", 62, "Binary min-heap moves on a caller's slice", "sift_up · sift_down", "spill.rs, rank.rs"],
+  ["fold.rs", 119, "COUNT(DISTINCT): folding (group, value) pairs into groups", "contribute", "spill.rs"],
+  ["rank.rs", 220, "Top-k groups by count in two passes, holding no key", "observe · cut · admit · cut_table · Cut", "spill.rs"],
+  ["bytes.rs", 44, "Fixed-width integers at an offset", "le_u32 · le_u64 · be_u32 · be_u64", "stream, pwcl, key, table, run, sketch"],
+  ["testutil.rs", 96, "Helpers shared by the unit tests", "", "unit tests only"],
+];
+const tbody = document.querySelector("#file-table tbody");
+FILES.forEach(r => {
+  const tr = el2("tr", r.length === 1 ? {class: "sub"} : {}, tbody);
+  if (r.length === 1) { el2("td", {colspan: 5}, tr, r[0]); return; }
+  el2("td", {}, tr, r[0]);
+  el2("td", {class: "num"}, tr, r[1].toLocaleString("en"));
+  el2("td", {}, tr, r[2]);
+  const k = el2("td", {}, tr); k.innerHTML = r[3] ? `<code>${esc(r[3])}</code>` : "";
+  el2("td", {}, tr, r[4]);
+});
+})();
+</script>
+</body>
+</html>

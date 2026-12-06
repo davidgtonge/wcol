@@ -1,0 +1,799 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#071018" />
+  <meta name="description" content="How one WCOL plan runs on every core of a single machine, or across Cloudflare Durable Objects." />
+  <title>WCOL / 05 One graph, two hosts</title>
+  <link rel="stylesheet" href="_site.css" />
+  <style>
+:root{color-scheme:dark;--bg:#070f16;--bg2:#0a141d;--panel:#0c1721;--panel2:#0e1a25;--line:#213541;--line2:#182b35;--white:#eef6f7;--text:#b4c5cb;--muted:#7e939e;--faint:#56717d;--teal:#51d5c3;--blue:#79a9ff;--amber:#e9b575;--red:#f09586;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;--sans:Inter,'Segoe UI',system-ui,-apple-system,BlinkMacSystemFont,sans-serif}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;min-width:320px;color:var(--text);background:var(--bg);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit}
+button{cursor:pointer}
+a{color:inherit}
+code,pre{font-family:var(--mono)}
+code{color:#b3e4db;font-size:.92em}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--teal);outline-offset:3px}
+.shell{max-width:1180px;margin:0 auto;padding:0 34px}
+.accent{color:var(--teal)}
+.ambient{position:absolute;z-index:-1;pointer-events:none;inset:56px 0 auto;height:760px;background:radial-gradient(ellipse at 74% 6%,rgba(14,137,127,.13),transparent 48%),radial-gradient(ellipse at 6% 22%,rgba(38,94,134,.08),transparent 52%)}
+
+/* Hero */
+.hero{padding:80px 0 20px}
+.eyebrow{display:flex;align-items:center;gap:12px;color:var(--teal);font:700 11px var(--mono);letter-spacing:.16em}
+.eyebrow-line{width:23px;height:1px;background:var(--teal)}
+.hero h1{margin:24px 0 22px;max-width:900px;font-size:clamp(40px,5.4vw,72px);line-height:1.03;letter-spacing:-.07em;color:var(--white);font-weight:660}
+.hero h1 em{font-style:normal;color:var(--teal);font-weight:620}
+.lead{margin:0;max-width:760px;font-size:17px;line-height:1.75;color:#9db4be}
+.lead strong{color:var(--white);font-weight:600}
+.hero-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:44px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.hero-stat{padding:20px 0 20px 22px;border-left:1px solid var(--line2)}
+.hero-stat:first-child{padding-left:0;border-left:0}
+.hero-stat strong{display:block;color:var(--white);font:650 30px/1.1 var(--sans);letter-spacing:-.05em}
+.hero-stat strong small{font:700 12px var(--mono);color:var(--teal);letter-spacing:.02em}
+.hero-stat span{display:block;margin-top:6px;font:700 10px var(--mono);letter-spacing:.08em;color:var(--muted)}
+.status-strip{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;margin-top:20px;font-size:13px;color:var(--muted)}
+
+/* Tags */
+.tag{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid;border-radius:20px;font:700 9.5px var(--mono);letter-spacing:.09em;white-space:nowrap;vertical-align:middle}
+.tag.built{color:var(--teal);border-color:#2f6b66}
+.tag.proposed{color:var(--amber);border-color:#6a5436}
+.tag::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+
+/* Sections */
+section.block{padding-top:96px}
+.section-intro{margin-bottom:30px;max-width:900px}
+.section-intro h2{margin:14px 0 12px;color:var(--white);font-size:clamp(30px,3.6vw,48px);line-height:1.14;letter-spacing:-.06em;font-weight:620}
+.section-intro p{margin:0;font-size:15px;line-height:1.75;color:#94aab4;max-width:800px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--panel);min-width:0;overflow:hidden}
+.panel-head{min-height:52px;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line2)}
+.panel-head h3{margin:0;color:var(--white);font-size:15px;font-weight:620;letter-spacing:-.02em}
+.panel-tag{font:700 10px var(--mono);letter-spacing:.08em;color:#6f8c97}
+.section-index{font:700 10px var(--mono);color:var(--teal);letter-spacing:.08em;margin-right:10px}
+
+/* Layer stack */
+.stack{display:grid;gap:12px}
+.layer{display:grid;grid-template-columns:200px minmax(0,1fr);border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}
+.layer-label{padding:22px;border-right:1px solid var(--line2);background:var(--bg2)}
+.layer-label span{display:block;font:700 10px var(--mono);letter-spacing:.1em;color:var(--teal)}
+.layer-label strong{display:block;margin-top:8px;color:var(--white);font-size:20px;letter-spacing:-.03em;font-weight:620}
+.layer-label p{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.55}
+.layer-body{padding:18px;display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.layer-body.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.layer-body.one{grid-template-columns:1fr}
+.chip{border:1px solid #223842;border-radius:6px;background:#0a151e;padding:14px 15px}
+.chip h4{margin:0 0 6px;color:var(--white);font-size:14px;font-weight:620;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.chip p{margin:0;font-size:12.5px;line-height:1.65;color:#93a9b3}
+.chip .io{margin-top:10px;display:grid;gap:4px;font:11px/1.5 var(--mono);color:#7f9aa5}
+.chip .io b{color:#a9c2ca;font-weight:650}
+.stack-arrow{text-align:center;font:700 10px var(--mono);letter-spacing:.1em;color:var(--faint)}
+
+/* Cards */
+.cards{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.cards.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.card{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:22px 22px 20px}
+.card .n{font:700 10px var(--mono);letter-spacing:.1em;color:var(--teal)}
+.card h3{margin:12px 0 8px;color:var(--white);font-size:18px;letter-spacing:-.03em;font-weight:620;line-height:1.3}
+.card p{margin:0;font-size:13px;line-height:1.72;color:#9ab0ba}
+.card p+p{margin-top:8px}
+
+/* Code */
+pre.code{margin:0;padding:18px 20px;overflow:auto;background:#08121a;font-size:12px;line-height:1.65;color:#a9c2ca}
+pre.code .c{color:#5f7c88}
+pre.code .k{color:#79a9ff}
+pre.code .t{color:#51d5c3}
+.code-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}
+.caption{margin:10px 2px 0;font-size:12px;color:var(--faint)}
+
+/* Lab */
+.lab{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:16px;align-items:start}
+.mode-switch{display:inline-flex;border:1px solid #2a434e;border-radius:7px;padding:3px;background:#0a151e;gap:3px}
+.mode-switch button{border:0;border-radius:5px;background:transparent;color:#86a3ae;padding:8px 14px;font:700 11px var(--mono);letter-spacing:.06em}
+.mode-switch button[aria-pressed="true"]{background:var(--teal);color:#062120}
+.graph-wrap{padding:10px 12px 4px;background:#08131b}
+#graph{width:100%;height:auto;display:block}
+#graph text{font-family:var(--mono)}
+#graph .node rect{fill:#0f202b;stroke:#2c4a56;stroke-width:1.2;transition:stroke .15s,fill .15s}
+#graph .node{cursor:pointer}
+#graph .node:hover rect{stroke:#4c8d95}
+#graph .node.is-selected rect{stroke:var(--teal);fill:#11313a}
+#graph .node .label{fill:var(--white);font-size:13px;font-weight:650}
+#graph .node .sub{fill:#7f9ba6;font-size:10.5px}
+#graph .band{fill:rgba(233,181,117,.04);stroke:#4e4130;stroke-dasharray:4 4}
+#graph .band-label{fill:#b8955f;font-size:10px;font-weight:700;letter-spacing:.08em}
+#graph .edge{fill:none;stroke-width:1.6;transition:opacity .15s}
+#graph .edge.read{stroke:#4d6773}
+#graph .edge.inproc{stroke:var(--teal);stroke-width:2.6}
+#graph .edge.rpc{stroke:var(--blue);opacity:.75}
+#graph .edge.chan{stroke:var(--amber);stroke-dasharray:5 4;opacity:.85}
+#graph .edge.dim{opacity:.08}
+#graph .edge.hot{opacity:1;stroke-width:2.6}
+.legend{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px;border-top:1px solid var(--line2)}
+.legend button{display:inline-flex;align-items:center;gap:8px;border:1px solid #253c46;border-radius:20px;background:#0a151e;color:#a3bac3;padding:6px 11px;font:650 10.5px var(--mono)}
+.legend button[aria-pressed="true"]{border-color:var(--teal);color:var(--white)}
+.legend i{width:18px;height:0;border-top:2px solid}
+.legend .read i{border-color:#4d6773}
+.legend .inproc i{border-color:var(--teal);border-top-width:3px}
+.legend .rpc i{border-color:var(--blue)}
+.legend .chan i{border-color:var(--amber);border-top-style:dashed}
+.legend b{color:var(--white);font-weight:700}
+.inspector{padding:20px}
+.inspector .kicker{font:700 10px var(--mono);letter-spacing:.1em;color:var(--teal)}
+.inspector h4{margin:8px 0 10px;color:var(--white);font-size:20px;letter-spacing:-.03em;font-weight:620}
+.inspector p{margin:0;font-size:13px;line-height:1.72;color:#9ab0ba}
+.inspector .where{margin-top:16px;padding-top:14px;border-top:1px solid var(--line2);font:11px/1.6 var(--mono);color:#7f9aa5}
+.inspector .where b{display:block;color:#5d7a86;font-size:9.5px;letter-spacing:.1em;margin-bottom:4px}
+.transport-note{padding:16px 20px;border-top:1px solid var(--line2);font-size:12.5px;line-height:1.7;color:#8fa6b0}
+
+/* Calculator */
+.calc{display:grid;grid-template-columns:320px minmax(0,1fr)}
+.calc-controls{padding:20px;border-right:1px solid var(--line2);display:grid;gap:18px;align-content:start}
+.field label{display:flex;justify-content:space-between;font:700 10px var(--mono);letter-spacing:.08em;color:#8ca7b2;margin-bottom:8px}
+.field label output{color:var(--white)}
+.field input[type=range]{width:100%;accent-color:var(--teal)}
+.seg{display:flex;gap:5px;flex-wrap:wrap}
+.seg button{flex:1;border:1px solid #2a434e;border-radius:5px;background:#0a151e;color:#86a3ae;padding:7px 6px;font:650 11px var(--mono)}
+.seg button[aria-pressed="true"]{background:#12323a;border-color:var(--teal);color:var(--white)}
+.calc-out{padding:20px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-content:start}
+.metric{border:1px solid #223842;border-radius:6px;background:#0a151e;padding:14px 16px}
+.metric span{display:block;font:700 9.5px var(--mono);letter-spacing:.09em;color:#6f8c97}
+.metric strong{display:block;margin-top:6px;color:var(--white);font:650 24px/1.15 var(--sans);letter-spacing:-.04em}
+.metric small{display:block;margin-top:4px;font-size:11.5px;color:var(--muted)}
+.metric.warn{border-color:#6a5436}
+.metric.warn strong{color:var(--amber)}
+.calc-note{grid-column:1/-1;font-size:12px;line-height:1.65;color:var(--faint);margin:2px 2px 0}
+
+/* Tables */
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;vertical-align:top;padding:12px 16px;border-bottom:1px solid var(--line2)}
+th{font:700 10px var(--mono);letter-spacing:.09em;color:#6f8c97;background:var(--bg2)}
+td:first-child{color:var(--white);font-weight:600;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td .tag{margin-left:6px}
+
+/* Alternatives */
+.qa{display:grid;gap:10px}
+details{border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+summary{list-style:none;cursor:pointer;padding:16px 20px;color:var(--white);font-weight:620;font-size:15px;display:flex;justify-content:space-between;gap:12px}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";font:700 16px var(--mono);color:var(--teal)}
+details[open] summary::after{content:"−"}
+details p{margin:0;padding:0 20px 18px;font-size:13px;line-height:1.75;color:#9ab0ba}
+
+/* Status */
+.status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.status-list{margin:0;padding:6px 20px 16px;list-style:none}
+.status-list li{padding:11px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.65;color:#9ab0ba}
+.status-list li:last-child{border-bottom:0}
+.status-list li strong{color:var(--white);font-weight:620}
+.decisions{margin-top:14px}
+.decisions ol{margin:0;padding:8px 20px 18px 40px}
+.decisions li{padding:8px 0;font-size:13px;line-height:1.7;color:#9ab0ba}
+.decisions li strong{color:var(--white);font-weight:620}
+
+/* Footer */
+.footer{margin-top:90px;border-top:1px solid #1f303a}
+.footer-inner{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:28px 34px 32px;font:650 10px var(--mono);letter-spacing:.06em;color:#738c98}
+.footer-brand{font:750 18px var(--sans);letter-spacing:-.06em;color:var(--white)}
+.footer-brand span:not(.accent){font:600 10px var(--mono);color:#7d97a0;letter-spacing:.05em;margin-left:11px}
+.footer a{text-decoration:none}
+.footer a:hover{color:var(--teal)}
+
+@media(max-width:1000px){
+  .lab{grid-template-columns:1fr}
+  .calc{grid-template-columns:1fr}
+  .calc-controls{border-right:0;border-bottom:1px solid var(--line2)}
+  .cards.three{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .layer{grid-template-columns:1fr}
+  .layer-label{border-right:0;border-bottom:1px solid var(--line2)}
+}
+@media(max-width:760px){
+  .shell{padding:0 17px}
+  .hero{padding-top:52px}
+  .hero-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .hero-stat:nth-child(3){padding-left:0;border-left:0}
+  .hero-stat:nth-child(n+3){border-top:1px solid var(--line2)}
+  .cards,.cards.three,.code-pair,.status-grid,.layer-body,.layer-body.two,.calc-out{grid-template-columns:1fr}
+  .footer-inner{flex-direction:column;align-items:flex-start;padding:24px 17px}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation:none!important;transition:none!important}}
+  </style>
+</head>
+<body data-chapter="05">
+  <div class="ambient" aria-hidden="true"></div>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero shell">
+      <div class="eyebrow"><span class="eyebrow-line"></span> 05 / ONE GRAPH, TWO HOSTS</div>
+      <h1>The same plan, on <em>every core</em> of one machine or across <em>Durable Objects.</em></h1>
+      <p class="lead">WCOL's engines never do I/O or start a thread, and the v2 scanner and reducer never allocate once they are open. Every read, send and spill is an <strong>action handed to a host</strong>. The planner decides which slot each task runs on and how each edge moves bytes. So a slot can be a Durable Object on Cloudflare or a pinned core on one machine, and only the host changes.</p>
+      <div class="hero-stats">
+        <div class="hero-stat"><strong>0</strong><span>ALLOCATIONS PER V2 STEP</span></div>
+        <div class="hero-stat"><strong>64 <small>KiB</small></strong><span>LARGEST WCS FRAME</span></div>
+        <div class="hero-stat"><strong>128 <small>/ SIDE</small></strong><span>STREAM PORTS PER SLOT</span></div>
+        <div class="hero-stat"><strong>1</strong><span>PLAN FOR BOTH HOSTS</span></div>
+      </div>
+      <div class="status-strip">
+        <span><span class="tag built">BUILT</span>&nbsp; Cloudflare host: runs ClickBench today.</span>
+        <span><span class="tag proposed">PROPOSED</span>&nbsp; Multi-core host: a design. The engine has no threads yet.</span>
+      </div>
+    </section>
+
+    <!-- 01 Layers -->
+    <section class="block shell" id="layers">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 01 / THE LAYERS</div>
+        <h2>Decisions in the middle, <span class="accent">I/O at the edges.</span></h2>
+        <p>There are three layers, and the dependencies point one way. The planner is pure. The engines are state machines that only ask for things. The hosts do what is asked. Infrastructure depends on the domain, never the other way round.</p>
+      </div>
+
+      <div class="stack">
+        <div class="layer">
+          <div class="layer-label"><span>LAYER 1 · PURE</span><strong>Planner</strong><p><code>wcol-plan</code>. Same code on both hosts.</p></div>
+          <div class="layer-body two">
+            <div class="chip">
+              <h4>SQL to physical plan</h4>
+              <p>Parses the SQL, builds a logical plan, reads the Parquet footers' statistics, and chooses one of three shapes. <b>Metadata only</b> answers from the footer. <b>Gather</b> merges partial aggregates in one place. <b>Hash</b> partitions partials by key across reducers.</p>
+            </div>
+            <div class="chip">
+              <h4>Execution graph</h4>
+              <p>Immutable data: tasks, each with a slot, a compiled program and a queue of work units, and edges, each with a transport and a partition. The transport is derived from the two slots, never chosen at run time.</p>
+              <div class="io"><span><b>task</b> { id, slot, program, work }</span><span><b>edge</b> { from, to, transport, partition }</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="stack-arrow">↓ PROGRAMS AND EDGES</div>
+        <div class="layer">
+          <div class="layer-label"><span>LAYER 2 · SANS-I/O</span><strong>Engines</strong><p>Each step takes an event and returns an action. The v2 engines fix their memory when they open.</p></div>
+          <div class="layer-body">
+            <div class="chip">
+              <h4>Scanner v2</h4>
+              <p>Parquet bytes to column batches. It decompresses pages as they arrive into a page arena, keeps a bounded window of reads in flight, and keeps dictionary ids as ids.</p>
+              <div class="io"><span><b>asks</b> Read · NeedRowGroups</span><span><b>gives</b> Batch (lent until next step)</span></div>
+            </div>
+            <div class="chip">
+              <h4>Engine graph</h4>
+              <p><code>GraphHost</code> runs a task's fused fragment, such as filter → partial aggregate → hash partition, or top-k. The operators work on borrowed views of a batch.</p>
+              <div class="io"><span><b>reads</b> batches, WCS frames</span><span><b>writes</b> WCS frames per edge</span></div>
+            </div>
+            <div class="chip">
+              <h4>Reducer v2</h4>
+              <p>Merges partial aggregates into an open-addressing table, with canonical keys in an arena and rows of <code>u64</code> words. Past its target it spills sorted runs, and merges runs of like size.</p>
+              <div class="io"><span><b>asks</b> Write · Seal · Read · Discard</span><span><b>gives</b> Output (whole WCS frames)</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="stack-arrow">↓ ACTIONS · ↑ EVENTS</div>
+        <div class="layer">
+          <div class="layer-label"><span>LAYER 3 · I/O</span><strong>Hosts</strong><p>Carry out actions. Own the clocks, concurrency and failures.</p></div>
+          <div class="layer-body two">
+            <div class="chip">
+              <h4>Cloudflare <span class="tag built">BUILT</span></h4>
+              <p>TypeScript hosts in a coordinator Durable Object and in node Durable Objects. Workers RPC streams between slots, R2 for sources and spill, SQLite for attempts and leases.</p>
+            </div>
+            <div class="chip">
+              <h4>Single machine <span class="tag proposed">PROPOSED</span></h4>
+              <p>A Rust host: one pinned thread per slot, bounded channels of reusable buffers between slots, <code>pread</code> for sources, and local files for spill. It runs the same planner and the same engines, compiled natively.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 Contract -->
+    <section class="block shell" id="contract">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 02 / THE CONTRACT</div>
+        <h2>Why the engines are <span class="accent">cheap to host.</span></h2>
+        <p>Both v2 engines are built the same way. Those rules let a different host drive them without changing the engines.</p>
+      </div>
+      <div class="cards">
+        <article class="card"><span class="n">01 / MEMORY IS DECIDED ONCE</span><h3>Each engine's bytes are known before it opens.</h3><p><code>bytes_for(config)</code> is exactly what <code>new</code> allocates, and that allocation can fail. A task that cannot get its memory fails when it opens, not halfway through. A host can add up <code>bytes_for</code> before placing tasks on a slot, whether the slot is an isolate or a core.</p></article>
+        <article class="card"><span class="n">02 / NOTHING ALLOCATES IN STEP</span><h3>Hot loops never call the allocator.</h3><p>Counting-allocator tests check that <code>step</code> allocates nothing. On Cloudflare this keeps memory flat inside a 128 MB isolate. On many cores it also removes allocator contention, a common way for parallel code to stop scaling.</p></article>
+        <article class="card"><span class="n">03 / BYTES ARE LENT</span><h3>Each host writes into the engine's own buffers.</h3><p>Reads land in the scanner's <code>read_buffer</code>. A <code>Batch</code> is lent until the next step. A reducer's spill <code>Read</code> gives the host its own merge block, <code>buf: &amp;mut [u8]</code>, so a run is read straight into place.</p></article>
+        <article class="card"><span class="n">04 / NO CLOCKS, THREADS OR ASYNC</span><h3>The host owns time and concurrency.</h3><p>A step depends only on the engine's state and the event. Both crates are <code>#![forbid(unsafe_code)]</code> and have no runtime. A slow read or a full output is a <code>Wait</code> or a <code>NeedInput</code>, not a blocked thread, so one host thread can drive many engines.</p></article>
+      </div>
+      <div class="code-pair">
+        <div class="panel">
+          <div class="panel-head"><h3>Scanner v2 actions</h3><span class="panel-tag">wcol-scanner-v2/src/lib.rs</span></div>
+<pre class="code"><span class="k">pub enum</span> <span class="t">Action</span>&lt;'a&gt; {
+    Read { op: Op, offset: u64, len: usize },
+    Batch(Batch&lt;'a&gt;),      <span class="c">// lent until the next step</span>
+    NeedRowGroups { room: usize },
+    Wait,
+    Done,
+    Failed(Error),
+}</pre>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Reducer v2 actions</h3><span class="panel-tag">wcol-reducer-v2/src/lib.rs</span></div>
+<pre class="code"><span class="k">pub enum</span> <span class="t">Action</span>&lt;'a&gt; {
+    NeedInput,
+    Write  { op: Op, run: u64, bytes: &amp;'a [u8] },
+    Read   { op: Op, run: u64, offset: u64, buf: &amp;'a <span class="k">mut</span> [u8] },
+    Output { op: Op, bytes: &amp;'a [u8] },
+    Seal   { op: Op, run: u64 },
+    Discard { op: Op, run: u64 },
+    <span class="c">// …</span>
+}</pre>
+        </div>
+      </div>
+      <p class="caption">Abridged from the source. Neither engine says what a read or an output is, so an R2 range GET and a <code>pread</code> are the same action, and so are an RPC stream and a channel between threads.</p>
+    </section>
+
+    <!-- 03 Lab -->
+    <section class="block shell" id="lab">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 03 / ONE PLAN, PLACED TWO WAYS</div>
+        <h2>Change the slots, <span class="accent">and the edges follow.</span></h2>
+        <p>Below is a hash aggregate with four scans, four partitions and a finalizer. Its tasks and edges are the same in both modes. Only the slots change, and each edge's transport follows from the slots at its two ends. Click a task to see what it is on each host, or a transport to highlight its edges.</p>
+      </div>
+      <div class="lab">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="mode-switch" role="group" aria-label="Host">
+              <button type="button" data-mode="cf" aria-pressed="true">CLOUDFLARE</button>
+              <button type="button" data-mode="machine" aria-pressed="false">SINGLE MACHINE</button>
+            </div>
+            <span class="panel-tag" id="mode-tag">9 SLOTS · 9 DURABLE OBJECTS</span>
+          </div>
+          <div class="graph-wrap"><svg id="graph" viewBox="0 0 1000 450" role="img" aria-label="Execution graph: source, four scans, four reducers, finalizer"></svg></div>
+          <div class="legend" id="legend" aria-label="Transports"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3><span class="section-index">03B</span>Inspect</h3><span class="panel-tag">CLICK THE GRAPH</span></div>
+          <div class="inspector" aria-live="polite">
+            <span class="kicker" id="ins-kicker">SCAN · CLOUDFLARE</span>
+            <h4 id="ins-title">scan 0</h4>
+            <p id="ins-text"></p>
+            <div class="where"><b>WHERE IN THE CODE</b><span id="ins-code"></span></div>
+          </div>
+          <div class="transport-note" id="transport-note"></div>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h3>Transport is derived from slots</h3><span class="panel-tag">wcol-plan/src/plan/execution_graph/mod.rs</span></div>
+<pre class="code"><span class="k">pub fn</span> <span class="t">edge_transport</span>(from: SlotId, to: SlotId, config: &amp;PhysicalPlannerConfig) -&gt; EdgeTransport {
+    <span class="k">if</span> from == to {
+        <span class="k">return</span> EdgeTransport::InProcess;
+    }
+    <span class="k">if</span> config.inter_do_fetch_wcs { EdgeTransport::DoFetchWcs } <span class="k">else</span> { EdgeTransport::DoRpcWcs }
+}
+<span class="c">// Proposed: one more arm. Different slots in one process get channels between threads:</span>
+<span class="c">//     Host::Native { .. } =&gt; EdgeTransport::ThreadChannel</span></pre>
+      </div>
+    </section>
+
+    <!-- 04 Single machine -->
+    <section class="block shell" id="single">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 04 / SINGLE MACHINE <span class="tag proposed">PROPOSED</span></div>
+        <h2>One thread per slot, <span class="accent">nothing shared in the hot loop.</span></h2>
+        <p>On one machine the limits that shape the Cloudflare design go away: the 128 MB isolate, the RPC hop and the spill to object storage. What stays is the shape that scales, which is shared-nothing slots, a hash exchange and bounded edges. Today the native build runs a task's graph on one thread (<code>query_bench</code>). The multi-core host below is a design.</p>
+      </div>
+      <div class="cards three">
+        <article class="card"><span class="n">01 / THREAD PER SLOT</span><h3>A slot is a pinned core.</h3><p>Each slot is one OS thread pinned to a core. It owns its tasks and every byte they allocated when they opened, and that memory is first touched on the same core. The hot loops take no locks and share no cache lines with another core, and the v2 engines call no allocator at all.</p></article>
+        <article class="card"><span class="n">02 / MORSELS FROM ONE QUEUE</span><h3>Scans claim work as they go.</h3><p>A scan that asks <code>NeedRowGroups { room }</code> claims units from the same per-group queues the coordinator keeps today, held in shared memory behind one atomic claim. The heaviest units go out first and the lightest last, so a slow core finishes on light work.</p></article>
+        <article class="card"><span class="n">03 / FUSE INSIDE THE CORE</span><h3>Scan, filter and combine on one batch.</h3><p>A batch is decoded once into the scanner's arena. The filter and the combiner then read it in place until the next step (<code>docs/scanner-v2-lending.md</code>). The planner picks the rows per batch, so on native it can pick a number that keeps the fragment's columns in L2 cache.</p></article>
+        <article class="card"><span class="n">04 / PARTITION, DON'T SHARE</span><h3>Each group's state belongs to one core.</h3><p>Group state is split by key hash, as it is across Durable Objects. No two cores touch the same table, so the group path needs no atomics. When the state is large, plan more partitions than cores and run several reducers per slot, so each table stays small enough for cache.</p></article>
+        <article class="card"><span class="n">05 / BUFFERS OVER CHANNELS</span><h3>The same bytes, passed by pointer.</h3><p>A cross-core edge is two bounded std channels and a fixed set of buffers, say two of 64 KiB, allocated when the graph opens. Filled buffers carry the same WCS stream the Durable Objects send to the reducer on one channel, and come back empty on the other. A buffer moves as a pointer, so nothing allocates per chunk. The bytes are copied twice: into a buffer, then out of it into the reducer's <code>input_spare</code>.</p></article>
+        <article class="card"><span class="n">06 / BACKPRESSURE SWITCHES WORK</span><h3>A blocked scan lets its reducer run.</h3><p>The buffers are the bound: one being filled and one ready per edge, as on Cloudflare. A slot runs both a scan and a reducer. When the scan finds no free buffer its <code>Output</code> waits, so the slot steps its reducer instead, which hands buffers back to other cores. The load balances itself, with no central scheduler on the hot path.</p></article>
+      </div>
+      <div class="cards" style="margin-top:14px">
+        <article class="card"><span class="n">07 / LOCAL I/O AND SPILL</span><h3>Same actions, cheaper answers.</h3><p><code>Read</code> becomes a <code>pread</code> (or io_uring) into the scanner's buffer, usually tens of microseconds on NVMe, where an R2 GET takes tens of milliseconds. Spill <code>Write</code>, <code>Seal</code> and <code>Read</code> go to local files. There is no 5 MiB part rule, and <code>Discard</code> deletes a run at once instead of at the end of the task.</p></article>
+        <article class="card"><span class="n">08 / NATIVE CODE</span><h3>No Wasm boundary, wider SIMD.</h3><p>The engines need little beyond the project's own Thrift reader, and they already build natively. Code built for Wasm with <code>simd128</code> can be built with <code>-C target-cpu=native</code> for SSE/AVX or NEON. Nothing crosses a JavaScript to Wasm boundary, because the host is Rust in the same address space.</p></article>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h3>The slot loop</h3><span class="panel-tag">SKETCH · NOT IN THE CODE</span></div>
+<pre class="code"><span class="c">// One thread per slot. Every buffer it touches was allocated when its tasks opened.</span>
+<span class="k">fn</span> <span class="t">run_slot</span>(slot: &amp;<span class="k">mut</span> Slot, io: &amp;Io, edges: &amp;Edges) -&gt; Result&lt;(), TaskError&gt; {
+    <span class="k">loop</span> {
+        <span class="k">let mut</span> moved = <span class="k">false</span>;
+        <span class="k">for</span> task <span class="k">in</span> &amp;<span class="k">mut</span> slot.tasks {
+            moved |= drive(task, io, edges)?; <span class="c">// step until Wait or NeedInput, carrying out each action</span>
+        }
+        <span class="k">if</span> slot.finished() { <span class="k">return</span> Ok(()); }
+        <span class="k">if</span> !moved { slot.park(); }          <span class="c">// a channel, an I/O completion or a claim unparks it</span>
+    }
+}</pre>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h3>One cross-core edge</h3><span class="panel-tag">SKETCH · NOT IN THE CODE</span></div>
+<pre class="code"><span class="c">// Two bounded std channels and a fixed set of buffers, allocated when the graph opens.</span>
+<span class="k">struct</span> <span class="t">Chunk</span> { buf: Box&lt;[u8]&gt;, len: usize }
+
+<span class="c">// Producer slot: the scan returned Action::Output { op, bytes }.</span>
+<span class="k">match</span> edge.free.try_recv() {
+    Ok(<span class="k">mut</span> buf) =&gt; {
+        buf[..bytes.len()].copy_from_slice(bytes);            <span class="c">// copy 1, a chunk at a time</span>
+        edge.full.try_send(Chunk { buf, len: bytes.len() })?; <span class="c">// never full: it can hold every buffer</span>
+        edge.consumer.unpark();
+    }
+    Err(TryRecvError::Empty) =&gt; {}             <span class="c">// no free buffer: the Output stays pending</span>
+    Err(TryRecvError::Disconnected) =&gt; fail(), <span class="c">// the consumer is gone</span>
+}
+
+<span class="c">// Consumer slot: the reducer is waiting on `stream`.</span>
+<span class="k">match</span> edge.full.try_recv() {
+    Ok(Chunk { buf, len }) =&gt; {
+        input_spare[..len].copy_from_slice(&amp;buf[..len]); <span class="c">// copy 2</span>
+        step(Event::Input { stream, len });
+        edge.free.try_send(buf)?;                          <span class="c">// the buffer goes back</span>
+        edge.producer.unpark();
+    }
+    Err(TryRecvError::Empty) =&gt; {}             <span class="c">// nothing yet: NeedInput</span>
+    Err(TryRecvError::Disconnected) =&gt; fail(), <span class="c">// no End frame came: a failure, not an end</span>
+}</pre>
+        <div class="transport-note"><code>sync_channel(n)</code> allocates its <code>n</code> places when it is created, and a <code>Box</code> moves through it as a pointer, so nothing allocates per chunk. A slot thread serves many edges, so it never blocks on one. It uses <code>try_</code> calls and parks when nothing moved, and <code>thread::park</code> keeps an unpark that came first, so no wakeup is lost. Only an End frame ends a stream. A scan that never sends to a partition is reported to its reducer as <code>InputAbsent</code>, as today.</div>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h3><span class="section-index">04B</span>Size the exchange</h3><span class="panel-tag">ARITHMETIC, NOT A MEASUREMENT</span></div>
+        <div class="calc">
+          <div class="calc-controls">
+            <div class="field"><label for="cores">SLOTS (CORES) <output id="cores-out">16</output></label><input id="cores" type="range" min="2" max="128" step="1" value="16" /></div>
+            <div class="field"><label>BUFFER SIZE</label><div class="seg" id="frame-seg"><button type="button" data-v="16" aria-pressed="false">16 KiB</button><button type="button" data-v="32" aria-pressed="false">32 KiB</button><button type="button" data-v="64" aria-pressed="true">64 KiB</button></div></div>
+            <div class="field"><label>MACHINE MEMORY</label><div class="seg" id="ram-seg"><button type="button" data-v="32" aria-pressed="false">32 G</button><button type="button" data-v="64" aria-pressed="true">64 G</button><button type="button" data-v="128" aria-pressed="false">128 G</button><button type="button" data-v="256" aria-pressed="false">256 G</button></div></div>
+          </div>
+          <div class="calc-out">
+            <div class="metric"><span>EDGES IN THE EXCHANGE</span><strong id="m-edges">256</strong><small id="m-edges-sub"></small></div>
+            <div class="metric" id="m-ex-box"><span>EXCHANGE BUFFERS</span><strong id="m-ex">32 MiB</strong><small id="m-ex-sub"></small></div>
+            <div class="metric"><span>MEMORY PER SLOT</span><strong id="m-slot">4 GiB</strong><small id="m-slot-sub"></small></div>
+            <div class="metric"><span>AGAINST ONE DURABLE OBJECT</span><strong id="m-do">64×</strong><small>A node Durable Object plans for about 64 MB, because isolates can be shared.</small></div>
+            <p class="calc-note" id="calc-note"></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-intro" style="margin-top:40px;margin-bottom:16px"><div class="eyebrow"><span class="eyebrow-line"></span> ROADS NOT TAKEN</div></div>
+      <div class="qa">
+        <details><summary>Why not one shared hash table that every core updates?</summary><p>Every row would pay for an atomic or a lock, and the table would bounce between cores' caches. Partitioned tables need no synchronization and stay small, and the exchange that builds them is the same one the Durable Objects use, so it is tested once. Concurrent tables pay off when partitioning costs more than contention, as with a handful of groups. In that case the planner's gather shape is already better: each core aggregates alone and the finalizer merges.</p></details>
+        <details><summary>Why copy frames between cores, rather than pass batches by pointer?</summary><p>Passing ownership across threads needs shared, reference-counted batches. Then a batch's memory belongs to no single slot, and per-slot memory accounting, which is what keeps everything bounded, stops holding. Each chunk is copied twice, into a buffer and then into the reducer's input buffer, and both copies cost far less than decoding it. Inside a slot batches are still lent, not copied.</p></details>
+        <details><summary>Why std's bounded channels, rather than a hand-written ring?</summary><p>A ring that stores frames inline needs hand-written atomics and usually <code>unsafe</code> code. AGENTS.md asks for existing primitives where they are enough. std's channel needs no <code>unsafe</code> in our code, allocates its places once, and is tested elsewhere. Its costs are a compare-and-swap per send or receive, tens of nanoseconds against microseconds to decode a 64 KiB chunk, and two channels per edge, about 32,000 small ones at 128 cores. It also leaves room for a later gain. Buffers move by ownership, so an engine that wrote its output straight into a buffer from the host could hand that buffer over and skip the first copy. Neither engine works that way today.</p></details>
+        <details><summary>Why not run the node Wasm in worker threads under Node.js?</summary><p>That would reuse the TypeScript host. But every byte would still cross JavaScript, the scheduler would be JavaScript, and Wasm's <code>simd128</code> is narrower than the CPU's own vectors. The engines already compile natively, so a Rust host is the smaller and faster step.</p></details>
+      </div>
+    </section>
+
+    <!-- 05 Cloudflare -->
+    <section class="block shell" id="cloudflare">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 05 / CLOUDFLARE <span class="tag built">BUILT</span></div>
+        <h2>Many small slots, <span class="accent">nothing running between jobs.</span></h2>
+        <p>On Cloudflare a slot is a Durable Object: one isolate, addressable by name, which hibernates when idle. A query scales out by using more slots, never bigger ones. Every limit below exists to keep each slot within an isolate's memory.</p>
+      </div>
+      <div class="cards three">
+        <article class="card"><span class="n">COORDINATOR</span><h3>One Durable Object per job.</h3><p>It plans with the coordinator Wasm, reads every source's footer and pins its etag, and keeps the scans' unit queues. It runs the graph as numbered attempts under a lease in its SQLite storage, then publishes the result.</p></article>
+        <article class="card"><span class="n">NODES</span><h3>Fresh objects per attempt.</h3><p>Each slot is named <code>graph:{job}:a{attempt}:s{slot}</code>, so a new attempt never meets an old one's state. The node Wasm has no planner and is about 1.2 MB (440 KB gzipped). Tasks that share a slot split its budget between them.</p></article>
+        <article class="card"><span class="n">EDGES</span><h3>RPC streams with backpressure.</h3><p>Edges between slots are Workers RPC streams of WCS frames. Fan-in is pulled per edge, with at most one pending read and one ready chunk per port. A slow reducer therefore slows its scans, and they slow their R2 reads. A slot has at most 128 ports on each side.</p></article>
+        <article class="card"><span class="n">MEMORY</span><h3>Plan to 64 MB of a 128 MB isolate.</h3><p>With scanner v2, a scan's memory limit is 60 MiB, decoding and reads together. A node reducer's group target is 16 MiB by default, with a hard limit of twice that. Past the target it spills sorted runs to R2. When the planner estimates more group state than Durable Object reducers can hold, reducers run in containers instead.</p></article>
+        <article class="card"><span class="n">BALANCE</span><h3>Units are claimed at run time.</h3><p>The planner deals each scan a queue of units, heaviest first. Each claim takes the front of the fullest queue in the scan's group, so heavy units start early on whichever scan has room, and slow objects finish on light work.</p></article>
+        <article class="card"><span class="n">RECOVERY &amp; COST</span><h3>Attempts, then hibernation.</h3><p>A failed task fails its attempt. Recovery is a planning step that starts a new attempt from the persisted graph, up to three in all. A superseded attempt cannot commit. Between jobs nothing runs. A hibernated object wakes in under 200 ms, so no object is kept warm.</p></article>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h3>What keeps bytes off the network</h3><span class="panel-tag">PLANNER CHOICES</span></div>
+        <ul class="status-list">
+          <li><strong>Answer from the footer.</strong> <code>COUNT(*)</code>, and <code>MIN</code>/<code>MAX</code> of an integer column whose every chunk has statistics, scan nothing.</li>
+          <li><strong>Coalesce range reads.</strong> A scan fetches the byte ranges its units need, merged where gaps are small, and skips row groups whose statistics rule them out.</li>
+          <li><strong>Combine before the exchange.</strong> A scan sends partial aggregates, not rows, when keys repeat. On ClickBench's Q15, on the 500k-row sample, this cut what reducers receive from 3.96 MB to 0.35 MB.</li>
+          <li><strong>Strings travel as ids.</strong> A dictionary frame goes once per column, then batches carry small integer ids, as they were in the Parquet file.</li>
+          <li><strong>Push top-k down.</strong> Each reducer sends only its local top-k to the finalizer.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- 06 Constants -->
+    <section class="block shell" id="constants">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 06 / SAME RULES, DIFFERENT CONSTANTS</div>
+        <h2>What changes <span class="accent">between the hosts.</span></h2>
+        <p>The concepts are the same on both hosts: slots, edges, units, spill runs and budgets. Each concept is implemented once. What changes is a handful of numbers, and the adapter that carries out each action.</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>CONCEPT</th><th>CLOUDFLARE <span class="tag built">BUILT</span></th><th>SINGLE MACHINE <span class="tag proposed">PROPOSED</span></th></tr></thead>
+          <tbody>
+            <tr><td>Slot</td><td>A Durable Object: one isolate, named per job, attempt and slot</td><td>One OS thread, pinned to a core</td></tr>
+            <tr><td>Slot memory</td><td>128 MB isolate, planned to about 64 MB</td><td>The machine's memory ÷ slots, less the exchange</td></tr>
+            <tr><td>Reducer target</td><td>16 MiB by default, hard limit 2×, shared by the slot's tasks</td><td>Set from memory per slot, so reducers seldom spill</td></tr>
+            <tr><td>Same-slot edge</td><td><code>InProcess</code>: a bounded pipe</td><td><code>InProcess</code>: the same</td></tr>
+            <tr><td>Cross-slot edge</td><td><code>DoRpcWcs</code>: a Workers RPC stream of WCS frames</td><td><code>ThreadChannel</code>: two bounded channels passing reusable buffers of WCS bytes</td></tr>
+            <tr><td>Source read</td><td>R2 range GET, coalesced</td><td><code>pread</code> or io_uring into the scanner's buffer</td></tr>
+            <tr><td>Unit claim</td><td>A read of the coordinator's queue over RPC</td><td>An atomic claim on a shared queue, by the same rule</td></tr>
+            <tr><td>Spill run</td><td>R2 objects, uploaded in 5 MiB parts; deleted when the task ends</td><td>A local file; <code>Discard</code> deletes it at once</td></tr>
+            <tr><td>Big group state</td><td>Container reducers with more memory and local disk</td><td>More partitions per slot; the machine is already the container</td></tr>
+            <tr><td>Slot start</td><td>Under 200 ms from hibernation, more for a fresh object</td><td>A parked thread wakes in microseconds</td></tr>
+            <tr><td>Failure</td><td>The attempt fails; a new attempt gets fresh objects and is fenced</td><td>The process is the failure unit; run the query again</td></tr>
+            <tr><td>Idle cost</td><td>None: objects hibernate</td><td>Whatever the machine costs</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 07 Status -->
+    <section class="block shell" id="status">
+      <div class="section-intro">
+        <div class="eyebrow"><span class="eyebrow-line"></span> 07 / WHERE IT STANDS</div>
+        <h2>Built, <span class="accent">and next.</span></h2>
+      </div>
+      <div class="status-grid">
+        <div class="panel">
+          <div class="panel-head"><h3>Built</h3><span class="tag built">BUILT</span></div>
+          <ul class="status-list">
+            <li><strong>Execution graph</strong> with slots, and with transports derived from them (<code>wcol-plan</code>).</li>
+            <li><strong>Cloudflare runtime:</strong> coordinator and node Durable Objects, R2 spill, container reducers, attempts and recovery.</li>
+            <li><strong>Reducer v2 in the node Wasm</strong>, chosen with the job hint <code>"reducer": "v2"</code>. The planner can now give it all 33 grouped ClickBench queries, and on Miniflare with the 500k-row sample its answers match DuckDB.</li>
+            <li><strong>Scanner v2</strong> as a crate with its own tests. Joining the engine is in progress (<code>docs/scanner-v2-integration.md</code>).</li>
+            <li><strong>A native build</strong> that runs a colocated graph on one thread (<code>query_bench</code>).</li>
+          </ul>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Proposed</h3><span class="tag proposed">PROPOSED</span></div>
+          <ul class="status-list">
+            <li><strong>Lending batches</strong> from scanner v2 to the engine with no copy (<code>docs/scanner-v2-lending.md</code>). This helps both hosts.</li>
+            <li><strong>A native host:</strong> one crate with a thread per slot, buffer channels, local reads and local spill.</li>
+            <li><strong>A <code>ThreadChannel</code> transport</strong> and a native target in the planner's config, which sets slots and budgets.</li>
+            <li><strong>One scheduler</strong> shared by both hosts. See decision 2.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="panel decisions">
+        <div class="panel-head"><h3>Decisions for the native host</h3><span class="panel-tag">TO REVIEW</span></div>
+        <ol>
+          <li><strong>Bytes over channels between slots</strong>, not batches passed by pointer: std's bounded channels passing a fixed set of reusable buffers, not a hand-written ring. This keeps one wire format, one backpressure rule and per-slot memory accounting, with no <code>unsafe</code> code.</li>
+          <li><strong>Keep one scheduler.</strong> Move the pure decisions the hosts share into <code>wcol-plan</code>: the claim rule (<code>unit-claims.ts</code> today) and which tasks are ready. Both hosts then call the same functions, TypeScript through the coordinator Wasm. Without this the native host would be a second implementation of the runner.</li>
+          <li><strong>A Rust host, not Node.js worker threads.</strong> It is native code with no Wasm boundary and wider SIMD, and no JavaScript sits on the hot path.</li>
+          <li><strong>No recovery on one machine.</strong> A failure fails the query. Attempts, leases and fencing protect independent objects that can fail on their own. One process fails as a whole, so the ledger can be a plain in-memory value.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer"><div class="footer-inner"><span class="footer-brand">wcol<span class="accent">/</span><span>SYSTEMS EXPLAINER · 05</span></span><span>SLOTS · TRANSPORTS · HOSTS <span aria-hidden="true">·</span> <a href="https://github.com/davidgtonge/wcol" target="_blank" rel="noreferrer noopener">GITHUB ↗</a></span></div></footer>
+
+<script>
+(() => {
+  "use strict";
+
+  const ROWS = [0, 1, 2, 3];
+  const rowY = (i) => 85 + i * 90;
+  const FIN_Y = 220;
+
+  const TRANSPORTS = {
+    read: { name: "Source read", note: "Bytes from the Parquet objects into a scanner's own buffer." },
+    inproc: { name: "InProcess", note: "Same slot: a bounded in-process pipe between two tasks. No network, no other thread." },
+    rpc: { name: "DoRpcWcs", note: "Different slots on Cloudflare: a Workers RPC stream of WCS frames, pulled per edge." },
+    chan: { name: "ThreadChannel", note: "Different slots in one process (proposed): two bounded channels per edge, passing a fixed set of reusable buffers of WCS bytes between the two threads." },
+  };
+
+  const MODES = {
+    cf: {
+      tag: "9 SLOTS · 9 DURABLE OBJECTS",
+      slot: { scan: (i) => `DO · slot ${i}`, red: (j) => `DO · slot ${4 + j}`, fin: "DO · slot 8", coord: "coordinator Durable Object", src: "R2 bucket" },
+      exchange: () => "rpc",
+      final: "rpc",
+      bands: false,
+    },
+    machine: {
+      tag: "5 SLOTS · 5 THREADS",
+      slot: { scan: (i) => `slot ${i} · core ${i}`, red: (j) => `slot ${j} · core ${j}`, fin: "slot 4 · any core", coord: "main thread", src: "local NVMe" },
+      exchange: (i, j) => (i === j ? "inproc" : "chan"),
+      final: "chan",
+      bands: true,
+    },
+  };
+
+  const INFO = {
+    src: {
+      title: "Parquet sources",
+      code: "cloudflare/src/coordinator/plan.ts · scanner v2 Action::Read",
+      cf: "Parquet objects in R2. The coordinator reads each footer once and pins its etag, so a source that changes fails the job. Scans issue range GETs for the pages their units need, coalesced by the planner.",
+      machine: "Parquet files on local NVMe, or in object storage. The host answers each Action::Read with a pread into the scanner's own buffer, and the scanner's read window keeps several reads in flight.",
+    },
+    scan: {
+      title: (i) => `scan ${i}`,
+      code: "scanner v2 · GraphHost fragment: filter → combine → hash partition",
+      cf: "A scan task in its own node Durable Object. It claims units (row groups) from the coordinator at run time, decodes and filters them, combines repeated keys, and writes one WCS stream per partition.",
+      machine: "The same scan task, on a thread pinned to its core. It claims units from a shared queue by the same rule. Its batches are lent to the filter and combiner, so nothing is copied. Its own partition goes to the reducer on the same core over InProcess.",
+    },
+    red: {
+      title: (j) => `reduce p${j}`,
+      code: "wcol-reducer-v2 · Driver::ReducerV2 in exec/stream_pool.rs",
+      cf: "Reducer v2 in a node Durable Object, or the engine's reducer, or a container reducer when the state is large. It merges partials into a table sized to the planned target (16 MiB by default) and spills sorted runs to R2.",
+      machine: "Reducer v2 on the same core as one scan. Its target comes from the machine's memory per slot, so it seldom spills, and when it does the runs go to local files. When its scan finds no free buffer, the core runs this reducer instead.",
+    },
+    fin: {
+      title: "finalize",
+      code: "execution_graph::root_slot · OutputFinalizer",
+      cf: "The root task, on its own slot after the scans, so merging never happens in the coordinator and the scans keep their memory for scanning. It sorts, limits and formats. A JSON answer is returned inline or stored in R2.",
+      machine: "The root task on its own slot. With top-k pushed down, it merges a few rows from each reducer and writes the answer.",
+    },
+    coord: {
+      title: "coordinator",
+      code: "cloudflare/src/coordinator/run.ts · src/runtime/coordinator/unit-claims.ts",
+      cf: "One Durable Object per job. It plans with the coordinator Wasm, hands out units, runs the graph as numbered attempts under an SQLite lease, and publishes the result. It is not a slot in the graph.",
+      machine: "The main thread. It plans with the same planner, keeps the claim queues and the task ledger, and starts one thread per slot. A failure fails the query.",
+    },
+  };
+
+  let mode = "cf";
+  let selected = { kind: "scan", i: 0 };
+  let highlight = null;
+
+  const svg = document.getElementById("graph");
+  const NS = "http://www.w3.org/2000/svg";
+
+  function el(name, attrs, parent) {
+    const node = document.createElementNS(NS, name);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+
+  function text(parent, x, y, cls, value, anchor = "middle") {
+    const t = el("text", { x, y, class: cls, "text-anchor": anchor }, parent);
+    t.textContent = value;
+    return t;
+  }
+
+  function edges() {
+    const m = MODES[mode];
+    const list = [];
+    for (const i of ROWS) list.push({ from: "src", to: `scan${i}`, kind: "read", d: `M170 ${rowY(i)} L260 ${rowY(i)}` });
+    for (const i of ROWS) {
+      for (const j of ROWS) {
+        const y1 = rowY(i), y2 = rowY(j);
+        list.push({ from: `scan${i}`, to: `red${j}`, kind: m.exchange(i, j), d: `M410 ${y1} C485 ${y1} 485 ${y2} 560 ${y2}` });
+      }
+    }
+    for (const j of ROWS) {
+      const y = rowY(j);
+      list.push({ from: `red${j}`, to: "fin", kind: m.final, d: `M710 ${y} C775 ${y} 775 ${FIN_Y} 840 ${FIN_Y}` });
+    }
+    return list;
+  }
+
+  function nodeKey(sel) {
+    return sel.kind === "scan" || sel.kind === "red" ? `${sel.kind}${sel.i}` : sel.kind;
+  }
+
+  function addNode(g, kind, i, x, y, w, h, label, sub) {
+    const node = el("g", { class: "node", tabindex: "0", role: "button", "data-kind": kind, "data-i": String(i) }, g);
+    if (nodeKey(selected) === (kind === "scan" || kind === "red" ? `${kind}${i}` : kind)) node.classList.add("is-selected");
+    el("rect", { x, y, width: w, height: h, rx: 6 }, node);
+    text(node, x + w / 2, y + h / 2 - 3, "label", label);
+    text(node, x + w / 2, y + h / 2 + 14, "sub", sub);
+    node.setAttribute("aria-label", `${label}, ${sub}`);
+    const pick = () => { selected = { kind, i }; highlight = null; render(); };
+    node.addEventListener("click", pick);
+    node.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+  }
+
+  function render() {
+    const m = MODES[mode];
+    svg.textContent = "";
+
+    if (m.bands) {
+      for (const i of ROWS) {
+        el("rect", { x: 232, y: rowY(i) - 42, width: 500, height: 84, rx: 8, class: "band" }, svg);
+        text(svg, 240, rowY(i) - 31, "band-label", `CORE ${i}`, "start");
+      }
+    }
+
+    const key = nodeKey(selected);
+    const list = edges();
+    const g = el("g", {}, svg);
+    for (const e of list) {
+      const path = el("path", { d: e.d, class: `edge ${e.kind}` }, g);
+      const touches = e.from === key || e.to === key;
+      if (highlight) path.classList.add(e.kind === highlight ? "hot" : "dim");
+      else if (key !== "coord" && !touches) path.classList.add("dim");
+    }
+
+    const nodes = el("g", {}, svg);
+    addNode(nodes, "src", 0, 20, 43, 150, 354, "Parquet", m.slot.src);
+    for (const i of ROWS) addNode(nodes, "scan", i, 260, rowY(i) - 27, 150, 54, `scan ${i}`, m.slot.scan(i));
+    for (const j of ROWS) addNode(nodes, "red", j, 560, rowY(j) - 27, 150, 54, `reduce p${j}`, m.slot.red(j));
+    addNode(nodes, "fin", 0, 840, FIN_Y - 35, 140, 70, "finalize", m.slot.fin);
+    addNode(nodes, "coord", 0, 260, 408, 450, 36, "coordinator", m.slot.coord);
+
+    document.getElementById("mode-tag").textContent = m.tag;
+    renderLegend(list);
+    renderInspector();
+  }
+
+  function renderLegend(list) {
+    const counts = {};
+    for (const e of list) counts[e.kind] = (counts[e.kind] || 0) + 1;
+    const legend = document.getElementById("legend");
+    legend.textContent = "";
+    for (const kind of ["read", "inproc", "rpc", "chan"]) {
+      if (!counts[kind]) continue;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = kind;
+      b.setAttribute("aria-pressed", String(highlight === kind));
+      b.innerHTML = `<i></i>${TRANSPORTS[kind].name} <b>${counts[kind]}</b>`;
+      b.addEventListener("click", () => { highlight = highlight === kind ? null : kind; render(); });
+      legend.appendChild(b);
+    }
+    const note = document.getElementById("transport-note");
+    note.textContent = highlight ? `${TRANSPORTS[highlight].name}: ${TRANSPORTS[highlight].note}`
+      : mode === "cf"
+        ? "Every task has its own object, so every edge between tasks crosses the network as an RPC stream."
+        : "Each scan shares a core with one reducer. Its own partition stays on the core (InProcess); the other twelve cross cores through channels.";
+  }
+
+  function renderInspector() {
+    const info = INFO[selected.kind];
+    const title = typeof info.title === "function" ? info.title(selected.i) : info.title;
+    const kind = { src: "SOURCE", scan: "SCAN", red: "REDUCER", fin: "FINALIZER", coord: "COORDINATOR" }[selected.kind];
+    document.getElementById("ins-kicker").textContent = `${kind} · ${mode === "cf" ? "CLOUDFLARE" : "SINGLE MACHINE"}`;
+    document.getElementById("ins-title").textContent = title;
+    document.getElementById("ins-text").textContent = info[mode];
+    document.getElementById("ins-code").textContent = info.code;
+  }
+
+  for (const b of document.querySelectorAll(".mode-switch button")) {
+    b.addEventListener("click", () => {
+      mode = b.dataset.mode;
+      highlight = null;
+      for (const o of document.querySelectorAll(".mode-switch button")) o.setAttribute("aria-pressed", String(o === b));
+      render();
+    });
+  }
+  render();
+
+  // Exchange calculator: every slot runs one scan and one reducer, so the exchange has
+  // slots² edges. Model: two buffers per edge, one being filled and one ready.
+  const state = { cores: 16, frameKiB: 64, ramGiB: 64 };
+  const KiB = 1024, MiB = KiB * 1024, GiB = MiB * 1024;
+  const fmt = (b) => (b >= GiB ? `${(b / GiB).toFixed(b >= 10 * GiB ? 0 : 1)} GiB` : `${Math.round(b / MiB)} MiB`);
+
+  function calc() {
+    const n = state.cores;
+    const edgesN = n * n;
+    const exchange = 2 * edgesN * state.frameKiB * KiB;
+    const ram = state.ramGiB * GiB;
+    const perSlot = Math.max(0, (ram - exchange) / n);
+    const share = exchange / ram;
+    document.getElementById("cores-out").textContent = String(n);
+    document.getElementById("m-edges").textContent = edgesN.toLocaleString("en");
+    document.getElementById("m-edges-sub").textContent = `${n} InProcess, ${(edgesN - n).toLocaleString("en")} channel pairs`;
+    document.getElementById("m-ex").textContent = fmt(exchange);
+    document.getElementById("m-ex-sub").textContent = `${(share * 100).toFixed(share < 0.01 ? 2 : 1)}% of memory: 2 buffers × ${edgesN.toLocaleString("en")} edges × ${state.frameKiB} KiB`;
+    document.getElementById("m-ex-box").classList.toggle("warn", share > 0.05);
+    document.getElementById("m-slot").textContent = fmt(perSlot);
+    document.getElementById("m-slot-sub").textContent = `(${state.ramGiB} GiB − exchange) ÷ ${n} slots, before the OS and page cache`;
+    document.getElementById("m-do").textContent = `${Math.max(1, Math.round(perSlot / (64 * MiB))).toLocaleString("en")}×`;
+    document.getElementById("calc-note").textContent = share > 0.05
+      ? "The exchange grows with the square of the slots. At this size use smaller buffers (a WCS frame may span buffers, as it already spans stream slots), or plan fewer, wider reducers than there are scans."
+      : "The exchange grows with the square of the slots, but at this size it is small. Almost all memory goes to the slots' tables, which is why reducers on one machine seldom spill.";
+  }
+
+  document.getElementById("cores").addEventListener("input", (e) => { state.cores = Number(e.target.value); calc(); });
+  function seg(id, prop) {
+    const buttons = document.querySelectorAll(`#${id} button`);
+    for (const b of buttons) {
+      b.addEventListener("click", () => {
+        state[prop] = Number(b.dataset.v);
+        for (const o of buttons) o.setAttribute("aria-pressed", String(o === b));
+        calc();
+      });
+    }
+  }
+  seg("frame-seg", "frameKiB");
+  seg("ram-seg", "ramGiB");
+  calc();
+})();
+</script>
+<script src="_site.js"></script>
+</body>
+</html>

@@ -34,6 +34,14 @@
       title: "A query in motion",
       blurb: "Bounded mailboxes, RPC streams, and backpressure keep the host from buffering forever.",
     },
+    {
+      id: "05",
+      href: "05-one-graph-two-hosts.html",
+      short: "Hosts",
+      nav: "05 Hosts",
+      title: "One graph, two hosts",
+      blurb: "The same plan on every core of one machine, or across Durable Objects.",
+    },
   ]);
 
   const SOURCE = "https://github.com/davidgtonge/wcol";

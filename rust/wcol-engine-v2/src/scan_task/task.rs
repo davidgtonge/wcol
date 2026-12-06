@@ -69,9 +69,11 @@ pub struct ScanTask {
     timings: Timings,
 }
 
+/// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
+/// whichever is larger.
 enum Output {
-    Rows(RowOutput),
-    Combine(CombineOutput),
+    Rows(Box<RowOutput>),
+    Combine(Box<CombineOutput>),
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -103,11 +105,11 @@ impl ScanTask {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
         let output = match &program.output {
-            ScanOutput::Rows(rows) => Output::Rows(RowOutput::open(rows, catalog)?),
-            ScanOutput::Combine(combine) => Output::Combine(
+            ScanOutput::Rows(rows) => Output::Rows(Box::new(RowOutput::open(rows, catalog)?)),
+            ScanOutput::Combine(combine) => Output::Combine(Box::new(
                 CombineOutput::open(combine, catalog, slot_bytes, batch_rows)
                     .map_err(ScanTaskError::Combine)?,
-            ),
+            )),
         };
         let filter = filter(&program.filter, catalog).map_err(ScanTaskError::Open)?;
         let source = ParquetScanV2::open(&program.source, catalog, batch_rows)

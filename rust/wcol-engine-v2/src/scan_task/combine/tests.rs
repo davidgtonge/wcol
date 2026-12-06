@@ -286,11 +286,17 @@ fn a_build_takes_kept_rows_until_it_is_full() {
         places: &places,
     };
     let selection = every_third_dropped(10);
+    let partials = Partials::of(&schema, &inputs);
+    assert!(
+        matches!(partials, Partials::Rows),
+        "approx distinct keeps a partial a row"
+    );
     // Kept: 0, 2, 3, then 5 waits for the next build.
     let next = build(
         &mut built,
         &schema,
         &inputs,
+        &partials,
         columns,
         Some(&selection),
         0..10,
@@ -323,6 +329,7 @@ fn a_build_takes_kept_rows_until_it_is_full() {
         &mut built,
         &schema,
         &inputs,
+        &partials,
         columns,
         Some(&selection),
         5..10,
@@ -333,6 +340,7 @@ fn a_build_takes_kept_rows_until_it_is_full() {
         &mut built,
         &schema,
         &inputs,
+        &partials,
         columns,
         Some(&selection),
         9..10,
@@ -368,9 +376,20 @@ fn a_key_longer_than_a_frame_holds_is_an_error() {
         batch: &column,
         places: &places,
     };
-    let built_one = build(&mut built, &config.schema, &inputs, columns, None, 0..1);
-    assert_eq!(built_one, Ok(1));
-    let err = build(&mut built, &config.schema, &inputs, columns, None, 0..2).unwrap_err();
+    let partials = Partials::of(&config.schema, &inputs);
+    let mut build_to = |end| {
+        build(
+            &mut built,
+            &config.schema,
+            &inputs,
+            &partials,
+            columns,
+            None,
+            0..end,
+        )
+    };
+    assert_eq!(build_to(1), Ok(1));
+    let err = build_to(2).unwrap_err();
     assert!(err.contains("longer than a frame holds"), "{err}");
 }
 
@@ -419,22 +438,23 @@ fn run(
 }
 
 /// A combiner that fills mid-batch flushes, and takes the rest of the batch after: every kept
-/// row is in the frames once, each group on one partition, and the passed rows add up.
+/// row is in the frames once, each group on one partition, and the passed rows add up. Keys
+/// come in runs of two, folded unless approx distinct keeps a partial a row.
 #[test]
 fn a_full_combiner_flushes_mid_batch_and_takes_the_rest() {
     let catalog = catalog();
-    let job = |table_bytes| {
-        combine(
-            vec![0],
-            vec![
-                agg(AggKind::CountStar, None, 0),
-                agg(AggKind::Sum, Some(1), 1),
-                agg(AggKind::ApproxDistinct, Some(0), 0),
-            ],
-            table_bytes,
-        )
+    let job = |table_bytes, sketched: bool| {
+        let mut aggregates = vec![
+            agg(AggKind::CountStar, None, 0),
+            agg(AggKind::Sum, Some(1), 1),
+        ];
+        if sketched {
+            aggregates.push(agg(AggKind::ApproxDistinct, Some(0), 0));
+        }
+        combine(vec![0], aggregates, table_bytes)
     };
-    let rows = Rows::new(2000);
+    let mut rows = Rows::new(2000);
+    rows.ints = (0..2000).map(|r| r / 2).collect();
     let columns = rows.columns();
     let batch = WcolBatch {
         row_count: 2000,
@@ -442,50 +462,52 @@ fn a_full_combiner_flushes_mid_batch_and_takes_the_rest() {
         columns: &columns,
     };
     let selection = every_third_dropped(2000);
-    let mut expected = Merged::new();
-    for r in (0..2000).filter(|r| r % 3 != 1) {
-        let (key, sum, sketched) = match r % 5 {
-            4 => (i64::MIN, 0.0, 0),
-            _ => (r as i64, r as f64 + 1.5, 1),
-        };
-        let entry = expected.entry(key).or_default();
-        *entry = (entry.0 + 1, entry.1 + sum, entry.2 + sketched);
-    }
-    let small = config(&job(0), &catalog, SLOT).err();
-    let Some(Unsupported::Budget(least)) = small else {
-        panic!("{small:?}");
-    };
-    for (table_bytes, flushes) in [(4 << 20, false), (least as u64 + 4096, true)] {
-        let mut output = CombineOutput::open(&job(table_bytes), &catalog, SLOT, 2000).unwrap();
-        let schema = output.schema.clone();
-        let (frames, takes) = run(&mut output, &batch, &selection);
-        assert_eq!(takes > 1, flushes, "{table_bytes} bytes: {takes} takes");
-        let (mut merged, mut passed) = (Merged::new(), 0);
-        let mut partition_of = BTreeMap::new();
-        for (port, payload) in &frames {
-            let snapshot = snapshot_of(&schema, payload).unwrap();
-            passed += snapshot.passed_rows;
-            for group in snapshot.groups {
-                let key = match group.key[..] {
-                    [PartialKeyPart::Int(v)] => v as i64,
-                    [PartialKeyPart::Null] => i64::MIN,
-                    ref other => panic!("{other:?}"),
-                };
-                assert_eq!(*partition_of.entry(key).or_insert(*port), *port, "{key}");
-                let [count, sum, sketch] = &group.stats[..] else {
-                    panic!("{:?}", group.stats);
-                };
-                let entry = merged.entry(key).or_default();
-                *entry = (
-                    entry.0 + count.count,
-                    entry.1 + sum.sum_f,
-                    entry.2 + sketch.count,
-                );
-            }
+    for sketched in [true, false] {
+        let mut expected = Merged::new();
+        for r in (0..2000).filter(|r| r % 3 != 1) {
+            let (key, sum, seen) = match r % 5 {
+                4 => (i64::MIN, 0.0, 0),
+                _ => (r as i64 / 2, r as f64 + 1.5, u64::from(sketched)),
+            };
+            let entry = expected.entry(key).or_default();
+            *entry = (entry.0 + 1, entry.1 + sum, entry.2 + seen);
         }
-        assert_eq!(passed, selection.selected_count(), "{table_bytes} bytes");
-        assert_eq!(merged, expected, "{table_bytes} bytes");
-        assert!(partition_of.values().any(|&p| p == 0) && partition_of.values().any(|&p| p == 1));
+        let small = config(&job(0, sketched), &catalog, SLOT).err();
+        let Some(Unsupported::Budget(least)) = small else {
+            panic!("{small:?}");
+        };
+        for (table_bytes, flushes) in [(4 << 20, false), (least as u64 + 4096, true)] {
+            let at = format!("{table_bytes} bytes, sketched {sketched}");
+            let job = job(table_bytes, sketched);
+            let mut output = CombineOutput::open(&job, &catalog, SLOT, 2000).unwrap();
+            let schema = output.schema.clone();
+            let (frames, takes) = run(&mut output, &batch, &selection);
+            assert_eq!(takes > 1, flushes, "{at}: {takes} takes");
+            let (mut merged, mut passed) = (Merged::new(), 0);
+            let mut partition_of = BTreeMap::new();
+            for (port, payload) in &frames {
+                let snapshot = snapshot_of(&schema, payload).unwrap();
+                passed += snapshot.passed_rows;
+                for group in snapshot.groups {
+                    let key = match group.key[..] {
+                        [PartialKeyPart::Int(v)] => v as i64,
+                        [PartialKeyPart::Null] => i64::MIN,
+                        ref other => panic!("{other:?}"),
+                    };
+                    assert_eq!(*partition_of.entry(key).or_insert(*port), *port, "{key}");
+                    let [count, sum, sketch @ ..] = &group.stats[..] else {
+                        panic!("{:?}", group.stats);
+                    };
+                    let seen = sketch.first().map_or(0, |s| s.count);
+                    let entry = merged.entry(key).or_default();
+                    *entry = (entry.0 + count.count, entry.1 + sum.sum_f, entry.2 + seen);
+                }
+            }
+            assert_eq!(passed, selection.selected_count(), "{at}");
+            assert_eq!(merged, expected, "{at}");
+            let ports = partition_of.values();
+            assert!(ports.clone().any(|&p| p == 0) && ports.clone().any(|&p| p == 1));
+        }
     }
 }
 
@@ -516,7 +538,8 @@ fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
     let config = config(&job, &catalog, SLOT).unwrap();
     let schema = config.schema.clone();
     let inputs = Inputs::of(&job, &catalog).unwrap();
-    let mut fold = Fold::of(schema.aggs(), &inputs).expect("a keyless combine folds");
+    let runs = Partials::of(&schema, &inputs);
+    assert!(matches!(runs, Partials::Runs(_)), "a keyless combine folds");
     let rows = Rows::new(2000);
     let columns = rows.columns();
     let batch = WcolBatch {
@@ -545,6 +568,7 @@ fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
             &mut rows_built,
             &schema,
             &inputs,
+            &Partials::Rows,
             columns,
             selection,
             range.clone(),
@@ -556,10 +580,11 @@ fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
             agg::merge_row(schema.aggs(), &mut merged, &mut arena, words, &[]).unwrap();
         }
         let mut folded = Built::new(&schema, &config, 1);
-        let next = fold::build(
-            &mut fold,
+        let next = build(
             &mut folded,
             &schema,
+            &inputs,
+            &runs,
             columns,
             selection,
             range.clone(),
@@ -575,10 +600,11 @@ fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
     }
     // A build that keeps no row adds nothing.
     let mut folded = Built::new(&schema, &config, 1);
-    let next = fold::build(
-        &mut fold,
+    let next = build(
         &mut folded,
         &schema,
+        &inputs,
+        &runs,
         columns,
         Some(&none),
         0..2000,
@@ -586,24 +612,255 @@ fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
     assert_eq!((next, folded.rows), (Ok(2000), 0));
 }
 
-/// A key, or a sketch, keeps a partial a row.
+/// Each partial's run, and its states: its key's first row, the row after its last, then
+/// each aggregate's state.
+type Partial = (u32, u32, Vec<State>);
+
+fn partials_of(built: &Built, schema: &Schema) -> Vec<Partial> {
+    let rw = schema.row_words();
+    (0..built.rows)
+        .map(|i| {
+            let words = &built.words[i * rw..][..rw];
+            let states = agg::spans(schema.aggs())
+                .map(|(agg, span)| agg::read(agg, &words[span]))
+                .collect();
+            (built.from[i], built.ends[i], states)
+        })
+        .collect()
+}
+
+/// Kept rows with equal keys, one after another, make one partial, across the rows dropped
+/// between them: NULL equals NULL and -0.0 equals 0.0; a NaN equals nothing. A row joining a
+/// run needs no room, and one starting a run waits for the next build when there is none.
 #[test]
-fn only_a_keyless_combine_without_sketches_folds() {
+fn kept_rows_with_equal_keys_one_after_another_make_one_partial() {
     let catalog = catalog();
-    let folds = |group_by, aggregates| {
+    let job = combine(
+        vec![0, 1],
+        vec![
+            agg(AggKind::CountStar, None, 0),
+            agg(AggKind::Sum, Some(0), 0),
+        ],
+        4 << 20,
+    );
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let schema = config.schema.clone();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let partials = Partials::of(&schema, &inputs);
+    let nan = f64::NAN;
+    // Row 1 and every third after it are dropped when filtered.
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: &[7, 9, 7, 0, 0, 0, 7, 7, 7],
+            nulls: &[1, 1, 1, 0, 0, 0, 1, 1, 1],
+        },
+        WcolColumn::F64 {
+            column: 1,
+            values: &[0.0, 9.0, -0.0, 1.0, 1.0, 1.0, nan, nan, nan],
+            nulls: &[1; 9],
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: 9,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut places = Places::default();
+    place(&mut places, &inputs, &batch).unwrap();
+    let columns = Columns {
+        batch: batch.columns,
+        places: &places,
+    };
+    let filtered = every_third_dropped(9);
+    let built_to = |end, capacity, selection: Option<&SelectionMask>| {
+        let mut built = Built::new(&schema, &config, capacity);
+        let rows = 0..end;
+        let next = build(
+            &mut built, &schema, &inputs, &partials, columns, selection, rows,
+        );
+        (next.unwrap(), partials_of(&built, &schema))
+    };
+    let built = |capacity, selection| built_to(9, capacity, selection);
+    let count = |n| State::Count(n);
+    let sum = |count, value| State::Int { count, value };
+    let one = |from, g| (from, from + 1, vec![count(1), sum(1, g)]);
+    assert_eq!(
+        built(9, None),
+        (
+            9,
+            vec![
+                one(0, 7),
+                one(1, 9),
+                one(2, 7),
+                (3, 6, vec![count(3), sum(0, 0)]),
+                one(6, 7),
+                one(7, 7),
+                one(8, 7),
+            ]
+        )
+    );
+    let filtered_runs = vec![
+        (0, 3, vec![count(2), sum(2, 14)]),
+        (3, 6, vec![count(2), sum(0, 0)]),
+        one(6, 7),
+        one(8, 7),
+    ];
+    assert_eq!(built(9, Some(&filtered)), (9, filtered_runs.clone()));
+    // Runs of a row each, their states taken a row at a time.
+    assert_eq!(
+        built_to(3, 9, None),
+        (3, vec![one(0, 7), one(1, 9), one(2, 7)])
+    );
+    // Row 6 starts a run, with no room left for it.
+    assert_eq!(built(2, Some(&filtered)), (6, filtered_runs[..2].to_vec()));
+    // Rows 4 and 5 join the last partial a full build holds.
+    let (next, runs) = built(4, None);
+    assert_eq!((next, runs[3].0, runs[3].1), (6, 3, 6));
+    // A run's key is its first row's: -0.0 is written as 0.0.
+    let mut built = Built::new(&schema, &config, 9);
+    build(
+        &mut built,
+        &schema,
+        &inputs,
+        &partials,
+        columns,
+        Some(&filtered),
+        0..9,
+    )
+    .unwrap();
+    let batch = built.batch();
+    let key = |i| read_key(&schema, batch.key(i)).collect::<Vec<_>>();
+    assert_eq!(key(0), [Part::Int(7), Part::Float(0.0)]);
+    assert_eq!(key(1), [Part::Null, Part::Float(1.0)]);
+}
+
+/// A keyed build's partials, a run each, merge to what its rows' partials merge to, group by
+/// group, word for word: runs broken by either key part, NULLs, signed zeros, NaNs and dropped
+/// rows, with every aggregate folds.
+#[test]
+fn a_keyed_build_folds_each_run_into_the_partial_its_rows_merge_to() {
+    use AggKind::{Avg, Count, CountStar, Max, Min, Sum};
+    let catalog = catalog();
+    let job = combine(
+        vec![0, 1],
+        vec![
+            agg(CountStar, None, 0),
+            agg(Count, Some(2), 0),
+            agg(Sum, Some(0), 3),
+            agg(Min, Some(0), -2),
+            agg(Max, Some(0), 5),
+            agg(Avg, Some(0), 0),
+            agg(Min, Some(1), 0),
+            agg(Max, Some(1), 2),
+        ],
+        4 << 20,
+    );
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let schema = config.schema.clone();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let runs = Partials::of(&schema, &inputs);
+    let n = 2000;
+    // Runs of 20 and 8 rows; 0.0 then -0.0 is one run, and the NaNs a partial each.
+    let floats = [0.0, -0.0, 2.5, f64::NAN, 1.5, 0.0, 3.5, 4.5];
+    let words: Vec<String> = (0..n).map(|r| format!("w{}", r / 4 % 3)).collect();
+    let mut offsets = vec![0];
+    for word in &words {
+        offsets.push(offsets.last().unwrap() + word.len() as u32);
+    }
+    let ints: Vec<i64> = (0..n).map(|r| (r / 20 % 4) as i64).collect();
+    let int_nulls: Vec<u8> = (0..n).map(|r| u8::from(r / 20 % 6 != 5)).collect();
+    let floats: Vec<f64> = (0..n).map(|r| floats[r / 8 % 8]).collect();
+    let float_nulls: Vec<u8> = (0..n).map(|r| u8::from(r % 61 != 60)).collect();
+    let text_nulls: Vec<u8> = (0..n).map(|r| u8::from(r % 11 != 10)).collect();
+    let bytes = words.concat().into_bytes();
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: &ints,
+            nulls: &int_nulls,
+        },
+        WcolColumn::F64 {
+            column: 1,
+            values: &floats,
+            nulls: &float_nulls,
+        },
+        WcolColumn::Utf8 {
+            column: 2,
+            offsets: &offsets,
+            bytes: &bytes,
+            nulls: &text_nulls,
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut places = Places::default();
+    place(&mut places, &inputs, &batch).unwrap();
+    let columns = Columns {
+        batch: batch.columns,
+        places: &places,
+    };
+    let rw = schema.row_words();
+    let merged = |built: &Built| {
+        let mut groups = BTreeMap::<Vec<u8>, Vec<u64>>::new();
+        let mut arena = sketch::Arena::new(0).unwrap();
+        let batch = built.batch();
+        for i in 0..built.rows {
+            let group = groups.entry(batch.key(i).to_vec()).or_insert(vec![0; rw]);
+            let words = &batch.rows[i * rw..][..rw];
+            agg::merge_row(schema.aggs(), group, &mut arena, words, &[]).unwrap();
+        }
+        groups
+    };
+    let filtered = every_third_dropped(n);
+    for (selection, range) in [
+        (None, 0..n),
+        (Some(&filtered), 0..n),
+        (Some(&filtered), 5..1234),
+    ] {
+        let built = |partials: &Partials| {
+            let mut built = Built::new(&schema, &config, n);
+            let next = build(
+                &mut built,
+                &schema,
+                &inputs,
+                partials,
+                columns,
+                selection,
+                range.clone(),
+            );
+            assert_eq!(next, Ok(range.end), "{range:?}");
+            built
+        };
+        let (rows, folded) = (built(&Partials::Rows), built(&runs));
+        assert!(
+            folded.rows < rows.rows / 2,
+            "{} of {}",
+            folded.rows,
+            rows.rows
+        );
+        assert_eq!(merged(&folded), merged(&rows), "{range:?}");
+    }
+}
+
+/// Only a sketch keeps a partial a row: keyed, keyless and COUNT(DISTINCT) combines fold runs.
+#[test]
+fn only_a_combine_with_sketches_keeps_a_partial_a_row() {
+    let catalog = catalog();
+    let runs = |group_by, aggregates| {
         let job = combine(group_by, aggregates, 4 << 20);
         let schema = config(&job, &catalog, SLOT).unwrap().schema;
-        Fold::of(schema.aggs(), &Inputs::of(&job, &catalog).unwrap()).is_some()
+        let inputs = Inputs::of(&job, &catalog).unwrap();
+        matches!(Partials::of(&schema, &inputs), Partials::Runs(_))
     };
     let sum = agg(AggKind::Sum, Some(0), 0);
-    assert!(folds(vec![], vec![sum.clone()]));
-    assert!(!folds(vec![2], vec![sum.clone()]));
-    assert!(!folds(
-        vec![],
-        vec![agg(AggKind::CountDistinct, Some(0), 0)]
-    ));
-    assert!(!folds(
-        vec![],
-        vec![sum, agg(AggKind::ApproxDistinct, Some(1), 0)]
-    ));
+    let sketch = agg(AggKind::ApproxDistinct, Some(1), 0);
+    assert!(runs(vec![], vec![sum.clone()]));
+    assert!(runs(vec![2], vec![sum.clone()]));
+    assert!(runs(vec![], vec![agg(AggKind::CountDistinct, Some(0), 0)]));
+    assert!(!runs(vec![], vec![sum, sketch.clone()]));
+    assert!(!runs(vec![2], vec![sketch]));
 }

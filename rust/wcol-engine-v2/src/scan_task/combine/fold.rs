@@ -1,13 +1,14 @@
-//! A combine with no key, no GROUP BY and no COUNT(DISTINCT): every kept row is in the one
-//! group, so a build folds its rows into one partial rather than one a row. Each distinct
-//! input is folded once, in a loop over its column, and each aggregate's state is derived
+//! A combine without sketches folds each run of kept rows with equal keys, one after another,
+//! into one partial, rather than one a row: rows of a clustered key (`UserID` in file order)
+//! cost a partial a run. With no key, a build's kept rows are one run. Each distinct input is
+//! folded once a run, in a loop over the build's runs, and each aggregate's state is derived
 //! from its input's fold: `SUM(c)`, `SUM(c + 1)` … `SUM(c + 89)` read `c` once.
 //!
 //! A fold's states are those the combiner would have merged from the rows' partials. An
 //! integer's offset is derived exactly: `SUM(c + k)` is `Σc + k·n`, `MIN(c + k)` is
 //! `MIN(c) + k`. A float's offset is added to each value, as a row's partial adds it, and its
-//! sum is added in row order: within a build, the rounding the rows' partials merged would
-//! have. Across builds a build's sum joins the group's as one value, `acc + (x1 + … + xn)`
+//! sum is added in row order: within a run, the rounding the rows' partials merged would
+//! have. Across runs a run's sum joins the group's as one value, `acc + (x1 + … + xn)`
 //! rather than `(acc + x1) + …`: another valid order, as scans' partials already are.
 //!
 //! A sketch folds no cheaper than the combiner merges it, so approx distinct keeps a partial
@@ -17,24 +18,31 @@ use std::ops::Range;
 
 use wcol_engine::for_v2::query::{float_key, key_to_f64, SelectionMask};
 use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::schema::{put_key, Schema};
 
 use super::{value, Built, Columns, Inputs, Value};
 
-/// What a keyless combine folds, and the scratch of each build's folds.
+/// What a combine folds: each distinct input, and the aggregates each fold gives a state.
 pub(super) struct Fold {
     inputs: Vec<Input>,
-    /// Each aggregate's input and offset.
-    uses: Vec<Use>,
-    folded: Vec<Folded>,
+    /// COUNT(*)'s, given the fold of a run's rows.
+    rows: Vec<Feed>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Input {
     column: u32,
     kind: Kind,
     /// An aggregate that reads it: where its column is placed.
     agg: usize,
+    feeds: Vec<Feed>,
+}
+
+/// An aggregate a fold gives a state: its words in a partial, and its offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Feed {
+    agg: Agg,
+    span: Range<usize>,
+    offset: i8,
 }
 
 /// What a fold of a column keeps.
@@ -46,13 +54,6 @@ enum Kind {
     Int,
     /// The same of each value plus `offset`, the least and greatest by [`float_key`].
     Float { offset: i8 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Use {
-    /// `None` for COUNT(*).
-    input: Option<usize>,
-    offset: i8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,15 +74,12 @@ enum Folded {
 }
 
 impl Fold {
-    /// The fold of a combine whose schema has `aggs`, reading `inputs`; `None` when it has a
-    /// key or sketches, and builds a partial a row.
+    /// The fold of a combine whose schema has `aggs`, reading `inputs`; `None` when it has
+    /// sketches, and builds a partial a row.
     pub(super) fn of(aggs: &[Agg], inputs: &Inputs) -> Option<Self> {
-        if !inputs.keys.is_empty() {
-            return None;
-        }
         let mut found: Vec<Input> = Vec::new();
-        let mut uses = Vec::with_capacity(aggs.len());
-        for (a, (&agg, read)) in aggs.iter().zip(&inputs.aggs).enumerate() {
+        let mut rows = Vec::new();
+        for (a, ((agg, span), read)) in agg::spans(aggs).zip(&inputs.aggs).enumerate() {
             let kind = match agg {
                 Agg::Sketch => return None,
                 Agg::Count => Kind::Present,
@@ -90,74 +88,80 @@ impl Fold {
                     offset: read.offset,
                 },
             };
-            let input = read.column.map(|column| {
-                let same = |input: &Input| input.column == column && input.kind == kind;
-                found.iter().position(same).unwrap_or_else(|| {
-                    found.push(Input {
-                        column,
-                        kind,
-                        agg: a,
-                    });
-                    found.len() - 1
-                })
-            });
-            uses.push(Use {
-                input,
+            let feed = Feed {
+                agg,
+                span,
                 offset: read.offset,
-            });
+            };
+            let Some(column) = read.column else {
+                rows.push(feed);
+                continue;
+            };
+            let same = |input: &&mut Input| input.column == column && input.kind == kind;
+            match found.iter_mut().find(same) {
+                Some(input) => input.feeds.push(feed),
+                None => found.push(Input {
+                    column,
+                    kind,
+                    agg: a,
+                    feeds: vec![feed],
+                }),
+            }
         }
         Some(Self {
-            folded: vec![Folded::Present(0); found.len()],
             inputs: found,
-            uses,
+            rows,
         })
     }
 }
 
-/// Fold the rows `selection` keeps in `rows` into `built`'s one partial, or none when it keeps
-/// none. Returns `rows.end`: a fold takes every row.
-pub(super) fn build(
-    fold: &mut Fold,
+/// Each of `built`'s partials' states, its words zero: the fold of its run, the rows
+/// `selection` keeps from its first row to its end.
+pub(super) fn states(
+    fold: &Fold,
     built: &mut Built,
-    schema: &Schema,
     columns: Columns<'_, '_>,
     selection: Option<&SelectionMask>,
-    rows: Range<usize>,
-) -> Result<usize, String> {
-    let kept = |r: &usize| selection.is_none_or(|s| s.is_selected(*r));
-    (built.rows, built.key_len, built.sketch_len) = (0, 0, 0);
-    let n = rows.clone().filter(kept).count() as u64;
-    if n == 0 {
-        return Ok(rows.end);
+) -> Result<(), String> {
+    let (n, rw) = (built.rows, built.row_words);
+    let runs = || built.from[..n].iter().zip(&built.ends[..n]);
+    let kept = |(&from, &end): (&u32, &u32)| {
+        (from as usize..end as usize).filter(move |&r| selection.is_none_or(|s| s.is_selected(r)))
+    };
+    if !fold.rows.is_empty() {
+        for (run, words) in runs().zip(built.words.chunks_exact_mut(rw)) {
+            let rows = Folded::Present(kept(run).count() as u64);
+            put_states(words, &fold.rows, rows)?;
+        }
     }
-    for (input, folded) in fold.inputs.iter().zip(&mut fold.folded) {
+    for input in &fold.inputs {
         let column = columns
             .agg(input.agg)
             .ok_or("a folded aggregate reads no column")?;
-        let values = rows
-            .clone()
-            .filter(kept)
-            .map(|r| value(column, r))
-            .filter(|v| *v != Value::Null);
-        *folded = fold_values(input.kind, values)?;
+        for (run, words) in runs().zip(built.words.chunks_exact_mut(rw)) {
+            let values = kept(run)
+                .map(|r| value(column, r))
+                .filter(|v| *v != Value::Null);
+            let folded = fold_values(input.kind, values)?;
+            put_states(words, &input.feeds, folded)?;
+        }
     }
-    let len = put_key(schema, &[], &mut built.keys).map_err(|e| format!("an empty key: {e:?}"))?;
-    let words = &mut built.words[..built.row_words];
-    for ((agg, span), u) in agg::spans(schema.aggs()).zip(&fold.uses) {
-        let state = derive(agg, u.input.map(|i| fold.folded[i]), n, u.offset)?;
-        let w = &mut words[span];
-        w.fill(0);
+    Ok(())
+}
+
+/// Write into `words`, a partial's, the states `feeds` take from its run's fold.
+fn put_states(words: &mut [u64], feeds: &[Feed], folded: Folded) -> Result<(), String> {
+    for feed in feeds {
+        let state = derive(feed.agg, folded, feed.offset)?;
         // An empty state's words stay zero, as merging NULL rows' partials leaves them.
         let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
         if count > 0 {
-            agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
+            let agg = feed.agg;
+            agg::write(agg, &mut words[feed.span.clone()], state)
+                .map_err(|e| format!("a {agg:?} state: {e:?}"))?;
         }
     }
-    built.key_len = len;
-    built.key_offsets[1] = len as u32;
-    built.from[0] = rows.start as u32;
-    built.rows = 1;
-    Ok(rows.end)
+    Ok(())
 }
 
 /// The fold of a column's present values.
@@ -189,21 +193,20 @@ fn fold_values<'a>(kind: Kind, values: impl Iterator<Item = Value<'a>>) -> Resul
     }
 }
 
-/// An aggregate's state from its input's fold (none for COUNT(*), of `rows` kept rows), with
-/// its offset. A state of no values is empty, whatever its value.
-fn derive(agg: Agg, folded: Option<Folded>, rows: u64, offset: i8) -> Result<State, String> {
+/// An aggregate's state from its input's fold (for COUNT(*), its rows'), with its offset. A
+/// state of no values is empty, whatever its value.
+fn derive(agg: Agg, folded: Folded, offset: i8) -> Result<State, String> {
     let int = |count, value| State::Int { count, value };
     let float = |count, value| State::Float { count, value };
     let k = i128::from(offset);
     match (agg, folded) {
-        (Agg::Count, None) => Ok(State::Count(rows)),
-        (Agg::Count, Some(Folded::Present(n))) => Ok(State::Count(n)),
-        (Agg::SumInt, Some(Folded::Int { n, sum, .. })) => Ok(int(n, sum + k * i128::from(n))),
-        (Agg::MinInt, Some(Folded::Int { n, min, .. })) => Ok(int(n, i128::from(min) + k)),
-        (Agg::MaxInt, Some(Folded::Int { n, max, .. })) => Ok(int(n, i128::from(max) + k)),
-        (Agg::SumFloat, Some(Folded::Float { n, sum, .. })) => Ok(float(n, sum)),
-        (Agg::MinFloat, Some(Folded::Float { n, min, .. })) => Ok(float(n, key_to_f64(min))),
-        (Agg::MaxFloat, Some(Folded::Float { n, max, .. })) => Ok(float(n, key_to_f64(max))),
+        (Agg::Count, Folded::Present(n)) => Ok(State::Count(n)),
+        (Agg::SumInt, Folded::Int { n, sum, .. }) => Ok(int(n, sum + k * i128::from(n))),
+        (Agg::MinInt, Folded::Int { n, min, .. }) => Ok(int(n, i128::from(min) + k)),
+        (Agg::MaxInt, Folded::Int { n, max, .. }) => Ok(int(n, i128::from(max) + k)),
+        (Agg::SumFloat, Folded::Float { n, sum, .. }) => Ok(float(n, sum)),
+        (Agg::MinFloat, Folded::Float { n, min, .. }) => Ok(float(n, key_to_f64(min))),
+        (Agg::MaxFloat, Folded::Float { n, max, .. }) => Ok(float(n, key_to_f64(max))),
         (agg, folded) => Err(format!("a {agg:?} of {folded:?}")),
     }
 }

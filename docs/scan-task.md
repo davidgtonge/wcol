@@ -623,6 +623,70 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   MiB): its buffers are zero-filled at open. Opening small and growing on use, as in the
   reducer's option A, would cut that. Ask before starting.
 
+## Runs of equal keys fold into one partial (2026-12-06)
+
+- **Why.** Q4 and Q15 group 2,001,312 rows by `UserID` into 280,076 groups, but in file order
+  the rows fall into 282,679 runs of equal `UserID`. Every row still became a partial: a
+  `put_key`, an `upsert` and a `merge_row` each, about 7 per group.
+- **What changed (`combine.rs`, `combine/fold.rs`).** `Partials::of` chooses how a build
+  makes partials. `Runs` is every combine without sketches; `Rows`, a partial per row, is
+  left only for approx distinct.
+  - `keys` compares each kept row's key values with the last row's. An equal row joins the
+    last partial, whose run (`Built::from` to `Built::ends`) is the kept rows between, and it
+    needs no room. A new key needs room as before.
+  - Equal values make equal keys: `put_key` writes -0.0 as 0.0, and equal text hashes
+    equally. A NaN equals nothing, so it starts a partial, which the combiner then merges.
+  - `fold::states` folds each run, as the keyless fold folded a build. Each input is folded
+    once per run and gives the states of the aggregates it feeds, whose spans are found at
+    open. With no key, a build's kept rows are one run, and `keys` stops at its first kept
+    row.
+  - A build whose runs are each one row takes its states a row at a time instead: the same
+    states, cheaper than folding runs of one. Unique keys such as Q32's `WatchID` went 162 →
+    190 ms before this.
+  - An empty state's words now stay zero in the per-row path too, as they do in a fold. So
+    the two paths write the same words.
+  - A run's float SUM joins its group as one value: the reordering the keyless fold already
+    made. ClickBench has no float SUM.
+  - The task's outputs are now both boxed, and the fold inside a combine is not. Its run ends
+    took `Combine` past clippy's `large_enum_variant` limit beside `Rows` in the workspace
+    build, and boxing `Combine` alone left `Rows` past it the other way.
+- **Measured** on AC power, Low Power Mode off, load about 2.5–3: `scan_split`, 2m subset,
+  1 scan, fastest of 3, two rounds alternating with `f305249`. In ms:
+
+  | query | total | build | merge |
+  |---|---|---|---|
+  | Q4 | 59.9 → 29.9 | 27.4 → 15.9 | 23.4 → 4.9 |
+  | Q15 | 57.0 → 25.8 | 23.8 → 11.6 | 23.8 → 5.0 |
+  | Q9 | 127.5 → 67.3 | 59.2 → 37.5 | 46.8 → 8.7 |
+  | Q8 | 74.7 → 40.3 | 36.3 → 21.6 | 24.8 → 5.2 |
+  | Q5 | 75.0 → 41.7 | 41.2 → 23.1 | 19.7 → 4.7 |
+  | Q16 | 90.7 → 60.7 | 38.2 → 25.4 | 26.7 → 9.8 |
+  | D1 | 57.7 → 19.4 | 28.4 → 11.1 | 21.0 → 0.0 |
+  | D5 | 85.4 → 47.5 | 50.2 → 29.4 | 21.1 → 4.1 |
+  | Q32 | 161.6 → 167.3 | 50.1 → 53.4 | 49.1 → 50.9 |
+  | A1 | 64.5 → 66.9 | 18.3 → 21.2 | 41.0 → 40.5 |
+
+  Every query's scans together: 3,657 → 3,310. The rest are within about ±3%. Unique keys
+  pay the key comparison; Q30 and A1, whose builds hold some short runs, pay folding them.
+- **Tests.** New unit tests check:
+  - exact run boundaries: NULL equals NULL, -0.0 equals 0.0, a NaN equals nothing, a run
+    spans dropped rows, a row joining needs no room, and a run of single rows takes per-row
+    states;
+  - that on 2,000 rows with two key parts and every folded aggregate, the runs merge, group
+    by group and word for word, to what the per-row partials merge to, whole and filtered;
+  - the full-combiner flush test, now with keys in runs of two, folded and with a sketch.
+- **Breaks:** 10, all caught by the unit tests:
+  - comparing only the first key part;
+  - a joining row not extending its run;
+  - room checked before a row joins its run;
+  - the last key not kept;
+  - COUNT(*) counting dropped rows;
+  - inputs folding dropped rows;
+  - builds with runs taking per-row states;
+  - runs of two taking per-row states;
+  - per-row empty states written;
+  - a run starting at its last row.
+
 ## Deferred while the native host comes first (2026-12-06)
 
 The user is focusing on the native host, not Wasm or Workers, until the first v2 benchmark

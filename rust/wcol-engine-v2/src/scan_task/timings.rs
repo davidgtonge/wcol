@@ -12,7 +12,7 @@ pub struct Timings {
     pub source: u64,
     /// The filter's selection of each batch.
     pub filter: u64,
-    /// A combine's one-row partials, or a row output's projection and copy.
+    /// A combine's partials, or a row output's projection and copy.
     pub build: u64,
     /// The combiner merging partials into its table.
     pub merge: u64,

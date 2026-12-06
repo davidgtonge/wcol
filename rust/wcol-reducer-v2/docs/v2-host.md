@@ -37,7 +37,8 @@ Checked against the code on `reducer-v2` and the fork's worktree (`wcol-phase6`)
   `step`, and lends each batch's columns until the next step: integers, doubles, byte arrays,
   or dictionary ids with the row group's dictionary, with one presence byte per row. It does no
   filtering or pruning.
-- **The fork's adapter** (`ops/parquet_scan_v2.rs`, uncommitted in `wcol-phase6`) lends scanner
+- **The fork's adapter** (`ParquetScanV2`, now `wcol-engine-v2`'s `scan_task/source.rs` on
+  `scanner-v2-integration`, uncommitted as of 2026-12-06) lends scanner
   batches to the engine's graph as `WcolBatch` views. The engine's `BatchFilter` already runs on
   those views. The fork's `program/scan_v2.rs` sizes a scan (`SCAN_BYTES_LIMIT`, 60 MiB).
 - **v2's table** takes canonical keys and state rows, and reports `Consumed::Full` without
@@ -319,6 +320,64 @@ The finaliser program, signed off 2026-12-06:
 - Shard exports of either host stay outside `parquet_export_shard_task_ids`, so neither is
   concatenated.
 
+The runner, signed off 2026-12-06. It amends decision 5 as `native-host.md`
+decision 2 does (approved 2026-12-06): `run_native` is that design's single-thread executor,
+with bounded edges, rather than a tier-by-tier loop over edges buffered without bound.
+- **`plan/run_native/`** (new, `wcol-plan`): `run_native(exec, sources, order) ->
+  Result<NativeRun, NativeError>`. `NativeRun` holds each sink's bytes (a task with no
+  outgoing edge: the root, or each part of a scan export) and the bytes spilled. Errors are
+  typed: `Graph`, `Open`, `Task`, `Stalled` and `Scheduler`.
+- **A run that cannot go on fails, never hangs.** Suppose no task is runnable and no read,
+  spill op or completion is outstanding, but tasks are unfinished. Then the run fails with
+  `Stalled`, giving each unfinished task's `Wait`:
+  - `Output`: a slot it filled, which no consumer takes;
+  - `Input`: an edge that has not ended;
+  - `Nothing`: its program waits on something the graph does not give it.
+- **`run.rs`, the pure core:** `Run { Idle, Queued, Running, Notified, Finished }`, with
+  `wake`, `start`, `park` and `finish`. A wrong transition is a `BadTransition`, not a panic.
+  There is no `Failed`: a failed task ends the run here, and the threaded executor, which must
+  cancel other workers' tasks, adds it.
+- **`wiring.rs`, pure:** plan edges as ports, numbered as Workers numbers them. An edge leaves
+  on its partition's port (0 for the whole stream) and enters on its place among the
+  consumer's edges, in plan order. Each output port has exactly one edge; a task with none is a
+  sink on port 0. A task's tier is its longest path from a scan. Port sizes are
+  `Slots::for_ports`, as on Workers.
+- **`claims.rs`, pure:** the coordinator's rule from `unit-claims.ts`. A claim takes the front
+  of the fullest queue in the scan's group: its own on a tie, else the first in task order.
+- **The executor** runs a task until blocked:
+  1. apply its completions;
+  2. move bytes on its edges, waking the other end;
+  3. `step(100)`;
+  4. take an offered read or spill op;
+  5. move bytes again;
+  6. repeat while any of that made progress.
+
+  This is Workers' idle rule (`runAdvance` in `stream-pool.ts`): it never reads
+  `STEP_RUNNABLE`, which says only that the task is not finished. A task finishes once its
+  session has finished and every output port is done.
+  - The move after the step hands a finished stream's end to its consumer.
+  - If the consumer's slot is full, the consumer takes the end itself after reading the slot.
+- **Edges copy through today's port API.** An edge copies the producer's output slot into the
+  consumer's input slot in pieces the input slot holds, and releases the output slot once all
+  of it is across. So the two ends need not be the same size until the buffer-moving calls
+  (native-host stage 1). An edge that carried no bytes ends with `input_absent`, as an
+  unopened stream is sealed on Workers; any other ends with `input_end`, after its last byte.
+- **Order.** `Tiers` picks the runnable task of the earliest tier, then plan order.
+  `Seeded(seed)` picks at random and delays each read and spill op by 0 to 8 task runs, on a
+  virtual clock.
+- **I/O.**
+  - Claims are answered at once.
+  - Reads are served from `sources`.
+  - Spill ops (`RUN_PUT`, `RUN_COMMIT`, `RUN_READ`) are served from memory, per task, with the
+    engine's own payload decoders.
+  - Every completion is applied by the task's next run, never by the server.
+- Workers' scratch (1 MiB) and budget share 1 for every task.
+- **`ReducerV2` is checked `Send` at compile time** (`native-host.md` section 7), so v2's
+  drivers stay movable between threads. The session is not `Send` yet: the engine's driver
+  holds its spill bridge in an `Rc` until cut-over. The single-thread executor needs neither.
+- `run_hash_aggregate`, `run_graph` and `query_bench` stay, to move onto it at cut-over
+  (decision 5).
+
 Tests:
 - The `"host"` hint: `engine`, `v2`, absent, invalid, and `"reducer"` refused.
 - `V2` on a job v2 cannot run is a typed planning error, never an engine plan.
@@ -328,6 +387,33 @@ Tests:
 - The runner on the old host equals `run_hash_aggregate` and `run_graph` on the runtime
   fixtures: gather, hash (with spill), rows, Parquet parts and range sort. v2 reducers fed v2
   frames through it equal the engine adapter's merge.
+  - As built: `run_graph` on 1 and 3 nodes, in tier order and 20 seeds. The cases are
+    - JSON aggregates, COUNT(DISTINCT), a top-k and rows;
+    - a scan export's parts, an ordered file and an aggregate file.
+
+    An ordered answer has the same rows in order, and an unordered one the same rows. Bytes
+    can differ, because frames are cut, and units claimed, in the order tasks run.
+  - A hash job (scans, reducers, finaliser), with and without spill, gives its gather's rows
+    in every order. `run_graph` cannot run three tiers, so the gather is the reference, not
+    `run_hash_aggregate`, which stops before the finaliser.
+  - Still to come: range sort, which needs its sample pass; and the v2 host, which needs the
+    fork's scan task.
+  - A hash job with one scan removed fails with `Stalled` in every order. Its reducers wait on
+    `Nothing`, since their programs expect the missing stream, and the root waits on `Input`.
+  - A generated file of 200,000 distinct values:
+    - an ordered export over 1 MiB gives `run_graph`'s rows;
+    - a hash job spilling 150 runs gives the known answer.
+  - Two echo sessions: a 100,000-byte output slot crosses a 64 KiB input slot in two pieces,
+    in order, and ends after its last byte. An edge that carried nothing ends absent.
+  - 18 of 21 deliberate breaks are caught. Today's engine programs cannot reach the other 3:
+    - a task finishing with output held: its ring never holds more than a slot at finish;
+    - a stall's `Output` reason: the engine refuses a port its program does not read;
+    - a spill read at the wrong offset: the engine reducer's runs (about 160 KB) are read
+      whole.
+
+    Reducer v2's merge reads in blocks, so its runs will exercise offsets.
+  - The pure core: every sequence of 10 events checks that no task is queued twice, no
+    wakeup is lost and no finished task runs. Claims and wiring are tested directly.
 
 ## Stage 2 detail: the combiner
 

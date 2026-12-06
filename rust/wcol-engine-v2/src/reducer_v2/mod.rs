@@ -43,6 +43,14 @@ pub(crate) struct ReducerV2 {
     pub(crate) bytes: usize,
 }
 
+/// A threaded native host moves a task between threads (`docs/native-host.md`, section 7), so
+/// v2's drivers must stay `Send`. The session is not yet: the engine's driver holds its spill
+/// bridge in an `Rc`, until cut-over deletes it.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ReducerV2>();
+};
+
 impl ReducerV2 {
     /// The host has run the spill's operation: answer the v2 operation waiting on it.
     pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {

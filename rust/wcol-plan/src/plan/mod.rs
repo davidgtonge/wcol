@@ -22,6 +22,7 @@ pub mod query_dispatch;
 pub mod range_sample;
 pub mod range_sort;
 pub mod result;
+pub mod run_native;
 pub mod sql_parser;
 pub mod to_ir;
 
@@ -49,6 +50,7 @@ pub use execution_graph::{
     WIRE_TAG_METADATA_PARTIAL,
 };
 pub use hash_group::{run_hash_aggregate, HashAggregateStats};
+pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use job::{
     bind_partition_columns, manifest_object_key, parse_job_request, AttemptLog, AttemptReport,
     IdempotencyTable, JobRequest, NamedObject, ObjectLocation,

@@ -11,7 +11,7 @@ use wcol::formats::parquet::plan_footer;
 use wcol::open_wcol_plan;
 use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
 use wcol::plan::result::rows_json;
-use wcol::plan::{ExecutionPlan, RootOutputKind};
+use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind, Wait};
 use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
 use wcol::program::stream_program::{
     OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, PLAN_V2,
@@ -166,12 +166,17 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
     )
 }
 
+/// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).
+fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
+    );
+    job(&body, &[file], nodes)
+}
+
 /// JSON for `sql` over `file` (table `t`).
 fn query(file: &[u8], sql: &str, nodes: u32) -> String {
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
-    );
-    match job(&body, &[file], nodes) {
+    match json_job(file, sql, nodes, "") {
         JobPlan::Json {
             exec: ExecutionPlan::MetadataPartial(partial),
             columns,
@@ -200,6 +205,10 @@ fn export_sized(
     nodes: u32,
     target_file_bytes: u64,
 ) -> (RootOutputKind, Vec<Vec<u8>>) {
+    run_graph(file, &export_job(file, sql, nodes, target_file_bytes))
+}
+
+fn export_job(file: &[u8], sql: Option<&str>, nodes: u32, target_file_bytes: u64) -> ExecutionPlan {
     let sql = sql
         .map(|sql| format!(r#""sql":{sql:?},"#))
         .unwrap_or_default();
@@ -210,7 +219,7 @@ fn export_sized(
         panic!("expected a parquet plan");
     };
     assert_eq!(prefix, "out/");
-    run_graph(file, &exec)
+    exec
 }
 
 fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
@@ -887,4 +896,305 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     // Anything the footer cannot answer still reads rows.
     assert!(!footer_only("SELECT SUM(d) FROM t"));
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));
+}
+
+/// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.
+fn native_orders() -> impl Iterator<Item = Order> {
+    std::iter::once(Order::Tiers).chain((0..20).map(Order::Seeded))
+}
+
+/// Every sink's bytes, in plan order, as `run_native` writes them.
+fn native(file: &[u8], exec: &ExecutionPlan, order: Order) -> Vec<Vec<u8>> {
+    run_native(exec, &[file], order)
+        .unwrap_or_else(|err| panic!("{order:?}: {err}"))
+        .sinks
+        .into_iter()
+        .map(|sink| sink.bytes)
+        .collect()
+}
+
+/// A JSON answer's rows, sorted when `sorted`: an unordered query promises a multiset.
+fn json_rows(json: &str, sorted: bool) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap();
+    let mut rows: Vec<String> = value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.to_string())
+        .collect();
+    if sorted {
+        rows.sort();
+    }
+    rows
+}
+
+/// What two runs of a job must agree on.
+type Same = Box<dyn Fn(&[Vec<u8>]) -> Vec<String>>;
+
+/// On every job `run_graph` can run, every order of `run_native` writes what it does: json
+/// aggregates, rows and top-k, a scan export's parts, an ordered file and an aggregate one.
+/// An ordered answer has the same rows in the same order; an unordered one the same rows.
+/// Bytes can differ: producers' streams interleave, so frames are cut, and scans claim
+/// units, in the order the tasks run.
+#[test]
+fn run_native_writes_what_run_graph_does_in_every_order() {
+    let file = fixture();
+    let parts = |sorted: bool| -> Same {
+        Box::new(move |parts| {
+            let mut rows: Vec<String> = parts
+                .iter()
+                .flat_map(|part| json_rows(&query(part, "SELECT * FROM t", 1), false))
+                .collect();
+            if sorted {
+                rows.sort();
+            }
+            rows
+        })
+    };
+    let mut cases: Vec<(String, ExecutionPlan, Same)> = Vec::new();
+    for nodes in [1, 3] {
+        for (sql, ordered) in [
+            (
+                "SELECT d, COUNT(*) AS c, SUM(p) AS s, AVG(p) AS a FROM t GROUP BY d ORDER BY d",
+                true,
+            ),
+            ("SELECT COUNT(DISTINCT p) AS c FROM t WHERE d > 3", true),
+            ("SELECT d, p FROM t ORDER BY p DESC, d LIMIT 7", true),
+            ("SELECT d, MAX(p) AS m FROM t GROUP BY d", false),
+            // Under the 1000-row cap: a capped unordered answer may keep any of its rows.
+            ("SELECT d, p FROM t WHERE d < 3", false),
+        ] {
+            let JobPlan::Json {
+                exec,
+                columns,
+                row_cap,
+                ..
+            } = json_job(&file, sql, nodes, "")
+            else {
+                panic!("expected json");
+            };
+            let same: Same = Box::new(move |out| {
+                json_rows(&rows_json(&columns, &out[0], row_cap).unwrap(), !ordered)
+            });
+            cases.push((format!("{sql} on {nodes}"), exec, same));
+        }
+        for (sql, same) in [
+            (None, parts(true)),
+            (Some("SELECT d, p FROM t ORDER BY p, d"), parts(false)),
+            (
+                Some("SELECT d, COUNT(*) AS c FROM t GROUP BY d"),
+                parts(true),
+            ),
+        ] {
+            let exec = export_job(&file, sql, nodes, 512 << 20);
+            cases.push((format!("export {sql:?} on {nodes}"), exec, same));
+        }
+    }
+    for (name, exec, same) in &cases {
+        let (_, expected) = run_graph(&file, exec);
+        let expected = same(&expected);
+        for order in native_orders() {
+            assert!(
+                same(&native(&file, exec, order)) == expected,
+                "{name}, {order:?}"
+            );
+        }
+    }
+}
+
+/// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,
+/// spilling or not. `run_graph` runs two tiers, so it cannot run this graph.
+#[test]
+fn run_native_runs_a_hash_job_to_its_gathers_rows() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(DISTINCT p) AS c, SUM(p) AS s FROM t GROUP BY d ORDER BY d";
+    let expected = query(&file, sql, 1);
+    for (hints, spills) in [
+        (r#","hashReducers":2"#, false),
+        (
+            r#","hashReducers":4,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#,
+            true,
+        ),
+    ] {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
+        );
+        let (request, _) = job_sources(&body).unwrap();
+        let JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
+        else {
+            panic!("expected json");
+        };
+        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+            panic!("expected a graph");
+        };
+        assert!(
+            tasks.iter().any(|t| t.program[5] == OP_HASH_REDUCER),
+            "{hints}: no hash reducer"
+        );
+        for order in native_orders() {
+            let run = run_native(&exec, &[&file], order).unwrap();
+            assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
+            let [root] = run.sinks.as_slice() else {
+                panic!("one root");
+            };
+            assert_eq!(
+                rows_json(&columns, &root.bytes, row_cap).unwrap(),
+                expected,
+                "{hints}, {order:?}"
+            );
+        }
+    }
+}
+
+/// A graph that cannot finish fails with `Stalled`, naming what each task waits on, rather
+/// than hanging. Here one scan of a hash job is gone, so its reducers wait on a stream that
+/// never comes.
+#[test]
+fn run_native_fails_a_graph_that_cannot_finish() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
+    );
+    let (request, _) = job_sources(&body).unwrap();
+    let JobPlan::Json { mut exec, .. } =
+        plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
+    else {
+        panic!("expected json");
+    };
+    let ExecutionPlan::Graph { tasks, edges, .. } = &mut exec else {
+        panic!("expected a graph");
+    };
+    let gone = tasks.iter().find(|task| task.work.is_some()).unwrap().id;
+    tasks.retain(|task| task.id != gone);
+    edges.retain(|edge| edge.from != gone);
+    // The reducers' streams from the other scans have ended: their programs wait on the
+    // missing one, which has no port. The root waits on the reducers.
+    let expected: Vec<(u32, Wait)> = tasks
+        .iter()
+        .filter(|task| task.work.is_none())
+        .map(|task| {
+            let reducer = task.program[5] == OP_HASH_REDUCER;
+            (task.id, if reducer { Wait::Nothing } else { Wait::Input })
+        })
+        .collect();
+    assert_eq!(expected.len(), 3);
+    for order in native_orders() {
+        assert_eq!(
+            run_native(&exec, &[&file], order),
+            Err(NativeError::Stalled {
+                waiting: expected.clone()
+            }),
+            "{order:?}"
+        );
+    }
+}
+
+/// One row group of `rows` distinct `i64`s in column `v`, shuffled: big enough that edges
+/// carry more than a slot and spill runs take more than one read.
+fn big_fixture(rows: usize) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY,
+    };
+    let values: Vec<i64> = (0..rows as i64)
+        .map(|i| (i * 7_919) % rows as i64)
+        .collect();
+    let column = Column {
+        name: "v",
+        rows,
+        codec: SNAPPY,
+        present: None,
+        values: ColumnValues::I64(&values),
+    };
+    let mut places = [ChunkPlace::default()];
+    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut file = vec![0u8; rows * 16 + (1 << 20)];
+    let n = write_file(
+        &mut file,
+        rows as i64,
+        std::slice::from_ref(&column),
+        &mut places,
+        &mut scratch,
+        &mut table,
+    )
+    .unwrap();
+    file.truncate(n);
+    file
+}
+
+/// Streams longer than a slot: an edge copies a 128 KiB output slot in pieces its consumer's
+/// 64 KiB input slot holds, and a scan finishes with more output than one slot.
+#[test]
+fn run_native_carries_streams_longer_than_a_slot() {
+    let file = big_fixture(200_000);
+    let exec = export_job(&file, Some("SELECT v FROM t ORDER BY v"), 1, 512 << 20);
+    let (_, expected) = run_graph(&file, &exec);
+    let ExecutionPlan::Graph { edges, .. } = &exec else {
+        panic!("expected a graph");
+    };
+    assert!(!edges.is_empty());
+    let rows = |parts: &[Vec<u8>]| {
+        query(
+            &parts[0],
+            "SELECT COUNT(*), MIN(v), MAX(v), SUM(v) FROM t",
+            1,
+        )
+    };
+    for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
+        let got = native(&file, &exec, order);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].len() > 1 << 20, "{} bytes", got[0].len());
+        assert_eq!(rows(&got), rows(&expected), "{order:?}");
+        let order_by = "SELECT v FROM t LIMIT 3 OFFSET 150000";
+        assert_eq!(
+            query(&got[0], order_by, 1),
+            query(&expected[0], order_by, 1)
+        );
+    }
+}
+
+/// A hash job whose reducers spill runs longer than one run read gives the right rows.
+#[test]
+fn run_native_reads_long_spill_runs_back() {
+    let file = big_fixture(200_000);
+    let sql = "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY v LIMIT 5 OFFSET 123456";
+    // Every value is distinct, so each counts once. (The runtime tests' `run_task` cannot read
+    // this file: it splits a read at its ring size, and the column chunk is larger.)
+    let expected =
+        r#"{"columns":["v","c"],"rows":[[123456,1],[123457,1],[123458,1],[123459,1],[123460,1]]}"#;
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576,"hardGroupBytes":2097152}}"#
+    );
+    let (request, _) = job_sources(&body).unwrap();
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_job(&request, &[footer(&file)], 1, 1024, Some(1), None, &body).unwrap()
+    else {
+        panic!("expected json");
+    };
+    for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
+        let run = run_native(&exec, &[&file], order).unwrap();
+        assert!(
+            run.spilled_bytes > 1 << 20,
+            "{order:?}: {}",
+            run.spilled_bytes
+        );
+        let [root] = run.sinks.as_slice() else {
+            panic!("one root");
+        };
+        assert_eq!(
+            rows_json(&columns, &root.bytes, row_cap).unwrap(),
+            expected,
+            "{order:?}"
+        );
+    }
 }

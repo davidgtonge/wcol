@@ -356,7 +356,7 @@ pub struct Budgets {
 
 /// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller
 /// buffer only cuts batches short; it must still hold the longest value in each column's
-/// region. 4 MiB is the rule the examples measured with (`docs/scanner.md`); the footer gives
+/// region, which a column whose chunk is no larger than an equal part of it always does. 4 MiB is the rule the examples measured with (`docs/scanner.md`); the footer gives
 /// no longest value to size it from.
 pub const STRING_BYTES: usize = 4 << 20;
 
@@ -460,26 +460,40 @@ pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<
     claims.then_some(chunk.uncompressed)
 }
 
-/// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none,
-/// and the others all of `bytes`, in proportion to their sizes, so that their columns fill about
-/// the same rows. Allocates nothing given room for every share.
+/// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none.
+/// A share no larger than an equal part of `bytes` first gets all of its size: no value is
+/// longer than its chunk, so that column always holds its values, however large the others'
+/// chunks. The rest goes to every share in proportion to its size, so that their columns fill
+/// about the same rows, and the last region ends at `bytes`. Larger shares get no floor, so a
+/// file of no small chunks splits by size alone. Allocates nothing given room for every share.
 fn split(
     bytes: usize,
     shares: impl Iterator<Item = Option<u64>> + Clone,
     regions: &mut Vec<Range<usize>>,
 ) {
+    let equal = bytes
+        .checked_div(shares.clone().flatten().count())
+        .unwrap_or(0);
+    let floor = |share: Option<u64>| {
+        let size = share.and_then(|s| usize::try_from(s).ok());
+        size.filter(|&size| size <= equal).unwrap_or(0)
+    };
+    // At most `bytes`, as each floor is at most an equal part of it.
+    let rest = bytes - shares.clone().map(floor).sum::<usize>();
     let total: u128 = shares.clone().flatten().map(u128::from).sum();
-    // Sums scaled to below 2^64, so that `bytes` times one fits a u128.
+    // Sums scaled to below 2^64, so that `rest` times one fits a u128.
     let scale = 64u32.saturating_sub(total.leading_zeros());
-    let (mut sum, mut start) = (0u128, 0);
+    let (mut sum, mut floors, mut start) = (0u128, 0, 0);
     regions.clear();
     regions.extend(shares.map(|share| {
         sum += u128::from(share.unwrap_or(0));
-        // At most `bytes`, as `sum` is at most `total`, and all of it at the last share.
+        floors += floor(share);
+        // At most `rest`, as `sum` is at most `total`, and all of it at the last share.
         let fraction = (sum >> scale, total >> scale);
-        let end = (bytes as u128 * fraction.0)
-            .checked_div(fraction.1)
-            .unwrap_or(0) as usize;
+        let end = floors
+            + (rest as u128 * fraction.0)
+                .checked_div(fraction.1)
+                .unwrap_or(0) as usize;
         let region = start..end;
         start = end;
         region
@@ -1004,12 +1018,33 @@ mod tests {
     }
 
     #[test]
-    fn the_string_buffer_splits_in_proportion_among_the_columns_that_claim_it() {
+    fn the_string_buffer_splits_among_the_columns_that_claim_it() {
         let split = regions(10, &[Some(1), None, Some(3), Some(1)]);
         assert_eq!(split, [0..2, 2..2, 2..8, 8..10]);
         assert_eq!(regions(10, &[None, Some(0), None]), [0..0, 0..0, 0..0]);
         assert_eq!(regions(7, &[Some(5), None]), [0..7, 7..7]);
         assert_eq!(regions(0, &[Some(5), Some(1)]), [0..0, 0..0]);
+    }
+
+    #[test]
+    fn a_short_column_beside_a_long_one_gets_its_chunk() {
+        // An equal part is 50: the short column first gets its chunk, 10, and the rest, 90,
+        // splits by size, all but a byte of it to the long column.
+        assert_eq!(regions(100, &[Some(1_000_000), Some(10)]), [0..89, 89..100]);
+        // Two long beside one short: 5 first, then the rest, 95, by size.
+        let split = regions(100, &[Some(1 << 40), Some(5), None, Some(1 << 40)]);
+        assert_eq!(split, [0..47, 47..52, 52..52, 52..100]);
+        // Shares whose sum overflows a u64: 1 first, then the rest, 8, by size.
+        assert_eq!(regions(9, &[Some(u64::MAX), Some(1)]), [0..7, 7..9]);
+    }
+
+    #[test]
+    fn chunks_larger_than_an_equal_part_split_by_size_alone() {
+        assert_eq!(
+            regions(100, &[Some(600), Some(200), Some(200)]),
+            [0..60, 60..80, 80..100]
+        );
+        assert_eq!(regions(100, &[Some(134), Some(266)]), [0..33, 33..100]);
         assert_eq!(regions(9, &[]), []);
     }
 

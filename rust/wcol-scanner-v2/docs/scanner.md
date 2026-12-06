@@ -244,7 +244,13 @@ not change it.
      indexes.
    - **Regions, fixed for a row group.** When a row group begins, the buffer is split among its
      byte-array columns whose data pages may hold values rather than dictionary ids, in
-     proportion to their chunks' uncompressed sizes, so that they fill about the same rows.
+     proportion to their chunks' uncompressed sizes, so that they fill about the same rows. A
+     chunk no larger than an equal part of the buffer first gets all of its size: no value is
+     longer than its chunk, so a short column beside a long one always holds its values. Split
+     by size alone, a 1,000-byte value beside two 3 MiB ones got about 690 bytes, and a valid
+     file failed with `ValueTooLong` (found in review, 2026-12-06). Larger chunks get no floor:
+     an equal floor for every column cut the hits subset's URL region from 2.4 to 1.4 MiB, 81
+     batches where 49 had done.
      Which pages may: the footer's `encoding_stats` where it has them, which name the data
      pages' encodings; else the chunk's `encodings`, which some writers fill with the
      dictionary page's PLAIN too, so that every byte-array column gets a region (safe, but no

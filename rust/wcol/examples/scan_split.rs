@@ -44,21 +44,42 @@ fn main() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"host":"v2"}}"#
         );
-        let Ok((request, _)) = job_sources(&body) else {
+        // A query not timed says why, so that a total never drops one unseen.
+        let skip = |why: &str| println!("{label:<5} skipped: {why}");
+        let request = match job_sources(&body) {
+            Ok((request, _)) => request,
+            Err(error) => {
+                skip(&error);
+                continue;
+            }
+        };
+        let (exec, late) = match plan_job(&request, &footers, nodes, 1024, None, None, &body) {
+            Ok(JobPlan::Json { exec, .. }) => (exec, false),
+            // Rows picked by id, then read back: only the pick graph is planned here, since
+            // the read-back is planned from the ids it prints.
+            Ok(JobPlan::LateRows { exec, .. }) => (exec, true),
+            Ok(_) => {
+                skip("not a rows plan");
+                continue;
+            }
+            Err(error) => {
+                skip(&error);
+                continue;
+            }
+        };
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            skip("answered without a graph");
             continue;
         };
-        let Ok(JobPlan::Json {
-            exec: ExecutionPlan::Graph { tasks, .. },
-            ..
-        }) = plan_job(&request, &footers, nodes, 1024, None, None, &body)
-        else {
-            continue;
-        };
+        if late {
+            println!("{label:<5} late rows: the pick graph only, not the read-back");
+        }
         let scans: Vec<_> = tasks
             .iter()
             .filter(|task| task.program[5] == OP_SCAN_V2)
             .collect();
         if scans.is_empty() {
+            skip("no scanner v2 scans");
             continue;
         }
         let best = (0..runs)

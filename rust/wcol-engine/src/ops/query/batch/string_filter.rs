@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use memchr::memmem::Finder;
 use rustc_hash::FxHashSet;
 
 use crate::ir::CmpOp;
@@ -29,7 +30,8 @@ pub(crate) enum LikeMatcher {
     Exact(Arc<[u8]>),
     Prefix(Arc<[u8]>),
     Suffix(Arc<[u8]>),
-    Contains(Arc<[u8]>),
+    /// A substring search built once, when the pattern is compiled.
+    Contains(Finder<'static>),
     /// General pattern: the parts between `%`s, with the first / last anchored when the
     /// pattern does not start / end with `%`.
     Segments {
@@ -43,6 +45,8 @@ pub(crate) enum LikeMatcher {
 #[derive(Clone, Debug)]
 pub(crate) struct Segment {
     tokens: Vec<Token>,
+    /// The search for its leading literal, if it starts with one.
+    lead: Option<Finder<'static>>,
     /// Characters the segment spans (literal characters plus one per `_`).
     chars: usize,
 }
@@ -115,7 +119,7 @@ pub(crate) fn compile_like(pattern: &str, negated: bool) -> TextPred {
             (true, true) => LikeMatcher::Exact(only),
             (true, false) => LikeMatcher::Prefix(only),
             (false, true) => LikeMatcher::Suffix(only),
-            (false, false) => LikeMatcher::Contains(only),
+            (false, false) => LikeMatcher::Contains(Finder::new(&only[..]).into_owned()),
         }
     };
     TextPred::Like { matcher, negated }
@@ -140,7 +144,15 @@ fn segment_of(part: &str) -> Segment {
     if !literal.is_empty() {
         tokens.push(Token::Literal(Arc::from(literal)));
     }
-    Segment { tokens, chars }
+    let lead = match tokens.first() {
+        Some(Token::Literal(bytes)) => Some(Finder::new(&bytes[..]).into_owned()),
+        _ => None,
+    };
+    Segment {
+        tokens,
+        lead,
+        chars,
+    }
 }
 
 #[inline]
@@ -170,7 +182,7 @@ fn like_match(matcher: &LikeMatcher, haystack: &[u8]) -> bool {
         LikeMatcher::Exact(needle) => haystack == needle.as_ref(),
         LikeMatcher::Prefix(needle) => haystack.starts_with(needle.as_ref()),
         LikeMatcher::Suffix(needle) => haystack.ends_with(needle.as_ref()),
-        LikeMatcher::Contains(needle) => find_subslice(haystack, needle.as_ref()).is_some(),
+        LikeMatcher::Contains(finder) => finder.find(haystack).is_some(),
         LikeMatcher::Segments {
             segments,
             anchored_start,
@@ -243,10 +255,10 @@ fn segment_at(segment: &Segment, text: &[u8], mut at: usize) -> Option<usize> {
 fn find_segment(segment: &Segment, text: &[u8], from: usize) -> Option<usize> {
     let mut start = from;
     while start <= text.len() {
-        let candidate = match segment.tokens.first() {
+        let candidate = match &segment.lead {
             // Jump to the next place the leading literal occurs.
-            Some(Token::Literal(lead)) => start + find_subslice(text.get(start..)?, lead)?,
-            _ => start,
+            Some(lead) => start + lead.find(text.get(start..)?)?,
+            None => start,
         };
         if let Some(end) = segment_at(segment, text, candidate) {
             return Some(end);
@@ -285,44 +297,6 @@ fn char_len(text: &[u8], at: usize) -> usize {
         _ => 1,
     };
     width.min(text.len() - at)
-}
-
-/// First index of `needle` in `haystack`. Checks the needle's first and last byte for 16
-/// positions at a time (vectorises on wasm `simd128` and native) and compares only candidates.
-pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let n = needle.len();
-    match n {
-        0 => return Some(0),
-        1 => return haystack.iter().position(|b| *b == needle[0]),
-        _ => {}
-    }
-    if haystack.len() < n {
-        return None;
-    }
-    let (first, last) = (needle[0], needle[n - 1]);
-    let last_start = haystack.len() - n;
-    let mut i = 0usize;
-    while i + 16 <= last_start + 1 {
-        let mut mask = 0u32;
-        for j in 0..16 {
-            mask |= u32::from(haystack[i + j] == first && haystack[i + j + n - 1] == last) << j;
-        }
-        while mask != 0 {
-            let at = i + mask.trailing_zeros() as usize;
-            if haystack[at + 1..at + n - 1] == needle[1..n - 1] {
-                return Some(at);
-            }
-            mask &= mask - 1;
-        }
-        i += 16;
-    }
-    while i <= last_start {
-        if haystack[i] == first && haystack[i + n - 1] == last && &haystack[i..i + n] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 pub(crate) type ByteDictKey = (Arc<Vec<u32>>, Arc<Vec<u8>>);
@@ -429,26 +403,5 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!like("%a%a%a%a%a%a%a%a%q%", &text));
         assert!(start.elapsed() < std::time::Duration::from_millis(200));
-    }
-
-    #[test]
-    fn find_subslice_agrees_with_naive_search() {
-        let hay = b"abracadabra-google-abracadabra-goo-gle-googlegoogle";
-        for needle in [
-            &b"google"[..],
-            b"ab",
-            b"a",
-            b"gle",
-            b"zz",
-            b"abracadabra-google-abracadabra-goo-gle-googlegooglex",
-        ] {
-            let naive = hay.windows(needle.len()).position(|w| w == needle);
-            assert_eq!(
-                find_subslice(hay, needle),
-                naive,
-                "{:?}",
-                std::str::from_utf8(needle)
-            );
-        }
     }
 }

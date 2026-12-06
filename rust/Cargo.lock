@@ -388,6 +388,7 @@ dependencies = [
  "dlmalloc",
  "flate2",
  "hashbrown 0.15.5",
+ "memchr",
  "rusqlite",
  "rustc-hash",
  "ruzstd",

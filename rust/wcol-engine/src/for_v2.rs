@@ -49,7 +49,7 @@ pub mod program {
 
 pub mod query {
     pub use crate::ops::query::batch::{
-        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchQuery,
+        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter, BatchQuery,
     };
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;
@@ -57,6 +57,12 @@ pub mod query {
         distinct_column, hashes_text_distinct, kind_tag, PartialAggSpec, PartialGroup,
         PartialKeyPart, PartialSnapshot, PartialStat, SelectionMask, KIND_APPROX_DISTINCT,
     };
+}
+
+/// What a scan's row output is built from: the projection, the top-k and the row egress.
+pub mod rows {
+    pub use crate::exec::operators::RowBatchWcsEgress;
+    pub use crate::ops::{ProjectOp, TopKOp};
 }
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.

@@ -1,6 +1,7 @@
 # The v2 host's scan task: design
 
-Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Stage 3 of
+Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 built and signed off
+2026-12-06. Stage 3 of
 [v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
@@ -97,7 +98,12 @@ Checked in `wcol-phase6`:
      frame's partition before it is staged. Then the task asks for a frame only when that port
      has room.
    - Today `next_frame` moves on at once, so a frame for a full port would need copying.
-   - Open checks that a port slot holds the largest frame, and fails with a typed error if not.
+   - **Frames are capped at the slot's size (changed 2026-12-06, the user's choice (b)).**
+     - The task passes its output slot size to the combiner as a frame cap. On Workers that is
+       `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `edge_bytes`.
+     - The combiner never returns a frame longer than the cap. It sizes its buffers and
+       `bytes_for` from the cap, and refuses at open a cap smaller than one group needs.
+     - Open still checks that a slot holds the cap, and fails with a typed error if not.
 5. **Memory is fixed at open on the scan side.**
    - **Allocated at open:** the scanner (`bytes_for`), the engine's dictionary copies and row
      ids (`scan_bytes`), and for Combine the combiner (`Combiner::bytes_for`) and the
@@ -131,7 +137,7 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
    - Make `PartitionedParquetEncode`'s methods direct.
    - Tests: exported files equal the old host's, both plain and partitioned, and a range sort
      at 3 nodes.
-4. **`Combine`.** It needs stage 2 signed off and `next_partition`.
+4. **`Combine`.** It needs stage 2 signed off, `next_partition`, and the combiner's frame cap.
    - Tests: on every ClickBench aggregate, frames merged by a v2 reducer equal the old host's
      groups, with NULLs, strings, floats, pairs and sketches. `step` allocates nothing after
      open.
@@ -173,6 +179,45 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   - The table size is a byte count (`table_bytes: u64`), not a `TableSize` type.
 - It moved to `wcol-engine-v2` after the merge below, unchanged but for its header, which
   `plan_header(OP_SCAN_V2)` writes.
+
+## Step 2 as built
+
+- **`scan_task/task.rs`: `ScanTask`,** with no I/O.
+  - `open(program)` refuses outputs of later steps with `ScanTaskError::NotBuilt`.
+  - `step() -> Action`, where `Action` is `Read`, `Write { port }`, `Progress`, `Wait` or
+    `Finished`.
+  - `complete_read`, `cancel_read` and `write(port, slot)`.
+  - A compile-time check that the task is `Send`.
+- **Changed from decision 1:**
+  - No `Event` enum: a read's bytes go in through `complete_read`, between steps, as the
+    native host applies completions.
+  - No `Send { port, bytes }` and `Sent(port)`: on `Write`, the host hands the task its slot
+    and the egress copies in as much as fits, as `GraphHost` does today. Stage 5's in-place
+    frames change that inside `write`.
+  - No `budget` in `open`: `Rows` outputs allocate as the old path does (decision 5).
+- **The rows:**
+  - the filter's selection;
+  - the program's columns as a view (`ProjectOp::select`, which `project` now uses too);
+  - then either the top-k (`push_batch`, now public), or one copy of the selected rows
+    (`OwnedWcolBatch::from_view`) into `RowBatchWcsEgress`.
+  - Output waiting for the port goes before the next scanner step, so one batch's frames
+    are held at most.
+- **The old host's copies:** it copied a whole lent batch, then its selected rows. The task
+  copies the selected rows once.
+- **`TopKOp::finish`** returns `None` when no batch came. Its operator and `take` use that.
+- **Tests:** `wcol/tests/runtime/scan_task.rs` runs each node fragment through the task and
+  through `GraphHost`'s graph with the engine's scanner, and compares rows.
+  - The six fixture queries, at 1 and 3 nodes.
+  - Reads finished newest first, in parts of 7 bytes, and through a 100-byte slot.
+  - A claim given up on.
+  - A read given up on, which fails the task.
+  - Row ids.
+  - Frames going out as the scan goes.
+  - Two unit tests: later outputs are refused, and so is a write to an unknown port.
+- **Breaks:** 8, all caught. "Scan past unwritten frames" was missed at first, which added
+  the frames test.
+- **Moved to step 5, which needs the driver and a job:** Q23 read late, both passes; the
+  6 fixture queries through a whole job.
 
 ## Merged with reducer-v2 (`a56abb3`), 2026-12-06
 
@@ -226,3 +271,26 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   at run time on the 500k subset with one node.
 - **Who builds the stage 1 planner** is open in v2-host.md. This design gives it
   `scan_program` to call.
+- **Waiting on the combiner's frame cap** (decision 4).
+  - A slot can be smaller than `MAX_FRAME` today. On Workers a task with 65 to 128 output ports
+    gets 64 KiB slots, against `MAX_FRAME`'s 65,568 bytes, so a scan into more than 64 reducers
+    (Q32 at 32 × 128) could not send whole frames.
+  - The user chose a frame cap in `CombinerConfig` (a field like `frame_bytes`, with
+    `HEADER_BYTES` < cap ≤ `MAX_FRAME`) over shrinking `MAX_PAYLOAD`. The reducer session
+    builds it in `wcol-reducer-v2`.
+  - Step 4 (Combine) waits for it to land. Steps 2 and 3 don't need it.
+
+## For the native host (`docs/native-host.md` in the main checkout, stages 0 to 3 approved)
+
+- **The task stays `Send`.** No `Rc`, no `RefCell` shared between owners, no `Box<dyn …>`
+  without `+ Send`, and never `unsafe impl Send`. The driver step adds a compile-time
+  `assert_send`. `ParquetScanV2` and `ScanProgram` were checked as `Send` on 2026-12-06.
+- **No new thread-local state.** The `Rows` output's WCS egress already writes the
+  thread-local counters in `dict_traffic.rs` and `mem_growth.rs`; nothing adds more.
+- **Reads are offered, not assumed taken.**
+  - A `Read` stays offered across steps until the host takes it.
+  - Completions arrive between steps.
+  - Nothing assumes when a read completes. The scanner's window bounds reads in flight.
+- **`STEP_PROGRESS` is reported whenever a step did work,** decoding without emitting
+  included, so the host never parks a task that has work left.
+- **Nothing assumes the egress owns its frame buffers.** Stage 5 builds row frames in place.

@@ -158,6 +158,11 @@ path = "tests/runtime/plan_execution_equivalence.rs"
 required-features = ["native"]
 
 [[test]]
+name = "scan_task"
+path = "tests/runtime/scan_task.rs"
+required-features = ["native"]
+
+[[test]]
 name = "wcs_partial_reduce"
 path = "tests/runtime/wcs_partial_reduce.rs"
 required-features = ["native"]

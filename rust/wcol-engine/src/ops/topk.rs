@@ -47,7 +47,8 @@ impl TopKOp {
             let mut col_view = Vec::new();
             op.push_batch(&batch.view_with(&mut col_view), batch.selection_mask())?;
         }
-        op.finish()
+        op.finish()?
+            .ok_or_else(|| "top-k finished before any batch".to_string())
     }
 }
 
@@ -76,23 +77,23 @@ impl Operator for TopKOp {
         if !io.input_eof {
             return Ok(StreamProgress::NeedInput);
         }
-        if self.empty.is_none() {
-            self.done = true;
-            return Ok(StreamProgress::Finished);
-        }
         if !io.output_slot_free() {
             return Ok(StreamProgress::Blocked);
         }
-        let batch = self.finish()?;
         self.done = true;
-        *io.output = Some(WcolStreamItem::from_row_batch(batch));
-        Ok(StreamProgress::HaveOutput)
+        Ok(match self.finish()? {
+            Some(batch) => {
+                *io.output = Some(WcolStreamItem::from_row_batch(batch));
+                StreamProgress::HaveOutput
+            }
+            None => StreamProgress::Finished,
+        })
     }
 }
 
 impl TopKOp {
     /// Offer the rows `selection` selects; the rows kept are copied, one at a time.
-    fn push_batch(
+    pub fn push_batch(
         &mut self,
         view: &WcolBatch<'_>,
         selection: Option<&SelectionMask>,
@@ -140,12 +141,11 @@ impl TopKOp {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<OwnedWcolBatch, String> {
+    /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
+    /// `None` if no batch came.
+    pub fn finish(&mut self) -> Result<Option<OwnedWcolBatch>, String> {
         if self.rows.is_empty() {
-            return self
-                .empty
-                .clone()
-                .ok_or("top-k finished before any batch".to_string());
+            return Ok(self.empty.clone());
         }
         let mut items: Vec<HeapItem> = self.heap.drain().collect();
         items.sort_by_key(|item| item.seq);
@@ -153,7 +153,7 @@ impl TopKOp {
             .iter()
             .map(|item| self.rows[item.slot].clone())
             .collect();
-        sort_rows(&kept, &self.keys)
+        sort_rows(&kept, &self.keys).map(Some)
     }
 }
 

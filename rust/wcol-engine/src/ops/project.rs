@@ -19,6 +19,23 @@ impl ProjectOp {
         &self.output_ids
     }
 
+    /// `view` with only the output columns, in their order: no copy.
+    pub fn select<'v>(
+        &self,
+        view: &WcolBatch<'v>,
+        columns: &'v mut Vec<WcolColumn<'v>>,
+    ) -> Result<WcolBatch<'v>, String> {
+        for id in &self.output_ids {
+            let column = view
+                .columns
+                .iter()
+                .find(|col| column_id(col) == *id)
+                .ok_or_else(|| format!("project column {id} was not decoded"))?;
+            columns.push(*column);
+        }
+        Ok(WcolBatch { columns, ..*view })
+    }
+
     /// Copy the output columns of `view`, every row, and `selection` with them. It is the one
     /// copy of a lent batch's rows: the partitioned sink reads its rows by their place in the
     /// input.
@@ -27,22 +44,8 @@ impl ProjectOp {
         view: &WcolBatch<'_>,
         selection: Option<&SelectionMask>,
     ) -> Result<OwnedWcolBatch, String> {
-        let columns = self
-            .output_ids
-            .iter()
-            .map(|id| {
-                view.columns
-                    .iter()
-                    .find(|col| column_id(col) == *id)
-                    .copied()
-                    .ok_or_else(|| format!("project column {id} was not decoded"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let kept = WcolBatch {
-            columns: &columns,
-            ..*view
-        };
-        let mut out = OwnedWcolBatch::from_view(&kept, None)?;
+        let mut columns = Vec::with_capacity(self.output_ids.len());
+        let mut out = OwnedWcolBatch::from_view(&self.select(view, &mut columns)?, None)?;
         if let Some(mask) = selection {
             out.set_selection_mask(mask.clone());
         }

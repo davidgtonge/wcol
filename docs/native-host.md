@@ -319,6 +319,10 @@ fn park(run: Run) -> Run
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units`. A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.
+- **Sinks:** a task with no outgoing edge writes the run's output on port 0, as `run_native`'s
+  `SinkOutput` collects it: the finaliser's rows, a row scan's rows to the coordinator, or a
+  Parquet export's bytes. The single-thread executor keeps it in memory. The threaded executor
+  hands Parquet bytes to the I/O threads to write local files, and collects rows.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files in a temporary
   directory. They use the same op codes and part size as the R2 pool driver, so v2 sees no
   difference.
@@ -600,6 +604,30 @@ approved, with the changes below folded in.
    - time spent in the task-side copies.
    - DuckDB runs on subsets only. A first run on full hits needs the user's OK, a memory cap and
      cached answers.
+   - **All on the v2 host,** as the user set on 2026-12-06: no baseline on the old engine.
+   - **The path to it** (coordinated from the design session, 2026-12-06):
+     1. **Sync 1.** The scanner commits step 3, the range-sort fix and the string-region fix.
+        The reducer commits the finaliser's merge, coordinator spill, one-producer streaming
+        and single frame reader, and the spill key-order check. `scanner-v2-integration` is
+        merged into `reducer-v2`, which removes `ScanTaskNotBuilt`, and the fork
+        fast-forwards to the result.
+     2. **In parallel:**
+        - the scanner's step 4, Combine with the frame cap;
+        - the finaliser's tail as direct operator calls, sharing the scan task's row output;
+        - the bench harness, built by the design session in its own worktree.
+     3. **Sync 2.** Step 4 merged into `reducer-v2`. v2 aggregate jobs run end to end.
+     4. **Correctness, then timing.** Every ClickBench query the v2 host plans must match the
+        cached DuckDB answers before any time is reported. Queries it refuses are listed with
+        their `V2Refusal`.
+   - **The harness:** a native binary beside `query_bench`.
+     - It plans each query with `"host": "v2"` and holds the file in memory.
+     - It runs `run_native` in tier order, reporting time, peak engine memory, spilled bytes and
+       the per-task split.
+     - It runs DuckDB's CLI on the same file with `SET threads = 1` and a `memory_limit`.
+   - **Deferred past the first numbers:**
+     - the reviews' structural findings (2026-12-06), unless one blocks the path;
+     - TypeScript (v2-host stage 5);
+     - buffer moves (stage 1 here).
 1. **Core and single-thread executor:**
    - the run states, `wake` and `park` behind one mutex;
    - the park rule and the `Stalled` error;

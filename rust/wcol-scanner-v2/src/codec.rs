@@ -287,6 +287,18 @@ fn elements(
         };
         at += 1 + bytes.len();
         match element(tag, bytes, pos, out)? {
+            // A short literal with room for its whole pieces in input and page: copied a piece
+            // at a time, past its end (see `PIECE`).
+            Element::Literal(len)
+                if len <= 4 * PIECE
+                    && at + len.next_multiple_of(PIECE) <= input.len()
+                    && pos + len.next_multiple_of(PIECE) <= out.len() =>
+            {
+                for k in (0..len).step_by(PIECE) {
+                    out[pos + k..pos + k + PIECE].copy_from_slice(&input[at + k..at + k + PIECE]);
+                }
+                (pos, at) = (pos + len, at + len);
+            }
             Element::Literal(len) => {
                 let n = len.min(input.len() - at);
                 out[pos..pos + n].copy_from_slice(&input[at..at + n]);
@@ -353,12 +365,25 @@ fn element(tag: u8, bytes: &[u8], written: usize, out: &mut [u8]) -> Result<Elem
     Ok(Element::Copied(len))
 }
 
+/// Bytes a short literal or copy moves at once: a fixed-size copy the compiler inlines, where a
+/// copy of the element's own length is a call to `memmove`. A piece may write past the
+/// element's end, into bytes of the page no element has written yet: the elements after it
+/// write them, and nothing reads a page before it is whole.
+const PIECE: usize = 16;
+
 /// Copy `len` bytes from `offset` back in `out` to `pos`. When the copy overlaps what it
 /// writes, it repeats the last `offset` bytes: one byte is a fill, and longer patterns are
 /// copied a whole period at a time, each from the same source.
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= len {
+    if offset >= PIECE && pos + len.next_multiple_of(PIECE) <= out.len() {
+        // Whole pieces, forward. Each is read from at least a piece back, so from bytes
+        // already written, earlier pieces included: a byte at a time, as an overlap repeats.
+        for at in (0..len).step_by(PIECE) {
+            let (done, rest) = out.split_at_mut(pos + at);
+            rest[..PIECE].copy_from_slice(&done[from + at..from + at + PIECE]);
+        }
+    } else if offset >= len {
         out.copy_within(from..from + len, pos);
     } else if offset == 1 {
         let byte = out[from];
@@ -474,6 +499,35 @@ mod tests {
                 );
                 assert_eq!(out, want, "len {len}, offset {offset}, width {width}");
             }
+        }
+    }
+
+    /// A short literal or copy is moved a whole piece at a time only where the piece stays
+    /// within the page: pages of every length up to 40 ending in each. One-byte literals
+    /// leave more input than output, all the way to the page's end.
+    #[test]
+    fn pieces_never_run_past_the_page() {
+        let data: Vec<u8> = (0..64u32).map(|i| (i * 13 + 1) as u8).collect();
+        for n in 1..=40 {
+            let ones: Vec<Vec<u8>> = data[..n].iter().map(|&b| literal(&[b], 0)).collect();
+            let mut out = vec![0; n];
+            assert_eq!(
+                Decompressor::default().decompress(Codec::Snappy, &block(n, &ones), &mut out),
+                Ok(()),
+                "{n} one-byte literals"
+            );
+            assert_eq!(out, &data[..n], "{n} one-byte literals");
+            let len = n + 3;
+            let input = block(20 + len, &[literal(&data[..20], 0), copy(len, 20, 2)]);
+            let mut want = data[..20].to_vec();
+            reference(&mut want, len, 20);
+            let mut out = vec![0; want.len()];
+            assert_eq!(
+                Decompressor::default().decompress(Codec::Snappy, &input, &mut out),
+                Ok(()),
+                "a copy of {len}"
+            );
+            assert_eq!(out, want, "a copy of {len}");
         }
     }
 

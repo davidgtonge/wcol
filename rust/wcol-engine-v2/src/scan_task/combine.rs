@@ -7,6 +7,8 @@
 //! being the key's last part; SUM, AVG, MIN and MAX take the value plus the aggregate's offset
 //! (`SUM(c + 3)`); approx distinct sketches a number, a float by its order key.
 //!
+//! With no key, a build folds its rows into one partial instead ([`fold`]).
+//!
 //! Memory is fixed at open: the combiner, and scratch for one build of partials. A batch whose
 //! rows fill the combiner is flushed mid-batch, and taken again from the scanner
 //! ([`super::source::ParquetScanV2::lent`]) once the flush has gone: nothing is copied.
@@ -25,8 +27,12 @@ use wcol_engine::for_v2::query::{
 };
 use wcol_engine::for_v2::stream::{DictEntries, WcolBatch, WcolColumn};
 
+use self::fold::Fold;
 use super::program::Combine;
+use super::timings::{since, tick};
 use crate::reducer_v2::{combiner_config, schema, Unsupported};
+
+mod fold;
 
 /// Key parts a schema holds at most.
 const MAX_PARTS: usize = 32;
@@ -80,6 +86,9 @@ pub(super) struct CombineOutput {
     schema: Schema,
     inputs: Inputs,
     places: Places,
+    /// `Some` with no key: a build folds its rows into one partial. Boxed, as the task's
+    /// outputs are one enum.
+    fold: Option<Box<Fold>>,
     built: Built,
     /// The row of the lent batch to go on from once the flush has gone: the combiner filled
     /// mid-batch.
@@ -88,6 +97,9 @@ pub(super) struct CombineOutput {
     ending: Option<u32>,
     frame_bytes: usize,
     partitions: u32,
+    /// Nanoseconds building partials, and merging them.
+    build_ns: u64,
+    merge_ns: u64,
 }
 
 /// One build of partials, laid out as a [`Batch`], and each one's row in the batch.
@@ -167,7 +179,10 @@ impl CombineOutput {
         let config = config(combine, catalog, slot_bytes)?;
         let inputs = Inputs::of(combine, catalog)?;
         let schema = config.schema.clone();
-        let built = Built::new(&schema, &config, batch_rows);
+        let fold = Fold::of(schema.aggs(), &inputs).map(Box::new);
+        // A fold builds one partial.
+        let build_rows = if fold.is_some() { 1 } else { batch_rows };
+        let built = Built::new(&schema, &config, build_rows);
         let places = Places {
             keys: Vec::with_capacity(inputs.keys.len()),
             aggs: Vec::with_capacity(inputs.aggs.len()),
@@ -176,17 +191,25 @@ impl CombineOutput {
             combiner: Combiner::new(config).map_err(Unsupported::Config)?,
             places,
             inputs,
+            fold,
             built,
             resume: None,
             ending: None,
             frame_bytes: frame_bytes(slot_bytes),
             partitions: combine.partitions,
             schema,
+            build_ns: 0,
+            merge_ns: 0,
         })
     }
 
     pub(super) fn ports(&self) -> u32 {
         self.partitions
+    }
+
+    /// Nanoseconds building partials, and merging them.
+    pub(super) fn timings(&self) -> (u64, u64) {
+        (self.build_ns, self.merge_ns)
     }
 
     /// The port whose frame is next: a flush's, then, once the scan has ended, each port's
@@ -222,19 +245,18 @@ impl CombineOutput {
             places: &self.places,
         };
         while row < batch.row_count {
-            let next = build(
-                &mut self.built,
-                &self.schema,
-                &self.inputs,
-                columns,
-                selection,
-                row..batch.row_count,
-            )?;
+            let started = tick();
+            let (rows, built) = (row..batch.row_count, &mut self.built);
+            let next = match self.fold.as_mut() {
+                Some(fold) => fold::build(fold, built, &self.schema, columns, selection, rows),
+                None => build(built, &self.schema, &self.inputs, columns, selection, rows),
+            }?;
+            self.build_ns += since(started);
             let built = self.built.rows;
-            let taken = self
-                .combiner
-                .add(self.built.batch())
-                .map_err(|e| combine_error(e, &self.inputs))?;
+            let started = tick();
+            let taken = self.combiner.add(self.built.batch());
+            self.merge_ns += since(started);
+            let taken = taken.map_err(|e| combine_error(e, &self.inputs))?;
             if taken < built {
                 if taken == 0 && self.combiner.is_empty() {
                     return Err("an empty combiner takes no partial".into());
@@ -424,6 +446,9 @@ fn state(agg: Agg, input: Option<Value<'_>>, offset: i8) -> Result<(State, Optio
 
 /// Build the partials of the rows `selection` keeps in `rows`, into `built`, until it is full.
 /// Returns the row after the last built: `rows.end` when every kept row was.
+///
+/// Keys go a row at a time, as they decide which rows fit; then each aggregate's states go in
+/// one loop over the built rows, its column's shape and the aggregate the same throughout.
 fn build(
     built: &mut Built,
     schema: &Schema,
@@ -432,7 +457,31 @@ fn build(
     selection: Option<&SelectionMask>,
     rows: std::ops::Range<usize>,
 ) -> Result<usize, String> {
-    let (n_keys, rw) = (inputs.keys.len(), built.row_words);
+    let next = keys(built, schema, inputs, columns, selection, rows)?;
+    let (n, rw) = (built.rows, built.row_words);
+    // An empty state's other words are never read; zeroed, a frame's bytes are its states'.
+    built.words[..n * rw].fill(0);
+    for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
+        let offset = inputs.aggs[a].offset;
+        match columns.agg(a) {
+            None => states(built, agg, span, offset, |_| None)?,
+            Some(column) => states(built, agg, span, offset, |row| Some(value(column, row)))?,
+        }
+    }
+    Ok(next)
+}
+
+/// Key the rows `selection` keeps in `rows`, into `built`, until its rows or key bytes are
+/// full: the rows a build holds. Returns the row after the last keyed.
+fn keys(
+    built: &mut Built,
+    schema: &Schema,
+    inputs: &Inputs,
+    columns: Columns<'_, '_>,
+    selection: Option<&SelectionMask>,
+    rows: std::ops::Range<usize>,
+) -> Result<usize, String> {
+    let n_keys = inputs.keys.len();
     let capacity = built.from.len();
     let mut parts = [Part::Null; MAX_PARTS];
     (built.rows, built.key_len, built.sketch_len) = (0, 0, 0);
@@ -459,27 +508,37 @@ fn build(
         }
         let len = put_key(schema, &parts[..n_keys], key_room)
             .map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
-        let words = &mut built.words[built.rows * rw..][..rw];
-        for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
-            let input = columns.agg(a).map(|column| value(column, row));
-            let (state, sketched) = state(agg, input, inputs.aggs[a].offset)?;
-            let w = &mut words[span];
-            w.fill(0);
-            agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
-            if let Some(v) = sketched {
-                let one = sketch::of_value(v);
-                let at = built.sketch_len;
-                built.sketches[at..at + one.len()].copy_from_slice(&one);
-                w[1] = Slot::of(at..at + one.len()).word();
-                built.sketch_len += one.len();
-            }
-        }
         built.key_len += len;
         built.from[built.rows] = row as u32;
         built.rows += 1;
         built.key_offsets[built.rows] = built.key_len as u32;
     }
     Ok(rows.end)
+}
+
+/// One aggregate's state in each built row, its words at `span`, from `input` (none for
+/// COUNT(*)) of the row's batch row.
+fn states<'v>(
+    built: &mut Built,
+    agg: Agg,
+    span: std::ops::Range<usize>,
+    offset: i8,
+    input: impl Fn(usize) -> Option<Value<'v>>,
+) -> Result<(), String> {
+    let rw = built.row_words;
+    for (i, &row) in built.from[..built.rows].iter().enumerate() {
+        let (state, sketched) = state(agg, input(row as usize), offset)?;
+        let w = &mut built.words[i * rw..][span.clone()];
+        agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
+        if let Some(v) = sketched {
+            let one = sketch::of_value(v);
+            let at = built.sketch_len;
+            built.sketches[at..at + one.len()].copy_from_slice(&one);
+            w[1] = Slot::of(at..at + one.len()).word();
+            built.sketch_len += one.len();
+        }
+    }
+    Ok(())
 }
 
 /// The bytes `put_key` writes for `parts`.

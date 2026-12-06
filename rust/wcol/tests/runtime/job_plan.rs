@@ -1715,13 +1715,14 @@ fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
     }
 }
 
-/// Whether two answers have the same rows, in order when `ordered`: numbers within a relative
-/// 1e-9, as float sums differ in their last bits when scans add in another order.
+/// Whether two answers have the same rows, in order when `ordered`: integers exactly, floats
+/// within a relative 1e-9, as float sums differ in their last bits when scans add in another
+/// order.
 fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
     fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         use serde_json::Value;
         match (a, b) {
-            (Value::Number(x), Value::Number(y)) => {
+            (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
                 let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
                 x == y || (x - y).abs() <= 1e-9 * x.abs().max(y.abs())
             }
@@ -1755,6 +1756,7 @@ fn run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows() {
     let queries = [
         "SELECT d, COUNT(*) AS c, COUNT(p) AS n, SUM(p) AS s, AVG(p) AS a, MIN(p) AS lo, MAX(p) AS hi FROM t GROUP BY d",
         "SELECT COUNT(*) AS c, SUM(p) AS s, MIN(d) AS lo FROM t WHERE p > 1000",
+        "SELECT COUNT(*) AS c, COUNT(p) AS n, SUM(p) AS s, SUM(p + 3) AS s3, SUM(p - 7) AS s7, MIN(p + 1) AS lo, MAX(p - 2) AS hi, AVG(p + 5) AS a FROM t",
         "SELECT d, SUM(p + 3) AS s, MIN(p + 1) AS lo FROM t GROUP BY d ORDER BY d",
         "SELECT d, COUNT(DISTINCT p) AS c, COUNT(*) AS n FROM t GROUP BY d ORDER BY d",
         "SELECT COUNT(DISTINCT p) AS c FROM t WHERE d > 3",
@@ -1785,7 +1787,8 @@ fn run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows() {
 }
 
 /// Every ClickBench query whose scans combine, on the hits subset: the v2 host's rows
-/// natively are the engine host's, with strings, floats, pairs and sketches.
+/// natively are the engine host's on 1, 2 and 4 nodes, with strings, floats, pairs and
+/// sketches.
 #[test]
 fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
     let file = std::fs::read(
@@ -1796,12 +1799,12 @@ fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
     )
     .unwrap();
-    let plan = |sql: &str, hints: &str| {
+    let plan = |sql: &str, nodes: u32, hints: &str| {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
         let (request, _) = job_sources(&body).unwrap();
-        plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body)
+        plan_job(&request, &[footer(&file)], nodes, 1024, None, None, &body)
     };
     let (mut ran, mut differ, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
@@ -1810,30 +1813,36 @@ fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
             .trim_end_matches(';')
             .replace("FROM hits", "FROM t");
         // What the engine host cannot plan is not the v2 host's to run.
-        let Ok(engine) = plan(&sql, "") else {
+        let Ok(engine) = plan(&sql, 2, "") else {
             continue;
         };
-        let v2 = match plan(&sql, V2) {
-            Ok(v2) => v2,
-            Err(err) => {
-                refused.push(format!("{label}: {err}"));
+        let expected = native_answer(&file, &engine, Order::Tiers);
+        let mut combined = false;
+        for nodes in [1, 2, 4] {
+            let v2 = match plan(&sql, nodes, V2) {
+                Ok(v2) => v2,
+                Err(err) => {
+                    refused.push(format!("{label} on {nodes}: {err}"));
+                    continue;
+                }
+            };
+            let JobPlan::Json { exec, .. } = &v2 else {
+                continue;
+            };
+            if combines_in(exec) == 0 {
                 continue;
             }
-        };
-        let JobPlan::Json { exec, .. } = &v2 else {
-            continue;
-        };
-        if combines_in(exec) == 0 {
-            continue;
+            combined = true;
+            let answer = native_answer(&file, &v2, Order::Tiers);
+            if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
+                differ.push(format!(
+                    "{label} on {nodes}: {sql}\n  v2:     {answer:.400}\n  engine: {expected:.400}"
+                ));
+            }
         }
-        let expected = native_answer(&file, &engine, Order::Tiers);
-        let answer = native_answer(&file, &v2, Order::Tiers);
-        if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
-            differ.push(format!(
-                "{label}: {sql}\n  v2:     {answer:.400}\n  engine: {expected:.400}"
-            ));
+        if combined {
+            ran.push(label);
         }
-        ran.push(label);
     }
     println!("refused by v2: {refused:#?}");
     assert!(

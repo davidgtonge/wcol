@@ -5,3 +5,4 @@ pub mod combine;
 pub mod program;
 pub mod source;
 pub mod task;
+pub mod timings;

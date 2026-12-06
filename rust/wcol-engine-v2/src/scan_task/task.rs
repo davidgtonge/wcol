@@ -13,6 +13,7 @@ use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 use super::combine::{self, CombineOutput};
 use super::program::{Rows, ScanOutput, ScanProgram};
 use super::source::{Next, ParquetScanV2};
+use super::timings::{since, tick, Timings};
 use crate::port_budget::{port_bytes, OUTPUT_SLOTS};
 use crate::reducer_v2::Unsupported;
 use crate::row_sink::RowSink;
@@ -65,6 +66,7 @@ pub struct ScanTask {
     filter: Option<BatchFilter>,
     output: Output,
     phase: Phase,
+    timings: Timings,
 }
 
 enum Output {
@@ -115,6 +117,7 @@ impl ScanTask {
             filter,
             output,
             phase: Phase::Scanning,
+            timings: Timings::default(),
         })
     }
 
@@ -138,6 +141,7 @@ impl ScanTask {
                     filter,
                     output,
                     phase,
+                    timings,
                 } = self;
                 let mut views = Vec::new();
                 if let Output::Combine(combine) = output {
@@ -146,13 +150,16 @@ impl ScanTask {
                             .lent(&mut views)
                             .map_err(ScanTaskError::Scan)?
                             .ok_or(ScanTaskError::Scan("a cut batch is no longer lent".into()))?;
-                        take(&batch, filter.as_mut(), |batch, selection| {
+                        take(&batch, filter.as_mut(), timings, |batch, selection| {
                             combine.take(batch, selection)
                         })?;
                         return Ok(Action::Progress);
                     }
                 }
-                match source.next(&mut views).map_err(ScanTaskError::Scan)? {
+                let started = tick();
+                let next = source.next(&mut views).map_err(ScanTaskError::Scan)?;
+                timings.source += since(started);
+                match next {
                     Next::Read {
                         ticket,
                         source,
@@ -165,10 +172,15 @@ impl ScanTask {
                         length,
                     }),
                     Next::Rows(batch) => {
-                        take(&batch, filter.as_mut(), |batch, selection| match output {
-                            Output::Rows(rows) => rows.take(batch, selection),
-                            Output::Combine(combine) => combine.take(batch, selection),
-                        })?;
+                        take(
+                            &batch,
+                            filter.as_mut(),
+                            timings,
+                            |batch, selection| match output {
+                                Output::Rows(rows) => rows.take(batch, selection),
+                                Output::Combine(combine) => combine.take(batch, selection),
+                            },
+                        )?;
                         Ok(Action::Progress)
                     }
                     Next::Stepped => Ok(Action::Progress),
@@ -197,11 +209,26 @@ impl ScanTask {
     /// Write what waits for `port` into `out`: rows as much as fits, the rest waiting; a
     /// combine's frame whole, or nothing when `out` might not hold it.
     pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, ScanTaskError> {
-        match &mut self.output {
+        let started = tick();
+        let written = match &mut self.output {
             Output::Rows(rows) => rows.sink.write(port, out),
             Output::Combine(combine) => combine.write(port, out),
+        };
+        self.timings.write += since(started);
+        written.map_err(ScanTaskError::Scan)
+    }
+
+    /// Where the task's time has gone so far: natively, 0 in Wasm.
+    pub fn timings(&self) -> Timings {
+        let (build, merge) = match &self.output {
+            Output::Rows(_) => (self.timings.build, 0),
+            Output::Combine(combine) => combine.timings(),
+        };
+        Timings {
+            build,
+            merge,
+            ..self.timings
         }
-        .map_err(ScanTaskError::Scan)
     }
 
     /// The output ports the task writes: one, one per range, or one per partition.
@@ -228,17 +255,24 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
     }
 }
 
-/// `batch`'s rows that `filter` keeps, to `output`.
+/// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a
+/// combine counts its own.
 fn take(
     batch: &WcolBatch<'_>,
     filter: Option<&mut BatchFilter>,
+    timings: &mut Timings,
     output: impl FnOnce(&WcolBatch<'_>, Option<&SelectionMask>) -> Result<(), String>,
 ) -> Result<(), ScanTaskError> {
+    let started = tick();
     let selection = filter
         .map(|filter| filter.selection(batch))
         .transpose()
         .map_err(ScanTaskError::Scan)?;
-    output(batch, selection.as_ref()).map_err(ScanTaskError::Scan)
+    timings.filter += since(started);
+    let started = tick();
+    let taken = output(batch, selection.as_ref());
+    timings.build += since(started);
+    taken.map_err(ScanTaskError::Scan)
 }
 
 impl Output {

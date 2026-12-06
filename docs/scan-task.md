@@ -476,6 +476,153 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     old host) waits for AC power: the machine was on battery in Low Power Mode.
   - **Workers:** untested there (deferred). `scan_task::check` assumes the Workers slot rule.
 
+## Where scan time goes, and the keyless fold (2026-12-06)
+
+- **The split.** `ScanTask::timings` (`scan_task/timings.rs`) counts nanoseconds in the
+  source (decode), the filter, build, the combiner's merge, and write. The counters are
+  native only (0 on wasm32). `rust/wcol/examples/scan_split.rs` runs each v2 scan of a
+  ClickBench query alone, its reads answered from memory, and prints the split. On the 2m
+  hits subset at 1 node (battery, so orientation only), in ms:
+
+  | query | total | source | build | merge | what |
+  |---|---|---|---|---|---|
+  | Q29 | 1,815 → 10.9 | 4.6 | 1,143 → 4.5 | 666 → 0.7 | 90 offset SUMs, keyless |
+  | Q2 | 83 → 15 | 6–7 | 44 → 7.4 | 32 → 0.1 | keyless |
+  | Q3 | 50 → 12 | 7.5 | 22 → 3.5 | 20 → 0 | keyless |
+  | Q9 | 156 | 20 | 78 | 48 | grouped, COUNT(DISTINCT) |
+  | Q16 | 109 | 30 | 41 | 27 | grouped |
+  | Q33 | 310 | 168 | 46 | 58 | grouped by URL |
+  | A2–A4 | 151–269 | 13–19 | 33–70 | 103–199 | grouped approx distinct |
+  | S1, S9, Q20 | 232–385 | 170–354 | ≤ 30 | ≤ 24 | decode-bound |
+
+- **The keyless fold (`scan_task/combine/fold.rs`).** With no GROUP BY and no
+  COUNT(DISTINCT), every kept row is in the one group. So a build folds the batch's kept
+  rows into one partial instead of one per row, and the combiner merges one partial per
+  batch.
+  - Each distinct input is folded once, in a loop over its column. A fold is a present
+    count, or for integers a count, sum, least and greatest; a float's fold is the same of
+    each value plus its offset. Each aggregate's state is derived from its input's fold.
+  - Integer offsets are derived exactly: `SUM(c + k)` is `Σc + k·n` and `MIN(c + k)` is
+    `MIN(c) + k`. So Q29 reads its column once.
+  - A float's offset is added per value, as a row's partial adds it. Its sum is added in row
+    order, starting from the first value as the combiner does, and its least and greatest go
+    by `float_key`. That matches the per-row rounding within a build only: across builds a
+    build's sum joins the group's as one value, another valid order (ClickBench has no float
+    SUM).
+  - An empty state's words stay zero. Approx distinct keeps a partial per row (`Fold::of` is
+    `None`): a sketch folds no cheaper than the combiner merges it.
+  - `key_to_f64` is now in `for_v2::query`. The fold is boxed in `CombineOutput`, which
+    keeps the task's `Output` variants within clippy's size rule. A fold's build scratch is
+    one row.
+- **Equality.** `clickbench_aggregates_on_the_v2_host_are_the_engine_hosts` now runs at 1, 2
+  and 4 nodes. `same_answer` compares integers exactly and floats within 1e-9.
+  - DuckDB (the review session's check): all 33 queries match at 1, 2 and 4 scans, on the
+    500k and 2m subsets.
+  - All 46 queries equal the engine host at every node count. A one-off run with zero float
+    tolerance also passed: every number was bit-exact, AVG included.
+  - The NULL fixture test gains a keyless query with COUNT(c), SUM with three offsets,
+    MIN/MAX with offsets and AVG with an offset.
+  - Unit tests check that a fold's partial is, word for word, the per-row partials merged
+    by `agg::merge_row`, over whole, filtered, partial and all-NULL ranges. They also check
+    that a filter keeping no rows adds nothing, and that only a keyless combine without
+    sketches folds.
+- **Breaks:** 8, all caught by the unit tests:
+  - a SUM offset not multiplied by n (also caught end to end: Q29 at 1, 2 and 4 nodes, and
+    the fixture);
+  - a MIN offset dropped;
+  - COUNT(*) ignoring the filter;
+  - float offsets sharing one fold;
+  - a keyed combine folding;
+  - resuming from the batch start;
+  - NULLs folded;
+  - empty states written.
+- **Grouped queries, proposed then (items 1–3).** The user approved items 1 and 3; item 2,
+  sketch inserts in `wcol-reducer-v2::sketch`, waits for the reducer's option A, which is
+  changing `sketch.rs`. Items 1 and 3 are below.
+
+## Grouped builds column by column; decode measured (2026-12-06)
+
+- **What build spent its time on.** `sample` on a symbolized `scan_split` (2m subset, Q16
+  and D4) put build's time in four places, each paid per row and per aggregate: `value`,
+  `state`, `agg::write`, and a zero-fill of each aggregate's words. `put_key` was the rest.
+  Merge was `merge_row` and `upsert`.
+- **The build now goes column by column (`combine.rs`).** `keys` takes rows one at a time,
+  because each key decides whether its row fits by rows and key bytes. Then `states` fills
+  one aggregate's states across all the built rows in a single loop. The words are zeroed
+  once per build, so a frame's bytes depend only on its states.
+  - The row build is gone. The fold (keyless) and this build are the two cases, and approx
+    distinct still gets a partial per row in this one.
+  - Before deleting the row build, a temporary differential test compared the two over
+    grouped, pair and keyless-distinct schemas with sketches, NULLs, offsets and filters,
+    across several builds of a batch. They had the same rows, keys, states and sketch bytes.
+  - Matching each column's shape once per aggregate, for integer and dictionary columns,
+    gained nothing beyond the noise, so every shape still reads through `value`.
+  - Build drops about 10–30%. Q9 129 → 88–104 ms, D4 123–135 → 90–96, Q32 99–102 →
+    75–87, A3 106–144 → 74–89. That's the 2m subset at 1 node, on AC power with Low Power
+    Mode off, but the machine was busy (load about 6), so read these as relative.
+  - What remains of build is mostly `put_key`, the reducer's row-at-a-time key encoder.
+- **Equality.** All 46 equal the engine host at 1, 2 and 4 nodes, and a zero-tolerance run
+  is bit-exact. Grouped partials are still one per row, so float sums merge in the same
+  order as before.
+- **Breaks:** 6. Five are caught by the unit tests: states read by build index instead of
+  batch row, the offset ignored, the sketch slot not set, sketch bytes not advanced, and
+  COUNT(*) read as a column's count. The sixth, words not zeroed, passes every test. That
+  is by design: `agg::slot` and `read` ignore an empty state's other words. The fill stays
+  only so frames are deterministic.
+- **Decode (item 3), measured and not changed.** Decode-bound scans (S1, S9, Q33) spend
+  80–85% of their samples in Snappy decompression: `codec.rs`'s element loop, plus one
+  `memmove` call per element (`copy_from_slice` for literals, `copy_within` in
+  `copy_back`). The crate's `codecs` example on the 2m subset (869 MiB raw, on AC power):
+  v2 decodes at 0.86 GB/s, the engine's `inflate_page_body` at 0.83. So this is not a v2
+  regression.
+  - S1's `COUNT(URL)` cannot skip decompression: v1 pages compress the definition levels
+    together with the values.
+- **The Snappy fast path (approved after item 1; `codec.rs` awaits the user's file
+  sign-off).**
+  - Literals of up to 64 bytes, and copies from at least 16 bytes back, are moved in whole
+    16-byte pieces (`PIECE`). That is a fixed-size copy the compiler inlines, where before
+    there was one `memmove` call per element.
+  - This applies only where every piece fits: in the piece's input for a literal, and before
+    the page's end for both.
+  - A piece may write past its element, into bytes no element has written yet. Later
+    elements write those bytes, and nothing reads a page before it is whole.
+  - Copies from closer back than 16 bytes, longer literals, and tails keep the general path.
+    It is safe Rust: a copy is a `split_at_mut` of written bytes and the rest, so an overlap
+    cannot be expressed.
+  - **Tests:** every scanner suite passes in both builds (215 tests: codec_check, page_check,
+    the oracle, no_alloc, sim). A new unit test checks that pieces never run past a page, at
+    every page length up to 40.
+  - **Breaks:** 9, all caught, eight before the new test:
+    - each room check off by one (copy, literal input, literal page);
+    - a copy overlapping its piece;
+    - a copy a byte too early or too late;
+    - one piece only, for a copy or for a literal;
+    - a literal read from its tag.
+
+    The literal page-room off-by-one passed every suite until the new test: valid pages
+    rarely leave more input than output at their end.
+  - **Measured on AC power, Low Power Mode off, load about 5, alternating.** The `codecs`
+    example on the 2m subset goes from 0.99–1.00 GB/s to 1.65; the engine is at 0.97–0.99.
+    `scan_split` source time, 1 node, in ms: S1 222–228 → 123–127, S9 461–467 → 279–280,
+    Q20 222–226 → 125–127, Q33 221–230 → 127–129. Q20's LIKE filter is 106–110 ms of what
+    remains.
+  - `docs/large-pages.md`'s streaming plan, a 64 KiB history window, would need the piece's
+    overrun to stay within its window.
+  - **`snap` was measured and not taken.**
+    - The review session's harness ran `snap` 1.1.2's raw decoder on the same pages, at load
+      about 4.7, with byte-identical output. It ran about 1.4× faster than the fast path:
+      2.12–2.13 GB/s against 1.49–1.53 on the 2m subset, and 2.73 against 1.98 on 500k.
+    - But it decodes only a page whose stored bytes arrive in one read. Temporary counters,
+      now removed, measured how often that happens at the scan's 2 MiB reads. On the 2m
+      subset, 96% of Snappy pages arrive whole but only 36% of their stored bytes do, and
+      only 13–17% of the decode-bound queries' bytes (URL's and Title's pages average about
+      3 MiB compressed).
+    - The fast path works on any pieces.
+- **Candidate, not started: a smaller open.** With the fold, Q2, Q3 and Q29 at one scan
+  have no reducers, and the scan task's own open is 1.7–2.0 ms of 12–18 ms (peak about 42
+  MiB): its buffers are zero-filled at open. Opening small and growing on use, as in the
+  reducer's option A, would cut that. Ask before starting.
+
 ## Deferred while the native host comes first (2026-12-06)
 
 The user is focusing on the native host, not Wasm or Workers, until the first v2 benchmark

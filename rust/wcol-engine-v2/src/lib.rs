@@ -11,3 +11,5 @@ pub mod finalise;
 pub mod port_budget;
 pub mod reducer_v2;
 pub mod stream_pool;
+#[cfg(test)]
+mod testutil;

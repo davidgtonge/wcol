@@ -5,6 +5,7 @@ use crate::plan::stream_program::PLAN_V2;
 use crate::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
 use crate::program::HashReducerProgram;
 use std::path::PathBuf;
+use wcol_engine_v2::finalise::FinaliseInput;
 
 fn flat_footer() -> Plan {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
@@ -419,6 +420,14 @@ fn a_v2_gather_finaliser_reads_the_scans_partials() {
     );
     assert_eq!(finaliser.steps, decode_finalize_steps(engine_root).unwrap());
     assert_eq!(finaliser.group_by, vec![0]);
+    let spill_target = PhysicalPlannerConfig::default()
+        .hash_aggregate
+        .target_group_bytes;
+    let merge = FinaliseInput::Merge {
+        spill_target,
+        partition: 0,
+    };
+    assert_eq!(finaliser.input, merge);
     // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
     let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
     assert_eq!(kinds, vec![AggKind::CountDistinct]);
@@ -442,6 +451,15 @@ fn a_v2_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     );
     let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&v2)).unwrap();
     assert_eq!(finaliser.producer_count, 2);
+    // Its spill session follows its reducers' (partitions 0 and 1).
+    let spill_target = PhysicalPlannerConfig::default()
+        .hash_aggregate
+        .target_group_bytes;
+    let merge = FinaliseInput::Merge {
+        spill_target,
+        partition: 2,
+    };
+    assert_eq!(finaliser.input, merge);
     assert_eq!(
         finaliser.steps,
         decode_finalize_steps(root_program(&engine)).unwrap()
@@ -483,6 +501,7 @@ fn a_v2_hash_shard_export_is_a_finaliser_of_one_reducer() {
     assert_eq!(exports.len(), 2);
     for export in exports {
         assert_eq!(export.producer_count, 1);
+        assert_eq!(export.input, FinaliseInput::Stream);
         assert_eq!(export.steps, parquet);
     }
 }
@@ -491,6 +510,7 @@ fn a_v2_hash_shard_export_is_a_finaliser_of_one_reducer() {
 fn a_finaliser_v2_cannot_read_is_refused() {
     let err = v2_finaliser_program(
         1,
+        FinaliseInput::Stream,
         crate::plan::catalog_from_footer(&flat_footer()),
         vec![9],
         Vec::new(),

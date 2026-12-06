@@ -1,11 +1,16 @@
 //! Fixed input mailboxes and logical output ports (up to 128 each, see below)
 //! backed by one bounded egress buffer per logical output port.
 
+use crate::finalise::{
+    decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Streamed,
+};
 use crate::reducer_v2::ReducerV2;
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
-use wcol_engine::for_v2::program::OP_HASH_REDUCER_V2;
+use wcol_engine::for_v2::program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2};
+use wcol_engine::for_v2::rows::RowBatchWcsEgress;
 use wcol_engine::for_v2::stream::Action;
+use wcol_reducer_v2::stream::{self, StreamState};
 
 /// Streams one pool task may take in or send out: the most scans one reducer reads, and the
 /// most reducers one scan feeds. The host splits fixed buffer totals across the ports
@@ -63,6 +68,8 @@ enum Driver {
     },
     /// A hash reducer program run by reducer v2: its partials leave on output port 0.
     ReducerV2(Box<ReducerV2>),
+    /// A v2 finaliser: its rows leave on output port 0.
+    FinaliseV2(Box<FinaliseV2>),
 }
 
 pub struct StreamPoolSession {
@@ -111,6 +118,23 @@ impl StreamPoolSession {
                 input_bytes,
                 output_bytes,
                 Driver::ReducerV2(Box::new(reducer)),
+            );
+        }
+        if op == OP_FINALISE_V2 {
+            if output_ports == 0 {
+                return Err(WcolError::from("a v2 finaliser needs an output port"));
+            }
+            let finaliser = FinaliseV2::open(
+                &decode_finalise_program(program)?,
+                input_ports,
+                budget_share,
+            )?;
+            return Self::open(
+                input_ports,
+                output_ports,
+                input_bytes,
+                output_bytes,
+                Driver::FinaliseV2(Box::new(finaliser)),
             );
         }
         let mut host = open_wcol_plan_shared(program, scratch_capacity, budget_share)?;
@@ -345,6 +369,7 @@ impl StreamPoolSession {
             }
             // v2 finishes only once its last output is in the slot.
             Driver::ReducerV2(v2) => u32::from(v2.finished),
+            Driver::FinaliseV2(f) => u32::from(f.finished()),
         }
     }
 
@@ -381,6 +406,13 @@ impl StreamPoolSession {
                 &mut self.outputs,
                 &mut self.error,
                 v2,
+                max_work as usize,
+            ),
+            Driver::FinaliseV2(f) => Self::step_finalise_v2_ports(
+                &mut self.inputs,
+                &mut self.outputs,
+                &mut self.error,
+                f,
                 max_work as usize,
             ),
         };
@@ -433,6 +465,7 @@ impl StreamPoolSession {
             }
             Driver::Graph { finished, .. } => *finished,
             Driver::ReducerV2(v2) => v2.finished,
+            Driver::FinaliseV2(f) => f.finished(),
         }
     }
 
@@ -606,17 +639,48 @@ impl StreamPoolSession {
         (work, false)
     }
 
-    /// Answer v2's actions until it waits on the host: for input, for the output slot, or for
-    /// a spill operation (`true`). Every input port is one of its streams.
-    ///
-    /// Output frames share the slot, as the engine's do, and the slot is published when the
-    /// next frame does not fit or v2 stops: each published slot is a round trip to the host.
+    /// Reducer v2's partials go to output port 0, a frame that does not fit what is left of
+    /// the slot waiting for an empty one.
     fn step_reducer_v2_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
         error: &mut Option<WcolError>,
         v2: &mut ReducerV2,
         max_work: usize,
+    ) -> (u32, bool) {
+        let out = &mut outputs[0];
+        let to_port = |rest: &[u8]| {
+            let room = out.buf.data.len() - out.len;
+            if out.full || (rest.len() > room && out.len > 0) {
+                out.full = true;
+                return Ok(None);
+            }
+            match rest.len().min(room) {
+                0 => Err(WcolError::from("reducer v2 output slot has no room")),
+                n => {
+                    out.buf.data[out.len..out.len + n].copy_from_slice(&rest[..n]);
+                    out.len += n;
+                    (out.buf.len, out.full) = (out.len, out.len == out.buf.data.len());
+                    Ok(Some(n))
+                }
+            }
+        };
+        let stepped = Self::step_reducer_v2(inputs, error, v2, max_work, to_port);
+        // v2 waits on the host, so the frames it has written go now.
+        let out = &mut outputs[0];
+        out.full |= out.len > 0;
+        stepped
+    }
+
+    /// Step `v2` until it waits, spills or has done `max_work`, its output to `output`: the
+    /// bytes it took of those offered, or `None` when it has no room yet. Returns the work done
+    /// and whether a spill operation waits on the host.
+    fn step_reducer_v2(
+        inputs: &mut [InPort],
+        error: &mut Option<WcolError>,
+        v2: &mut ReducerV2,
+        max_work: usize,
+        mut output: impl FnMut(&[u8]) -> WcolResult<Option<usize>>,
     ) -> (u32, bool) {
         use wcol_reducer_v2::{step, Action as V2, Event};
         let mut work = 0;
@@ -630,29 +694,16 @@ impl StreamPoolSession {
                 })
             };
             let result = match step(&mut v2.reducer, event) {
-                V2::NeedInput => Self::next_reducer_v2_input(inputs, v2)
+                V2::NeedInput => Self::next_reducer_v2_input(inputs, &mut v2.reducer)
                     .map(|event| event.map(|event| v2.next = event).is_some()),
-                V2::Output { op, bytes } => {
-                    let out = &mut outputs[0];
-                    let (rest, room) = (&bytes[v2.moved..], out.buf.data.len() - out.len);
-                    if out.full || (rest.len() > room && out.len > 0) {
-                        // A frame that does not fit what is left waits for an empty slot.
-                        out.full = true;
-                        break;
-                    }
-                    let n = rest.len().min(room);
-                    if n == 0 {
-                        Err(WcolError::from("reducer v2 output slot has no room"))
-                    } else {
-                        out.buf.data[out.len..out.len + n].copy_from_slice(&rest[..n]);
-                        out.len += n;
-                        (out.buf.len, out.full) = (out.len, out.len == out.buf.data.len());
+                V2::Output { op, bytes } => output(&bytes[v2.moved..]).map(|took| {
+                    took.inspect(|&n| {
                         if let Some(event) = done(&mut v2.moved, n, bytes.len(), op) {
                             v2.next = event;
                         }
-                        Ok(true)
-                    }
-                }
+                    })
+                    .is_some()
+                }),
                 V2::Write { op, run, bytes } => {
                     v2.waiting = Some(op);
                     v2.spill.write(run, &bytes[v2.moved..]).map(|n| {
@@ -695,10 +746,104 @@ impl StreamPoolSession {
                 }
             }
         }
-        // v2 waits on the host, so the frames it has written go now.
+        (work as u32, v2.spill.op_code() != 0)
+    }
+
+    /// A finaliser sends its queued rows to port 0 before it reads on, so it holds at most one
+    /// batch of rows: a merge's whole output, or a stream's one frame. A merge reads by
+    /// stepping its reducer, spill included; a stream, a frame at a time.
+    fn step_finalise_v2_ports(
+        inputs: &mut [InPort],
+        outputs: &mut [OutPort],
+        error: &mut Option<WcolError>,
+        f: &mut FinaliseV2,
+        max_work: usize,
+    ) -> (u32, bool) {
+        let (mut work, mut spill) = (0, false);
+        while work < max_work && error.is_none() {
+            let result = if f.rows.has_pending_output() {
+                Self::write_rows(&mut outputs[0], &mut f.rows).map_err(WcolError::from)
+            } else if f.ended {
+                break;
+            } else {
+                match &mut f.input {
+                    Input::Merge(m) if !m.v2.finished => {
+                        let payloads = &mut m.payloads;
+                        let keep = |bytes: &[u8]| {
+                            keep_partials(payloads, bytes)
+                                .map(|()| Some(bytes.len()))
+                                .map_err(WcolError::from)
+                        };
+                        let (n, waits) =
+                            Self::step_reducer_v2(inputs, error, &mut m.v2, max_work - work, keep);
+                        work += n as usize;
+                        spill = waits;
+                        if waits || n == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    Input::Merge(m) => m.finish(&mut f.rows).map(|()| {
+                        f.ended = true;
+                        true
+                    }),
+                    Input::Stream(s) => match s.next(&mut f.rows) {
+                        Ok(Streamed::Frame) => Ok(true),
+                        Ok(Streamed::Ended) => {
+                            f.ended = true;
+                            Ok(true)
+                        }
+                        Ok(Streamed::NeedBytes) => Self::feed_stream(inputs, &mut s.stream),
+                        Err(e) => Err(e),
+                    },
+                }
+                .map_err(WcolError::from)
+            };
+            match result {
+                Ok(true) => work += 1,
+                Ok(false) => break,
+                Err(e) => *error = Some(e),
+            }
+        }
+        // The rows written so far go now.
         let out = &mut outputs[0];
         out.full |= out.len > 0;
-        (work as u32, v2.spill.op_code() != 0)
+        (work as u32, spill)
+    }
+
+    /// Write queued rows into port 0's slot: whether any went.
+    fn write_rows(out: &mut OutPort, rows: &mut RowBatchWcsEgress) -> Result<bool, FinaliseError> {
+        if out.full || out.len == out.buf.data.len() {
+            out.full = true;
+            return Ok(false);
+        }
+        let n = rows
+            .poll_write(&mut out.buf.data[out.len..])
+            .map_err(|e| FinaliseError::Rows(e.as_str().to_string()))?;
+        out.len += n;
+        (out.buf.len, out.full) = (out.len, out.len == out.buf.data.len());
+        Ok(n > 0)
+    }
+
+    /// A streaming finaliser's one port's bytes, or end, into its stream: whether there were
+    /// any.
+    fn feed_stream(inputs: &mut [InPort], stream: &mut StreamState) -> Result<bool, FinaliseError> {
+        let failed = |e| FinaliseError::Stream(format!("{e:?}"));
+        if inputs[0].full {
+            let len = Self::take_input(inputs, 0, stream::spare(stream))
+                .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
+            return stream::commit(stream, len).map(|()| true).map_err(failed);
+        }
+        let input = &mut inputs[0];
+        if input.ended && !input.end_notified {
+            input.end_notified = true;
+            match input.absent {
+                true => stream::absent(stream).map_err(failed)?,
+                false => stream::end(stream),
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// v2 asks only once every open stream waits, so any port's bytes, or end, will do. An
@@ -706,28 +851,15 @@ impl StreamPoolSession {
     /// `None` when every port is waiting on the host.
     fn next_reducer_v2_input(
         inputs: &mut [InPort],
-        v2: &mut ReducerV2,
+        reducer: &mut wcol_reducer_v2::Reducer,
     ) -> WcolResult<Option<wcol_reducer_v2::Event>> {
         use wcol_reducer_v2::{input_spare, Event};
         for port in 0..inputs.len() {
-            let input = &mut inputs[port];
-            if input.full {
-                let spare = input_spare(&mut v2.reducer, port);
-                let len = spare.len().min(input.buf.len);
-                if len == 0 {
-                    return Err(WcolError::from(
-                        "reducer v2 has no room on a waiting stream",
-                    ));
-                }
-                spare[..len].copy_from_slice(&input.buf.data[..len]);
-                if len == input.buf.len {
-                    Self::release_input_slot(inputs, port);
-                } else {
-                    input.buf.data.copy_within(len..input.buf.len, 0);
-                    input.buf.len -= len;
-                }
+            if inputs[port].full {
+                let len = Self::take_input(inputs, port, input_spare(reducer, port))?;
                 return Ok(Some(Event::Input { stream: port, len }));
             }
+            let input = &mut inputs[port];
             if input.ended && !input.end_notified {
                 input.end_notified = true;
                 let stream = port;
@@ -739,6 +871,24 @@ impl StreamPoolSession {
             }
         }
         Ok(None)
+    }
+
+    /// Copy what fits of `port`'s full slot into `spare`, releasing the slot once it is all
+    /// taken: the bytes copied.
+    fn take_input(inputs: &mut [InPort], port: usize, spare: &mut [u8]) -> WcolResult<usize> {
+        let input = &mut inputs[port];
+        let len = spare.len().min(input.buf.len);
+        if len == 0 {
+            return Err(WcolError::from("v2 has no room on a waiting stream"));
+        }
+        spare[..len].copy_from_slice(&input.buf.data[..len]);
+        if len == input.buf.len {
+            Self::release_input_slot(inputs, port);
+        } else {
+            input.buf.data.copy_within(len..input.buf.len, 0);
+            input.buf.len -= len;
+        }
+        Ok(len)
     }
 
     fn drain_host_output(
@@ -810,7 +960,7 @@ impl StreamPoolSession {
     pub fn read_at(&self) -> (u32, u16, u64, u32) {
         match &self.driver {
             Driver::Graph { read_at, .. } => *read_at,
-            Driver::Echo { .. } | Driver::ReducerV2(_) => (0, 0, 0, 0),
+            Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => (0, 0, 0, 0),
         }
     }
 
@@ -841,37 +991,60 @@ impl StreamPoolSession {
     fn graph_host_mut(&mut self) -> Option<&mut WcolSession> {
         match &mut self.driver {
             Driver::Graph { host, .. } => Some(host),
-            Driver::Echo { .. } | Driver::ReducerV2(_) => None,
+            Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => None,
         }
     }
 
     fn graph_host(&self) -> Option<&WcolSession> {
         match &self.driver {
             Driver::Graph { host, .. } => Some(host),
-            Driver::Echo { .. } | Driver::ReducerV2(_) => None,
+            Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => None,
+        }
+    }
+
+    /// The v2 reducer whose spill the host serves: a reducer's, or a merging finaliser's.
+    fn v2_reducer(&self) -> Option<&ReducerV2> {
+        match &self.driver {
+            Driver::ReducerV2(v2) => Some(v2),
+            Driver::FinaliseV2(f) => match &f.input {
+                Input::Merge(m) => Some(&m.v2),
+                Input::Stream(_) => None,
+            },
+            Driver::Echo { .. } | Driver::Graph { .. } => None,
+        }
+    }
+
+    fn v2_reducer_mut(&mut self) -> Option<&mut ReducerV2> {
+        match &mut self.driver {
+            Driver::ReducerV2(v2) => Some(v2),
+            Driver::FinaliseV2(f) => match &mut f.input {
+                Input::Merge(m) => Some(&mut m.v2),
+                Input::Stream(_) => None,
+            },
+            Driver::Echo { .. } | Driver::Graph { .. } => None,
         }
     }
 
     pub fn spill_op(&self) -> u8 {
-        match &self.driver {
-            Driver::ReducerV2(v2) => v2.spill.op_code(),
-            _ => self.graph_host().map(WcolSession::spill_op).unwrap_or(0),
+        match self.v2_reducer() {
+            Some(v2) => v2.spill.op_code(),
+            None => self.graph_host().map(WcolSession::spill_op).unwrap_or(0),
         }
     }
 
     pub fn spill_append_bytes(&self) -> &[u8] {
-        match &self.driver {
-            Driver::ReducerV2(v2) => v2.spill.plan(),
-            _ => self
+        match self.v2_reducer() {
+            Some(v2) => v2.spill.plan(),
+            None => self
                 .graph_host()
                 .map_or(&[], WcolSession::spill_append_bytes),
         }
     }
 
     pub fn spill_run_upload_body(&self) -> &[u8] {
-        match &self.driver {
-            Driver::ReducerV2(v2) => v2.spill.part(),
-            _ => self
+        match self.v2_reducer() {
+            Some(v2) => v2.spill.part(),
+            None => self
                 .graph_host()
                 .map_or(&[], WcolSession::spill_run_upload_body),
         }
@@ -880,8 +1053,8 @@ impl StreamPoolSession {
     /// Where the host writes the pending run read. For reducer v2 that is v2's own merge
     /// block, which its pending read action names again when polled.
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
-        match &mut self.driver {
-            Driver::ReducerV2(v2) => {
+        match self.v2_reducer_mut() {
+            Some(v2) => {
                 if v2.spill.op_code() != wcol_engine::for_v2::spill::SPILL_OP_RUN_READ {
                     return Err(WcolError::from("run read slot with no pending run read"));
                 }
@@ -894,7 +1067,7 @@ impl StreamPoolSession {
                     )),
                 }
             }
-            _ => self
+            None => self
                 .graph_host_mut()
                 .ok_or_else(|| WcolError::from("spill on echo session"))?
                 .spill_run_read_slot(len),
@@ -902,7 +1075,7 @@ impl StreamPoolSession {
     }
 
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        if let Driver::ReducerV2(v2) = &mut self.driver {
+        if let Some(v2) = self.v2_reducer_mut() {
             return v2.complete_spill(ok);
         }
         let Some(host) = self.graph_host_mut() else {

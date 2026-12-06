@@ -84,9 +84,10 @@ source → filter → project → top-k / limit ══════════�
 - **Finaliser task** (`Driver::FinaliseV2`): a v2 reducer whose input schema is the reducers'
   output schema. It merges, which is needed because COUNT(DISTINCT) partitioned by
   (group, value) sends one group from several reducers. It also keeps the rank. v2 has no "spill
-  off" mode: a full table spills. So until the coordinator serves spill (not checked yet), the
-  finaliser's table is sized to hold its whole input. That is possible because the input is
-  capped at 8 MiB today, and 8 MiB of frames bounds the groups, key bytes and sketch bytes. Its output frames go to a final-values step, which turns states into values
+  off" mode: a full table spills, so the coordinator serves the finaliser's spill as a
+  reducer's host does, and its table is sized to the planned group target as a reducer's is
+  (stage 4, amended 2026-12-06). A shard export, one reducer's final groups, streams instead,
+  with no table (stage 4). Its output frames go to a final-values step, which turns states into values
   (count; sum, min or max; AVG as sum over count; the sketch's estimate). Those values become
   `OwnedWcolBatch` rows for the row tail.
 - **Gather plans** (few groups, or no GROUP BY) are the same pieces without the reducer tier:
@@ -268,8 +269,8 @@ Decisions:
    TypeScript learns the new opcodes in stage 5.
 4. **The finaliser's program,** `OP_FINALISE_V2`: the producer count, the schema inputs
    (catalog, group by, aggregates: the same encoding as `HashReducerProgram`'s), and the
-   coordinator steps that make the row tail (sort, limit, project, Parquet). Its table is sized
-   at open from the 8 MiB input cap (stage 4), not planned.
+   coordinator steps that make the row tail (sort, limit, project, Parquet). Stage 4 adds its
+   input kind: a merge, with its spill target and partition, or a stream.
 5. **One native runner for both hosts:** `run_native(exec, sources)` in `wcol-plan`, beside
    `hash_group.rs`. It drives every task through `StreamPoolSession`, the entry Workers use,
    tier by tier in edge order. Edges are buffered in memory by (task, partition), claims are
@@ -506,3 +507,86 @@ Asked for by the fork's scan-task design (`wcol-phase6/docs/scan-task.md`), sign
   about 4× PWCL's bytes, fixed width, which is what LZ4 on edges between DOs (stage 5) is for.
   Building the one-row partials (`put_key`, `agg::write`, `of_value` per row) is the scan task's
   cost, measured in stage 3.
+
+## Stage 4 detail: the finaliser task
+
+Started 2026-12-06. The merge, the final values and the task are built; the row tail is not.
+
+- **The row tail is direct calls, not the engine's graph** (amends decision 3's "factored out
+  of `GraphHostCore`"). The coordinator graph (`LinearColocatedGraph`) holds its operators as
+  `Box<dyn Operator>`. Requiring `Send` there fails at the node fragment's aggregate, whose
+  spill store sits behind `Rc<RefCell<HostSpillBridge>>`, so a finaliser holding the graph
+  could not be `Send` before cut-over. The tail's four steps have `Send` operators:
+  `ProjectOp`, `SortOp`, `LimitOp` and `ParquetEncode`, with `RowBatchWcsEgress` for rows. The
+  finaliser calls them in plan order, as the scan task's `Rows` output does, and shares that
+  output's row and Parquet sinks. It is built once the scan task's step 3 is merged here, so
+  the sinks exist once. Until then a finaliser with steps is refused
+  (`FinaliseError::Steps`).
+- **Two input kinds**, carried in the program (`FinaliseInput`), as the planner knows where the
+  frames come from:
+  - **`Merge { partition }`**: partials that may share groups, a gather's scans (a scan flushes
+    when its table fills, so even one scan can send a group twice) or a hash root's reducers.
+    A v2 `Reducer` of the program's schema (`finalise::config`) merges them, with no LIMIT or
+    rank: the tail sorts and limits. Its table is sized as a reducer's
+    (`reducer_v2::sized_config`, one function for both): the program carries the planner's
+    group target (`target_group_bytes`, 16 MiB by default), shared by the host's
+    `budget_share`. Past it the task spills as any v2 reducer does, to the runs of
+    `partition`'s session (`reducer_spill_session`; the planner gives a hash root the
+    partition after its reducers'), through the pool's same spill entry points, so the
+    coordinator serves it as a reducer's host does. A host that cannot serve spill refuses the
+    first operation, and the task fails with the reducer's typed `Io` error rather than
+    waiting.
+
+    The first cut sized the table from the job runner's 8 MiB input cap so that it never
+    spilled: the most groups 8 MiB of frames could carry, and four times 8 MiB of sketches.
+    That cost 19 to 71 MB whatever the query sent (amended 2026-12-06 to coordinator spill).
+  - **`Stream`**: one producer, one reducer's output, every group once and final (a shard
+    export). No table: each frame's final values go to the tail as the frame lands, so the
+    input has no bound. COUNT(DISTINCT) pairs are refused (`StreamOfPairs`); only a merge
+    folds them. The program refuses `Stream` with more than one producer.
+- **Final values** (`finalise::final_values`): the reducer's output frames to one
+  `OwnedWcolBatch`, as the engine's `finalized_groups_batch` builds it. Rows are in the
+  engine's key order. Counts are `i64`. Integer SUM, MIN and MAX use the engine's
+  `push_wide_integer_column`. AVG and floats are `f64`. A column whose every group is empty
+  is typed as an integer, and so is a key column that is all NULL. Approx distinct is the
+  engine's `Hll` estimate, rounded. A query without GROUP BY gets its one row from the
+  reducer.
+- **The task** (`Driver::FinaliseV2`) merges or streams, then writes its rows to port 0
+  through `RowBatchWcsEgress`. No groups send only End, as the engine's finaliser does. It is
+  checked `Send` at compile time, reports `STEP_PROGRESS` when a step did work, and gives its
+  floor as one sum, `finalise::task_bytes`: a merge's as a reducer's
+  (`reducer_v2::task_bytes`), or a stream's one frame plus its slots.
+- **Tests** (`finalise/task/tests.rs`) run both finalisers through the stream pool on the
+  same scans and compare their row frames byte for byte:
+  - grouped and ungrouped queries, a float key, COUNT(DISTINCT) pairs (grouped and not), and
+    approx distinct;
+  - scans that passed no rows;
+  - a SUM past `i64`, all-NULL aggregate columns, and an all-NULL text key;
+  - near-unique groups many times a 1 MiB target, spilling natively to an in-memory R2
+    (`testutil::SpillHost`, shared with the reducer tests) under its partition's session,
+    with the same rows;
+  - the same input on a host that refuses spill, failing with `Io(Op(..))`, not hanging;
+  - a stream of 800k unique groups, more frame bytes than the 16 MiB target, with the same
+    rows as a multiset (frames split differently), and no groups, and pairs refused.
+
+  The engine refuses producers that sent no partial at all; v2 gives the same rows as for
+  partials of no rows. The shared test helpers moved to `testutil.rs`.
+- **Breaks caught:** no sort; NULL keys last; the empty-column typing; an all-NULL key typed
+  by the schema; the estimate truncated; AVG of integers as the sum; an empty row frame; a
+  merge spilling to another partition's session.
+- **Floors** (`task_bytes`; a merge of 4 inputs at the default 16 MiB target and a budget
+  share of 1, a stream of 1 input; one output each):
+
+  | Shape | Merge groups | Merge | Stream |
+  | --- | ---: | ---: | ---: |
+  | COUNT(*) by an int key | 350k | 28.7 MB | 0.26 MB |
+  | GROUP BY URL, Region, six aggregates | 82k | 27.7 MB | 0.26 MB |
+  | COUNT(DISTINCT) by an int key | 262k | 25.2 MB | refused |
+  | approx distinct by an int key | 55k | 27.6 MB | 0.26 MB |
+
+  A merge's floor is a reducer's at the same target: the table, plus about 9.6 MB of spill
+  buffers (merge blocks and the run part buffer). A stream's is one frame.
+- **Stage 5, TypeScript:** the coordinator serves a v2 finaliser's spill with the reducers'
+  driver (`spill-r2-pool-driver.ts`), and the 8 MiB finaliser input guard
+  (`FINALIZER_INPUT_BYTES`, `finalizerInputGuard`) no longer applies to v2 finalisers: their
+  input is bounded by spill, not by a cap.

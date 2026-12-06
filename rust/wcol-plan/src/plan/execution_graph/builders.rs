@@ -3,6 +3,7 @@
 use super::*;
 use crate::plan::host::{Host, V2Refusal};
 use crate::program::HashReducerProgram;
+use wcol_engine_v2::finalise::FinaliseInput;
 
 /// Node partials stream into one finalizer task, which merges them and runs the plan's sort
 /// and limit over the result rows; with a Parquet step it writes the file instead of rows.
@@ -66,7 +67,13 @@ pub(super) fn build_aggregate_graph(
         Host::V2 => {
             let (group_by, aggregates) = final_aggregate(plan)?;
             let catalog = catalog_of(&programs[0].program)?;
-            v2_finaliser_program(producer_count, catalog, group_by, aggregates, steps)
+            // Scans flush when their tables fill, so even one scan can send a group twice. Its
+            // table is sized as a reducer's, spilling to the session a lone reducer's would use.
+            let input = FinaliseInput::Merge {
+                spill_target: config.hash_aggregate.target_group_bytes,
+                partition: 0,
+            };
+            v2_finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
                 .map_err(|refusal| refusal.to_string())?
         }
     };
@@ -145,6 +152,7 @@ fn final_aggregate(
 /// `aggregates`, then running `steps`; refused when v2 cannot derive their schema.
 pub(super) fn v2_finaliser_program(
     producer_count: u32,
+    input: FinaliseInput,
     catalog: Vec<crate::ir::CatalogColumn>,
     group_by: Vec<u32>,
     aggregates: Vec<crate::program::types::AggExpr>,
@@ -155,6 +163,7 @@ pub(super) fn v2_finaliser_program(
     Ok(wcol_engine_v2::finalise::encode_finalise_program(
         &wcol_engine_v2::finalise::FinaliseProgram {
             producer_count,
+            input,
             catalog,
             group_by,
             aggregates,
@@ -332,9 +341,10 @@ pub(super) fn build_hash_graph(
         }
     }
     // The v2 host's finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
-    let v2_finaliser = |producer_count| {
+    let v2_finaliser = |producer_count, input| {
         v2_finaliser_program(
             producer_count,
+            input,
             reducer.catalog.clone(),
             reducer.group_by.clone(),
             wcol_engine_v2::reducer_v2::folded(&reducer.aggregates),
@@ -345,7 +355,8 @@ pub(super) fn build_hash_graph(
     if hash_parquet_shard_export(&steps, root_output) {
         let program = match config.host {
             Host::Engine => crate::program::coordinator::encode_shard_export_program(&steps),
-            Host::V2 => v2_finaliser(1)?,
+            // One reducer's groups, each final: streamed, so a partition's size is unbounded.
+            Host::V2 => v2_finaliser(1, FinaliseInput::Stream)?,
         };
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
@@ -373,7 +384,15 @@ pub(super) fn build_hash_graph(
         slot: reduce_slot,
         program: match config.host {
             Host::Engine => crate::program::encode_finalize_program(partitions, &steps),
-            Host::V2 => v2_finaliser(partitions)?,
+            // Its table is sized as a reducer's, and its spill runs follow the reducers'
+            // sessions, `0..partitions`.
+            Host::V2 => v2_finaliser(
+                partitions,
+                FinaliseInput::Merge {
+                    spill_target: target,
+                    partition: partitions,
+                },
+            )?,
         },
         request_count: 0,
         fetched_bytes: 0,

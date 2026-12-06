@@ -1,0 +1,320 @@
+//! What the crate's tests share: a catalog and queries over it, scans' streams of the
+//! engine's partials, those streams as v2 frames, and a stream pool driven as the TypeScript
+//! host drives it.
+
+use wcol_reducer_v2::schema::Schema;
+use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
+
+use std::collections::HashMap;
+
+use crate::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+};
+use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
+use wcol_engine::for_v2::program::{to_ir, AggExpr, AggKind};
+use wcol_engine::for_v2::query::{BatchQuery, SelectionMask};
+use wcol_engine::for_v2::spill::{
+    decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
+    SPILL_OP_RUN_READ,
+};
+use wcol_engine::for_v2::stream::{
+    encode_frame, partial_snapshot_from_wire, partial_state_payloads, OwnedWcolBatch, FRAME_END,
+    FRAME_PARTIAL,
+};
+
+pub(crate) const URL: u32 = 0;
+pub(crate) const REGION: u32 = 1;
+pub(crate) const USER: u32 = 2;
+pub(crate) const PRICE: u32 = 3;
+pub(crate) const INPUTS: usize = 4;
+/// The host's input slots for a reducer.
+pub(crate) const SLOT_BYTES: u32 = 64 * 1024;
+/// Smaller than a frame, so v2's outputs span slots.
+pub(crate) const OUTPUT_SLOT_BYTES: u32 = 20_000;
+pub(crate) const STEP_WORK: u32 = 64;
+/// Rows per scan batch: one partial each.
+pub(crate) const BATCH_ROWS: usize = 2000;
+
+pub(crate) fn catalog() -> Vec<CatalogColumn> {
+    let column = |name: &str, kind, physical| CatalogColumn {
+        name: name.into(),
+        kind,
+        physical,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+    };
+    vec![
+        column("URL", ColumnKind::Text, 6),
+        column("RegionID", ColumnKind::Number, 1),
+        column("UserID", ColumnKind::Number, 2),
+        column("Price", ColumnKind::Number, 5),
+    ]
+}
+
+pub(crate) fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
+    AggExpr {
+        kind,
+        column,
+        offset: 0,
+    }
+}
+
+pub(crate) fn aggregates() -> Vec<AggExpr> {
+    vec![
+        agg(AggKind::CountStar, None),
+        agg(AggKind::Sum, Some(PRICE)),
+        agg(AggKind::Min, Some(USER)),
+        agg(AggKind::Max, Some(PRICE)),
+        agg(AggKind::Avg, Some(REGION)),
+        agg(AggKind::Count, Some(URL)),
+    ]
+}
+
+/// A query's GROUP BY and aggregates.
+#[derive(Clone, Copy)]
+pub(crate) struct Query {
+    pub(crate) group_by: &'static [u32],
+    pub(crate) aggregates: fn() -> Vec<AggExpr>,
+}
+
+/// GROUP BY (text, int), every aggregate but the distinct ones.
+pub(crate) const GROUPS: Query = Query {
+    group_by: &[URL, REGION],
+    aggregates,
+};
+
+/// One scan's stream for `query`: a partial per batch of its rows, drawn from `distinct` rows'
+/// values, then End. Values are multiples of a quarter, so float sums are exact in any order.
+pub(crate) fn scan(query: Query, input: usize, batches: usize, distinct: usize) -> Vec<u8> {
+    let batches = (0..batches).map(|b| {
+        let rows = (0..BATCH_ROWS).map(|r| ((input * 7 + b) * BATCH_ROWS + r) * 7919 % distinct);
+        let rows: Vec<usize> = rows.collect();
+        let (mut offsets, mut text) = (vec![0u32], Vec::new());
+        for &g in &rows {
+            text.extend_from_slice(format!("https://example.com/{}", g / 3).as_bytes());
+            offsets.push(text.len() as u32);
+        }
+        let present = |every: usize| rows.iter().map(|&g| u8::from(g % every != 3)).collect();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_utf8_column(URL, offsets, text, present(29));
+        batch.push_i64_column(
+            REGION,
+            rows.iter().map(|&g| (g % 3) as i64).collect(),
+            present(31),
+        );
+        let users = rows
+            .iter()
+            .map(|&g| (g as i64 * 1_000_003) % 999_983 - 500_000);
+        batch.push_i64_column(USER, users.collect(), present(11));
+        let prices = rows.iter().map(|&g| ((g * 13) % 41) as f64 / 4.0 - 5.0);
+        batch.push_f64_column(PRICE, prices.collect(), present(7));
+        batch.set_row_count(rows.len()).unwrap();
+        batch
+    });
+    stream_of(query, batches)
+}
+
+/// A scan's stream for `query` over `batches` of the catalog's columns: a partial per batch,
+/// then End.
+pub(crate) fn stream_of(query: Query, batches: impl Iterator<Item = OwnedWcolBatch>) -> Vec<u8> {
+    let aggregates = to_ir::aggregates(&(query.aggregates)()).unwrap();
+    let (group_by, catalog) = (query.group_by, catalog());
+    let mut out = Vec::new();
+    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
+    for batch in batches {
+        let mut partial =
+            BatchQuery::from_ir(&[], group_by, &aggregates, None, 0, false, &catalog).unwrap();
+        let mut cols = Vec::new();
+        let view = batch.view_with(&mut cols);
+        partial
+            .consume(&view, &SelectionMask::all(batch.row_count()))
+            .unwrap();
+        let state = partial.finish_partial_state();
+        for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
+            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
+            out.extend_from_slice(&frame[..n]);
+        }
+    }
+    let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
+    out.extend_from_slice(&frame[..n]);
+    out
+}
+
+pub(crate) fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8>> {
+    (0..INPUTS)
+        .map(|i| scan(query, i, batches, distinct))
+        .collect()
+}
+
+/// `inputs`, engine streams of partials, as v2 tasks of `schema` read them: each engine
+/// partial as the v2 frames of the same groups.
+pub(crate) fn reframe(schema: &Schema, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
+    let reframe = |stream: &Vec<u8>| {
+        let mut out = Vec::new();
+        for (kind, payload) in wcs_frames(stream) {
+            let payloads = match kind {
+                FRAME_PARTIAL => {
+                    let snapshot = partial_snapshot_from_wire(payload).unwrap();
+                    crate::reducer_v2::frames::frames_of(schema, &snapshot).unwrap()
+                }
+                _ => vec![payload.to_vec()],
+            };
+            for payload in payloads {
+                let n = encode_frame(kind, 0, &payload, &mut frame).unwrap();
+                out.extend_from_slice(&frame[..n]);
+            }
+        }
+        out
+    };
+    inputs.iter().map(reframe).collect()
+}
+
+/// Each WCS frame of `bytes`: its kind and payload.
+pub(crate) fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        (at < bytes.len()).then(|| {
+            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            let frame = (
+                bytes[at + 5],
+                &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len],
+            );
+            at += HEADER_BYTES + len;
+            frame
+        })
+    })
+}
+
+/// Run `program` over `inputs` as the TypeScript host does, serving spill with `serve`: the
+/// output and each output slot's length as published, or the pool's error. An empty input is
+/// a producer that never opened its edge: the host seals the task, which marks that port
+/// absent.
+pub(crate) fn run_pool(
+    program: &[u8],
+    inputs: &[Vec<u8>],
+    mut serve: impl FnMut(&mut StreamPoolSession),
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let mut s = StreamPoolSession::open_graph(
+        program,
+        1 << 20,
+        inputs.len() as u32,
+        1,
+        SLOT_BYTES,
+        OUTPUT_SLOT_BYTES,
+        1,
+    )
+    .map_err(|e| e.to_string())?;
+    let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
+    let (mut out, mut slots) = (Vec::new(), Vec::new());
+    loop {
+        for (i, input) in inputs.iter().enumerate() {
+            let port = i as u32;
+            if ended[i] || s.input_free(port) == 0 {
+                continue;
+            }
+            if input.is_empty() {
+                s.input_absent(port).unwrap();
+                ended[i] = true;
+                continue;
+            }
+            if fed[i] == input.len() {
+                s.input_end(port).unwrap();
+                ended[i] = true;
+                continue;
+            }
+            // Odd sizes, so frames straddle slots.
+            let take = (SLOT_BYTES as usize - 1000 * i).min(input.len() - fed[i]);
+            // SAFETY: a free slot has `SLOT_BYTES` writable bytes until `input_commit`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(s.input_ptr(port), take) };
+            dst.copy_from_slice(&input[fed[i]..fed[i] + take]);
+            s.input_commit(port, take as u32).unwrap();
+            fed[i] += take;
+        }
+        let status = s.step(STEP_WORK);
+        if status & STEP_FAILED != 0 {
+            return Err(s.error().unwrap_or("failed").to_string());
+        }
+        if status & STEP_SPILL_EXEC != 0 {
+            serve(&mut s);
+            continue;
+        }
+        let len = s.output_len(0) as usize;
+        if len > 0 {
+            // SAFETY: the slot holds `len` readable bytes until `output_release`.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(s.output_ptr(0), len) });
+            s.output_release(0).unwrap();
+            slots.push(len);
+        } else if status & STEP_FINISHED != 0 {
+            assert_eq!(s.output_done(0), 1);
+            return Ok((out, slots));
+        } else {
+            assert!(
+                status & STEP_PROGRESS != 0 || ended.iter().any(|e| !e),
+                "pool stalled"
+            );
+        }
+    }
+}
+
+/// The R2 host in memory: runs by key, and every put's plan.
+#[derive(Default)]
+pub(crate) struct SpillHost {
+    pub(crate) runs: HashMap<String, Vec<u8>>,
+    /// Each put's (key, part, last, bytes).
+    pub(crate) puts: Vec<(String, u32, bool, usize)>,
+    pub(crate) reads: usize,
+    /// The spill runs the session reported after each operation, as progress records read them.
+    pub(crate) reported: Vec<u64>,
+    /// Fail the put with this index.
+    pub(crate) fail_put: Option<usize>,
+    /// Flip a byte in the read with this index.
+    pub(crate) corrupt_read: Option<usize>,
+    /// The bytes of each output slot the session published.
+    pub(crate) slots: Vec<usize>,
+}
+
+impl SpillHost {
+    /// Serve the session's spill operation as `spill-r2-pool-driver.ts` does.
+    pub(crate) fn serve(&mut self, s: &mut StreamPoolSession) {
+        match s.spill_op() {
+            SPILL_OP_RUN_PUT => {
+                let plan = decode_run_put_open(s.spill_append_bytes()).unwrap();
+                let body = s.spill_run_upload_body();
+                assert_eq!(body.len() as u64, plan.byte_length, "part length");
+                if self.fail_put == Some(self.puts.len()) {
+                    self.puts
+                        .push((plan.object_key, plan.part, plan.last, body.len()));
+                    return s.complete_spill(false).unwrap();
+                }
+                let run = self.runs.entry(plan.object_key.clone()).or_default();
+                if plan.part == 1 {
+                    run.clear();
+                }
+                run.extend_from_slice(body);
+                self.puts
+                    .push((plan.object_key, plan.part, plan.last, body.len()));
+            }
+            SPILL_OP_RUN_COMMIT => {}
+            SPILL_OP_RUN_READ => {
+                let plan = decode_run_read_open(s.spill_append_bytes()).unwrap();
+                let run = &self.runs[&plan.object_key];
+                assert_eq!(plan.byte_length, run.len() as u64, "run length");
+                let (at, len) = (plan.offset as usize, plan.length as usize);
+                let slot = s.spill_run_read_slot(len).unwrap();
+                // SAFETY: the session hands out `len` writable bytes until `complete_spill`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(slot, len) };
+                dst.copy_from_slice(&run[at..at + len]);
+                if self.corrupt_read == Some(self.reads) {
+                    dst[len / 2] ^= 0x10;
+                }
+                self.reads += 1;
+            }
+            op => panic!("unsupported spill op {op}"),
+        }
+        s.complete_spill(true).unwrap();
+        self.reported
+            .push(wcol_engine::for_v2::query::last_spill_runs());
+    }
+}

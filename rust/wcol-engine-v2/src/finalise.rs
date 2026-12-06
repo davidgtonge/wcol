@@ -1,10 +1,16 @@
 //! The v2 host's finaliser program, `OP_FINALISE_V2` (`wcol-reducer-v2/docs/v2-host.md`, stage
 //! 1 decision 4): v2 frames in, from the reducers or, in a gather, from the scans; the row tail
-//! out. Its task is stage 4.
+//! out. Its task (stage 4) is in [`task`], and its groups' values in [`values`].
 //!
 //! The schema inputs are what its frames hold: the reducers' output (see
-//! [`crate::reducer_v2::folded`]) or the scans' partials. Its table is sized at open, not
-//! planned.
+//! [`crate::reducer_v2::folded`]) or the scans' partials.
+
+mod task;
+mod values;
+
+pub use task::{config, task_bytes, FinaliseError};
+pub(crate) use task::{keep_partials, FinaliseV2, Input, Streamed};
+pub use values::{final_values, ValuesError};
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::plan_operator;
@@ -18,6 +24,7 @@ use wcol_engine::for_v2::program::{
 pub struct FinaliseProgram {
     /// Streams of frames it reads, at least 1.
     pub producer_count: u32,
+    pub input: FinaliseInput,
     pub catalog: Vec<CatalogColumn>,
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
@@ -26,9 +33,26 @@ pub struct FinaliseProgram {
     pub steps: Vec<CoordinatorStep>,
 }
 
+/// What a finaliser's frames hold, which the planner knows from where they come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinaliseInput {
+    /// Partials that may share groups: a gather's scans, or reducers whose COUNT(DISTINCT)s
+    /// were partitioned by (group, value). A table merges them, sized to the planned group
+    /// target `spill_target` as a reducer's is, spilling to the runs of `partition`'s session
+    /// (`reducer_spill_session`) when it fills.
+    Merge { spill_target: u64, partition: u32 },
+    /// One reducer's output, every group once and final: each frame's rows go to the tail as
+    /// it lands, with no table. A shard export.
+    Stream,
+}
+
+const MERGE: u8 = 0;
+const STREAM: u8 = 1;
+
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     let mut out = plan_header(OP_FINALISE_V2);
     out.extend_from_slice(&program.producer_count.to_le_bytes());
+    encode_input(&mut out, program.input);
     encode_schema_inputs(
         &mut out,
         &program.catalog,
@@ -51,6 +75,19 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     if producer_count == 0 {
         return Err(WcolError::from("v2 finaliser has no producers"));
     }
+    let input = match cur.u8()? {
+        MERGE => FinaliseInput::Merge {
+            spill_target: cur.u64()?,
+            partition: cur.u32()?,
+        },
+        STREAM if producer_count == 1 => FinaliseInput::Stream,
+        STREAM => {
+            return Err(WcolError::from(
+                "a streaming v2 finaliser reads one producer",
+            ))
+        }
+        tag => return Err(WcolError::msg(format!("v2 finaliser input {tag}"))),
+    };
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
     let steps_bytes = cur.u32()? as usize;
     let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)
@@ -60,11 +97,26 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     }
     Ok(FinaliseProgram {
         producer_count,
+        input,
         catalog,
         group_by,
         aggregates,
         steps,
     })
+}
+
+pub(crate) fn encode_input(out: &mut Vec<u8>, input: FinaliseInput) {
+    match input {
+        FinaliseInput::Merge {
+            spill_target,
+            partition,
+        } => {
+            out.push(MERGE);
+            out.extend_from_slice(&spill_target.to_le_bytes());
+            out.extend_from_slice(&partition.to_le_bytes());
+        }
+        FinaliseInput::Stream => out.push(STREAM),
+    }
 }
 
 #[cfg(test)]

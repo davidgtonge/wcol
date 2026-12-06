@@ -4,88 +4,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
 
-use crate::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
+use crate::testutil::{
+    self, agg, catalog, reframe, scan, scans, wcs_frames, Query, SpillHost, GROUPS, INPUTS,
+    OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use wcol_engine::for_v2::graph::plan_operator;
-use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::{
-    decode_hash_reducer_program, encode_hash_reducer_program, to_ir, HashReducerProgram,
+    decode_hash_reducer_program, encode_hash_reducer_program, AggKind, HashReducerProgram,
 };
-use wcol_engine::for_v2::program::{AggExpr, AggKind};
-use wcol_engine::for_v2::query::BatchQuery;
-use wcol_engine::for_v2::query::{PartialKeyPart, SelectionMask};
-use wcol_engine::for_v2::spill::{
-    decode_run_put_open, decode_run_read_open, RUN_PART_BYTES, SPILL_OP_RUN_COMMIT,
-    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
-use wcol_engine::for_v2::stream::{encode_frame, FRAME_END, FRAME_PARTIAL};
-use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, partial_state_payloads};
-
-const URL: u32 = 0;
-const REGION: u32 = 1;
-const USER: u32 = 2;
-const PRICE: u32 = 3;
-const INPUTS: usize = 4;
-/// The host's input slots for a reducer.
-const SLOT_BYTES: u32 = 64 * 1024;
-/// Smaller than a frame, so v2's outputs span slots.
-const OUTPUT_SLOT_BYTES: u32 = 20_000;
-const STEP_WORK: u32 = 64;
-/// Rows per scan batch: one partial each.
-const BATCH_ROWS: usize = 2000;
-
-fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical| CatalogColumn {
-        name: name.into(),
-        kind,
-        physical,
-        type_length: 0,
-        max_def: 1,
-        max_rep: 0,
-    };
-    vec![
-        column("URL", ColumnKind::Text, 6),
-        column("RegionID", ColumnKind::Number, 1),
-        column("UserID", ColumnKind::Number, 2),
-        column("Price", ColumnKind::Number, 5),
-    ]
-}
-
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
-fn aggregates() -> Vec<AggExpr> {
-    vec![
-        agg(AggKind::CountStar, None),
-        agg(AggKind::Sum, Some(PRICE)),
-        agg(AggKind::Min, Some(USER)),
-        agg(AggKind::Max, Some(PRICE)),
-        agg(AggKind::Avg, Some(REGION)),
-        agg(AggKind::Count, Some(URL)),
-    ]
-}
-
-/// A query's GROUP BY and aggregates.
-#[derive(Clone, Copy)]
-struct Query {
-    group_by: &'static [u32],
-    aggregates: fn() -> Vec<AggExpr>,
-}
-
-/// GROUP BY (text, int), every aggregate but the distinct ones.
-const GROUPS: Query = Query {
-    group_by: &[URL, REGION],
-    aggregates,
-};
+use wcol_engine::for_v2::query::PartialKeyPart;
+use wcol_engine::for_v2::spill::RUN_PART_BYTES;
+use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, FRAME_PARTIAL};
 
 /// Which reducer runs a program.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,99 +53,9 @@ fn program(run: Run) -> Vec<u8> {
     }
 }
 
-/// One scan's stream for `query`: a partial per batch of its rows, drawn from `distinct` rows'
-/// values, then End. Values are multiples of a quarter, so float sums are exact in any order.
-fn scan(query: Query, input: usize, batches: usize, distinct: usize) -> Vec<u8> {
-    let aggregates = to_ir::aggregates(&(query.aggregates)()).unwrap();
-    let mut out = Vec::new();
-    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
-    for b in 0..batches {
-        let rows = (0..BATCH_ROWS).map(|r| ((input * 7 + b) * BATCH_ROWS + r) * 7919 % distinct);
-        let rows: Vec<usize> = rows.collect();
-        let (mut offsets, mut text) = (vec![0u32], Vec::new());
-        for &g in &rows {
-            text.extend_from_slice(format!("https://example.com/{}", g / 3).as_bytes());
-            offsets.push(text.len() as u32);
-        }
-        let present = |every: usize| rows.iter().map(|&g| u8::from(g % every != 3)).collect();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_utf8_column(URL, offsets, text, present(29));
-        batch.push_i64_column(
-            REGION,
-            rows.iter().map(|&g| (g % 3) as i64).collect(),
-            present(31),
-        );
-        let users = rows
-            .iter()
-            .map(|&g| (g as i64 * 1_000_003) % 999_983 - 500_000);
-        batch.push_i64_column(USER, users.collect(), present(11));
-        let prices = rows.iter().map(|&g| ((g * 13) % 41) as f64 / 4.0 - 5.0);
-        batch.push_f64_column(PRICE, prices.collect(), present(7));
-        batch.set_row_count(rows.len()).unwrap();
-        let (group_by, catalog) = (query.group_by, catalog());
-        let mut partial =
-            BatchQuery::from_ir(&[], group_by, &aggregates, None, 0, false, &catalog).unwrap();
-        let mut cols = Vec::new();
-        let view = batch.view_with(&mut cols);
-        partial
-            .consume(&view, &SelectionMask::all(rows.len()))
-            .unwrap();
-        let state = partial.finish_partial_state();
-        for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
-            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
-            out.extend_from_slice(&frame[..n]);
-        }
-    }
-    let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
-    out.extend_from_slice(&frame[..n]);
-    out
-}
-
-fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8>> {
-    (0..INPUTS)
-        .map(|i| scan(query, i, batches, distinct))
-        .collect()
-}
-
-/// `inputs`, the scans' streams for `query`, as a v2 reducer reads them: each engine partial
-/// as the v2 frames of the same groups.
+/// `inputs`, the scans' streams for `query`, as a v2 reducer reads them.
 fn v2_inputs(query: Query, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let schema = v2_config(query).schema;
-    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
-    let reframe = |stream: &Vec<u8>| {
-        let mut out = Vec::new();
-        for (kind, payload) in wcs_frames(stream) {
-            let payloads = match kind {
-                FRAME_PARTIAL => {
-                    let snapshot = partial_snapshot_from_wire(payload).unwrap();
-                    super::frames::frames_of(&schema, &snapshot).unwrap()
-                }
-                _ => vec![payload.to_vec()],
-            };
-            for payload in payloads {
-                let n = encode_frame(kind, 0, &payload, &mut frame).unwrap();
-                out.extend_from_slice(&frame[..n]);
-            }
-        }
-        out
-    };
-    inputs.iter().map(reframe).collect()
-}
-
-/// Each WCS frame of `bytes`: its kind and payload.
-fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut at = 0;
-    core::iter::from_fn(move || {
-        (at < bytes.len()).then(|| {
-            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
-            let frame = (
-                bytes[at + 5],
-                &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len],
-            );
-            at += HEADER_BYTES + len;
-            frame
-        })
-    })
+    reframe(&v2_config(query).schema, inputs)
 }
 
 /// The v2 config of `query`'s program.
@@ -228,131 +69,11 @@ fn v2_config(query: Query) -> wcol_reducer_v2::Config {
     super::config(&decoded, 1).unwrap()
 }
 
-/// The R2 host in memory: runs by key, and every put's plan.
-#[derive(Default)]
-struct Host {
-    runs: HashMap<String, Vec<u8>>,
-    /// Each put's (key, part, last, bytes).
-    puts: Vec<(String, u32, bool, usize)>,
-    reads: usize,
-    /// The spill runs the session reported after each operation, as progress records read them.
-    reported: Vec<u64>,
-    /// Fail the put with this index.
-    fail_put: Option<usize>,
-    /// Flip a byte in the read with this index.
-    corrupt_read: Option<usize>,
-    /// The bytes of each output slot the session published.
-    slots: Vec<usize>,
-}
-
-impl Host {
-    /// Serve the session's spill operation as `spill-r2-pool-driver.ts` does.
-    fn serve(&mut self, s: &mut StreamPoolSession) {
-        match s.spill_op() {
-            SPILL_OP_RUN_PUT => {
-                let plan = decode_run_put_open(s.spill_append_bytes()).unwrap();
-                let body = s.spill_run_upload_body();
-                assert_eq!(body.len() as u64, plan.byte_length, "part length");
-                if self.fail_put == Some(self.puts.len()) {
-                    self.puts
-                        .push((plan.object_key, plan.part, plan.last, body.len()));
-                    return s.complete_spill(false).unwrap();
-                }
-                let run = self.runs.entry(plan.object_key.clone()).or_default();
-                if plan.part == 1 {
-                    run.clear();
-                }
-                run.extend_from_slice(body);
-                self.puts
-                    .push((plan.object_key, plan.part, plan.last, body.len()));
-            }
-            SPILL_OP_RUN_COMMIT => {}
-            SPILL_OP_RUN_READ => {
-                let plan = decode_run_read_open(s.spill_append_bytes()).unwrap();
-                let run = &self.runs[&plan.object_key];
-                assert_eq!(plan.byte_length, run.len() as u64, "run length");
-                let (at, len) = (plan.offset as usize, plan.length as usize);
-                let slot = s.spill_run_read_slot(len).unwrap();
-                // SAFETY: the session hands out `len` writable bytes until `complete_spill`.
-                let dst = unsafe { std::slice::from_raw_parts_mut(slot, len) };
-                dst.copy_from_slice(&run[at..at + len]);
-                if self.corrupt_read == Some(self.reads) {
-                    dst[len / 2] ^= 0x10;
-                }
-                self.reads += 1;
-            }
-            op => panic!("unsupported spill op {op}"),
-        }
-        s.complete_spill(true).unwrap();
-        self.reported
-            .push(wcol_engine::for_v2::query::last_spill_runs());
-    }
-}
-
-/// Run `program` over `inputs` as the TypeScript host does: the output, or the pool's error.
-/// An empty input is a scan that never opened its edge: the host seals the reducer, which
-/// marks that port absent.
-fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut Host) -> Result<Vec<u8>, String> {
-    let mut s = StreamPoolSession::open_graph(
-        program,
-        1 << 20,
-        INPUTS as u32,
-        1,
-        SLOT_BYTES,
-        OUTPUT_SLOT_BYTES,
-        1,
-    )
-    .map_err(|e| e.to_string())?;
-    let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
-    let mut out = Vec::new();
-    loop {
-        for (i, input) in inputs.iter().enumerate() {
-            let port = i as u32;
-            if ended[i] || s.input_free(port) == 0 {
-                continue;
-            }
-            if input.is_empty() {
-                s.input_absent(port).unwrap();
-                ended[i] = true;
-                continue;
-            }
-            if fed[i] == input.len() {
-                s.input_end(port).unwrap();
-                ended[i] = true;
-                continue;
-            }
-            // Odd sizes, so frames straddle slots.
-            let take = (SLOT_BYTES as usize - 1000 * i).min(input.len() - fed[i]);
-            // SAFETY: a free slot has `SLOT_BYTES` writable bytes until `input_commit`.
-            let dst = unsafe { std::slice::from_raw_parts_mut(s.input_ptr(port), take) };
-            dst.copy_from_slice(&input[fed[i]..fed[i] + take]);
-            s.input_commit(port, take as u32).unwrap();
-            fed[i] += take;
-        }
-        let status = s.step(STEP_WORK);
-        if status & STEP_FAILED != 0 {
-            return Err(s.error().unwrap_or("failed").to_string());
-        }
-        if status & STEP_SPILL_EXEC != 0 {
-            host.serve(&mut s);
-            continue;
-        }
-        let len = s.output_len(0) as usize;
-        if len > 0 {
-            // SAFETY: the slot holds `len` readable bytes until `output_release`.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(s.output_ptr(0), len) });
-            s.output_release(0).unwrap();
-            host.slots.push(len);
-        } else if status & STEP_FINISHED != 0 {
-            assert_eq!(s.output_done(0), 1);
-            return Ok(out);
-        } else {
-            assert!(
-                status & STEP_PROGRESS != 0 || ended.iter().any(|e| !e),
-                "pool stalled"
-            );
-        }
-    }
+/// Run `program` over `inputs`, `host` serving its spill and keeping its slots.
+fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut SpillHost) -> Result<Vec<u8>, String> {
+    let (out, slots) = testutil::run_pool(program, inputs, |s| host.serve(s))?;
+    host.slots = slots;
+    Ok(out)
 }
 
 /// Every output group's key and, per aggregate, its count and the field merges and
@@ -452,16 +173,16 @@ const V2_SPILLED: Run = Run {
 };
 
 /// v2's output and the engine's for `v2`'s program: the host v2 spilled to, and v2's output.
-fn compare(v2: Run, inputs: &[Vec<u8>]) -> (Host, Summary) {
+fn compare(v2: Run, inputs: &[Vec<u8>]) -> (SpillHost, Summary) {
     let engine = Run {
         query: v2.query,
         fetch: v2.fetch,
         rank: v2.rank,
         ..ENGINE
     };
-    let engine_output = run_pool(&program(engine), inputs, &mut Host::default()).unwrap();
+    let engine_output = run_pool(&program(engine), inputs, &mut SpillHost::default()).unwrap();
     let expected = summarize(v2.query, Reducer::Engine, &engine_output);
-    let mut host = Host::default();
+    let mut host = SpillHost::default();
     let v2_inputs = v2_inputs(v2.query, inputs);
     let v2_output = run_pool(&program(v2), &v2_inputs, &mut host).unwrap();
     let got = summarize(v2.query, Reducer::V2, &v2_output);
@@ -478,7 +199,7 @@ fn compare(v2: Run, inputs: &[Vec<u8>]) -> (Host, Summary) {
 /// Output frames share slots: a slot is published short only when the next frame does not
 /// fit, so no two neighbours would fit one. Only while v2 waits on nothing but the slot, as a
 /// resident reducer's output does.
-fn assert_slots_are_packed(host: &Host) {
+fn assert_slots_are_packed(host: &SpillHost) {
     assert!(!host.slots.is_empty());
     for pair in host.slots.windows(2) {
         assert!(
@@ -490,7 +211,7 @@ fn assert_slots_are_packed(host: &Host) {
 }
 
 /// Every run's parts are numbered from 1, equal and full but the last.
-fn assert_parts_are_r2_shaped(host: &Host) {
+fn assert_parts_are_r2_shaped(host: &SpillHost) {
     let mut part_of: HashMap<&str, u32> = HashMap::new();
     for (key, part, last, len) in &host.puts {
         let expected = part_of.entry(key).or_insert(0);
@@ -546,9 +267,9 @@ fn a_ranked_v2_reducer_keeps_the_engines_top_groups() {
 
 #[test]
 fn a_failed_spill_operation_fails_the_pool() {
-    let mut host = Host {
+    let mut host = SpillHost {
         fail_put: Some(2),
-        ..Host::default()
+        ..SpillHost::default()
     };
     let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
     let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();
@@ -557,9 +278,9 @@ fn a_failed_spill_operation_fails_the_pool() {
 
 #[test]
 fn a_corrupt_run_fails_the_pool() {
-    let mut host = Host {
+    let mut host = SpillHost {
         corrupt_read: Some(0),
-        ..Host::default()
+        ..SpillHost::default()
     };
     let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
     let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();

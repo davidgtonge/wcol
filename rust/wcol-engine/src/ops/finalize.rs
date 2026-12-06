@@ -213,7 +213,7 @@ fn push_aggregate_column(
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact
 /// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. The coordinator sort
 /// reads such text back as integers (`ops::sort`), so ORDER BY stays numeric.
-pub(crate) fn push_wide_integer_column(
+pub fn push_wide_integer_column(
     batch: &mut OwnedWcolBatch,
     column: u32,
     values: &[i128],

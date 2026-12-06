@@ -3,7 +3,7 @@
 //! reads from one.
 
 use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::frame::{self, Label};
+use wcol_reducer_v2::frame::{self, DecodeError, Header, Label};
 use wcol_reducer_v2::schema::{put_key, read_key, Part, Schema};
 use wcol_reducer_v2::sketch::{self, Slot};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
@@ -105,28 +105,70 @@ impl Pending {
     }
 }
 
+/// A v2 frame, opened and its rows decoded: the one way the engine reads a frame's groups.
+pub(crate) struct Decoded<'p> {
+    payload: &'p [u8],
+    pub(crate) header: Header,
+    row_words: usize,
+    offsets: Vec<u32>,
+    rows: Vec<u64>,
+}
+
+/// `payload`, a v2 frame of `schema`, checked whole and decoded.
+pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'p>, DecodeError> {
+    let header = frame::open(payload, schema)?;
+    let (n, row_words) = (header.rows, schema.row_words());
+    let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * row_words]);
+    frame::decode_rows(payload, schema, &header, 0..n, &mut offsets, &mut rows);
+    Ok(Decoded {
+        payload,
+        header,
+        row_words,
+        offsets,
+        rows,
+    })
+}
+
+impl<'p> Decoded<'p> {
+    pub(crate) fn len(&self) -> usize {
+        self.header.rows
+    }
+
+    /// Row `i`'s encoded key.
+    pub(crate) fn key(&self, i: usize) -> &'p [u8] {
+        let keys = self.header.keys(self.payload);
+        &keys[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    /// Row `i`'s state words.
+    pub(crate) fn row(&self, i: usize) -> &[u64] {
+        &self.rows[i * self.row_words..][..self.row_words]
+    }
+
+    /// The frame's sketch bytes, which rows' sketch spans index.
+    pub(crate) fn sketches(&self) -> &'p [u8] {
+        self.header.sketches(self.payload)
+    }
+}
+
 /// The v2 frame `payload` of `schema` as the snapshot the engine's partial decoder gives for
 /// the same groups: each stat's count, integer flag and own field, and approx distinct's sketch.
 pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, String> {
-    let header =
-        frame::open(payload, schema).map_err(|e| format!("a malformed v2 frame: {e:?}"))?;
-    let (n, rw) = (header.rows, schema.row_words());
-    let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
-    frame::decode_rows(payload, schema, &header, 0..n, &mut offsets, &mut rows);
-    let (keys, sketches) = (header.keys(payload), header.sketches(payload));
-    let groups = (0..n)
+    let frame = decode(schema, payload).map_err(|e| format!("a malformed v2 frame: {e:?}"))?;
+    let groups = (0..frame.len())
         .map(|i| {
-            let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
-            let row = &rows[i * rw..][..rw];
             let stats = agg::spans(schema.aggs())
-                .map(|(g, span)| stat_of(g, &row[span], sketches))
+                .map(|(g, span)| stat_of(g, &frame.row(i)[span], frame.sketches()))
                 .collect::<Result<_, _>>()?;
             Ok(PartialGroup {
-                key: read_key(schema, key).map(partial_key_part).collect(),
+                key: read_key(schema, frame.key(i))
+                    .map(partial_key_part)
+                    .collect(),
                 stats,
             })
         })
         .collect::<Result<_, String>>()?;
+    let header = &frame.header;
     Ok(PartialSnapshot {
         grouped: schema.grouped(),
         order_groups_by_count: header.label.ranked,

@@ -21,7 +21,9 @@ pub mod ir {
 }
 
 pub mod program {
-    pub use crate::program::coordinator::{encode_coordinator_steps, ExportColumn};
+    pub use crate::program::coordinator::{
+        encode_coordinator_steps, encode_finalize_program, ExportColumn,
+    };
     pub use crate::program::stream_program::{
         encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
         OP_HASH_REDUCER_V2,
@@ -36,6 +38,7 @@ pub mod program {
 }
 
 pub mod query {
+    pub use crate::ops::finalize::push_wide_integer_column;
     pub use crate::ops::query::batch::{
         clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchQuery,
     };
@@ -45,6 +48,11 @@ pub mod query {
         distinct_column, hashes_text_distinct, kind_tag, PartialAggSpec, PartialGroup,
         PartialKeyPart, PartialSnapshot, PartialStat, SelectionMask, KIND_APPROX_DISTINCT,
     };
+}
+
+/// What a task's row output is built from.
+pub mod rows {
+    pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
 }
 
 pub mod spill {

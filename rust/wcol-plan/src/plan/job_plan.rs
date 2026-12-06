@@ -777,10 +777,14 @@ mod tests {
     #[test]
     fn a_json_root_caps_a_v2_finalisers_fetch() {
         use wcol_engine_v2::finalise::{
-            decode_finalise_program, encode_finalise_program, FinaliseProgram,
+            decode_finalise_program, encode_finalise_program, FinaliseInput, FinaliseProgram,
         };
         let finaliser = |steps| FinaliseProgram {
             producer_count: 2,
+            input: FinaliseInput::Merge {
+                spill_target: 1 << 24,
+                partition: 2,
+            },
             catalog: Vec::new(),
             group_by: Vec::new(),
             aggregates: Vec::new(),

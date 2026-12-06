@@ -52,11 +52,30 @@ pub enum Unsupported {
 }
 
 /// The v2 config for `program`, on a host whose group target is shared by `budget_share`
-/// tasks. The target buys the group table; streams, merge blocks and run records are fixed,
-/// and [`Reducer::bytes_for`] of the result counts them all.
+/// tasks.
 pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config, Unsupported> {
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
     let schema = schema(&program.group_by, &program.aggregates, &program.catalog)?;
+    let limit = Limit {
+        skip: program.skip,
+        fetch: program.fetch,
+        rank: program.rank.map(|aggregate| aggregate as usize),
+    };
+    let inputs = program.producer_count as usize;
+    sized_config(schema, inputs, limit, spill_target, budget_share)
+}
+
+/// The v2 config of a reducer of `schema` reading `inputs` streams, its group target the
+/// planned `spill_target` shared by `budget_share` tasks: a reducer's, or a merging
+/// finaliser's. The target buys the group table; streams, merge blocks and run records are
+/// fixed, and [`Reducer::bytes_for`] of the result counts them all.
+pub(crate) fn sized_config(
+    schema: Schema,
+    inputs: usize,
+    limit: Limit,
+    spill_target: u64,
+    budget_share: u32,
+) -> Result<Config, Unsupported> {
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
     let target = usize::try_from(target).unwrap_or(usize::MAX);
     let rw = schema.row_words();
@@ -65,18 +84,14 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         schema,
-        inputs: program.producer_count as usize,
+        inputs,
         stream_bytes: MAX_FRAME,
         groups,
         key_bytes,
         sketch_bytes,
         fan_in: FAN_IN,
         max_runs: MAX_RUNS,
-        limit: Limit {
-            skip: program.skip,
-            fetch: program.fetch,
-            rank: program.rank.map(|aggregate| aggregate as usize),
-        },
+        limit,
     };
     Reducer::bytes_for(&config).map_err(Unsupported::Config)?;
     Ok(config)
@@ -116,13 +131,6 @@ pub fn combiner_config(
 /// buffers ([`Reducer::bytes_for`]), the spill part buffer, counted whether or not the task
 /// spills, and its stream pool's slots, one per input and one output
 /// (`wcol-reducer-v2/docs/task-memory.md`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the planner and the task report it from task-memory stage 2"
-    )
-)]
 pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
     let inputs = config.inputs.checked_mul(slots.input);
     Reducer::bytes_for(config)?

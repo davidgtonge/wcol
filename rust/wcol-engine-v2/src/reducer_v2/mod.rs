@@ -7,10 +7,11 @@ mod config;
 pub mod frames;
 mod spill;
 
-pub use config::{combiner_config, config, folded, schema, Unsupported};
+pub(crate) use config::sized_config;
+pub use config::{combiner_config, config, folded, schema, task_bytes, Unsupported};
 pub(crate) use spill::{Next, Spill};
 
-use wcol_reducer_v2::{Event, Op, Reducer};
+use wcol_reducer_v2::{Config, Event, Op, Reducer};
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{
@@ -92,6 +93,11 @@ impl ReducerV2 {
             |e: Unsupported| WcolError::msg(format!("reducer v2 cannot run this program: {e:?}"));
         let (_, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         let config = config(&program, budget_share).map_err(unsupported)?;
+        Self::new(config, partition)
+    }
+
+    /// A v2 reducer of `config` whose spill runs are `partition`'s session's.
+    pub(crate) fn new(config: Config, partition: u32) -> WcolResult<Self> {
         let failed = |e| WcolError::msg(format!("reducer v2 did not open: {e:?}"));
         let bytes = Reducer::bytes_for(&config).map_err(failed)?;
         Ok(Self {

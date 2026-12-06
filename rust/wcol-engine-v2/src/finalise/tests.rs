@@ -26,6 +26,10 @@ fn program() -> FinaliseProgram {
     use wcol_engine::for_v2::program::{ExportColumn, SortKey, SortTarget};
     FinaliseProgram {
         producer_count: 4,
+        input: FinaliseInput::Merge {
+            spill_target: 16 << 20,
+            partition: 3,
+        },
         catalog: vec![
             column("URL", ColumnKind::Text, 6),
             column("UserID", ColumnKind::Number, 2),
@@ -70,6 +74,23 @@ fn a_finaliser_program_round_trips() {
     };
     let decoded = decode_finalise_program(&encode_finalise_program(&no_steps)).unwrap();
     assert_eq!(format!("{decoded:?}"), format!("{no_steps:?}"));
+    let stream = FinaliseProgram {
+        producer_count: 1,
+        input: FinaliseInput::Stream,
+        ..no_steps
+    };
+    let decoded = decode_finalise_program(&encode_finalise_program(&stream)).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{stream:?}"));
+}
+
+#[test]
+fn a_streaming_finaliser_reads_one_producer() {
+    let stream = FinaliseProgram {
+        input: FinaliseInput::Stream,
+        ..program()
+    };
+    let err = decode_finalise_program(&encode_finalise_program(&stream)).unwrap_err();
+    assert!(err.to_string().contains("one producer"), "{err}");
 }
 
 #[test]
@@ -121,6 +142,7 @@ fn bytes_past_the_aggregates_their_length_claims_are_refused() {
     let len = u32::from_le_bytes(len.try_into().unwrap());
     let mut bytes = plan_header(OP_FINALISE_V2);
     bytes.extend_from_slice(&p.producer_count.to_le_bytes());
+    encode_input(&mut bytes, p.input);
     bytes.extend_from_slice(head);
     bytes.extend_from_slice(&(len + 1).to_le_bytes());
     bytes.extend_from_slice(aggregates);

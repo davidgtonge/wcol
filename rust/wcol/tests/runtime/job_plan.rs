@@ -1679,20 +1679,171 @@ fn q23_reads_its_rows_late_on_the_v2_host() {
     }
 }
 
-/// A v2 job whose scans would combine fails planning: the scan task cannot send partial
-/// states yet, and the job never runs on the engine's host instead.
-#[test]
-fn a_v2_aggregate_job_is_refused_at_planning() {
-    let file = fixture();
-    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) FROM t GROUP BY d","host":"v2","output":{"format":"json"}}"#;
-    let (request, _) = job_sources(body).unwrap();
-    let Err(err) = plan_job(&request, &[footer(&file)], 2, 1024, None, None, body) else {
-        panic!("a v2 aggregate job planned");
+/// How many of `exec`'s v2 scan tasks combine.
+fn combines_in(exec: &ExecutionPlan) -> usize {
+    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return 0;
     };
+    tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_SCAN_V2)
+        .filter(|task| {
+            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+            let program = decode_scan_program(&mut cur).unwrap();
+            matches!(program.output, ScanOutput::Combine(_))
+        })
+        .count()
+}
+
+/// A JSON job's answer over `file`, its tasks run natively in `order`.
+fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan
+    else {
+        panic!("expected a json plan");
+    };
+    match exec {
+        ExecutionPlan::MetadataPartial(partial) => {
+            wcol::plan::result::partial_json(columns, partial).unwrap()
+        }
+        exec => rows_json(columns, &native(file, exec, order)[0], *row_cap).unwrap(),
+    }
+}
+
+/// Whether two answers have the same rows, in order when `ordered`: numbers within a relative
+/// 1e-9, as float sums differ in their last bits when scans add in another order.
+fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
+    fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => {
+                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                x == y || (x - y).abs() <= 1e-9 * x.abs().max(y.abs())
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y))
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+    let rows = |json: &str| {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let mut rows = value["rows"].as_array().unwrap().clone();
+        if !ordered {
+            rows.sort_by_key(|row| row.to_string());
+        }
+        rows
+    };
+    let (a, b) = (rows(a), rows(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| close(a, b))
+}
+
+/// v2 aggregate jobs, their scans combining, give the engine host's rows natively in every
+/// order: on one node and three, through hash reducers or straight to the finaliser, with
+/// NULL keys and inputs, offsets, COUNT(DISTINCT) pairs, approx distinct and filters.
+#[test]
+fn run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows() {
+    let file = fixture();
+    let queries = [
+        "SELECT d, COUNT(*) AS c, COUNT(p) AS n, SUM(p) AS s, AVG(p) AS a, MIN(p) AS lo, MAX(p) AS hi FROM t GROUP BY d",
+        "SELECT COUNT(*) AS c, SUM(p) AS s, MIN(d) AS lo FROM t WHERE p > 1000",
+        "SELECT d, SUM(p + 3) AS s, MIN(p + 1) AS lo FROM t GROUP BY d ORDER BY d",
+        "SELECT d, COUNT(DISTINCT p) AS c, COUNT(*) AS n FROM t GROUP BY d ORDER BY d",
+        "SELECT COUNT(DISTINCT p) AS c FROM t WHERE d > 3",
+        "SELECT d, APPROX_COUNT_DISTINCT(p) AS a FROM t GROUP BY d",
+        "SELECT p, COUNT(*) AS c FROM t GROUP BY p ORDER BY c DESC, p LIMIT 5",
+    ];
+    for sql in queries {
+        for nodes in [1, 3] {
+            for hints in ["", r#","hashReducers":2"#] {
+                let engine = json_job(&file, sql, nodes, hints);
+                let expected = native_answer(&file, &engine, Order::Tiers);
+                let v2 = json_job(&file, sql, nodes, &format!("{hints}{V2}"));
+                let JobPlan::Json { exec, .. } = &v2 else {
+                    panic!("expected json");
+                };
+                assert!(combines_in(exec) > 0, "{sql}: no scan combines");
+                let ordered = sql.contains("ORDER BY");
+                for order in native_orders() {
+                    let answer = native_answer(&file, &v2, order);
+                    assert!(
+                        same_answer(&answer, &expected, ordered),
+                        "{sql} on {nodes}{hints}, {order:?}:\n{answer}\n{expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every ClickBench query whose scans combine, on the hits subset: the v2 host's rows
+/// natively are the engine host's, with strings, floats, pairs and sketches.
+#[test]
+fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
+    let file = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
+    )
+    .unwrap();
+    let tsv = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
+    )
+    .unwrap();
+    let plan = |sql: &str, hints: &str| {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
+        );
+        let (request, _) = job_sources(&body).unwrap();
+        plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body)
+    };
+    let (mut ran, mut differ, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
+        let sql = sql
+            .trim()
+            .trim_end_matches(';')
+            .replace("FROM hits", "FROM t");
+        // What the engine host cannot plan is not the v2 host's to run.
+        let Ok(engine) = plan(&sql, "") else {
+            continue;
+        };
+        let v2 = match plan(&sql, V2) {
+            Ok(v2) => v2,
+            Err(err) => {
+                refused.push(format!("{label}: {err}"));
+                continue;
+            }
+        };
+        let JobPlan::Json { exec, .. } = &v2 else {
+            continue;
+        };
+        if combines_in(exec) == 0 {
+            continue;
+        }
+        let expected = native_answer(&file, &engine, Order::Tiers);
+        let answer = native_answer(&file, &v2, Order::Tiers);
+        if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
+            differ.push(format!(
+                "{label}: {sql}\n  v2:     {answer:.400}\n  engine: {expected:.400}"
+            ));
+        }
+        ran.push(label);
+    }
+    println!("refused by v2: {refused:#?}");
     assert!(
-        err.contains("cannot send partial states to reducers"),
-        "{err}"
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
     );
+    assert!(ran.len() > 20, "{ran:?}");
+    println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
 /// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,

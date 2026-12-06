@@ -6,12 +6,15 @@ use std::fmt;
 
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::{to_ir, Predicate};
-use wcol_engine::for_v2::query::BatchFilter;
+use wcol_engine::for_v2::query::{BatchFilter, SelectionMask};
 use wcol_engine::for_v2::rows::{ProjectOp, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
+use super::combine::{self, CombineOutput};
 use super::program::{Rows, ScanOutput, ScanProgram};
 use super::source::{Next, ParquetScanV2};
+use crate::port_budget::{port_bytes, OUTPUT_SLOTS};
+use crate::reducer_v2::Unsupported;
 use crate::row_sink::RowSink;
 
 /// What the task needs of its host.
@@ -37,8 +40,8 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanTaskError {
-    /// An output this task cannot send yet (`docs/scan-task.md`, steps 3 and 4).
-    NotBuilt(&'static str),
+    /// A combine v2 cannot run: its schema, or a combiner its budget or slots cannot hold.
+    Combine(Unsupported),
     /// The program cannot open: its filter, its top-k or its source.
     Open(String),
     /// The scan failed: a read, the scanner, or the output.
@@ -48,7 +51,7 @@ pub enum ScanTaskError {
 impl fmt::Display for ScanTaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotBuilt(output) => write!(f, "the scan task cannot send {output} yet"),
+            Self::Combine(why) => write!(f, "the scan task cannot combine: {why:?}"),
             Self::Open(why) => write!(f, "the scan task cannot open: {why}"),
             Self::Scan(why) => write!(f, "the scan task failed: {why}"),
         }
@@ -60,8 +63,13 @@ impl std::error::Error for ScanTaskError {}
 pub struct ScanTask {
     source: ParquetScanV2,
     filter: Option<BatchFilter>,
-    rows: RowOutput,
+    output: Output,
     phase: Phase,
+}
+
+enum Output {
+    Rows(RowOutput),
+    Combine(CombineOutput),
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -87,30 +95,40 @@ const _: fn() = || {
 };
 
 impl ScanTask {
-    pub fn open(program: &ScanProgram) -> Result<Self, ScanTaskError> {
-        let rows = RowOutput::open(sent_rows(&program.output)?, &program.catalog)?;
-        let filter = filter(&program.filter, &program.catalog).map_err(ScanTaskError::Open)?;
+    /// Open `program`, its output ports' slots `slot_bytes` each: a combine's frames are at
+    /// most a slot.
+    pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
+        let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
-        let source = ParquetScanV2::open(&program.source, &program.catalog, batch_rows)
+        let output = match &program.output {
+            ScanOutput::Rows(rows) => Output::Rows(RowOutput::open(rows, catalog)?),
+            ScanOutput::Combine(combine) => Output::Combine(
+                CombineOutput::open(combine, catalog, slot_bytes, batch_rows)
+                    .map_err(ScanTaskError::Combine)?,
+            ),
+        };
+        let filter = filter(&program.filter, catalog).map_err(ScanTaskError::Open)?;
+        let source = ParquetScanV2::open(&program.source, catalog, batch_rows)
             .map_err(ScanTaskError::Open)?;
         Ok(Self {
             source,
             filter,
-            rows,
+            output,
             phase: Phase::Scanning,
         })
     }
 
     /// Make at most one scanner step, or move the output on. Output waiting for a port goes
-    /// before the next batch, so at most one batch's frames are held.
+    /// before the next batch, so at most one batch's frames are held; a combine whose flush
+    /// cut a batch short takes the rest of it before the next.
     pub fn step(&mut self) -> Result<Action, ScanTaskError> {
-        if let Some(port) = self.rows.sink.pending_port() {
+        if let Some(port) = self.output.pending_port() {
             return Ok(Action::Write { port });
         }
         match self.phase {
             Phase::Ended => Ok(Action::Finished),
             Phase::Scanned => {
-                self.rows.end().map_err(ScanTaskError::Scan)?;
+                self.output.end().map_err(ScanTaskError::Scan)?;
                 self.phase = Phase::Ended;
                 Ok(Action::Progress)
             }
@@ -118,10 +136,22 @@ impl ScanTask {
                 let Self {
                     source,
                     filter,
-                    rows,
+                    output,
                     phase,
                 } = self;
                 let mut views = Vec::new();
+                if let Output::Combine(combine) = output {
+                    if combine.resuming() {
+                        let batch = source
+                            .lent(&mut views)
+                            .map_err(ScanTaskError::Scan)?
+                            .ok_or(ScanTaskError::Scan("a cut batch is no longer lent".into()))?;
+                        take(&batch, filter.as_mut(), |batch, selection| {
+                            combine.take(batch, selection)
+                        })?;
+                        return Ok(Action::Progress);
+                    }
+                }
                 match source.next(&mut views).map_err(ScanTaskError::Scan)? {
                     Next::Read {
                         ticket,
@@ -135,8 +165,10 @@ impl ScanTask {
                         length,
                     }),
                     Next::Rows(batch) => {
-                        rows.take(&batch, filter.as_mut())
-                            .map_err(ScanTaskError::Scan)?;
+                        take(&batch, filter.as_mut(), |batch, selection| match output {
+                            Output::Rows(rows) => rows.take(batch, selection),
+                            Output::Combine(combine) => combine.take(batch, selection),
+                        })?;
                         Ok(Action::Progress)
                     }
                     Next::Stepped => Ok(Action::Progress),
@@ -162,24 +194,69 @@ impl ScanTask {
         self.source.cancel_read(ticket).map_err(ScanTaskError::Scan)
     }
 
-    /// Write what waits for `port` into `out`, as much as fits; the rest waits.
+    /// Write what waits for `port` into `out`: rows as much as fits, the rest waiting; a
+    /// combine's frame whole, or nothing when `out` might not hold it.
     pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, ScanTaskError> {
-        self.rows.sink.write(port, out).map_err(ScanTaskError::Scan)
+        match &mut self.output {
+            Output::Rows(rows) => rows.sink.write(port, out),
+            Output::Combine(combine) => combine.write(port, out),
+        }
+        .map_err(ScanTaskError::Scan)
     }
 
-    /// The output ports the task writes: one, or one per range.
+    /// The output ports the task writes: one, one per range, or one per partition.
     pub fn ports(&self) -> u32 {
-        self.rows.sink.ports()
+        match &self.output {
+            Output::Rows(rows) => rows.sink.ports(),
+            Output::Combine(combine) => combine.ports(),
+        }
     }
 }
 
-/// The rows `output` sends, if this task can send them yet: every row output, not partial
-/// states. The planner asks before it encodes a program, so a job it cannot run fails
-/// planning.
-pub fn sent_rows(output: &ScanOutput) -> Result<&Rows, ScanTaskError> {
-    match output {
-        ScanOutput::Rows(rows) => Ok(rows),
-        ScanOutput::Combine(_) => Err(ScanTaskError::NotBuilt("partial states to reducers")),
+/// Whether the task can run `program` on the slots a host gives its ports
+/// ([`OUTPUT_SLOTS`]). The planner asks before it encodes a program, so a job the task
+/// cannot run fails planning.
+pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
+    match &program.output {
+        ScanOutput::Rows(_) => Ok(()),
+        ScanOutput::Combine(c) => {
+            let slot_bytes = port_bytes(OUTPUT_SLOTS, c.partitions as usize);
+            combine::config(c, &program.catalog, slot_bytes)
+                .map(drop)
+                .map_err(ScanTaskError::Combine)
+        }
+    }
+}
+
+/// `batch`'s rows that `filter` keeps, to `output`.
+fn take(
+    batch: &WcolBatch<'_>,
+    filter: Option<&mut BatchFilter>,
+    output: impl FnOnce(&WcolBatch<'_>, Option<&SelectionMask>) -> Result<(), String>,
+) -> Result<(), ScanTaskError> {
+    let selection = filter
+        .map(|filter| filter.selection(batch))
+        .transpose()
+        .map_err(ScanTaskError::Scan)?;
+    output(batch, selection.as_ref()).map_err(ScanTaskError::Scan)
+}
+
+impl Output {
+    fn pending_port(&self) -> Option<u32> {
+        match self {
+            Output::Rows(rows) => rows.sink.pending_port(),
+            Output::Combine(combine) => combine.pending_port(),
+        }
+    }
+
+    fn end(&mut self) -> Result<(), String> {
+        match self {
+            Output::Rows(rows) => rows.end(),
+            Output::Combine(combine) => {
+                combine.end();
+                Ok(())
+            }
+        }
     }
 }
 
@@ -223,19 +300,18 @@ impl RowOutput {
         })
     }
 
-    /// The program's columns of `batch`'s rows that pass `filter`: to the top-k, which copies
-    /// those it keeps, or copied once and queued as frames.
+    /// The program's columns of `batch`'s rows that `selection` keeps: to the top-k, which
+    /// copies those it keeps, or copied once and queued as frames.
     fn take(
         &mut self,
         batch: &WcolBatch<'_>,
-        filter: Option<&mut BatchFilter>,
+        selection: Option<&SelectionMask>,
     ) -> Result<(), String> {
-        let selection = filter.map(|filter| filter.selection(batch)).transpose()?;
         let mut columns = Vec::new();
         let view = self.columns.select(batch, &mut columns)?;
         match self.top_k.as_mut() {
-            Some(top_k) => top_k.push_batch(&view, selection.as_ref()),
-            None => self.send(OwnedWcolBatch::from_view(&view, selection.as_ref())?),
+            Some(top_k) => top_k.push_batch(&view, selection),
+            None => self.send(OwnedWcolBatch::from_view(&view, selection)?),
         }
     }
 

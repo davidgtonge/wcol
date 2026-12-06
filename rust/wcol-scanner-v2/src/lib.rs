@@ -665,18 +665,32 @@ impl Scanner {
                 offset: read.at,
                 len: read.len,
             },
-            Step::Batch { rows } => Action::Batch(Batch {
-                row_group: self.row_groups[0],
-                rows,
-                outputs: &self.outputs,
-                columns: &self.columns,
-                dictionaries: &self.dictionaries,
-                strings: &self.strings,
-                regions: &self.regions,
-            }),
+            Step::Batch { rows } => Action::Batch(self.batch(rows)),
             Step::NeedRowGroups { room } => Action::NeedRowGroups { room },
             Step::Wait => Action::Wait,
             Step::Done => Action::Done,
+        }
+    }
+
+    /// The batch the last step lent, again, until the next step: a host that cannot take a
+    /// batch whole in one step takes the rest of it here, with no copy. `None` when the last
+    /// step lent no batch.
+    pub fn lent(&self) -> Option<Batch<'_>> {
+        match (self.failed, self.progress) {
+            (None, Progress::Lent { rows }) => Some(self.batch(rows)),
+            _ => None,
+        }
+    }
+
+    fn batch(&self, rows: usize) -> Batch<'_> {
+        Batch {
+            row_group: self.row_groups[0],
+            rows,
+            outputs: &self.outputs,
+            columns: &self.columns,
+            dictionaries: &self.dictionaries,
+            strings: &self.strings,
+            regions: &self.regions,
         }
     }
 

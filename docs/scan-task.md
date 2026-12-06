@@ -2,7 +2,8 @@
 
 Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 built and signed off
 2026-12-06. Step 5 built for rows to the coordinator, ahead of steps 3 and 4, so the native host
-can run v2 row jobs first; committed 2026-12-06. Step 3 built and committed 2026-12-06, with the range-sort fix. Stage 3 of
+can run v2 row jobs first; committed 2026-12-06. Step 3 built and committed 2026-12-06, with the range-sort fix. Step 4 built
+2026-12-06, uncommitted. Stage 3 of
 [v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
@@ -393,6 +394,104 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   "missing durable shard". Fixing it means tagging parts with the task that wrote them. That
   is a Workers-host change, so it is left for a decision. The shard test pins today's result
   (no shards, no finaliser).
+
+## Step 4 as built, 2026-12-06
+
+- **`Combine` is `scan_task/combine.rs`.** `CombineOutput` holds v2's `Combiner` and scratch
+  for one build of one-row partials, all allocated at open.
+  - **One-row partials** are the engine's per-row rules: COUNT(*) counts every row; the other
+    aggregates skip a NULL input; COUNT and COUNT(DISTINCT) count a present value, the
+    distinct value being the key's last part, a NULL value a key part of its own; SUM, AVG,
+    MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx distinct
+    sketches a number with `sketch::of_value`, a float by its order key (`float_key`). Values
+    are read from every `WcolColumn` shape, dictionary ids included.
+  - **Text COUNT(DISTINCT) with no GROUP BY** keys the value by the engine's `text_hash`, as
+    the schema (`hashes_text_distinct`) says. `text_hash` and `float_key` are now in
+    `for_v2::query`.
+  - **A build** takes the kept rows from a row on until its rows or key bytes are full
+    (`batch_rows` rows, and string bytes of the longest key a frame holds plus 64 KiB). A key
+    longer than a frame holds is an error naming the key's columns, as the combiner's
+    `KeyTooLong` would be.
+- **A full combiner mid-batch (the user's choice 1, the batch lent again).** `Combiner::add`
+  taking fewer than a build's partials records the batch row to go on from, and flushes.
+  Once its frames have gone, the task takes the same batch again with
+  `ParquetScanV2::lent`, which rebuilds the views over `Scanner::lent` without advancing row
+  ids or dictionaries, re-runs the filter, and goes on from that row. Nothing is copied.
+  Passed rows are counted once, on the batch's first take.
+  - **`Scanner::lent`** (`wcol-scanner-v2/src/lib.rs`, signed off again by the user
+    2026-12-06): the batch the last step lent, until the next step; `None` after a step that lent
+    none, or a failed scan. `step` and `lent` build the `Batch` with one function. The sim's
+    host takes half its batches through `lent`, after filling a read's buffer early, and
+    checks `lent` is `Some` exactly when the step lent a batch, and `None` once the scan
+    fails. Three breaks are caught: a row short, lent after a failure, lent while filling.
+- **Frames go straight from the combiner into the port's slot.** A frame is at most the slot,
+  capped at `MAX_FRAME` (`frame_bytes = min(slot, MAX_FRAME)`). `write` stages a frame only
+  into room for a whole one, and returns 0 otherwise; the pool's driver then publishes the
+  slot and waits, as it does for reducer v2's output. A 0 into an empty slot is still an
+  error. `ScanTask::open` takes the slot size: the pool's output slot, `port_bytes(OUTPUT_SLOTS,
+  outputs)`.
+- **Every port's stream ends with an End frame** once the last flush has gone, in port order.
+  Reducer v2 needs one on a stream that had bytes (`MissingEnd`). Ports that had no frames
+  are ended too, rather than tracking which had bytes: simpler, but on Workers it opens a
+  stream per scan and partition that could have stayed absent.
+- **Routing:** by the group's key when there is a GROUP BY, so each reducer holds whole
+  groups and a pair goes with its group (what a stream finaliser or a shard export needs);
+  by the whole key otherwise, so a lone COUNT(DISTINCT) spreads its values.
+- **The planner.** `v2_scan_program` sizes the combiner at the engine combiner's budget
+  (`COMBINER_FLUSH_BYTES`, 4 MiB) and asks `scan_task::task::check`, which builds the
+  combiner's config on the slots the host will give (`port_bytes(OUTPUT_SLOTS, partitions)`),
+  so a schema, budget or slot the task cannot run fails planning. `sent_rows` and
+  `ScanTaskError::NotBuilt` are gone; a combine that cannot open is
+  `ScanTaskError::Combine(Unsupported)`.
+- **Tests:**
+  - `clickbench_aggregates_on_the_v2_host_are_the_engine_hosts`: every query in
+    `scripts/clickbench-queries.tsv` whose v2 scans combine, 46 of them (Q1–Q5, Q7–Q16, Q20,
+    Q29–Q33, Q36–Q38, Q40, Q41, D1–D5, A1–A4, S1–S11), on the 500k hits subset at 2 nodes
+    through `run_native`: the v2 host's rows are the engine host's, numbers within a relative
+    1e-9 (float sums add in another order). None is refused. 9 s in release.
+  - `run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows`: on the NULL fixture, 7
+    queries (NULL keys and inputs, offsets, pairs, approx distinct, filters, a ranked limit)
+    at 1 and 3 nodes, with and without `hashReducers: 2`, in all 21 orders.
+  - Unit (`combine/tests.rs`): values in every column shape; each aggregate's one-row state,
+    NULLs and offsets included; text hashed only when the schema says; routing; frame caps
+    and a slot too small refused; a build stopping when full and resuming; a key too long;
+    and a combiner of a few groups flushing mid-batch, whose frames, decoded, hold every kept
+    row once, each group on one partition, the passed rows adding up, then an End frame per
+    port.
+  - `a_combine_writes_a_port_per_partition_and_needs_a_slot_a_group_fits` (task) and
+    `a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget` (planner) replace the
+    refusal tests.
+- **Breaks:** 13, all caught, with no test changes after the first run (three were rewritten so they
+  compile under `deny(unused)`): an offset dropped; a NULL counted; the rest of a batch taken
+  a row late, or dropped; passed rows counted on every take (unit only: no query's rows read
+  them); text distinct not hashed; a float sketched by its value; no End frames; a frame
+  written into a slot too short for it; the filter's selection ignored; the pool's driver
+  failing on a part-full slot (end to end only); a re-lent batch a row short (end to end
+  only); float states without their offset (unit only: no ClickBench query has one).
+- **Not done:**
+  - **`step` still allocates after open:** the views `Vec` each batch, the filter's
+    selection mask, and the engine's dictionary copies per row group (all from step 2). The
+    combine path itself allocates nothing after open. No allocation test was added.
+  - **The step's measurement** (scan time and bytes on Q14, Q16, Q30–Q33 and S10 against the
+    old host) waits for AC power: the machine was on battery in Low Power Mode.
+  - **Workers:** untested there (deferred). `scan_task::check` assumes the Workers slot rule.
+
+## Deferred while the native host comes first (2026-12-06)
+
+The user is focusing on the native host, not Wasm or Workers, until the first v2 benchmark
+against DuckDB. Until then, checks are Rust only: fmt, clippy, the scanner's tests in both
+builds, the workspace tests and the `run_native` tests. Deferred:
+
+- **The node Wasm budget.** The check fails since step 5 (1,553,055 / 560,520 gzipped at
+  `dce3732`, against 1,380,000 / 501,000). No Wasm builds or size measurements until Workers
+  is back in scope.
+- **The Workers host's TS tests.** This worktree has no `node_modules`, and none will be
+  installed. `parquet-shard-graph.ts`'s range-sort writer rule is unit-tested only, not run
+  end to end on Workers.
+- **Workers slot sizing,** including `port_bytes` slots smaller than a frame (decision 4).
+- **Single-file hash exports' concat on Workers,** the "Concatenate single-file hash Parquet
+  exports" session's work: part tags, `decode_finalize_steps` reading `OP_SHARD_EXPORT`, and
+  the shard test's hash row.
 
 ## Scanner v2 review, deferred until after the first v2 benchmark (2026-12-06)
 

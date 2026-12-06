@@ -99,7 +99,7 @@ fn task_rows(file: &[u8], node: &Node, host: Host) -> Result<Vec<String>, String
 /// Run `node`'s scan task to its end: reads wait until the task can do nothing else, then
 /// finish newest first; frames go through the port's slot to the coordinator's ingress.
 fn run_task(file: &[u8], node: &Node, mut host: Host) -> Result<Sent, String> {
-    let mut task = ScanTask::open(&program(node)).map_err(|err| err.to_string())?;
+    let mut task = ScanTask::open(&program(node), host.slot).map_err(|err| err.to_string())?;
     let mut units = units(&node.fragment);
     let mut reads: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut slot = vec![0; host.slot];

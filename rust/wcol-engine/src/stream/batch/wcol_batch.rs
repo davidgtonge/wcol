@@ -137,6 +137,18 @@ pub enum WcolColumn<'a> {
     },
 }
 
+impl WcolColumn<'_> {
+    /// The catalog column this is.
+    pub fn column(&self) -> u32 {
+        match self {
+            Self::I64 { column, .. }
+            | Self::F64 { column, .. }
+            | Self::DictId { column, .. }
+            | Self::Utf8 { column, .. } => *column,
+        }
+    }
+}
+
 /// Row-aligned batch passed between decode, query operators, and sinks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WcolBatch<'a> {

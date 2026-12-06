@@ -1,8 +1,9 @@
 //! Scanner v2 as the scan task's source (`docs/scanner-v2-lending.md` §3, `docs/scan-task.md`).
 //!
 //! The scanner lends each batch until its next step, so the task routes each batch it lends
-//! before stepping it again. [`ParquetScanV2::next`] makes at most one scanner step, so that a
-//! lent batch is returned out of no loop.
+//! before stepping it again, taking it again with [`ParquetScanV2::lent`] if it needs more
+//! than one task step. [`ParquetScanV2::next`] makes at most one scanner step, so that a lent
+//! batch is returned out of no loop.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -224,7 +225,10 @@ impl ParquetScanV2 {
                     length,
                 })
             }
-            Action::Batch(batch) => lend(batch, &mut self.lending, views).map(Next::Rows),
+            Action::Batch(batch) => {
+                begin(&batch, &mut self.lending)?;
+                lend(batch, &self.lending, views).map(Next::Rows)
+            }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
                 Ok(Next::Stepped)
@@ -245,6 +249,17 @@ impl ParquetScanV2 {
             Action::Done => Ok(Next::Done),
             Action::Failed(error) => Err(describe(error, &self.names, &self.lending.row_groups)),
         }
+    }
+
+    /// The rows [`Next::Rows`] last lent, again, until the next call to
+    /// [`ParquetScanV2::next`]; `None` if that call lent none.
+    pub fn lent<'s>(
+        &'s self,
+        views: &'s mut Vec<WcolColumn<'s>>,
+    ) -> Result<Option<WcolBatch<'s>>, String> {
+        let lent = self.scanner.lent();
+        lent.map(|batch| lend(batch, &self.lending, views))
+            .transpose()
     }
 
     fn answer(&self) -> Option<Answer> {
@@ -405,12 +420,9 @@ impl Claims {
     }
 }
 
-/// `batch` in the engine's shapes, over the row group's dictionaries and the row ids.
-fn lend<'s>(
-    batch: Batch<'s>,
-    lending: &'s mut Lending,
-    views: &'s mut Vec<WcolColumn<'s>>,
-) -> Result<WcolBatch<'s>, String> {
+/// What `batch`, newly lent, needs besides the scanner's: its row group's dictionaries, when
+/// the row group is new, and its row ids.
+fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     let Lending {
         columns,
         row_groups,
@@ -450,8 +462,24 @@ fn lend<'s>(
         fill_row_ids(ids, *source, file_row_group, *rows_lent, batch.rows)?;
     }
     *rows_lent += batch.rows as u64;
-    let dictionaries: &'s [Option<DictionaryValues>] = dictionaries;
-    let row_ids: &'s Option<RowIds> = row_ids;
+    Ok(())
+}
+
+/// `batch` in the engine's shapes, over the row group's dictionaries and the row ids that
+/// [`begin`] made for it.
+fn lend<'s>(
+    batch: Batch<'s>,
+    lending: &'s Lending,
+    views: &'s mut Vec<WcolColumn<'s>>,
+) -> Result<WcolBatch<'s>, String> {
+    let Lending {
+        columns,
+        row_groups,
+        dictionaries,
+        row_ids,
+        ..
+    } = lending;
+    let file_row_group = row_groups[batch.row_group];
     views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
     for (k, (&id, dictionary)) in columns.iter().zip(dictionaries).enumerate() {
         views.push(column_view(batch.column(k), id, dictionary.as_ref())?);

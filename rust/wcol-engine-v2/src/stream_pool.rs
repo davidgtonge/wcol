@@ -151,7 +151,8 @@ impl StreamPoolSession {
         }
         if op == OP_SCAN_V2 {
             let program = decode_scan_program(&mut body)?;
-            let task = ScanTask::open(&program).map_err(|err| WcolError::msg(err.to_string()))?;
+            let task = ScanTask::open(&program, output_bytes as usize)
+                .map_err(|err| WcolError::msg(err.to_string()))?;
             if task.ports() > output_ports {
                 return Err(WcolError::msg(format!(
                     "the scan writes {} ports but the pool has {output_ports} output ports",
@@ -984,10 +985,15 @@ impl StreamPoolSession {
                         break;
                     }
                     match scan.task.write(port, &mut out.buf.data[out.len..]) {
+                        // A frame that may not fit what is left goes in the next slot, as
+                        // reducer v2's do.
+                        Ok(0) if out.len > 0 => {
+                            out.full = true;
+                            break;
+                        }
                         Ok(0) => {
-                            *error = Some(WcolError::from(
-                                "the scan wrote nothing to a slot with room",
-                            ));
+                            *error =
+                                Some(WcolError::from("the scan wrote nothing to an empty slot"));
                             break;
                         }
                         Ok(n) => {

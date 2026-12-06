@@ -201,11 +201,12 @@ fn v2_scan_program(
     catalog: &[CatalogColumn],
     fragment: &NodeFragment,
 ) -> Result<Vec<u8>, V2Refusal> {
+    use wcol_engine::ops::aggregate::COMBINER_FLUSH_BYTES;
     use wcol_engine_v2::scan_task::program::{encode_scan_program, scan_program};
-    // The combiner's table is sized with the scan task's Combine output (`docs/scan-task.md`,
-    // step 4), which the task refuses until then.
-    let program = scan_program(batch_rows, catalog, fragment, 0).map_err(V2Refusal::ScanProgram)?;
-    wcol_engine_v2::scan_task::task::sent_rows(&program.output).map_err(V2Refusal::ScanTask)?;
+    // A combiner holds what the engine's scan-side combiner does before it flushes.
+    let program = scan_program(batch_rows, catalog, fragment, COMBINER_FLUSH_BYTES)
+        .map_err(V2Refusal::ScanProgram)?;
+    wcol_engine_v2::scan_task::task::check(&program).map_err(V2Refusal::ScanTask)?;
     Ok(encode_scan_program(&program))
 }
 

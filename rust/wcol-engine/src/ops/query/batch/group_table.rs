@@ -233,7 +233,7 @@ pub(super) fn bump_pair(
 
 /// Deterministic 64-bit hash of a text value (fixed-key SipHash). Two equal strings always get
 /// the same key within one build; distinct strings collide with probability about n^2 / 2^65.
-pub(super) fn text_hash(bytes: &[u8]) -> i64 {
+pub fn text_hash(bytes: &[u8]) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);

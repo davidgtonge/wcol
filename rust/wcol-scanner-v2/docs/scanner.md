@@ -142,7 +142,9 @@ once:
   then ask for row groups; then wait.
 - **Batches** follow the batch rule, as `tests/support/batch.rs` drives it now. That driver
   moves into `lib.rs`, and the tests drive the scanner instead. A batch is lent until the next
-  step, which first moves its kept rows to the front.
+  step, which first moves its kept rows to the front. Until then `Scanner::lent` gives it
+  again, so a host that cannot take a batch in one step (the scan task, its combiner full
+  mid-batch) takes the rest without copying it.
 
 ### 5. What changes in signed-off files
 

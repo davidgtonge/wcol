@@ -3,7 +3,7 @@ use crate::scan_task::program::{scan_program, RowSend, ScanProgram};
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
 use wcol_engine::for_v2::ir::Scalar;
 use wcol_engine::for_v2::program::{
-    AggExpr, AggKind, FragmentStep, NodeFragment, SortKey, SortTarget,
+    AggExpr, AggKind, FragmentStep, NodeFragment, PartitionInput, SortKey, SortTarget,
 };
 use wcol_engine::for_v2::scan::{Scan, ScanV2};
 
@@ -24,23 +24,35 @@ fn program(steps: Vec<FragmentStep>) -> ScanProgram {
 }
 
 fn opened(steps: Vec<FragmentStep>) -> Result<ScanTask, ScanTaskError> {
-    ScanTask::open(&program(steps))
+    ScanTask::open(&program(steps), 32 << 10)
 }
 
+/// A combine writes a port per partition, its frames at most a slot: a slot too small for
+/// one group is refused at open, and by the planner's check for the slots it plans.
 #[test]
-fn partial_states_are_refused_at_open() {
-    let count = FragmentStep::PartialAggregate {
-        group_by: vec![0],
-        aggregates: vec![AggExpr {
-            kind: AggKind::CountStar,
-            column: None,
-            offset: 0,
-        }],
-    };
-    assert_eq!(
-        opened(vec![count]).err(),
-        Some(ScanTaskError::NotBuilt("partial states to reducers"))
-    );
+fn a_combine_writes_a_port_per_partition_and_needs_a_slot_a_group_fits() {
+    let count = vec![
+        FragmentStep::PartialAggregate {
+            group_by: vec![0],
+            aggregates: vec![AggExpr {
+                kind: AggKind::CountStar,
+                column: None,
+                offset: 0,
+            }],
+        },
+        FragmentStep::HashPartition {
+            input: PartitionInput::Partials { keys: vec![(0, 0)] },
+            partitions: 3,
+            hash_version: 1,
+        },
+    ];
+    let task = opened(count.clone()).unwrap();
+    assert_eq!(task.ports(), 3);
+    assert!(matches!(
+        ScanTask::open(&program(count.clone()), 16).err(),
+        Some(ScanTaskError::Combine(Unsupported::Config(_)))
+    ));
+    assert_eq!(check(&program(count)), Ok(()));
 }
 
 /// Each row output writes its ports: one, or one per range.

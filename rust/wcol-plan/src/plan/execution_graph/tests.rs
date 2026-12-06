@@ -332,12 +332,14 @@ fn each_host_encodes_its_reducer_for_each_partition() {
 }
 
 #[test]
-fn a_v2_job_fails_planning_before_any_program() {
+fn a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget() {
+    use wcol_engine::ops::aggregate::COMBINER_FLUSH_BYTES;
+    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
     let config = PhysicalPlannerConfig {
         host: Host::V2,
         ..PhysicalPlannerConfig::default()
     };
-    let err = plan_query_dispatch(
+    let (dispatch, _) = plan_query_dispatch(
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
         "flat",
         &flat_footer(),
@@ -345,12 +347,18 @@ fn a_v2_job_fails_planning_before_any_program() {
         8,
         &config,
     )
-    .unwrap_err();
-    // Its scans would combine, which the scan task cannot send yet (`docs/scan-task.md`).
-    let refusal = V2Refusal::ScanTask(wcol_engine_v2::scan_task::task::ScanTaskError::NotBuilt(
-        "partial states to reducers",
-    ));
-    assert_eq!(err, refusal.to_string());
+    .unwrap();
+    let QueryDispatch::Nodes(programs) = dispatch else {
+        panic!("expected nodes dispatch");
+    };
+    assert!(!programs.is_empty());
+    for node in &programs {
+        let mut cur = crate::program::PlanCursor::new(&node.program[6..]);
+        let ScanOutput::Combine(combine) = decode_scan_program(&mut cur).unwrap().output else {
+            panic!("a v2 aggregate scan that does not combine");
+        };
+        assert_eq!(combine.table_bytes, COMBINER_FLUSH_BYTES);
+    }
 }
 
 #[test]

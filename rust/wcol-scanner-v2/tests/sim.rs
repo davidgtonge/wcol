@@ -52,6 +52,8 @@ struct Seen {
     stale: usize,
     late: usize,
     drops: u64,
+    /// Batches taken again with `Scanner::lent`, a read's bytes filled in between.
+    relent: usize,
 }
 
 /// The host's next event, owning what it refers to.
@@ -97,6 +99,8 @@ fn scan(
         };
         let action = scanner.step(event);
         let wait = matches!(action, Action::Wait);
+        let lent = matches!(action, Action::Batch(_));
+        let mut relend = false;
         match action {
             Action::Read { op, offset, len } => {
                 assert!(in_flight.len() < window, "more than {window} reads");
@@ -122,7 +126,10 @@ fn scan(
                         _ => {}
                     }
                 }
-                to(&batch);
+                match rng.one_in(2) {
+                    true => relend = true,
+                    false => to(&batch),
+                }
             }
             Action::NeedRowGroups { room } => {
                 assert!(room > 0);
@@ -142,6 +149,7 @@ fn scan(
                 if let Some(op) = failing {
                     assert_eq!(error, Error::Read(op));
                 }
+                assert!(scanner.lent().is_none(), "a failed scan lends a batch");
                 let again = scanner.step(Event::Poll);
                 assert!(
                     matches!(again, Action::Failed(e) if e == error),
@@ -150,6 +158,23 @@ fn scan(
                 return Err(error);
             }
         }
+        // A batch is lent until the next step, so a host may take it again after other work:
+        // here, filling a read's buffer early.
+        if relend {
+            if let Some(&(op, read)) = in_flight.first() {
+                let buf = scanner
+                    .read_buffer(op)
+                    .expect("a read in flight has its buffer");
+                buf.copy_from_slice(read);
+            }
+            seen.relent += 1;
+            to(&scanner.lent().expect("the batch just lent"));
+        }
+        assert_eq!(
+            scanner.lent().is_some(),
+            lent,
+            "lent exactly when the step lent a batch"
+        );
         // Row groups are given when the scan waits on them, or at random; reads complete when
         // it waits on them, or at random.
         next = if let Some((room, steps)) = asked {
@@ -301,10 +326,11 @@ fn synthetic_files_decode_to_what_was_written() {
         stale,
         late,
         drops,
+        relent,
         ..
     } = seen;
     assert!(
-        batches > 3000 && short > 500 && ids > 500 && number_ids > 500,
+        batches > 3000 && short > 500 && ids > 500 && number_ids > 500 && relent > 1000,
         "{seen:?}"
     );
     assert!(

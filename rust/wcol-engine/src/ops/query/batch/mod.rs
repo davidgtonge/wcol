@@ -297,6 +297,7 @@ mod conjunction_tests;
 mod consume;
 mod finish;
 mod group_table;
+pub use group_table::text_hash;
 mod groups;
 mod kernels;
 mod pairs;

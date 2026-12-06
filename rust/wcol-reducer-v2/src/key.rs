@@ -9,7 +9,7 @@
 //!
 //! Numeric parts come first so that each sits at a fixed offset. Two keys are the same group
 //! exactly when their bytes are equal, whichever stream they came from, and spill runs are
-//! ordered by these bytes. [`crate::pwcl`] builds keys from frames and writes them back.
+//! ordered by these bytes. [`crate::schema::put_key`] writes them; frames carry them as they are.
 //!
 //! A COUNT(DISTINCT)'s (group, value) pair is keyed by two canonical keys, one after the other:
 //! its group's, then its value's as a key of one part. A canonical key's length can be read
@@ -51,6 +51,23 @@ impl Layout {
             (len, at) = (len + value, at + 4 + value);
         }
         len
+    }
+
+    /// [`Layout::len_of`] for bytes not yet checked: `None` unless `bytes` starts with a whole
+    /// key of this layout.
+    pub fn checked_len(self, bytes: &[u8]) -> Option<usize> {
+        if self.numeric + self.strings == 0 {
+            return Some(0);
+        }
+        let mut at = self.strings_at();
+        for _ in 0..self.strings {
+            let value = bytes.get(at..at + 4)?;
+            at = at.checked_add(4 + be_u32(value, 0) as usize)?;
+            if at > bytes.len() {
+                return None;
+            }
+        }
+        (at <= bytes.len()).then_some(at)
     }
 
     /// Where numeric part `q` starts, counting numeric parts only.

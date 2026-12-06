@@ -8,7 +8,7 @@ use crate::plan::query_dispatch::{NodeProgram, QueryDispatch};
 use crate::program::stream_program::{
     OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, PLAN_V2,
 };
-use wcol_engine::exec::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
 fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> Result<(), String> {

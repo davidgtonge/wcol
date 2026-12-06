@@ -72,7 +72,7 @@ pub(super) fn fanout_plan_of(
 /// The runtime can place several Durable Objects in one isolate; the planned budget assumes
 /// the isolate is the reducer's own. Only the flush target shrinks: the hard ceiling stays,
 /// so a grouping that fits alone is never rejected for sharing.
-pub(crate) fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
+pub fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
     planned / u64::from(budget_share.max(1))
 }
 

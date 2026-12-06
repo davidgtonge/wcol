@@ -11,6 +11,11 @@ static KEEP_NODE_FFI: [wcol_engine::exec::runtime::ffi::FfiSymbol;
 
 #[allow(dead_code)]
 #[used]
+static KEEP_STREAM_POOL_FFI: [wcol_engine::for_v2::ffi::FfiSymbol;
+    wcol_engine_v2::ffi::STREAM_POOL_FFI_LEN] = wcol_engine_v2::ffi::STREAM_POOL_FFI;
+
+#[allow(dead_code)]
+#[used]
 static KEEP_ITERATIVE_FFI: [wcol_engine::exec::runtime::ffi::FfiSymbol; 6] =
     wcol_engine::exec::runtime::ffi::ITERATIVE_COORDINATOR_FFI;
 

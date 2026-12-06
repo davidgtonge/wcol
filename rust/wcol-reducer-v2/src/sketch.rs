@@ -18,7 +18,7 @@
 //! is the best factor for this: `f` gives `f² / (f - 1)`.) Nothing allocates after
 //! [`Arena::new`].
 
-use crate::agg::REGISTERS;
+use crate::agg::{MAX_RANK, REGISTERS};
 use crate::bytes::le_u32;
 use crate::{filled, ConfigError};
 
@@ -41,6 +41,24 @@ pub const SLACK: usize = HEAD * (SPARSE_MAX / MIN_ENTRIES).ilog2() as usize;
 
 /// The empty sketch: sparse, with no entries.
 pub const EMPTY: [u8; HEAD] = [SPARSE, 0, 0, 0, 0];
+
+/// The sketch of one value: sparse, with one entry. It is the engine's `Hll::insert_i64`: xxh3
+/// of the value's little-endian bytes, whose top 14 bits pick the register and whose rank is 1
+/// plus the leading zeros of the rest. A value whose source is a float is sketched by its
+/// order key, as the engine does, so the caller passes that.
+pub fn of_value(value: i64) -> [u8; HEAD + ENTRY] {
+    of_hash(xxhash_rust::xxh3::xxh3_64(&value.to_le_bytes()))
+}
+
+fn of_hash(hash: u64) -> [u8; HEAD + ENTRY] {
+    let bits = REGISTERS.trailing_zeros();
+    let [r0, r1, ..] = ((hash >> (64 - bits)) as u16).to_le_bytes();
+    // `rest` keeps a set low bit, so its leading zeros are at most `64 - bits`: a rank of at
+    // most `MAX_RANK` either way.
+    let rest = hash << bits | 1 << (bits - 1);
+    let rank = rest.leading_zeros() as u8 + 1;
+    [SPARSE, 1, 0, 0, 0, r0, r1, rank]
+}
 
 /// The length of the sketch `sketch` starts with.
 pub fn len(sketch: &[u8]) -> usize {
@@ -115,6 +133,40 @@ impl Slot {
             at: word as u32,
             capacity: (word >> 32) as u32,
         }
+    }
+
+    /// The bytes of its holder the slot spans.
+    pub fn range(self) -> core::ops::Range<usize> {
+        self.at as usize..self.at as usize + self.capacity as usize
+    }
+}
+
+/// Whether `sketch` is exactly one sketch as the engine's `Hll::decode` accepts, and more: its
+/// sparse entries in register order with ranks at least 1, and every rank at most
+/// [`MAX_RANK`], as this module keeps them.
+pub fn is_valid(sketch: &[u8]) -> bool {
+    match sketch.split_first() {
+        Some((&SPARSE, rest)) if rest.len() >= 4 => {
+            let (count, entries) = rest.split_at(4);
+            let count = le_u32(count, 0) as usize;
+            // The lowest register the next entry may set.
+            let mut next = 0;
+            count <= SPARSE_MAX
+                && entries.len() == ENTRY * count
+                && entries.chunks_exact(ENTRY).all(|entry| {
+                    let register = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
+                    let ok = register >= next
+                        && register < REGISTERS
+                        && (1..=MAX_RANK).contains(&entry[2]);
+                    next = register + 1;
+                    ok
+                })
+        }
+        // A fold, not a search that stops early, so it vectorises over the 16 KiB.
+        Some((&DENSE, ranks)) if ranks.len() == REGISTERS => {
+            ranks.iter().fold(0, |highest, &rank| highest.max(rank)) <= MAX_RANK
+        }
+        _ => false,
     }
 }
 
@@ -455,6 +507,42 @@ mod tests {
 
     fn arena() -> Arena {
         Arena::new(8 << 20).unwrap()
+    }
+
+    #[test]
+    fn a_value_sketches_as_the_engine_inserts_it() {
+        let mut rng = Rng::new(7);
+        let edges = [0, 1, -1, i64::MIN, i64::MAX, 1 << 40];
+        let values: Vec<i64> = edges
+            .into_iter()
+            .chain((0..20_000).map(|_| rng.next() as i64))
+            .collect();
+        let (mut arena, mut slot, mut all) = (arena(), None, Hll::new());
+        for &v in &values {
+            let mut one = Hll::new();
+            one.insert_i64(v);
+            let mut expect = Vec::new();
+            one.encode(&mut expect);
+            assert_eq!(of_value(v), &expect[..], "{v}");
+            slot = Some(merge(&mut arena, slot, &of_value(v)).unwrap());
+            all.insert_i64(v);
+        }
+        // Merged, they are the engine's sketch of them all: dense, past `SPARSE_MAX` registers.
+        let mut expect = Vec::new();
+        all.encode(&mut expect);
+        assert_eq!(get(arena.bytes(), slot.unwrap()), &expect[..]);
+        assert_eq!(expect[0], DENSE);
+    }
+
+    #[test]
+    fn a_hash_with_nothing_past_its_register_ranks_highest() {
+        // No real value is known to hash so; the engine gives it `MAX_RANK`.
+        assert_eq!(
+            of_hash(0x2abc << 50),
+            [SPARSE, 1, 0, 0, 0, 0xbc, 0x2a, MAX_RANK]
+        );
+        assert_eq!(of_hash(1 << 49)[7], 1);
+        assert_eq!(of_hash(1)[7], MAX_RANK - 1);
     }
 
     /// Merge each of `sketches` in turn into one slot, checking every step against the

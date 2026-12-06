@@ -171,7 +171,23 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   - `Rows.columns` matches the engine. A scan with no projection may copy columns the
     coordinator doesn't need; trimming them is a later planner change.
   - The table size is a byte count (`table_bytes: u64`), not a `TableSize` type.
-- It lives in `wcol-engine` until `wcol-engine-v2` exists, then moves unchanged.
+- It lives in `wcol-engine` until it moves to `wcol-engine-v2`, unchanged but for its header,
+  which `plan_header(OP_SCAN_V2)` will write.
+
+## Merged with reducer-v2 (`a56abb3`), 2026-12-06
+
+- **`wcol-engine-v2` and `wcol_engine::for_v2`** now exist on this branch. Step 1 and
+  `ParquetScanV2` move there next.
+- **Two hints that choose v2:**
+  - `"host"` chooses the host. A `"host": "v2"` job still fails planning with
+    `V2Refusal::ScanTaskNotBuilt`, which `scan_program` replaces.
+  - `"scanner"` chooses the scanner. `"scanner": "v2"` on the engine's host plans and sizes
+    its scans, then fails at the node with `SCANNER_V2_ON_OLD_HOST`.
+
+  When the refusal goes, the v2 host always scans with scanner v2. That makes the `"scanner"`
+  hint redundant; it is for decision then.
+- **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
+  program shares. A test will pin it when the encoder moves.
 
 ## Open questions
 

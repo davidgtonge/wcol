@@ -1,5 +1,5 @@
 use super::*;
-use crate::spill::{decode_run_put_open, decode_run_read_open};
+use wcol_engine::for_v2::spill::{decode_run_put_open, decode_run_read_open};
 
 const PART: usize = RUN_PART_BYTES;
 /// v2's spill write size with hosting's `io_bytes`.

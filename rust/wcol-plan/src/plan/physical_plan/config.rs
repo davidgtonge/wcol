@@ -36,6 +36,8 @@ pub struct PhysicalPlannerConfig {
     /// The Parquet scanner the nodes scan with. `V2` sizes each node's scan at dispatch and
     /// refuses the plan when one cannot run; it never falls back to the engine's scanner.
     pub parquet_scanner: crate::program::ParquetScanner,
+    /// The host that runs the job's tasks, from its `"host"` hint.
+    pub host: crate::plan::host::Host,
 }
 
 /// Memory budget for a hash-partitioned `GROUP BY`. The planner picks a power-of-two
@@ -61,9 +63,6 @@ pub struct HashAggregateConfig {
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
     /// default so a skewed reducer degrades to runs rather than failing the job.
     pub group_spill_enabled: bool,
-    /// The reducer to run where it can: `V2` runs reducer v2 when a plan's reducers can
-    /// ([`crate::plan::execution_graph::hash_reducer_for`]), the engine's reducer otherwise.
-    pub reducer: crate::program::HashReducer,
 }
 
 impl Default for PhysicalPlannerConfig {
@@ -81,10 +80,11 @@ impl Default for PhysicalPlannerConfig {
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
-            max_nodes: wcol_engine::exec::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
+            max_nodes: wcol_engine_v2::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
             late_rows: crate::plan::late_rows::LateRowsConfig::default(),
             parquet_scanner: crate::program::ParquetScanner::Engine,
+            host: crate::plan::host::Host::Engine,
         }
     }
 }
@@ -97,11 +97,10 @@ impl Default for HashAggregateConfig {
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
-            max_reducers: wcol_engine::exec::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
+            max_reducers: wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
             shuffle_buffer_bytes: 1024 * 1024,
             reducers: None,
             group_spill_enabled: true,
-            reducer: crate::program::HashReducer::Engine,
         }
     }
 }
@@ -139,7 +138,7 @@ impl PhysicalPlannerConfig {
         {
             return Err(PlanError::BadConfig);
         }
-        let host_cap = wcol_engine::exec::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+        let host_cap = wcol_engine_v2::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
         if self.max_nodes > host_cap {
             return Err(PlanError::Unsupported(
                 "max_nodes exceeds per-node input stream limit",
@@ -196,7 +195,7 @@ pub const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
 /// Largest power of two the host can fan out to (reducers are a scan's output stream ports).
 pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     let cap = max_reducers
-        .min(wcol_engine::exec::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32)
+        .min(wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32)
         .max(1);
     1 << (31 - cap.leading_zeros())
 }
@@ -263,19 +262,16 @@ pub fn estimated_distinct_groups(
     groups.min(source_rows)
 }
 
-/// Whether a hash scan combines. A job that asks for reducer v2 always combines, near-unique
-/// key or not: v2 reads only partials, so a scan that sent rows would leave its reducers to the
-/// engine. A combiner's table is bounded, so this costs scan CPU, not memory. Whether v2 runs is
-/// still decided once the reducers' programs exist
-/// ([`crate::plan::execution_graph::hash_reducer_for`]); when it cannot (four sketches, say),
-/// the engine's reducer reads the partials as well.
+/// Whether a hash scan combines. On the v2 host every scan combines, near-unique key or not:
+/// reducer v2 reads only partials. A combiner's table is bounded, so this costs scan CPU, not
+/// memory.
 pub(super) fn hash_scan_combines(
     agg: &AggSpec,
     metadata: &ParquetMetadataCatalog,
     source_rows: u64,
-    reducer: crate::program::HashReducer,
+    host: crate::plan::host::Host,
 ) -> bool {
-    reducer == crate::program::HashReducer::V2 || scan_combines(agg, metadata, source_rows)
+    host == crate::plan::host::Host::V2 || scan_combines(agg, metadata, source_rows)
 }
 
 /// A hash scan keeps its partial aggregate (a combiner) and sends partial states instead of

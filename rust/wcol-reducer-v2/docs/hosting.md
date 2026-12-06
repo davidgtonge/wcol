@@ -2,6 +2,11 @@
 
 Status: approved. All four stages are done; results are under [Miniflare results](#miniflare-results).
 
+Superseded in part by [v2-host.md](v2-host.md) stage 1 (2026-12-06): the `"reducer"` hint is
+refused, and a job names its host instead (`"host": "v2"`, `CLICKBENCH_HOST=v2`). The v2 host
+runs reducer v2 or fails planning; it never hands a job's reducers to the engine (decision 2
+below no longer holds).
+
 ## Why
 
 Nothing outside this crate runs v2. Every hash reducer runs the engine's `AggregateOp`
@@ -20,7 +25,7 @@ Checked in `wcol-engine`, `wcol-plan` and the TypeScript host:
   target and the partition. Planner hints come from the job body (`apply_planner_hints`), which
   the coordinator passes through unchanged.
 - **The node DO** runs it with `runProgram` → `runWcolEngine` on the engine's stream pool
-  (`wcs_sp_open_graph`, `exec/stream_pool.rs`). The pool owns fixed input slots (one per scan
+  (`wcs_sp_open_graph`, `wcol-engine-v2/src/stream_pool.rs`). The pool owns fixed input slots (one per scan
   edge, 16–64 KiB) and output slots; its `Driver` is `Echo` or `Graph(GraphHost)`.
 - **`GraphHost::open_hash_reducer`** (`exec/graph_host/hash.rs`) decodes the spec and builds an
   `AggregateOp`. Its spill budget is the planned target divided by `budget_share`, the number of
@@ -231,6 +236,21 @@ At a 1 MiB group target, the same 22 queries:
 Every v2 query matches DuckDB. The engine's reducer writes tens of thousands of runs of about
 100 bytes at small targets, which is its own sizing, not v2's. Q32, a unique key, is the one
 query where v2 is no better: it writes 87 MB of runs against 36.5 (the merge rewrites above).
+
+## Known properties
+
+**A float SUM or AVG can differ in its last bits between runs of the same query.** v2 adds
+`f64` sums in the order partials arrive (`agg::apply`), as the engine's reducer does
+(`FAcc::merge` in `ops/query/batch/acc.rs`). Arrival order follows timing: `receive` takes
+the next stream with a frame, and where spills fall depends on when the table fills. The
+scans' own partial sums vary too, as scans claim row groups at run time (`unit-claims.ts`).
+Counts, integer sums (`i128`), MIN and MAX (of floats too) and sketches are exact and
+reproducible.
+
+An exact sum was measured and not adopted: a fixed-point accumulator over the whole `f64`
+range is correctly rounded and order-independent, but takes 36 row words where a float sum
+takes 2 (about 6 times the table bytes for a group with one float sum), merges 8 to 10 times
+slower, and needs the scans and the wire to carry it too.
 
 ## Not in scope
 

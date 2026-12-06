@@ -12,8 +12,6 @@ rustc-hash = "2.0"
 # Slot-only index for two-key groups (keys stored once). Already in the lockfile.
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-# Hash reducer programs with `OP_HASH_REDUCER_V2` run on it (`exec::reducer_v2`).
-wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
 # Fragments that choose scanner v2 are sized and scanned with it. Its gzip pages come with
 # `scanner-v2-gzip`, so the default Wasm stays Snappy only.
 wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }

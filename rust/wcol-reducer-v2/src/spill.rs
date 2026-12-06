@@ -39,11 +39,12 @@ use core::cmp::Ordering;
 
 use crate::agg::{self, merge_row, Agg, AggError};
 use crate::fold;
+use crate::frame;
 use crate::heap::{sift_down, sift_up};
 use crate::key;
-use crate::pwcl::{self, Keys};
 use crate::rank;
 use crate::run::{self, Next};
+use crate::schema::Keys;
 use crate::table::{clear, GroupTable};
 use crate::{
     encode_output, issue, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
@@ -617,21 +618,17 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             if !rank::admit(&mut after, count) {
                 return Ok(true);
             }
-            let start = ws.key_offsets[n] as usize;
-            let end = start + key.len();
-            let out = r.config.schema.output();
-            let frame_sketches = ws.sink.used() + pwcl::row_sketch_bytes(out, row, sketches);
-            let fits = pwcl::fits_frame(out, n + 1, end, frame_sketches);
+            // The workspace holds a frame's groups: at most `frame_rows` of them, their string
+            // values and sketches within a payload.
+            let mut frame = frame::Staged {
+                key_offsets: &mut ws.key_offsets,
+                keys: &mut ws.keys,
+                rows: &mut ws.rows,
+                sketches: &mut ws.sink,
+            };
+            let fits = frame::stage(r.config.schema.output(), &mut frame, n, key, row, sketches)
+                .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
             if fits {
-                // A frame's groups fit the workspace: at most `frame_rows` of them, their
-                // string values and sketches within a payload.
-                debug_assert!(n < d.frame_rows && end <= ws.keys.len());
-                ws.keys[start..end].copy_from_slice(key);
-                ws.key_offsets[n + 1] = end as u32;
-                let dst = &mut ws.rows[n * d.row_words..][..d.row_words];
-                dst.copy_from_slice(row);
-                agg::copy_sketches(out.aggs(), dst, sketches, &mut ws.sink)
-                    .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
                 *cut = after;
             }
             fits
@@ -743,12 +740,12 @@ mod tests {
     /// spare and the merge goes on. At every step they are the engine's sketches of their values.
     #[test]
     fn a_group_whose_arena_fills_moves_its_sketches_to_the_spare_and_merges_on() {
-        let spec = |column| pwcl::AggSpec {
-            kind: pwcl::APPROX_DISTINCT,
+        let spec = |column| crate::schema::AggSpec {
+            kind: crate::schema::APPROX_DISTINCT,
             column,
             agg: Agg::Sketch,
         };
-        let schema = pwcl::Schema::new(1, 0, 0, vec![spec(1), spec(2)]).unwrap();
+        let schema = crate::schema::Schema::new(1, 0, 0, vec![spec(1), spec(2)]).unwrap();
         let aggs = schema.aggs();
         let mut g = Group::new(Some(8), &schema).unwrap();
         let (mut all, mut moves) = ([Hll::new(), Hll::new()], 0);

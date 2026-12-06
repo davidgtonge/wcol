@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg};
+use crate::schema::AggSpec;
 use crate::sketch::Slot;
 use crate::table::Batch;
 
@@ -92,5 +93,14 @@ impl Groups {
 
     pub fn all(&self) -> Batch<'_> {
         self.batch(0..self.len())
+    }
+}
+
+/// An aggregate of wire kind `kind` over column 1, kept as `agg`.
+pub fn spec(kind: u8, agg: Agg) -> AggSpec {
+    AggSpec {
+        kind,
+        column: 1,
+        agg,
     }
 }

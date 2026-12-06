@@ -4,15 +4,19 @@
 //! (`wcol-reducer-v2/docs/hosting.md`), so an error here when a program opens is a planning bug.
 
 use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::pwcl::{AggSpec, Schema};
+use wcol_reducer_v2::combine::{Combiner, CombinerConfig, Route};
+use wcol_reducer_v2::schema::{AggSpec, Schema};
 use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
 
-use crate::exec::graph_host::shared_spill_budget;
-use crate::ir::{AggKind, CatalogColumn, ColumnKind};
-use crate::ops::query::physical_type::is_float;
-use crate::ops::query::{distinct_column, hashes_text_distinct, kind_tag};
-use crate::program::{to_ir, HashReducerProgram};
+use crate::port_budget::Slots;
+use wcol_engine::for_v2::graph::shared_spill_budget;
+use wcol_engine::for_v2::ir::{AggKind, CatalogColumn, ColumnKind};
+use wcol_engine::for_v2::program::AggExpr;
+use wcol_engine::for_v2::program::{to_ir, HashReducerProgram};
+use wcol_engine::for_v2::query::is_float;
+use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, kind_tag};
+use wcol_engine::for_v2::spill::RUN_PART_BYTES;
 
 /// Bytes per spill write and per merge read: the engine's smallest run read.
 const IO_BYTES: usize = 256 * 1024;
@@ -43,6 +47,8 @@ pub enum Unsupported {
     Invalid(String),
     /// A schema, limit or size v2 rejects, such as more than 32 key parts.
     Config(ConfigError),
+    /// A combiner budget below what one group needs: those bytes.
+    Budget(usize),
 }
 
 /// The v2 config for `program`, on a host whose group target is shared by `budget_share`
@@ -50,10 +56,12 @@ pub enum Unsupported {
 /// and [`Reducer::bytes_for`] of the result counts them all.
 pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config, Unsupported> {
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
-    let schema = schema(program)?;
+    let schema = schema(&program.group_by, &program.aggregates, &program.catalog)?;
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
     let target = usize::try_from(target).unwrap_or(usize::MAX);
-    let (groups, key_bytes, sketch_bytes) = table_size(&schema, target);
+    let rw = schema.row_words();
+    let (groups, key_bytes, sketch_bytes) =
+        table_size(&schema, target, |g, k, s| table::bytes_for(g, k, s, rw));
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         schema,
@@ -74,22 +82,74 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
     Ok(config)
 }
 
+/// The config of a scan's combiner that holds at most `budget` bytes in all
+/// ([`Combiner::bytes_for`]): the most groups that fit, planned as the reducer's table is.
+pub fn combiner_config(
+    schema: Schema,
+    budget: usize,
+    partitions: u32,
+    route: Route,
+) -> Result<CombinerConfig, Unsupported> {
+    let mut config = CombinerConfig {
+        schema: schema.clone(),
+        groups: 1,
+        key_bytes: 0,
+        sketch_bytes: 0,
+        partitions,
+        route,
+    };
+    let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
+        (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);
+        Combiner::bytes_for(&config)
+    });
+    (config.groups, config.key_bytes, config.sketch_bytes) = (groups, key_bytes, sketch_bytes);
+    match Combiner::bytes_for(&config).map_err(Unsupported::Config)? {
+        bytes if bytes > budget => Err(Unsupported::Budget(bytes)),
+        _ => Ok(config),
+    }
+}
+
+/// Everything a v2 reducer task under `config` holds in Wasm memory, before it runs: v2's own
+/// buffers ([`Reducer::bytes_for`]), the spill part buffer, counted whether or not the task
+/// spills, and its stream pool's slots, one per input and one output
+/// (`wcol-reducer-v2/docs/task-memory.md`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the planner and the task report it from task-memory stage 2"
+    )
+)]
+pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
+    let inputs = config.inputs.checked_mul(slots.input);
+    Reducer::bytes_for(config)?
+        .checked_add(RUN_PART_BYTES)
+        .zip(inputs)
+        .and_then(|(bytes, inputs)| bytes.checked_add(inputs)?.checked_add(slots.output))
+        .ok_or(ConfigError::TooLarge)
+}
+
 /// The partials' schema, typed as the engine's partial aggregate types them: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
 /// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.
 /// An approx distinct is a sketch of a number column, as the scans only sketch numbers.
-fn schema(program: &HashReducerProgram) -> Result<Schema, Unsupported> {
+///
+/// The one schema function: a v2 job's scans, reducers and finaliser all derive their frames'
+/// schema from the same plan data through it.
+pub fn schema(
+    group_by: &[u32],
+    aggregates: &[AggExpr],
+    catalog: &[CatalogColumn],
+) -> Result<Schema, Unsupported> {
     let column = |id: u32| -> Result<&CatalogColumn, Unsupported> {
-        program
-            .catalog
+        catalog
             .get(id as usize)
             .ok_or(Unsupported::NoSuchColumn(id))
     };
-    let ir = to_ir::aggregates(&program.aggregates).map_err(Unsupported::Invalid)?;
+    let ir = to_ir::aggregates(aggregates).map_err(Unsupported::Invalid)?;
     let distinct = distinct_column(&ir).map_err(Unsupported::Invalid)?;
-    let hashed = hashes_text_distinct(&program.group_by, &ir, distinct, &program.catalog);
-    let keys = program
-        .group_by
+    let hashed = hashes_text_distinct(group_by, &ir, distinct, catalog);
+    let keys = group_by
         .iter()
         .chain(&distinct)
         .map(|&id| column(id))
@@ -135,10 +195,15 @@ fn schema(program: &HashReducerProgram) -> Result<Schema, Unsupported> {
     Schema::new(keys.len(), float_keys, string_keys, specs).map_err(Unsupported::Config)
 }
 
-/// The most groups, and their key and sketch arenas, whose table fits `target` bytes.
-/// [`MIN_TARGET`] holds several of the longest keys; one group with a longest key and
-/// sketches is the bound below which a spill could not progress.
-fn table_size(schema: &Schema, target: usize) -> (usize, usize, usize) {
+/// The most groups, and their key and sketch arenas, for which `bytes` (of groups, key bytes
+/// and sketch bytes) fits `target`; at least one group. [`MIN_TARGET`] holds several of the
+/// longest keys; one group with a longest key and sketches is the bound below which a spill
+/// could not progress.
+fn table_size(
+    schema: &Schema,
+    target: usize,
+    mut bytes: impl FnMut(usize, usize, usize) -> Result<usize, ConfigError>,
+) -> (usize, usize, usize) {
     let strings = if schema.string_parts() > 0 {
         STRING_KEY_BYTES
     } else {
@@ -150,10 +215,8 @@ fn table_size(schema: &Schema, target: usize) -> (usize, usize, usize) {
         let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
         planned.max(schema.max_sketch_bytes())
     };
-    let fits = |groups: usize| {
-        let (keys, sketches) = (key_bytes(groups), sketch_bytes(groups));
-        table::bytes_for(groups, keys, sketches, schema.row_words())
-            .is_ok_and(|bytes| bytes <= target)
+    let mut fits = |groups: usize| {
+        bytes(groups, key_bytes(groups), sketch_bytes(groups)).is_ok_and(|bytes| bytes <= target)
     };
     // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`.
     let (mut lo, mut hi) = (1, u32::MAX as usize - 1);

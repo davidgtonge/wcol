@@ -366,6 +366,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wcol-engine",
+ "wcol-engine-v2",
  "wcol-plan",
  "xxhash-rust",
 ]
@@ -375,6 +376,7 @@ name = "wcol-coordinator-wasm"
 version = "0.1.0"
 dependencies = [
  "wcol-engine",
+ "wcol-engine-v2",
  "wcol-plan",
 ]
 
@@ -390,9 +392,16 @@ dependencies = [
  "rustc-hash",
  "ruzstd",
  "thiserror",
- "wcol-reducer-v2",
  "wcol-scanner-v2",
  "xxhash-rust",
+]
+
+[[package]]
+name = "wcol-engine-v2"
+version = "0.1.0"
+dependencies = [
+ "wcol-engine",
+ "wcol-reducer-v2",
 ]
 
 [[package]]
@@ -400,6 +409,7 @@ name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
  "wcol-engine",
+ "wcol-engine-v2",
 ]
 
 [[package]]
@@ -410,6 +420,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "wcol-engine",
+ "wcol-engine-v2",
  "xxhash-rust",
 ]
 
@@ -420,6 +431,7 @@ dependencies = [
  "dlmalloc",
  "httparse",
  "wcol-engine",
+ "wcol-engine-v2",
 ]
 
 [[package]]
@@ -427,6 +439,8 @@ name = "wcol-reducer-v2"
 version = "0.1.0"
 dependencies = [
  "wcol-engine",
+ "wcol-engine-v2",
+ "xxhash-rust",
 ]
 
 [[package]]

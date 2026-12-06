@@ -15,7 +15,6 @@ pub use wcol_stream::{
 };
 
 pub mod ffi;
-pub mod stream_pool_ffi;
 
 pub use crate::stream::wcs::{
     encode_data_batch_projection, encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL,

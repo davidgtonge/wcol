@@ -1,0 +1,110 @@
+# A reducer task's memory: design
+
+Status: proposed. Option A of the review (one sum, owned by the engine's v2 adapter), as the
+user chose.
+
+## Why
+
+`Reducer::bytes_for` is exact for what the crate allocates, but a v2 reducer task holds more,
+and nothing plans or reports the whole:
+
+| Term | Size | Owner today | Counted |
+| --- | --- | --- | --- |
+| v2's table, stream buffers (one frame each), merge blocks, workspace | `Reducer::bytes_for` | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
+| Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
+| Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | the TypeScript host's `INPUT_RINGS` (`port-budget.ts`); allocated by `stream_pool.rs` | no |
+| Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS`; allocated by `stream_pool.rs` | no |
+| Edge read-ahead (JS) | one per scan: 4 MiB split, 16 to 64 KiB each | `EDGE_READ_AHEAD` | no |
+| Run read-ahead (JS) | one chunk ahead per run being merged: up to `fan_in` (16) × the longest read | `createRunPrefetch` | at run time only (`hostBytes`, `spillPrefetch`) |
+
+The first four are in the task's Wasm memory; the last two are the host's. The planner sees
+none of them: it gives a group target and asks `reducer_v2::config(program, 1)` only whether v2
+can reduce.
+
+## The change
+
+### One pure sum in the adapter
+
+```rust
+/// Everything a v2 reducer task holds in Wasm memory, before it runs.
+pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError>
+// = Reducer::bytes_for(config) + RUN_PART_BYTES
+//   + config.inputs * slots.input + slots.output
+```
+
+in `wcol-engine-v2/src/reducer_v2/config.rs`, beside `config`. Each term keeps one owner: the crate's
+`bytes_for`, the codec's part size, and the slot sizes (below). The part buffer is counted
+whether or not the task spills: it is a bound, and v2 always runs with spill on.
+
+### Slot sizes become plan data
+
+Today the host picks slot sizes from the port count (`portKiB`) and passes them to
+`wcs_sp_open_graph`; Rust only receives them. For the planner to sum them they must be known in
+Rust before the task runs. The planner then owns them: the execution graph carries each task's
+input and output slot KiB, from one Rust function of the port count, and the host opens the
+pool with what the plan says instead of computing them. `port-budget.ts`'s `INPUT_RINGS` and
+`OUTPUT_SLOTS` go; `EDGE_READ_AHEAD` stays the host's.
+
+### Planned and reported
+
+- **The planner** computes `task_bytes` for each v2 reducer task where it already calls
+  `config`, at a budget share of 1 (the largest table the task can have), and records it in the
+  execution graph and the job's plan report.
+- **The task** computes it again at open with its real budget share, and reports it beside its
+  Wasm memory high-water mark (`task_profile`), so planned and actual can be compared.
+- **The host's memory** is bounded, not summed into Wasm: edge read-ahead at most 4 MiB a task
+  (`EDGE_READ_AHEAD`), run read-ahead at most `fan_in` × the longest read. The design records
+  the bound; `hostBytes` keeps reporting what is used.
+
+Nothing is rejected on this number yet: there is no isolate ceiling to check against, and
+`budget_share` already shrinks a task's table when isolates are shared.
+
+### Per module
+
+- `wcol-engine-v2/src/reducer_v2/config.rs`: `Slots`, `task_bytes`.
+- `wcol-engine-v2` (stream pool sizing): `slot_kib(ports)`, the rule `port-budget.ts` has today.
+- `wcol-plan` execution graph: each reducer task's slot KiB and planned bytes; the
+  builder computes them where it calls `config`.
+- `cloudflare/src/node/program.ts`, `src/runtime/host/run-wcol-engine.ts`: open the pool with
+  the plan's slot sizes; report planned bytes in `task_profile`.
+- `src/runtime/host/port-budget.ts`: input and output slot rules removed.
+
+## Decisions to approve
+
+1. **`task_bytes` in the adapter** sums `bytes_for`, the part buffer and the pool's slots; the
+   part buffer counts whether or not the task spills.
+2. **Slot sizes are plan data**, decided by one Rust function and carried in the execution
+   graph; the host stops computing them. The alternative, a Rust copy of the TypeScript rule,
+   is two implementations of one rule.
+3. **Planned at budget share 1, reported at the real share.**
+4. **Host memory is bounded, not added**: Wasm memory and JS memory are different limits.
+5. **Report only for now**: no task is rejected or resized on the sum.
+
+## Duplication this leaves
+
+A frame is buffered twice on input: in the pool's slot, then copied into v2's stream buffer
+(`MAX_FRAME` per input). With 32 scans that is about 2 MiB of each. Lending the slot to v2
+instead of copying is a separate change.
+
+## Stages
+
+1. **The sum.** `Slots`, `slot_kib`, `task_bytes`, tested against `bytes_for` and the slot
+   rule's current outputs (16 to 64 KiB inputs, 128 KiB output).
+2. **Plan data.** The execution graph carries slot sizes and planned bytes; the host opens pools
+   with them; `port-budget.ts`'s slot rules go. Every job's slot sizes stay what they are today.
+3. **Reports.** `task_profile` gains the task's own `task_bytes`; Miniflare shows planned
+   against measured Wasm memory for A2 to A4 and a few string and distinct queries.
+
+## Tests
+
+- `task_bytes` equals `bytes_for` plus 5 MiB plus the slots, for 1, 2, 64 and 300 inputs.
+- `slot_kib` gives what `portKiB` gives today for 1 to 512 ports (a table test against the
+  current TypeScript values).
+- The execution graph round-trips slot sizes; a plan without them is rejected, not defaulted.
+- Miniflare: each reducer's measured Wasm memory is at most its planned bytes plus the
+  allocator's and the engine's fixed overhead, which the report shows.
+
+## Not in scope
+
+Scan tasks' memory, an isolate ceiling and rejecting plans against it, and lending pool slots
+to v2.

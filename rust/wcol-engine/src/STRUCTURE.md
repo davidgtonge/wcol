@@ -22,7 +22,7 @@ formats/parquet/  Parquet column chunks → WCOL batches, and Parquet sinks (no 
 spill/            sorted runs of partial groups, in memory or in R2
 ```
 
-In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`exec/runtime/stream_pool_ffi.rs`](exec/runtime/stream_pool_ffi.rs). They drive a `StreamPoolSession` ([`exec/stream_pool.rs`](exec/stream_pool.rs), up to 128 input and 128 output ports), which polls `GraphHost` ([`exec/graph_host/`](exec/graph_host/mod.rs)). `GraphHost` runs one task's `LinearColocatedGraph` of operators and answers each poll with an `Action` ([`stream/core.rs`](stream/core.rs)): need input, have output, read at, spill, finished or failed.
+In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which polls `GraphHost` ([`exec/graph_host/`](exec/graph_host/mod.rs)). `GraphHost` runs one task's `LinearColocatedGraph` of operators and answers each poll with an `Action` ([`stream/core.rs`](stream/core.rs)): need input, have output, read at, spill, finished or failed.
 
 ## Where to look
 
@@ -38,7 +38,8 @@ In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../
 | Fragment → operator graph | [`exec/colocated_plan.rs`](exec/colocated_plan.rs), [`exec/graph_scheduler.rs`](exec/graph_scheduler.rs) |
 | Range reads a plan asks for | [`exec/fetch_stage/`](exec/fetch_stage/mod.rs) |
 | Per-edge WCS decoding | [`exec/wcs_port.rs`](exec/wcs_port.rs) |
-| Stream-pool ports and its Wasm exports | [`exec/stream_pool.rs`](exec/stream_pool.rs), [`exec/runtime/stream_pool_ffi.rs`](exec/runtime/stream_pool_ffi.rs) |
+| Stream-pool ports and its Wasm exports (crate `wcol-engine-v2`) | [`stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), [`ffi.rs`](../../wcol-engine-v2/src/ffi.rs) |
+| What `wcol-engine-v2` may use of this crate | [`for_v2.rs`](for_v2.rs) |
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |
 | Parquet footer, decode and scans | [`formats/parquet/schema.rs`](formats/parquet/schema.rs), [`formats/parquet/batch_decode.rs`](formats/parquet/batch_decode.rs), [`formats/parquet/numeric_scan.rs`](formats/parquet/numeric_scan.rs) |
 | Parquet output: encoder, `partitionBy`, page-copy compaction | [`formats/parquet/encode.rs`](formats/parquet/encode.rs), [`formats/parquet/partitioned.rs`](formats/parquet/partitioned.rs), [`formats/parquet/page_compact.rs`](formats/parquet/page_compact.rs) |

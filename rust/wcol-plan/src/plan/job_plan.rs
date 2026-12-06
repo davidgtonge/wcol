@@ -90,7 +90,7 @@ pub fn plan_job(
     hash_reducers: Option<u32>,
     job_body: &str,
 ) -> Result<JobPlan, String> {
-    let host_stream_cap = wcol_engine::exec::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+    let host_stream_cap = wcol_engine_v2::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
         return Err(format!(
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
@@ -651,18 +651,8 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(());
     };
-    // Unlike the sizes below, a reducer the job names must not quietly become another.
-    if let Some(reducer) = value.get("reducer") {
-        config.hash_aggregate.reducer = match reducer.as_str() {
-            Some("engine") => crate::program::HashReducer::Engine,
-            Some("v2") => crate::program::HashReducer::V2,
-            _ => {
-                return Err(format!(
-                    "reducer must be \"engine\" or \"v2\", not {reducer}"
-                ))
-            }
-        };
-    }
+    // Unlike the sizes below, a host the job names must not quietly become another.
+    config.host = crate::plan::host::host_from_hints(&value)?;
     // Likewise a scanner: a scan scanner v2 cannot run is a plan error, not the engine's scan.
     if let Some(scanner) = value.get("scanner") {
         config.parquet_scanner = match scanner.as_str() {
@@ -774,14 +764,15 @@ mod tests {
     }
 
     #[test]
-    fn the_reducer_is_the_engines_unless_a_job_names_v2() {
-        use crate::program::HashReducer;
-        let reducer = |body| hinted(body).map(|config| config.reducer);
-        assert_eq!(reducer(r#"{"sql":"SELECT 1"}"#), Ok(HashReducer::Engine));
-        assert_eq!(reducer(r#"{"reducer":"engine"}"#), Ok(HashReducer::Engine));
-        assert_eq!(reducer(r#"{"reducer":"v2"}"#), Ok(HashReducer::V2));
-        assert!(reducer(r#"{"reducer":"V2"}"#).is_err());
-        assert!(reducer(r#"{"reducer":2}"#).is_err());
+    fn the_host_hint_sets_the_jobs_host() {
+        use crate::plan::host::Host;
+        let host = |body| {
+            let mut config = PhysicalPlannerConfig::default();
+            apply_planner_hints(&mut config, body).map(|()| config.host)
+        };
+        assert_eq!(host(r#"{"sql":"SELECT 1"}"#), Ok(Host::Engine));
+        assert_eq!(host(r#"{"host":"v2"}"#), Ok(Host::V2));
+        assert!(host(r#"{"reducer":"v2"}"#).is_err());
     }
 
     #[test]

@@ -1,12 +1,13 @@
-use wcol_reducer_v2::pwcl::{self, Cursor};
+use wcol_reducer_v2::frame::open;
 use wcol_reducer_v2::Invalid;
 
 use super::*;
-use crate::exec::partial_state_to_wcs_bytes;
-use crate::ops::query::batch::BatchQuery;
-use crate::ops::query::SelectionMask;
-use crate::program::types::{AggExpr, AggKind as Kind};
-use crate::stream::OwnedWcolBatch;
+use crate::reducer_v2::frames::frames_of;
+use wcol_engine::for_v2::program::{AggExpr, AggKind as Kind};
+use wcol_engine::for_v2::query::BatchQuery;
+use wcol_engine::for_v2::query::SelectionMask;
+use wcol_engine::for_v2::stream::partial_state_to_wcs_bytes;
+use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, OwnedWcolBatch};
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -182,26 +183,16 @@ fn the_config_decodes_the_engines_partials_for_every_clickbench_shape() {
     for program in &shapes {
         let config = config(program, 1).unwrap();
         let payload = engine_partials(program);
-        let mut cursor = Cursor::new(&config.schema).unwrap();
-        let header = pwcl::open(&payload, &config.schema, &mut cursor)
-            .unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
-        assert!(header.rows > 0, "{program:?}");
-        assert_eq!(header.passed_rows, ROWS as u64, "{program:?}");
-        // Values' types are checked only as rows decode.
-        let n = header.rows;
-        let mut key_offsets = vec![0; n + 1];
-        let mut keys = vec![0; n * config.schema.max_key_bytes()];
-        let mut out = vec![0; n * config.schema.row_words()];
-        pwcl::decode_rows(
-            &payload,
-            &config.schema,
-            &mut cursor,
-            0..n,
-            &mut key_offsets,
-            &mut keys,
-            &mut out,
-        )
-        .unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+        // The scans' groups are of the types the schema says: each converts to v2 frames, and
+        // each frame is one v2 accepts.
+        let snapshot = partial_snapshot_from_wire(&payload).unwrap();
+        assert!(!snapshot.groups.is_empty(), "{program:?}");
+        assert_eq!(snapshot.passed_rows, ROWS as u64, "{program:?}");
+        let frames =
+            frames_of(&config.schema, &snapshot).unwrap_or_else(|e| panic!("{e} for {program:?}"));
+        for frame in frames {
+            open(&frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+        }
     }
 }
 
@@ -222,7 +213,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(text.output().max_key_bytes(), 12, "the region alone");
     assert_eq!(
         text.specs()[0].kind,
-        pwcl::COUNT_DISTINCT,
+        wcol_reducer_v2::schema::COUNT_DISTINCT,
         "the engine's kind tag"
     );
 }
@@ -253,13 +244,35 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
         };
         let per_group = s.key_fixed() + strings;
         let next_keys = ((c.groups + 1) * per_group).max(s.max_key_bytes());
-        // Each group plans 1 KiB a sketch.
+        // Each group plans `SKETCH_BYTES` a sketch.
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
         assert!(table(c.groups + 1, next_keys, next_sketches) > target);
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
+    }
+}
+
+/// A task holds v2's buffers, the 5 MiB part buffer whether it spills or not, and its pool's
+/// slots: one per scan, as many as split 4 MiB, and one output.
+#[test]
+fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
+    let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
+    for (inputs, input_kib) in [(1, 64), (2, 64), (64, 64), (100, 32), (128, 32)] {
+        program.producer_count = inputs as u32;
+        let c = config(&program, 1).unwrap();
+        let slots = Slots::for_ports(inputs, 1);
+        assert_eq!(
+            slots,
+            Slots {
+                input: input_kib << 10,
+                output: 128 << 10
+            }
+        );
+        let v2 = Reducer::bytes_for(&c).unwrap();
+        let expected = v2 + (5 << 20) + inputs * (input_kib << 10) + (128 << 10);
+        assert_eq!(task_bytes(&c, slots), Ok(expected), "{inputs} inputs");
     }
 }
 
@@ -349,4 +362,68 @@ fn programs_v2_cannot_run_are_rejected() {
     let mut rank_sum = program(&[REGION], vec![agg(Kind::Sum, Some(USER))]);
     (rank_sum.fetch, rank_sum.rank) = (Some(10), Some(0));
     assert!(matches!(reject(rank_sum), Unsupported::Config(_)));
+}
+
+/// A combiner holds the most groups whose whole allocation fits its budget, planned per group
+/// as the reducer's table is.
+#[test]
+fn a_combiner_is_the_largest_that_fits_its_budget() {
+    let count = || vec![agg(Kind::CountStar, None)];
+    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let cases = [
+        (&[REGION][..], count(), 4 << 20, 8),
+        (&[USER, URL], count(), 4 << 20, 64),
+        (&[REGION], sketches(), 1 << 20, 1),
+    ];
+    for (group_by, aggregates, budget, partitions) in cases {
+        let s = schema(group_by, &aggregates, &catalog()).unwrap();
+        let c = combiner_config(s.clone(), budget, partitions, Route::Key).unwrap();
+        assert!(Combiner::bytes_for(&c).unwrap() <= budget);
+        let mut more = c.clone();
+        more.groups += 1;
+        let strings = if s.string_parts() > 0 {
+            STRING_KEY_BYTES
+        } else {
+            0
+        };
+        more.key_bytes = (more.groups * (s.key_fixed() + strings)).max(s.max_key_bytes());
+        more.sketch_bytes = (more.groups * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
+        assert!(Combiner::bytes_for(&more).unwrap() > budget);
+        assert_eq!((c.partitions, c.route), (partitions, Route::Key));
+        assert!(Combiner::new(c).is_ok());
+    }
+}
+
+#[test]
+fn a_combiner_budget_below_one_group_or_with_no_partitions_is_rejected() {
+    let s = schema(&[URL], &[agg(Kind::CountStar, None)], &catalog()).unwrap();
+    let least = {
+        let c = combiner_config(s.clone(), usize::MAX >> 8, 1, Route::Group).unwrap();
+        let one = CombinerConfig {
+            groups: 1,
+            key_bytes: s.max_key_bytes(),
+            ..c
+        };
+        Combiner::bytes_for(&one).unwrap()
+    };
+    assert_eq!(
+        combiner_config(s.clone(), least - 1, 1, Route::Group).unwrap_err(),
+        Unsupported::Budget(least)
+    );
+    assert!(combiner_config(s.clone(), least, 1, Route::Group).is_ok());
+    assert_eq!(
+        combiner_config(s, 64 << 20, 0, Route::Group).unwrap_err(),
+        Unsupported::Config(ConfigError::Invalid(Invalid::Partitions))
+    );
+}
+
+/// The reducer's schema is the one schema function's, from the program's plan data.
+#[test]
+fn a_reducer_and_a_scan_derive_the_same_schema() {
+    let program = program(&[USER, URL], vec![agg(Kind::Sum, Some(PRICE))]);
+    let s = schema(&program.group_by, &program.aggregates, &program.catalog).unwrap();
+    assert_eq!(
+        format!("{:?}", config(&program, 1).unwrap().schema),
+        format!("{s:?}")
+    );
 }

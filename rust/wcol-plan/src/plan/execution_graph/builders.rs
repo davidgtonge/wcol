@@ -1,6 +1,8 @@
 //! Execution graphs per plan shape: aggregate, hash, row, Parquet parts and range sort.
 
 use super::*;
+use crate::plan::host::{Host, V2Refusal};
+use crate::program::HashReducerProgram;
 
 /// Node partials stream into one finalizer task, which merges them and runs the plan's sort
 /// and limit over the result rows; with a Parquet step it writes the file instead of rows.
@@ -132,22 +134,45 @@ fn scans_send_partials(plan: &WcolPhysicalPlan, programs: &[NodeProgram]) -> boo
     })
 }
 
-/// The reducer a hash graph's reducers run: v2 when the job prefers it, its scans send
-/// partials and v2 can run `v2`, their program ([`crate::exec::reducer_v2::config`]); the
-/// engine's otherwise. Decided once per plan, so every reducer of a job runs the same one.
-pub fn hash_reducer_for(
-    preferred: crate::program::HashReducer,
+/// A hash graph's reducer settings for its host: the engine's reducer on the engine's host,
+/// reducer v2 on the v2 host, which refuses what v2 cannot run rather than handing it to the
+/// engine's reducer. Decided once per plan, so every reducer of a job runs the same one.
+pub(super) fn hash_reducer(
+    host: Host,
+    reducer: HashReducerProgram,
     scans_send_partials: bool,
-    v2: &crate::program::HashReducerProgram,
-) -> crate::program::HashReducer {
-    use crate::program::HashReducer;
-    match preferred {
-        HashReducer::V2
-            if scans_send_partials && crate::exec::reducer_v2::config(v2, 1).is_ok() =>
-        {
-            HashReducer::V2
+) -> Result<HashReducerProgram, V2Refusal> {
+    match host {
+        Host::Engine => Ok(reducer),
+        Host::V2 => {
+            if !scans_send_partials {
+                return Err(V2Refusal::ScansSendRows);
+            }
+            let reducer = HashReducerProgram {
+                rank: reducer
+                    .rank
+                    .filter(|_| v2_rank_fits(reducer.skip, reducer.fetch)),
+                ..reducer
+            };
+            wcol_engine_v2::reducer_v2::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
+            Ok(reducer)
         }
-        _ => HashReducer::Engine,
+    }
+}
+
+/// The program of the reducer of `partition`.
+pub(super) fn hash_reducer_program(
+    host: Host,
+    reducer: &HashReducerProgram,
+    partition: u32,
+) -> Vec<u8> {
+    let reducer = HashReducerProgram {
+        spill: reducer.spill.map(|(target, _)| (target, partition)),
+        ..reducer.clone()
+    };
+    match host {
+        Host::Engine => crate::program::encode_hash_reducer_program(&reducer),
+        Host::V2 => wcol_engine_v2::reducer_v2::encode_program(&reducer),
     }
 }
 
@@ -202,26 +227,22 @@ pub(super) fn build_hash_graph(
     let target = config.hash_aggregate.target_group_bytes;
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
-    let v2 = crate::program::HashReducerProgram {
-        producer_count: programs.len() as u32,
-        catalog: catalog.clone(),
-        group_by: aggregate.0.clone(),
-        aggregates: aggregate.1.clone(),
-        skip,
-        fetch,
-        rank: rank.filter(|_| v2_rank_fits(skip, fetch)),
-        group_budget: hard,
-        spill: spill.then_some((target, 0)),
-    };
-    let reducer = hash_reducer_for(
-        config.hash_aggregate.reducer,
+    let reducer = hash_reducer(
+        config.host,
+        HashReducerProgram {
+            producer_count: programs.len() as u32,
+            catalog,
+            group_by: aggregate.0,
+            aggregates: aggregate.1,
+            skip,
+            fetch,
+            rank,
+            group_budget: hard,
+            spill: spill.then_some((target, 0)),
+        },
         scans_send_partials(plan, programs),
-        &v2,
-    );
-    let rank = match reducer {
-        crate::program::HashReducer::Engine => rank,
-        crate::program::HashReducer::V2 => v2.rank,
-    };
+    )
+    .map_err(|refusal| refusal.to_string())?;
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let mut tasks = Vec::with_capacity(programs.len() + partitions as usize + 1);
     for (index, node) in programs.iter().enumerate() {
@@ -239,22 +260,7 @@ pub(super) fn build_hash_graph(
         tasks.push(ExecutionTask {
             id: reducer_base + partition,
             slot: SlotId(last_scan + 1 + partition),
-            program: crate::program::encode_hash_reducer_program(
-                &crate::program::HashReducerSpec {
-                    reducer,
-                    producer_count: programs.len() as u32,
-                    catalog: &catalog,
-                    group_by: &aggregate.0,
-                    aggregates: &aggregate.1,
-                    skip,
-                    fetch,
-                    rank,
-                    group_budget: hard,
-                    group_spill: spill,
-                    spill_combined_budget: if spill { target } else { 0 },
-                    partition,
-                },
-            ),
+            program: hash_reducer_program(config.host, &reducer, partition),
             request_count: 0,
             fetched_bytes: 0,
             work: None,

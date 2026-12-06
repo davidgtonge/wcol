@@ -201,8 +201,8 @@ fn a_hash_scan_combines_unless_its_key_is_provably_near_unique() {
 }
 
 #[test]
-fn a_job_that_asks_for_v2_combines_a_near_unique_key() {
-    use crate::program::HashReducer::{Engine, V2};
+fn a_v2_job_combines_a_near_unique_key() {
+    use crate::plan::host::Host::{Engine, V2};
     let mut meta = catalog(Vec::new());
     // Column 1 is near-unique.
     meta.leaf_distinct_upper = vec![Some(40), Some(1_000_000)];

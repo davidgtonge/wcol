@@ -21,7 +21,7 @@ use crate::program::codec::{
 use crate::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::program::scan_v2::{Scan, ScanV2};
 use crate::program::stream_program::{
-    encode_catalog, PlanCursor, OP_HASH_REDUCER, OP_HASH_REDUCER_V2, OP_NODE_FRAGMENT, PLAN_V2,
+    encode_catalog, plan_header, PlanCursor, OP_HASH_REDUCER, OP_NODE_FRAGMENT, PLAN_V2,
 };
 use crate::program::types::{
     AggExpr, ClaimUnit, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId, Predicate,
@@ -285,37 +285,17 @@ pub fn resident_node_program(
     ))
 }
 
-/// Which reducer runs a hash reducer program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HashReducer {
-    /// The engine's `AggregateOp`, in `GraphHost`.
-    Engine,
-    /// `wcol-reducer-v2`, in the stream pool: partials only.
-    V2,
+/// The engine's hash reducer program, `OP_HASH_REDUCER`.
+pub fn encode_hash_reducer_program(program: &HashReducerProgram) -> Vec<u8> {
+    let mut out = plan_header(OP_HASH_REDUCER);
+    encode_hash_reducer_body(program, &mut out);
+    out
 }
 
-/// Settings for one hash reducer program.
-pub struct HashReducerSpec<'a> {
-    pub reducer: HashReducer,
-    /// Number of scan streams the reducer reads.
-    pub producer_count: u32,
-    pub catalog: &'a [CatalogColumn],
-    pub group_by: &'a [u32],
-    pub aggregates: &'a [AggExpr],
-    pub skip: u64,
-    pub fetch: Option<u64>,
-    pub rank: Option<u32>,
-    pub group_budget: u64,
-    /// When false, the spill budget and partition are not encoded.
-    pub group_spill: bool,
-    pub spill_combined_budget: u64,
-    pub partition: u32,
-}
-
-/// Program for one hash reducer.
-pub fn encode_hash_reducer_program(spec: &HashReducerSpec<'_>) -> Vec<u8> {
-    let &HashReducerSpec {
-        reducer,
+/// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
+/// reads it: the same for both reducers.
+pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>) {
+    let HashReducerProgram {
         producer_count,
         catalog,
         group_by,
@@ -324,50 +304,42 @@ pub fn encode_hash_reducer_program(spec: &HashReducerSpec<'_>) -> Vec<u8> {
         fetch,
         rank,
         group_budget,
-        group_spill,
-        spill_combined_budget,
-        partition,
-    } = spec;
-    let mut out = Vec::new();
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(match reducer {
-        HashReducer::Engine => OP_HASH_REDUCER,
-        HashReducer::V2 => OP_HASH_REDUCER_V2,
-    });
-    push_u32(&mut out, producer_count);
-    encode_catalog(&mut out, catalog);
-    push_u32(&mut out, group_by.len() as u32);
+        spill,
+    } = program;
+    push_u32(out, *producer_count);
+    encode_catalog(out, catalog);
+    push_u32(out, group_by.len() as u32);
     for column in group_by {
-        push_u32(&mut out, *column);
+        push_u32(out, *column);
     }
     let mut encoded_aggs = Vec::new();
     push_u32(&mut encoded_aggs, aggregates.len() as u32);
     for agg in aggregates {
         encode_agg(agg, &mut encoded_aggs);
     }
-    push_u32(&mut out, encoded_aggs.len() as u32);
+    push_u32(out, encoded_aggs.len() as u32);
     out.extend_from_slice(&encoded_aggs);
-    push_u64(&mut out, skip);
+    push_u64(out, *skip);
     match fetch {
         Some(fetch) => {
             out.push(1);
-            push_u64(&mut out, fetch);
+            push_u64(out, *fetch);
         }
         None => out.push(0),
     }
-    push_u32(&mut out, rank.unwrap_or(u32::MAX));
-    push_u64(&mut out, group_budget);
-    out.push(u8::from(group_spill));
-    if group_spill {
-        push_u64(&mut out, spill_combined_budget);
-        push_u32(&mut out, partition);
+    push_u32(out, rank.unwrap_or(u32::MAX));
+    push_u64(out, *group_budget);
+    match spill {
+        Some((target, partition)) => {
+            out.push(1);
+            push_u64(out, *target);
+            push_u32(out, *partition);
+        }
+        None => out.push(0),
     }
-    out
 }
 
-/// A hash reducer program as [`decode_hash_reducer_program`] reads it: [`HashReducerSpec`]'s
-/// settings, owned.
+/// A hash reducer's settings, as [`encode_hash_reducer_body`] writes them.
 #[derive(Clone, Debug)]
 pub struct HashReducerProgram {
     pub producer_count: u32,

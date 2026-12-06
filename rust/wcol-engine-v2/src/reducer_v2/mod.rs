@@ -4,16 +4,28 @@
 //! moves bytes between its ports and v2.
 
 mod config;
+pub mod frames;
 mod spill;
 
-pub use config::{config, Unsupported};
+pub use config::{combiner_config, config, schema, Unsupported};
 pub(crate) use spill::{Next, Spill};
 
 use wcol_reducer_v2::{Event, Op, Reducer};
 
-use crate::error::{WcolError, WcolResult};
-use crate::program::{decode_hash_reducer_program, stream_program::PlanCursor};
-use crate::spill::reducer_spill_session;
+use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_engine::for_v2::program::{
+    decode_hash_reducer_program, encode_hash_reducer_body, plan_header, HashReducerProgram,
+    PlanCursor, OP_HASH_REDUCER_V2,
+};
+use wcol_engine::for_v2::spill::reducer_spill_session;
+
+/// Reducer v2's program, `OP_HASH_REDUCER_V2`: the engine's hash reducer body under v2's
+/// opcode, so one decoder reads both.
+pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
+    let mut out = plan_header(OP_HASH_REDUCER_V2);
+    encode_hash_reducer_body(program, &mut out);
+    out
+}
 
 /// One reducer v2 task: the reducer, its spill, and where the pool is in v2's protocol.
 pub(crate) struct ReducerV2 {
@@ -52,7 +64,7 @@ impl ReducerV2 {
     /// Report the runs sealed so far and v2's memory where the host reads the engine's spill
     /// counts (`wcs_last_spill_runs`, …): its progress records copy them while spills run.
     pub(crate) fn publish(&self) {
-        crate::ops::query::batch::publish_reducer_v2_spill(self.spill.runs_sealed(), self.bytes);
+        wcol_engine::for_v2::query::publish_reducer_v2_spill(self.spill.runs_sealed(), self.bytes);
     }
 
     /// Open the hash reducer program whose body `cur` is at, one input port per scan.

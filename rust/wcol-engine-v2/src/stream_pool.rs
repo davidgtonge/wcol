@@ -1,11 +1,11 @@
 //! Fixed input mailboxes and logical output ports (up to 128 each, see below)
 //! backed by one bounded egress buffer per logical output port.
 
-use crate::error::{WcolError, WcolResult};
-use crate::exec::reducer_v2::ReducerV2;
-use crate::exec::wcol_session::{open_wcol_plan_shared, plan_operator, WcolSession};
-use crate::program::stream_program::OP_HASH_REDUCER_V2;
-use crate::stream::core::Action;
+use crate::reducer_v2::ReducerV2;
+use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
+use wcol_engine::for_v2::program::OP_HASH_REDUCER_V2;
+use wcol_engine::for_v2::stream::Action;
 
 /// Streams one pool task may take in or send out: the most scans one reducer reads, and the
 /// most reducers one scan feeds. The host splits fixed buffer totals across the ports
@@ -882,7 +882,7 @@ impl StreamPoolSession {
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
         match &mut self.driver {
             Driver::ReducerV2(v2) => {
-                if v2.spill.op_code() != crate::spill::SPILL_OP_RUN_READ {
+                if v2.spill.op_code() != wcol_engine::for_v2::spill::SPILL_OP_RUN_READ {
                     return Err(WcolError::from("run read slot with no pending run read"));
                 }
                 match wcol_reducer_v2::step(&mut v2.reducer, wcol_reducer_v2::Event::Poll) {
@@ -915,7 +915,7 @@ impl StreamPoolSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::stream_program::encode_wcs_partial_reduce_program;
+    use wcol_engine::for_v2::program::encode_wcs_partial_reduce_program;
 
     #[test]
     fn output_slot_pool_matches_logical_ports() {

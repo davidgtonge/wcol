@@ -1,0 +1,405 @@
+# A v2-only host: design
+
+Status: approved (all seven decisions). Replaces stage 2 of [native-frames.md](native-frames.md).
+Stage 2 (v2's combiner) is signed off, with its additions for the scan task (re-signed
+2026-12-06). Decision 7 amended on 2026-12-06: row queries, sorts and
+exports run on the v2 host too, so cut-over deletes the engine's scan side and scanner. See
+[Who builds what](#who-builds-what). The v2 host's engine code lives in its own crate,
+`wcol-engine-v2` (2026-12-06, signed off; see [Crate layout](#crate-layout)).
+
+## Why
+
+Stage 2 of native frames tried to make one host carry both PWCL and v2 frames, and every awkward
+part of its plan came from that:
+- a scan cannot know which reducer reads it, because the reducer is chosen after scan programs
+  are encoded, with a fallback to the engine's reducer;
+- every partial edge needed a format tag;
+- the finaliser needed two decoders and two merges, and the combiner two encoders;
+- no PWCL code could go, because the engine's reducer still needs all of it.
+
+A host in which every task is v2 avoids all of it: each edge carries v2 frames, and nothing
+converts between formats. The old aggregate path keeps running unchanged until the v2 host
+covers its queries, then goes in one deletion. This is a replacement, not a second
+implementation: the two coexist only until cut-over.
+
+## What exists to build on
+
+Checked against the code on `reducer-v2` and the fork's worktree (`wcol-phase6`):
+
+- **The stream pool hosts tasks by opcode.** TypeScript never picks a runtime: every task goes
+  through `wcs_sp_open_graph`, and `StreamPoolSession::open_graph` (then `exec/stream_pool.rs:91`, now in `wcol-engine-v2`)
+  sends `OP_HASH_REDUCER_V2` to `Driver::ReducerV2` and everything else to `GraphHost`. A new
+  task kind is an opcode, a `Driver` variant and a step function. Spill goes through the same
+  three host operations.
+- **The transport is format-agnostic.** TypeScript treats edge bytes as opaque; only Rust frames
+  and parses WCS. v2 frames already ride inside WCS frames.
+- **Scanner v2** (`wcol-scanner-v2`) is Sans-I/O. It allocates once (`bytes_for`), never in
+  `step`, and lends each batch's columns until the next step: integers, doubles, byte arrays,
+  or dictionary ids with the row group's dictionary, with one presence byte per row. It does no
+  filtering or pruning.
+- **The fork's adapter** (`ops/parquet_scan_v2.rs`, uncommitted in `wcol-phase6`) lends scanner
+  batches to the engine's graph as `WcolBatch` views. The engine's `BatchFilter` already runs on
+  those views. The fork's `program/scan_v2.rs` sizes a scan (`SCAN_BYTES_LIMIT`, 60 MiB).
+- **v2's table** takes canonical keys and state rows, and reports `Consumed::Full` without
+  allocating. It is crate-private today. v2 cannot hash a value into a sketch: sketches arrive
+  already built by the engine's `Hll` (xxh3 of the value as an `i64`).
+- **The row tail** after finalisation (project, sort, limit, Parquet or rows) is built by
+  `open_coordinator_graph` from coordinator steps and takes `OwnedWcolBatch` rows. It never
+  sees partials. Its drain code is private to `GraphHostCore`.
+- **TypeScript's job runner** assumes three tiers: scans, then reducers, then a finaliser on
+  the coordinator. It recognises reducers by opcode (`hashReducerOf`: 16 and 18). Root outputs
+  are rows or Parquet; the finaliser's input is capped at 8 MiB.
+
+## The host
+
+```text
+scan task                         reducer task              finaliser task
+source → filter → combiner ═══► v2 reducer (as today) ═► v2 reducer → final values → row tail
+         (engine view)  v2 frames, one port      v2 frames                   rows / Parquet
+                        per partition
+source → filter → project → top-k / limit ═══════════════════════════════════► row tail
+                        row frames                                 (coordinator)
+```
+
+- **Scan task** (`Driver::ScanV2`): the fork's `ParquetScanV2` source (claims, reads, row-group
+  dictionaries, row ids, batches lent as `WcolBatch` views), the engine's filter over the lent
+  view, then one of two outputs, fixed by the scan program (`ScanOutput`):
+  - **`Combine`**: a v2 combiner. It upserts each passing row's one-row states into a v2 table.
+    When the table is full, and at the end, it routes every group to its partition and writes
+    v2 frames to that partition's port, then clears the table. It never spills: a flush is how
+    it makes room.
+  - **`Rows`**: the passing rows copied into owned batches, then the engine's row operators
+    called directly in a fixed order (`ProjectOp::project`, `TopKOp::take`, `LimitOp`), with no
+    `Operator` poll chain. The scan task never sorts in full and never spills. The rows go to
+    one of three places:
+    - the coordinator's row tail (which does any full sort). Late rows are two such scans:
+      pass 1 returns the winners' row ids, pass 2 reads their SELECT columns back;
+    - Parquet parts written on the node, optionally partitioned by columns (`ParquetEncode`,
+      `PartitionedParquetEncode`, a sink in `GraphHost` today);
+    - range workers, for a sorted Parquet export over two or more nodes: the scan routes each
+      row by sampled split points, one port per range, and each worker is the same row tail
+      (sort, then a Parquet part).
+- **Reducer task** (`Driver::ReducerV2`): unchanged.
+- **Finaliser task** (`Driver::FinaliseV2`): a v2 reducer whose input schema is the reducers'
+  output schema. It merges, which is needed because COUNT(DISTINCT) partitioned by
+  (group, value) sends one group from several reducers. It also keeps the rank. v2 has no "spill
+  off" mode: a full table spills. So until the coordinator serves spill (not checked yet), the
+  finaliser's table is sized to hold its whole input. That is possible because the input is
+  capped at 8 MiB today, and 8 MiB of frames bounds the groups, key bytes and sketch bytes. Its output frames go to a final-values step, which turns states into values
+  (count; sum, min or max; AVG as sum over count; the sketch's estimate). Those values become
+  `OwnedWcolBatch` rows for the row tail.
+- **Gather plans** (few groups, or no GROUP BY) are the same pieces without the reducer tier:
+  scans feed the finaliser directly.
+
+## Decisions to approve
+
+1. **The v2 host is new stream-pool drivers beside `Driver::ReducerV2`**, not a new session type
+   and not `GraphHost`. The FFI, the Wasm exports and TypeScript's session code stay as they
+   are. TypeScript learns the new opcodes where it keys off them (`hashReducerOf`, the shard
+   graph).
+2. **A job runs entirely on one host.** The planner chooses once, before any program is encoded:
+   the v2 host when v2 can run every task of the job, the old host otherwise. The choice is
+   recorded in the job record, as `hashReducer` is today. A v2 job has its own graph builder
+   beside `build_hash_graph`. Nothing falls back at run time: a v2 task that fails, fails the job.
+3. **Every edge between v2 tasks carries v2 frames,** opened with the schema both ends derive
+   from the same plan data through the one schema function
+   (`reducer_v2::config::schema(group_by, aggregates, catalog)`). Only the root leaves v2: the
+   finaliser hands rows to the existing row tail in-process. Its drain code gets factored out of
+   `GraphHostCore` rather than copied.
+4. **The combiner is v2's table, fed rows.**
+   - v2 gains a public combiner API, Sans-I/O like the reducer: upsert a row's key parts and
+     one-row states, and on `Full` take the groups as frames per partition.
+   - Rows reach it through `put_key` and `agg::write`.
+   - No engine accumulators, `partial_stat` or `PartialSnapshot`.
+   - The one-row states are `rows-input.md`'s option A table, now in a host that sends nothing
+     but frames.
+5. **Groups are routed by a hash of their canonical key, a function v2 owns:** the group's
+   segment, or the whole (group, value) key when the plan partitions COUNT(DISTINCT) by pairs.
+   In a v2 job every scan combines, so a group only has to land where other scans send it, not
+   where raw rows would. The engine's `CombinerRoute` and its source-column fingerprints are not
+   used.
+6. **v2 owns sketch insertion, with the engine's hash** (xxh3 of the value as little-endian
+   `i64`, through `xxhash-rust`, v2's first dependency). Sketches then match the old host's
+   bit for bit, and every other result exactly, except float sums, which depend on the order
+   they add in. So the old host is the oracle until cut-over, as it is for v2's sims today.
+7. **Cut-over deletes the old aggregate path and the old scan side,** as its own approved
+   step, once the v2 host matches DuckDB on every ClickBench query on Miniflare. *(Amended
+   2026-12-06: it said `GraphHost` keeps row queries, sorts and exports. That would have kept
+   the engine's Parquet scanner for good, so two scanners would ship.)* That covers:
+   - `OP_HASH_REDUCER`, the combiner flush and `table_partial_state`;
+   - PWCL (`stream/partials.rs`, `stream/partial_wcs`);
+   - the finaliser's PWCL merge and the gather partial path;
+   - the metadata answer's PWCL encoding;
+   - `graph_scheduler.rs`, `GraphHost`'s scan side and the `Operator` chain for scans;
+   - then (the fork's integration step 8) the engine's Parquet scanner.
+
+   This is also how the node Wasm gets back under its size ceiling: it is about 127 KB over
+   (1,506,843 bytes against 1,380,000). Sorts need nothing new: no scan sorts or spills today,
+   and the tail's full sort (`SortOp`, in memory, 64 MiB, then `SORT_TOO_LARGE`) carries over
+   with its limit. The row hash exchange (`raw_rows`, for aggregates whose scans do not
+   combine) has no v2 counterpart: in a v2 job every scan combines.
+
+## What this changes elsewhere
+
+- **native-frames.md:** stage 1 stands (signed off). Stage 2 is dropped; its pieces become this
+  design. Stage 3, LZ4 on edges between DOs, applies to the v2 host's edges. The engine adapter
+  (`wcol-engine-v2/src/reducer_v2/frames.rs`) stays a test oracle until cut-over, then goes.
+- **The fork:** its adapter (`ParquetScanV2`), `scan_bytes` sizing and the scanner's
+  `Batch::column` change carry over: the scan task reuses the adapter's pure step functions
+  (`answer`, `read_ticket`, `column_view`, `fill_row_ids`) rather than driving the scanner a
+  second way. Its `GraphSource::V2` wiring into `graph_scheduler.rs` and `colocated_plan.rs` is
+  reverted, not committed. Its tests comparing v2 rows and exported files with the engine's
+  move onto the scan task, with the old host as the reference.
+- **Committing stage 1** refuses the `"reducer"` hint, and `"host": "v2"` jobs fail planning
+  until the v2 host runs them. The hint is opt-in, so this affects only explicit v2 runs.
+
+## Open questions
+
+- **Text COUNT(DISTINCT) without GROUP BY:** the engine keys it by `DefaultHasher`, which is not
+  stable across Rust versions. Proposed: the v2 host keys the bytes themselves, or xxh3 if the
+  bytes are too long. This needs a measurement first.
+- **Per-row cost:** the engine maps a dictionary id to its group slot once per row group; v2
+  would pay `put_key` and a key hash per row. Measure in stage 3. A dictionary-id cache is a
+  later optimisation, not part of this design.
+- **Keys longer than `max_key_bytes` (about 64 KiB):** the v2 host fails the job with a typed
+  error, where the engine would accept them. The footer cannot bound string lengths, so the
+  planner cannot rule it out.
+
+## Stages
+
+1. **Planner and programs** (amended by [stage 1 detail](#stage-1-detail-planner-programs-and-runner)).
+   - The host choice before encoding, read from the tasks' opcodes.
+   - The shared graph builders, with each task's program chosen by the host.
+   - Programs for the scan task (the fork's `scan_v2` program, the filter, and `ScanOutput`:
+     `Combine` with schema inputs, partitions and the combiner's budget, or `Rows` with its
+     row steps and destination: coordinator, node Parquet, or range workers) and for the finaliser (schema inputs, coordinator steps).
+   - An in-process runner that wires stream-pool sessions together natively, for tests and
+     benchmarks. Native `query_bench` cannot run v2 today.
+   - Tests: host choice, program round trips, and graph shape.
+2. **v2's combiner, sketch insertion and routing** (v2 crate, pure).
+   - Tests: the combiner's groups equal the engine combiner's on every aggregate kind, with
+     NULLs, strings, floats, pairs and sketches. Routing is deterministic, and a group lands on
+     one partition whatever the flush points. `step` does not allocate.
+   - Breaks: `passed_rows` on every frame; a NULL counted; routing by the whole key where the
+     group's is planned.
+3. **The scan task** (`Driver::ScanV2`, built by the fork): the source, the filter, and both
+   outputs, `Combine` with one port per partition and `Rows` complete.
+   - Tests: against the old host's scan on ClickBench queries, through the in-process runner;
+     v2 rows and exported files against the old host's.
+   - Then measure scan time and bytes on Q14, Q16, Q30–Q33 and S10.
+4. **The finaliser task** (`Driver::FinaliseV2`): a v2 reducer, final values, and the row tail
+   factored out of `GraphHostCore`.
+   - Tests: every query's rows equal the old host's, natively.
+5. **TypeScript and Miniflare:** the opcodes, the job runner, and LZ4 on edges between DOs.
+   - Checks: ClickBench against DuckDB, Wasm size, and times against the old host.
+6. **Cut-over:** decision 7, approved on its own: the old aggregate path, the old scan side,
+   then the engine's scanner.
+
+## Who builds what
+
+- **This crate's session** (`rust/wcol-reducer-v2` and `rust/wcol-engine-v2`): the combiner
+  (stage 2, done), the finaliser's program, and the finaliser task (stage 4).
+- **The scanner v2 fork** (`wcol-phase6`): the scan task (stage 3), both outputs, and the scan
+  program with `ScanOutput`, in `wcol-engine-v2`. It codes against the combiner's API as built: `bytes_for`, `new`,
+  `pass`, `add`, `is_empty`, `flush` and `next_frame` (see stage 2 detail). It does not touch
+  `rust/wcol-reducer-v2`.
+- The stage 1 planner emits both programs; who builds it is still to be decided.
+
+## Crate layout
+
+Everything the v2 host adds to the engine goes in `rust/wcol-engine-v2`, so it can be read on
+its own, and cut-over deletes the old host from `wcol-engine` without touching it.
+
+- **`wcol-engine-v2` reaches the engine only through `wcol_engine::for_v2`** (`for_v2.rs`): one
+  module that re-exports what v2 uses, grouped as `error`, `ffi`, `graph`, `ir`, `program`,
+  `query`, `spill` and `stream`. A new need is a line there, so the coupling is one file to read.
+  Nothing in `wcol-engine` depends on `wcol-engine-v2` or on `wcol-reducer-v2`.
+- **Now:** the stream pool (`stream_pool.rs`, which hosts both hosts' drivers), its 32 `wcs_sp_*`
+  exports (`ffi.rs`, kept in both Wasm modules by `STREAM_POOL_FFI`), `port_budget.rs`, and the
+  reducer v2 glue (`reducer_v2/`: config, frames, spill).
+- **Later:** the v2 programs (the scan program, `OP_FINALISE_V2`), the scan task (stage 3) and
+  the finaliser task (stage 4).
+- **`wcol-plan` stays shared** and depends on both engine crates: the builders, the host choice
+  and `run_native` read the execution graph, which lives there.
+
+## Stage 1 detail: planner, programs and runner
+
+Status: approved (all six), being built. Three of its decisions amend decision 2.
+
+What the code shows (`reducer-v2`):
+- **The graph builders are generic over programs.** `execution_plan_for` picks one of five shapes
+  (gather, hash, rows, Parquet parts, range sort). Each places tasks on slots and wires edges;
+  every program is bytes made elsewhere. Scans' programs all come from one call,
+  `encode_node_fragment_program` in `dispatch_prepared`.
+- **Reducer choice is per job but falls back.** `hash_reducer_for` gives a job that asks for
+  v2 the engine's reducer when v2 cannot run it. Since native frames stage 1, v2 reducers on the
+  old host cannot run anyway: its scans send PWCL.
+- **The host is already derivable.** TypeScript's `planHashReducer` reads the reducer from the
+  tasks' opcodes; nothing stores it separately.
+- **No native runner drives the stream pool.** `run_hash_aggregate`, the runtime tests'
+  `run_graph` and `query_bench` drive `GraphHost` through `open_wcol_plan`, so none can run
+  `Driver::ReducerV2` or the new drivers. Only `examples/bench.rs` drives a
+  `StreamPoolSession`, one reducer at a time.
+
+Decisions:
+1. **No new graph builder** (amends decision 2's "its own graph builder"). Both hosts use the
+   same five builders, slots, edges and transports; the host decides each task's program:
+
+   | Task | Old host | v2 host |
+   | --- | --- | --- |
+   | scan | `encode_node_fragment_program` | the fork's `scan_program` (`ScanOutput`) |
+   | hash reducer | `OP_HASH_REDUCER` | `OP_HASH_REDUCER_V2` (as today) |
+   | aggregate root, hash shard export | `encode_finalize_program`, `encode_shard_export_program` | `OP_FINALISE_V2` |
+   | row coordinator, range worker | coordinator program | the same: it is the row tail |
+
+2. **`enum Host { Engine, V2 }`, chosen once in `dispatch_prepared` from the job's `"host"`
+   hint, before any program is encoded** (amends decision 2's automatic choice). The default
+   stays `Engine` until cut-over. A job that asks for `V2` and that v2 cannot run fails
+   planning with a typed error that says what v2 lacks; it never runs on the old host instead.
+   An automatic choice would send real jobs to a host that is unfinished until stage 5, and
+   would be a fallback. At cut-over there is one host and the choice goes.
+   - `"host"` replaces the `"reducer"` hint. A body that still names `"reducer"` fails planning
+     rather than being ignored, so no job silently changes reducer.
+   - `HashReducer`, `hash_reducer_for` and `config.hash_aggregate.reducer` go: the old host
+     always runs the engine's reducer.
+3. **The host is not stored** (amends decision 2's "recorded in the job record"). It is a fact
+   of the tasks' opcodes, read the way `planHashReducer` reads the reducer: one source of truth.
+   TypeScript learns the new opcodes in stage 5.
+4. **The finaliser's program,** `OP_FINALISE_V2`: the producer count, the schema inputs
+   (catalog, group by, aggregates: the same encoding as `HashReducerProgram`'s), and the
+   coordinator steps that make the row tail (sort, limit, project, Parquet). Its table is sized
+   at open from the 8 MiB input cap (stage 4), not planned.
+5. **One native runner for both hosts:** `run_native(exec, sources)` in `wcol-plan`, beside
+   `hash_group.rs`. It drives every task through `StreamPoolSession`, the entry Workers use,
+   tier by tier in edge order. Edges are buffered in memory by (task, partition), claims are
+   answered from each task's `own_units`, and spill is served from memory. The stream pool hosts
+   both hosts' drivers, so every equivalence test compares the v2 host with the old one through
+   the same runner.
+   - `run_hash_aggregate`, the runtime tests' `run_graph` and `query_bench`'s loop then
+     duplicate it. They move onto it at cut-over, when their `GraphHost` paths go, not now.
+6. **Order with the fork.** Stage 1 builds the host choice, the finaliser program, the
+   builders' program choice and the runner. The v2 scan program comes from the fork's step 1
+   (`scan_program`, on its branch). Until that is merged onto `reducer-v2` (your call),
+   `Host::V2` fails planning with "the v2 scan task is not built yet", a typed error that the
+   merge removes.
+
+Built so far:
+
+The host choice (signed off 2026-12-06):
+- **The host choice.** `plan/host.rs` (new, `wcol-plan`): `Host`, `V2Refusal` and
+  `host_from_hints`. The planner config holds `host`, set from the hint by
+  `apply_planner_hints`. On the v2 host every hash scan combines (`hash_scan_combines`).
+- **No fallback.** `hash_reducer_for` is gone. `hash_reducer(host, settings, scans_send_partials)`
+  gives the engine's host its reducer as planned, and the v2 host reducer v2 or a
+  `V2Refusal` (`Reducer(Unsupported)`, `ScansSendRows`). `hash_reducer_program` encodes each
+  partition's program by host.
+- **The refusal of decision 6.** `dispatch_prepared` refuses a v2 job with
+  `V2Refusal::ScanTaskNotBuilt` where scan programs would be encoded; the late-rows pass goes
+  through it too. A metadata aggregate, which runs no task, still answers.
+- **One reducer wire.** `HashReducer` and `HashReducerSpec` are gone from the engine: its
+  encoder takes a `HashReducerProgram`, and `encode_hash_reducer_body` writes the body both
+  reducers share. `wcol_engine_v2::reducer_v2::encode_program` puts it under
+  `OP_HASH_REDUCER_V2`, with `plan_header`.
+- **Harness:** `CLICKBENCH_REDUCER` is renamed `CLICKBENCH_HOST`, and sends `host`.
+
+Tests:
+- The `"host"` hint: `engine`, `v2`, absent, invalid, and `"reducer"` refused.
+- `V2` on a job v2 cannot run is a typed planning error, never an engine plan.
+- The finaliser program round-trips, and a truncated or wrong-opcode one is refused.
+- Every shape on both hosts: the same slots, edges and transports, with the programs in the
+  table above.
+- The runner on the old host equals `run_hash_aggregate` and `run_graph` on the runtime
+  fixtures: gather, hash (with spill), rows, Parquet parts and range sort. v2 reducers fed v2
+  frames through it equal the engine adapter's merge.
+
+## Stage 2 detail: the combiner
+
+- **`combine.rs`** (new, v2 crate): `Combiner::new(CombinerConfig)` allocates everything; `add`
+  and the flush never allocate. The config holds the schema, the table's groups, key bytes and
+  sketch bytes, the partition count, and `Route`.
+  - `add(batch)` upserts one-row partials and returns how many it took. Fewer than all means
+    the table is full: the caller flushes, then adds the rest. `pass(rows)` counts rows that
+    passed the filter; the first frame of each flush carries them.
+  - `flush()` puts each group's partition in a counting sort, then `next_frame()` writes one
+    frame at a time: `(partition, bytes)`, partitions in order. After the last frame the table
+    is empty again.
+- **`Route`**: `Key` hashes the whole canonical key; `Group` hashes only a pair's group segment,
+  for COUNT(DISTINCT) partitioned by group. The partition is a multiply-shift of a hash that is
+  independent of the table's own index hash, so a reducer's groups do not crowd its table's
+  slots.
+- **One staging step for frames.** The reducer's output in `spill.rs` copies a group's key, row
+  and sketches into the frame being filled, after a `frame::fits` check. That becomes
+  `frame::stage`, over borrowed buffers, used by the reducer's output and by the combiner. The
+  engine's `frames_of` stays as it is: it is a test oracle and goes at cut-over.
+- **`sketch::of_value`**: a one-row sketch from a value, the engine's way. The register is the top
+  14 bits of xxh3 of the value's little-endian bytes, and the rank is 1 plus the leading zeros
+  of the rest. It is a one-entry sparse sketch. Adding `xxhash-rust` (xxh3 only) is v2's first
+  dependency.
+- **One-row states** (`rows-input.md`, option A) are built by the scan task, not by the
+  combiner. The combiner takes a `Batch`, as the table does.
+
+## Stage 2 additions for the scan task
+
+Asked for by the fork's scan-task design (`wcol-phase6/docs/scan-task.md`), signed off 2026-12-06:
+- **`Combiner::next_partition()`**: the partition of the frame `next_frame` would write,
+  without writing it, so the task asks for a frame only when that port has room and the frame
+  goes from the combiner's buffer straight into the slot. The last frame now ends the flush (the
+  table is empty and `add` works at once), so `next_partition()` is `Some` exactly while frames
+  remain. A frame is at most `stream::MAX_FRAME` bytes, the bound for a port slot.
+- **`wcol_engine_v2::reducer_v2::schema(group_by, aggregates, catalog)`**: public, the one schema function
+  of decision 3. The reducer's `config` calls it.
+- **`wcol_engine_v2::reducer_v2::combiner_config(schema, budget, partitions, route)`**: the most groups
+  whose whole combiner (`Combiner::bytes_for`) fits `budget`, planned per group as the reducer's
+  table is (one `table_size`). A budget below one group is `Unsupported::Budget(bytes)`. The scan
+  program carries the one budget.
+- Opcodes: `OP_SCAN_V2 = 19` (the fork), `OP_FINALISE_V2 = 20` (stage 1).
+
+## Stage 2 results
+
+- **Code.**
+  - `combine.rs`: 270 lines, with 330 of tests.
+  - `frame::stage`: the one staging step, now used by the reducer's output in `spill.rs` too.
+  - `sketch::of_value`.
+  - `Invalid::Partitions`.
+  - `xxhash-rust` (xxh3 only) as v2's first dependency.
+- **Tests.** v2's 90 unit tests and 27 sims pass. New tests:
+  - frames merge to the rows whatever the flush points, from a table of one group to one of
+    every group;
+  - each group goes to one partition, the same one from every combiner, and partitions are
+    even;
+  - a flush sends partitions in order, in full frames;
+  - passed rows go on each flush's first frame;
+  - pairs route by their group or by the whole pair;
+  - no `add` during a flush, and an empty table sends nothing;
+  - bad configs are rejected;
+  - a one-value sketch equals the engine's `insert_i64`, and so does their merge, dense;
+  - the rank of a hash with nothing past its register;
+  - (sim) `new` allocates exactly `bytes_for`, and adding and flushing allocate nothing.
+- **Breaks.** All 16 are caught:
+  - routing a pair by the whole key;
+  - `passed_rows` on every frame, or never reset;
+  - the counting sort not advancing;
+  - frames mixing partitions;
+  - the table not cleared;
+  - `add` allowed during a flush;
+  - the partitions or key-bytes check gone;
+  - `bytes_for` missing the partition counts;
+  - the frame's sketches not cleared;
+  - `stage` checking `n` rows, or ignoring the frame's sketches;
+  - the sketch's rank edge, byte order or register bits.
+- **Speed.** One-row partials built ahead, then `add` and every flush timed: 500k rows, 8
+  partitions, a table of about 4 MiB (the engine combiner's budget). Native, best of 5, AC
+  power.
+
+  | Shape | Time | Rows/s | Sent |
+  | --- | ---: | ---: | ---: |
+  | 2 int keys, near-unique (Q32-like) | 23.6 ms | 21 M | 37.8 MB, 606 frames |
+  | 2 int keys, 1k groups | 8.3 ms | 60 M | 0.1 MB |
+  | a URL key, 100k groups | 19.7 ms | 25 M | 21.3 MB |
+  | a URL key, 1k groups | 5.6 ms | 89 M | 0.1 MB |
+
+  Not a same-run comparison with the engine. For scale: the engine combiner's Q32 scan spent
+  about 310 ms of 383 building and encoding PWCL (`rows-input.md`). The near-unique shape sends
+  about 4× PWCL's bytes, fixed width, which is what LZ4 on edges between DOs (stage 5) is for.
+  Building the one-row partials (`put_key`, `agg::write`, `of_value` per row) is the scan task's
+  cost, measured in stage 3.

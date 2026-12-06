@@ -415,12 +415,20 @@ pub extern "C" fn wcs_spill_boundary_ptr() -> *const u8 {
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct FfiSymbol(*const ());
+
+impl FfiSymbol {
+    /// For crates that keep their own exports alive (`wcol_engine_v2::ffi`).
+    pub const fn of(symbol: *const ()) -> Self {
+        Self(symbol)
+    }
+}
 unsafe impl Sync for FfiSymbol {}
 unsafe impl Send for FfiSymbol {}
 
-/// Node and coordinator cdylib exports. Stream pool plus diagnostics.
+/// Node and coordinator cdylib exports: diagnostics. The stream pool's are
+/// `wcol_engine_v2::ffi::STREAM_POOL_FFI`.
 /// Length of [`NODE_EXPORTED_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const NODE_EXPORTED_FFI_LEN: usize = 48;
+pub const NODE_EXPORTED_FFI_LEN: usize = 16;
 
 pub static NODE_EXPORTED_FFI: [FfiSymbol; NODE_EXPORTED_FFI_LEN] = [
     FfiSymbol(wcs_alloc as *const ()),
@@ -439,38 +447,6 @@ pub static NODE_EXPORTED_FFI: [FfiSymbol; NODE_EXPORTED_FFI_LEN] = [
     FfiSymbol(wcs_mem_growth_ptr as *const ()),
     FfiSymbol(wcs_spill_boundary_len as *const ()),
     FfiSymbol(wcs_spill_boundary_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_is_resident as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_command as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_response_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_response_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_open_echo as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_open_graph as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_close as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_step as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_in_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_in_free as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_in_commit as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_in_end as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_in_absent as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_out_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_out_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_out_release as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_out_done as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_read_at_ticket as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_read_at_source as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_read_at_offset as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_read_at_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_complete_read_at as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_take_read_at as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_error_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_error_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_op as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_append_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_append_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_run_upload_len as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_run_upload_ptr as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_read_slot as *const ()),
-    FfiSymbol(crate::exec::runtime::stream_pool_ffi::wcs_sp_spill_complete as *const ()),
 ];
 
 /// Coordinator-only K-means kernel operations. Resident compute remains in the node bundle.

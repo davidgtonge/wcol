@@ -23,7 +23,8 @@ mod host;
 use std::time::Instant;
 
 use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::pwcl::{self, AggSpec, Schema};
+use wcol_reducer_v2::frame::{self, Label};
+use wcol_reducer_v2::schema::{self, AggSpec, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_reducer_v2::table::Batch;
 use wcol_reducer_v2::Reducer;
@@ -88,9 +89,8 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
 
 /// One input stream of Partial frames, encoded by v2, then End.
 fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
-    let layout = schema.key_layout().expect("a group schema");
+    let mut key = vec![0; schema.max_key_bytes()];
     let rw = schema.row_words();
-    let mut cells = vec![0; pwcl::cell_columns(schema) * pwcl::max_frame_rows(schema)];
     let mut frame = vec![0; MAX_FRAME];
     let mut out = Vec::new();
     let (mut offsets, mut keys, mut rows) = (vec![0u32], Vec::new(), Vec::new());
@@ -99,15 +99,14 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
         keys.clear();
         rows.clear();
         for _ in 0..shape.groups_per_frame {
-            // No NULLs: the integer, then the float. The mask is zero as written.
+            // No NULLs: the integer, then the float.
             let k = rng.below(shape.distinct);
-            let start = keys.len();
-            keys.resize(start + layout.fixed(), 0);
-            layout.put_numeric(&mut keys[start..], 0, k as u64);
-            if shape.float_key {
-                let float = ((k % 97) as f64 * 0.5).to_bits();
-                layout.put_numeric(&mut keys[start..], 1, float);
-            }
+            let float = Part::Float((k % 97) as f64 * 0.5);
+            let parts = [Part::Int(k as i64), float];
+            let parts = &parts[..1 + usize::from(shape.float_key)];
+            let len =
+                schema::put_key(schema, parts, &mut key).expect("parts of the schema's types");
+            keys.extend_from_slice(&key[..len]);
             offsets.push(keys.len() as u32);
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let mut row = vec![0; rw];
@@ -124,9 +123,9 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
                 rows: &rows[first * rw..end * rw],
                 sketches: &[],
             };
-            let n = pwcl::frame_rows(schema, batch(shape.groups_per_frame));
-            let label = pwcl::Label::NONE;
-            let len = pwcl::encode(&mut frame, &mut cells, schema, label, 1, batch(first + n));
+            // Keys are fixed width, so every frame but the last holds `max_rows`.
+            let n = frame::max_rows(schema).min(shape.groups_per_frame - first);
+            let len = frame::encode(&mut frame, schema, Label::NONE, 1, batch(first + n));
             out.extend_from_slice(&frame[..len]);
             first += n;
         }
@@ -233,7 +232,7 @@ fn measure_shapes(scale: usize, only: &str) {
 /// `bytes_for`.
 fn clickbench_schemas() {
     let distinct = AggSpec {
-        kind: pwcl::COUNT_DISTINCT,
+        kind: schema::COUNT_DISTINCT,
         column: 0,
         agg: Agg::Count,
     };
@@ -256,7 +255,7 @@ fn clickbench_schemas() {
         },
     ];
     let approx = |column| AggSpec {
-        kind: pwcl::APPROX_DISTINCT,
+        kind: schema::APPROX_DISTINCT,
         column,
         agg: Agg::Sketch,
     };

@@ -454,8 +454,8 @@ fn create_model_plans_its_select_as_a_row_graph() {
 
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
-    use wcol::exec::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     use wcol::ops::iterative::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
+    use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {

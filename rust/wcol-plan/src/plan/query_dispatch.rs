@@ -263,6 +263,11 @@ pub(crate) fn dispatch_prepared(
     if config.parquet_scanner == ParquetScanner::V2 {
         size_scans(&mut fragments, &catalog, config, batch_rows)?;
     }
+    // The v2 scan task's program arrives with the scanner fork's merge (`v2-host.md`, stage 1
+    // decision 6); until then a v2 job fails here, before any program is encoded.
+    if config.host == crate::plan::host::Host::V2 {
+        return Err(crate::plan::host::V2Refusal::ScanTaskNotBuilt.to_string());
+    }
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {

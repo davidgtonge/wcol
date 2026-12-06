@@ -23,7 +23,7 @@ use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
-use crate::schema::{is_canonical_key, Schema};
+use crate::schema::{are_integer_keys, is_canonical_key, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
@@ -232,23 +232,44 @@ pub fn encode(out: &mut [u8], schema: &Schema, label: Label, passed: u64, batch:
 /// Check `payload` whole as a frame of `schema`, and say where its parts lie.
 pub fn open(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     let header = read_header(payload, schema)?;
-    let offsets = |i: usize| le_u32(payload, header.offsets + 4 * i) as usize;
+    check_keys(payload, schema, &header)?;
+    check_rows(payload, schema, &header)?;
+    Ok(header)
+}
+
+/// Every key's offsets, from 0 to the keys' length and in order, and every key canonical and
+/// at most the longest. Integer keys with no NULL part, at offsets a key's width apart, are
+/// canonical as a whole; any other frame is checked key by key, which finds its fault.
+fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), DecodeError> {
     let keys = header.keys(payload);
-    if offsets(0) != 0 || offsets(header.rows) != keys.len() {
+    let mut offsets = payload[header.offsets..header.keys.0]
+        .chunks_exact(4)
+        .map(|b| le_u32(b, 0) as usize);
+    let last = le_u32(payload, header.keys.0 - 4) as usize;
+    if offsets.next() != Some(0) || last != keys.len() {
         return Err(DecodeError::Offsets);
     }
-    for i in 0..header.rows {
-        let (start, end) = (offsets(i), offsets(i + 1));
+    let w = schema.key_fixed();
+    let regular = offsets
+        .clone()
+        .enumerate()
+        .all(|(i, end)| end == (i + 1) * w);
+    if regular && are_integer_keys(schema, keys) {
+        return Ok(());
+    }
+    let longest = schema.max_key_bytes();
+    let mut start = 0;
+    for end in offsets {
         if end < start || end > keys.len() {
             return Err(DecodeError::Offsets);
         }
         let key = &keys[start..end];
-        if key.len() > schema.max_key_bytes() || !is_canonical_key(schema, key) {
+        if key.len() > longest || !is_canonical_key(schema, key) {
             return Err(DecodeError::Key);
         }
+        start = end;
     }
-    check_rows(payload, schema, &header)?;
-    Ok(header)
+    Ok(())
 }
 
 /// The header's fields, checked against the schema and the payload's length.

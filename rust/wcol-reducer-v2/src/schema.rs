@@ -372,6 +372,21 @@ pub(crate) fn is_canonical_key(schema: &Schema, key: &[u8]) -> bool {
     at == key.len()
 }
 
+/// Whether `keys` are back-to-back keys of `schema`, each [`Schema::key_fixed`] long, with no
+/// NULL part, for a schema of integer parts only: such keys are canonical whatever their values,
+/// so most frames' keys are checked without visiting their parts.
+pub(crate) fn are_integer_keys(schema: &Schema, keys: &[u8]) -> bool {
+    let w = schema.key_fixed();
+    if schema.string_keys | schema.float_keys != 0 || w == 0 || !keys.len().is_multiple_of(w) {
+        return false;
+    }
+    let [(group, _), (_, value)] = schema.segments();
+    // A pair's value has a mask of its own, after its group's key.
+    let value_at = (!value.is_empty()).then_some(group.fixed());
+    keys.chunks_exact(w)
+        .all(|k| key::mask(k) == 0 && value_at.is_none_or(|at| key::mask(&k[at..]) == 0))
+}
+
 /// The parts of `key`, a row's key of `schema` that a frame's check accepted, in order: what
 /// [`put_key`] wrote, floats canonical.
 pub fn read_key<'k>(schema: &'k Schema, key: &'k [u8]) -> impl Iterator<Item = Part<'k>> + 'k {

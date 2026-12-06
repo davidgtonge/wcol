@@ -484,3 +484,61 @@ fn no_byte_changed_anywhere_makes_open_panic() {
         }
     }
 }
+
+/// Row `v`'s key parts, its NULL-able part NULL when asked.
+type KeyParts<'a> = &'a dyn Fn(i64, bool) -> Vec<Part<'static>>;
+
+#[test]
+fn fixed_width_keys_are_accepted_only_when_each_is_canonical() {
+    // Grouped, pairs, pairs of an ungrouped COUNT(DISTINCT), and a float: frames of keys
+    // without strings, with and without a NULL part. Flipping any offset or key byte, `open`
+    // accepts only what a check of each key at the frame's offsets accepts.
+    let distinct = spec(COUNT_DISTINCT, Agg::Count);
+    let ints = |a: i64, b: Option<i64>| [Part::Int(a), b.map_or(Part::Null, Part::Int)];
+    let cases: [(Schema, KeyParts); 4] = [
+        (
+            Schema::new(2, 0, 0, vec![spec(0, Agg::Count)]).unwrap(),
+            &|v, null| ints(v * 1000 + 7, (!null).then_some(-v)).to_vec(),
+        ),
+        (Schema::new(2, 0, 0, vec![distinct]).unwrap(), &|v, null| {
+            ints(v, (!null).then_some(v << 40)).to_vec()
+        }),
+        (Schema::new(1, 0, 0, vec![distinct]).unwrap(), &|v, null| {
+            ints(0, (!null).then_some(v))[1..].to_vec()
+        }),
+        (
+            Schema::new(1, 1, 0, vec![spec(0, Agg::Count)]).unwrap(),
+            &|v, null| {
+                vec![if null {
+                    Part::Null
+                } else {
+                    Part::Float(v as f64 / 2.0)
+                }]
+            },
+        ),
+    ];
+    for (s, parts) in &cases {
+        for null_row in [None, Some(2)] {
+            let mut g = Groups::new(s.row_words());
+            let mut key = vec![0; s.max_key_bytes()];
+            for v in 0..4 {
+                let len = put_key(s, &parts(v, null_row == Some(v)), &mut key).unwrap();
+                g.push(&key[..len], &[1]);
+            }
+            let payload = encoded(s, g.all());
+            let header = open(&payload, s).unwrap();
+            for at in header.offsets..header.keys.1 {
+                for flip in [1u8, 0x80, 0xff] {
+                    let bad = edited(&payload, |p| p[at] ^= flip);
+                    let Ok(h) = open(&bad, s) else { continue };
+                    let offset = |i: usize| le_u32(&bad, h.offsets + 4 * i) as usize;
+                    for i in 0..h.rows {
+                        let k = &h.keys(&bad)[offset(i)..offset(i + 1)];
+                        let ok = k.len() == s.key_fixed() && is_canonical_key(s, k);
+                        assert!(ok, "byte {at} ^ {flip:#x}: row {i}'s key {k:?}");
+                    }
+                }
+            }
+        }
+    }
+}

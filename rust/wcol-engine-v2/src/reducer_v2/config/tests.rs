@@ -427,3 +427,32 @@ fn a_reducer_and_a_scan_derive_the_same_schema() {
         format!("{s:?}")
     );
 }
+
+#[test]
+fn folded_aggregates_give_the_schema_of_a_reducers_output() {
+    let cases = [
+        (vec![REGION], vec![agg(Kind::CountDistinct, Some(USER))]),
+        (
+            vec![REGION, URL],
+            vec![
+                agg(Kind::CountStar, None),
+                agg(Kind::CountDistinct, Some(URL)),
+                agg(Kind::Sum, Some(PRICE)),
+            ],
+        ),
+        (vec![], vec![agg(Kind::CountDistinct, Some(URL))]),
+        (
+            vec![URL],
+            vec![agg(Kind::Max, Some(PRICE)), agg(Kind::Count, Some(USER))],
+        ),
+    ];
+    for (group_by, aggregates) in cases {
+        let pairs = schema(&group_by, &aggregates, &catalog()).unwrap();
+        let output = schema(&group_by, &folded(&aggregates), &catalog()).unwrap();
+        assert_eq!(
+            format!("{output:?}"),
+            format!("{:?}", pairs.output()),
+            "{group_by:?} {aggregates:?}"
+        );
+    }
+}

@@ -7,6 +7,7 @@
 #![deny(unused, dead_code)]
 
 pub mod ffi;
+pub mod finalise;
 pub mod port_budget;
 pub mod reducer_v2;
 pub mod scan_task;

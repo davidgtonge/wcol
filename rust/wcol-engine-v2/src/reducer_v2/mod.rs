@@ -7,7 +7,7 @@ mod config;
 pub mod frames;
 mod spill;
 
-pub use config::{combiner_config, config, schema, Unsupported};
+pub use config::{combiner_config, config, folded, schema, Unsupported};
 pub(crate) use spill::{Next, Spill};
 
 use wcol_reducer_v2::{Event, Op, Reducer};

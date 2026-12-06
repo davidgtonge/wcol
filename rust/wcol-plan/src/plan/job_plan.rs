@@ -421,6 +421,12 @@ fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> Result<(), St
 }
 
 fn cap_fragment_fetch(program: &[u8], want: u64) -> Result<Vec<u8>, String> {
+    use wcol_engine_v2::finalise::{decode_finalise_program, encode_finalise_program};
+    if program.get(5) == Some(&crate::program::stream_program::OP_FINALISE_V2) {
+        let mut finaliser = decode_finalise_program(program).map_err(|err| err.to_string())?;
+        cap_steps(&mut finaliser.steps, want);
+        return Ok(encode_finalise_program(&finaliser));
+    }
     if program.first() != Some(&PLAN_V2) || program.len() < 14 {
         return Err("json root is not a coordinator fragment".into());
     }
@@ -432,8 +438,18 @@ fn cap_fragment_fetch(program: &[u8], want: u64) -> Result<Vec<u8>, String> {
     }
     let mut steps = decode_coordinator_steps(&program[14..])
         .map_err(|err| format!("json root steps: {err:?}"))?;
+    cap_steps(&mut steps, want);
+    match opcode {
+        OP_FINALIZE_FRAGMENT => Ok(encode_finalize_program(count, &steps)),
+        OP_COORDINATOR_FRAGMENT => Ok(encode_coordinator_program(count, &steps)),
+        _ => Err("json root is not a finalizer".into()),
+    }
+}
+
+/// Fetch at most `want` rows: the steps' limit, or a new one.
+fn cap_steps(steps: &mut Vec<CoordinatorStep>, want: u64) {
     let mut found = false;
-    for step in &mut steps {
+    for step in steps.iter_mut() {
         if let CoordinatorStep::Limit { fetch, .. } = step {
             found = true;
             *fetch = Some(fetch.unwrap_or(want).min(want));
@@ -444,11 +460,6 @@ fn cap_fragment_fetch(program: &[u8], want: u64) -> Result<Vec<u8>, String> {
             skip: 0,
             fetch: Some(want),
         });
-    }
-    match opcode {
-        OP_FINALIZE_FRAGMENT => Ok(encode_finalize_program(count, &steps)),
-        OP_COORDINATOR_FRAGMENT => Ok(encode_coordinator_program(count, &steps)),
-        _ => Err("json root is not a finalizer".into()),
     }
 }
 
@@ -790,5 +801,46 @@ mod tests {
         assert_eq!(scanner(r#"{"scanner":"v2"}"#), Ok(ParquetScanner::V2));
         assert!(scanner(r#"{"scanner":"V2"}"#).is_err());
         assert!(scanner(r#"{"scanner":null}"#).is_err());
+    }
+
+    #[test]
+    fn a_json_root_caps_a_v2_finalisers_fetch() {
+        use wcol_engine_v2::finalise::{
+            decode_finalise_program, encode_finalise_program, FinaliseProgram,
+        };
+        let finaliser = |steps| FinaliseProgram {
+            producer_count: 2,
+            catalog: Vec::new(),
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            steps,
+        };
+        let capped = |steps| {
+            let program = cap_fragment_fetch(&encode_finalise_program(&finaliser(steps)), 11);
+            decode_finalise_program(&program.unwrap()).unwrap()
+        };
+        let limited = capped(vec![CoordinatorStep::Limit {
+            skip: 3,
+            fetch: Some(100),
+        }]);
+        assert_eq!(limited.producer_count, 2);
+        assert_eq!(
+            limited.steps,
+            vec![CoordinatorStep::Limit {
+                skip: 3,
+                fetch: Some(11)
+            }]
+        );
+        let unlimited = capped(vec![CoordinatorStep::Project(vec![1, 0])]);
+        assert_eq!(
+            unlimited.steps,
+            vec![
+                CoordinatorStep::Project(vec![1, 0]),
+                CoordinatorStep::Limit {
+                    skip: 0,
+                    fetch: Some(11)
+                }
+            ]
+        );
     }
 }

@@ -307,18 +307,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         spill,
     } = program;
     push_u32(out, *producer_count);
-    encode_catalog(out, catalog);
-    push_u32(out, group_by.len() as u32);
-    for column in group_by {
-        push_u32(out, *column);
-    }
-    let mut encoded_aggs = Vec::new();
-    push_u32(&mut encoded_aggs, aggregates.len() as u32);
-    for agg in aggregates {
-        encode_agg(agg, &mut encoded_aggs);
-    }
-    push_u32(out, encoded_aggs.len() as u32);
-    out.extend_from_slice(&encoded_aggs);
+    encode_schema_inputs(out, catalog, group_by, aggregates);
     push_u64(out, *skip);
     match fetch {
         Some(fetch) => {
@@ -337,6 +326,44 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         }
         None => out.push(0),
     }
+}
+
+/// What a partials' schema is derived from: the catalog, the group by and the aggregates. Hash
+/// reducer programs and the v2 host's programs carry them the same way.
+pub fn encode_schema_inputs(
+    out: &mut Vec<u8>,
+    catalog: &[CatalogColumn],
+    group_by: &[u32],
+    aggregates: &[AggExpr],
+) {
+    encode_catalog(out, catalog);
+    push_u32(out, group_by.len() as u32);
+    for column in group_by {
+        push_u32(out, *column);
+    }
+    let mut encoded_aggs = Vec::new();
+    push_u32(&mut encoded_aggs, aggregates.len() as u32);
+    for agg in aggregates {
+        encode_agg(agg, &mut encoded_aggs);
+    }
+    push_u32(out, encoded_aggs.len() as u32);
+    out.extend_from_slice(&encoded_aggs);
+}
+
+/// The schema inputs [`encode_schema_inputs`] wrote.
+pub fn decode_schema_inputs(
+    cur: &mut PlanCursor<'_>,
+) -> WcolResult<(Vec<CatalogColumn>, Vec<u32>, Vec<AggExpr>)> {
+    let catalog = cur.catalog()?;
+    let group_by = cur.list(PlanCursor::u32)?;
+    let agg_bytes = cur.u32()? as usize;
+    let mut agg_cur = cur.bytes(agg_bytes)?;
+    let aggregates = read_list(&mut agg_cur, decode_agg)
+        .map_err(|err| WcolError::msg(format!("aggregate: {err:?}")))?;
+    if !agg_cur.is_empty() {
+        return Err(WcolError::from("trailing bytes in aggregates"));
+    }
+    Ok((catalog, group_by, aggregates))
 }
 
 /// A hash reducer's settings, as [`encode_hash_reducer_body`] writes them.
@@ -360,15 +387,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
     if producer_count == 0 {
         return Err(WcolError::from("hash reducer has no scan producers"));
     }
-    let catalog = cur.catalog()?;
-    let group_by = cur.list(PlanCursor::u32)?;
-    let agg_bytes = cur.u32()? as usize;
-    let mut agg_cur = cur.bytes(agg_bytes)?;
-    let aggregates = read_list(&mut agg_cur, decode_agg)
-        .map_err(|err| WcolError::msg(format!("hash reducer aggregate: {err:?}")))?;
-    if !agg_cur.is_empty() {
-        return Err(WcolError::from("trailing bytes in hash reducer aggregates"));
-    }
+    let (catalog, group_by, aggregates) = decode_schema_inputs(cur)?;
     let skip = cur.u64()?;
     let fetch = match cur.u8()? {
         0 => None,

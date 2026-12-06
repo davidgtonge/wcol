@@ -374,3 +374,165 @@ fn the_graph_reads_a_scan_programs_catalog() {
     };
     assert_eq!(catalog_of(&encode_scan_program(&program)), Ok(catalog));
 }
+
+/// `sql` on `flat.parquet` with two nodes and `reducers`, dispatched on the engine's host, then
+/// built on each host. The v2 scan task's program does not exist yet, so both keep the
+/// engine's scans; only the other tasks' programs may differ.
+fn on_both_hosts(
+    sql: &str,
+    reducers: u32,
+    finalize: Option<Vec<crate::program::CoordinatorStep>>,
+) -> [ExecutionPlan; 2] {
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(reducers);
+    let (dispatch, plan) = plan_query_dispatch(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    [Host::Engine, Host::V2].map(|host| {
+        let config = PhysicalPlannerConfig {
+            host,
+            ..config.clone()
+        };
+        execution_plan_for(&dispatch, &plan, &config, finalize.clone()).unwrap()
+    })
+}
+
+/// The graph without its programs, and each task's opcode.
+fn shape(exec: &ExecutionPlan) -> (String, Vec<u8>) {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("expected a graph");
+    };
+    let ops = tasks.iter().map(|task| task.program[5]).collect();
+    let mut bare = exec.clone();
+    let ExecutionPlan::Graph { tasks, .. } = &mut bare else {
+        unreachable!()
+    };
+    tasks.iter_mut().for_each(|task| task.program.clear());
+    (format!("{bare:?}"), ops)
+}
+
+fn root_program(exec: &ExecutionPlan) -> &[u8] {
+    let ExecutionPlan::Graph {
+        tasks,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        panic!("expected a graph");
+    };
+    &tasks[*root_task_id as usize].program
+}
+
+/// Both hosts build the same tasks, slots and edges; the v2 host swaps each program in `swaps`
+/// (engine opcode, v2 opcode) and keeps the rest.
+fn assert_same_graph(engine: &ExecutionPlan, v2: &ExecutionPlan, swaps: &[(u8, u8)]) {
+    let ((engine_graph, engine_ops), (v2_graph, v2_ops)) = (shape(engine), shape(v2));
+    assert_eq!(v2_graph, engine_graph);
+    let swapped: Vec<u8> = engine_ops
+        .iter()
+        .map(|op| {
+            swaps
+                .iter()
+                .find(|(from, _)| from == op)
+                .map_or(*op, |(_, to)| *to)
+        })
+        .collect();
+    assert_eq!(v2_ops, swapped);
+}
+
+#[test]
+fn a_v2_gather_finaliser_reads_the_scans_partials() {
+    use crate::program::stream_program::{OP_FINALISE_V2, OP_FINALIZE_FRAGMENT};
+    use crate::program::types::AggKind;
+    let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
+    let [engine, v2] = on_both_hosts(sql, 1, None);
+    assert_same_graph(&engine, &v2, &[(OP_FINALIZE_FRAGMENT, OP_FINALISE_V2)]);
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&v2)).unwrap();
+    let engine_root = root_program(&engine);
+    assert_eq!(
+        Some(finaliser.producer_count),
+        program_producer_count(engine_root)
+    );
+    assert_eq!(finaliser.steps, decode_finalize_steps(engine_root).unwrap());
+    assert_eq!(finaliser.group_by, vec![0]);
+    // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
+    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    assert_eq!(kinds, vec![AggKind::CountDistinct]);
+}
+
+#[test]
+fn a_v2_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
+    use crate::program::stream_program::{
+        OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_HASH_REDUCER_V2,
+    };
+    use crate::program::types::AggKind;
+    let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
+    let [engine, v2] = on_both_hosts(sql, 2, None);
+    assert_same_graph(
+        &engine,
+        &v2,
+        &[
+            (OP_HASH_REDUCER, OP_HASH_REDUCER_V2),
+            (OP_FINALIZE_FRAGMENT, OP_FINALISE_V2),
+        ],
+    );
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&v2)).unwrap();
+    assert_eq!(finaliser.producer_count, 2);
+    assert_eq!(
+        finaliser.steps,
+        decode_finalize_steps(root_program(&engine)).unwrap()
+    );
+    // The reducers fold COUNT(DISTINCT)'s pairs: their output counts each group's values.
+    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    assert_eq!(kinds, vec![AggKind::Count]);
+}
+
+#[test]
+fn a_v2_hash_shard_export_is_a_finaliser_of_one_reducer() {
+    use crate::program::stream_program::{
+        OP_FINALISE_V2, OP_HASH_REDUCER, OP_HASH_REDUCER_V2, OP_SHARD_EXPORT,
+    };
+    use crate::program::CoordinatorStep;
+    let parquet = vec![CoordinatorStep::Parquet {
+        target_row_group_rows: 4096,
+        columns: Vec::new(),
+    }];
+    // Its scans combine on the engine's host too, so it builds there from the same scans.
+    let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
+    let [engine, v2] = on_both_hosts(sql, 2, Some(parquet.clone()));
+    assert_same_graph(
+        &engine,
+        &v2,
+        &[
+            (OP_HASH_REDUCER, OP_HASH_REDUCER_V2),
+            (OP_SHARD_EXPORT, OP_FINALISE_V2),
+        ],
+    );
+    let ExecutionPlan::Graph { tasks, .. } = &v2 else {
+        unreachable!()
+    };
+    let exports: Vec<_> = tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_FINALISE_V2)
+        .map(|task| wcol_engine_v2::finalise::decode_finalise_program(&task.program).unwrap())
+        .collect();
+    assert_eq!(exports.len(), 2);
+    for export in exports {
+        assert_eq!(export.producer_count, 1);
+        assert_eq!(export.steps, parquet);
+    }
+}
+
+#[test]
+fn a_finaliser_v2_cannot_read_is_refused() {
+    let err = v2_finaliser_program(
+        1,
+        crate::plan::catalog_from_footer(&flat_footer()),
+        vec![9],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        V2Refusal::Finaliser(wcol_engine_v2::reducer_v2::Unsupported::NoSuchColumn(9))
+    );
+}

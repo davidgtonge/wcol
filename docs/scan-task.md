@@ -188,6 +188,12 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
 - **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
   program shares. `the_graph_reads_a_scan_programs_catalog` pins it.
 
+## Merged with reducer-v2 again (`fe4238e`), 2026-12-06
+
+- **The v2 finaliser's program** (`OP_FINALISE_V2`, 20) is in `wcol-engine-v2`'s `finalise.rs`.
+- **A v2 job's graph** now has v2 reducers and a v2 finaliser. Its scans are still the engine's
+  until `scan_program` replaces the dispatch refusal.
+
 ## Moved to `wcol-engine-v2`, 2026-12-06
 
 - **`scan_task/program.rs`**: the program, its wire and `ScanSource`.

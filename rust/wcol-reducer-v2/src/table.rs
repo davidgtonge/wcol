@@ -15,11 +15,13 @@
 //! mismatches are rejected without reading the key. The index is derived state: [`clear`]
 //! empties it with the groups.
 //!
-//! [`upsert`] never allocates: it reports [`Consumed::Full`], naming the [`Part`] that ran
-//! out, instead of growing. Its owner then [`grow`]s that part, or spills.
+//! [`group`] is the one find-or-insert: [`upsert`] merges partials into the groups it gives,
+//! and the scan's combiner updates them with raw values. Neither allocates: each reports the
+//! [`Part`] that ran out instead of growing, and its owner then [`grow`]s that part, spills or
+//! flushes.
 
 use crate::agg::{merge_row, new_row, row_words, Agg, AggError};
-use crate::bytes::le_u64;
+use crate::bytes::{copy_short, le_u64};
 use crate::sketch::Arena;
 use crate::{filled, lengthen, ConfigError, Invalid};
 
@@ -134,6 +136,12 @@ impl GroupTable {
         &self.rows[..self.len * self.row_words][id * self.row_words..][..self.row_words]
     }
 
+    /// Its rows, `row_words` each, and their sketches' arena: what updating a group's states
+    /// changes. Only the rows of ids below [`GroupTable::len`] are groups'.
+    pub(crate) fn states_mut(&mut self) -> (&mut [u64], &mut Arena) {
+        (&mut self.rows, &mut self.sketches)
+    }
+
     /// The bytes the rows' sketches are in.
     pub fn sketches(&self) -> &[u8] {
         self.sketches.bytes()
@@ -194,6 +202,54 @@ fn slot_count(groups: usize) -> Option<usize> {
     groups.checked_mul(2)?.checked_next_power_of_two()
 }
 
+/// A key's group: one the table held, or one just inserted, whose row's words are stale until
+/// its caller sets them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Group {
+    Old(usize),
+    New(usize),
+}
+
+/// `key`'s group, inserted when new: the one find-or-insert of the reducer's table and the
+/// scan's combiner. `Err(part)`, the table unchanged, when the key is new and `part` has no room
+/// for it.
+pub(crate) fn group(t: &mut GroupTable, key: &[u8]) -> Result<Group, Part> {
+    let hash = hash_key(key);
+    let slot = match find(t, key, hash) {
+        Ok(id) => return Ok(Group::Old(id)),
+        Err(slot) => slot,
+    };
+    let id = t.len;
+    if id + 1 == t.key_offsets.len() {
+        return Err(Part::Groups);
+    }
+    let start = t.key_offsets[id] as usize;
+    let end = start + key.len();
+    if end > t.keys.len() {
+        return Err(Part::Keys);
+    }
+    copy_short(&mut t.keys[start..end], key);
+    // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
+    t.key_offsets[id + 1] = end as u32;
+    t.hashes[id] = hash;
+    t.slots[slot] = (hash & TAG) | id as u64;
+    t.len += 1;
+    Ok(Group::New(id))
+}
+
+/// Take back the group [`group`] last inserted. No key inserted since probed past its slot, so
+/// emptying the slot leaves every other key where a probe finds it.
+fn forget_last(t: &mut GroupTable) {
+    let id = t.len - 1;
+    let (mask, entry) = (t.slots.len() - 1, (t.hashes[id] & TAG) | id as u64);
+    let mut at = t.hashes[id] as usize & mask;
+    while t.slots[at] != entry {
+        at = (at + 1) & mask;
+    }
+    t.slots[at] = EMPTY;
+    t.len = id;
+}
+
 /// Merge each row of `batch` into its key's group, inserting groups while the groups, the key
 /// arena and the sketch arena have room. A row is checked against what it needs before anything
 /// changes, so an existing group without sketches to grow still merges when they have run out.
@@ -208,41 +264,29 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
     let sketched = aggs.contains(&Agg::Sketch);
     for i in 0..batch.len() {
         let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
-        let hash = hash_key(key);
-        let found = find(t, key, hash);
-        let id = found.unwrap_or(t.len);
-        let start = t.key_offsets[t.len] as usize;
-        let end = start + key.len();
-        if found.is_err() {
-            if id + 1 == t.key_offsets.len() {
-                return Ok(Consumed::Full(i, Part::Groups));
-            }
-            if end > t.keys.len() {
-                return Ok(Consumed::Full(i, Part::Keys));
-            }
-        }
-        let dst = &mut t.rows[id * rw..][..rw];
+        let found = match group(t, key) {
+            Ok(found) => found,
+            Err(part) => return Ok(Consumed::Full(i, part)),
+        };
         match (found, sketched) {
             // A new group's states are all empty, so the row is its states, as merged into an
             // empty row. Sketches need copying into the arena, so their rows merge.
-            (Err(_), false) => new_row(aggs, dst, row),
-            _ => {
-                if found.is_err() {
+            (Group::New(id), false) => new_row(aggs, &mut t.rows[id * rw..][..rw], row),
+            (Group::Old(id) | Group::New(id), _) => {
+                let dst = &mut t.rows[id * rw..][..rw];
+                if found == Group::New(id) {
                     dst.fill(0);
                 }
                 match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
-                    Err(AggError::Full) => return Ok(Consumed::Full(i, Part::Sketches)),
+                    Err(AggError::Full) => {
+                        if found == Group::New(id) {
+                            forget_last(t);
+                        }
+                        return Ok(Consumed::Full(i, Part::Sketches));
+                    }
                     result => result?,
                 }
             }
-        }
-        if let Err(slot) = found {
-            t.keys[start..end].copy_from_slice(key);
-            // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
-            t.key_offsets[id + 1] = end as u32;
-            t.hashes[id] = hash;
-            t.slots[slot] = (hash & TAG) | id as u64;
-            t.len += 1;
         }
     }
     Ok(Consumed::All)

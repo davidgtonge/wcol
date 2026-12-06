@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::agg::{self, Agg, State};
+use crate::agg::{self, Agg, Input, State};
 use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
@@ -477,4 +477,115 @@ fn a_key_longer_than_the_cap_holds_is_refused_and_nothing_of_its_batch_applied()
     assert_eq!(c.add(short.all()), Ok(1));
     let at_limit = rows_of([(4, &b"ten chars!"[..], 5)]);
     assert_eq!(c.add(at_limit.all()), Ok(1));
+}
+
+/// Feed the keys of `input` and their raw values, `v` for each row as `rows_of` takes it, in
+/// slices of `slice` rows: ids, then updates, flushing whenever either finds the table full.
+fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -> Sent {
+    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
+    let present = vec![1; values.len()];
+    let (mut sent, mut ids) = (Vec::new(), vec![0; slice]);
+    let mut at = 0;
+    while at < input.len() {
+        let end = (at + slice).min(input.len());
+        c.pass((end - at) as u64);
+        while at < end {
+            let keys = input.batch(at..end);
+            let n = c.group_ids(keys.key_offsets, keys.keys, &mut ids).unwrap();
+            let ints = Input::Int {
+                values: &values[at..at + n],
+                present: &present[at..at + n],
+            };
+            let floats = Input::Float {
+                values: &quarters[at..at + n],
+                present: &present[at..at + n],
+            };
+            let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];
+            at += c.update(&ids[..n], &inputs).unwrap();
+            if at < end {
+                drain(c, &mut sent);
+            }
+        }
+    }
+    drain(c, &mut sent);
+    sent
+}
+
+#[test]
+fn updating_with_raw_values_sends_what_adding_their_partials_does() {
+    // Ids run out part-way through slices (few groups), and so does the sketch arena (a small
+    // one): either way the scan flushes and carries on, and the groups sent are the same.
+    let s = schema();
+    let mut rng = Rng::new(5);
+    let picked: Vec<(i64, i64)> = (0..3000)
+        .map(|_| (rng.below(400) as i64, rng.below(1000) as i64 - 500))
+        .collect();
+    let input = rows_of(picked.iter().map(|&(k, v)| (k, WORDS[k as usize % 3], v)));
+    let values: Vec<i64> = picked.iter().map(|&(_, v)| v).collect();
+    let expect = merged(&s, [input.all()]);
+    for (groups, sketch_bytes, slice) in
+        [(4096, 1 << 20, 3000), (50, 0, 7), (1, 0, 1), (17, 0, 1000)]
+    {
+        let mut config = config(groups, 5);
+        config.sketch_bytes += sketch_bytes;
+        let mut c = Combiner::new(config).unwrap();
+        let sent = combine_raw(&mut c, &input, &values, slice);
+        let frames = decoded(&s, &sent);
+        let got = merged(&s, frames.iter().map(|(_, g, _)| g.all()));
+        assert_eq!(got, expect, "{groups} groups, slices of {slice}");
+        let passed: u64 = frames.iter().map(|(_, _, passed)| passed).sum();
+        assert_eq!(passed, 3000);
+    }
+}
+
+#[test]
+fn ids_and_updates_wait_while_a_flush_is_being_sent() {
+    let input = rows(3, 10, 10);
+    let mut c = Combiner::new(config(4, 1)).unwrap();
+    let keys = input.all();
+    // The table holds 4 groups: the fifth distinct key does not fit.
+    let key = |i: usize| &keys.keys[keys.key_offsets[i] as usize..keys.key_offsets[i + 1] as usize];
+    let mut seen = Vec::new();
+    let fifth = (0..10).find(|&i| {
+        if !seen.contains(&key(i)) {
+            seen.push(key(i));
+        }
+        seen.len() == 5
+    });
+    let mut ids = [0; 10];
+    let fifth = fifth.unwrap();
+    assert_eq!(
+        c.group_ids(keys.key_offsets, keys.keys, &mut ids),
+        Ok(fifth)
+    );
+    c.flush();
+    assert_eq!(
+        c.group_ids(keys.key_offsets, keys.keys, &mut ids),
+        Err(CombineError::Flushing)
+    );
+    assert_eq!(
+        c.update(&ids[..fifth], &[(Input::Rows, 0); 4]),
+        Err(CombineError::Flushing)
+    );
+}
+
+/// A batch resumed at row `k` passes its key offsets from `k` on, not rebased to 0.
+#[test]
+fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
+    let input = rows(5, 40, 12);
+    let keys = input.all();
+    let mut whole = [0; 40];
+    let mut c = Combiner::new(config(64, 1)).unwrap();
+    assert_eq!(c.group_ids(keys.key_offsets, keys.keys, &mut whole), Ok(40));
+    let mut parts = [0; 40];
+    let mut c = Combiner::new(config(64, 1)).unwrap();
+    for (from, to) in [(0, 17), (17, 40)] {
+        let offsets = &keys.key_offsets[from..=to];
+        assert_eq!(
+            c.group_ids(offsets, keys.keys, &mut parts[from..]),
+            Ok(to - from)
+        );
+    }
+    assert_eq!(parts, whole);
+    assert_eq!(c.group_ids(&[], keys.keys, &mut []), Ok(0));
 }

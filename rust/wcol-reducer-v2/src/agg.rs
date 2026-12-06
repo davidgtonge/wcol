@@ -18,6 +18,7 @@
 
 use core::ops::Range;
 
+use crate::bytes::copy_short;
 use crate::sketch::{self, Arena, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +119,7 @@ pub fn merge_row(
 /// states cannot fail.
 pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
     debug_assert!(!aggs.contains(&Agg::Sketch));
-    dst.copy_from_slice(src);
+    copy_short(dst, src);
     for (_, span) in spans(aggs) {
         if src[span.start] == 0 {
             dst[span].fill(0);
@@ -287,6 +288,250 @@ fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         Agg::MinFloat => d[1] = d[1].min(s[1]),
         Agg::MaxFloat => d[1] = d[1].max(s[1]),
     }
+}
+
+/// One aggregate's raw input for a batch, as the scan's columns hold it: row `i`'s value is at
+/// `i`, or for a dictionary column at entry `ids[i]`, and NULL when `present[i]` is zero.
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
+    /// COUNT(*): every row counts.
+    Rows,
+    /// A column only COUNT reads, and only whether each value is NULL: a text one, say.
+    Present(&'a [u8]),
+    Int {
+        values: &'a [i64],
+        present: &'a [u8],
+    },
+    Float {
+        values: &'a [f64],
+        present: &'a [u8],
+    },
+    IntDict {
+        ids: &'a [u32],
+        entries: &'a [i64],
+        present: &'a [u8],
+    },
+    FloatDict {
+        ids: &'a [u32],
+        entries: &'a [f64],
+        present: &'a [u8],
+    },
+}
+
+/// The group of a row that updates nothing: one the scan's filter dropped.
+pub const NO_GROUP: u32 = u32::MAX;
+
+/// Each row `i` that updates a group, and its group: not [`NO_GROUP`], and present (`None`:
+/// every row is).
+fn updates<'a>(
+    groups: &'a [u32],
+    present: Option<&'a [u8]>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let rows = groups.iter().enumerate();
+    rows.filter(move |&(i, &g)| g != NO_GROUP && present.is_none_or(|p| p[i] != 0))
+        .map(|(i, &g)| (i, g as usize))
+}
+
+/// Update `agg`'s state in group `groups[i]`'s row with row `i`'s value of `input` plus
+/// `offset`, as merging the row's one-value partial would: a state's first value sets it, the
+/// rest combine. The state's words are at `span` in each row of `row_words` in `rows`. Any
+/// aggregate but [`Agg::Sketch`] ([`update_sketches`]).
+///
+/// `Overflow`, before changing the failing row's state, when a count would pass [`MAX_COUNT`]
+/// or an integer sum not fit; the rows before it were applied, so it is terminal. `Mismatch`
+/// for an input the aggregate does not read.
+pub fn update(
+    agg: Agg,
+    span: Range<usize>,
+    rows: &mut [u64],
+    row_words: usize,
+    groups: &[u32],
+    input: Input,
+    offset: i8,
+) -> Result<(), AggError> {
+    use Input::*;
+    let at = |g: usize| g * row_words + span.start..g * row_words + span.end;
+    let (int, float) = (
+        matches!(agg, Agg::SumInt | Agg::MinInt | Agg::MaxInt),
+        matches!(agg, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat),
+    );
+    match input {
+        Rows if agg == Agg::Count => count(rows, groups, None, at),
+        Present(present)
+        | Int { present, .. }
+        | Float { present, .. }
+        | IntDict { present, .. }
+        | FloatDict { present, .. }
+            if agg == Agg::Count =>
+        {
+            count(rows, groups, Some(present), at)
+        }
+        Int { values, present } if int => {
+            ints(agg, rows, groups, present, at, offset, |i| values[i])
+        }
+        IntDict {
+            ids,
+            entries,
+            present,
+        } if int => ints(agg, rows, groups, present, at, offset, |i| {
+            entries[ids[i] as usize]
+        }),
+        Float { values, present } if float => {
+            floats(agg, rows, groups, present, at, offset, |i| values[i])
+        }
+        FloatDict {
+            ids,
+            entries,
+            present,
+        } if float => floats(agg, rows, groups, present, at, offset, |i| {
+            entries[ids[i] as usize]
+        }),
+        _ => Err(AggError::Mismatch),
+    }
+}
+
+/// Count each row of `groups` whose value is present, in the count at `at(group)` of `rows`.
+fn count(
+    rows: &mut [u64],
+    groups: &[u32],
+    present: Option<&[u8]>,
+    at: impl Fn(usize) -> Range<usize>,
+) -> Result<(), AggError> {
+    for (_, g) in updates(groups, present) {
+        let c = &mut rows[at(g).start];
+        if *c == MAX_COUNT {
+            return Err(AggError::Overflow);
+        }
+        *c += 1;
+    }
+    Ok(())
+}
+
+/// [`update`] of an integer SUM, MIN or MAX, row `i`'s value `value(i)`.
+fn ints(
+    agg: Agg,
+    rows: &mut [u64],
+    groups: &[u32],
+    present: &[u8],
+    at: impl Fn(usize) -> Range<usize>,
+    offset: i8,
+    value: impl Fn(usize) -> i64,
+) -> Result<(), AggError> {
+    for (i, g) in updates(groups, Some(present)) {
+        let v = i128::from(value(i)) + i128::from(offset);
+        let w = &mut rows[at(g)];
+        let value = match (w[0], agg) {
+            (0, _) => v,
+            (MAX_COUNT, _) => return Err(AggError::Overflow),
+            (_, Agg::SumInt) => int_at(w).checked_add(v).ok_or(AggError::Overflow)?,
+            (_, Agg::MinInt) => int_at(w).min(v),
+            _ => int_at(w).max(v),
+        };
+        w[0] += 1;
+        set_int(w, value);
+    }
+    Ok(())
+}
+
+/// [`update`] of a float SUM, MIN or MAX, row `i`'s value `value(i)`.
+fn floats(
+    agg: Agg,
+    rows: &mut [u64],
+    groups: &[u32],
+    present: &[u8],
+    at: impl Fn(usize) -> Range<usize>,
+    offset: i8,
+    value: impl Fn(usize) -> f64,
+) -> Result<(), AggError> {
+    for (i, g) in updates(groups, Some(present)) {
+        let v = value(i) + f64::from(offset);
+        let w = &mut rows[at(g)];
+        w[1] = match (w[0], agg) {
+            (MAX_COUNT, _) => return Err(AggError::Overflow),
+            // In arrival order, as merging adds.
+            (0, Agg::SumFloat) => v.to_bits(),
+            (_, Agg::SumFloat) => (f64::from_bits(w[1]) + v).to_bits(),
+            (0, _) => float_key(v),
+            (_, Agg::MinFloat) => w[1].min(float_key(v)),
+            _ => w[1].max(float_key(v)),
+        };
+        w[0] += 1;
+    }
+    Ok(())
+}
+
+/// Row `i`'s value of `input` as a sketch hashes it, `None` when NULL: an integer as it is, a
+/// float by its order key, as the engine sketches it. `Mismatch` for an input with no values.
+fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
+    use Input::*;
+    let (present, value) = match input {
+        Int { values, present } => (present, values[i]),
+        IntDict {
+            ids,
+            entries,
+            present,
+        } => (present, entries[ids[i] as usize]),
+        Float { values, present } => (present, float_key(values[i]) as i64),
+        FloatDict {
+            ids,
+            entries,
+            present,
+        } => (present, float_key(entries[ids[i] as usize]) as i64),
+        Rows | Present(_) => return Err(AggError::Mismatch),
+    };
+    Ok((present[i] != 0).then_some(value))
+}
+
+/// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s sketch, for each sketch
+/// aggregate `a` of `aggs`, in `arena`; `inputs` has one per aggregate, as [`update`] takes
+/// them, and the others are not read, nor a sketch's offset: a sketch counts values as they
+/// are. A row's sketches insert all or none, as [`merge_row`] merges them, so this returns how
+/// many leading rows were applied: fewer than all when the next row's sketches need more of
+/// `arena` than is left, nothing of that row changed.
+///
+/// `Overflow` as [`update`], and `Mismatch` for a sketch of an input with no values.
+pub fn update_sketches(
+    aggs: &[Agg],
+    rows: &mut [u64],
+    row_words: usize,
+    arena: &mut Arena,
+    groups: &[u32],
+    inputs: &[(Input, i8)],
+) -> Result<usize, AggError> {
+    debug_assert_eq!(aggs.len(), inputs.len());
+    let sketches = || {
+        let spans = spans(aggs).zip(inputs);
+        spans.filter_map(|((agg, span), &(input, _))| (agg == Agg::Sketch).then_some((span, input)))
+    };
+    for (i, &g) in groups.iter().enumerate() {
+        if g == NO_GROUP {
+            continue;
+        }
+        let row = &mut rows[g as usize * row_words..][..row_words];
+        let mut growth = 0;
+        for (span, input) in sketches() {
+            let Some(v) = sketched(input, i)? else {
+                continue;
+            };
+            let w = &row[span];
+            if w[0] == MAX_COUNT {
+                return Err(AggError::Overflow);
+            }
+            growth += sketch::growth(arena, slot(w), &sketch::of_value(v));
+        }
+        if growth > sketch::room(arena) {
+            return Ok(i);
+        }
+        for (span, input) in sketches() {
+            if let Some(v) = sketched(input, i)? {
+                let w = &mut row[span];
+                let merged = sketch::merge(arena, slot(w), &sketch::of_value(v));
+                w[1] = merged.expect("room for the row's sketches").word();
+                w[0] += 1;
+            }
+        }
+    }
+    Ok(groups.len())
 }
 
 /// Merge sketch state `s`, its sketch in `sketches`, into `d`, its sketch in `arena`, which
@@ -745,5 +990,355 @@ mod tests {
             write_at(&ALL, &mut r, 3, one(Agg::MinFloat, 1)),
             Err(AggError::Mismatch)
         );
+    }
+
+    /// Row `i`'s raw values for one aggregate, as a scan reads them, some NULL, with extremes
+    /// and float specials among them; and the same values as a dictionary column, row `i` at
+    /// entry `ids[i]`.
+    struct Raw {
+        ints: Vec<i64>,
+        floats: Vec<f64>,
+        present: Vec<u8>,
+        ids: Vec<u32>,
+        int_entries: Vec<i64>,
+        float_entries: Vec<f64>,
+    }
+
+    fn raw(rng: &mut Rng, n: usize) -> Raw {
+        let specials = [i64::MIN, i64::MAX, -1, 0, 1];
+        let floats = [
+            f64::NAN,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            -2.25,
+        ];
+        let ints: Vec<i64> = (0..n)
+            .map(|_| match rng.below(4) {
+                0 => specials[rng.below(5) as usize],
+                _ => rng.next() as i64 >> rng.below(64),
+            })
+            .collect();
+        let floats: Vec<f64> = (0..n)
+            .map(|_| match rng.below(3) {
+                0 => floats[rng.below(7) as usize],
+                _ => (rng.next() as i64 >> 20) as f64 / 7.0,
+            })
+            .collect();
+        let present = (0..n).map(|_| (rng.below(5) != 0) as u8 * rng.below(256).max(1) as u8);
+        Raw {
+            present: present.collect(),
+            ids: (0..n as u32).rev().collect(),
+            int_entries: ints.iter().rev().copied().collect(),
+            float_entries: floats.iter().rev().copied().collect(),
+            ints,
+            floats,
+        }
+    }
+
+    /// `agg`'s input from `raw`, in one of the shapes a scan's column has.
+    fn input(agg: Agg, raw: &Raw, shape: u64) -> Input<'_> {
+        let present = &raw.present[..];
+        let float = matches!(agg, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat);
+        match (shape % 3, float) {
+            (0, _) if agg == Agg::Count => Input::Rows,
+            (1, _) if agg == Agg::Count => Input::Present(present),
+            (0, false) => Input::Int {
+                values: &raw.ints,
+                present,
+            },
+            (0, true) => Input::Float {
+                values: &raw.floats,
+                present,
+            },
+            (1, false) => Input::IntDict {
+                ids: &raw.ids,
+                entries: &raw.int_entries,
+                present,
+            },
+            (1, true) => Input::FloatDict {
+                ids: &raw.ids,
+                entries: &raw.float_entries,
+                present,
+            },
+            // A sketch of floats, or a COUNT of them.
+            _ if agg == Agg::Sketch || agg == Agg::Count => Input::Float {
+                values: &raw.floats,
+                present,
+            },
+            _ => input(agg, raw, 0),
+        }
+    }
+
+    /// Row `i`'s one-value partial for `agg`, as the scan builds it today from `raw`: its
+    /// state, and its sketch's value.
+    fn partial(agg: Agg, raw: &Raw, input: Input, offset: i8, i: usize) -> (State, Option<i64>) {
+        let float = matches!(input, Input::Float { .. } | Input::FloatDict { .. });
+        let n = match input {
+            Input::Rows => 1,
+            _ => u64::from(raw.present[i] != 0),
+        };
+        match agg {
+            Agg::Count => (State::Count(n), None),
+            Agg::Sketch => {
+                let v = if float {
+                    float_key(raw.floats[i]) as i64
+                } else {
+                    raw.ints[i]
+                };
+                (State::Count(n), (n == 1).then_some(v))
+            }
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt => {
+                let value = (i128::from(raw.ints[i]) + i128::from(offset)) * i128::from(n);
+                (State::Int { count: n, value }, None)
+            }
+            _ => {
+                let value = if n == 1 {
+                    raw.floats[i] + f64::from(offset)
+                } else {
+                    0.0
+                };
+                (State::Float { count: n, value }, None)
+            }
+        }
+    }
+
+    const EVERY: [Agg; 8] = [
+        Agg::Count,
+        Agg::SumInt,
+        Agg::SumFloat,
+        Agg::MinInt,
+        Agg::MaxInt,
+        Agg::MinFloat,
+        Agg::MaxFloat,
+        Agg::Sketch,
+    ];
+
+    #[test]
+    fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
+        // Rows of random aggregates over a few groups, some rows filtered out: every state,
+        // sketch and arena byte as the scan's one-row partials merged would leave them.
+        let mut rng = Rng::new(23);
+        for case in 0..400 {
+            let aggs: Vec<Agg> = (0..1 + rng.below(4))
+                .map(|_| EVERY[rng.below(8) as usize])
+                .collect();
+            let (rw, n, groups) = (
+                row_words(&aggs),
+                1 + rng.below(150) as usize,
+                1 + rng.below(6),
+            );
+            let raws: Vec<Raw> = aggs.iter().map(|_| raw(&mut rng, n)).collect();
+            let inputs: Vec<(Input, i8)> = aggs
+                .iter()
+                .zip(&raws)
+                .map(|(&agg, raw)| (input(agg, raw, rng.next()), rng.next() as i8))
+                .collect();
+            let ids: Vec<u32> = (0..n)
+                .map(|_| match rng.below(8) {
+                    0 => NO_GROUP,
+                    _ => rng.below(groups) as u32,
+                })
+                .collect();
+            let (mut merged, mut updated) =
+                (vec![0; groups as usize * rw], vec![0; groups as usize * rw]);
+            let (mut merged_arena, mut updated_arena) =
+                (Arena::new(1 << 20).unwrap(), Arena::new(1 << 20).unwrap());
+            for (i, &id) in ids.iter().enumerate().filter(|&(_, &id)| id != NO_GROUP) {
+                let (mut src, mut sketches) = (vec![0; rw], Vec::new());
+                for (((agg, span), &(input, offset)), raw) in spans(&aggs).zip(&inputs).zip(&raws) {
+                    let offset = if agg == Agg::Sketch { 0 } else { offset };
+                    let (state, sketched) = partial(agg, raw, input, offset, i);
+                    write(agg, &mut src[span.clone()], state).unwrap();
+                    if let Some(v) = sketched {
+                        let one = sketch::of_value(v);
+                        src[span.start + 1] =
+                            Slot::of(sketches.len()..sketches.len() + one.len()).word();
+                        sketches.extend_from_slice(&one);
+                    }
+                }
+                let dst = &mut merged[id as usize * rw..][..rw];
+                merge_row(&aggs, dst, &mut merged_arena, &src, &sketches).unwrap();
+            }
+            let applied =
+                update_sketches(&aggs, &mut updated, rw, &mut updated_arena, &ids, &inputs);
+            assert_eq!(applied, Ok(n), "case {case}");
+            for ((agg, span), &(input, offset)) in spans(&aggs).zip(&inputs) {
+                if agg != Agg::Sketch {
+                    update(agg, span, &mut updated, rw, &ids, input, offset).unwrap();
+                }
+            }
+            assert_eq!(updated, merged, "case {case}: {aggs:?}");
+            assert_eq!(
+                updated_arena.bytes(),
+                merged_arena.bytes(),
+                "case {case}: {aggs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_that_overflows_stops_at_that_row_with_the_rows_before_applied() {
+        // Group 0 takes row 0; group 1, at its limit, fails row 1 unchanged.
+        let ids = [0, 1, 0];
+        let values = [5, 7, 9];
+        let int = Input::Int {
+            values: &values,
+            present: &[1; 3],
+        };
+        for (agg, input, full) in [
+            (Agg::Count, Input::Rows, State::Count(MAX_COUNT)),
+            (
+                Agg::SumInt,
+                int,
+                State::Int {
+                    count: 1,
+                    value: i128::MAX - 6,
+                },
+            ),
+            (
+                Agg::MinInt,
+                int,
+                State::Int {
+                    count: MAX_COUNT,
+                    value: 0,
+                },
+            ),
+            (
+                Agg::MaxFloat,
+                Input::Float {
+                    values: &[0.5, 1.5, 2.5],
+                    present: &[1; 3],
+                },
+                State::Float {
+                    count: MAX_COUNT,
+                    value: 0.0,
+                },
+            ),
+        ] {
+            let mut rows = vec![0; 2 * agg.words()];
+            write(agg, &mut rows[agg.words()..], full).unwrap();
+            let before = rows[agg.words()..].to_vec();
+            let span = 0..agg.words();
+            let result = update(agg, span, &mut rows, agg.words(), &ids, input, 0);
+            assert_eq!(result, Err(AggError::Overflow), "{agg:?}");
+            assert_eq!(
+                rows[agg.words()..],
+                before[..],
+                "{agg:?}: the failing row's state"
+            );
+            let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) =
+                read(agg, &rows[..agg.words()]);
+            assert_eq!(count, 1, "{agg:?}: row 0 applied");
+        }
+    }
+
+    #[test]
+    fn a_sketch_update_that_overflows_its_count_stops_at_that_row() {
+        let (aggs, values) = ([Agg::Sketch], [5, 7, 9]);
+        let rw = row_words(&aggs);
+        let mut rows = vec![0; 2 * rw];
+        rows[rw] = MAX_COUNT;
+        let mut arena = Arena::new(1 << 16).unwrap();
+        let int = Input::Int {
+            values: &values,
+            present: &[1; 3],
+        };
+        let result = update_sketches(&aggs, &mut rows, rw, &mut arena, &[0, 1, 0], &[(int, 0)]);
+        assert_eq!(result, Err(AggError::Overflow));
+        assert_eq!(rows[rw..], [MAX_COUNT, 0], "the failing row's state");
+        assert_eq!(rows[0], 1, "row 0 applied");
+    }
+
+    #[test]
+    fn sketches_stop_at_the_first_row_whose_inserts_do_not_fit() {
+        // Two sketches a row in an arena with room for a few rows' new sketches: the row that
+        // does not fit changes neither sketch, nor the arena.
+        let aggs = [Agg::Sketch, Agg::Count, Agg::Sketch];
+        let rw = row_words(&aggs);
+        let values: Vec<i64> = (0..64).collect();
+        let input = Input::Int {
+            values: &values,
+            present: &[1; 64],
+        };
+        let inputs = [(input, 0), (Input::Rows, 0), (input, 0)];
+        let ids: Vec<u32> = (0..64).collect();
+        let mut rows = vec![0; 64 * rw];
+        let mut arena = Arena::new(100).unwrap();
+        let n = update_sketches(&aggs, &mut rows, rw, &mut arena, &ids, &inputs).unwrap();
+        assert!(0 < n && n < 64, "{n} rows");
+        let used = arena.used();
+        assert_eq!(rows[n * rw..], vec![0; (64 - n) * rw][..]);
+        assert_eq!(
+            update_sketches(&aggs, &mut rows, rw, &mut arena, &ids[n..n + 1], &inputs),
+            Ok(0)
+        );
+        assert_eq!(arena.used(), used);
+        for row in rows[..n * rw].chunks(rw) {
+            assert_eq!(
+                (row[0], row[2], row[3]),
+                (1, 0, 1),
+                "each sketch took its value"
+            );
+        }
+    }
+
+    #[test]
+    fn inputs_of_the_wrong_type_are_rejected() {
+        let mut rows = vec![0; 3];
+        let floats = Input::Float {
+            values: &[1.0],
+            present: &[1],
+        };
+        assert_eq!(
+            update(Agg::SumInt, 0..3, &mut rows, 3, &[0], floats, 0),
+            Err(AggError::Mismatch)
+        );
+        assert_eq!(
+            update(Agg::Sketch, 0..2, &mut rows, 3, &[0], floats, 0),
+            Err(AggError::Mismatch)
+        );
+        assert_eq!(
+            update(
+                Agg::MinFloat,
+                0..2,
+                &mut rows,
+                3,
+                &[0],
+                Input::Present(&[1]),
+                0
+            ),
+            Err(AggError::Mismatch)
+        );
+        let mut arena = Arena::new(64).unwrap();
+        for input in [Input::Rows, Input::Present(&[1])] {
+            let (rows, inputs) = (&mut rows[..2], [(input, 0)]);
+            let result = update_sketches(&[Agg::Sketch], rows, 2, &mut arena, &[0], &inputs);
+            assert_eq!(result, Err(AggError::Mismatch));
+        }
+        assert_eq!(rows, [0; 3]);
+    }
+
+    #[test]
+    fn floats_are_sketched_by_the_engines_order_key() {
+        use wcol_engine::ops::query::float_key::float_key as engines;
+        let specials = [
+            f64::NAN,
+            -f64::NAN,
+            -0.0,
+            0.0,
+            1.5,
+            -1.5,
+            f64::INFINITY,
+            f64::MIN,
+        ];
+        for v in specials
+            .into_iter()
+            .chain((0..1000).map(|i| (i as f64 - 500.0) / 3.0))
+        {
+            assert_eq!(float_key(v), engines(v), "{v}");
+        }
     }
 }

@@ -10,12 +10,12 @@
 //! the same one. The hash is xxh3, seeded: independent of the table's own index hash, so a
 //! reducer's groups do not crowd its table's slots.
 
-use crate::agg::AggError;
+use crate::agg::{update, update_sketches, Agg, AggError, Input};
 use crate::frame::{self, Label, Staged};
 use crate::schema::Schema;
 use crate::sketch::Arena;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, upsert, Batch, Consumed, GroupTable};
+use crate::table::{self, clear, group, upsert, Batch, Consumed, Group, GroupTable};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -177,17 +177,92 @@ impl Combiner {
         if self.flush.is_some() {
             return Err(CombineError::Flushing);
         }
-        let schema = &self.config.schema;
-        if schema.string_parts() > 0 {
-            let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
-            if (0..batch.len()).any(|i| batch.key(i).len() > longest) {
-                return Err(CombineError::KeyTooLong);
-            }
-        }
+        self.check_keys(batch.key_offsets)?;
         match upsert(&mut self.table, self.config.schema.aggs(), batch) {
             Ok(Consumed::All) => Ok(batch.len()),
             Ok(Consumed::Full(n, _)) => Ok(n),
             Err(e) => Err(CombineError::Agg(e)),
+        }
+    }
+
+    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`:
+    /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`.
+    /// New groups are inserted with every state empty, zero words. Returns how many leading keys have ids:
+    /// fewer than all when the table is full, and the caller then updates those rows, flushes
+    /// and asks again for the rest. Ids stay a group's until the next flush.
+    pub fn group_ids(
+        &mut self,
+        key_offsets: &[u32],
+        keys: &[u8],
+        ids: &mut [u32],
+    ) -> Result<usize, CombineError> {
+        if self.flush.is_some() {
+            return Err(CombineError::Flushing);
+        }
+        self.check_keys(key_offsets)?;
+        let n = key_offsets.len().saturating_sub(1);
+        let rw = self.config.schema.row_words();
+        for (i, id) in ids[..n].iter_mut().enumerate() {
+            let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
+            *id = match group(&mut self.table, key) {
+                Ok(Group::Old(id)) => id as u32,
+                Ok(Group::New(id)) => {
+                    self.table.states_mut().0[id * rw..][..rw].fill(0);
+                    id as u32
+                }
+                Err(_) => return Ok(i),
+            };
+        }
+        Ok(n)
+    }
+
+    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none) with row `i`'s values of
+    /// `inputs`: each aggregate's, in the schema's order, and the constant added to its values
+    /// (as [`crate::agg::update`]). Returns how many leading rows were applied, each wholly:
+    /// fewer than all when the sketches' arena is full, the rest untouched; the caller then
+    /// flushes, and asks for the rest's ids again. An error is terminal, as [`Combiner::add`]'s.
+    pub fn update(
+        &mut self,
+        groups: &[u32],
+        inputs: &[(Input, i8)],
+    ) -> Result<usize, CombineError> {
+        if self.flush.is_some() {
+            return Err(CombineError::Flushing);
+        }
+        let aggs = self.config.schema.aggs();
+        if inputs.len() != aggs.len() {
+            return Err(CombineError::Internal("an input for each aggregate"));
+        }
+        let rw = self.config.schema.row_words();
+        let (rows, arena) = self.table.states_mut();
+        // Sketches first: they may not fit, and then the other aggregates take the same rows.
+        let mut n = groups.len();
+        if aggs.contains(&Agg::Sketch) {
+            n = update_sketches(aggs, rows, rw, arena, groups, inputs)
+                .map_err(CombineError::Agg)?;
+        }
+        for ((agg, span), &(input, offset)) in crate::agg::spans(aggs).zip(inputs) {
+            if agg != Agg::Sketch {
+                update(agg, span, rows, rw, &groups[..n], input, offset)
+                    .map_err(CombineError::Agg)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// `KeyTooLong` unless every key fits a frame of the config's: string keys may not.
+    fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
+        let schema = &self.config.schema;
+        if schema.string_parts() == 0 {
+            return Ok(());
+        }
+        let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
+        match key_offsets
+            .windows(2)
+            .any(|w| (w[1] - w[0]) as usize > longest)
+        {
+            true => Err(CombineError::KeyTooLong),
+            false => Ok(()),
         }
     }
 

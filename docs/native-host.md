@@ -632,6 +632,8 @@ approved, with the changes below folded in.
        query with `SET threads = 1` and a `memory_limit`, reading the same file.
      - Refusals are listed with the v2 host's reason. Files over 1 GiB are refused: DuckDB on
        full hits needs the user's OK.
+     - `HINTS` adds planner hints to each job's body, as a job request carries them: for
+       example `{"hashReducers": 4, "targetGroupBytes": 268435456}`. The report records them.
      - Not yet split: the combiner per row, and frame encode and decode, inside a scan's steps.
    - **First numbers** (2026-12-06, 889dbb7, Apple M4, one thread each, fastest of 5, on
      battery with Low Power Mode off; reports in `data/native-bench/`):
@@ -675,8 +677,8 @@ approved, with the changes below folded in.
        - `snap` is not taken: it decodes only a whole page. At 2 MiB reads, only 13–17% of
          the decode-bound queries' Snappy bytes arrive in one read.
        - A prototype that brings more of snap's techniques into the streaming decoder, in
-         safe Rust, reaches about 0.95× snap on whole and split pages alike. It is not
-         applied yet.
+         safe Rust, reaches about 0.95× snap on whole and split pages alike. It is applied
+         in the second round.
      - **Largest gaps left (2m):**
        - **Q32:** 389 ms against 101, with reducers at 177 ms over about 2m groups.
        - **Q33:** 350 ms against 160, with reducers at 93 ms, partly rehashing long URL keys
@@ -685,6 +687,49 @@ approved, with the changes below folded in.
        - **Q9 and Q16:** in the grouped build, mostly encoding keys one row at a time.
        - **Q36–Q41 at 500k:** 3–14 ms against DuckDB's 1 ms. They filter on CounterID and a
          date range. Whether v2 skips row groups by their statistics is not yet checked.
+   - **After the second round** (2026-12-06, 9aceaca; same method, on AC power with Low Power
+     Mode off, load about 2.0):
+     - **What changed:**
+       - the Snappy decoder takes the prototype: a tag table, masked header loads, 16- and
+         8-byte pieces, and pattern doubling for offsets under 8 (f305249). It decodes 500k's
+         pages at 3.46 GB/s, from 2.75;
+       - each group keeps its key's hash, so a reindex after growth reads stored hashes
+         instead of rehashing keys, and a new group's row is copied once (4a1b891).
+     - **Correct:** all 33 match DuckDB on both subsets, at 1, 2 and 4 scans. The workspace
+       (915) and native (171) tests pass.
+     - **Time:** 2.1× DuckDB's total on 2m (2.5 s against 1.2 s; geometric mean 1.9×) and
+       2.2× on 500k (0.58 s against 0.27 s), from 2.2× and 2.3×.
+     - **Where v2's time went (2m):**
+       - scans 1,982 → 1,845 ms;
+       - reducers 464 → 385 ms;
+       - Q32 389 → 339 ms, its reducers 177 → 138 ms;
+       - Q33 350 → 315 ms, its reducers 93 → 70 ms;
+       - Q23 279 → 260 ms and Q20 184 → 177 ms, in the scan.
+     - **Memory:** the stored hash costs 8 bytes a group, so Q4 peaks at 92.7 MiB, from
+       83.5. The largest peak is unchanged at 332 MiB (Q32).
+     - **Not explained:** opening sessions rose from 70 to 91 ms and the rest of the host
+       from 127 to 153 ms, in code neither change touches. A run a minute earlier, at
+       higher load, showed 95 and 185 ms.
+     - **Largest gaps left:** on 2m, Q4 5.7×, Q8 4.9×, Q9 4.4×, Q15 3.8×, Q5 3.5× and Q32
+       3.3×; on 500k, Q37 11× and Q36 and Q38 about 5×.
+   - **Fewer reducers, each with more memory** (2026-12-06, ae86101; 2m, one scan, two
+     alternating rounds, best of both, on AC power at load about 2.5):
+     - Through `HINTS`: 64 reducers at the planned 16 MiB each, then 4 at 256 MiB, 2 at
+       512 MiB and 1 (the gather plan). All match DuckDB, and nothing spills but the gather
+       plan.
+     - **The 15 hash queries:** 1,601 ms at 64 reducers, 1,517 at 4 and 1,537 at 2, against
+       DuckDB's 620. All 31: 2,459, 2,363 and 2,380 ms (2.0×, 1.9×, 1.9×).
+     - **Where it moved:** opening sessions, edge copies and the rest of the host fall from 194
+       to 62 ms. But reducer time rises from 341 to 395 ms, as larger tables cost more per
+       group (Q32's reducers 135 → 149 ms; Q9's 31 → 39), so the net gain is 84 ms. Scans are
+       unchanged at 1,060 ms.
+     - **Memory:** the largest peak falls from 332 to 294 MiB, and the small hash jobs' from
+       about 110 to 30 MiB.
+     - **The gather plan** is 4.7× DuckDB on the hash queries: with 2 million groups its
+       finaliser spills 360 MiB and peaks at 1 GiB.
+     - So the 64-way plan is under a tenth of the gap. The scan is most of it: 1,060 ms for
+       those queries against DuckDB's 620 for the whole query. Four reducers per worker is the
+       first native setting to try when stage 4 picks partitions per worker.
    - **Deferred past the first numbers:**
      - the reviews' structural findings (2026-12-06), unless one blocks the path;
      - TypeScript (v2-host stage 5);

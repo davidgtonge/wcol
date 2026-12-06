@@ -244,7 +244,13 @@ not change it.
      indexes.
    - **Regions, fixed for a row group.** When a row group begins, the buffer is split among its
      byte-array columns whose data pages may hold values rather than dictionary ids, in
-     proportion to their chunks' uncompressed sizes, so that they fill about the same rows.
+     proportion to their chunks' uncompressed sizes, so that they fill about the same rows. A
+     chunk no larger than an equal part of the buffer first gets all of its size: no value is
+     longer than its chunk, so a short column beside a long one always holds its values. Split
+     by size alone, a 1,000-byte value beside two 3 MiB ones got about 690 bytes, and a valid
+     file failed with `ValueTooLong` (found in review, 2026-12-06). Larger chunks get no floor:
+     an equal floor for every column cut the hits subset's URL region from 2.4 to 1.4 MiB, 81
+     batches where 49 had done.
      Which pages may: the footer's `encoding_stats` where it has them, which name the data
      pages' encodings; else the chunk's `encodings`, which some writers fill with the
      dictionary page's PLAIN too, so that every byte-array column gets a region (safe, but no
@@ -320,3 +326,49 @@ all, column by column      105      738.1       197.9    0.27          211.7    
   out as ids and the scan no longer gathers their values. That work is not gone but moved to
   whoever reads the rows; the reducer can group by the ids without it.
 - **Every column in one scan** takes 209 to 211 ms, against 227 to 242 ms, still in 49 batches.
+
+## Changed for lending (step 1 of `docs/scanner-v2-lending.md`)
+
+Built and signed off 2026-12-05, so that the engine can read a batch where the scanner decoded it. The
+`Output::data()`, `Data` and `Lookup` of step 1 above are gone.
+
+- **`Batch::column(k)` returns a `Column`,** whose kinds are the engine's: `Int64`, `Double`,
+  `Bytes` and `Ids`, each slice of exactly the batch's rows and their present flags. `Ids` carries
+  the dictionary's `Entries`, still at their PLAIN width. `Output::view` builds it, for the
+  batch and for the tests that fill a column alone, and panics if asked for more rows than
+  the output holds. `Column::present()` gives any kind's present flags. The decoder that was
+  `column::Column` is now `column::ChunkReader`, so that the name means one thing.
+- **Numbers are widened as they are decoded:** booleans, INT32 and INT64 to `i64`, FLOAT and
+  DOUBLE to `f64`, in each kernel (`plain`'s `from_le`, the delta decoder's truncation, the
+  boolean decoders, now generic over their output, and the gather from a dictionary), with no
+  second pass. A batch's values are one of three kinds instead of six.
+- **Byte arrays have `rows + 1` offsets,** the first 0: decoders write ends from index
+  `filled + 1`, and `keep_from` moves `offsets[row..=rows]` to the front, less `offsets[row]`.
+  `column.rs`'s unit tests carry numbers, ids and byte arrays over from a middle row, and
+  replace the `kept` reach counter the simulation used to keep.
+- **Not yet built:** values room only where the footer allows values, and `UndeclaredValues`.
+  They wait for the check of the Common Crawl footers that the note asks for first; the hits
+  subset's and the fixtures' footers pass it (no chunk uses an encoding its footer leaves out).
+
+Measured 2026-12-05 as above (AC power, Low Power Mode off; the workspace's release profile,
+which is fat LTO and one codegen unit):
+
+- **Memory,** with `wasm_memory`, every hits column at once, footer-sized: 236.9 MiB, against
+  228.4 MiB; still exactly `bytes_for` when built, and nothing as it runs. The 8.5 MiB is the
+  68 INT32 columns' values at 8 bytes a row; values room will take back more than that.
+- **Throughput,** three runs of `examples/scan.rs` agreeing to within 1%, the second shown:
+
+```text
+type and encoding         cols  engine ms  v2 scan ms  v2/eng  before (step 1)
+byte_array dictionary       28      202.8       127.2    0.63            133.2
+int32 dictionary            68      498.5        44.3    0.09             45.4
+int64 dictionary             8       35.0        17.9    0.51             19.1
+int64 plain                  1        2.2         0.3    0.15              0.3
+all, column by column      105      738.6       189.8    0.26            197.9
+```
+
+  Every column in one scan takes 198 ms, against 209 to 211 ms. No column is slower, but the
+  hits subset reads almost every number as dictionary ids, so it barely widens anything.
+- **The kernels alone** (`examples/kernels.rs`, three runs): PLAIN INT32 decodes about 11.5
+  billion values a second widened against about 19 billion narrow, which is about 3 µs a
+  32,768-row batch against 1.7; PLAIN booleans are unchanged; RLE booleans are 10% slower.

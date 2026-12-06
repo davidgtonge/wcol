@@ -1,14 +1,15 @@
-//! gzip chunks decode only with the `gzip` feature: without it, a scan of one is refused when
-//! it opens, naming the column, row group and codec. Runs in both builds.
+//! gzip chunks decode only with the `gzip` feature. The footer and the sizing functions accept
+//! them in every build, so a planner without gzip can size a scan; without the feature, the
+//! scan is refused when it starts, naming the column, row group and codec. Runs in both builds.
 
 use std::path::PathBuf;
 
 use wcol_scanner_v2::codec::Codec;
 use wcol_scanner_v2::footer::{self, Unsupported};
-use wcol_scanner_v2::{footer_budgets, Error};
+use wcol_scanner_v2::{bytes_for, footer_budgets, Config, Error, Scanner, HEADER_BYTES};
 
 #[test]
-fn gzip_chunks_are_supported_exactly_with_the_feature() {
+fn gzip_chunks_are_sized_in_every_build_and_scanned_exactly_with_the_feature() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nulls_gzip.parquet");
     let bytes = std::fs::read(path).unwrap();
     let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
@@ -16,18 +17,31 @@ fn gzip_chunks_are_supported_exactly_with_the_feature() {
     let metadata = &bytes[range.start as usize..range.end as usize];
     let footer = footer::read(metadata, range.start).unwrap();
 
-    let (codec, budgets) = (footer.chunk(0, 0).codec, footer_budgets(&footer, &[0]));
-    // GZIP's code: `Some(Codec::Gzip)` with the feature, `None` without it.
-    assert_eq!(codec.ok(), Codec::from_code(2));
+    assert_eq!(footer.chunk(0, 0).codec, Ok(Codec::Gzip));
+    let budgets = footer_budgets(&footer, &[0]).unwrap();
+    let config = Config {
+        columns: vec![0],
+        batch_rows: 1024,
+        page_bytes: budgets.page_bytes,
+        dictionary_bytes: budgets.dictionary_bytes,
+        string_bytes: budgets.string_bytes,
+        window: 2,
+        ahead: 1,
+        read_bytes: 1 << 16,
+        gap_bytes: 0,
+        header_bytes: HEADER_BYTES,
+        queued_row_groups: 2,
+    };
+    assert!(bytes_for(&footer, &config).is_ok());
+    let scan = Scanner::new(footer, config);
     if cfg!(feature = "gzip") {
-        assert!(budgets.is_ok());
+        assert!(scan.is_ok());
     } else {
-        assert_eq!(codec, Err(Unsupported::Codec(2)));
         let refused = Error::Unsupported {
             column: 0,
             row_group: Some(0),
             why: Unsupported::Codec(2),
         };
-        assert_eq!(budgets, Err(refused));
+        assert_eq!(scan.err(), Some(refused));
     }
 }

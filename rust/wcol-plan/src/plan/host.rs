@@ -5,6 +5,8 @@
 //! is not stored: it is a fact of the tasks' opcodes.
 
 use wcol_engine_v2::reducer_v2::Unsupported;
+use wcol_engine_v2::scan_task::program::ScanProgramError;
+use wcol_engine_v2::scan_task::task::ScanTaskError;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Host {
@@ -19,8 +21,10 @@ pub enum Host {
 /// runs on the engine's host instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum V2Refusal {
-    /// The scan task's program is the scanner fork's (stage 3), and arrives with its merge.
-    ScanTaskNotBuilt,
+    /// A node fragment the scan task's program cannot express.
+    ScanProgram(ScanProgramError),
+    /// A scan program the scan task cannot run yet, such as one that combines.
+    ScanTask(ScanTaskError),
     /// Reducer v2 cannot run the job's aggregate.
     Reducer(Unsupported),
     /// The v2 finaliser cannot read the job's partials.
@@ -33,7 +37,8 @@ impl core::fmt::Display for V2Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("the v2 host cannot run this job: ")?;
         match self {
-            Self::ScanTaskNotBuilt => f.write_str("the v2 scan task is not built yet"),
+            Self::ScanProgram(why) => write!(f, "{why}"),
+            Self::ScanTask(why) => write!(f, "{why}"),
             Self::Reducer(why) => write!(f, "reducer v2 cannot run its aggregate ({why:?})"),
             Self::Finaliser(why) => {
                 write!(f, "the v2 finaliser cannot read its partials ({why:?})")

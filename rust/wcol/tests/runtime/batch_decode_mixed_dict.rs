@@ -108,6 +108,9 @@ mod mixed {
                 codec: chunk.codec,
                 length: chunk.compressed_size as u32,
                 dict_encoded,
+                uncompressed: chunk.uncompressed_size,
+                encodings: chunk.encodings,
+                dictionary_bytes: chunk.dictionary_bytes,
             }],
         }];
         let mut decode = ParquetDecode::from_ingest_groups(8, catalog_v(), &ingest);

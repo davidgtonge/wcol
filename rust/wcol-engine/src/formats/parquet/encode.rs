@@ -299,7 +299,7 @@ impl ParquetEncode {
 
     fn flush_pending_port(
         &mut self,
-        io: &mut OperatorIo<'_, '_>,
+        io: &mut OperatorIo<'_, '_, '_>,
     ) -> Result<StreamProgress, String> {
         *io.bytes_written = 0;
         if self.pending.is_empty() {
@@ -1562,11 +1562,36 @@ fn split_bytes(offsets: &[u32], bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-/// Driving one file directly, for a sink that writes several (see `partitioned.rs`). Bytes
-/// collect in the encoder until [`ParquetEncode::take_output`] moves them out.
+/// The sink columns for catalog columns `ids`, in order.
+pub fn sink_columns(
+    catalog: &[crate::ir::CatalogColumn],
+    ids: &[u32],
+) -> Result<Vec<ParquetSinkColumn>, String> {
+    if ids.is_empty() {
+        return Err("parquet sink has no output columns".to_string());
+    }
+    ids.iter()
+        .map(|id| {
+            let column = catalog
+                .get(*id as usize)
+                .ok_or_else(|| format!("parquet sink column {id} is not in the catalog"))?;
+            Ok(ParquetSinkColumn {
+                name: column.name.clone(),
+                optional: column.max_def > 0,
+                physical: column.physical,
+                type_length: column.type_length,
+                date: false,
+            })
+        })
+        .collect()
+}
+
+/// Driving one file directly: for a sink that writes several (see `partitioned.rs`), and
+/// for the v2 host's scan task. Bytes collect in the encoder until
+/// [`ParquetEncode::take_output`] moves them out.
 impl ParquetEncode {
     /// Append the batch's selected rows, writing a row group when one fills.
-    pub(crate) fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
         if matches!(self.phase, Phase::NeedMagic) {
             self.write_magic_once()?;
         }
@@ -1576,12 +1601,12 @@ impl ParquetEncode {
     }
 
     /// Write the rows held as a row group now, to release their memory.
-    pub(crate) fn write_held_rows(&mut self) -> Result<(), String> {
+    pub fn write_held_rows(&mut self) -> Result<(), String> {
         self.flush_row_group()
     }
 
     /// Write the last row group and the footer.
-    pub(crate) fn finish_file(&mut self) -> Result<(), String> {
+    pub fn finish_file(&mut self) -> Result<(), String> {
         if matches!(self.phase, Phase::NeedMagic) {
             self.write_magic_once()?;
         }
@@ -1592,7 +1617,7 @@ impl ParquetEncode {
     }
 
     /// Move the encoded bytes not yet taken onto the end of `out`.
-    pub(crate) fn take_output(&mut self, out: &mut Vec<u8>) {
+    pub fn take_output(&mut self, out: &mut Vec<u8>) {
         let from = match self.copy {
             CopyState::Active { cursor } => cursor,
             CopyState::None => 0,
@@ -1623,7 +1648,7 @@ impl Operator for ParquetEncode {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if matches!(self.phase, Phase::Done) {
             if !self.pending.is_empty() {
                 return self.flush_pending_port(io);
@@ -1644,12 +1669,12 @@ impl Operator for ParquetEncode {
         }
 
         if let Some(item) = io.input_slot.as_mut().and_then(|s| s.take()) {
-            let batch = item.into_batch();
+            let batch = item.into_owned()?;
             self.validate_batch(&batch)?;
             self.schema_checked = true;
             self.append_batch(&batch)?;
         } else if let Some(item) = io.input {
-            let batch = item.batch();
+            let batch = item.owned()?;
             self.validate_batch(batch)?;
             self.schema_checked = true;
             self.append_batch(batch)?;

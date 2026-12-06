@@ -3,19 +3,12 @@ import { describe, it } from "node:test";
 import {
   hashShardedParquetExport,
   localExportProgram,
-  programProducerCount,
+  partitionParquetWriterTasks,
   rangeSortParquetExport,
 } from "../src/runtime/coordinator/parquet-shard-graph.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 
 describe("parquet shard graph helpers", () => {
-  it("detects single-producer finalize programs", () => {
-    const program = new Uint8Array([
-      0xff, 1, 0, 0, 0, 15, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0,
-    ]);
-    assert.equal(programProducerCount(program), 1);
-  });
-
   it("finds the colocated shard export program of a hash reducer", () => {
     const plan: GraphPlan = {
       kind: "graph",
@@ -55,5 +48,34 @@ describe("parquet shard graph helpers", () => {
       resultColumns: new Uint8Array(),
     };
     assert.ok(rangeSortParquetExport(plan));
+  });
+
+  it("detects range-sort workers that take a port per scan", () => {
+    // Two scans, so each worker's coordinator program declares 2 producers.
+    const worker = new Uint8Array([0xff, 1, 0, 0, 0, 13, 2, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0]);
+    const scan = new Uint8Array([0xff, 0, 0, 0, 1, 12]);
+    const plan: GraphPlan = {
+      kind: "graph",
+      tasks: [
+        { id: 0, slot: 0, program: scan, requestCount: 0, fetchedBytes: 0 },
+        { id: 1, slot: 1, program: scan, requestCount: 0, fetchedBytes: 0 },
+        { id: 2, slot: 2, program: worker, requestCount: 0, fetchedBytes: 0 },
+        { id: 3, slot: 3, program: worker, requestCount: 0, fetchedBytes: 0 },
+      ],
+      edges: [0, 1].flatMap((from) => [
+        { from, to: 2, transport: "do_rpc_wcs" as const, partition: 0 },
+        { from, to: 3, transport: "do_rpc_wcs" as const, partition: 1 },
+      ]),
+      rootTaskId: 2,
+      rootOutput: "parquet",
+      finalizer: { kind: "concat_parquet", partitionOrder: [2, 3] },
+      resultColumns: new Uint8Array(),
+    };
+    assert.deepEqual(partitionParquetWriterTasks(plan), [2, 3]);
+    assert.ok(rangeSortParquetExport(plan));
+    // A worker that sends on is not a writer, and rows are not a Parquet export.
+    const sendsOn = { ...plan, edges: [...plan.edges, { from: 3, to: 9, transport: "colocated" as const }] };
+    assert.deepEqual(partitionParquetWriterTasks(sendsOn), []);
+    assert.equal(rangeSortParquetExport({ ...plan, rootOutput: "rows" }), false);
   });
 });

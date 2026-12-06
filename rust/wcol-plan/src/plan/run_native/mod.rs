@@ -415,10 +415,8 @@ impl<'a> Executor<'a> {
         }
         let task = &mut self.tasks[at];
         if task.ports.sink {
-            let len = task.session.output_len(0) as usize;
-            if len > 0 {
-                // SAFETY: a full output slot holds `len` readable bytes until `output_release`.
-                let bytes = unsafe { std::slice::from_raw_parts(task.session.output_ptr(0), len) };
+            let bytes = task.session.output(0);
+            if !bytes.is_empty() {
                 task.output.extend_from_slice(bytes);
                 task.session
                     .output_release(0)
@@ -557,14 +555,12 @@ fn move_edge(
     let len = producer.session.output_len(output) as usize;
     if len > 0 {
         let n = (len - state.copied).min(consumer.input_bytes);
-        // SAFETY: the full output slot holds `len` readable bytes until `output_release`,
-        // and the free input slot `input_bytes` writable ones until `input_commit`. They
-        // are two sessions' buffers.
+        let src = &producer.session.output(output)[state.copied..][..n];
+        // SAFETY: the free input slot holds `input_bytes` writable bytes until
+        // `input_commit`, and is another session's buffer than `src`.
         unsafe {
-            let src = producer.session.output_ptr(output).add(state.copied);
-            let dst = consumer.session.input_ptr(input);
-            std::ptr::copy_nonoverlapping(src, dst, n);
-        }
+            std::ptr::copy_nonoverlapping(src.as_ptr(), consumer.session.input_ptr(input), n)
+        };
         consumer
             .session
             .input_commit(input, n as u32)

@@ -392,6 +392,7 @@ dependencies = [
  "rustc-hash",
  "ruzstd",
  "thiserror",
+ "wcol-scanner-v2",
  "xxhash-rust",
 ]
 
@@ -401,6 +402,7 @@ version = "0.1.0"
 dependencies = [
  "wcol-engine",
  "wcol-reducer-v2",
+ "wcol-scanner-v2",
 ]
 
 [[package]]
@@ -440,6 +442,17 @@ dependencies = [
  "wcol-engine",
  "wcol-engine-v2",
  "xxhash-rust",
+]
+
+[[package]]
+name = "wcol-scanner-v2"
+version = "0.1.0"
+dependencies = [
+ "compact-parquet-thrift",
+ "crc32fast",
+ "flate2",
+ "miniz_oxide",
+ "wcol-engine",
 ]
 
 [[package]]

@@ -131,7 +131,9 @@ impl PartitionedParquetEncode {
         })
     }
 
-    fn push_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    /// Append the batch's selected rows to their partitions' files, opening and closing
+    /// files as needed. Their frames wait for [`Self::take_output`].
+    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
         if !batch.is_row_batch() {
             return Err("partitioned parquet sink expects row batches".to_string());
         }
@@ -140,7 +142,10 @@ impl PartitionedParquetEncode {
             return Ok(());
         }
         let paths = self.row_paths(batch)?;
-        let mut file_rows = self.project.project_batch(batch)?;
+        let mut col_view = Vec::new();
+        let mut file_rows = self
+            .project
+            .project(&batch.view_with(&mut col_view), batch.selection_mask())?;
         let mut masks: Vec<(String, SelectionMask)> = Vec::new();
         for (row, path) in paths.into_iter().enumerate() {
             let Some(path) = path else { continue };
@@ -275,6 +280,20 @@ impl PartitionedParquetEncode {
         Ok(())
     }
 
+    /// Close every open file, in slot order. Nothing may be pushed after.
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.close_all()?;
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Move the frames not yet sent onto the end of `out`.
+    pub fn take_output(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.frames[self.sent..]);
+        self.frames.clear();
+        self.sent = 0;
+    }
+
     fn close_all(&mut self) -> Result<(), String> {
         let mut paths: Vec<(u32, String)> = self
             .open
@@ -322,7 +341,7 @@ impl PartitionedParquetEncode {
         Ok(())
     }
 
-    fn send(&mut self, io: &mut OperatorIo<'_, '_>) -> StreamProgress {
+    fn send(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> StreamProgress {
         let Some(port) = io.output_port.as_mut() else {
             return StreamProgress::Blocked;
         };
@@ -417,7 +436,7 @@ impl Operator for PartitionedParquetEncode {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         *io.bytes_written = 0;
         if self.sent < self.frames.len() {
             return Ok(self.send(io));
@@ -426,12 +445,11 @@ impl Operator for PartitionedParquetEncode {
             return Ok(StreamProgress::Finished);
         }
         if let Some(item) = io.input_slot.as_mut().and_then(|slot| slot.take()) {
-            self.push_batch(&item.into_batch())?;
+            self.push_rows(&item.into_owned()?)?;
         } else if let Some(item) = io.input {
-            self.push_batch(item.batch())?;
+            self.push_rows(item.owned()?)?;
         } else if io.input_eof {
-            self.close_all()?;
-            self.finished = true;
+            self.finish()?;
         } else {
             return Ok(StreamProgress::NeedInput);
         }

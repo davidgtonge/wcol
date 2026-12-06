@@ -491,6 +491,7 @@ mod tests {
             uncompressed_size: size,
             has_dictionary: false,
             dictionary_bytes: None,
+            encodings: None,
             has_page_index: false,
             rows,
             min_i64: None,

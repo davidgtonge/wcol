@@ -125,13 +125,19 @@ if (which === "node") {
   // 1,360,000 / 495,000 (measured 1,332,292 / 483,466). Its byte ceiling was then raised to
   // 1,365,000 for reducer v2's approx distinct and sparse sketches (galloping sparse merges,
   // sketch arenas, sketches in spill runs): measured 1,362,356 / 494,852.
+  //
+  // Then the default and gzip ceilings were raised for scanner v2's fragment fields (its scan
+  // settings and chunk fields on the wire) with reducer v2's sketches merged: the default to
+  // 1,380,000 / 501,000 (measured 1,374,696 / 498,981), gzip to 1,425,000 / 531,000 (measured
+  // 1,419,750 / 528,258). zstd measured 1,477,601 / 528,138 and both 1,522,280 / 557,537,
+  // under their ceilings.
   // gzip (miniz_oxide): 1,377,343 / 512,339.
   // zstd (ruzstd): 1,435,122 / 512,852.
   // gzip and zstd together: 1,480,014 / 541,308.
   const codecKey = [...features].sort().join(",");
   const ceilings = {
-    "": [1_365_000, 495_000],
-    gzip: [1_420_000, 525_000],
+    "": [1_380_000, 501_000],
+    gzip: [1_425_000, 531_000],
     zstd: [1_480_000, 530_000],
     "gzip,zstd": [1_530_000, 560_000],
   };

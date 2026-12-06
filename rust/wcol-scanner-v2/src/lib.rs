@@ -26,8 +26,7 @@ use std::ops::Range;
 use arena::Arena;
 use codec::Decompressor;
 use column::{
-    Column, ColumnError, Context, Data, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
-    Values,
+    ChunkReader, ColumnError, Context, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
 };
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
@@ -148,13 +147,46 @@ pub enum Action<'a> {
     Failed(Error),
 }
 
-/// What an output's rows index, as its mode says: nothing else for numbers' values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lookup<'a> {
-    /// Byte arrays' values, back to back, which the output's ends index.
-    Strings(&'a [u8]),
-    /// The dictionary the output's ids index.
-    Dictionary(Entries<'a>),
+/// A batch's rows of one column, in the engine's shapes, each slice of the batch's rows: its
+/// values, or its dictionary ids. Whether each row is present (1) or NULL (0) is `present`; a
+/// NULL row's value is zero, or empty, and its id 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Column<'a> {
+    /// Booleans, INT32 and INT64.
+    Int64 {
+        values: &'a [i64],
+        present: &'a [u8],
+    },
+    /// FLOAT and DOUBLE.
+    Double {
+        values: &'a [f64],
+        present: &'a [u8],
+    },
+    /// Byte arrays: row `r` is `bytes[offsets[r]..offsets[r + 1]]`, with one more offset than
+    /// rows, the first 0.
+    Bytes {
+        offsets: &'a [u32],
+        bytes: &'a [u8],
+        present: &'a [u8],
+    },
+    /// Dictionary ids, and the dictionary they index.
+    Ids {
+        ids: &'a [u32],
+        present: &'a [u8],
+        dictionary: Entries<'a>,
+    },
+}
+
+impl<'a> Column<'a> {
+    /// Whether each row is present (1) or NULL (0).
+    pub fn present(&self) -> &'a [u8] {
+        match *self {
+            Column::Int64 { present, .. }
+            | Column::Double { present, .. }
+            | Column::Bytes { present, .. }
+            | Column::Ids { present, .. } => present,
+        }
+    }
 }
 
 /// A batch: `rows` rows of row group `row_group`, in each planned column.
@@ -162,7 +194,7 @@ pub struct Batch<'a> {
     pub row_group: usize,
     pub rows: usize,
     outputs: &'a [Output],
-    columns: &'a [Column],
+    columns: &'a [ChunkReader],
     dictionaries: &'a Dictionaries,
     strings: &'a [u8],
     regions: &'a [Range<usize>],
@@ -177,24 +209,15 @@ impl std::fmt::Debug for Batch<'_> {
     }
 }
 
-impl Batch<'_> {
-    /// Planned column `k`'s output, whose first [`Batch::rows`] rows are the batch's, and what
-    /// its rows index.
-    pub fn column(&self, k: usize) -> (&Output, Option<Lookup<'_>>) {
-        let output = &self.outputs[k];
-        let lookup = match output.data() {
-            Data::Ids(_) => {
-                let dictionary = self.columns[k].dictionary(self.dictionaries);
-                Some(Lookup::Dictionary(
-                    dictionary.expect("ids index a dictionary"),
-                ))
-            }
-            Data::Values(Values::Bytes { used, .. }) => Some(Lookup::Strings(
-                &self.strings[self.regions[k].start..][..*used],
-            )),
-            Data::Values(_) => None,
-        };
-        (output, lookup)
+impl<'a> Batch<'a> {
+    /// Planned column `k`'s rows, lent as long as the batch is: a host may keep views of
+    /// every column without keeping the `Batch`.
+    pub fn column(&self, k: usize) -> Column<'a> {
+        let strings: &'a [u8] = self.strings;
+        let outputs: &'a [Output] = self.outputs;
+        let columns: &'a [ChunkReader] = self.columns;
+        let dictionary = columns[k].dictionary(self.dictionaries);
+        outputs[k].view(self.rows, &strings[self.regions[k].clone()], dictionary)
     }
 }
 
@@ -237,7 +260,7 @@ pub struct Scanner {
     /// group of no rows has empty chunks: none of its bytes are read.
     chunks: Vec<Chunk>,
     /// The first row group's columns, and its rows given in batches.
-    columns: Vec<Column>,
+    columns: Vec<ChunkReader>,
     done: u64,
     /// The order the batch rule fills columns in: the first `bytes_columns` hold byte arrays.
     order: Vec<usize>,
@@ -278,7 +301,7 @@ pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
         bytes::<Output>(n),
         config.string_bytes,
         bytes::<Range<usize>>(n),
-        bytes::<Column>(n),
+        bytes::<ChunkReader>(n),
         // The fill order and the load queue.
         bytes::<usize>(n).saturating_mul(2),
         bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
@@ -321,16 +344,26 @@ fn holds_bytes(physical: Physical) -> bool {
     )
 }
 
-/// The page arena and dictionary budget a scan of `columns` needs, and whether it needs a
-/// string buffer, from the footer alone, as a planner sizes them.
+/// The page arena, dictionary and string budgets a scan of `columns` needs, from the footer
+/// alone, as a planner sizes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budgets {
     pub page_bytes: usize,
     pub dictionary_bytes: usize,
-    /// Some column may claim the string buffer ([`string_share`]): with none, `string_bytes`
-    /// can be 0.
-    pub strings: bool,
+    /// [`STRING_BYTES`] if some column may claim the string buffer ([`string_share`]), else 0.
+    pub string_bytes: usize,
 }
+
+/// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller
+/// buffer only cuts batches short; it must still hold the longest value in each column's
+/// region, which a column whose chunk is no larger than an equal part of it always does. 4 MiB is the rule the examples measured with (`docs/scanner.md`); the footer gives
+/// no longest value to size it from.
+pub const STRING_BYTES: usize = 4 << 20;
+
+/// A scan's header buffer, which holds a page header cut between two reads. A longer header is
+/// an error, and statistics can make a header long, so it is far larger than the test files'
+/// largest (70 bytes) and still small beside the rest of a scan.
+pub const HEADER_BYTES: usize = 64 << 10;
 
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
 /// alone, so that any file the footer describes fits:
@@ -338,10 +371,15 @@ pub struct Budgets {
 /// - each page at most its chunk's uncompressed size, or twice that where the column's type and
 ///   the footer allow DELTA_BYTE_ARRAY, whose pages keep their previous value beside them in the
 ///   arena;
-/// - each dictionary at most that size, times how many times its page's size the dictionary
-///   budget charges it ([`entry_factor`]).
+/// - each dictionary at most that size, and at most what its page on disk can decompress to
+///   ([`dictionary_bound`]), times how many times its page's size the dictionary budget charges
+///   it ([`entry_factor`]).
 ///
 /// Row groups of no rows are not read, so need nothing.
+///
+/// A page cannot be bounded tighter than its chunk without reading the file, and a chunk holds
+/// many pages, so the page budget is loose: a planner with a memory limit may give pages less
+/// ([`Problem::PageTooLarge`](column::Problem::PageTooLarge) if one does not fit).
 pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
     check_columns(footer, columns)?;
     let mut most = (0usize, 0usize);
@@ -353,7 +391,7 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
             let delta = Encoding::DeltaByteArray;
             let delta = encoding::supported(physical, delta) && chunk.may_use(delta);
             let page = size.saturating_mul(if delta { 2 } else { 1 });
-            let dictionary = size.saturating_mul(entry_factor(physical));
+            let dictionary = dictionary_bound(&chunk, size).saturating_mul(entry_factor(physical));
             group = (
                 group.0.saturating_add(page),
                 group.1.saturating_add(dictionary),
@@ -365,8 +403,32 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
     Ok(Budgets {
         page_bytes: most.0,
         dictionary_bytes: most.1,
-        strings: columns.iter().any(claims),
+        string_bytes: if columns.iter().any(claims) {
+            STRING_BYTES
+        } else {
+            0
+        },
     })
+}
+
+/// The most a chunk's dictionary page can decompress to, given its chunk's decompressed `size`:
+/// what its page on disk can decompress to where the footer places it. Without a dictionary
+/// offset, a chunk whose data pages may use a dictionary may still begin with one (some writers
+/// point the data page offset at it), so it may be the whole chunk; else there is none.
+fn dictionary_bound(chunk: &footer::Chunk, size: usize) -> usize {
+    match chunk.dictionary {
+        Some(page) => {
+            let most = chunk
+                .codec
+                .ok()
+                .and_then(|codec| codec.most_decompressed(page));
+            most.map_or(size, |most| {
+                size.min(usize::try_from(most).unwrap_or(usize::MAX))
+            })
+        }
+        None if chunk.may_use(Encoding::Dictionary) => size,
+        None => 0,
+    }
 }
 
 /// How many times its page's size a dictionary's charge can be: the charge is the larger of
@@ -398,26 +460,40 @@ pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<
     claims.then_some(chunk.uncompressed)
 }
 
-/// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none,
-/// and the others all of `bytes`, in proportion to their sizes, so that their columns fill about
-/// the same rows. Allocates nothing given room for every share.
+/// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none.
+/// A share no larger than an equal part of `bytes` first gets all of its size: no value is
+/// longer than its chunk, so that column always holds its values, however large the others'
+/// chunks. The rest goes to every share in proportion to its size, so that their columns fill
+/// about the same rows, and the last region ends at `bytes`. Larger shares get no floor, so a
+/// file of no small chunks splits by size alone. Allocates nothing given room for every share.
 fn split(
     bytes: usize,
     shares: impl Iterator<Item = Option<u64>> + Clone,
     regions: &mut Vec<Range<usize>>,
 ) {
+    let equal = bytes
+        .checked_div(shares.clone().flatten().count())
+        .unwrap_or(0);
+    let floor = |share: Option<u64>| {
+        let size = share.and_then(|s| usize::try_from(s).ok());
+        size.filter(|&size| size <= equal).unwrap_or(0)
+    };
+    // At most `bytes`, as each floor is at most an equal part of it.
+    let rest = bytes - shares.clone().map(floor).sum::<usize>();
     let total: u128 = shares.clone().flatten().map(u128::from).sum();
-    // Sums scaled to below 2^64, so that `bytes` times one fits a u128.
+    // Sums scaled to below 2^64, so that `rest` times one fits a u128.
     let scale = 64u32.saturating_sub(total.leading_zeros());
-    let (mut sum, mut start) = (0u128, 0);
+    let (mut sum, mut floors, mut start) = (0u128, 0, 0);
     regions.clear();
     regions.extend(shares.map(|share| {
         sum += u128::from(share.unwrap_or(0));
-        // At most `bytes`, as `sum` is at most `total`, and all of it at the last share.
+        floors += floor(share);
+        // At most `rest`, as `sum` is at most `total`, and all of it at the last share.
         let fraction = (sum >> scale, total >> scale);
-        let end = (bytes as u128 * fraction.0)
-            .checked_div(fraction.1)
-            .unwrap_or(0) as usize;
+        let end = floors
+            + (rest as u128 * fraction.0)
+                .checked_div(fraction.1)
+                .unwrap_or(0) as usize;
         let region = start..end;
         start = end;
         region
@@ -446,7 +522,26 @@ fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check that `columns` are ascending, in the file, and can be decoded, with every chunk.
+/// Check that this build decompresses every chunk of `columns`, which [`check_columns`] passed.
+fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
+    for row_group in 0..footer.row_groups.len() {
+        for &column in columns {
+            if let Ok(codec) = footer.chunk(row_group, column).codec {
+                if !codec.decodes() {
+                    return Err(Error::Unsupported {
+                        column,
+                        row_group: Some(row_group),
+                        why: Unsupported::Codec(codec.code()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check that `columns` are ascending, in the file, and can be decoded in some build, with
+/// every chunk.
 fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
     let ascending = columns.windows(2).all(|w| w[0] < w[1]);
     if !ascending || columns.last().is_some_and(|&c| c >= footer.columns.len()) {
@@ -487,9 +582,12 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
 
 impl Scanner {
     /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer
-    /// the scan uses. Row groups are given as the scan asks for them.
+    /// the scan uses. Row groups are given as the scan asks for them. A chunk this build does
+    /// not decompress ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer and the sizing
+    /// functions accept it.
     pub fn new(footer: Footer, config: Config) -> Result<Self, Error> {
         check(&footer, &config)?;
+        check_decodes(&footer, &config.columns)?;
         let n = config.columns.len();
         let physical = |k: usize| physical(&footer, config.columns[k]);
         let id_room = |k: usize| id_room(&footer, config.columns[k]);
@@ -672,7 +770,7 @@ impl Scanner {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
                 self.columns
-                    .push(Column::new(index, g, slot, column, chunk, rows));
+                    .push(ChunkReader::new(index, g, slot, column, chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self
@@ -857,7 +955,7 @@ enum Decode {
 /// rest have taken none. From the footer, not `chunks`, which a drop changes while this is
 /// held.
 fn taken<'a>(
-    columns: &'a [Column],
+    columns: &'a [ChunkReader],
     footer: &'a Footer,
     row_groups: &'a [usize],
     config: &'a Config,
@@ -920,12 +1018,33 @@ mod tests {
     }
 
     #[test]
-    fn the_string_buffer_splits_in_proportion_among_the_columns_that_claim_it() {
+    fn the_string_buffer_splits_among_the_columns_that_claim_it() {
         let split = regions(10, &[Some(1), None, Some(3), Some(1)]);
         assert_eq!(split, [0..2, 2..2, 2..8, 8..10]);
         assert_eq!(regions(10, &[None, Some(0), None]), [0..0, 0..0, 0..0]);
         assert_eq!(regions(7, &[Some(5), None]), [0..7, 7..7]);
         assert_eq!(regions(0, &[Some(5), Some(1)]), [0..0, 0..0]);
+    }
+
+    #[test]
+    fn a_short_column_beside_a_long_one_gets_its_chunk() {
+        // An equal part is 50: the short column first gets its chunk, 10, and the rest, 90,
+        // splits by size, all but a byte of it to the long column.
+        assert_eq!(regions(100, &[Some(1_000_000), Some(10)]), [0..89, 89..100]);
+        // Two long beside one short: 5 first, then the rest, 95, by size.
+        let split = regions(100, &[Some(1 << 40), Some(5), None, Some(1 << 40)]);
+        assert_eq!(split, [0..47, 47..52, 52..52, 52..100]);
+        // Shares whose sum overflows a u64: 1 first, then the rest, 8, by size.
+        assert_eq!(regions(9, &[Some(u64::MAX), Some(1)]), [0..7, 7..9]);
+    }
+
+    #[test]
+    fn chunks_larger_than_an_equal_part_split_by_size_alone() {
+        assert_eq!(
+            regions(100, &[Some(600), Some(200), Some(200)]),
+            [0..60, 60..80, 80..100]
+        );
+        assert_eq!(regions(100, &[Some(134), Some(266)]), [0..33, 33..100]);
         assert_eq!(regions(9, &[]), []);
     }
 
@@ -951,6 +1070,7 @@ mod tests {
             start: 4,
             len: 1,
             uncompressed,
+            dictionary: None,
             codec: Ok(codec::Codec::Uncompressed),
             encodings,
         };
@@ -969,33 +1089,66 @@ mod tests {
         let footer = sized([100, 10, 3, 7]);
         let budgets = |columns: &[usize]| footer_budgets(&footer, columns);
         let all = Budgets {
-            // 100 + 2 × 10 + 3 + 7; and 100 + 10 + 32 × 3 + 2 × 7.
+            // 100 + 2 × 10 + 3 + 7; and 100 + 32 × 3 + 2 × 7, column 1's pages using no
+            // dictionary.
             page_bytes: 130,
-            dictionary_bytes: 220,
-            strings: true,
+            dictionary_bytes: 210,
+            string_bytes: STRING_BYTES,
         };
         assert_eq!(budgets(&[0, 1, 2, 3]), Ok(all));
         let no_strings = Budgets {
             page_bytes: 103,
             dictionary_bytes: 196,
-            strings: false,
+            string_bytes: 0,
         };
         assert_eq!(budgets(&[0, 2]), Ok(no_strings));
         let none = Budgets {
             page_bytes: 0,
             dictionary_bytes: 0,
-            strings: false,
+            string_bytes: 0,
         };
         assert_eq!(budgets(&[]), Ok(none));
         // Row group 2 needs more than row group 0 for these.
         let small = sized([0, 0, 0, 0]);
         let last = footer_budgets(&small, &[1, 3]).unwrap();
-        assert_eq!((last.page_bytes, last.dictionary_bytes), (3, 3));
+        assert_eq!((last.page_bytes, last.dictionary_bytes), (3, 2));
         let huge = footer_budgets(&sized([u64::MAX, 1, 0, 0]), &[0, 1]).unwrap();
         assert_eq!(
             (huge.page_bytes, huge.dictionary_bytes),
             (usize::MAX, usize::MAX)
         );
+    }
+
+    #[test]
+    fn a_dictionary_is_bound_by_its_page_on_disk() {
+        let chunk = |codec, dictionary| footer::Chunk {
+            start: 4,
+            len: 100,
+            uncompressed: 1000,
+            dictionary,
+            codec,
+            encodings: Some(Encoding::Plain.codes()),
+        };
+        let bound = |codec, dictionary| dictionary_bound(&chunk(codec, dictionary), 1000);
+        let (plain, snappy) = (Ok(codec::Codec::Uncompressed), Ok(codec::Codec::Snappy));
+        assert_eq!(bound(plain, Some(30)), 30);
+        // Snappy decompresses at most 64 bytes from 3: 30 bytes to 640.
+        assert_eq!(bound(snappy, Some(30)), 640);
+        assert_eq!(bound(snappy, Some(60)), 1000);
+        assert_eq!(bound(Ok(codec::Codec::Gzip), Some(30)), 1000);
+        assert_eq!(bound(Err(Unsupported::Codec(6)), Some(30)), 1000);
+        // No dictionary offset: none, unless the data pages may use one.
+        assert_eq!(bound(snappy, None), 0);
+        let ids = footer::Chunk {
+            encodings: Some(Encoding::Dictionary.codes()),
+            ..chunk(snappy, None)
+        };
+        assert_eq!(dictionary_bound(&ids, 1000), 1000);
+        let unknown = footer::Chunk {
+            encodings: None,
+            ..chunk(snappy, None)
+        };
+        assert_eq!(dictionary_bound(&unknown, 1000), 1000);
     }
 
     #[test]

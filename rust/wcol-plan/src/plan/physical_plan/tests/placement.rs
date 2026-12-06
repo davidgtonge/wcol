@@ -426,6 +426,7 @@ fn dictionary_page_outside_the_span_stays_with_its_row_group() {
         offset: 0,
         length: 40,
     });
+    (data.uncompressed, data.encodings, data.dictionary_bytes) = (300, Some(0b101), Some(40));
     let logical = WcolLogicalPlan {
         root: LogicalOp::Scan {
             table: "respondents".into(),
@@ -441,6 +442,11 @@ fn dictionary_page_outside_the_span_stays_with_its_row_group() {
     .unwrap();
     assert_eq!(plan.logical_reads.len(), 2);
     assert!(plan.logical_reads.iter().any(|read| read.dictionary));
+    // Both reads carry their chunk's footer fields, so they ingest as one chunk.
+    for read in &plan.logical_reads {
+        let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
+        assert_eq!(fields, (300, Some(0b101), Some(40)));
+    }
     assert!(plan.logical_reads.iter().all(|read| read.node == NodeId(0)));
     assert_eq!(plan.fetches.len(), 1);
     assert_eq!(plan.fetches[0].offset, 0);

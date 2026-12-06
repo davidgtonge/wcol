@@ -195,7 +195,7 @@ fn partial_state_wcs_edge_matches_oracle() {
 }
 
 fn result_sum_i(item: &WcolStreamItem) -> i64 {
-    let b = item.as_row_batch().expect("expected result row batch");
+    assert!(!item.is_partial_batch(), "expected result row batch");
     let mut view = Vec::new();
-    b.view_with(&mut view).slot_i64(0).unwrap().0[0]
+    item.view(&mut view).slot_i64(0).unwrap().0[0]
 }

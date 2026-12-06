@@ -22,11 +22,15 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use oracle::{first_difference, Column as Rows};
+use support::Value;
 use support::{file, watchdog, Rng};
-use wcol_scanner_v2::column::{ColumnError, Data, Entries, Problem};
+use wcol_scanner_v2::column::{ColumnError, Entries, Problem};
+use wcol_scanner_v2::encoding::Physical;
 use wcol_scanner_v2::footer::{self, Footer, Unsupported};
 use wcol_scanner_v2::schedule::Op;
-use wcol_scanner_v2::{bytes_for, Action, Batch, Config, Error, Event, Lookup, Scanner, Setting};
+use wcol_scanner_v2::{
+    bytes_for, footer_budgets, Action, Batch, Column, Config, Error, Event, Scanner, Setting,
+};
 
 /// The header buffer: room for every test file's page headers, the largest 70 bytes.
 const HEADER_BYTES: usize = 128;
@@ -36,9 +40,8 @@ const HEADER_BYTES: usize = 128;
 struct Seen {
     scans: usize,
     batches: usize,
-    /// Batches byte arrays cut short, and columns that kept rows for the next.
+    /// Batches byte arrays cut short.
     short: usize,
-    kept: usize,
     /// Batch columns of dictionary ids: byte arrays', and numbers'.
     ids: usize,
     number_ids: usize,
@@ -110,12 +113,13 @@ fn scan(
                 seen.batches += 1;
                 seen.short += usize::from(batch.rows < asked_rows);
                 for k in 0..columns {
-                    let (out, lookup) = batch.column(k);
-                    seen.kept += usize::from(out.rows() > batch.rows);
-                    if let Data::Ids(_) = out.data() {
-                        let bytes = matches!(lookup, Some(Lookup::Dictionary(Entries::Bytes(..))));
-                        seen.ids += usize::from(bytes);
-                        seen.number_ids += usize::from(!bytes);
+                    match batch.column(k) {
+                        Column::Ids {
+                            dictionary: Entries::Bytes(..),
+                            ..
+                        } => seen.ids += 1,
+                        Column::Ids { .. } => seen.number_ids += 1,
+                        _ => {}
                     }
                 }
                 to(&batch);
@@ -265,8 +269,7 @@ fn synthetic_files_decode_to_what_was_written() {
             false,
             |batch| {
                 for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-                    let (out, strings) = batch.column(k);
-                    rows::append(ours, out, batch.rows, strings);
+                    rows::append(ours, batch.column(k));
                 }
             },
         )
@@ -292,7 +295,6 @@ fn synthetic_files_decode_to_what_was_written() {
     let Seen {
         batches,
         short,
-        kept,
         ids,
         number_ids,
         full,
@@ -302,7 +304,7 @@ fn synthetic_files_decode_to_what_was_written() {
         ..
     } = seen;
     assert!(
-        batches > 3000 && short > 500 && kept > 300 && ids > 500 && number_ids > 500,
+        batches > 3000 && short > 500 && ids > 500 && number_ids > 500,
         "{seen:?}"
     );
     assert!(
@@ -345,8 +347,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             seen,
             false,
             |batch| {
-                let (out, strings) = batch.column(0);
-                rows::append(&mut ours, out, batch.rows, strings);
+                rows::append(&mut ours, batch.column(0));
             },
         )
         .unwrap();
@@ -865,4 +866,46 @@ fn row_groups_given_wrongly_are_errors() {
     // Given none at all, the scan is done at once.
     let (mut scanner, _) = asking(&file, config);
     assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
+}
+
+/// A short string column beside a long one, sized by `footer_budgets` as the engine sizes a
+/// scan: the short column's region still holds its longest value, however the buffer splits.
+#[test]
+fn footer_budgets_hold_a_short_column_beside_a_long_one() {
+    let _watchdog = watchdog();
+    let bytes = |byte: u8, len: usize| Some(Value::Bytes(vec![byte; len]));
+    for seed in 1..=8 {
+        let mut rng = Rng(seed);
+        let long = vec![bytes(b'a', 3 << 20), bytes(b'b', 3 << 20)];
+        let short = vec![bytes(b'c', 1000), bytes(b'd', 10)];
+        let layouts = [(Physical::ByteArray, false); 2];
+        let file = file::file_of(&mut rng, &layouts, vec![long, short]);
+        let budgets = footer_budgets(&file.footer, &[0, 1]).unwrap();
+        let config = Config {
+            header_bytes: wcol_scanner_v2::HEADER_BYTES,
+            ..config(
+                &mut rng,
+                vec![0, 1],
+                (
+                    budgets.page_bytes,
+                    budgets.dictionary_bytes,
+                    budgets.string_bytes,
+                ),
+            )
+        };
+        let mut seen = Seen::default();
+        let mut rows = 0;
+        scan(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            &[0],
+            &mut rng,
+            &mut seen,
+            false,
+            |batch| rows += batch.rows,
+        )
+        .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        assert_eq!(rows, 2, "seed {seed}");
+    }
 }

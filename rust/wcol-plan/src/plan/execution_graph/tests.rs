@@ -155,7 +155,10 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         crate::plan::query_dispatch::nodes_parquet_finalize_steps(&plan, &columns, &footer, 4096)
             .unwrap();
     let exec = execution_plan_for(&dispatch, &plan, &config, Some(finalize)).unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph {
+        tasks, mut edges, ..
+    } = exec
+    else {
         panic!("expected graph");
     };
     let shards = parquet_export_shard_task_ids(&tasks, &edges);
@@ -163,6 +166,19 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         shards.len(),
         partitions as usize,
         "expected one parquet shard writer per range partition"
+    );
+    // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
+    let sends_on = shards[0];
+    edges.push(ExecutionEdge {
+        from: sends_on,
+        to: u32::MAX - 1,
+        transport: EdgeTransport::Colocated,
+        partition: WHOLE_STREAM,
+    });
+    assert_eq!(
+        parquet_export_shard_task_ids(&tasks, &edges),
+        shards[1..],
+        "a writer that sends on is not a shard"
     );
 }
 
@@ -330,7 +346,11 @@ fn a_v2_job_fails_planning_before_any_program() {
         &config,
     )
     .unwrap_err();
-    assert_eq!(err, V2Refusal::ScanTaskNotBuilt.to_string());
+    // Its scans would combine, which the scan task cannot send yet (`docs/scan-task.md`).
+    let refusal = V2Refusal::ScanTask(wcol_engine_v2::scan_task::task::ScanTaskError::NotBuilt(
+        "partial states to reducers",
+    ));
+    assert_eq!(err, refusal.to_string());
 }
 
 #[test]
@@ -340,6 +360,40 @@ fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
     assert!(!v2_rank_fits(31_073, Some(100_000)));
     assert!(!v2_rank_fits(u64::MAX, Some(1)));
     assert!(!v2_rank_fits(0, None));
+}
+
+#[test]
+fn the_graph_reads_a_scan_programs_catalog() {
+    use crate::program::ScanV2;
+    use wcol_engine_v2::scan_task::program::{
+        encode_scan_program, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
+    };
+    let catalog = crate::plan::catalog_from_footer(&flat_footer());
+    let program = ScanProgram {
+        batch_rows: 512,
+        catalog: catalog.clone(),
+        source: ScanSource {
+            source: 0,
+            groups: Vec::new(),
+            row_id: None,
+            scan: ScanV2 {
+                page_bytes: 1 << 20,
+                dictionary_bytes: 1 << 20,
+                string_bytes: 1 << 20,
+                window: 4,
+                read_bytes: 1 << 20,
+                gap_bytes: 1 << 10,
+            },
+            claim_units: Vec::new(),
+        },
+        filter: Vec::new(),
+        output: ScanOutput::Rows(Rows {
+            columns: vec![0],
+            top_k: None,
+            send: RowSend::Coordinator,
+        }),
+    };
+    assert_eq!(catalog_of(&encode_scan_program(&program)), Ok(catalog));
 }
 
 /// `sql` on `flat.parquet` with two nodes and `reducers`, dispatched on the engine's host, then

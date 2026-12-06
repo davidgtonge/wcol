@@ -9,14 +9,18 @@ use std::path::PathBuf;
 
 use wcol::formats::parquet::plan_footer;
 use wcol::open_wcol_plan;
-use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
-use wcol::plan::result::rows_json;
+use wcol::plan::job_plan::{
+    job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
+};
+use wcol::plan::late_rows::LateRead;
+use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind, Wait};
 use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
 use wcol::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, PLAN_V2,
+    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_SCAN_V2, PLAN_V2,
 };
 use wcol::stream::core::Action;
+use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
 const RING: usize = 256 * 1024;
 
@@ -114,11 +118,93 @@ fn run_task(sources: &[&[u8]], program: &[u8], own_units: &[u32], wires: &[Vec<u
     }
 }
 
+/// The hint that runs a job's tasks on the v2 host.
+const V2: &str = r#","host":"v2""#;
+
+/// How many of `plan`'s tasks run a v2 scan program.
+fn scan_programs(plan: &JobPlan) -> usize {
+    match plan {
+        JobPlan::Json { exec, .. } => scan_programs_in(exec),
+        _ => 0,
+    }
+}
+
+/// Where each of `exec`'s v2 scan tasks sends its rows.
+fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_engine_v2::scan_task::program::RowSend> {
+    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Vec::new();
+    };
+    tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_SCAN_V2)
+        .map(|task| {
+            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+            match decode_scan_program(&mut cur).unwrap().output {
+                ScanOutput::Rows(rows) => rows.send,
+                ScanOutput::Combine(_) => panic!("a scan combines"),
+            }
+        })
+        .collect()
+}
+
+/// How many of `exec`'s tasks run a v2 scan program.
+fn scan_programs_in(exec: &ExecutionPlan) -> usize {
+    match exec {
+        ExecutionPlan::Graph { tasks, .. } => {
+            tasks.iter().filter(|t| t.program[5] == OP_SCAN_V2).count()
+        }
+        _ => 0,
+    }
+}
+
+/// Run a v2 scan task in a stream pool, as Workers and `run_native` do: every read it offers
+/// is taken and answered, and its output slot drained, until it finishes.
+fn run_scan_task(file: &[u8], program: &[u8], own_units: &[u32]) -> Vec<u8> {
+    run_pool(file, program, own_units, 1).remove(0)
+}
+
+/// Every port's bytes of a scan run in a stream pool with `ports` outputs: a v2 scan task or
+/// the engine's scan program. Each read it offers is taken and answered, and each slot
+/// drained, until it finishes.
+fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
+    let mut claims = claims::Claims::new(own_units);
+    let mut pool =
+        StreamPoolSession::open_graph(program, RING, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
+    let mut out = vec![Vec::new(); ports as usize];
+    loop {
+        let status = pool.step(100);
+        assert_eq!(status & STEP_FAILED, 0, "{:?}", pool.error());
+        let mut drained = false;
+        for (port, out) in out.iter_mut().enumerate() {
+            let bytes = pool.output(port as u32);
+            if !bytes.is_empty() {
+                out.extend_from_slice(bytes);
+                pool.output_release(port as u32).unwrap();
+                drained = true;
+            }
+        }
+        let (ticket, source, offset, length) = pool.read_at();
+        if ticket != 0 {
+            pool.take_read_at();
+            let bytes = match claims.answer(source) {
+                Some(unit) => unit.to_vec(),
+                None => file[offset as usize..][..length as usize].to_vec(),
+            };
+            pool.complete_read_at(ticket, bytes).unwrap();
+        } else if status & STEP_FINISHED != 0 && !drained {
+            return out;
+        } else {
+            assert!(drained || status & STEP_PROGRESS != 0, "the scan is stuck");
+        }
+    }
+}
+
 fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
     let (request, sources) = job_sources(body).unwrap();
     assert_eq!(sources.len(), files.len());
     let footers: Vec<JobFooter> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, 1024, None, None, "{}").unwrap()
+    plan_job(&request, &footers, nodes, 1024, None, None, body).unwrap()
 }
 
 /// Run a graph: (root output, or each task's output when there are no edges).
@@ -152,12 +238,12 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
     let mut wires = Vec::new();
     for edge in edges.iter().filter(|e| e.to == *root_task_id) {
         let task = tasks.iter().find(|t| t.id == edge.from).unwrap();
-        wires.push(run_task(
-            &[file],
-            &task.program,
-            task.work.as_ref().map_or(&[][..], |work| &work.own_units),
-            &[],
-        ));
+        let own_units = task.work.as_ref().map_or(&[][..], |work| &work.own_units);
+        wires.push(if task.program[5] == OP_SCAN_V2 {
+            run_scan_task(file, &task.program, own_units)
+        } else {
+            run_task(&[file], &task.program, own_units, &[])
+        });
     }
     let root = tasks.iter().find(|t| t.id == *root_task_id).unwrap();
     (
@@ -176,7 +262,12 @@ fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
 
 /// JSON for `sql` over `file` (table `t`).
 fn query(file: &[u8], sql: &str, nodes: u32) -> String {
-    match json_job(file, sql, nodes, "") {
+    json_answer(file, json_job(file, sql, nodes, ""))
+}
+
+/// A JSON plan's answer over `file`.
+fn json_answer(file: &[u8], plan: JobPlan) -> String {
+    match plan {
         JobPlan::Json {
             exec: ExecutionPlan::MetadataPartial(partial),
             columns,
@@ -209,13 +300,38 @@ fn export_sized(
 }
 
 fn export_job(file: &[u8], sql: Option<&str>, nodes: u32, target_file_bytes: u64) -> ExecutionPlan {
+    export_plan(file, sql, nodes, target_file_bytes, "", "", None)
+}
+
+/// An export's graph, with `output` (`,"name":value...`) added to its output and `hints` to
+/// its body, planned with the host's `min_bytes_per_node`.
+fn export_plan(
+    file: &[u8],
+    sql: Option<&str>,
+    nodes: u32,
+    target_file_bytes: u64,
+    output: &str,
+    hints: &str,
+    min_bytes_per_node: Option<u64>,
+) -> ExecutionPlan {
     let sql = sql
         .map(|sql| format!(r#""sql":{sql:?},"#))
         .unwrap_or_default();
     let body = format!(
-        r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}}}}}"#
+        r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
-    let JobPlan::Parquet { exec, prefix, .. } = job(&body, &[file], nodes) else {
+    let (request, _) = job_sources(&body).unwrap();
+    let footers = [footer(file)];
+    let plan = plan_job(
+        &request,
+        &footers,
+        nodes,
+        1024,
+        min_bytes_per_node,
+        None,
+        &body,
+    );
+    let Ok(JobPlan::Parquet { exec, prefix, .. }) = plan else {
         panic!("expected a parquet plan");
     };
     assert_eq!(prefix, "out/");
@@ -599,6 +715,187 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
     assert_eq!(hits_exchange_keys(q8).len(), 2);
 }
 
+/// A job that asks for scanner v2 has each node's scan sized at dispatch, from the node's own
+/// chunks and the planner's reads; a scan over the limit is a plan error, not the engine's scan.
+#[test]
+fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
+    use wcol::exec::colocated_plan::{open_fragment_graph, SCANNER_V2_ON_OLD_HOST};
+    use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
+    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let fragments = |sql: &str, config: &PhysicalPlannerConfig| {
+        let (dispatch, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, config)?;
+        let QueryDispatch::Nodes(programs) = dispatch else {
+            panic!("{sql}: node programs");
+        };
+        Ok::<_, String>(
+            programs
+                .iter()
+                .map(|p| decode_node_fragment_program(&p.program).unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let scans = |sql: &str, config: &PhysicalPlannerConfig| {
+        let fragments = fragments(sql, config)?;
+        Ok::<_, String>(
+            fragments
+                .into_iter()
+                .map(|(_, _, f)| f.scan)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let q1 = "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0";
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let mut config = PhysicalPlannerConfig::for_coordinator(32);
+    assert!(scans(q1, &config)
+        .unwrap()
+        .iter()
+        .all(|scan| *scan == Scan::Engine));
+
+    config.parquet_scanner = ParquetScanner::V2;
+    let sized = scans(q1, &config).unwrap();
+    assert!(!sized.is_empty());
+    for scan in sized {
+        let Scan::V2(scan) = scan else {
+            panic!("a v2 job's scans are v2's");
+        };
+        assert!(scan.page_bytes > 0);
+        // AdvEngineID holds numbers: the scan needs no string buffer.
+        assert_eq!(scan.string_bytes, 0);
+        let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
+        assert_eq!(reads, (8, 2 << 20, 128 << 10));
+    }
+    // Only the v2 host's scan task runs them: GraphHost refuses, and does not scan them its way.
+    let (_, catalog, fragment) = fragments(q1, &config).unwrap().remove(0);
+    let opened = open_fragment_graph(32_768, catalog, &fragment, Default::default());
+    assert_eq!(opened.err().as_deref(), Some(SCANNER_V2_ON_OLD_HOST));
+    // Scanner v2's footer is built from the reads, so each read carries its chunk's footer
+    // fields as the file has them.
+    let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
+    let mut dictionaries = 0;
+    for (_, catalog, fragment) in fragments(q, &config).unwrap() {
+        for read in &fragment.logical_reads {
+            let name = &catalog[read.column as usize].name;
+            let leaf = footer
+                .leaves
+                .iter()
+                .position(|leaf| &leaf.name == name)
+                .unwrap();
+            let chunk = footer
+                .chunks
+                .iter()
+                .find(|c| c.row_group == read.row_group && c.leaf as usize == leaf)
+                .unwrap();
+            let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
+            assert_eq!(
+                fields,
+                (
+                    chunk.uncompressed_size,
+                    chunk.encodings,
+                    chunk.dictionary_bytes
+                )
+            );
+            dictionaries += usize::from(read.dictionary_bytes.is_some());
+        }
+    }
+    assert!(dictionaries > 0, "SearchPhrase's chunks have dictionaries");
+    // A scan whose reads and batch outputs alone reach the limit is refused: every column, in
+    // batches of 65,536 rows.
+    let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
+    assert!(
+        refused.contains("resource limit: scanner v2 needs"),
+        "{refused}"
+    );
+}
+
+/// Scanner v2 reads a wide row top-k late when one pass does not fit it whole, where the
+/// engine's scanner goes by `wide_bytes`, and reads its rows back in small batches.
+#[test]
+fn scanner_v2_reads_wide_rows_late_when_one_pass_does_not_fit() {
+    use wcol::exec::operators::RowBatchWcsEgress;
+    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead, READ_BACK_BATCH_ROWS};
+    use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
+    use wcol::program::row_id::{row_id, RowPosition};
+    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let objects = [("hits", &footer)];
+    let engine = PhysicalPlannerConfig::for_coordinator(32);
+    let v2 = PhysicalPlannerConfig {
+        parquet_scanner: ParquetScanner::V2,
+        ..engine.clone()
+    };
+    let late = |sql, config| plan_late_pick(sql, &objects, 32_768, config).unwrap();
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
+    // The subset's printed-only columns are under `wide_bytes`, but scanner v2 cannot hold
+    // every column's pages and dictionaries at once.
+    assert!(late(q23, &engine).is_none());
+    let (_, _, pick) = late(q23, &v2).expect("scanner v2 reads Q23 late");
+    assert!(late(narrow, &v2).is_none(), "a narrow top-k is one pass");
+
+    // A pick of a row in every row group: each read-back scan is scanner v2's, in small batches.
+    let mut row_groups: Vec<u32> = footer.chunks.iter().map(|c| c.row_group).collect();
+    row_groups.dedup();
+    let ids: Vec<i64> = row_groups
+        .iter()
+        .map(|&row_group| {
+            row_id(RowPosition {
+                source: 0,
+                row_group,
+                row: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    let mut batch = wcol::OwnedWcolBatch::empty();
+    let rows = ids.len();
+    batch.push_i64_column(pick[0].column, ids, vec![1; rows]);
+    batch.set_row_count(rows).unwrap();
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(batch).unwrap();
+    egress.push_end().unwrap();
+    let (mut picked, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
+    while egress.has_pending_output() {
+        let n = egress.poll_write(&mut buf).unwrap();
+        picked.extend_from_slice(&buf[..n]);
+    }
+    let read_back = |config| {
+        let LateRead::Graph(
+            ExecutionPlan::Graph {
+                tasks,
+                root_task_id,
+                ..
+            },
+            _,
+        ) = plan_late_read(q23, &objects, &picked, 32_768, config).unwrap()
+        else {
+            panic!("a read-back graph");
+        };
+        let scans: Vec<_> = tasks
+            .iter()
+            .filter(|task| task.id != root_task_id)
+            .map(|task| decode_node_fragment_program(&task.program).unwrap())
+            .collect();
+        assert!(scans.len() > 1, "column groups");
+        scans
+    };
+    for (batch_rows, _, fragment) in read_back(&v2) {
+        assert_eq!(batch_rows, READ_BACK_BATCH_ROWS);
+        assert!(matches!(fragment.scan, Scan::V2(_)));
+    }
+    // The engine's scanner reads back in the job's batches.
+    let mut wide = engine.clone();
+    wide.late_rows.wide_bytes = 0;
+    for (batch_rows, _, fragment) in read_back(&wide) {
+        assert_eq!(batch_rows, 32_768);
+        assert_eq!(fragment.scan, Scan::Engine);
+    }
+}
+
 /// Distinct exchange keys on the full hits footer at the hosted shape (32 scans, 64 reducers).
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
@@ -898,6 +1195,27 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));
 }
 
+/// A v2 job's row queries give the engine host's rows: its scans are the v2 host's scan tasks,
+/// run in a stream pool, on one node and on three that claim their units.
+#[test]
+fn a_v2_row_job_gives_the_engine_hosts_rows() {
+    let file = fixture();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT p, d FROM t WHERE d > 30",
+        "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
+        "SELECT d FROM t WHERE p < 5000000 LIMIT 20",
+    ] {
+        for nodes in [1, 3] {
+            let engine = query(&file, sql, nodes);
+            assert!(engine.len() > 10, "{sql}: {engine}");
+            let v2 = json_job(&file, sql, nodes, V2);
+            assert!(scan_programs(&v2) > 0, "{sql}: no scan task on the v2 host");
+            assert_eq!(json_answer(&file, v2), engine, "{sql} on {nodes} nodes");
+        }
+    }
+}
+
 /// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.
 fn native_orders() -> impl Iterator<Item = Order> {
     std::iter::once(Order::Tiers).chain((0..20).map(Order::Seeded))
@@ -1000,6 +1318,381 @@ fn run_native_writes_what_run_graph_does_in_every_order() {
             );
         }
     }
+}
+
+/// `run_native` runs a v2 row job's scan tasks: in every order, its rows are the engine
+/// host's, on one node and on three that claim their units. An ordered answer has them in
+/// the same order.
+#[test]
+fn run_native_runs_v2_row_jobs_to_the_engine_hosts_rows() {
+    let file = fixture();
+    // Unordered answers stay under the 1000-row cap, which may keep any of their rows.
+    for (sql, ordered) in [
+        ("SELECT * FROM t WHERE d < 3", false),
+        ("SELECT p, d FROM t WHERE d > 30 AND p < 200000000", false),
+        ("SELECT d, p FROM t ORDER BY p DESC, d LIMIT 7", true),
+        (
+            "SELECT * FROM t WHERE p > 1000000 ORDER BY p, d LIMIT 9 OFFSET 2",
+            true,
+        ),
+    ] {
+        for nodes in [1, 3] {
+            let expected = json_rows(&query(&file, sql, nodes), !ordered);
+            assert!(
+                (1..1000).contains(&expected.len()),
+                "{sql}: {} rows",
+                expected.len()
+            );
+            let JobPlan::Json {
+                exec,
+                columns,
+                row_cap,
+                ..
+            } = json_job(&file, sql, nodes, V2)
+            else {
+                panic!("expected json");
+            };
+            for order in native_orders() {
+                let out = native(&file, &exec, order);
+                let rows = json_rows(&rows_json(&columns, &out[0], row_cap).unwrap(), !ordered);
+                assert_eq!(rows, expected, "{sql} on {nodes}, {order:?}");
+            }
+        }
+    }
+}
+
+/// Every row of Parquet `file`, as JSON, under a cap no fixture reaches.
+fn every_row(file: &[u8]) -> Vec<String> {
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT * FROM t","output":{"format":"json","rowCap":1000000}}"#;
+    json_rows(&json_answer(file, job(body, &[file], 1)), false)
+}
+
+/// v2 exports write the engine host's bytes: each scan's file, partitioned files, and
+/// ordered files, sorted at the root on one node and by range workers on two and three. In
+/// every order of `run_native` their rows are the same; in tier order, so are their bytes.
+#[test]
+fn v2_exports_write_the_engine_hosts_files() {
+    use wcol_engine_v2::scan_task::program::RowSend;
+    type Sends = fn(&RowSend) -> bool;
+    let file = fixture();
+    let parquet: Sends = |send| matches!(send, RowSend::Parquet { partition_columns, .. } if partition_columns.is_empty());
+    let partitioned: Sends = |send| matches!(send, RowSend::Parquet { partition_columns, .. } if !partition_columns.is_empty());
+    let cases: [(Option<&str>, &str, Option<Sends>); 5] = [
+        (None, "", Some(parquet)),
+        (
+            Some("SELECT p, d FROM t WHERE p > 1000000"),
+            "",
+            Some(parquet),
+        ),
+        (
+            Some("SELECT d, p FROM t WHERE d < 10"),
+            r#","partitionBy":["d"]"#,
+            Some(partitioned),
+        ),
+        // Ordered: sorted at the root on one node, else split by range.
+        (Some("SELECT d, p FROM t ORDER BY p, d"), "", None),
+        (
+            Some("SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p"),
+            "",
+            None,
+        ),
+    ];
+    // A target file of one byte spreads every export over all its nodes.
+    for nodes in [1, 2, 3] {
+        for (sql, output, sends) in cases {
+            let sends = sends.unwrap_or(if nodes == 1 {
+                |send| matches!(send, RowSend::Coordinator)
+            } else {
+                |send| matches!(send, RowSend::Ranges { .. })
+            });
+            let name = format!("{sql:?}{output} on {nodes}");
+            let engine = export_plan(&file, sql, nodes, 1, output, "", Some(1));
+            let v2 = export_plan(&file, sql, nodes, 1, output, V2, Some(1));
+            let sent = scan_sends(&v2);
+            assert_eq!(sent.len(), nodes as usize, "{name}: {sent:?}");
+            assert!(sent.iter().all(sends), "{name}: {sent:?}");
+            let expected = native(&file, &engine, Order::Tiers);
+            assert!(expected.iter().any(|bytes| !bytes.is_empty()), "{name}");
+            assert!(
+                native(&file, &v2, Order::Tiers) == expected,
+                "{name}: bytes"
+            );
+            let rows = |parts: &[Vec<u8>]| -> Vec<String> {
+                let mut rows: Vec<String> = parts
+                    .iter()
+                    // Partitioned frames are compared as bytes; a node whose rows were all
+                    // filtered out writes a file with no row groups.
+                    .filter(|part| {
+                        part.starts_with(b"PAR1") && !footer(part).plan.chunks.is_empty()
+                    })
+                    .flat_map(|part| every_row(part))
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let expected = rows(&expected);
+            for order in native_orders() {
+                assert_eq!(
+                    rows(&native(&file, &v2, order)),
+                    expected,
+                    "{name}, {order:?}"
+                );
+            }
+        }
+    }
+}
+
+/// v2 scans that split their rows by range send each range the rows the engine's scan
+/// sends it, port by port: what each range worker reads is the same on either host.
+#[test]
+fn v2_range_scans_send_the_engine_hosts_rows() {
+    use wcol::plan::result::ResultColumn;
+    use wcol_engine_v2::scan_task::program::{decode_scan_program, RowSend, ScanOutput};
+    let file = fixture();
+    // The last query's rows all sort before the split, so its upper range gets nothing.
+    for (sql, reached) in [
+        ("SELECT d, p FROM t ORDER BY p, d", 2),
+        ("SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p", 2),
+        ("SELECT p, d FROM t WHERE p < 100000000 ORDER BY p", 1),
+    ] {
+        let engine = export_plan(&file, Some(sql), 3, 1, "", "", Some(1));
+        let v2 = export_plan(&file, Some(sql), 3, 1, "", V2, Some(1));
+        let (ExecutionPlan::Graph { tasks: old, .. }, ExecutionPlan::Graph { tasks: new, .. }) =
+            (&engine, &v2)
+        else {
+            panic!("graphs");
+        };
+        let scans: Vec<_> = new
+            .iter()
+            .filter(|task| task.program[5] == OP_SCAN_V2)
+            .collect();
+        assert_eq!(scans.len(), 3, "{sql}");
+        for (task, old) in scans.into_iter().zip(old) {
+            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+            let ScanOutput::Rows(rows) = decode_scan_program(&mut cur).unwrap().output else {
+                panic!("{sql}: a scan combines");
+            };
+            let RowSend::Ranges { splits, .. } = &rows.send else {
+                panic!("{sql}: {:?}", rows.send);
+            };
+            let ports = splits.len() as u32 + 1;
+            let columns: Vec<ResultColumn> = rows
+                .columns
+                .iter()
+                .map(|&column| ResultColumn {
+                    name: column.to_string(),
+                    column,
+                })
+                .collect();
+            let ranges = |bytes: Vec<Vec<u8>>| -> Vec<Vec<String>> {
+                bytes
+                    .iter()
+                    .map(|port| {
+                        let mut rows = json_rows(&rows_json(&columns, port, 0).unwrap(), true);
+                        rows.sort();
+                        rows
+                    })
+                    .collect()
+            };
+            let own_units = |task: &wcol::plan::ExecutionTask| {
+                task.work
+                    .as_ref()
+                    .map_or(Vec::new(), |work| work.own_units.clone())
+            };
+            let old_bytes = run_pool(&file, &old.program, &own_units(old), ports);
+            let new_bytes = run_pool(&file, &task.program, &own_units(task), ports);
+            let expected = ranges(old_bytes.clone());
+            let ranges_reached = expected.iter().filter(|rows| !rows.is_empty()).count();
+            assert_eq!(ranges_reached, reached, "{sql}");
+            assert_eq!(
+                ranges(new_bytes.clone()),
+                expected,
+                "{sql}, task {}",
+                task.id
+            );
+            assert!(new_bytes == old_bytes, "{sql}, task {}: bytes", task.id);
+            let short = StreamPoolSession::open_graph(
+                &task.program,
+                RING,
+                0,
+                ports - 1,
+                64 << 10,
+                64 << 10,
+                1,
+            );
+            assert!(short.is_err(), "{sql}: a pool short of a port opened");
+        }
+    }
+}
+
+/// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
+/// root or a range sort's range workers, never a hash reducer, which sends on. A hash
+/// export finds none: the engine host tags its parts with the reducer's id, not the shard
+/// export task's, so a concat over the shard export tasks would miss them.
+#[test]
+fn shard_writers_are_the_parquet_sinks() {
+    use wcol::plan::execution_graph::parquet_export_shard_task_ids;
+    use wcol::plan::output_plan::OutputFinalizer;
+    let file = fixture();
+    let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    for (sql, hints, nodes, writers) in [
+        (group, "", 3, 1),
+        (group, r#","hashReducers":2"#, 3, 0),
+        ("SELECT d, p FROM t ORDER BY p, d", "", 2, 2),
+        ("SELECT d, p FROM t ORDER BY p, d", "", 3, 2),
+    ] {
+        let single_file = r#","layout":"single_file""#;
+        let exec = export_plan(&file, Some(sql), nodes, 1, single_file, hints, Some(1));
+        let ExecutionPlan::Graph {
+            tasks,
+            edges,
+            root_task_id,
+            finalizer,
+            ..
+        } = &exec
+        else {
+            panic!("{sql}: a graph");
+        };
+        let shards = parquet_export_shard_task_ids(tasks, edges);
+        match finalizer {
+            OutputFinalizer::ConcatParquet { partition_order } if writers > 1 => {
+                assert_eq!(partition_order, &shards, "{sql}{hints}: concat order")
+            }
+            OutputFinalizer::None if writers <= 1 => {}
+            other => panic!("{sql}{hints} on {nodes}: {other:?}"),
+        }
+        assert_eq!(shards.len(), writers, "{sql}{hints} on {nodes}: {shards:?}");
+        for id in &shards {
+            assert!(
+                !edges.iter().any(|edge| edge.from == *id),
+                "{sql}: {id} sends on"
+            );
+            let task = tasks.iter().find(|task| task.id == *id).unwrap();
+            assert_ne!(task.program[5], OP_HASH_REDUCER, "{sql}: a reducer writes");
+        }
+        if writers == 0 {
+            continue;
+        }
+        if writers == 1 {
+            assert_eq!(shards, [*root_task_id], "{sql}: the gather's root");
+        } else {
+            let fed: Vec<u32> = shards
+                .iter()
+                .map(|id| edges.iter().filter(|edge| edge.to == *id).count() as u32)
+                .collect();
+            assert!(fed.iter().all(|&inputs| inputs > 0), "{sql}: {fed:?}");
+        }
+    }
+}
+
+/// A late row job's answer, as the coordinator gets it: `run` runs the pick graph, then the
+/// read-back graph planned from its rows, and the rows are joined by row id in pick order.
+/// Its scans read the job's batches of 32,768 rows; a v2 read-back's scan tasks read
+/// `READ_BACK_BATCH_ROWS`.
+fn late_answer(
+    file: &[u8],
+    body: &str,
+    nodes: u32,
+    run: &dyn Fn(&ExecutionPlan) -> Vec<u8>,
+) -> String {
+    use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
+    use wcol_engine_v2::scan_task::program::decode_scan_program;
+    const BATCH_ROWS: u32 = 32_768;
+    let request = PlanRequest {
+        max_nodes: nodes,
+        batch_rows: BATCH_ROWS,
+        body,
+        footers: vec![footer(file)],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let (job, _) = job_sources(body).unwrap();
+    let JobPlan::LateRows {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_job(&job, &request.footers, nodes, BATCH_ROWS, None, None, body).unwrap()
+    else {
+        panic!("{body}: rows are not read late");
+    };
+    let picked = run(&exec);
+    let row_id = columns[0].column;
+    let order = i64_column_values(&picked, row_id).unwrap();
+    let (columns, rows) = match plan_job_late_read(&request, &picked).unwrap() {
+        LateRead::Nothing(columns) => (columns, Vec::new()),
+        LateRead::Graph(exec, columns) => {
+            let ExecutionPlan::Graph { tasks, .. } = &exec else {
+                panic!("a read-back graph");
+            };
+            let reads: Vec<u32> = tasks
+                .iter()
+                .filter(|task| task.program[5] == OP_SCAN_V2)
+                .map(|task| {
+                    let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+                    decode_scan_program(&mut cur).unwrap().batch_rows
+                })
+                .collect();
+            assert!(!reads.is_empty(), "{body}: no scan task reads back");
+            assert!(
+                reads.iter().all(|&rows| rows == READ_BACK_BATCH_ROWS),
+                "{reads:?}"
+            );
+            (columns, run(&exec))
+        }
+    };
+    rows_by_id_json(&columns, row_id, &order, &rows, row_cap).unwrap()
+}
+
+/// Q23 on the v2 host reads its rows late, as scanner v2 must: the pick graph's scans and the
+/// read-back's are scan tasks, and its rows are the engine host's one-pass rows, through
+/// `run_graph` and through `run_native` in tier order and a seeded one.
+#[test]
+fn q23_reads_its_rows_late_on_the_v2_host() {
+    let file = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
+    )
+    .unwrap();
+    let sql = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let nodes = 4;
+    let expected = query(&file, sql, nodes);
+    assert!(expected.contains("google"), "{expected}");
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{V2}}}"#
+    );
+    let graph = |exec: &ExecutionPlan| {
+        assert!(scan_programs_in(exec) > 0, "no scan task picks");
+        run_graph(&file, exec).1.remove(0)
+    };
+    assert_eq!(
+        late_answer(&file, &body, nodes, &graph),
+        expected,
+        "run_graph"
+    );
+    for order in [Order::Tiers, Order::Seeded(7)] {
+        let native = |exec: &ExecutionPlan| native(&file, exec, order).remove(0);
+        assert_eq!(
+            late_answer(&file, &body, nodes, &native),
+            expected,
+            "{order:?}"
+        );
+    }
+}
+
+/// A v2 job whose scans would combine fails planning: the scan task cannot send partial
+/// states yet, and the job never runs on the engine's host instead.
+#[test]
+fn a_v2_aggregate_job_is_refused_at_planning() {
+    let file = fixture();
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) FROM t GROUP BY d","host":"v2","output":{"format":"json"}}"#;
+    let (request, _) = job_sources(body).unwrap();
+    let Err(err) = plan_job(&request, &[footer(&file)], 2, 1024, None, None, body) else {
+        panic!("a v2 aggregate job planned");
+    };
+    assert!(
+        err.contains("cannot send partial states to reducers"),
+        "{err}"
+    );
 }
 
 /// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,

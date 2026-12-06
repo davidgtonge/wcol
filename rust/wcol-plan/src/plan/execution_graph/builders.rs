@@ -541,7 +541,8 @@ pub fn build_range_sort_graph(
         tasks.push(ExecutionTask {
             id: worker_base + partition,
             slot: SlotId(last_scan + 1 + partition),
-            program: crate::program::encode_coordinator_program(1, &steps),
+            // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
+            program: crate::program::encode_coordinator_program(scan_count, &steps),
             request_count: 0,
             fetched_bytes: 0,
             work: None,

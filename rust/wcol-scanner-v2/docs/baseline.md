@@ -183,8 +183,8 @@ latency ms   window 1      2      4      8     16    (queued 2 / 16)
 - **Per-column string buffers multiplied,** against the crate's rule of one budget for the scan:
   112 MiB of the 194 MiB for every hits column, 100 MiB of it in the 25 columns read as
   dictionary ids, which never used theirs. Now one buffer is split for each row group among
-  the columns whose pages may hold values, in proportion to their chunks' sizes
-  (`docs/scanner.md`, decision 5).
+  the columns whose pages may hold values, in proportion to their chunks' sizes, after chunks
+  no larger than an equal part get all of theirs (`docs/scanner.md`, decision 5).
 
 ## Every column
 

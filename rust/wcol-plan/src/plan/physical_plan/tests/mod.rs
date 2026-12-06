@@ -20,6 +20,9 @@ pub(super) fn draft(offset: u64, length: u64) -> DraftRead {
         length,
         dictionary: false,
         codec: 0,
+        uncompressed: length,
+        encodings: None,
+        dictionary_bytes: None,
     }
 }
 
@@ -37,6 +40,9 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
         dictionary_in_span: false,
         dictionary_page: None,
         codec: 0,
+        uncompressed: length,
+        encodings: None,
+        dictionary_bytes: None,
         int_range: None,
     }
 }

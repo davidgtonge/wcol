@@ -5,10 +5,10 @@ use crate::oracle::{self, Column as Rows, Values};
 use crate::support::file;
 use crate::support::Value;
 use wcol_engine::formats::parquet::schema::{Chunk as EngineChunk, Leaf};
-use wcol_scanner_v2::column::{self, Data, Entries, Output};
+use wcol_scanner_v2::column::Entries;
 use wcol_scanner_v2::encoding::Physical;
 use wcol_scanner_v2::page::ColumnType;
-use wcol_scanner_v2::Lookup;
+use wcol_scanner_v2::Column;
 
 pub fn is_bytes(physical: Physical) -> bool {
     matches!(
@@ -55,61 +55,50 @@ pub fn empty(physical: Physical) -> Rows {
     }
 }
 
-/// What `out`'s rows index, for a column read alone: its byte arrays' values, at the front of
-/// its string region `strings`, or its `dictionary`.
-pub fn lookup<'a>(
-    out: &Output,
-    strings: &'a [u8],
-    dictionary: Option<Entries<'a>>,
-) -> Option<Lookup<'a>> {
-    match out.data() {
-        Data::Ids(_) => dictionary.map(Lookup::Dictionary),
-        Data::Values(column::Values::Bytes { used, .. }) => {
-            Some(Lookup::Strings(&strings[..*used]))
-        }
-        Data::Values(_) => None,
-    }
-}
-
-/// Append a batch's first `n` rows of `out`, given what its rows index, dictionary ids
-/// resolved.
-pub fn append(rows: &mut Rows, out: &Output, n: usize, lookup: Option<Lookup>) {
-    let present = &out.present()[..n];
+/// Append a batch's rows of a column, dictionary ids resolved.
+pub fn append(rows: &mut Rows, column: Column) {
+    let present = column.present();
     rows.present.extend(present.iter().map(|&p| p != 0));
-    let start = |ends: &[u32], k: usize| k.checked_sub(1).map_or(0, |k| ends[k] as usize);
-    match (out.data(), lookup) {
-        (Data::Ids(ids), Some(Lookup::Dictionary(entries))) => {
-            for (&id, &p) in ids[..n].iter().zip(present) {
+    match (column, &mut rows.values) {
+        (Column::Int64 { values, .. }, Values::Int(o)) => o.extend(values),
+        (Column::Double { values, .. }, Values::Float(o)) => o.extend(values),
+        (
+            Column::Bytes { offsets, bytes, .. },
+            Values::Bytes {
+                offsets: o,
+                bytes: b,
+            },
+        ) => {
+            assert_eq!(offsets[0], 0, "offsets start at 0");
+            assert_eq!(
+                offsets.len(),
+                present.len() + 1,
+                "an offset a row, and the first"
+            );
+            assert_eq!(
+                bytes.len(),
+                offsets[present.len()] as usize,
+                "the batch's bytes only"
+            );
+            for w in offsets.windows(2) {
+                b.extend(&bytes[w[0] as usize..w[1] as usize]);
+                o.push(b.len() as u32);
+            }
+        }
+        (
+            Column::Ids {
+                ids, dictionary, ..
+            },
+            values,
+        ) => {
+            for (&id, &p) in ids.iter().zip(present) {
                 match p {
-                    0 => push_null(&mut rows.values),
-                    _ => push_entry(&mut rows.values, entries, id as usize),
+                    0 => push_null(values),
+                    _ => push_entry(values, dictionary, id as usize),
                 }
             }
         }
-        (Data::Values(values), lookup) => match (values, &mut rows.values) {
-            (column::Values::Bools(v), Values::Int(o)) => {
-                o.extend(v[..n].iter().map(|&b| i64::from(b)))
-            }
-            (column::Values::Int32(v), Values::Int(o)) => {
-                o.extend(v[..n].iter().map(|&x| i64::from(x)))
-            }
-            (column::Values::Int64(v), Values::Int(o)) => o.extend(&v[..n]),
-            (column::Values::Float(v), Values::Float(o)) => {
-                o.extend(v[..n].iter().map(|&x| f64::from(x)))
-            }
-            (column::Values::Double(v), Values::Float(o)) => o.extend(&v[..n]),
-            (column::Values::Bytes { ends, .. }, Values::Bytes { offsets, bytes }) => {
-                let Some(Lookup::Strings(data)) = lookup else {
-                    panic!("byte-array values given {lookup:?}");
-                };
-                for row in 0..n {
-                    bytes.extend(&data[start(ends, row)..ends[row] as usize]);
-                    offsets.push(bytes.len() as u32);
-                }
-            }
-            _ => unreachable!("values of the column's type"),
-        },
-        (Data::Ids(_), lookup) => panic!("ids given {lookup:?}"),
+        (column, _) => unreachable!("{column:?} for the column's type"),
     }
 }
 
@@ -194,6 +183,7 @@ pub fn engine_rows(
         uncompressed_size: chunk.uncompressed as u64,
         has_dictionary: chunk.dictionary,
         dictionary_bytes: None,
+        encodings: None,
         has_page_index: false,
         rows: rows as i64,
         min_i64: None,

@@ -8,6 +8,9 @@ pub(super) struct DraftRead {
     pub(super) length: u64,
     pub(super) dictionary: bool,
     pub(super) codec: i32,
+    pub(super) uncompressed: u64,
+    pub(super) encodings: Option<u64>,
+    pub(super) dictionary_bytes: Option<u64>,
 }
 
 pub(super) struct Unit {
@@ -189,6 +192,9 @@ pub(super) fn row_group_unit(
                         length: page.length,
                         dictionary: true,
                         codec: chunk.codec,
+                        uncompressed: chunk.uncompressed,
+                        encodings: chunk.encodings,
+                        dictionary_bytes: chunk.dictionary_bytes,
                     });
                 }
             }
@@ -198,6 +204,9 @@ pub(super) fn row_group_unit(
                 length: chunk.length,
                 dictionary,
                 codec: chunk.codec,
+                uncompressed: chunk.uncompressed,
+                encodings: chunk.encodings,
+                dictionary_bytes: chunk.dictionary_bytes,
             });
         }
     }
@@ -464,6 +473,9 @@ pub(super) fn number_reads(
                 length: draft.length,
                 dictionary: draft.dictionary,
                 codec: draft.codec,
+                uncompressed: draft.uncompressed,
+                encodings: draft.encodings,
+                dictionary_bytes: draft.dictionary_bytes,
                 fetch_id: 0,
                 pieces: Vec::new(),
             });

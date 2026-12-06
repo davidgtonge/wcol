@@ -16,6 +16,12 @@ pub struct ChunkMeta {
     pub dictionary_page: Option<ByteSpan>,
     /// Parquet compression codec of the column chunk (a decoder input).
     pub codec: i32,
+    /// Its pages' bytes once decompressed, headers included.
+    pub uncompressed: u64,
+    /// The encodings its data pages may use ([`crate::formats::parquet::Chunk::encodings`]).
+    pub encodings: Option<u64>,
+    /// Its dictionary page's bytes on disk ([`crate::formats::parquet::Chunk::dictionary_bytes`]).
+    pub dictionary_bytes: Option<u64>,
     /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
     pub int_range: Option<(i64, i64)>,
 }
@@ -116,6 +122,9 @@ impl ParquetMetadataCatalog {
                                 dictionary_in_span: chunk.has_dictionary,
                                 dictionary_page: None,
                                 codec: chunk.codec,
+                                uncompressed: chunk.uncompressed_size,
+                                encodings: chunk.encodings,
+                                dictionary_bytes: chunk.dictionary_bytes,
                                 int_range: int_range(chunk.min_i64, chunk.max_i64),
                             })
                             .collect(),

@@ -17,30 +17,42 @@ pub mod graph {
 }
 
 pub mod ir {
-    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind};
+    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Scalar};
+}
+
+/// The scan task's test fragment and catalog.
+#[cfg(feature = "test-fixtures")]
+pub mod fixtures {
+    pub use crate::program::scan_v2::fixtures::{catalog, two_row_groups};
 }
 
 pub mod program {
+    pub use crate::ops::iterative::KMeansConfig;
+    pub use crate::program::codec;
     pub use crate::program::coordinator::{
         encode_coordinator_steps, encode_finalize_program, ExportColumn,
     };
+    pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
     pub use crate::program::stream_program::{
-        encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
-        OP_HASH_REDUCER_V2,
+        encode_catalog, encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
+        OP_HASH_REDUCER_V2, OP_SCAN_V2,
     };
     pub use crate::program::to_ir;
-    pub use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+    pub use crate::program::types::{
+        AggExpr, AggKind, ClaimUnit, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
+    };
     pub use crate::program::{
         decode_coordinator_steps, decode_hash_reducer_program, decode_schema_inputs,
         encode_hash_reducer_body, encode_hash_reducer_program, encode_schema_inputs,
-        CoordinatorStep, HashReducerProgram,
+        CoordinatorStep, FragmentError, FragmentStep, HashReducerProgram, IngestGroup,
+        IngestGroupChunk, NodeFragment, PartitionInput,
     };
 }
 
 pub mod query {
     pub use crate::ops::finalize::push_wide_integer_column;
     pub use crate::ops::query::batch::{
-        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchQuery,
+        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter, BatchQuery,
     };
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;
@@ -50,9 +62,26 @@ pub mod query {
     };
 }
 
-/// What a task's row output is built from.
+/// What a task's row output is built from: the projection, the top-k, the row egress and
+/// ingress, the range split, and the Parquet encoders.
 pub mod rows {
     pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
+    pub use crate::formats::parquet::{
+        sink_columns, ParquetEncode, ParquetEncodeConfig, PartitionedParquetEncode,
+    };
+    pub use crate::ops::{
+        split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,
+    };
+}
+
+/// What scanner v2 reads with: its sizing and footer, claims, and row ids.
+pub mod scan {
+    pub use crate::ops::parquet_source::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+    pub use crate::program::row_id::{row_id, RowPosition};
+    pub use crate::program::scan_v2::{
+        chunk_columns, fragment_footer, groups_footer, scan_config, FragmentFooter, Scan, ScanV2,
+        ScanV2Error,
+    };
 }
 
 pub mod spill {
@@ -68,5 +97,5 @@ pub mod stream {
     pub use crate::stream::core::Action;
     pub use crate::stream::partials::{partial_snapshot_from_wire, partial_state_payloads};
     pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
-    pub use crate::stream::OwnedWcolBatch;
+    pub use crate::stream::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
 }

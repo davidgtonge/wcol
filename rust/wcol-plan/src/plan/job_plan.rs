@@ -542,13 +542,13 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
 }
 
 /// A host planning request: the job, its footers, and the host's planner overrides.
-struct PlanRequest<'a> {
-    max_nodes: u32,
-    batch_rows: u32,
-    body: &'a str,
-    footers: Vec<JobFooter>,
-    min_bytes_per_node: Option<u64>,
-    hash_reducers: Option<u32>,
+pub struct PlanRequest<'a> {
+    pub max_nodes: u32,
+    pub batch_rows: u32,
+    pub body: &'a str,
+    pub footers: Vec<JobFooter>,
+    pub min_bytes_per_node: Option<u64>,
+    pub hash_reducers: Option<u32>,
 }
 
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
@@ -620,13 +620,9 @@ pub fn plan_job_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     )?))
 }
 
-/// The read-back graph of a [`JobPlan::LateRows`] job. Input: bytes of the pick graph's root
-/// row frames, then the job's [`parse_plan_request`] input. Output: `u8` `0` and the result
-/// columns when nothing was picked, or `1` and the graph with its result columns.
-pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut cur = input;
-    let picked = take_bytes(&mut cur)?;
-    let request = parse_plan_request(cur)?;
+/// The read-back graph of a [`JobPlan::LateRows`] job, planned as [`plan_job`] planned its
+/// pick graph: `picked` is the pick graph's root row frames.
+pub fn plan_job_late_read(request: &PlanRequest<'_>, picked: &[u8]) -> Result<LateRead, String> {
     let (JobRequest::Json { source, sql, .. }, _) = job_sources(request.body)? else {
         return Err("only a json job reads rows late".into());
     };
@@ -637,15 +633,23 @@ pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
         request.hash_reducers,
         request.body,
     )?;
-    let read = plan_late_read(
+    plan_late_read(
         &sql,
         &table_objects(&ids, &request.footers),
         picked,
         request.batch_rows,
         &config,
-    )?;
+    )
+}
+
+/// The read-back graph of a [`JobPlan::LateRows`] job. Input: bytes of the pick graph's root
+/// row frames, then the job's [`parse_plan_request`] input. Output: `u8` `0` and the result
+/// columns when nothing was picked, or `1` and the graph with its result columns.
+pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut cur = input;
+    let picked = take_bytes(&mut cur)?;
     let mut out = Vec::new();
-    match read {
+    match plan_job_late_read(&parse_plan_request(cur)?, picked)? {
         LateRead::Nothing(columns) => {
             out.push(0);
             out.extend_from_slice(&encode_result_columns(&columns));
@@ -664,6 +668,21 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     };
     // Unlike the sizes below, a host the job names must not quietly become another.
     config.host = crate::plan::host::host_from_hints(&value)?;
+    // Likewise a scanner: a scan scanner v2 cannot run is a plan error, not the engine's scan.
+    if let Some(scanner) = value.get("scanner") {
+        config.parquet_scanner = match scanner.as_str() {
+            Some("engine") => crate::program::ParquetScanner::Engine,
+            Some("v2") => crate::program::ParquetScanner::V2,
+            _ => {
+                return Err(format!(
+                    "scanner must be \"engine\" or \"v2\", not {scanner}"
+                ))
+            }
+        };
+        if config.scanner() != config.parquet_scanner {
+            return Err("the v2 host scans only with scanner v2".into());
+        }
+    }
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -772,6 +791,41 @@ mod tests {
         assert_eq!(host(r#"{"sql":"SELECT 1"}"#), Ok(Host::Engine));
         assert_eq!(host(r#"{"host":"v2"}"#), Ok(Host::V2));
         assert!(host(r#"{"reducer":"v2"}"#).is_err());
+    }
+
+    #[test]
+    fn the_scanner_is_the_engines_unless_a_job_names_v2() {
+        use crate::program::ParquetScanner;
+        let scanner = |body| {
+            let mut config = PhysicalPlannerConfig::default();
+            apply_planner_hints(&mut config, body).map(|()| config.parquet_scanner)
+        };
+        assert_eq!(scanner(r#"{"sql":"SELECT 1"}"#), Ok(ParquetScanner::Engine));
+        assert_eq!(
+            scanner(r#"{"scanner":"engine"}"#),
+            Ok(ParquetScanner::Engine)
+        );
+        assert_eq!(scanner(r#"{"scanner":"v2"}"#), Ok(ParquetScanner::V2));
+        assert!(scanner(r#"{"scanner":"V2"}"#).is_err());
+        assert!(scanner(r#"{"scanner":null}"#).is_err());
+    }
+
+    #[test]
+    fn the_v2_host_scans_with_scanner_v2_only() {
+        use crate::program::ParquetScanner;
+        let scanner = |body| {
+            let mut config = PhysicalPlannerConfig::default();
+            apply_planner_hints(&mut config, body).map(|()| config.scanner())
+        };
+        assert_eq!(scanner(r#"{"host":"v2"}"#), Ok(ParquetScanner::V2));
+        assert_eq!(
+            scanner(r#"{"host":"v2","scanner":"v2"}"#),
+            Ok(ParquetScanner::V2)
+        );
+        assert_eq!(
+            scanner(r#"{"host":"v2","scanner":"engine"}"#),
+            Err("the v2 host scans only with scanner v2".into())
+        );
     }
 
     #[test]

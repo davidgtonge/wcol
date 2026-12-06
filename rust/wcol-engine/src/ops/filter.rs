@@ -1,10 +1,9 @@
-//! Filter: row WCOL → same batch + [`SelectionMask`] (no column compaction).
+//! Filter: row WCOL → same batch + [`SelectionMask`](crate::stream::SelectionMask) (no column
+//! compaction).
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ir::{CatalogColumn, Predicate};
 use crate::ops::query::batch::BatchFilter;
-use crate::ops::query::SelectionMask;
-use crate::stream::OwnedWcolBatch;
 
 pub struct FilterOp {
     filter: BatchFilter,
@@ -28,18 +27,11 @@ impl FilterOp {
         self.filter.is_empty()
     }
 
-    pub fn selection_mask_for_batch(
-        &mut self,
-        batch: &OwnedWcolBatch,
-    ) -> Result<SelectionMask, String> {
+    /// Set `item`'s mask to the rows that pass, owned or lent alike.
+    pub fn apply(&mut self, item: &mut WcolStreamItem<'_>) -> Result<(), String> {
         let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        self.filter.selection(&view)
-    }
-
-    pub fn apply_filter_in_place(&mut self, batch: &mut OwnedWcolBatch) -> Result<(), String> {
-        let mask = self.selection_mask_for_batch(batch)?;
-        batch.set_selection_mask(mask);
+        let mask = self.filter.selection(&item.view(&mut col_view))?;
+        item.set_selection(mask);
         Ok(())
     }
 }
@@ -53,15 +45,14 @@ impl Operator for FilterOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if !io.output_slot_free() {
             return Ok(StreamProgress::Blocked);
         }
         if let Some(slot) = io.input_slot.as_mut() {
-            if let Some(item) = slot.take() {
-                let mut batch = item.into_batch();
-                self.apply_filter_in_place(&mut batch)?;
-                *io.output = Some(WcolStreamItem::from_row_batch(batch));
+            if let Some(mut item) = slot.take() {
+                self.apply(&mut item)?;
+                *io.output = Some(item);
                 return Ok(StreamProgress::HaveOutput);
             }
         } else if io.input_item().is_some() {
@@ -81,6 +72,13 @@ impl Operator for FilterOp {
 mod tests {
     use super::*;
     use crate::ir::{CmpOp, ColumnKind, Predicate, Scalar};
+    use crate::stream::OwnedWcolBatch;
+
+    fn filtered(filter: &mut FilterOp, batch: OwnedWcolBatch) -> OwnedWcolBatch {
+        let mut item = WcolStreamItem::from_row_batch(batch);
+        filter.apply(&mut item).unwrap();
+        item.into_owned().unwrap()
+    }
 
     fn catalog() -> Vec<CatalogColumn> {
         vec![CatalogColumn {
@@ -107,7 +105,7 @@ mod tests {
         let mut batch = OwnedWcolBatch::empty();
         batch.push_i64_column(0, vec![3, 7, 9], vec![1, 1, 1]);
         batch.set_row_count(3).unwrap();
-        filter.apply_filter_in_place(&mut batch).unwrap();
+        let batch = filtered(&mut filter, batch);
         assert_eq!(batch.row_count(), 3);
         assert_eq!(batch.effective_selection_mask().selected_count(), 2);
         let col = batch.export_i64_columns().unwrap();
@@ -132,7 +130,7 @@ mod tests {
             vec![1, 1],
         );
         batch.set_row_count(2).unwrap();
-        filter.apply_filter_in_place(&mut batch).unwrap();
+        let batch = filtered(&mut filter, batch);
         assert!(batch.effective_selection_mask().is_selected(1));
         assert!(!batch.effective_selection_mask().is_selected(0));
     }

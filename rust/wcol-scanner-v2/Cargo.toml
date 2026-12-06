@@ -3,7 +3,7 @@ name = "wcol-scanner-v2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Sans-I/O Parquet scanner with bounded memory, built in isolation from wcol-engine"
+description = "Sans-I/O Parquet scanner with bounded memory"
 publish = false
 
 # gzip pages, on by default so that the crate's own tests cover them. The engine turns the
@@ -53,11 +53,3 @@ required-features = ["gzip"]
 [[test]]
 name = "sim"
 required-features = ["gzip"]
-
-# Standalone until it is integrated: not a member of the rust/ workspace.
-[workspace]
-
-# The differential tests decode the hits subset twice: at opt-level 1 they take 25 s rather than
-# 107 s, with overflow checks and debug assertions still on.
-[profile.dev]
-opt-level = 1

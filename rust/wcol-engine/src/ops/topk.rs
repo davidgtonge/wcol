@@ -8,13 +8,15 @@ use std::collections::BinaryHeap;
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ops::query::float_key::float_key;
 use crate::ops::sort::{sort_rows, RowSortKey};
-use crate::stream::{DictEntries, OwnedWcolBatch, WcolColumn};
+use crate::stream::{DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct TopKOp {
     keys: Vec<RowSortKey>,
     n: usize,
     rows: Vec<OwnedWcolBatch>,
-    template: Option<OwnedWcolBatch>,
+    /// No rows, in the output's columns: the answer when no row is kept. Set by the first
+    /// batch.
+    empty: Option<OwnedWcolBatch>,
     heap: BinaryHeap<HeapItem>,
     seq: u64,
     done: bool,
@@ -26,7 +28,7 @@ impl TopKOp {
             keys,
             n,
             rows: Vec::new(),
-            template: None,
+            empty: None,
             heap: BinaryHeap::new(),
             seq: 0,
             done: false,
@@ -42,9 +44,11 @@ impl TopKOp {
     ) -> Result<OwnedWcolBatch, String> {
         let mut op = Self::new(keys, n);
         for batch in batches {
-            op.push_batch(batch)?;
+            let mut col_view = Vec::new();
+            op.push_batch(&batch.view_with(&mut col_view), batch.selection_mask())?;
         }
-        op.finish()
+        op.finish()?
+            .ok_or_else(|| "top-k finished before any batch".to_string())
     }
 }
 
@@ -57,13 +61,14 @@ impl Operator for TopKOp {
         self
     }
 
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_>) -> Result<StreamProgress, String> {
+    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
         if self.done {
             return Ok(StreamProgress::Finished);
         }
         if let Some(slot) = io.input_slot.as_mut() {
             if let Some(item) = slot.take() {
-                self.push_batch(&item.into_batch())?;
+                let mut col_view = Vec::new();
+                self.push_batch(&item.view(&mut col_view), item.selection())?;
                 return Ok(StreamProgress::NeedInput);
             }
         } else if io.input_item().is_some() {
@@ -72,46 +77,43 @@ impl Operator for TopKOp {
         if !io.input_eof {
             return Ok(StreamProgress::NeedInput);
         }
-        if self.template.is_none() {
-            self.done = true;
-            return Ok(StreamProgress::Finished);
-        }
         if !io.output_slot_free() {
             return Ok(StreamProgress::Blocked);
         }
-        let batch = self.finish()?;
         self.done = true;
-        *io.output = Some(WcolStreamItem::from_row_batch(batch));
-        Ok(StreamProgress::HaveOutput)
+        Ok(match self.finish()? {
+            Some(batch) => {
+                *io.output = Some(WcolStreamItem::from_row_batch(batch));
+                StreamProgress::HaveOutput
+            }
+            None => StreamProgress::Finished,
+        })
     }
 }
 
 impl TopKOp {
-    fn push_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if self.template.is_none() {
-            self.template = Some(batch.clone());
+    /// Offer the rows `selection` selects; the rows kept are copied, one at a time.
+    pub fn push_batch(
+        &mut self,
+        view: &WcolBatch<'_>,
+        selection: Option<&SelectionMask>,
+    ) -> Result<(), String> {
+        if self.empty.is_none() {
+            self.empty = Some(empty_like(view)?);
         }
-        let mut buf = Vec::new();
-        let view = batch.view_with(&mut buf);
-        let mask = batch.effective_selection_mask();
         for row in 0..view.row_count {
-            if mask.is_selected(row) {
-                self.offer(batch, view.columns, row)?;
+            if selection.is_none_or(|mask| mask.is_selected(row)) {
+                self.offer(view, row)?;
             }
         }
         Ok(())
     }
 
-    fn offer(
-        &mut self,
-        batch: &OwnedWcolBatch,
-        columns: &[WcolColumn<'_>],
-        row: usize,
-    ) -> Result<(), String> {
+    fn offer(&mut self, view: &WcolBatch<'_>, row: usize) -> Result<(), String> {
         if self.n == 0 {
             return Ok(());
         }
-        let parts = key_parts(columns, row, &self.keys)?;
+        let parts = key_parts(view.columns, row, &self.keys)?;
         let seq = self.seq;
         self.seq += 1;
         let candidate = HeapItem {
@@ -121,7 +123,7 @@ impl TopKOp {
         };
         if self.rows.len() < self.n {
             let slot = self.rows.len();
-            self.rows.push(one_row(batch, row)?);
+            self.rows.push(one_row(view, row)?);
             let mut item = candidate;
             item.slot = slot;
             self.heap.push(item);
@@ -132,16 +134,18 @@ impl TopKOp {
             return Ok(());
         }
         let HeapItem { slot, .. } = self.heap.pop().expect("heap holds n rows");
-        self.rows[slot] = one_row(batch, row)?;
+        self.rows[slot] = one_row(view, row)?;
         let mut item = candidate;
         item.slot = slot;
         self.heap.push(item);
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<OwnedWcolBatch, String> {
+    /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
+    /// `None` if no batch came.
+    pub fn finish(&mut self) -> Result<Option<OwnedWcolBatch>, String> {
         if self.rows.is_empty() {
-            return empty_like(self.template.as_ref().expect("finish after a batch"));
+            return Ok(self.empty.clone());
         }
         let mut items: Vec<HeapItem> = self.heap.drain().collect();
         items.sort_by_key(|item| item.seq);
@@ -149,19 +153,17 @@ impl TopKOp {
             .iter()
             .map(|item| self.rows[item.slot].clone())
             .collect();
-        sort_rows(&kept, &self.keys)
+        sort_rows(&kept, &self.keys).map(Some)
     }
 }
 
-fn one_row(src: &OwnedWcolBatch, row: usize) -> Result<OwnedWcolBatch, String> {
+fn one_row(src: &WcolBatch<'_>, row: usize) -> Result<OwnedWcolBatch, String> {
     let mut out = OwnedWcolBatch::empty();
     out.append_rows_from(src, &[row])?;
     Ok(out)
 }
 
-fn empty_like(src: &OwnedWcolBatch) -> Result<OwnedWcolBatch, String> {
-    let mut buf = Vec::new();
-    let view = src.view_with(&mut buf);
+fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {
     let mut out = OwnedWcolBatch::empty();
     out.set_scope(view.dict_scope);
     for col in view.columns {

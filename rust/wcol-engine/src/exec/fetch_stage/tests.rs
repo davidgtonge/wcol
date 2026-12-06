@@ -14,6 +14,9 @@ fn read(id: u32, offset: u64, pieces: Vec<FetchPiece>) -> LogicalRead {
         length,
         dictionary: false,
         codec: 0,
+        uncompressed: length,
+        encodings: None,
+        dictionary_bytes: None,
         fetch_id: pieces[0].fetch_id,
         pieces,
     }

@@ -216,12 +216,11 @@ impl Header {
     }
 }
 
-/// Where a read puts its rows' values: each slice holds at least the rows asked for.
+/// Where a read puts its rows' values: each slice holds at least the rows asked for. Numbers
+/// are widened as they are decoded, to the engine's two numeric kinds: booleans, INT32 and
+/// INT64 to `i64`, FLOAT and DOUBLE to `f64`.
 pub enum Out<'a> {
-    Bools(&'a mut [u8]),
-    Int32(&'a mut [i32]),
     Int64(&'a mut [i64]),
-    Float(&'a mut [f32]),
     Double(&'a mut [f64]),
     /// A dictionary-encoded page's dictionary ids.
     Ids(&'a mut [u32]),
@@ -423,14 +422,18 @@ fn decode(
 ) -> Result<usize, Malformed> {
     use Physical as P;
     match (values, out) {
-        (Values::Plain { at, end }, Out::Int32(o)) if physical == P::Int32 => {
-            plain(page, at, *end, &mut o[..n], i32::from_le_bytes)?
+        (Values::Plain { at, end }, Out::Int64(o)) if physical == P::Int32 => {
+            plain(page, at, *end, &mut o[..n], |b| {
+                i64::from(i32::from_le_bytes(b))
+            })?
         }
         (Values::Plain { at, end }, Out::Int64(o)) if physical == P::Int64 => {
             plain(page, at, *end, &mut o[..n], i64::from_le_bytes)?
         }
-        (Values::Plain { at, end }, Out::Float(o)) if physical == P::Float => {
-            plain(page, at, *end, &mut o[..n], f32::from_le_bytes)?
+        (Values::Plain { at, end }, Out::Double(o)) if physical == P::Float => {
+            plain(page, at, *end, &mut o[..n], |b| {
+                f64::from(f32::from_le_bytes(b))
+            })?
         }
         (Values::Plain { at, end }, Out::Double(o)) if physical == P::Double => {
             plain(page, at, *end, &mut o[..n], f64::from_le_bytes)?
@@ -443,14 +446,14 @@ fn decode(
         ) if matches!(physical, P::ByteArray | P::FixedLenByteArray(_)) => {
             return plain_bytes(physical, page, at, *end, &mut ends[..n], data, used)
         }
-        (Values::PlainBools { bit, end }, Out::Bools(o)) => {
+        (Values::PlainBools { bit, end }, Out::Int64(o)) => {
             plain_bools(page, bit, *end, &mut o[..n])?
         }
-        (Values::RleBools(d), Out::Bools(o)) => d.decode(page, &mut o[..n])?,
+        (Values::RleBools(d), Out::Int64(o)) => d.decode(page, &mut o[..n])?,
         (Values::Ids(d), Out::Ids(o)) => d.decode(page, &mut o[..n])?,
-        // Deltas wrap, so truncating the 64-bit result gives the 32-bit value.
-        (Values::DeltaInts(d), Out::Int32(o)) if physical == P::Int32 => {
-            d.decode(page, &mut o[..n], |v| v as i32)?
+        // Deltas wrap, so truncating the 64-bit result gives the 32-bit value, then widened.
+        (Values::DeltaInts(d), Out::Int64(o)) if physical == P::Int32 => {
+            d.decode(page, &mut o[..n], |v| i64::from(v as i32))?
         }
         (Values::DeltaInts(d), Out::Int64(o)) if physical == P::Int64 => {
             d.decode(page, &mut o[..n], |v| v)?
@@ -489,10 +492,7 @@ fn rows_before(present: &[u8], k: usize) -> usize {
 /// Spread the `dense` values at the start of `out` among the rows `present` gives.
 fn spread_out(present: &[u8], dense: usize, base: usize, out: Out<'_>) {
     match out {
-        Out::Bools(o) => spread(present, o, dense, |_| 0),
-        Out::Int32(o) => spread(present, o, dense, |_| 0),
         Out::Int64(o) => spread(present, o, dense, |_| 0),
-        Out::Float(o) => spread(present, o, dense, |_| 0.0),
         Out::Double(o) => spread(present, o, dense, |_| 0.0),
         Out::Ids(o) => spread(present, o, dense, |_| 0),
         // A NULL value is empty: it ends where the value before it does. The data buffer is
@@ -597,12 +597,12 @@ mod tests {
         present.flat_map(|(v, _)| v.to_le_bytes()).collect()
     }
 
-    /// Read all of `page` as INT32 in reads of the sizes `sizes` cycles through.
+    /// Read all of `page`, of INT32, in reads of the sizes `sizes` cycles through.
     fn read_i32(
         page: &[u8],
         data: Data,
         sizes: &[usize],
-    ) -> Result<(Vec<u8>, Vec<i32>), Malformed> {
+    ) -> Result<(Vec<u8>, Vec<i64>), Malformed> {
         let mut reader = DataPage::new(page, data, None)?;
         let (mut present, mut values) = (Vec::new(), Vec::new());
         for (i, &size) in sizes.iter().cycle().enumerate() {
@@ -614,19 +614,20 @@ mod tests {
             let moved = [vec![0; i % 3], page.to_vec()].concat();
             let page = &moved[i % 3..];
             let (mut p, mut v) = (vec![9; size], vec![9; size]);
-            let rows = reader.read(page, &mut p, Out::Int32(&mut v))?;
+            let rows = reader.read(page, &mut p, Out::Int64(&mut v))?;
             present.extend(&p[..rows]);
             values.extend(&v[..rows]);
         }
         Ok((present, values))
     }
 
-    fn expected(present: &[bool], values: &[i32]) -> (Vec<u8>, Vec<i32>) {
+    /// INT32 values widened, as they are read.
+    fn expected(present: &[bool], values: &[i32]) -> (Vec<u8>, Vec<i64>) {
         let flags = present.iter().map(|&p| u8::from(p)).collect();
         let values = values
             .iter()
             .zip(present)
-            .map(|(&v, &p)| if p { v } else { 0 });
+            .map(|(&v, &p)| if p { i64::from(v) } else { 0 });
         (flags, values.collect())
     }
 
@@ -764,15 +765,15 @@ mod tests {
             ..OPTIONAL_INT32
         };
         // PLAIN booleans, bit-packed: 1, 0, 1, 1 for the present rows.
-        let mut out = [9; 7];
+        let mut out = [9i64; 7];
         let page = [levels.clone(), vec![0b1101]].concat();
-        read(&page, data(v1(7, 0), booleans), None, Out::Bools(&mut out));
+        read(&page, data(v1(7, 0), booleans), None, Out::Int64(&mut out));
         assert_eq!(out, [1, 0, 0, 0, 1, 0, 1]);
         // RLE booleans: a 4-byte length, then the hybrid.
         let rle = [2, 0, 0, 0, 0b11, 0b1101].to_vec();
         let page = [levels.clone(), rle].concat();
-        let mut out = [9; 7];
-        read(&page, data(v1(7, 3), booleans), None, Out::Bools(&mut out));
+        let mut out = [9i64; 7];
+        read(&page, data(v1(7, 3), booleans), None, Out::Int64(&mut out));
         assert_eq!(out, [1, 0, 0, 0, 1, 0, 1]);
         // Dictionary ids: a bit width, then the hybrid; a NULL row's id is 0.
         let page = [levels.clone(), vec![2, 0b11, 0b11_10_01_11, 0b00]].concat();
@@ -789,12 +790,12 @@ mod tests {
         // DELTA_BINARY_PACKED: block of 128 in 4 miniblocks, 4 values from 10, deltas 1.
         let delta = [128, 1, 4, 4, 20, 2, 0, 0, 0, 0].to_vec();
         let page = [levels, delta].concat();
-        let mut out = [9; 7];
+        let mut out = [9i64; 7];
         read(
             &page,
             data(v1(7, 5), OPTIONAL_INT32),
             None,
-            Out::Int32(&mut out),
+            Out::Int64(&mut out),
         );
         assert_eq!(out, [10, 0, 0, 11, 12, 0, 13]);
     }
@@ -834,7 +835,8 @@ mod tests {
             ..OPTIONAL_INT32
         };
         let mut reader = DataPage::new(&page, data(v1(1, 0), required), None).unwrap();
-        let _ = reader.read(&page, &mut [0], Out::Int64(&mut [0]));
+        // INT32 widens to 64-bit integers, not to floats.
+        let _ = reader.read(&page, &mut [0], Out::Double(&mut [0.0]));
     }
 
     #[test]

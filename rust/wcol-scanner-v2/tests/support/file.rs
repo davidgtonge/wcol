@@ -151,6 +151,44 @@ pub fn file(rng: &mut Rng) -> File {
         }
         row_groups.push(group);
     }
+    finish(bytes, layouts, row_groups)
+}
+
+/// A file of one row group, uncompressed, whose columns hold `truths`, all of one length.
+/// Each chunk's footer lists nothing of its encodings.
+pub fn file_of(
+    rng: &mut Rng,
+    layouts: &[(Physical, bool)],
+    truths: Vec<Vec<Option<Value>>>,
+) -> File {
+    let mut bytes = b"PAR1".to_vec();
+    let mut group = Group {
+        rows: truths[0].len() as u64,
+        types: Vec::new(),
+        chunks: Vec::new(),
+        listings: Vec::new(),
+        starts: Vec::new(),
+        truths: Vec::new(),
+    };
+    for (&(physical, optional), truth) in layouts.iter().zip(truths) {
+        let column = ColumnType {
+            physical,
+            optional,
+            codec: Codec::Uncompressed,
+        };
+        let chunk = super::chunk(rng, column, &truth);
+        group.starts.push(bytes.len() as u64);
+        bytes.extend(&chunk.bytes);
+        group.types.push(column);
+        group.chunks.push(chunk);
+        group.listings.push(Listing::Nothing);
+        group.truths.push(truth);
+    }
+    finish(bytes, layouts.to_vec(), vec![group])
+}
+
+/// The file of `bytes`, its chunks, with the footer of `row_groups` after them.
+fn finish(mut bytes: Vec<u8>, layouts: Vec<(Physical, bool)>, row_groups: Vec<Group>) -> File {
     let metadata = metadata(&layouts, &row_groups, None);
     let data_end = bytes.len() as u64;
     bytes.extend(&metadata);

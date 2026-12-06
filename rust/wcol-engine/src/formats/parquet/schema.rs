@@ -22,12 +22,15 @@ pub struct Chunk {
     pub start: u64,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
-    /// Footer reported a dictionary page for this column chunk.
+    /// Footer reported a dictionary page for this column chunk, where one can be.
     pub has_dictionary: bool,
     /// Compressed bytes of the dictionary page (header included), from the footer's page
     /// offsets. A cardinality signal for keys without statistics: a few hundred distinct
     /// strings fit a small page, millions fill the writer's dictionary limit.
     pub dictionary_bytes: Option<u64>,
+    /// The encodings its data pages may use, as scanner v2's footer has them
+    /// (`wcol_scanner_v2::footer::Chunk::encodings`).
+    pub encodings: Option<u64>,
     /// Footer points at a column index, offset index or bloom filter. Readers ignore them;
     /// page-copy compaction rejects them because copied pages would make them stale.
     pub has_page_index: bool,
@@ -98,13 +101,17 @@ fn owned_chunk(column: &ColumnChunkInfo<'_>) -> Result<Chunk, Error> {
     let data = column
         .data_page_offset
         .ok_or(Error::Message("column has no data page"))?;
-    let start = match column.dictionary_page_offset {
-        Some(dict) => dict.min(data),
-        None => data,
-    };
-    if start < 0 || column.compressed_size.unwrap_or(-1) < 0 {
+    let data =
+        u64::try_from(data).map_err(|_| Error::Message("column chunk offset is negative"))?;
+    if column.compressed_size.unwrap_or(-1) < 0 {
         return Err(Error::Message("column chunk offset is negative"));
     }
+    // Scanner v2's rule, so that both scanners read the same bytes: a dictionary offset counts
+    // only where a dictionary page can be.
+    let dictionary = column
+        .dictionary_page_offset
+        .and_then(|dict| u64::try_from(dict).ok());
+    let start = wcol_scanner_v2::footer::chunk_start(data, dictionary);
     let rows = column
         .row_group_rows
         .ok_or(Error::Message("row group has no num_rows"))?;
@@ -116,14 +123,12 @@ fn owned_chunk(column: &ColumnChunkInfo<'_>) -> Result<Chunk, Error> {
         row_group: column.row_group,
         codec: column.codec.unwrap_or(0),
         num_values: column.num_values.unwrap_or(0),
-        start: start as u64,
+        start,
         compressed_size: column.compressed_size.unwrap_or(0) as u64,
         uncompressed_size: column.uncompressed_size.unwrap_or(0) as u64,
-        has_dictionary: column.dictionary_page_offset.is_some(),
-        dictionary_bytes: column
-            .dictionary_page_offset
-            .filter(|dict| *dict < data)
-            .and_then(|dict| u64::try_from(data - dict).ok()),
+        has_dictionary: start < data,
+        dictionary_bytes: (start < data).then_some(data - start),
+        encodings: wcol_scanner_v2::footer::chunk_encodings(column),
         has_page_index: column.offset_index_offset.is_some()
             || column.column_index_offset.is_some()
             || column.bloom_filter_offset.is_some(),
@@ -436,6 +441,66 @@ mod tests {
         let mut leaves = Vec::new();
         walk(elements, &mut 0, 0, 0, None, &mut leaves)?;
         Ok(leaves)
+    }
+
+    /// Some writers give chunks without a dictionary page a dictionary offset of 0. Such a
+    /// chunk starts at its data page and has no dictionary, as scanner v2 reads it: before,
+    /// the engine read it from the file's first byte.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_dictionary_offset_of_zero_is_no_dictionary() {
+        use compact_parquet_thrift::encode::{
+            scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column,
+            ColumnValues, RowGroupFooter, UNCOMPRESSED,
+        };
+        let values: Vec<i64> = (1..=1000).collect();
+        let columns = [Column {
+            name: "v",
+            rows: values.len(),
+            codec: UNCOMPRESSED,
+            present: None,
+            values: ColumnValues::I64(&values),
+        }];
+        let mut file = vec![0u8; 64 << 10];
+        let magic = write_magic(&mut file).unwrap();
+        let mut places = [ChunkPlace::default()];
+        let mut scratch = vec![0u8; scratch_len(values.len(), 8 * values.len()).unwrap()];
+        let pages = write_row_group(
+            &mut file[magic..],
+            1000,
+            &columns,
+            &mut places,
+            &mut scratch,
+            &mut [],
+        )
+        .unwrap();
+        let place = &mut places[0];
+        assert_eq!(place.dictionary_page_offset, None);
+        place.offset += magic as u64;
+        place.data_page_offset += magic as u64;
+        place.dictionary_page_offset = Some(0);
+        let data = place.data_page_offset;
+        let end = magic + pages;
+        let group = RowGroupFooter {
+            num_rows: 1000,
+            columns: &columns,
+            places: &places,
+        };
+        let footer = write_footer(&mut file[end..], &columns, &[group]).unwrap();
+        file.truncate(end + footer);
+        let path = std::env::temp_dir().join(format!(
+            "wcol-dictionary-offset-zero-{}.parquet",
+            std::process::id()
+        ));
+        std::fs::write(&path, &file).unwrap();
+        let plan = crate::formats::parquet::open_plan(&path).map(|(_, plan)| plan);
+        let sum = crate::formats::parquet::aggregate_column(&path, "v").map(|agg| agg.sum);
+        std::fs::remove_file(&path).unwrap();
+        let chunk = &plan.unwrap().chunks[0];
+        assert_eq!(chunk.start, data);
+        assert!(!chunk.has_dictionary);
+        assert_eq!(chunk.dictionary_bytes, None);
+        assert_eq!(sum.unwrap(), crate::formats::parquet::Sum::Int(500_500));
     }
 
     #[test]

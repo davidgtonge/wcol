@@ -26,6 +26,8 @@ pub const OP_FINALISE_V2: u8 = 20;
 /// One reducer's Parquet shard: its final partial in (every group complete and once), rows
 /// through the coordinator steps (no sort or limit) and out as Parquet as each frame arrives.
 pub const OP_SHARD_EXPORT: u8 = 17;
+/// One scan of the v2 host (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
+pub const OP_SCAN_V2: u8 = 19;
 
 pub struct PlanCursor<'a> {
     bytes: &'a [u8],

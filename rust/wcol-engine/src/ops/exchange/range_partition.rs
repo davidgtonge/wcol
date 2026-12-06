@@ -76,6 +76,8 @@ pub fn split_owned_batch(
             staging[part].push(row);
         }
     }
+    let mut columns = Vec::new();
+    let view = batch.view_with(&mut columns);
     let mut out = Vec::with_capacity(parts);
     for indices in staging {
         if indices.is_empty() {
@@ -83,7 +85,7 @@ pub fn split_owned_batch(
             continue;
         }
         let mut part = OwnedWcolBatch::empty();
-        part.append_rows_from(batch, &indices)?;
+        part.append_rows_from(&view, &indices)?;
         out.push(part);
     }
     Ok(out)

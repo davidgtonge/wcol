@@ -38,6 +38,8 @@ pub fn split_owned_batch(
     // the expanded copy, so no partition receives a numeric dictionary.
     let expanded = batch.with_numeric_dicts_expanded()?;
     let source = expanded.as_ref().unwrap_or(batch);
+    let mut source_columns = Vec::new();
+    let source = source.view_with(&mut source_columns);
     let mut out = Vec::with_capacity(parts);
     for indices in staging {
         if indices.is_empty() {
@@ -45,7 +47,7 @@ pub fn split_owned_batch(
             continue;
         }
         let mut part = OwnedWcolBatch::empty();
-        part.append_rows_from(source, &indices)?;
+        part.append_rows_from(&source, &indices)?;
         out.push(part);
     }
     Ok(out)

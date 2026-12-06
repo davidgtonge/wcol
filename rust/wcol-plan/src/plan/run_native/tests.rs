@@ -22,10 +22,8 @@ fn echo(id: u32, input_bytes: u32, output_bytes: u32) -> Task {
 
 /// Take what a task's output slot holds.
 fn drain(task: &mut Task) -> Option<Vec<u8>> {
-    let len = task.session.output_len(0) as usize;
-    (len > 0).then(|| {
-        // SAFETY: a full output slot holds `len` readable bytes until `output_release`.
-        let bytes = unsafe { std::slice::from_raw_parts(task.session.output_ptr(0), len) }.to_vec();
+    let bytes = task.session.output(0).to_vec();
+    (!bytes.is_empty()).then(|| {
         task.session.output_release(0).unwrap();
         bytes
     })

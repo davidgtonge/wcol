@@ -71,8 +71,13 @@ impl Hybrid {
     }
 
     /// Fill all of `out` with the next values, which must fit a byte (a width of at most 8),
-    /// through a small word buffer; `Truncated` if the input ends first.
-    pub fn decode_bytes(&mut self, input: &[u8], out: &mut [u8]) -> Result<(), Malformed> {
+    /// through a small word buffer; `Truncated` if the input ends first. `out` may be wider than
+    /// a byte, so that booleans go to 64-bit integers as they are decoded.
+    pub fn decode_bytes<T: From<u8>>(
+        &mut self,
+        input: &[u8],
+        out: &mut [T],
+    ) -> Result<(), Malformed> {
         debug_assert!(self.width <= 8);
         let mut words = [0u32; 64];
         for chunk in out.chunks_mut(words.len()) {
@@ -81,7 +86,7 @@ impl Hybrid {
                 return Err(Malformed::Truncated);
             }
             for (v, &w) in chunk.iter_mut().zip(words.iter()) {
-                *v = w as u8;
+                *v = T::from(w as u8);
             }
         }
         Ok(())

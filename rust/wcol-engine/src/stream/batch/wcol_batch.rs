@@ -108,7 +108,7 @@ pub enum WcolValueKind {
 }
 
 /// Borrowed column in a batch. No expansion: dict ids reference `dictionaries`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WcolColumn<'a> {
     I64 {
         column: u32,
@@ -138,7 +138,7 @@ pub enum WcolColumn<'a> {
 }
 
 /// Row-aligned batch passed between decode, query operators, and sinks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WcolBatch<'a> {
     pub row_count: usize,
     pub dict_scope: u32,

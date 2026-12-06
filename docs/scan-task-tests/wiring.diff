@@ -1,0 +1,813 @@
+diff --git a/rust/wcol-engine/src/exec/colocated_plan.rs b/rust/wcol-engine/src/exec/colocated_plan.rs
+index bc8ade2..0b157fc 100644
+--- a/rust/wcol-engine/src/exec/colocated_plan.rs
++++ b/rust/wcol-engine/src/exec/colocated_plan.rs
+@@ -2,10 +2,12 @@
+ //!
+ //! Operators come from the fragment. The executor does not read SQL.
+ 
+-use crate::exec::graph_scheduler::LinearColocatedGraph;
++use crate::exec::graph_scheduler::{GraphSource, LinearColocatedGraph};
+ use crate::exec::operator::Operator;
+ use crate::ir::CatalogColumn;
++use crate::ops::parquet_scan_v2::ParquetScanV2;
+ use crate::ops::{AggregateOp, FilterOp, ParquetSourceOp};
++use crate::program::scan_v2::{Scan, ScanSource};
+ use crate::program::to_ir;
+ use crate::program::IngestMemoryProfile;
+ 
+@@ -58,30 +60,20 @@ pub fn open_fragment_graph(
+             | FragmentStep::Resident(_) => {}
+         }
+     }
+-    let groups = fragment.ingest_groups().map_err(|err| err.to_string())?;
+-    let claimed = !fragment.claim_units.is_empty();
+-    let (planned, claimable) = if claimed {
+-        (Vec::new(), groups)
+-    } else {
+-        (groups, Vec::new())
+-    };
+-    let mut source = ParquetSourceOp::with_fetches(
+-        batch_rows,
+-        catalog.clone(),
+-        planned,
+-        memory_profile,
+-        fragment.fetches.clone(),
+-        fragment.logical_reads.clone(),
+-        fragment.fetch_depth as usize,
+-    )
+-    .with_source(fragment.source);
+-    if claimed {
+-        source = source.with_claims(fragment.claim_units.clone(), claimable)?;
+-    }
+-    if let Some(column) = fragment.row_id {
+-        source = source.with_row_id(column);
+-    }
+-    let source = Some(Box::new(source) as Box<dyn Operator>);
++    let source = Some(match fragment.scan {
++        Scan::Engine => GraphSource::Operator(Box::new(engine_source(
++            batch_rows,
++            catalog.clone(),
++            fragment,
++            memory_profile,
++        )?)),
++        Scan::V2(scan) => {
++            let source = ScanSource::of(fragment, scan).map_err(|err| err.to_string())?;
++            GraphSource::V2(Box::new(ParquetScanV2::open(
++                &source, &catalog, batch_rows,
++            )?))
++        }
++    });
+     if let Some((group_by, aggregates)) = aggregate {
+         if parquet_rows.is_some() {
+             return Err("node fragment mixes a partial aggregate with a parquet sink".to_string());
+@@ -229,6 +221,39 @@ pub fn open_coordinator_graph(
+     Ok(graph)
+ }
+ 
++/// The engine scanner's source for `fragment`: its planned fetches, and its claims if any.
++fn engine_source(
++    batch_rows: usize,
++    catalog: Vec<CatalogColumn>,
++    fragment: &crate::program::NodeFragment,
++    memory_profile: IngestMemoryProfile,
++) -> Result<ParquetSourceOp, String> {
++    let groups = fragment.ingest_groups().map_err(|err| err.to_string())?;
++    let claimed = !fragment.claim_units.is_empty();
++    let (planned, claimable) = if claimed {
++        (Vec::new(), groups)
++    } else {
++        (groups, Vec::new())
++    };
++    let mut source = ParquetSourceOp::with_fetches(
++        batch_rows,
++        catalog,
++        planned,
++        memory_profile,
++        fragment.fetches.clone(),
++        fragment.logical_reads.clone(),
++        fragment.fetch_depth as usize,
++    )
++    .with_source(fragment.source);
++    if claimed {
++        source = source.with_claims(fragment.claim_units.clone(), claimable)?;
++    }
++    if let Some(column) = fragment.row_id {
++        source = source.with_row_id(column);
++    }
++    Ok(source)
++}
++
+ fn sink_columns(
+     catalog: &[CatalogColumn],
+     ids: &[u32],
+diff --git a/rust/wcol-engine/src/exec/graph_scheduler.rs b/rust/wcol-engine/src/exec/graph_scheduler.rs
+index 15e291f..31cc644 100644
+--- a/rust/wcol-engine/src/exec/graph_scheduler.rs
++++ b/rust/wcol-engine/src/exec/graph_scheduler.rs
+@@ -1,9 +1,12 @@
+-//! Generic linear colocated graph executor: optional source [`Operator`] + stream/tail nodes.
++//! Generic linear colocated graph executor: optional source + stream/tail nodes.
+ //!
+ //! All query stages implement [`Operator`](crate::exec::operator::Operator) + [`OperatorIo`].
++//! A source is an operator, or scanner v2's scan, which lends its batches
++//! (`docs/scanner-v2-lending.md` §3).
+ 
+ use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
+-use crate::exec::runtime::wcol_stream::{drive_operator, partial_state_to_wcs_bytes};
++use crate::exec::runtime::wcol_stream::{drive_operator, partial_state_to_wcs_bytes, poll_once};
++use crate::ops::parquet_scan_v2::{Next, ParquetScanV2};
+ use crate::ops::{AggregateOp, FilterOp, FinalizeOp, ParquetSourceOp};
+ use crate::stream::partials::PartialStateWcol;
+ use crate::stream::OwnedWcolBatch;
+@@ -60,9 +63,17 @@ pub enum ByteSinkDrive {
+     NeedInput,
+ }
+ 
++/// Where a graph's rows come from. The two scanners are both here only while scanner v2 is
++/// brought up; integration step 8 leaves [`Self::V2`].
++pub enum GraphSource {
++    /// An operator source: the engine's scanner, or a test's.
++    Operator(Box<dyn Operator>),
++    V2(Box<ParquetScanV2>),
++}
++
+ /// Linear colocated graph: optional source → stream operators (per batch) → tail (on EOF).
+ pub struct LinearColocatedGraph {
+-    source: Option<Box<dyn Operator>>,
++    source: Option<GraphSource>,
+     stream_ops: Vec<Box<dyn Operator>>,
+     tail_ops: Vec<Box<dyn Operator>>,
+     sink: Option<Box<dyn Operator>>,
+@@ -82,7 +93,7 @@ pub struct LinearColocatedGraph {
+ 
+ impl LinearColocatedGraph {
+     pub(crate) fn from_plan_parts(
+-        source: Option<Box<dyn Operator>>,
++        source: Option<GraphSource>,
+         stream_ops: Vec<Box<dyn Operator>>,
+         tail_ops: Vec<Box<dyn Operator>>,
+         ingest_done: bool,
+@@ -193,14 +204,15 @@ impl LinearColocatedGraph {
+ 
+     /// Host prefetch hints for a node-fragment Parquet source (empty if there is none).
+     pub fn parquet_read_hints(&self, max: usize) -> Vec<(u64, u32)> {
+-        let Some(source) = self.source.as_ref() else {
+-            return Vec::new();
+-        };
+-        source
+-            .as_any()
+-            .downcast_ref::<ParquetSourceOp>()
+-            .map(|op| op.read_hints(max))
+-            .unwrap_or_default()
++        match &self.source {
++            Some(GraphSource::Operator(source)) => source
++                .as_any()
++                .downcast_ref::<ParquetSourceOp>()
++                .map(|op| op.read_hints(max))
++                .unwrap_or_default(),
++            // Scanner v2 plans its own reads, and asks for them as it can take them.
++            Some(GraphSource::V2(_)) | None => Vec::new(),
++        }
+     }
+ 
+     pub fn apply_metadata_rows(&mut self, rows: u64) -> Result<(), String> {
+@@ -232,7 +244,7 @@ impl LinearColocatedGraph {
+         tail_ops: Vec<Box<dyn Operator>>,
+     ) -> Self {
+         Self {
+-            source,
++            source: source.map(GraphSource::Operator),
+             stream_ops,
+             tail_ops,
+             sink: None,
+@@ -431,13 +443,16 @@ impl LinearColocatedGraph {
+     }
+ 
+     pub fn complete_ingest_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
+-        if let Some(source) = self.source.as_mut() {
+-            let Some(parquet) = source.as_any_mut().downcast_mut::<ParquetSourceOp>() else {
+-                return Err("complete_read on graph without parquet source".to_string());
+-            };
+-            return parquet.complete_host_read(ticket, bytes);
++        match self.source.as_mut() {
++            Some(GraphSource::Operator(source)) => {
++                let Some(parquet) = source.as_any_mut().downcast_mut::<ParquetSourceOp>() else {
++                    return Err("complete_read on graph without parquet source".to_string());
++                };
++                parquet.complete_host_read(ticket, bytes)
++            }
++            Some(GraphSource::V2(scan)) => scan.complete_read(ticket, &bytes),
++            None => self.complete_sink_read(ticket, &bytes),
+         }
+-        self.complete_sink_read(ticket, &bytes)
+     }
+ 
+     fn sink_awaits_reads(&self) -> bool {
+@@ -464,13 +479,16 @@ impl LinearColocatedGraph {
+     }
+ 
+     pub fn cancel_ingest_read(&mut self, ticket: u32) -> Result<(), String> {
+-        if let Some(source) = self.source.as_mut() {
+-            let Some(parquet) = source.as_any_mut().downcast_mut::<ParquetSourceOp>() else {
+-                return Err("cancel_read on graph without parquet source".to_string());
+-            };
+-            return parquet.cancel_host_read(ticket);
++        match self.source.as_mut() {
++            Some(GraphSource::Operator(source)) => {
++                let Some(parquet) = source.as_any_mut().downcast_mut::<ParquetSourceOp>() else {
++                    return Err("cancel_read on graph without parquet source".to_string());
++                };
++                parquet.cancel_host_read(ticket)
++            }
++            Some(GraphSource::V2(scan)) => scan.cancel_read(ticket),
++            None => self.cancel_sink_read(ticket),
+         }
+-        self.cancel_sink_read(ticket)
+     }
+ 
+     pub fn cancel_sink_read(&mut self, ticket: u32) -> Result<(), String> {
+@@ -490,9 +508,15 @@ impl LinearColocatedGraph {
+         if input.is_empty() {
+             return Ok(());
+         }
+-        let Some(source) = self.source.as_mut() else {
+-            *input = &[];
+-            return Ok(());
++        let source = match self.source.as_mut() {
++            Some(GraphSource::Operator(source)) => source,
++            Some(GraphSource::V2(_)) => {
++                return Err("scanner v2 reads its own bytes; none are pushed".to_string());
++            }
++            None => {
++                *input = &[];
++                return Ok(());
++            }
+         };
+         let Some(parquet) = source.as_any_mut().downcast_mut::<ParquetSourceOp>() else {
+             *input = &[];
+@@ -536,9 +560,60 @@ impl LinearColocatedGraph {
+         if self.ingest_done {
+             return Ok(GraphPump::Done);
+         }
++        match self.source {
++            Some(GraphSource::Operator(_)) => self.pump_operator(),
++            Some(GraphSource::V2(_)) => self.pump_v2(),
++            None => Err("graph pump without parquet source".to_string()),
++        }
++    }
+ 
+-        let Some(source) = self.source.as_mut() else {
+-            return Err("graph pump without parquet source".to_string());
++    /// Step scanner v2 once, and route a batch it lends before it steps again.
++    fn pump_v2(&mut self) -> Result<GraphPump, String> {
++        let Some(GraphSource::V2(scan)) = self.source.as_mut() else {
++            return Err("graph pump without scanner v2".to_string());
++        };
++        let mut views = Vec::new();
++        let rows = match scan.next(&mut views)? {
++            Next::Read {
++                ticket,
++                source,
++                offset,
++                length,
++            } => {
++                return Ok(GraphPump::ReadAt {
++                    ticket,
++                    source,
++                    offset,
++                    length,
++                })
++            }
++            Next::Rows(rows) => rows,
++            Next::Stepped => return Ok(GraphPump::Progress),
++            Next::Wait => return Ok(GraphPump::AwaitHost),
++            Next::Done => {
++                self.ingest_done = true;
++                return Ok(GraphPump::Done);
++            }
++        };
++        let routed = route(
++            &mut self.stream_ops,
++            WcolStreamItem::Lent {
++                rows,
++                selection: None,
++            },
++        )?;
++        // What an operator passes on past the route is copied: the scanner's next step
++        // overwrites the rows it lent.
++        let kept: Option<WcolStreamItem<'static>> = routed
++            .map(|item| item.into_owned().map(WcolStreamItem::Owned))
++            .transpose()?;
++        self.deliver(kept)?;
++        Ok(GraphPump::Progress)
++    }
++
++    fn pump_operator(&mut self) -> Result<GraphPump, String> {
++        let Some(GraphSource::Operator(source)) = self.source.as_mut() else {
++            return Err("graph pump without an operator source".to_string());
+         };
+         let mut out_item = None;
+         let mut io = OperatorIo {
+@@ -593,26 +668,22 @@ impl LinearColocatedGraph {
+     }
+ 
+     fn route_owned_batch(&mut self, batch: OwnedWcolBatch) -> Result<(), String> {
+-        let mut items = vec![WcolStreamItem::from_row_batch(batch)];
+-        for idx in 0..self.stream_ops.len() {
+-            items = drive_operator(self.stream_ops[idx].as_mut(), items, false)?;
+-        }
+-        if self.sink.is_some() {
+-            for item in items {
+-                self.enqueue_sink_batch(item.into_owned()?)?;
+-            }
++        let routed = route(&mut self.stream_ops, WcolStreamItem::from_row_batch(batch))?;
++        self.deliver(routed)
++    }
++
++    /// Keep what a route passed on: for the sink, or as a row fragment's output.
++    fn deliver(&mut self, item: Option<WcolStreamItem<'_>>) -> Result<(), String> {
++        let Some(item) = item else {
+             return Ok(());
++        };
++        if self.sink.is_some() {
++            return self.enqueue_sink_batch(item.into_owned()?);
+         }
+         if self.emit_rows {
+-            for item in items {
+-                self.queue_row_item(item)?;
+-            }
+-            return Ok(());
+-        }
+-        if !items.is_empty() {
+-            return Err("aggregate fragment emitted output mid-scan".to_string());
++            return self.queue_row_item(item);
+         }
+-        Ok(())
++        Err("aggregate fragment emitted output mid-scan".to_string())
+     }
+ 
+     /// Keep a row fragment's output past the route, its selected rows only.
+@@ -766,6 +837,23 @@ impl LinearColocatedGraph {
+     }
+ }
+ 
++/// Pass one batch through `stream_ops`, each giving at most one item for the one it takes:
++/// the filter and the projection pass it on, and the aggregate and the top-k keep theirs until
++/// the end of the scan.
++fn route<'r>(
++    stream_ops: &mut [Box<dyn Operator>],
++    item: WcolStreamItem<'r>,
++) -> Result<Option<WcolStreamItem<'r>>, String> {
++    let mut item = Some(item);
++    for op in stream_ops {
++        let Some(input) = item.take() else {
++            break;
++        };
++        item = poll_once(op.as_mut(), Some(input), false)?;
++    }
++    Ok(item)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -896,11 +984,13 @@ mod tests {
+         let groups = ingest_groups_from_plan(&plan, &columns);
+ 
+         let mut direct = LinearColocatedGraph::from_plan_parts(
+-            Some(Box::new(crate::ops::ParquetSourceOp::new(
+-                4,
+-                catalog.clone(),
+-                groups.clone(),
+-                IngestMemoryProfile::default(),
++            Some(GraphSource::Operator(Box::new(
++                crate::ops::ParquetSourceOp::new(
++                    4,
++                    catalog.clone(),
++                    groups.clone(),
++                    IngestMemoryProfile::default(),
++                ),
+             ))),
+             vec![
+                 Box::new(pass_all_filter(&catalog)),
+diff --git a/rust/wcol-engine/src/exec/runtime/wcol_stream/drive.rs b/rust/wcol-engine/src/exec/runtime/wcol_stream/drive.rs
+index 92ed5e5..3465e3c 100644
+--- a/rust/wcol-engine/src/exec/runtime/wcol_stream/drive.rs
++++ b/rust/wcol-engine/src/exec/runtime/wcol_stream/drive.rs
+@@ -11,20 +11,21 @@ pub fn drive_operator<'r>(
+ ) -> Result<Vec<WcolStreamItem<'r>>, String> {
+     let mut outputs = Vec::new();
+     for item in inputs {
+-        pump_once(op, Some(item), false, &mut outputs)?;
++        outputs.extend(poll_once(op, Some(item), false)?);
+     }
+     if finish_with_eof {
+-        pump_once(op, None, true, &mut outputs)?;
++        outputs.extend(poll_once(op, None, true)?);
+     }
+     Ok(outputs)
+ }
+ 
+-fn pump_once<'r>(
++/// Give `op` one item, or the end of its input, and take what it gives back: an operator
++/// gives at most one item a poll.
++pub fn poll_once<'r>(
+     op: &mut dyn Operator,
+     mut input: Option<WcolStreamItem<'r>>,
+     input_eof: bool,
+-    outputs: &mut Vec<WcolStreamItem<'r>>,
+-) -> Result<(), String> {
++) -> Result<Option<WcolStreamItem<'r>>, String> {
+     let mut out_slot = None;
+     let mut io = OperatorIo {
+         input: None,
+@@ -36,13 +37,8 @@ fn pump_once<'r>(
+         bytes_written: &mut 0,
+     };
+     match op.poll(&mut io)? {
+-        StreamProgress::NeedInput | StreamProgress::Finished => Ok(()),
+-        StreamProgress::HaveOutput => {
+-            if let Some(item) = out_slot.take() {
+-                outputs.push(item);
+-            }
+-            Ok(())
+-        }
++        StreamProgress::NeedInput | StreamProgress::Finished => Ok(None),
++        StreamProgress::HaveOutput => Ok(out_slot.take()),
+         StreamProgress::Blocked => Err("colocated driver hit backpressure".to_string()),
+         StreamProgress::NeedHostRead { .. } => {
+             Err("host read not supported in drive_operator".to_string())
+diff --git a/rust/wcol-engine/src/exec/runtime/wcol_stream/mod.rs b/rust/wcol-engine/src/exec/runtime/wcol_stream/mod.rs
+index 1d4f363..e7dfb39 100644
+--- a/rust/wcol-engine/src/exec/runtime/wcol_stream/mod.rs
++++ b/rust/wcol-engine/src/exec/runtime/wcol_stream/mod.rs
+@@ -4,6 +4,6 @@ mod drive;
+ mod partial_batch;
+ mod pwcl_edge;
+ 
+-pub use drive::{drive_operator, row_batches};
++pub use drive::{drive_operator, poll_once, row_batches};
+ pub use partial_batch::partial_state_to_row_batch;
+ pub use pwcl_edge::{partial_state_from_wcs_bytes, partial_state_to_wcs_bytes};
+diff --git a/rust/wcol/Cargo.toml b/rust/wcol/Cargo.toml
+index 0234c48..91932d2 100644
+--- a/rust/wcol/Cargo.toml
++++ b/rust/wcol/Cargo.toml
+@@ -156,6 +156,11 @@ name = "plan_execution_equivalence"
+ path = "tests/runtime/plan_execution_equivalence.rs"
+ required-features = ["native"]
+ 
++[[test]]
++name = "scanner_v2_source"
++path = "tests/runtime/scanner_v2_source.rs"
++required-features = ["native"]
++
+ [[test]]
+ name = "wcs_partial_reduce"
+ path = "tests/runtime/wcs_partial_reduce.rs"
+diff --git a/rust/wcol/tests/runtime/finalize_job.rs b/rust/wcol/tests/runtime/finalize_job.rs
+index 6db6592..ea561f4 100644
+--- a/rust/wcol/tests/runtime/finalize_job.rs
++++ b/rust/wcol/tests/runtime/finalize_job.rs
+@@ -5,7 +5,7 @@
+ #[path = "../common/claims.rs"]
+ mod claims;
+ 
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
+ use wcol::formats::parquet::open_plan;
+ use wcol::open_wcol_plan;
+@@ -15,6 +15,7 @@ use wcol::plan::{
+     execution_plan_from_dispatch, plan_query_job, ExecutionPlan, PhysicalPlannerConfig,
+     QueryDispatch, RootOutputKind,
+ };
++use wcol::program::scan_v2::ParquetScanner;
+ use wcol::stream::core::Action;
+ 
+ const RING: usize = 256 * 1024;
+@@ -189,11 +190,12 @@ fn graph_parts(exec: ExecutionPlan) -> Parts {
+     (tasks, edges, root_task_id)
+ }
+ 
+-/// `sql` read late: the pick graph, then one read-back scan per column, joined by row id.
+-fn late_json(name: &str, sql: &str, nodes: u32) -> String {
+-    let path = fixture_named(name);
+-    let file = std::fs::read(&path).unwrap();
+-    let (_, footer) = open_plan(&path).unwrap();
++/// `sql` over `path` read late: the pick graph, then one read-back scan per column, joined by
++/// row id. The engine's scanner reads any row top-k late here; scanner v2 only one whose rows
++/// it cannot scan in one pass.
++fn late_json(path: &Path, sql: &str, nodes: u32, scanner: ParquetScanner) -> String {
++    let file = std::fs::read(path).unwrap();
++    let (_, footer) = open_plan(path).unwrap();
+     let objects = [("t", &footer)];
+     let config = PhysicalPlannerConfig {
+         min_bytes_per_node: 1,
+@@ -201,6 +203,7 @@ fn late_json(name: &str, sql: &str, nodes: u32) -> String {
+             wide_bytes: 0,
+             group_bytes: 1,
+         },
++        parquet_scanner: scanner,
+         ..PhysicalPlannerConfig::for_coordinator(nodes)
+     };
+     let (dispatch, plan, pick_columns) = plan_late_pick(sql, &objects, 1024, &config)
+@@ -222,13 +225,13 @@ fn late_json(name: &str, sql: &str, nodes: u32) -> String {
+     }
+ }
+ 
+-/// One-pass rows of `sql` on fixture `name`.
+-fn one_pass_json(name: &str, sql: &str, nodes: u32) -> String {
+-    let path = fixture_named(name);
+-    let file = std::fs::read(&path).unwrap();
+-    let (_, footer) = open_plan(&path).unwrap();
++/// One-pass rows of `sql` over `path`.
++fn one_pass_json(path: &Path, sql: &str, nodes: u32, scanner: ParquetScanner) -> String {
++    let file = std::fs::read(path).unwrap();
++    let (_, footer) = open_plan(path).unwrap();
+     let config = PhysicalPlannerConfig {
+         min_bytes_per_node: 1,
++        parquet_scanner: scanner,
+         ..PhysicalPlannerConfig::for_coordinator(nodes)
+     };
+     let (dispatch, plan, columns) =
+@@ -264,10 +267,11 @@ fn late_rows_match_one_pass() {
+             "SELECT b FROM t WHERE a > 1000000000 ORDER BY a LIMIT 3",
+         ),
+     ] {
+-        let expected = one_pass_json(name, sql, 1);
++        let path = fixture_named(name);
++        let expected = one_pass_json(&path, sql, 1, ParquetScanner::Engine);
+         for nodes in [1, 3] {
+             assert_eq!(
+-                late_json(name, sql, nodes),
++                late_json(&path, sql, nodes, ParquetScanner::Engine),
+                 expected,
+                 "{sql} on {nodes} nodes"
+             );
+@@ -275,6 +279,61 @@ fn late_rows_match_one_pass() {
+     }
+ }
+ 
++/// Scanner v2 as each scan's source gives the rows the engine's scanner gives: through a
++/// filter, a projection and a top-k, on one node, and on three that claim their units.
++#[test]
++fn scanner_v2_rows_are_the_engines() {
++    for (name, sql) in [
++        ("duckdb_nulls.parquet", "SELECT * FROM t"),
++        ("duckdb_nulls.parquet", "SELECT p, d FROM t WHERE d > 30"),
++        (
++            "duckdb_nulls.parquet",
++            "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
++        ),
++        (
++            "duckdb_rle_padding.parquet",
++            "SELECT d FROM t WHERE p < 5000000",
++        ),
++        ("flat.parquet", "SELECT * FROM t ORDER BY a DESC LIMIT 3"),
++        (
++            "flat.parquet",
++            "SELECT b, big, c FROM t WHERE e > 0 ORDER BY e LIMIT 10",
++        ),
++    ] {
++        let path = fixture_named(name);
++        for nodes in [1, 3] {
++            assert_eq!(
++                one_pass_json(&path, sql, nodes, ParquetScanner::V2),
++                one_pass_json(&path, sql, nodes, ParquetScanner::Engine),
++                "{name}: {sql} on {nodes} nodes"
++            );
++        }
++    }
++}
++
++/// Q23 on the hits subset is read late with scanner v2, whose scan of every column does not
++/// fit in one pass: the pick fills each row's id from scanner v2's row-id buffer, and the
++/// read-back scans read the winners' columns by them. The rows are the engine's, read in one
++/// pass.
++#[test]
++fn scanner_v2_reads_q23_late_as_the_engine_reads_it_whole() {
++    let path =
++        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
++    if !path.is_file() {
++        eprintln!("skip: missing {}", path.display());
++        return;
++    }
++    let sql = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
++    let expected = one_pass_json(&path, sql, 1, ParquetScanner::Engine);
++    for nodes in [1, 3] {
++        assert_eq!(
++            late_json(&path, sql, nodes, ParquetScanner::V2),
++            expected,
++            "on {nodes} nodes"
++        );
++    }
++}
++
+ fn check(sql: &str, expected: &str) {
+     for nodes in [1, 4] {
+         assert_eq!(job_json(sql, nodes), expected, "{sql} on {nodes} nodes");
+diff --git a/rust/wcol/tests/runtime/job_plan.rs b/rust/wcol/tests/runtime/job_plan.rs
+index c515284..95712a0 100644
+--- a/rust/wcol/tests/runtime/job_plan.rs
++++ b/rust/wcol/tests/runtime/job_plan.rs
+@@ -115,10 +115,15 @@ fn run_task(sources: &[&[u8]], program: &[u8], own_units: &[u32], wires: &[Vec<u
+ }
+ 
+ fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
++    job_with(body, files, nodes, "{}")
++}
++
++/// A job planned with `settings`, such as `{"scanner":"v2"}`.
++fn job_with(body: &str, files: &[&[u8]], nodes: u32, settings: &str) -> JobPlan {
+     let (request, sources) = job_sources(body).unwrap();
+     assert_eq!(sources.len(), files.len());
+     let footers: Vec<JobFooter> = files.iter().map(|file| footer(file)).collect();
+-    plan_job(&request, &footers, nodes, 1024, None, None, "{}").unwrap()
++    plan_job(&request, &footers, nodes, 1024, None, None, settings).unwrap()
+ }
+ 
+ /// Run a graph: (root output, or each task's output when there are no edges).
+@@ -199,6 +204,16 @@ fn export_sized(
+     sql: Option<&str>,
+     nodes: u32,
+     target_file_bytes: u64,
++) -> (RootOutputKind, Vec<Vec<u8>>) {
++    export_with(file, sql, nodes, target_file_bytes, "{}")
++}
++
++fn export_with(
++    file: &[u8],
++    sql: Option<&str>,
++    nodes: u32,
++    target_file_bytes: u64,
++    settings: &str,
+ ) -> (RootOutputKind, Vec<Vec<u8>>) {
+     let sql = sql
+         .map(|sql| format!(r#""sql":{sql:?},"#))
+@@ -206,7 +221,7 @@ fn export_sized(
+     let body = format!(
+         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}}}}}"#
+     );
+-    let JobPlan::Parquet { exec, prefix, .. } = job(&body, &[file], nodes) else {
++    let JobPlan::Parquet { exec, prefix, .. } = job_with(&body, &[file], nodes, settings) else {
+         panic!("expected a parquet plan");
+     };
+     assert_eq!(prefix, "out/");
+@@ -304,6 +319,22 @@ fn identity_export_keeps_every_row() {
+     assert_eq!(query(&parts[0], check, 1), query(&file, check, 1));
+ }
+ 
++/// Scanner v2 as each scan's source writes the files the engine's scanner writes: rows that
++/// reach a Parquet sink are copied out of the scanner's batch before it steps again.
++#[test]
++fn scanner_v2_exports_the_engines_files() {
++    let file = fixture();
++    for sql in [None, Some("SELECT p, d FROM t WHERE d > 30")] {
++        for nodes in [1, 3] {
++            assert_eq!(
++                export_with(&file, sql, nodes, 512 << 20, r#"{"scanner":"v2"}"#),
++                export(&file, sql, nodes),
++                "{sql:?} on {nodes} nodes"
++            );
++        }
++    }
++}
++
+ /// A scan export fans out: each node writes its own part, and the parts union to the query.
+ #[test]
+ fn scan_export_writes_one_part_per_node() {
+diff --git a/rust/wcol/tests/runtime/plan_execution_equivalence.rs b/rust/wcol/tests/runtime/plan_execution_equivalence.rs
+index c2b2e41..87dec60 100644
+--- a/rust/wcol/tests/runtime/plan_execution_equivalence.rs
++++ b/rust/wcol/tests/runtime/plan_execution_equivalence.rs
+@@ -309,3 +309,128 @@ fn clickbench_queries_run_from_node_fragment_programs() {
+         );
+     }
+ }
++
++/// A node's groups: its partials merged and finalized, as sorted text.
++fn node_groups(path: &Path, program: &[u8]) -> Result<Vec<String>, String> {
++    let run = run_program(path, program)?;
++    let partials = run
++        .partials
++        .iter()
++        .map(|payload| wcol::stream::partial_wcs::partial_state_from_wire_payload(payload))
++        .collect::<Result<Vec<_>, _>>()
++        .map_err(|err| err.to_string())?;
++    let merged = coordinator_reduce_partials(partials).map_err(|err| err.to_string())?;
++    let wire = wcol::stream::partial_wcs::partial_state_to_wcs_payload(&merged)
++        .map_err(|err| err.to_string())?;
++    let snap = partial_snapshot_from_wire(&wire).map_err(|err| err.to_string())?;
++    let mut groups: Vec<String> = top_groups(&snap)
++        .iter()
++        .map(|group| format!("{group:?}"))
++        .collect();
++    groups.sort_unstable();
++    Ok(groups)
++}
++
++/// Scanner v2 as a fragment's source gives each node the groups the engine's scanner gives
++/// it, over each node's own row groups. A scan scanner v2 cannot fit in its limit is refused
++/// at planning, so it is not run here.
++#[test]
++fn clickbench_aggregates_are_the_same_from_scanner_v2() {
++    use wcol::program::scan_v2::{fragment_footer, size_scan, Reads, Scan, SCAN_BYTES_LIMIT};
++
++    let path = root().join("data/hits_subset_500k.parquet");
++    if !path.is_file() {
++        eprintln!("skip: missing {}", path.display());
++        return;
++    }
++    let (_file, footer) = open_plan(&path).unwrap();
++    let catalog = catalog_from_footer(&footer);
++    let columns: Vec<Column<'static>> = footer
++        .leaves
++        .iter()
++        .map(|leaf| Column {
++            name: Box::leak(leaf.name.clone().into_boxed_str()),
++            kind: if leaf.physical == 6 || leaf.physical == 7 {
++                ColumnKind::Text
++            } else {
++                ColumnKind::Number
++            },
++        })
++        .collect();
++    let metadata = ParquetMetadataCatalog::from_footer("hits", "hits_subset_500k.parquet", &footer);
++    let mut config = PhysicalPlannerConfig::default();
++    config.hash_aggregate.reducers = Some(1);
++    let reads = Reads {
++        window: config.fetch_depth as u32,
++        read_bytes: config.max_request_bytes,
++        gap_bytes: config.max_gap_bytes,
++    };
++    let tsv = std::fs::read_to_string(root().join("scripts/clickbench-queries.tsv")).unwrap();
++    for node_count in [1u32, 3] {
++        let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
++        let (mut scans, mut same, mut refused, mut over_budget) =
++            (0usize, 0usize, Vec::new(), Vec::new());
++        for line in tsv.lines() {
++            let Some((label, sql)) = line.split_once('\t') else {
++                continue;
++            };
++            let sql = sql.trim().trim_end_matches(';');
++            let Ok(logical) = lower_sql_v0_to_logical(sql, &columns, "hits") else {
++                continue;
++            };
++            let plan = lower_to_physical(&logical, &metadata, &nodes, &config).unwrap();
++            let runs =
++                |op: &OpKind| !matches!(op, OpKind::MetadataAggregate { .. } | OpKind::Sink { .. });
++            if !plan.operators.iter().all(|op| runs(&op.kind)) {
++                continue;
++            }
++            for (node, fragment) in node_fragments(&plan, config.fetch_depth).unwrap() {
++                let engine = encode_node_fragment_program(BATCH_ROWS, &catalog, &fragment);
++                let Ok(expect) = node_groups(&path, &engine) else {
++                    continue;
++                };
++                scans += 1;
++                let scan_footer = fragment_footer(&fragment, &catalog).unwrap();
++                let scan =
++                    match size_scan(&scan_footer, reads, BATCH_ROWS as usize, SCAN_BYTES_LIMIT) {
++                        Ok(scan) => scan,
++                        Err(err) => {
++                            refused.push(format!("{label} node {}: {err}", node.0));
++                            continue;
++                        }
++                    };
++                let mut v2 = fragment.clone();
++                v2.scan = Scan::V2(scan);
++                let program = encode_node_fragment_program(BATCH_ROWS, &catalog, &v2);
++                // A page or dictionary over its budget fails the scan, as planned for a scan
++                // with less room than its footer's bounds; any other failure is a bug.
++                let got = match node_groups(&path, &program) {
++                    Ok(got) => got,
++                    Err(err)
++                        if err.contains("PageTooLarge") || err.contains("DictionaryTooLarge") =>
++                    {
++                        over_budget.push(format!("{label} node {}: {err}", node.0));
++                        continue;
++                    }
++                    Err(err) => panic!("{label} node {}: {err}", node.0),
++                };
++                assert_eq!(got, expect, "{label} node {} on {node_count} nodes", node.0);
++                same += 1;
++            }
++        }
++        eprintln!(
++            "{node_count} node(s): {same} node scans the same; refused:\n  {}\nover budget:\n  {}",
++            refused.join("\n  "),
++            over_budget.join("\n  ")
++        );
++        assert!(scans >= 46, "{scans} node scans");
++        assert_eq!(same + refused.len() + over_budget.len(), scans);
++        assert!(refused.is_empty(), "{refused:?}");
++        // On this subset only S9's three string columns have pages near their footer's bound,
++        // and less room than that once the engine's dictionary copies are counted.
++        assert!(
++            over_budget.iter().all(|scan| scan.starts_with("S9 ")),
++            "{over_budget:?}"
++        );
++    }
++}

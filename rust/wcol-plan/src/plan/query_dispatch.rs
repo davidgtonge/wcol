@@ -2,18 +2,24 @@
 //! slot, or (for a footer-only count) the finished partial. This is the single entry hosts use;
 //! placement, reads and operators all come from [`lower_to_physical`].
 
+use std::collections::BTreeMap;
+
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::ops::AggregateOp;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
+use crate::plan::host::{Host, V2Refusal};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
-use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments};
+use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
     lower_to_physical, LogicalOp, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
 };
 use crate::plan::result::{encode_result_columns, export_steps, result_columns, ResultColumn};
+use crate::program::{
+    fragment_footer, size_scan, ParquetScanner, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+};
 use crate::stream::partial_wcs::partial_state_to_wcs_payload;
 
 /// One worker slot's program and the reads the plan expects it to make.
@@ -128,6 +134,81 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> Result<&'a Plan, 
     Ok(first)
 }
 
+/// The planner's fetch settings, as scanner v2 takes them.
+fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
+    Ok(Reads {
+        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
+        read_bytes: config.max_request_bytes,
+        gap_bytes: config.max_gap_bytes,
+    })
+}
+
+/// `fragment`'s scanner v2 scan, sized from its own chunks in at most `limit` bytes.
+fn size_fragment(
+    fragment: &NodeFragment,
+    catalog: &[CatalogColumn],
+    reads: Reads,
+    batch_rows: u32,
+    limit: usize,
+) -> Result<ScanV2, ScanV2Error> {
+    let footer = fragment_footer(fragment, catalog)?;
+    size_scan(&footer, reads, batch_rows as usize, limit)
+}
+
+/// Size each node's scanner v2 scan from its own chunks, or refuse the plan: a node scanner v2
+/// cannot scan does not fall back to the engine's scanner.
+fn size_scans(
+    fragments: &mut BTreeMap<NodeId, NodeFragment>,
+    catalog: &[CatalogColumn],
+    config: &PhysicalPlannerConfig,
+    batch_rows: u32,
+) -> Result<(), String> {
+    let reads = scan_reads(config)?;
+    for (node, fragment) in fragments.iter_mut() {
+        let scan = size_fragment(fragment, catalog, reads, batch_rows, SCAN_BYTES_LIMIT);
+        fragment.scan = Scan::V2(scan.map_err(|err| format!("node {}: {err}", node.0))?);
+    }
+    Ok(())
+}
+
+/// Whether scanner v2 scans `logical` in one pass with room for each page and dictionary
+/// bound: whether one node scanning every row group it reads gets the footer's bounds within
+/// the limit. A plan over more nodes needs no more on any node, and the node holding the row
+/// group that needs the most needs as much. `false` too when scanner v2 cannot scan it, which
+/// planning the scan reports.
+pub(crate) fn scans_whole(
+    logical: &WcolLogicalPlan,
+    objects: &[(&str, &Plan)],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<bool, String> {
+    let catalog = catalog_from_footer(same_schema(objects)?);
+    let metadata = ParquetMetadataCatalog::from_footers(scan_table_name(&logical.root), objects);
+    let plan =
+        lower_to_physical(logical, &metadata, &[NodeId(0)], config).map_err(|e| e.to_string())?;
+    let fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
+    let reads = scan_reads(config)?;
+    Ok(fragments.values().all(|fragment| {
+        let sized = |limit| size_fragment(fragment, &catalog, reads, batch_rows, limit);
+        matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
+    }))
+}
+
+/// The v2 host's scan task program for `fragment`, or why the task cannot run it yet. A job
+/// it cannot run fails here, before any program is encoded, never on the engine's host.
+fn v2_scan_program(
+    batch_rows: u32,
+    catalog: &[CatalogColumn],
+    fragment: &NodeFragment,
+) -> Result<Vec<u8>, V2Refusal> {
+    use wcol_engine_v2::scan_task::program::{encode_scan_program, scan_program};
+    // The combiner's table is sized with the scan task's Combine output (`docs/scan-task.md`,
+    // step 4), which the task refuses until then.
+    let program = scan_program(batch_rows, catalog, fragment, 0).map_err(V2Refusal::ScanProgram)?;
+    wcol_engine_v2::scan_task::task::sent_rows(&program.output).map_err(V2Refusal::ScanTask)?;
+    Ok(encode_scan_program(&program))
+}
+
 pub(crate) fn dispatch_prepared(
     logical: &WcolLogicalPlan,
     objects: &[(&str, &Plan)],
@@ -195,18 +276,22 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
-    // The v2 scan task's program arrives with the scanner fork's merge (`v2-host.md`, stage 1
-    // decision 6); until then a v2 job fails here, before any program is encoded.
-    if config.host == crate::plan::host::Host::V2 {
-        return Err(crate::plan::host::V2Refusal::ScanTaskNotBuilt.to_string());
+    let host = config.host;
+    if config.scanner() == ParquetScanner::V2 {
+        size_scans(&mut fragments, &catalog, config, batch_rows)?;
     }
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == fragment.node);
-            NodeProgram {
+            let program = match host {
+                Host::Engine => encode_node_fragment_program(batch_rows, &catalog, fragment),
+                Host::V2 => v2_scan_program(batch_rows, &catalog, fragment)
+                    .map_err(|refusal| refusal.to_string())?,
+            };
+            Ok(NodeProgram {
                 node: fragment.node,
-                program: encode_node_fragment_program(batch_rows, &catalog, fragment),
+                program,
                 request_count: metrics.map_or(0, |m| m.request_count),
                 fetched_bytes: metrics.map_or(0, |m| m.fetched_bytes),
                 work: (!fragment.own_units.is_empty()).then(|| {
@@ -215,9 +300,9 @@ pub(crate) fn dispatch_prepared(
                         own_units: fragment.own_units.clone(),
                     }
                 }),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     if programs_write_parquet(&plan) {
         return Ok((QueryDispatch::Parquet(programs), plan));
     }

@@ -2,8 +2,7 @@
 //! at a time as the scanner would, best of 5 runs.
 //!
 //! ```text
-//! cargo run --release --example kernels --config 'profile.release.lto="fat"' \
-//!     --config 'profile.release.codegen-units=1'
+//! cargo run --release --example kernels
 //! ```
 
 use std::hint::black_box;
@@ -185,6 +184,17 @@ fn main() {
         black_box(&i32s);
     });
     report("PLAIN int32", N, ints.len(), time);
+    // As a batch takes them: widened to 64 bits as they are decoded.
+    let mut wide = vec![0i64; SLICE];
+    let time = best(|| {
+        let mut at = 0;
+        for _ in 0..N / SLICE {
+            let int32 = |b| i64::from(i32::from_le_bytes(b));
+            encoding::plain(&ints, &mut at, ints.len(), &mut wide, int32).unwrap();
+        }
+        black_box(&wide);
+    });
+    report("PLAIN int32, widened to i64", N, ints.len(), time);
 
     let longs: Vec<u8> = (0..N).flat_map(|i| (i as i64).to_le_bytes()).collect();
     let mut i64s = vec![0i64; SLICE];
@@ -207,6 +217,14 @@ fn main() {
         black_box(&bools);
     });
     report("PLAIN booleans", N, bits.len(), time);
+    let time = best(|| {
+        let mut bit = 0;
+        for _ in 0..N / SLICE {
+            encoding::plain_bools(&bits, &mut bit, bits.len(), &mut wide).unwrap();
+        }
+        black_box(&wide);
+    });
+    report("PLAIN booleans, widened to i64", N, bits.len(), time);
 
     let hybrid_bools = hybrid(&(0..N).map(|_| rng.below(2) as u32).collect::<Vec<_>>(), 1);
     let mut rle = (hybrid_bools.len() as u32).to_le_bytes().to_vec();
@@ -219,6 +237,14 @@ fn main() {
         black_box(&bools);
     });
     report("RLE booleans", N, rle.len(), time);
+    let time = best(|| {
+        let mut d = RleBools::new(&rle, 0, rle.len()).unwrap();
+        for _ in 0..N / SLICE {
+            d.decode(&rle, &mut wide).unwrap();
+        }
+        black_box(&wide);
+    });
+    report("RLE booleans, widened to i64", N, rle.len(), time);
 
     // Strings of 0 to 80 bytes, 40 on average, as URLs and titles are.
     let mut strings = Vec::new();

@@ -58,6 +58,9 @@ fn sample_meta() -> ParquetMetadataCatalog {
         dictionary_in_span: column == 1,
         dictionary_page: None,
         codec: 1,
+        uncompressed: 64,
+        encodings: None,
+        dictionary_bytes: None,
         int_range: None,
     };
     ParquetMetadataCatalog {
@@ -195,6 +198,32 @@ fn fragments_round_trip_through_their_wire_format() {
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(decode_node_fragment(&extra).is_err());
+        let v2 = NodeFragment {
+            scan: Scan::V2(crate::program::ScanV2 {
+                page_bytes: 1 << 20,
+                dictionary_bytes: 3,
+                string_bytes: 4 << 20,
+                window: 8,
+                read_bytes: 2 << 20,
+                gap_bytes: 0,
+            }),
+            logical_reads: fragment
+                .logical_reads
+                .iter()
+                .map(|read| crate::program::types::LogicalRead {
+                    uncompressed: 3 * read.length,
+                    encodings: Some(0b101),
+                    dictionary_bytes: Some(7),
+                    ..read.clone()
+                })
+                .collect(),
+            ..fragment.clone()
+        };
+        assert!(!v2.logical_reads.is_empty());
+        assert_eq!(
+            decode_node_fragment(&encode_node_fragment(&v2)).unwrap(),
+            v2
+        );
     }
 }
 
@@ -236,6 +265,14 @@ fn a_partial_program_splits_per_row_group() {
         max_def: 1,
         max_rep: 0,
     }];
+    fragment.scan = Scan::V2(crate::program::ScanV2 {
+        page_bytes: 1 << 20,
+        dictionary_bytes: 3,
+        string_bytes: 0,
+        window: 8,
+        read_bytes: 2 << 20,
+        gap_bytes: 128 << 10,
+    });
     let program = encode_node_fragment_program(32, &catalog, &fragment);
     let parts = split_node_program_per_row_group(&program).unwrap();
     assert_eq!(parts.len(), 2);
@@ -244,7 +281,10 @@ fn a_partial_program_splits_per_row_group() {
         .map(|part| {
             let again = split_node_program_per_row_group(part).unwrap();
             assert_eq!(again.len(), 1, "one row group does not split again");
-            decode_program_fragment(part).decode[0].row_group
+            let part = decode_program_fragment(part);
+            // A row group's scan needs no more than its fragment's, so it keeps its sizing.
+            assert_eq!(part.scan, fragment.scan);
+            part.decode[0].row_group
         })
         .collect();
     assert_eq!(row_groups.len(), 2);
@@ -252,18 +292,7 @@ fn a_partial_program_splits_per_row_group() {
 }
 
 fn decode_program_fragment(program: &[u8]) -> NodeFragment {
-    use crate::plan::stream_program::PlanCursor;
-    let mut cur = PlanCursor::new(program);
-    assert_eq!(cur.u8().unwrap(), crate::plan::stream_program::PLAN_V2);
-    assert_eq!(cur.u32().unwrap(), 1);
-    assert_eq!(
-        cur.u8().unwrap(),
-        crate::plan::stream_program::OP_NODE_FRAGMENT
-    );
-    let _batch = cur.u32().unwrap();
-    let _catalog = cur.catalog().unwrap();
-    let len = cur.u32().unwrap() as usize;
-    decode_node_fragment(cur.bytes(len).unwrap()).unwrap()
+    decode_node_fragment_program(program).unwrap().2
 }
 
 #[test]
@@ -289,6 +318,7 @@ fn fragments_point_at_their_objects_source_index() {
         fetch_depth: 1,
         source: 0,
         row_id: None,
+        scan: Scan::Engine,
         claim_units: Vec::new(),
         own_units: Vec::new(),
     };
@@ -319,6 +349,9 @@ fn hash_scans_of_one_object_share_a_unit_catalog_and_name_their_own() {
         length: 10,
         dictionary: false,
         codec: 0,
+        uncompressed: 10,
+        encodings: None,
+        dictionary_bytes: None,
         fetch_id: id,
         pieces: Vec::new(),
     };
@@ -356,6 +389,7 @@ fn hash_scans_of_one_object_share_a_unit_catalog_and_name_their_own() {
         fetch_depth: 1,
         source: 0,
         row_id: None,
+        scan: Scan::Engine,
         claim_units: Vec::new(),
         own_units: Vec::new(),
     };

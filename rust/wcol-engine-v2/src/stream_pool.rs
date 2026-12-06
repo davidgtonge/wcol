@@ -128,6 +128,12 @@ impl StreamPoolSession {
         if op == OP_SCAN_V2 {
             let program = decode_scan_program(&mut body)?;
             let task = ScanTask::open(&program).map_err(|err| WcolError::msg(err.to_string()))?;
+            if task.ports() > output_ports {
+                return Err(WcolError::msg(format!(
+                    "the scan writes {} ports but the pool has {output_ports} output ports",
+                    task.ports()
+                )));
+            }
             return Self::open(
                 input_ports,
                 output_ports,

@@ -154,7 +154,10 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         crate::plan::query_dispatch::nodes_parquet_finalize_steps(&plan, &columns, &footer, 4096)
             .unwrap();
     let exec = execution_plan_for(&dispatch, &plan, &config, Some(finalize)).unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph {
+        tasks, mut edges, ..
+    } = exec
+    else {
         panic!("expected graph");
     };
     let shards = parquet_export_shard_task_ids(&tasks, &edges);
@@ -162,6 +165,19 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         shards.len(),
         partitions as usize,
         "expected one parquet shard writer per range partition"
+    );
+    // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
+    let sends_on = shards[0];
+    edges.push(ExecutionEdge {
+        from: sends_on,
+        to: u32::MAX - 1,
+        transport: EdgeTransport::Colocated,
+        partition: WHOLE_STREAM,
+    });
+    assert_eq!(
+        parquet_export_shard_task_ids(&tasks, &edges),
+        shards[1..],
+        "a writer that sends on is not a shard"
     );
 }
 

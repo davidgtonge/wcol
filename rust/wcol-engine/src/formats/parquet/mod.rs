@@ -18,7 +18,7 @@ mod replay_metrics;
 
 pub use batch_decode::{ChunkSpec, ParquetDecode, RowGroupSpec, HOST_READ_LIMIT};
 pub use decode::{DecodeProgress, ScanLimits};
-pub use encode::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+pub use encode::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 pub use ingest_memory::{
     plateau_report, DriverMemoryCounters, IngestMemoryHighWater, IngestMemorySample, PlateauReport,
     ScanMemoryBudget,

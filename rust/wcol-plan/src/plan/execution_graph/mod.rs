@@ -5,9 +5,7 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{NodeProgram, QueryDispatch};
-use crate::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, PLAN_V2,
-};
+use crate::program::stream_program::{OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, PLAN_V2};
 use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
@@ -239,6 +237,8 @@ pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32
     })
 }
 
+/// The producer count a coordinator or finaliser program declares.
+#[cfg(test)]
 fn program_producer_count(program: &[u8]) -> Option<u32> {
     if program.first().copied()? != PLAN_V2 {
         return None;
@@ -285,30 +285,18 @@ fn decode_finalize_steps(program: &[u8]) -> Result<Vec<crate::program::Coordinat
     crate::program::decode_coordinator_steps(body).map_err(|e| format!("{e:?}"))
 }
 
-/// Tasks that each write one Parquet attempt object (hash/range shard export).
+/// Tasks that each write one Parquet attempt object: every coordinator or finaliser task that
+/// writes Parquet and sends nothing on, as `run_native` finds its sinks. A gather's root is
+/// one; a range sort has one per range. A hash export's shard export tasks are not counted:
+/// the engine host uploads their parts tagged with the reducer's task id.
 pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Vec<u32> {
     let mut ids: Vec<u32> = tasks
         .iter()
-        .filter(|task| {
-            let Some(producers) = program_producer_count(&task.program) else {
-                return false;
-            };
-            if producers != 1 {
-                return false;
-            }
-            if !program_has_parquet_step(&task.program) {
-                return false;
-            }
-            let opcode = task.program.get(5).copied().unwrap_or(0);
-            if opcode == OP_HASH_REDUCER {
-                return false;
-            }
-            edges.iter().any(|edge| edge.to == task.id)
-        })
+        .filter(|task| program_has_parquet_step(&task.program))
+        .filter(|task| !edges.iter().any(|edge| edge.from == task.id))
         .map(|task| task.id)
         .collect();
     ids.sort_unstable();
-    ids.dedup();
     ids
 }
 

@@ -2,7 +2,7 @@
 
 Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 built and signed off
 2026-12-06. Step 5 built for rows to the coordinator, ahead of steps 3 and 4, so the native host
-can run v2 row jobs first; not yet signed off. Stage 3 of
+can run v2 row jobs first; committed 2026-12-06. Step 3 built and committed 2026-12-06, with the range-sort fix. Stage 3 of
 [v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
@@ -301,8 +301,7 @@ job's root is the engine's coordinator program, so only its scans change.
   each piece and a scan read completed with half its bytes, both caught; `output` showing a
   slot not yet full, missed and unobservable today, since every driver publishes its slots
   before `step` returns. The guard stays so `output` agrees with `output_len`.
-- **Not yet:** aggregates (step 4, after the combiner's frame cap and the finaliser driver);
-  exports and range sorts (step 3).
+- **Not yet:** aggregates (step 4, after the combiner's frame cap and the finaliser driver).
 
 ## Q23 read late on the v2 host, 2026-12-06
 
@@ -328,6 +327,114 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   batches or the sizing keyed on `parquet_scanner`; a conflicting `"scanner"` hint taken;
   the read-back planned without the job's hints.
 
+## Step 3 as built, 2026-12-06
+
+- **`RowSink` in `task.rs`:** where `Rows` go. `RowOutput` holds the projection, the top-k and
+  one sink, and the task reaches the sink through four calls: `push`, `end`, `pending_port`
+  and `write`.
+  - `Coordinator`: row frames on port 0, as before.
+  - `Ranges`: one `RowBatchWcsEgress` per range, fed by `split_owned_batch`, with frames
+    tagged by range. A range no row reaches sends nothing, not even its end, as the old
+    host's fan-out does.
+  - `Parquet`: `ParquetEncode`, or `PartitionedParquetEncode` with `partitionBy`. After each
+    batch the encoder's bytes move to the sink, then to port 0, so the task holds one
+    batch's bytes, not the file's. A 0-row node writes the same empty file as the old host.
+- **The encoders are driven directly,** never through `Operator`: `ParquetEncode`'s
+  `push_rows`, `finish_file` and `take_output` are public, and `PartitionedParquetEncode` has
+  the same three (`push_rows`, `finish`, `take_output`). Its `Operator` wrapper calls them.
+  Nothing held shares state through `Rc` or `RefCell`, and nothing is `Box<dyn Operator>`.
+- **`sink_columns`** moved from `colocated_plan.rs` to `formats/parquet`, so both hosts build
+  the sink schema with one function.
+- **`ScanTask::ports()`**, and `open_graph` refuses a pool with fewer output ports than the
+  task writes, as it does for hash fan-out.
+- **`sent_rows`** now refuses only partial states, so the planner sends every row job to
+  the v2 host.
+- **Tests:**
+  - `v2_exports_write_the_engine_hosts_files`: a whole-table export, a filtered one and a
+    `partitionBy` export at 1 and 3 nodes, and two ordered exports on 1 node. Through
+    `run_native` in tier order the bytes equal the engine host's; in all 21 orders the rows
+    do.
+  - `v2_range_scans_send_the_engine_hosts_rows`: at 3 nodes, three ordered exports' v2
+    scans and the engine's scans, each in a stream pool with a port per range. Every port's
+    bytes are equal, including a range no row reaches. A pool short of a port is refused.
+  - `parquet_bytes_wait_on_the_port_as_rows_arrive` (unit): one file and partitioned files
+    have bytes waiting on port 0 after a batch, before the end.
+  - `row_outputs_write_their_ports` (unit).
+- **Breaks:** 8, all caught after two test changes: per-port byte equality for ranges (an end
+  sent to an empty range, and frames tagged with the wrong range, were missed while the test
+  compared rows), and the unit test for bytes held to the end.
+- **Fixed: range sorts with more than one scan did not run, on either host.**
+  `build_range_sort_graph` encoded each range worker with one producer but gave it an edge per
+  scan. The engine opens one WCS port per declared producer. `run_native` attaches one port
+  per edge, and the Workers host runs range workers as reducer DOs with one port per scan
+  (`inputs: expectedScans`), so the second scan's stream failed with "invalid WCS input port
+  1". Range workers now declare `scan_count` producers, one port per scan, so each scan's
+  stream stays its own. Range sorts at 2 and 3 scans now run through `run_native`, and their
+  files match the engine host's byte for byte.
+- **The Workers host finds range-sort writers by shape too.** `partitionParquetWriterTasks`
+  (`src/runtime/coordinator/parquet-shard-graph.ts`) required a producer count of 1, so with
+  `scan_count` producers a range sort would have fallen to the finaliser path. It now takes
+  coordinator or finaliser tasks that receive hash partitions and send nothing on, and
+  `rangeSortParquetExport` requires a Parquet root. `programProducerCount` had no other use
+  and is gone. Not run end to end on the Workers host: its unit test covers detection, with 2
+  scans, a writer that sends on, and a root of rows.
+- **Shard writers are picked by graph shape.** `parquet_export_shard_task_ids` used to
+  require a producer count of 1, which a range worker no longer has. It now takes every
+  coordinator or finaliser task that writes Parquet and sends nothing on, the same rule
+  `run_native` uses to find sinks. So a range sort's single-file export is concatenated from
+  its range workers in task order. A gather finds one shard, its root, so it needs no
+  concat; a hash reducer is never counted, because it sends on.
+- **Found, not fixed: single-file hash exports are not concatenated.** A hash export's
+  writers are its shard export tasks (`OP_SHARD_EXPORT`). The step decoder does not read that
+  opcode, so the rule finds none and the job has no concat finaliser. That was already true
+  under the old rule. Counting them is not enough: the Workers host runs the shard export
+  inside the reducer DO and tags the uploaded part with the reducer's task id
+  (`cloudflare/src/node/reducer.ts`). A concat over the shard export task ids would fail with
+  "missing durable shard". Fixing it means tagging parts with the task that wrote them. That
+  is a Workers-host change, so it is left for a decision. The shard test pins today's result
+  (no shards, no finaliser).
+
+## Scanner v2 review, deferred until after the first v2 benchmark (2026-12-06)
+
+A review of `rust/wcol-scanner-v2` scored it 7.4 of 10. Its one bug, footer-sized string
+regions too small for a short column beside a long one, is being fixed now. The rest waits
+until the v2 host's first benchmark against DuckDB, unless an item blocks that path or is a
+one-line fix. Line numbers are as of the review.
+
+2. `Footer`'s `pub columns` and `pub row_groups` (footer.rs:137-144) bypass the checks in
+   `Footer::new`. After a mutation, `chunk()` can index out of range, and the comment at
+   `rows()` stops being true. Make them private with accessors. Tests that mutate footers
+   (sim.rs:510-517, lib.rs:1126-1127) should build them through `new` instead.
+3. `as u32` string offsets (bytes.rs:44-45, page.rs:500) rely on `string_bytes` < 4 GiB, which
+   `check` doesn't enforce. Add it to `check`.
+4. Rules written more than once. DELTA_BYTE_ARRAY page doubling: column.rs:570-573,
+   lib.rs:391-393 and examples/support/mod.rs:90. The physical type to output shape mapping:
+   column.rs:269-278, :289-301 and lib.rs:340-345. Make each one function.
+5. Public surface: every kernel module is `pub` (lib.rs:10-19), but the engine uses only
+   `footer`, `codec::Codec`, `column::{ColumnError, Entries, Problem}`, `schedule::Op`,
+   `encoding::Physical` and root items. Some items are `pub` only for tests:
+   `ChunkReader::rows_left` and `Arena::page`, plus `Header::decompress` and
+   `Decompressor::decompress`, the whole-slice path `docs/scanner.md` says goes.
+6. State: `Scanner`'s fields are flat (lib.rs:253-285).
+   - The row-group-major chunk layout is relied on, but never stated or asserted.
+   - `Progress::Idle` repeats `row_groups.is_empty()`.
+   - The sizing policy and `Malformed` would move to a sizing module, leaving lib.rs to
+     coordinate.
+7. Errors that lump causes together: `Error::RowGroups` has no fields for four causes, and
+   `Problem::Rows` covers three faults.
+8. Stale docs, about eight places:
+   - scanner.md: the step order; per-column `string_bytes`; `tests/support/batch.rs`; the
+     `Strings::`/`Lookup` text; "next queued columns";
+   - columns.md:93: a field name and the `Problem` list;
+   - the `queued_row_groups` doc;
+   - AGENTS.md's claim that `gzip_feature.rs` checks exact gzip decoding;
+   - the codec-bounded dictionary sizing (`c1e04ee`), which is undocumented.
+9. Coverage gaps:
+   - no random corruption of page headers and bodies through `ChunkReader` or `Scanner`;
+   - "before anything is allocated" isn't checked with the counting allocator;
+   - a failed scan is re-checked for only one later step;
+   - a NULL row's id being 0 isn't asserted.
+
 ## Open questions
 
 - **The resident k-means graph** (`FragmentStep::Resident`) loads its rows through `GraphHost`'s
@@ -338,7 +445,11 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   up on cannot reach the task, as is true for `Driver::Graph` today. `ReadFailed` is there for
   when it can.
 - **Carried over from step 4:** the node Wasm is over its ceiling until cut-over, and S9 fails
-  at run time on the 500k subset with one node.
+  at run time on the 500k subset with one node. Measured 2026-12-06 (default build):
+  1,373,734 / 494,683 gzipped before step 5, then 1,540,638 / 557,152 once `8d14f02` linked
+  scanner v2 and the scan task in. Step 3 adds 12,417 / 3,368. The ceilings are 1,380,000 /
+  501,000, so `npm run build:node-wasm` fails until cut-over removes the engine's scan side or
+  the user raises them.
 - **Who builds the stage 1 planner** is open in v2-host.md. This design gives it
   `scan_program` to call.
 - **Waiting on the combiner's frame cap** (decision 4).
@@ -349,6 +460,12 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     `HEADER_BYTES` < cap ≤ `MAX_FRAME`) over shrinking `MAX_PAYLOAD`. The reducer session
     builds it in `wcol-reducer-v2`.
   - Step 4 (Combine) waits for it to land. Steps 2 and 3 don't need it.
+
+- **A byte bound on `Rows` outputs, before native-host stage 3.** Decision 5 leaves the
+  top-k heap, Parquet's held row group and the egress queue bounded only as the old path
+  bounds them. Stage 3's budget check needs a number for every task's floor: cut a row group
+  early at a byte cap, and cap the egress queue in bytes. Not built in step 3. (Asked by the
+  native-host design session, 2026-12-06.)
 
 ## For the native host (`docs/native-host.md` in the main checkout, stages 0 to 3 approved)
 

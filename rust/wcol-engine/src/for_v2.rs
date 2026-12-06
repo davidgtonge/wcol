@@ -59,10 +59,16 @@ pub mod query {
     };
 }
 
-/// What a scan's row output is built from: the projection, the top-k and the row egress.
+/// What a scan's row output is built from: the projection, the top-k, the row egress, the
+/// range split, and the Parquet encoders.
 pub mod rows {
     pub use crate::exec::operators::RowBatchWcsEgress;
-    pub use crate::ops::{ProjectOp, TopKOp};
+    pub use crate::formats::parquet::{
+        sink_columns, ParquetEncode, ParquetEncodeConfig, PartitionedParquetEncode,
+    };
+    pub use crate::ops::{
+        split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,
+    };
 }
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.

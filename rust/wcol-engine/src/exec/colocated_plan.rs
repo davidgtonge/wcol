@@ -158,7 +158,7 @@ pub fn open_fragment_graph(
                 .map(|group| group.columns.clone())
                 .unwrap_or_default()
         });
-        let columns = sink_columns(&catalog, &ids)?;
+        let columns = crate::formats::parquet::sink_columns(&catalog, &ids)?;
         let config = crate::formats::parquet::ParquetEncodeConfig {
             max_row_group_rows: row_group_rows as usize,
             max_row_groups: 8_192,
@@ -234,29 +234,6 @@ pub fn open_coordinator_graph(
         graph.set_emit_rows();
     }
     Ok(graph)
-}
-
-fn sink_columns(
-    catalog: &[CatalogColumn],
-    ids: &[u32],
-) -> Result<Vec<crate::formats::parquet::ParquetSinkColumn>, String> {
-    if ids.is_empty() {
-        return Err("parquet sink has no output columns".to_string());
-    }
-    ids.iter()
-        .map(|id| {
-            let column = catalog
-                .get(*id as usize)
-                .ok_or_else(|| format!("parquet sink column {id} is not in the catalog"))?;
-            Ok(crate::formats::parquet::ParquetSinkColumn {
-                name: column.name.clone(),
-                optional: column.max_def > 0,
-                physical: column.physical,
-                type_length: column.type_length,
-                date: false,
-            })
-        })
-        .collect()
 }
 
 fn row_sort_key(

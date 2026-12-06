@@ -164,7 +164,7 @@ fn worth_reading_late(
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
-    match config.parquet_scanner {
+    match config.scanner() {
         ParquetScanner::Engine => {
             let widest = objects
                 .iter()
@@ -321,7 +321,7 @@ pub fn plan_late_read(
 ) -> Result<LateRead, String> {
     let (query, output) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
-    let read_back_rows = match config.parquet_scanner {
+    let read_back_rows = match config.scanner() {
         ParquetScanner::Engine => batch_rows,
         ParquetScanner::V2 => batch_rows.min(READ_BACK_BATCH_ROWS),
     };

@@ -9,8 +9,11 @@ use std::path::PathBuf;
 
 use wcol::formats::parquet::plan_footer;
 use wcol::open_wcol_plan;
-use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
-use wcol::plan::result::rows_json;
+use wcol::plan::job_plan::{
+    job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
+};
+use wcol::plan::late_rows::LateRead;
+use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind, Wait};
 use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
 use wcol::program::stream_program::{
@@ -120,14 +123,20 @@ const V2: &str = r#","host":"v2""#;
 
 /// How many of `plan`'s tasks run a v2 scan program.
 fn scan_programs(plan: &JobPlan) -> usize {
-    let JobPlan::Json {
-        exec: ExecutionPlan::Graph { tasks, .. },
-        ..
-    } = plan
-    else {
-        return 0;
-    };
-    tasks.iter().filter(|t| t.program[5] == OP_SCAN_V2).count()
+    match plan {
+        JobPlan::Json { exec, .. } => scan_programs_in(exec),
+        _ => 0,
+    }
+}
+
+/// How many of `exec`'s tasks run a v2 scan program.
+fn scan_programs_in(exec: &ExecutionPlan) -> usize {
+    match exec {
+        ExecutionPlan::Graph { tasks, .. } => {
+            tasks.iter().filter(|t| t.program[5] == OP_SCAN_V2).count()
+        }
+        _ => 0,
+    }
 }
 
 /// Run a v2 scan task in a stream pool, as Workers and `run_native` do: every read it offers
@@ -1293,6 +1302,100 @@ fn run_native_runs_v2_row_jobs_to_the_engine_hosts_rows() {
                 assert_eq!(rows, expected, "{sql} on {nodes}, {order:?}");
             }
         }
+    }
+}
+
+/// A late row job's answer, as the coordinator gets it: `run` runs the pick graph, then the
+/// read-back graph planned from its rows, and the rows are joined by row id in pick order.
+/// Its scans read the job's batches of 32,768 rows; a v2 read-back's scan tasks read
+/// `READ_BACK_BATCH_ROWS`.
+fn late_answer(
+    file: &[u8],
+    body: &str,
+    nodes: u32,
+    run: &dyn Fn(&ExecutionPlan) -> Vec<u8>,
+) -> String {
+    use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
+    use wcol_engine_v2::scan_task::program::decode_scan_program;
+    const BATCH_ROWS: u32 = 32_768;
+    let request = PlanRequest {
+        max_nodes: nodes,
+        batch_rows: BATCH_ROWS,
+        body,
+        footers: vec![footer(file)],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let (job, _) = job_sources(body).unwrap();
+    let JobPlan::LateRows {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_job(&job, &request.footers, nodes, BATCH_ROWS, None, None, body).unwrap()
+    else {
+        panic!("{body}: rows are not read late");
+    };
+    let picked = run(&exec);
+    let row_id = columns[0].column;
+    let order = i64_column_values(&picked, row_id).unwrap();
+    let (columns, rows) = match plan_job_late_read(&request, &picked).unwrap() {
+        LateRead::Nothing(columns) => (columns, Vec::new()),
+        LateRead::Graph(exec, columns) => {
+            let ExecutionPlan::Graph { tasks, .. } = &exec else {
+                panic!("a read-back graph");
+            };
+            let reads: Vec<u32> = tasks
+                .iter()
+                .filter(|task| task.program[5] == OP_SCAN_V2)
+                .map(|task| {
+                    let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+                    decode_scan_program(&mut cur).unwrap().batch_rows
+                })
+                .collect();
+            assert!(!reads.is_empty(), "{body}: no scan task reads back");
+            assert!(
+                reads.iter().all(|&rows| rows == READ_BACK_BATCH_ROWS),
+                "{reads:?}"
+            );
+            (columns, run(&exec))
+        }
+    };
+    rows_by_id_json(&columns, row_id, &order, &rows, row_cap).unwrap()
+}
+
+/// Q23 on the v2 host reads its rows late, as scanner v2 must: the pick graph's scans and the
+/// read-back's are scan tasks, and its rows are the engine host's one-pass rows, through
+/// `run_graph` and through `run_native` in tier order and a seeded one.
+#[test]
+fn q23_reads_its_rows_late_on_the_v2_host() {
+    let file = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
+    )
+    .unwrap();
+    let sql = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let nodes = 4;
+    let expected = query(&file, sql, nodes);
+    assert!(expected.contains("google"), "{expected}");
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{V2}}}"#
+    );
+    let graph = |exec: &ExecutionPlan| {
+        assert!(scan_programs_in(exec) > 0, "no scan task picks");
+        run_graph(&file, exec).1.remove(0)
+    };
+    assert_eq!(
+        late_answer(&file, &body, nodes, &graph),
+        expected,
+        "run_graph"
+    );
+    for order in [Order::Tiers, Order::Seeded(7)] {
+        let native = |exec: &ExecutionPlan| native(&file, exec, order).remove(0);
+        assert_eq!(
+            late_answer(&file, &body, nodes, &native),
+            expected,
+            "{order:?}"
+        );
     }
 }
 

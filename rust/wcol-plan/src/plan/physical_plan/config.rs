@@ -33,8 +33,9 @@ pub struct PhysicalPlannerConfig {
     pub hash_aggregate: HashAggregateConfig,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
-    /// The Parquet scanner the nodes scan with. `V2` sizes each node's scan at dispatch and
-    /// refuses the plan when one cannot run; it never falls back to the engine's scanner.
+    /// The Parquet scanner the engine host's nodes scan with. `V2` sizes each node's scan at
+    /// dispatch and refuses the plan when one cannot run; it never falls back to the engine's
+    /// scanner. Read it through [`Self::scanner`], which knows the v2 host has no other.
     pub parquet_scanner: crate::program::ParquetScanner,
     /// The host that runs the job's tasks, from its `"host"` hint.
     pub host: crate::plan::host::Host,
@@ -106,6 +107,15 @@ impl Default for HashAggregateConfig {
 }
 
 impl PhysicalPlannerConfig {
+    /// The scanner the nodes scan with: scanner v2 on the v2 host, whose scan task has no
+    /// other, so its scans are sized, and its rows read late, as scanner v2's.
+    pub fn scanner(&self) -> crate::program::ParquetScanner {
+        match self.host {
+            crate::plan::host::Host::V2 => crate::program::ParquetScanner::V2,
+            crate::plan::host::Host::Engine => self.parquet_scanner,
+        }
+    }
+
     /// Coordinator default: one node until the planned read exceeds 64 KB, then
     /// several, never more than `max_nodes`.
     pub fn for_coordinator(max_nodes: u32) -> Self {

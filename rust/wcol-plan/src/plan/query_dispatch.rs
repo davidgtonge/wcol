@@ -276,9 +276,8 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
-    // The v2 host scans only with scanner v2, so its scans are always sized for it.
     let host = config.host;
-    if config.parquet_scanner == ParquetScanner::V2 || host == Host::V2 {
+    if config.scanner() == ParquetScanner::V2 {
         size_scans(&mut fragments, &catalog, config, batch_rows)?;
     }
     let programs: Vec<NodeProgram> = fragments

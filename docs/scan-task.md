@@ -230,7 +230,9 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
     its scans, then fails at the node with `SCANNER_V2_ON_OLD_HOST`.
 
   When the refusal goes, the v2 host always scans with scanner v2. That makes the `"scanner"`
-  hint redundant; it is for decision then.
+  hint redundant; it is for decision then. (2026-12-06: the v2 host now derives scanner v2,
+  see "Q23 read late". The hint still plans scanner v2 for the engine's host, which then
+  fails at the node; removing it is still for decision.)
 - **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
   program shares. `the_graph_reads_a_scan_programs_catalog` pins it.
 
@@ -299,8 +301,32 @@ job's root is the engine's coordinator program, so only its scans change.
   each piece and a scan read completed with half its bytes, both caught; `output` showing a
   slot not yet full, missed and unobservable today, since every driver publishes its slots
   before `step` returns. The guard stays so `output` agrees with `output_len`.
-- **Not yet:** Q23 read late through a whole job; aggregates (step 4, after the combiner's
-  frame cap and the finaliser driver); exports and range sorts (step 3).
+- **Not yet:** aggregates (step 4, after the combiner's frame cap and the finaliser driver);
+  exports and range sorts (step 3).
+
+## Q23 read late on the v2 host, 2026-12-06
+
+The last piece of step 5. Q23 prints all 105 columns of ten rows; scanner v2 cannot hold
+every column at once, so it picks rows from `URL` and `EventTime`, then reads the rest back.
+
+- **Found:** the v2 host did not read Q23 late. The late-or-not decision, the read-back's
+  batch size and scan sizing each read `parquet_scanner`, which `"host":"v2"` left at the
+  engine's. Only the sizing knew the v2 host has no other scanner. So the v2 host planned Q23
+  in one pass, which scanner v2 cannot hold.
+- **Fixed with one source:** `PhysicalPlannerConfig::scanner()` is scanner v2 on the v2 host,
+  else `parquet_scanner`. All three read it. `"host":"v2"` with `"scanner":"engine"` fails
+  planning: a job never gets a scanner other than the one it names.
+- **`plan_job_late_read(&PlanRequest, picked)`:** the read-back's plan from typed input, as
+  `plan_job` is the pick graph's; `plan_late_read_wire` parses and calls it. `PlanRequest` is
+  public for it. Tests reach the read-back through the same config the Workers' wire does.
+- **Test (`q23_reads_its_rows_late_on_the_v2_host`):** Q23 on `hits_subset_500k` at 4 nodes
+  and 32,768-row batches, on the v2 host. The pick graph and the read-back both run scan
+  tasks; every read-back scan reads `READ_BACK_BATCH_ROWS`. Its rows equal the engine host's
+  one-pass rows, through `run_graph` and through `run_native` in tier order and one seed.
+  About 13 s in a debug build.
+- **Breaks:** 6, all caught: the scanner ignoring the host; the late decision, the read-back
+  batches or the sizing keyed on `parquet_scanner`; a conflicting `"scanner"` hint taken;
+  the read-back planned without the job's hints.
 
 ## Open questions
 

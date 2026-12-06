@@ -7,7 +7,9 @@
 //! being the key's last part; SUM, AVG, MIN and MAX take the value plus the aggregate's offset
 //! (`SUM(c + 3)`); approx distinct sketches a number, a float by its order key.
 //!
-//! With no key, a build folds its rows into one partial instead ([`fold`]).
+//! Kept rows with equal keys, one after another, make one partial instead: the one their
+//! partials merge to, folded ([`fold`]). With no key, a build's kept rows are one run. Approx
+//! distinct's sketches keep a partial a row.
 //!
 //! Memory is fixed at open: the combiner, and scratch for one build of partials. A batch whose
 //! rows fill the combiner is flushed mid-batch, and taken again from the scanner
@@ -86,9 +88,7 @@ pub(super) struct CombineOutput {
     schema: Schema,
     inputs: Inputs,
     places: Places,
-    /// `Some` with no key: a build folds its rows into one partial. Boxed, as the task's
-    /// outputs are one enum.
-    fold: Option<Box<Fold>>,
+    partials: Partials,
     built: Built,
     /// The row of the lent batch to go on from once the flush has gone: the combiner filled
     /// mid-batch.
@@ -102,7 +102,24 @@ pub(super) struct CombineOutput {
     merge_ns: u64,
 }
 
-/// One build of partials, laid out as a [`Batch`], and each one's row in the batch.
+/// What a build makes of the kept rows.
+enum Partials {
+    /// A partial for each run of rows with equal keys, its states folded.
+    Runs(Fold),
+    /// A partial a row, merged by the combiner: approx distinct's sketches fold no cheaper.
+    Rows,
+}
+
+impl Partials {
+    fn of(schema: &Schema, inputs: &Inputs) -> Self {
+        match Fold::of(schema.aggs(), inputs) {
+            Some(fold) => Partials::Runs(fold),
+            None => Partials::Rows,
+        }
+    }
+}
+
+/// One build of partials, laid out as a [`Batch`], and the rows of the batch each one holds.
 struct Built {
     /// The longest key a frame holds, and each partial's words.
     longest: usize,
@@ -114,7 +131,9 @@ struct Built {
     words: Box<[u64]>,
     sketches: Box<[u8]>,
     sketch_len: usize,
+    /// Each partial's first row, and the row after its last: the kept rows between are its run.
     from: Box<[u32]>,
+    ends: Box<[u32]>,
 }
 
 /// A group's reducer: by its group's key when there is a GROUP BY, so every reducer holds
@@ -179,9 +198,12 @@ impl CombineOutput {
         let config = config(combine, catalog, slot_bytes)?;
         let inputs = Inputs::of(combine, catalog)?;
         let schema = config.schema.clone();
-        let fold = Fold::of(schema.aggs(), &inputs).map(Box::new);
-        // A fold builds one partial.
-        let build_rows = if fold.is_some() { 1 } else { batch_rows };
+        let partials = Partials::of(&schema, &inputs);
+        // With no key, a build's rows are one run: one partial.
+        let build_rows = match (&partials, inputs.keys.is_empty()) {
+            (Partials::Runs(_), true) => 1,
+            _ => batch_rows,
+        };
         let built = Built::new(&schema, &config, build_rows);
         let places = Places {
             keys: Vec::with_capacity(inputs.keys.len()),
@@ -191,7 +213,7 @@ impl CombineOutput {
             combiner: Combiner::new(config).map_err(Unsupported::Config)?,
             places,
             inputs,
-            fold,
+            partials,
             built,
             resume: None,
             ending: None,
@@ -246,11 +268,15 @@ impl CombineOutput {
         };
         while row < batch.row_count {
             let started = tick();
-            let (rows, built) = (row..batch.row_count, &mut self.built);
-            let next = match self.fold.as_mut() {
-                Some(fold) => fold::build(fold, built, &self.schema, columns, selection, rows),
-                None => build(built, &self.schema, &self.inputs, columns, selection, rows),
-            }?;
+            let next = build(
+                &mut self.built,
+                &self.schema,
+                &self.inputs,
+                &self.partials,
+                columns,
+                selection,
+                row..batch.row_count,
+            )?;
             self.build_ns += since(started);
             let built = self.built.rows;
             let started = tick();
@@ -353,6 +379,7 @@ impl Built {
             sketches: vec![0; sketch_bytes].into(),
             sketch_len: 0,
             from: vec![0; batch_rows].into(),
+            ends: vec![0; batch_rows].into(),
         }
     }
 
@@ -447,53 +474,80 @@ fn state(agg: Agg, input: Option<Value<'_>>, offset: i8) -> Result<(State, Optio
 /// Build the partials of the rows `selection` keeps in `rows`, into `built`, until it is full.
 /// Returns the row after the last built: `rows.end` when every kept row was.
 ///
-/// Keys go a row at a time, as they decide which rows fit; then each aggregate's states go in
-/// one loop over the built rows, its column's shape and the aggregate the same throughout.
+/// Keys go a row at a time, as they decide which rows fit; then the states go in loops over
+/// the built partials, a column's shape and an aggregate the same throughout.
 fn build(
     built: &mut Built,
     schema: &Schema,
     inputs: &Inputs,
+    partials: &Partials,
     columns: Columns<'_, '_>,
     selection: Option<&SelectionMask>,
     rows: std::ops::Range<usize>,
 ) -> Result<usize, String> {
-    let next = keys(built, schema, inputs, columns, selection, rows)?;
+    let next = keys(built, schema, inputs, partials, columns, selection, rows)?;
     let (n, rw) = (built.rows, built.row_words);
     // An empty state's other words are never read; zeroed, a frame's bytes are its states'.
     built.words[..n * rw].fill(0);
-    for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
-        let offset = inputs.aggs[a].offset;
-        match columns.agg(a) {
-            None => states(built, agg, span, offset, |_| None)?,
-            Some(column) => states(built, agg, span, offset, |row| Some(value(column, row)))?,
+    // A build whose runs are each a row takes its states a row at a time: the states a fold
+    // of each would give, cheaper.
+    let joined = built.from[..n]
+        .iter()
+        .zip(&built.ends[..n])
+        .any(|(f, e)| e - f > 1);
+    match partials {
+        Partials::Runs(fold) if joined => fold::states(fold, built, columns, selection)?,
+        Partials::Runs(_) | Partials::Rows => {
+            for (a, (agg, span)) in agg::spans(schema.aggs()).enumerate() {
+                let offset = inputs.aggs[a].offset;
+                match columns.agg(a) {
+                    None => states(built, agg, span, offset, |_| None)?,
+                    Some(column) => {
+                        states(built, agg, span, offset, |row| Some(value(column, row)))?
+                    }
+                }
+            }
         }
     }
     Ok(next)
 }
 
-/// Key the rows `selection` keeps in `rows`, into `built`, until its rows or key bytes are
-/// full: the rows a build holds. Returns the row after the last keyed.
+/// Key the rows `selection` keeps in `rows`, into `built`, until its partials or key bytes
+/// are full: the rows a build holds. With [`Partials::Runs`], a row whose key is the last
+/// row's joins its partial, needing no room. Returns the row after the last keyed.
 fn keys(
     built: &mut Built,
     schema: &Schema,
     inputs: &Inputs,
+    partials: &Partials,
     columns: Columns<'_, '_>,
     selection: Option<&SelectionMask>,
     rows: std::ops::Range<usize>,
 ) -> Result<usize, String> {
     let n_keys = inputs.keys.len();
+    let runs = matches!(partials, Partials::Runs(_));
     let capacity = built.from.len();
+    let (mut values, mut last) = ([Value::Null; MAX_PARTS], [Value::Null; MAX_PARTS]);
     let mut parts = [Part::Null; MAX_PARTS];
     (built.rows, built.key_len, built.sketch_len) = (0, 0, 0);
     let kept = rows
         .clone()
         .filter(|&r| selection.is_none_or(|s| s.is_selected(r)));
     for row in kept {
+        for (k, v) in values[..n_keys].iter_mut().enumerate() {
+            *v = value(columns.key(k), row);
+        }
+        // Equal values make equal keys: `put_key` writes -0.0 as 0.0, and a hash of equal text
+        // is equal. A NaN equals nothing, so it starts a partial, which the combiner merges.
+        if runs && built.rows > 0 && values[..n_keys] == last[..n_keys] {
+            built.ends[built.rows - 1] = row as u32 + 1;
+            continue;
+        }
         if built.rows == capacity {
             return Ok(row);
         }
-        for (k, part_of) in parts[..n_keys].iter_mut().enumerate() {
-            *part_of = part(value(columns.key(k), row), inputs.hashed);
+        for (part_of, &v) in parts[..n_keys].iter_mut().zip(&values[..n_keys]) {
+            *part_of = part(v, inputs.hashed);
         }
         let need = key_bytes(schema, &parts[..n_keys]);
         if need > built.longest {
@@ -510,8 +564,15 @@ fn keys(
             .map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
         built.key_len += len;
         built.from[built.rows] = row as u32;
+        built.ends[built.rows] = row as u32 + 1;
         built.rows += 1;
         built.key_offsets[built.rows] = built.key_len as u32;
+        last[..n_keys].copy_from_slice(&values[..n_keys]);
+        // With no key, every kept row after the first joins its partial.
+        if runs && n_keys == 0 {
+            built.ends[0] = rows.end as u32;
+            break;
+        }
     }
     Ok(rows.end)
 }
@@ -528,6 +589,11 @@ fn states<'v>(
     let rw = built.row_words;
     for (i, &row) in built.from[..built.rows].iter().enumerate() {
         let (state, sketched) = state(agg, input(row as usize), offset)?;
+        // An empty state's words stay zero, as a fold leaves them.
+        let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
+        if count == 0 {
+            continue;
+        }
         let w = &mut built.words[i * rw..][span.clone()];
         agg::write(agg, w, state).map_err(|e| format!("a {agg:?} state: {e:?}"))?;
         if let Some(v) = sketched {

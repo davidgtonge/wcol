@@ -44,7 +44,7 @@ pub(super) fn range_exchange_for(
     };
     let partitions = crate::plan::range_sort::partition_count_for_sort(
         estimated_sort_bytes.max(1),
-        wcol_engine::exec::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
+        wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
     );
     crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
         .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
@@ -163,7 +163,7 @@ pub(super) fn hash_exchange_for(
                     "hash reducer override must be a power of two",
                 ));
             }
-            if fixed as usize > wcol_engine::exec::stream_pool::MAX_STREAM_OUTPUT_PORTS {
+            if fixed as usize > wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS {
                 return Err(PlanError::Unsupported(
                     "hash reducer count exceeds the per-node output stream limit",
                 ));

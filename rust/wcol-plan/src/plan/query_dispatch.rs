@@ -195,6 +195,11 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
+    // The v2 scan task's program arrives with the scanner fork's merge (`v2-host.md`, stage 1
+    // decision 6); until then a v2 job fails here, before any program is encoded.
+    if config.host == crate::plan::host::Host::V2 {
+        return Err(crate::plan::host::V2Refusal::ScanTaskNotBuilt.to_string());
+    }
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {

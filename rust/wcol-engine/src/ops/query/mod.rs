@@ -477,7 +477,7 @@ fn partial_to_stat(stat: &PartialStat) -> Stat {
 
 /// The column of the plan's `COUNT(DISTINCT ..)` aggregates. All of them must share one
 /// column: it becomes a hidden last group key (see [`finalize_groups`]).
-pub(crate) fn distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, String> {
+pub fn distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, String> {
     let mut column = None;
     for aggregate in aggregates {
         if aggregate.kind != AggKind::CountDistinct {
@@ -496,7 +496,7 @@ pub(crate) fn distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, Str
 /// its values rather than the strings: a text column with no GROUP BY and nothing but
 /// `COUNT(DISTINCT)`s. Only how many values there are is needed, and the value is folded away.
 /// A reducer of those partials must type the value as an integer.
-pub(crate) fn hashes_text_distinct(
+pub fn hashes_text_distinct(
     group_by: &[u32],
     aggregates: &[AggExpr],
     distinct: Option<u32>,
@@ -618,7 +618,7 @@ pub const KIND_APPROX_DISTINCT: u8 = 6;
 /// `COUNT(DISTINCT col)`: in a partial, a count of non-null rows per (groups.., col) key.
 pub const KIND_COUNT_DISTINCT: u8 = 7;
 
-pub(crate) fn kind_tag(kind: AggKind) -> u8 {
+pub fn kind_tag(kind: AggKind) -> u8 {
     match kind {
         AggKind::CountStar => KIND_COUNT_STAR,
         AggKind::Count => KIND_COUNT,

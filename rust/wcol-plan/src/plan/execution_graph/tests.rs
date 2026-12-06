@@ -1,7 +1,9 @@
 use super::*;
 use crate::formats::parquet::{open_plan, Plan};
+use crate::plan::host::{Host, V2Refusal};
 use crate::plan::stream_program::PLAN_V2;
 use crate::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
+use crate::program::HashReducerProgram;
 use std::path::PathBuf;
 
 fn flat_footer() -> Plan {
@@ -180,10 +182,10 @@ fn same_slot_uses_in_process_transport() {
     );
 }
 
-/// The hash reducer opcodes of a ClickBench query's plan on the 500k sample with four nodes and
-/// four reducers; `None` when it does not plan or has no hash reducer.
-fn clickbench_reducers(config: &PhysicalPlannerConfig) -> Option<Vec<(String, u8)>> {
-    use crate::program::stream_program::{OP_HASH_REDUCER, OP_HASH_REDUCER_V2};
+/// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes
+/// and four reducers, on the engine's host; `None` when the sample is missing.
+fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
+    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     if !path.exists() {
@@ -191,67 +193,143 @@ fn clickbench_reducers(config: &PhysicalPlannerConfig) -> Option<Vec<(String, u8
         return None;
     }
     let (_, footer) = open_plan(&path).unwrap();
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(4);
     let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
     let mut reducers = Vec::new();
     for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
-        let Ok((dispatch, plan)) = plan_query_dispatch(sql, "hits", &footer, 4, 8192, config)
+        let Ok((dispatch, plan)) = plan_query_dispatch(sql, "hits", &footer, 4, 8192, &config)
         else {
             continue;
         };
         let Ok(ExecutionPlan::Graph { tasks, .. }) =
-            execution_plan_from_dispatch(&dispatch, &plan, config)
+            execution_plan_from_dispatch(&dispatch, &plan, &config)
         else {
             continue;
         };
-        let mut ops: Vec<u8> = tasks
-            .iter()
-            .map(|task| task.program[5])
-            .filter(|&op| op == OP_HASH_REDUCER || op == OP_HASH_REDUCER_V2)
-            .collect();
-        ops.dedup();
-        assert!(ops.len() <= 1, "{label}: one reducer per plan, not {ops:?}");
-        reducers.extend(ops.first().map(|&op| (label.to_string(), op)));
+        let reducer = tasks.iter().find(|task| task.program[5] == OP_HASH_REDUCER);
+        reducers.extend(reducer.map(|task| {
+            let program = crate::program::decode_hash_reducer_program(&mut PlanCursor::new(
+                &task.program[6..],
+            ))
+            .unwrap();
+            (label.to_string(), program)
+        }));
     }
     Some(reducers)
 }
 
 #[test]
-fn clickbench_reducers_run_v2_where_it_can_when_a_job_asks() {
-    use crate::program::stream_program::OP_HASH_REDUCER_V2;
-    use crate::program::HashReducer;
-    let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(4);
-    let Some(engine) = clickbench_reducers(&config) else {
+fn the_v2_host_accepts_every_clickbench_reducer() {
+    let Some(reducers) = clickbench_reducers() else {
         return;
     };
-    assert!(engine.iter().all(|(_, op)| *op != OP_HASH_REDUCER_V2));
-    config.hash_aggregate.reducer = HashReducer::V2;
-    let asked = clickbench_reducers(&config).unwrap();
-    let labels = |op_is_v2: bool| {
-        asked
-            .iter()
-            .filter(|(_, op)| (*op == OP_HASH_REDUCER_V2) == op_is_v2)
-            .map(|(label, _)| label.as_str())
-            .collect::<Vec<_>>()
-    };
-    let all =
-        |reducers: &[(String, u8)]| reducers.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
-    assert_eq!(all(&asked), all(&engine));
-    fn sorted(mut labels: Vec<&str>) -> Vec<&str> {
-        labels.sort_unstable();
-        labels
-    }
-    // v2 keeps every aggregate, and the scans combine even a high-cardinality key for it (Q14
-    // to Q16, Q30 to Q32, Q40, Q41, D5, S7 send rows to the engine's reducers), COUNT(DISTINCT)'s
-    // (group, value) pairs (Q4, Q8 to Q11, Q13) and approx distinct's sketches (A2 to A4)
-    // included.
-    let v2 = [
+    let mut accepted: Vec<&str> = reducers
+        .iter()
+        .filter(|(_, reducer)| hash_reducer(Host::V2, reducer.clone(), true).is_ok())
+        .map(|(label, _)| label.as_str())
+        .collect();
+    accepted.sort_unstable();
+    // Every aggregate with reducers: COUNT(DISTINCT)'s (group, value) pairs (Q4, Q8 to Q11, Q13)
+    // and approx distinct's sketches (A2 to A4) included. A v2 job's scans all combine
+    // (`hash_scan_combines`), so their reducers read partials.
+    let mut v2 = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
         "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
         "S4", "S7", "S10", "A2", "A3", "A4",
     ];
-    assert_eq!(sorted(labels(true)), sorted(v2.to_vec()));
-    assert_eq!(labels(false), Vec::<&str>::new(), "nothing is left on the engine's reducer");
+    v2.sort_unstable();
+    assert_eq!(accepted, v2);
+    assert_eq!(reducers.len(), v2.len(), "every reducer is accepted");
+}
+
+/// A reducer v2 can run: COUNT(*) by column 0 of `flat.parquet`.
+fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
+    HashReducerProgram {
+        producer_count: 2,
+        catalog: crate::plan::catalog_from_footer(&flat_footer()),
+        group_by: vec![0],
+        aggregates: vec![crate::program::types::AggExpr {
+            kind: crate::program::types::AggKind::CountStar,
+            column: None,
+            offset: 0,
+        }],
+        skip: 0,
+        fetch: Some(10),
+        rank: Some(0),
+        group_budget: 1 << 20,
+        spill,
+    }
+}
+
+#[test]
+fn the_v2_host_refuses_a_reducer_v2_cannot_run_and_never_falls_back() {
+    let spill_on = count_by_a(Some((1 << 20, 0)));
+    assert!(hash_reducer(Host::V2, spill_on.clone(), true).is_ok());
+    assert_eq!(
+        hash_reducer(Host::V2, spill_on.clone(), false).unwrap_err(),
+        V2Refusal::ScansSendRows
+    );
+    assert_eq!(
+        hash_reducer(Host::V2, count_by_a(None), true).unwrap_err(),
+        V2Refusal::Reducer(wcol_engine_v2::reducer_v2::Unsupported::SpillOff)
+    );
+    // The engine's host takes the settings as they are.
+    let engine = hash_reducer(Host::Engine, count_by_a(None), false).unwrap();
+    assert_eq!(engine.spill, None);
+    assert_eq!(engine.rank, Some(0));
+}
+
+#[test]
+fn a_v2_reducer_ranks_only_what_fits_and_the_engines_always_ranks() {
+    let big = HashReducerProgram {
+        fetch: Some(1 << 20),
+        ..count_by_a(Some((1 << 20, 0)))
+    };
+    assert_eq!(
+        hash_reducer(Host::V2, big.clone(), true).unwrap().rank,
+        None
+    );
+    assert_eq!(hash_reducer(Host::Engine, big, true).unwrap().rank, Some(0));
+    let small = count_by_a(Some((1 << 20, 0)));
+    assert_eq!(hash_reducer(Host::V2, small, true).unwrap().rank, Some(0));
+}
+
+#[test]
+fn each_host_encodes_its_reducer_for_each_partition() {
+    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER, OP_HASH_REDUCER_V2};
+    let reducer = count_by_a(Some((1 << 20, 0)));
+    for (host, op) in [
+        (Host::Engine, OP_HASH_REDUCER),
+        (Host::V2, OP_HASH_REDUCER_V2),
+    ] {
+        let program = hash_reducer_program(host, &reducer, 3);
+        assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, op]);
+        let decoded =
+            crate::program::decode_hash_reducer_program(&mut PlanCursor::new(&program[6..]))
+                .unwrap();
+        assert_eq!(decoded.spill, Some((1 << 20, 3)));
+        assert_eq!(decoded.group_by, reducer.group_by);
+        assert_eq!(decoded.rank, reducer.rank);
+    }
+}
+
+#[test]
+fn a_v2_job_fails_planning_before_any_program() {
+    let config = PhysicalPlannerConfig {
+        host: Host::V2,
+        ..PhysicalPlannerConfig::default()
+    };
+    let err = plan_query_dispatch(
+        "SELECT a, COUNT(*) FROM flat GROUP BY a",
+        "flat",
+        &flat_footer(),
+        2,
+        8,
+        &config,
+    )
+    .unwrap_err();
+    assert_eq!(err, V2Refusal::ScanTaskNotBuilt.to_string());
 }
 
 #[test]

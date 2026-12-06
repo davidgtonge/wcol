@@ -5,6 +5,7 @@ pub mod coordinator_fragment;
 pub mod distributed;
 pub mod execution_graph;
 pub mod hash_group;
+pub mod host;
 pub mod host_ffi;
 pub mod job;
 pub mod job_plan;
@@ -83,4 +84,4 @@ pub use query_dispatch::{
     NodeProgram, QueryDispatch,
 };
 pub use stream_program::PlanCursor;
-pub use wcol_engine::exec::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+pub use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};

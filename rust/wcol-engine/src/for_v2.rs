@@ -1,0 +1,61 @@
+//! Everything `wcol-engine-v2` uses from this crate, and the only way it reaches in
+//! (`wcol-reducer-v2/docs/v2-host.md`). One file, so the boundary between the two hosts can be
+//! read in one place; cut-over removes what only the old host needed.
+
+pub mod error {
+    pub use crate::error::{clear_last_error, set_last_error, WcolError, WcolResult};
+}
+
+pub mod ffi {
+    pub use crate::exec::runtime::ffi::FfiSymbol;
+}
+
+/// The old host, which the stream pool runs as one of its drivers until cut-over.
+pub mod graph {
+    pub use crate::exec::graph_host::shared_spill_budget;
+    pub use crate::exec::wcol_session::{open_wcol_plan_shared, plan_operator, WcolSession};
+}
+
+pub mod ir {
+    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind};
+}
+
+pub mod program {
+    pub use crate::program::stream_program::{
+        encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_HASH_REDUCER_V2,
+    };
+    pub use crate::program::to_ir;
+    pub use crate::program::types::{AggExpr, AggKind};
+    pub use crate::program::{
+        decode_hash_reducer_program, encode_hash_reducer_body, encode_hash_reducer_program,
+        HashReducerProgram,
+    };
+}
+
+pub mod query {
+    pub use crate::ops::query::batch::{
+        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchQuery,
+    };
+    pub use crate::ops::query::hll::Hll;
+    pub use crate::ops::query::physical_type::is_float;
+    pub use crate::ops::query::{
+        distinct_column, hashes_text_distinct, kind_tag, PartialAggSpec, PartialGroup,
+        PartialKeyPart, PartialSnapshot, PartialStat, SelectionMask, KIND_APPROX_DISTINCT,
+    };
+}
+
+pub mod spill {
+    pub use crate::spill::{
+        decode_run_put_open, decode_run_read_open, encode_run_put_open, encode_run_read_open,
+        reducer_spill_session, run_object_key, RunPutPlan, RunReadPlan, RUN_PART_BYTES,
+        SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    };
+}
+
+pub mod stream {
+    pub use crate::exec::partial_state_to_wcs_bytes;
+    pub use crate::stream::core::Action;
+    pub use crate::stream::partials::{partial_snapshot_from_wire, partial_state_payloads};
+    pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
+    pub use crate::stream::OwnedWcolBatch;
+}

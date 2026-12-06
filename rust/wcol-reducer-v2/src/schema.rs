@@ -1,0 +1,479 @@
+//! What every partial a job sends carries: its key parts, their types and its aggregates
+//! ([`Schema`]), and where each key part lies in a row's canonical key ([`crate::key`]).
+//! [`put_key`] writes a key from one value per part.
+
+use core::ops::Range;
+
+use crate::agg::{self, Agg};
+use crate::frame;
+use crate::key::{self, Layout};
+use crate::sketch::MAX_SKETCH;
+use crate::stream::MAX_PAYLOAD;
+use crate::{ConfigError, Invalid};
+
+/// The wire kind of `COUNT(DISTINCT col)`: in a partial, a count of the non-NULL rows of each
+/// (group, value) pair, the value being the last key part.
+pub const COUNT_DISTINCT: u8 = 7;
+
+const KIND_COUNT: u8 = 1;
+
+/// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
+pub const APPROX_DISTINCT: u8 = 6;
+
+/// What every partial frame of a job carries, fixed by the plan.
+#[derive(Clone, Debug)]
+pub struct Schema {
+    key_parts: usize,
+    float_keys: u32,
+    string_keys: u32,
+    specs: Vec<AggSpec>,
+    aggs: Vec<Agg>,
+    keys: Keys,
+}
+
+/// What a row's key is.
+#[derive(Clone, Debug)]
+pub(crate) enum Keys {
+    /// A group's canonical key, of every key part.
+    Groups(Layout),
+    /// A COUNT(DISTINCT)'s (group, value) pair: the group's canonical key, then the counted
+    /// value's, a key of the last part alone. The pairs fold into groups of `output`.
+    Pairs { value: Layout, output: Box<Schema> },
+}
+
+/// One aggregate: its wire kind (0 COUNT(*), 1 COUNT, 2 SUM, 3 AVG, 4 MIN, 5 MAX,
+/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`]), its wire column id, and the state the reducer keeps
+/// for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggSpec {
+    pub kind: u8,
+    pub column: u32,
+    pub agg: Agg,
+}
+
+impl Schema {
+    /// A schema of `key_parts` key parts, the parts in `float_keys` floats and those in
+    /// `string_keys` strings. With a [`COUNT_DISTINCT`] aggregate, rows are (group, value) pairs
+    /// whose value is the last key part, and every such aggregate must count it (the same wire
+    /// column).
+    pub fn new(
+        key_parts: usize,
+        float_keys: u32,
+        string_keys: u32,
+        specs: Vec<AggSpec>,
+    ) -> Result<Self, ConfigError> {
+        let within = |mask: u32| key_parts == 32 || mask >> key_parts == 0;
+        if key_parts > 32 || !within(float_keys | string_keys) || float_keys & string_keys != 0 {
+            return Err(ConfigError::Invalid(Invalid::KeyParts));
+        }
+        if key_parts == 0 && specs.is_empty() {
+            return Err(ConfigError::Invalid(Invalid::Empty));
+        }
+        let fits = |s: &AggSpec| {
+            use Agg::*;
+            matches!(
+                (s.kind, s.agg),
+                (0 | 1 | COUNT_DISTINCT, Count)
+                    | (2 | 3, SumInt | SumFloat)
+                    | (4, MinInt | MinFloat)
+                    | (5, MaxInt | MaxFloat)
+                    | (APPROX_DISTINCT, Sketch)
+            )
+        };
+        if !specs.iter().all(fits) {
+            return Err(ConfigError::Invalid(Invalid::AggregateState));
+        }
+        let keys = keys(key_parts, float_keys, string_keys, &specs)?;
+        let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
+        let schema = Self {
+            key_parts,
+            float_keys,
+            string_keys,
+            specs,
+            aggs,
+            keys,
+        };
+        if !frame::fits(&schema, 1, schema.key_fixed(), schema.max_sketch_bytes()) {
+            return Err(ConfigError::Invalid(Invalid::RowTooLarge));
+        }
+        Ok(schema)
+    }
+
+    pub fn aggs(&self) -> &[Agg] {
+        &self.aggs
+    }
+
+    pub fn key_parts(&self) -> usize {
+        self.key_parts
+    }
+
+    /// Bit `p` set when key part `p` is a float.
+    pub fn float_keys(&self) -> u32 {
+        self.float_keys
+    }
+
+    /// Bit `p` set when key part `p` is a string.
+    pub fn string_keys(&self) -> u32 {
+        self.string_keys
+    }
+
+    pub fn specs(&self) -> &[AggSpec] {
+        &self.specs
+    }
+
+    /// Whether the query has a GROUP BY: a pair's value is not a group part.
+    pub fn grouped(&self) -> bool {
+        match &self.keys {
+            Keys::Groups(_) => self.key_parts > 0,
+            Keys::Pairs { output, .. } => output.grouped(),
+        }
+    }
+
+    /// The schema of the reducer's output: this one, or for pairs, that of the groups they
+    /// fold into, whose COUNT(DISTINCT)s are COUNTs.
+    pub fn output(&self) -> &Schema {
+        match &self.keys {
+            Keys::Groups(_) => self,
+            Keys::Pairs { output, .. } => output,
+        }
+    }
+
+    /// Where a key's parts lie in its canonical key; `None` for pairs, whose key is two canonical
+    /// keys, a group's then a value's. Keys of either are sized by [`Schema::key_fixed`] and
+    /// [`Schema::max_key_bytes`].
+    pub fn key_layout(&self) -> Option<Layout> {
+        match &self.keys {
+            Keys::Groups(layout) => Some(*layout),
+            Keys::Pairs { .. } => None,
+        }
+    }
+
+    /// Where the group parts lie in the key's first canonical key: the whole key for groups.
+    pub(crate) fn group_layout(&self) -> Layout {
+        match &self.keys {
+            Keys::Groups(layout) => *layout,
+            Keys::Pairs { output, .. } => output.group_layout(),
+        }
+    }
+
+    /// Whether rows are (group, value) pairs, which the reducer folds into groups to output.
+    pub fn pairs(&self) -> bool {
+        matches!(self.keys, Keys::Pairs { .. })
+    }
+
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    /// For pairs, where the value's key starts: the length of its group's key.
+    pub fn pair_value_at(&self, key: &[u8]) -> Option<usize> {
+        match &self.keys {
+            Keys::Groups(_) => None,
+            Keys::Pairs { output, .. } => Some(output.group_layout().len_of(key)),
+        }
+    }
+
+    /// The canonical keys a row's key is made of, one after the other, each with the key parts
+    /// it holds: the group's, then a pair's value's. A group's second holds none, and has no
+    /// bytes.
+    pub(crate) fn segments(&self) -> [(Layout, Range<usize>); 2] {
+        let k = self.key_parts;
+        match &self.keys {
+            Keys::Groups(layout) => [(*layout, 0..k), (Layout::new(0, 0), k..k)],
+            Keys::Pairs { value, output } => {
+                [(output.group_layout(), 0..k - 1), (*value, k - 1..k)]
+            }
+        }
+    }
+
+    /// Bytes of every key but its string values.
+    pub fn key_fixed(&self) -> usize {
+        self.segments()
+            .iter()
+            .map(|(layout, _)| layout.fixed())
+            .sum()
+    }
+
+    /// The longest key: one whose row alone fills a frame in the worst case.
+    pub fn max_key_bytes(&self) -> usize {
+        let fixed = self.key_fixed();
+        match self.string_keys {
+            0 => fixed,
+            _ => MAX_PAYLOAD - frame::bytes(self, 1, 0, self.max_sketch_bytes()),
+        }
+    }
+
+    /// The bytes a row's sketches encode in at most: every one a longest sparse sketch.
+    pub fn max_sketch_bytes(&self) -> usize {
+        self.sketches() * MAX_SKETCH
+    }
+
+    pub fn string_parts(&self) -> usize {
+        self.string_keys.count_ones() as usize
+    }
+
+    /// Aggregates with a sketch: each has a trailer entry.
+    pub fn sketches(&self) -> usize {
+        self.sketch_spans().count()
+    }
+
+    /// Each aggregate with a sketch, in order: its index, and its words in a row.
+    pub(crate) fn sketch_spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let spans = agg::spans(&self.aggs).enumerate();
+        spans.filter_map(|(index, (g, words))| (g == Agg::Sketch).then_some((index, words)))
+    }
+
+    pub fn row_words(&self) -> usize {
+        agg::row_words(&self.aggs)
+    }
+
+    /// A hash of everything a row's bytes depend on: its key parts' types and its aggregates.
+    /// Every frame carries it, so a frame of another schema is rejected rather than misread.
+    pub fn fingerprint(&self) -> u64 {
+        let head = [self.key_parts as u8].into_iter();
+        let head = head
+            .chain(self.float_keys.to_le_bytes())
+            .chain(self.string_keys.to_le_bytes());
+        let specs = self.specs.iter().flat_map(|s| {
+            let [c0, c1, c2, c3] = s.column.to_le_bytes();
+            [s.kind, c0, c1, c2, c3, s.agg as u8]
+        });
+        // FNV-1a: stable across builds and hosts, which the engine's and v2's copies must be.
+        head.chain(specs)
+            .fold(0xcbf2_9ce4_8422_2325, |hash: u64, b| {
+                (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            })
+    }
+
+    pub(crate) fn is_string(&self, part: usize) -> bool {
+        (self.string_keys >> part) & 1 == 1
+    }
+
+    pub(crate) fn is_float(&self, part: usize) -> bool {
+        (self.float_keys >> part) & 1 == 1
+    }
+}
+
+/// What a schema's rows are keyed by: groups, or with a [`COUNT_DISTINCT`], (group, value)
+/// pairs, which fold into groups of the same parts but the last, counted by COUNTs.
+pub(crate) fn keys(
+    key_parts: usize,
+    float_keys: u32,
+    string_keys: u32,
+    specs: &[AggSpec],
+) -> Result<Keys, ConfigError> {
+    let layout = |parts: Range<usize>| {
+        let strings = parts
+            .clone()
+            .filter(|p| (string_keys >> p) & 1 == 1)
+            .count();
+        Layout::new(parts.len() - strings, strings)
+    };
+    let mut distinct = specs.iter().filter(|s| s.kind == COUNT_DISTINCT);
+    let Some(first) = distinct.next() else {
+        return Ok(Keys::Groups(layout(0..key_parts)));
+    };
+    if key_parts == 0 {
+        return Err(ConfigError::Invalid(Invalid::DistinctWithoutValue));
+    }
+    if distinct.any(|s| s.column != first.column) {
+        return Err(ConfigError::Invalid(Invalid::DistinctColumns));
+    }
+    let last = key_parts - 1;
+    let group = (1u32 << last) - 1;
+    let counts = specs.iter().map(|&s| match s.kind {
+        COUNT_DISTINCT => AggSpec {
+            kind: KIND_COUNT,
+            ..s
+        },
+        _ => s,
+    });
+    let output = Schema::new(
+        last,
+        float_keys & group,
+        string_keys & group,
+        counts.collect(),
+    )?;
+    Ok(Keys::Pairs {
+        value: layout(last..key_parts),
+        output: Box::new(output),
+    })
+}
+
+/// Write at the start of `key` the key whose every part is NULL, and return its length: none for
+/// an ungrouped group, a NULL value's for an ungrouped pair.
+pub fn null_key(schema: &Schema, key: &mut [u8]) -> usize {
+    let mut at = 0;
+    for (layout, parts) in schema
+        .segments()
+        .iter()
+        .filter(|(_, parts)| !parts.is_empty())
+    {
+        let segment = &mut key[at..][..layout.fixed()];
+        segment.fill(0);
+        key::put_mask(segment, ((1u64 << parts.len()) - 1) as u32);
+        at += segment.len();
+    }
+    at
+}
+
+/// Whether `key` is a row's key as [`put_key`] writes it: a whole canonical key per segment and
+/// nothing after, no NULL bit past a segment's parts, NULL parts zero or empty, and floats
+/// canonical.
+pub(crate) fn is_canonical_key(schema: &Schema, key: &[u8]) -> bool {
+    let mut at = 0;
+    for (layout, parts) in schema.segments() {
+        let Some(len) = layout.checked_len(&key[at..]) else {
+            return false;
+        };
+        let segment = &key[at..at + len];
+        at += len;
+        if parts.is_empty() {
+            continue;
+        }
+        let mask = key::mask(segment);
+        if u64::from(mask) >> parts.len() != 0 {
+            return false;
+        }
+        let (mut q, mut j) = (0, 0);
+        for (bit, part) in parts.enumerate() {
+            let null = (mask >> bit) & 1 == 1;
+            let ok = match (schema.is_string(part), schema.is_float(part)) {
+                (true, _) => {
+                    j += 1;
+                    !null || layout.string(segment, j - 1).is_empty()
+                }
+                (false, float) => {
+                    let word = layout.numeric(segment, q);
+                    q += 1;
+                    match (null, float) {
+                        (true, _) => word == 0,
+                        (false, true) => agg::canonical(f64::from_bits(word)).to_bits() == word,
+                        (false, false) => true,
+                    }
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    at == key.len()
+}
+
+/// The parts of `key`, a row's key of `schema` that a frame's check accepted, in order: what
+/// [`put_key`] wrote, floats canonical.
+pub fn read_key<'k>(schema: &'k Schema, key: &'k [u8]) -> impl Iterator<Item = Part<'k>> + 'k {
+    let value_at = schema.pair_value_at(key).unwrap_or(key.len());
+    let [group, value] = schema.segments();
+    let segments = [(group, &key[..value_at]), (value, &key[value_at..])];
+    segments
+        .into_iter()
+        .flat_map(move |((layout, parts), segment)| {
+            let mask = if parts.is_empty() {
+                0
+            } else {
+                key::mask(segment)
+            };
+            let (mut q, mut j) = (0, 0);
+            parts.enumerate().map(move |(bit, part)| {
+                let null = (mask >> bit) & 1 == 1;
+                match (schema.is_string(part), schema.is_float(part)) {
+                    (true, _) => {
+                        j += 1;
+                        match null {
+                            true => Part::Null,
+                            false => Part::Bytes(layout.string(segment, j - 1)),
+                        }
+                    }
+                    (false, float) => {
+                        q += 1;
+                        let word = layout.numeric(segment, q - 1);
+                        match (null, float) {
+                            (true, _) => Part::Null,
+                            (false, true) => Part::Float(f64::from_bits(word)),
+                            (false, false) => Part::Int(word as i64),
+                        }
+                    }
+                }
+            })
+        })
+}
+
+/// One key part's value, as [`put_key`] writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part<'a> {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bytes(&'a [u8]),
+}
+
+/// Why [`put_key`] wrote no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyError {
+    /// Not one part for each of the schema's key parts.
+    Parts,
+    /// A part's value is not of the part's type: an integer for a float part, say.
+    Type(usize),
+    /// The key is longer than [`Schema::max_key_bytes`]: no frame could hold its group.
+    TooLong,
+}
+
+/// Write `parts`, a value for each key part, as `schema`'s key at the start of `key`, which
+/// holds [`Schema::max_key_bytes`], and return its length. Floats are written canonical, so
+/// equal values make equal keys whoever writes them.
+pub fn put_key(schema: &Schema, parts: &[Part], key: &mut [u8]) -> Result<usize, KeyError> {
+    if parts.len() != schema.key_parts {
+        return Err(KeyError::Parts);
+    }
+    let strings = parts
+        .iter()
+        .enumerate()
+        .filter(|&(p, _)| schema.is_string(p));
+    let string_bytes = strings.fold(0usize, |sum, (_, part)| match part {
+        Part::Bytes(b) => sum.saturating_add(b.len()),
+        _ => sum,
+    });
+    if schema.key_fixed().saturating_add(string_bytes) > schema.max_key_bytes() {
+        return Err(KeyError::TooLong);
+    }
+    let mut at = 0;
+    for (layout, range) in schema.segments() {
+        if range.is_empty() {
+            continue;
+        }
+        let segment = &mut key[at..];
+        let mut mask = 0u32;
+        let mut q = 0;
+        for (bit, p) in range.clone().enumerate() {
+            let word = match (parts[p], schema.is_string(p), schema.is_float(p)) {
+                (Part::Null, string, _) => {
+                    mask |= 1 << bit;
+                    match string {
+                        true => continue,
+                        false => 0,
+                    }
+                }
+                (Part::Bytes(_), true, _) => continue,
+                (Part::Int(v), false, false) => v as u64,
+                (Part::Float(v), false, true) => agg::canonical(v).to_bits(),
+                _ => return Err(KeyError::Type(p)),
+            };
+            layout.put_numeric(segment, q, word);
+            q += 1;
+        }
+        key::put_mask(segment, mask);
+        let values = range
+            .filter(|&p| schema.is_string(p))
+            .map(|p| match parts[p] {
+                Part::Bytes(b) => b,
+                _ => &[],
+            });
+        at += layout.put_strings(segment, values);
+    }
+    Ok(at)
+}
+
+#[cfg(test)]
+mod tests;

@@ -268,6 +268,8 @@ fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
+        // In arrival order, as the engine's reducer adds: the last bits can differ between runs
+        // (`docs/hosting.md`, known properties).
         Agg::SumFloat => d[1] = (f64::from_bits(d[1]) + f64::from_bits(s[1])).to_bits(),
         Agg::MinFloat => d[1] = d[1].min(s[1]),
         Agg::MaxFloat => d[1] = d[1].max(s[1]),
@@ -304,6 +306,12 @@ fn float_key(v: f64) -> u64 {
     } else {
         bits | 1 << 63
     }
+}
+
+/// Whether `key` is the [`float_key`] of a value: of a canonical one, so equal values have one
+/// key.
+pub(crate) fn is_float_key(key: u64) -> bool {
+    float_key(key_to_f64(key)) == key
 }
 
 fn key_to_f64(key: u64) -> f64 {

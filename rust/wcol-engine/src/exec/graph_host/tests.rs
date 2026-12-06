@@ -110,7 +110,7 @@ fn fragmented_frame_completes_across_arbitrary_chunks() {
 fn hash_reducer(producers: u32) -> GraphHost {
     use crate::ir::{CatalogColumn, ColumnKind};
     use crate::program::types::{AggExpr, AggKind};
-    use crate::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
+    use crate::program::{encode_hash_reducer_program, HashReducerProgram};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Text,
@@ -119,12 +119,11 @@ fn hash_reducer(producers: u32) -> GraphHost {
         max_def: 1,
         max_rep: 0,
     }];
-    let program = encode_hash_reducer_program(&HashReducerSpec {
-        reducer: HashReducer::Engine,
+    let program = encode_hash_reducer_program(&HashReducerProgram {
         producer_count: producers,
-        catalog: &catalog,
-        group_by: &[],
-        aggregates: &[AggExpr {
+        catalog,
+        group_by: Vec::new(),
+        aggregates: vec![AggExpr {
             kind: AggKind::CountStar,
             column: None,
             offset: 0,
@@ -133,9 +132,7 @@ fn hash_reducer(producers: u32) -> GraphHost {
         fetch: None,
         rank: None,
         group_budget: 0,
-        group_spill: false,
-        spill_combined_budget: 0,
-        partition: 0,
+        spill: None,
     });
     let mut cur = PlanCursor::new(&program[6..]);
     GraphHost::open_hash_reducer(&mut cur, 64 * 1024, 1).unwrap()
@@ -214,7 +211,7 @@ fn pump(host: &mut GraphHost) {
 fn grouped_text_reducer(producers: u32) -> GraphHost {
     use crate::ir::{CatalogColumn, ColumnKind};
     use crate::program::types::{AggExpr, AggKind};
-    use crate::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
+    use crate::program::{encode_hash_reducer_program, HashReducerProgram};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Text,
@@ -223,12 +220,11 @@ fn grouped_text_reducer(producers: u32) -> GraphHost {
         max_def: 1,
         max_rep: 0,
     }];
-    let program = encode_hash_reducer_program(&HashReducerSpec {
-        reducer: HashReducer::Engine,
+    let program = encode_hash_reducer_program(&HashReducerProgram {
         producer_count: producers,
-        catalog: &catalog,
-        group_by: &[0],
-        aggregates: &[AggExpr {
+        catalog,
+        group_by: vec![0],
+        aggregates: vec![AggExpr {
             kind: AggKind::CountStar,
             column: None,
             offset: 0,
@@ -237,9 +233,7 @@ fn grouped_text_reducer(producers: u32) -> GraphHost {
         fetch: None,
         rank: None,
         group_budget: 0,
-        group_spill: false,
-        spill_combined_budget: 0,
-        partition: 0,
+        spill: None,
     });
     let mut cur = PlanCursor::new(&program[6..]);
     GraphHost::open_hash_reducer(&mut cur, 64 * 1024, 1).unwrap()

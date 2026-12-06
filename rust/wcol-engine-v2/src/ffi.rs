@@ -13,13 +13,18 @@
 use std::ptr;
 use std::slice;
 
-use crate::error::{clear_last_error, set_last_error, WcolError};
-use crate::exec::stream_pool::StreamPoolSession;
+use wcol_engine::for_v2::error::{clear_last_error, set_last_error, WcolError};
+use wcol_engine::for_v2::ffi::FfiSymbol;
+
+use crate::stream_pool::StreamPoolSession;
 
 pub struct StreamPoolHandle(pub StreamPoolSession);
 
 /// Input and output slot sizes in bytes, from the host's KiB counts.
-fn slot_bytes(input_kib: u32, output_kib: u32) -> crate::error::WcolResult<(u32, u32)> {
+fn slot_bytes(
+    input_kib: u32,
+    output_kib: u32,
+) -> wcol_engine::for_v2::error::WcolResult<(u32, u32)> {
     let bytes = |kib: u32| {
         kib.checked_mul(1024)
             .ok_or_else(|| WcolError::msg(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))
@@ -79,7 +84,7 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
     match opened {
         Ok(session) => {
             clear_last_error();
-            crate::ops::query::batch::clear_spill_boundaries();
+            wcol_engine::for_v2::query::clear_spill_boundaries();
             Box::into_raw(Box::new(StreamPoolHandle(session)))
         }
         Err(err) => {
@@ -439,3 +444,43 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
         }
     }
 }
+
+/// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
+pub const STREAM_POOL_FFI_LEN: usize = 32;
+
+/// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
+/// `wcol_engine::exec::runtime::ffi::NODE_EXPORTED_FFI`.
+pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
+    FfiSymbol::of(wcs_sp_is_resident as *const ()),
+    FfiSymbol::of(wcs_sp_command as *const ()),
+    FfiSymbol::of(wcs_sp_response_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_response_len as *const ()),
+    FfiSymbol::of(wcs_sp_open_echo as *const ()),
+    FfiSymbol::of(wcs_sp_open_graph as *const ()),
+    FfiSymbol::of(wcs_sp_close as *const ()),
+    FfiSymbol::of(wcs_sp_step as *const ()),
+    FfiSymbol::of(wcs_sp_in_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_in_free as *const ()),
+    FfiSymbol::of(wcs_sp_in_commit as *const ()),
+    FfiSymbol::of(wcs_sp_in_end as *const ()),
+    FfiSymbol::of(wcs_sp_in_absent as *const ()),
+    FfiSymbol::of(wcs_sp_out_len as *const ()),
+    FfiSymbol::of(wcs_sp_out_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_out_release as *const ()),
+    FfiSymbol::of(wcs_sp_out_done as *const ()),
+    FfiSymbol::of(wcs_sp_read_at_ticket as *const ()),
+    FfiSymbol::of(wcs_sp_read_at_source as *const ()),
+    FfiSymbol::of(wcs_sp_read_at_offset as *const ()),
+    FfiSymbol::of(wcs_sp_read_at_len as *const ()),
+    FfiSymbol::of(wcs_sp_complete_read_at as *const ()),
+    FfiSymbol::of(wcs_sp_take_read_at as *const ()),
+    FfiSymbol::of(wcs_sp_error_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_error_len as *const ()),
+    FfiSymbol::of(wcs_sp_spill_op as *const ()),
+    FfiSymbol::of(wcs_sp_spill_append_len as *const ()),
+    FfiSymbol::of(wcs_sp_spill_append_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_spill_run_upload_len as *const ()),
+    FfiSymbol::of(wcs_sp_spill_run_upload_ptr as *const ()),
+    FfiSymbol::of(wcs_sp_spill_read_slot as *const ()),
+    FfiSymbol::of(wcs_sp_spill_complete as *const ()),
+];

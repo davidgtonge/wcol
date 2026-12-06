@@ -9,7 +9,7 @@
 //! but its two records would contribute twice. So only a final pass folds.
 
 use crate::key;
-use crate::pwcl::{Schema, COUNT_DISTINCT};
+use crate::schema::{Schema, COUNT_DISTINCT};
 
 /// Turn `row`, the state of the pair keyed `pair`, into its contribution to its group, in place.
 /// Its value starts at `value_at` ([`Schema::pair_value_at`]).
@@ -29,7 +29,7 @@ pub(crate) fn contribute(schema: &Schema, pair: &[u8], value_at: usize, row: &mu
 mod tests {
     use super::*;
     use crate::agg::{merge_row, Agg};
-    use crate::pwcl::AggSpec;
+    use crate::schema::AggSpec;
 
     /// GROUP BY an int: COUNT(DISTINCT) of an int, COUNT(*) and SUM.
     fn schema() -> Schema {

@@ -25,23 +25,24 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 
-use wcol_engine::exec::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
-};
 use wcol_engine::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::ops::query::hll::Hll;
 use wcol_engine::ops::query::{
     PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
 };
 use wcol_engine::program::types::{AggExpr, AggKind};
-use wcol_engine::program::{encode_hash_reducer_program, HashReducer, HashReducerSpec};
+use wcol_engine::program::{encode_hash_reducer_program, HashReducerProgram};
 use wcol_engine::spill::{SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ};
 use wcol_engine::stream::partials::{
     partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
 };
 use wcol_engine::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
+use wcol_engine_v2::reducer_v2::frames::{frames_of, snapshot_of};
+use wcol_engine_v2::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+};
 use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::pwcl::{AggSpec, Schema};
+use wcol_reducer_v2::schema::{AggSpec, Schema};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 
 use host::{mib, run_v2, Rng};
@@ -178,9 +179,10 @@ fn stat(agg: Agg, count: u64, v: i64, heavy: bool) -> PartialStat {
     }
 }
 
-/// One input stream's bytes and how many partial groups it carries.
-fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
-    let (mut bytes, mut rows) = (Vec::new(), 0);
+/// One input stream, as the engine's partials and as v2's frames of `schema`, and how many
+/// partial groups it carries.
+fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, Vec<u8>, usize) {
+    let (mut bytes, mut v2, mut rows) = (Vec::new(), Vec::new(), 0);
     let mut frame = vec![0; MAX_FRAME];
     for _ in 0..shape.frames_per_input {
         let mut groups = BTreeMap::new();
@@ -218,10 +220,15 @@ fn input(shape: &Shape, rng: &mut Rng) -> (Vec<u8>, usize) {
             let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
             bytes.extend_from_slice(&frame[..n]);
         }
+        for payload in frames_of(schema, &snap).unwrap() {
+            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
+            v2.extend_from_slice(&frame[..n]);
+        }
     }
     let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
     bytes.extend_from_slice(&frame[..n]);
-    (bytes, rows)
+    v2.extend_from_slice(&frame[..n]);
+    (bytes, v2, rows)
 }
 
 // --- The engine's hash reducer, driven like wcol-reducer -------------------------------------
@@ -287,19 +294,16 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
             offset: 0,
         })
         .collect();
-    encode_hash_reducer_program(&HashReducerSpec {
-        reducer: HashReducer::Engine,
+    encode_hash_reducer_program(&HashReducerProgram {
         producer_count: shape.inputs as u32,
-        catalog: &catalog,
-        group_by: &group_by,
-        aggregates: &aggregates,
+        catalog,
+        group_by,
+        aggregates,
         skip: shape.limit.skip,
         fetch: shape.limit.fetch,
         rank: shape.limit.rank.map(|agg| agg as u32),
         group_budget: budget.map_or(0, |b| 2 * b),
-        group_spill: budget.is_some(),
-        spill_combined_budget: budget.unwrap_or(0),
-        partition: 0,
+        spill: budget.map(|b| (b, 0)),
     })
 }
 
@@ -404,14 +408,15 @@ enum Field {
     Sketch(Vec<u8>),
 }
 
-fn summarize(aggs: &[Agg], bytes: &[u8]) -> Summary {
+/// The groups of a stream of partial frames, each payload read by `decode`.
+fn summarize(aggs: &[Agg], bytes: &[u8], decode: impl Fn(&[u8]) -> PartialSnapshot) -> Summary {
     let mut summary = Summary::new();
     let mut at = 0;
     while at < bytes.len() {
         let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
         let payload = &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len];
         if bytes[at + 5] == FRAME_PARTIAL {
-            for g in partial_snapshot_from_wire(payload).unwrap().groups {
+            for g in decode(payload).groups {
                 let stats = aggs
                     .iter()
                     .zip(&g.stats)
@@ -639,11 +644,6 @@ fn main() {
     );
     let only = std::env::args().nth(2).unwrap_or_default();
     for shape in shapes(scale).into_iter().filter(|s| s.name.contains(&only)) {
-        let mut rng = Rng(0x5eed);
-        let built: Vec<_> = (0..shape.inputs).map(|_| input(&shape, &mut rng)).collect();
-        let rows: usize = built.iter().map(|(_, r)| r).sum();
-        let inputs: Vec<Vec<u8>> = built.into_iter().map(|(b, _)| b).collect();
-        let bytes: usize = inputs.iter().map(Vec::len).sum();
         let specs = shape
             .aggs
             .iter()
@@ -651,6 +651,15 @@ fn main() {
             .collect();
         let (_, floats, strings) = shape.key.masks();
         let schema = Schema::new(key_parts(&shape).into(), floats, strings, specs).unwrap();
+        let mut rng = Rng(0x5eed);
+        let built: Vec<_> = (0..shape.inputs)
+            .map(|_| input(&shape, &schema, &mut rng))
+            .collect();
+        let rows: usize = built.iter().map(|(_, _, r)| r).sum();
+        let (hash_inputs, inputs): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            built.into_iter().map(|(h, v, _)| (h, v)).unzip();
+        let bytes: usize = hash_inputs.iter().map(Vec::len).sum();
+        let v2_bytes: usize = inputs.iter().map(Vec::len).sum();
         let groups = ((shape.distinct as f64 * shape.resident) as usize).max(1);
         let spills = shape.resident < 1.0;
         let planned = host::config(schema.clone(), shape.inputs, groups);
@@ -675,13 +684,14 @@ fn main() {
 
         let ((v2_out, v2), v2_time, v2_peak) = measure(|| run_v2(&inputs, config.clone()));
         let aggs: Vec<Agg> = shape.aggs.iter().map(|a| a.2).collect();
-        let v2_summary = summarize(&aggs, &v2_out);
+        let v2_summary = summarize(&aggs, &v2_out, |p| snapshot_of(schema.output(), p).unwrap());
         let rate = |t: Duration| rows as f64 / t.as_secs_f64() / 1e6;
         let program = hash_program(&shape, spills.then_some(reserved as u64));
         let ((hash_out, hash_spilled), hash_time, hash_peak) =
-            measure(|| run_hash(&program, &inputs));
+            measure(|| run_hash(&program, &hash_inputs));
+        let hash_summary = summarize(&aggs, &hash_out, |p| partial_snapshot_from_wire(p).unwrap());
         assert!(
-            agree(&summarize(&aggs, &hash_out), &v2_summary, shape.limit.rank),
+            agree(&hash_summary, &v2_summary, shape.limit.rank),
             "{}: outputs differ",
             shape.name
         );
@@ -702,8 +712,9 @@ fn main() {
             mib(v2_out.len()),
         );
         println!(
-            "{:<28} v2 reserved {:.1} MiB ({} resident groups), {} writes, {} reads; {} output groups",
+            "{:<28} v2 input {:.1} MiB, reserved {:.1} MiB ({} resident groups), {} writes, {} reads; {} output groups",
             "",
+            mib(v2_bytes),
             mib(reserved),
             groups,
             v2.writes,

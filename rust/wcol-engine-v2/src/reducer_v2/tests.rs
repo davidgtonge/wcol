@@ -6,24 +6,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use wcol_reducer_v2::agg::Agg;
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
 
-use crate::exec::stream_pool::{
+use crate::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
-use crate::exec::wcol_session::plan_operator;
-use crate::ir::{CatalogColumn, ColumnKind};
-use crate::ops::query::batch::BatchQuery;
-use crate::ops::query::{PartialKeyPart, SelectionMask};
-use crate::program::types::{AggExpr, AggKind};
-use crate::program::{
-    decode_hash_reducer_program, encode_hash_reducer_program, to_ir, HashReducer, HashReducerSpec,
+use wcol_engine::for_v2::graph::plan_operator;
+use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
+use wcol_engine::for_v2::program::{
+    decode_hash_reducer_program, encode_hash_reducer_program, to_ir, HashReducerProgram,
 };
-use crate::spill::{
+use wcol_engine::for_v2::program::{AggExpr, AggKind};
+use wcol_engine::for_v2::query::BatchQuery;
+use wcol_engine::for_v2::query::{PartialKeyPart, SelectionMask};
+use wcol_engine::for_v2::spill::{
     decode_run_put_open, decode_run_read_open, RUN_PART_BYTES, SPILL_OP_RUN_COMMIT,
     SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
-use crate::stream::partials::{partial_snapshot_from_wire, partial_state_payloads};
-use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
-use crate::stream::OwnedWcolBatch;
+use wcol_engine::for_v2::stream::OwnedWcolBatch;
+use wcol_engine::for_v2::stream::{encode_frame, FRAME_END, FRAME_PARTIAL};
+use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, partial_state_payloads};
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -87,10 +87,17 @@ const GROUPS: Query = Query {
     aggregates,
 };
 
+/// Which reducer runs a program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reducer {
+    Engine,
+    V2,
+}
+
 #[derive(Clone, Copy)]
 struct Run {
     query: Query,
-    reducer: HashReducer,
+    reducer: Reducer,
     /// The spill target; `None` is spill off (the engine only).
     spill: Option<u64>,
     fetch: Option<u64>,
@@ -98,20 +105,21 @@ struct Run {
 }
 
 fn program(run: Run) -> Vec<u8> {
-    encode_hash_reducer_program(&HashReducerSpec {
-        reducer: run.reducer,
+    let program = HashReducerProgram {
         producer_count: INPUTS as u32,
-        catalog: &catalog(),
-        group_by: run.query.group_by,
-        aggregates: &(run.query.aggregates)(),
+        catalog: catalog(),
+        group_by: run.query.group_by.to_vec(),
+        aggregates: (run.query.aggregates)(),
         skip: 0,
         fetch: run.fetch,
         rank: run.rank,
         group_budget: 0,
-        group_spill: run.spill.is_some(),
-        spill_combined_budget: run.spill.unwrap_or(0),
-        partition: 2,
-    })
+        spill: run.spill.map(|target| (target, 2)),
+    };
+    match run.reducer {
+        Reducer::Engine => encode_hash_reducer_program(&program),
+        Reducer::V2 => super::encode_program(&program),
+    }
 }
 
 /// One scan's stream for `query`: a partial per batch of its rows, drawn from `distinct` rows'
@@ -166,6 +174,58 @@ fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8>> {
     (0..INPUTS)
         .map(|i| scan(query, i, batches, distinct))
         .collect()
+}
+
+/// `inputs`, the scans' streams for `query`, as a v2 reducer reads them: each engine partial
+/// as the v2 frames of the same groups.
+fn v2_inputs(query: Query, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let schema = v2_config(query).schema;
+    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
+    let reframe = |stream: &Vec<u8>| {
+        let mut out = Vec::new();
+        for (kind, payload) in wcs_frames(stream) {
+            let payloads = match kind {
+                FRAME_PARTIAL => {
+                    let snapshot = partial_snapshot_from_wire(payload).unwrap();
+                    super::frames::frames_of(&schema, &snapshot).unwrap()
+                }
+                _ => vec![payload.to_vec()],
+            };
+            for payload in payloads {
+                let n = encode_frame(kind, 0, &payload, &mut frame).unwrap();
+                out.extend_from_slice(&frame[..n]);
+            }
+        }
+        out
+    };
+    inputs.iter().map(reframe).collect()
+}
+
+/// Each WCS frame of `bytes`: its kind and payload.
+fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        (at < bytes.len()).then(|| {
+            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            let frame = (
+                bytes[at + 5],
+                &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len],
+            );
+            at += HEADER_BYTES + len;
+            frame
+        })
+    })
+}
+
+/// The v2 config of `query`'s program.
+fn v2_config(query: Query) -> wcol_reducer_v2::Config {
+    let program = program(Run {
+        query,
+        ..V2_SPILLED
+    });
+    let (_, mut body) = plan_operator(&program).unwrap();
+    let decoded = decode_hash_reducer_program(&mut body).unwrap();
+    super::config(&decoded, 1).unwrap()
 }
 
 /// The R2 host in memory: runs by key, and every put's plan.
@@ -225,7 +285,7 @@ impl Host {
         }
         s.complete_spill(true).unwrap();
         self.reported
-            .push(crate::ops::query::batch::last_spill_runs());
+            .push(wcol_engine::for_v2::query::last_spill_runs());
     }
 }
 
@@ -307,21 +367,17 @@ enum Value {
     Sketch(Vec<u8>),
 }
 
-fn summarize(query: Query, bytes: &[u8]) -> Summary {
-    let program = program(Run {
-        query,
-        ..V2_SPILLED
-    });
-    let (_, mut body) = plan_operator(&program).unwrap();
-    let decoded = decode_hash_reducer_program(&mut body).unwrap();
-    let config = super::config(&decoded, 1).unwrap();
+/// The groups of `bytes`, the output of `reducer` running `query`.
+fn summarize(query: Query, reducer: Reducer, bytes: &[u8]) -> Summary {
+    let config = v2_config(query);
     let mut summary = Summary::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
-        let payload = &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len];
-        if bytes[at + 5] == FRAME_PARTIAL {
-            for g in partial_snapshot_from_wire(payload).unwrap().groups {
+    for (kind, payload) in wcs_frames(bytes) {
+        if kind == FRAME_PARTIAL {
+            let snapshot = match reducer {
+                Reducer::Engine => partial_snapshot_from_wire(payload).unwrap(),
+                Reducer::V2 => super::frames::snapshot_of(config.schema.output(), payload).unwrap(),
+            };
+            for g in snapshot.groups {
                 let stats = config.schema.output().aggs().iter().zip(&g.stats);
                 let stats = stats
                     .map(|(agg, s)| {
@@ -347,7 +403,6 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                 assert!(summary.insert(g.key, stats).is_none(), "group sent twice");
             }
         }
-        at += HEADER_BYTES + len;
     }
     summary
 }
@@ -380,13 +435,13 @@ fn agree(engine: &Summary, v2: &Summary, rank: Option<u32>) -> bool {
 
 const ENGINE: Run = Run {
     query: GROUPS,
-    reducer: HashReducer::Engine,
+    reducer: Reducer::Engine,
     spill: None,
     fetch: None,
     rank: None,
 };
 const V2_RESIDENT: Run = Run {
-    reducer: HashReducer::V2,
+    reducer: Reducer::V2,
     spill: Some(16 << 20),
     ..ENGINE
 };
@@ -405,12 +460,11 @@ fn compare(v2: Run, inputs: &[Vec<u8>]) -> (Host, Summary) {
         ..ENGINE
     };
     let engine_output = run_pool(&program(engine), inputs, &mut Host::default()).unwrap();
-    let expected = summarize(v2.query, &engine_output);
+    let expected = summarize(v2.query, Reducer::Engine, &engine_output);
     let mut host = Host::default();
-    let got = summarize(
-        v2.query,
-        &run_pool(&program(v2), inputs, &mut host).unwrap(),
-    );
+    let v2_inputs = v2_inputs(v2.query, inputs);
+    let v2_output = run_pool(&program(v2), &v2_inputs, &mut host).unwrap();
+    let got = summarize(v2.query, Reducer::V2, &v2_output);
     assert!(!got.is_empty());
     assert!(
         agree(&expected, &got, v2.rank),
@@ -496,7 +550,8 @@ fn a_failed_spill_operation_fails_the_pool() {
         fail_put: Some(2),
         ..Host::default()
     };
-    let error = run_pool(&program(V2_SPILLED), &scans(GROUPS, 2, 6000), &mut host).unwrap_err();
+    let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
+    let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("Io("), "{error}");
 }
 
@@ -506,7 +561,8 @@ fn a_corrupt_run_fails_the_pool() {
         corrupt_read: Some(0),
         ..Host::default()
     };
-    let error = run_pool(&program(V2_SPILLED), &scans(GROUPS, 2, 6000), &mut host).unwrap_err();
+    let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
+    let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("CorruptRun"), "{error}");
 }
 

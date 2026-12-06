@@ -8,9 +8,7 @@ pub mod graph_scheduler;
 pub(crate) mod mem_growth;
 pub mod operator;
 pub mod operators;
-pub mod reducer_v2;
 pub mod runtime;
-pub mod stream_pool;
 pub mod wcol_session;
 pub(crate) mod wcs_port;
 

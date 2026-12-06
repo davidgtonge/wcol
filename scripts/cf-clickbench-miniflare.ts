@@ -9,7 +9,7 @@
  *
  *   npm run clickbench:local
  *   CLICKBENCH_ONLY=Q15 npm run clickbench:local
- *   CLICKBENCH_REDUCER=v2 npm run clickbench:local
+ *   CLICKBENCH_HOST=v2 npm run clickbench:local
  */
 
 import { createServer } from "node:http";
@@ -39,9 +39,9 @@ const ROW_CAP = 100_000;
 const LATE_WIDE_BYTES = process.env.CLICKBENCH_LATE_WIDE_BYTES
   ? Number(process.env.CLICKBENCH_LATE_WIDE_BYTES)
   : undefined;
-/** `v2`: run reducer v2 wherever the planner can (the job's `reducer` hint); each query prints which ran. */
-const REDUCER = process.env.CLICKBENCH_REDUCER;
-assert(REDUCER == null || REDUCER === "engine" || REDUCER === "v2", `CLICKBENCH_REDUCER must be engine or v2, not ${REDUCER}`);
+/** `v2`: run every job on the v2 host (the job's `host` hint); each query prints its reducer. A query the v2 host cannot run fails planning. */
+const HOST = process.env.CLICKBENCH_HOST;
+assert(HOST == null || HOST === "engine" || HOST === "v2", `CLICKBENCH_HOST must be engine or v2, not ${HOST}`);
 const TARGET_GROUP_BYTES = process.env.CLICKBENCH_TARGET_GROUP_BYTES
   ? Number(process.env.CLICKBENCH_TARGET_GROUP_BYTES)
   : undefined;
@@ -222,7 +222,7 @@ try {
       // The hard ceiling stays the 32 MiB default; only the flush target shrinks.
       ...(TARGET_GROUP_BYTES ? { targetGroupBytes: TARGET_GROUP_BYTES, hardGroupBytes: 32 * 1024 * 1024 } : {}),
       ...(LATE_WIDE_BYTES != null ? { lateWideBytes: LATE_WIDE_BYTES } : {}),
-      ...(REDUCER ? { reducer: REDUCER } : {}),
+      ...(HOST ? { host: HOST } : {}),
     });
     const message = posted.body.error ?? "";
     if (posted.status === 400 && /unsupported|unexpected token/i.test(message)) {
@@ -279,7 +279,7 @@ try {
         nodeCount,
         rows: ours.length,
         ...(openedEdges != null ? { openedEdges } : {}),
-        ...(REDUCER ? { reducer: (await getJob(posted.body.jobId ?? jobId)).hashReducer ?? "none" } : {}),
+        ...(HOST ? { reducer: (await getJob(posted.body.jobId ?? jobId)).hashReducer ?? "none" } : {}),
         wallMs: Date.now() - started,
         ...(TARGET_GROUP_BYTES ? await spillStatsOf(mf, posted.body.jobId ?? jobId) : {}),
       }),

@@ -10,9 +10,9 @@
 //! - `streams`: buffered input. A stream's read cursor is its only progress; a frame stays in
 //!   its stream until every row of it has been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
-//!   Nothing else tracks input progress. The frame is decoded a slice of rows at a time into
-//!   `ws.key_offsets`/`ws.keys`/`ws.rows`, whose sketches stay in the frame; which slice is
-//!   held there is a cache, re-derivable from the frame.
+//!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
+//!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
+//!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
 //! - `table`: resident groups. `runs`: committed spill runs, oldest first, but for a pass's
 //!   inputs, which it moves to the front.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
@@ -22,12 +22,14 @@
 
 pub mod agg;
 mod bytes;
+pub mod combine;
 mod fold;
+pub mod frame;
 mod heap;
 mod key;
-pub mod pwcl;
 mod rank;
 mod run;
+pub mod schema;
 pub mod sketch;
 mod spill;
 pub mod stream;
@@ -36,8 +38,9 @@ pub mod table;
 mod testutil;
 
 use agg::AggError;
+use frame::DecodeError;
 pub use key::Layout;
-use pwcl::{DecodeError, Keys, Schema};
+use schema::{Keys, Schema};
 use sketch::Arena;
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
@@ -215,6 +218,8 @@ pub enum Invalid {
     Groups,
     /// The rank names something other than a COUNT of a grouped query.
     Rank,
+    /// A combiner with no partitions to send to.
+    Partitions,
 }
 
 pub struct Reducer {
@@ -272,10 +277,10 @@ struct Dims {
     max_key: usize,
     /// Most rows per output frame, and per decoded slice of an input frame.
     frame_rows: usize,
-    /// Key bytes of a decoded slice or of an output frame's groups: enough for a whole frame.
+    /// Key bytes of an output frame's groups: enough for a whole frame.
     slice_keys: usize,
     /// What every output partial's header says about the LIMIT.
-    label: pwcl::Label,
+    label: frame::Label,
     /// For pairs, the longest key of a group they fold into.
     folded_key: Option<usize>,
     /// Bytes of an output frame's sketches: within its payload.
@@ -295,12 +300,11 @@ struct Rank {
 struct PendingFrame {
     stream: usize,
     frame: Frame,
-    rows: usize,
-    passed_rows: u64,
+    /// What [`frame::open`] found the frame's payload to be.
+    header: frame::Header,
     /// First row not yet applied to the table.
     next: usize,
-    /// `ws.key_offsets`/`ws.keys`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next`
-    /// between them.
+    /// `ws.key_offsets`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next` between them.
     decoded: (usize, usize),
 }
 
@@ -444,11 +448,9 @@ fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
 }
 
 struct Workspace {
-    /// Where the pending frame's next rows are decoded from.
-    cursor: pwcl::Cursor,
-    /// A decoded slice of the pending frame, its sketches in the frame; in the final merge, the
-    /// groups of the next output frame, their sketches in `sink`. At most `frame_rows` rows,
-    /// laid out as a [`Batch`]; `key_offsets[0]` is always 0.
+    /// A decoded slice of the pending frame, its keys and sketches in the frame; in the final
+    /// merge, the groups of the next output frame, their keys in `keys` and sketches in `sink`.
+    /// At most `frame_rows` rows, laid out as a [`Batch`].
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
@@ -468,8 +470,6 @@ struct Workspace {
     record: Box<[u64]>,
     /// One output frame and an End frame.
     frame: Box<[u8]>,
-    /// An output frame's groups as columns, while it is encoded.
-    cells: Box<[i64]>,
     /// Each merge input's place in its run, one per run in the pass. Meaningful only while
     /// merging.
     inputs: Box<[run::Cursor]>,
@@ -506,7 +506,6 @@ impl Reducer {
         }
         let table = GroupTable::new(config.groups, config.key_bytes, config.sketch_bytes, rw)?;
         let ws = Workspace {
-            cursor: pwcl::Cursor::new(s)?,
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
             rows: filled(dims.frame_rows * rw, 0)?,
@@ -518,7 +517,6 @@ impl Reducer {
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             frame: filled(MAX_FRAME + HEADER_BYTES, 0)?,
-            cells: filled(dims.frame_rows * pwcl::cell_columns(s.output()), 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
@@ -561,8 +559,7 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
                 d.row_words,
             )?,
         ),
-        (1, pwcl::Cursor::bytes_for(s)),
-        // A decoded slice's key offsets, keys, rows and output sketches.
+        // A decoded slice's key offsets and rows, and an output frame's keys and sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
         (1, d.slice_keys),
         (d.frame_rows, mul(d.row_words, 8)?),
@@ -575,10 +572,6 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
         // The merge blocks and the spill block.
         (add(config.fan_in, 1)?, config.io_bytes),
         (1, MAX_FRAME + HEADER_BYTES),
-        (
-            mul(d.frame_rows, pwcl::cell_columns(s.output()))?,
-            size_of::<i64>(),
-        ),
         (add(config.max_runs, 1)?, size_of::<Run>()),
         (
             config.fan_in,
@@ -631,11 +624,11 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
     }
     // Input frames hold pairs, output frames the groups they fold into: rows of either fit.
-    let frame_rows = pwcl::max_frame_rows(s).max(pwcl::max_frame_rows(out));
+    let frame_rows = frame::max_rows(s).max(frame::max_rows(out));
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     // As the engine stamps it: counts past `u32` saturate.
-    let label = pwcl::Label {
+    let label = frame::Label {
         limit: limit
             .fetch
             .map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),
@@ -658,7 +651,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         // The engine stamps folded COUNT(DISTINCT)s with no limit or offset: a group's values
         // may be spread over reducers, each sending its own count for the finalizer to sum.
         Keys::Pairs { output, .. } => {
-            let label = pwcl::Label {
+            let label = frame::Label {
                 limit: u32::MAX,
                 offset: 0,
                 ..label
@@ -880,9 +873,12 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
 /// the table fills), or release it once every row is applied.
 fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let (_, end) = f.decoded;
-    match (f.next == end, end == f.rows) {
+    match (f.next == end, end == f.header.rows) {
         (true, true) => release_frame(r, f),
-        (true, false) => decode_slice(r, f),
+        (true, false) => {
+            decode_slice(r, f);
+            Ok(())
+        }
         (false, _) => apply_slice(r, f),
     }
 }
@@ -892,53 +888,43 @@ fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     stream::consume(&mut r.streams[f.stream], f.frame);
     r.passed_rows = r
         .passed_rows
-        .checked_add(f.passed_rows)
+        .checked_add(f.header.passed_rows)
         .ok_or(Error::PassedRowsOverflow)?;
     r.frame = None;
     Ok(())
 }
 
-/// Decode `f`'s next slice of rows into the workspace.
-fn decode_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
+/// Copy `f`'s next slice of rows into the workspace.
+fn decode_slice(r: &mut Reducer, f: PendingFrame) {
     let end = f.decoded.1;
-    // `ws.keys` holds the keys of `frame_rows` rows of any frame: their fixed parts, and string
-    // values that are within the payload.
-    let n = (f.rows - end).min(r.dims.frame_rows);
+    let n = (f.header.rows - end).min(r.dims.frame_rows);
     let payload = stream::payload(&r.streams[f.stream], f.frame);
     let ws = &mut r.ws;
-    pwcl::decode_rows(
+    let schema = &r.config.schema;
+    frame::decode_rows(
         payload,
-        &r.config.schema,
-        &mut ws.cursor,
+        schema,
+        &f.header,
         end..end + n,
         &mut ws.key_offsets,
-        &mut ws.keys,
         &mut ws.rows,
-    )
-    .map_err(|error| match error {
-        // The workspace holds a whole frame's keys.
-        DecodeError::Workspace => Error::Internal("a slice does not fit the decode workspace"),
-        error => Error::Decode {
-            stream: f.stream,
-            error,
-        },
-    })?;
+    );
     r.frame = Some(PendingFrame {
         decoded: (end, end + n),
         ..f
     });
-    Ok(())
 }
 
 /// Apply `f`'s decoded rows not yet applied, spilling when the table fills.
 fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let ((start, end), rw) = (f.decoded, r.dims.row_words);
     let (from, to) = (f.next - start, end - start);
+    let payload = stream::payload(&r.streams[f.stream], f.frame);
     let batch = Batch {
         key_offsets: &r.ws.key_offsets[from..=to],
-        keys: &r.ws.keys,
+        keys: f.header.keys(payload),
         rows: &r.ws.rows[from * rw..to * rw],
-        sketches: stream::payload(&r.streams[f.stream], f.frame),
+        sketches: f.header.sketches(payload),
     };
     let applied = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
         Ok(Consumed::All) => to - from,
@@ -965,17 +951,13 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
     match frame.kind {
         FrameKind::End => stream::consume(&mut r.streams[stream], frame),
         FrameKind::Partial => {
-            let header = pwcl::open(
-                stream::payload(&r.streams[stream], frame),
-                &r.config.schema,
-                &mut r.ws.cursor,
-            )
-            .map_err(|error| Error::Decode { stream, error })?;
+            let payload = stream::payload(&r.streams[stream], frame);
+            let header = frame::open(payload, &r.config.schema)
+                .map_err(|error| Error::Decode { stream, error })?;
             r.frame = Some(PendingFrame {
                 stream,
                 frame,
-                rows: header.rows,
-                passed_rows: header.passed_rows,
+                header,
                 next: 0,
                 decoded: (0, 0),
             });
@@ -992,7 +974,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
         // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
         let ws = &mut r.ws;
-        let len = pwcl::null_key(schema, &mut ws.keys);
+        let len = schema::null_key(schema, &mut ws.keys);
         let zeros = &mut ws.rows[..r.dims.row_words];
         zeros.fill(0);
         let one = Batch {
@@ -1038,11 +1020,9 @@ fn encode_output(r: &mut Reducer, n: usize) -> usize {
         rows: &ws.rows[..n * rw],
         sketches: ws.sink.bytes(),
     };
-    let schema = r.config.schema.output();
-    pwcl::encode(
+    frame::encode(
         &mut ws.frame,
-        &mut ws.cells,
-        schema,
+        r.config.schema.output(),
         r.dims.label,
         passed,
         batch,

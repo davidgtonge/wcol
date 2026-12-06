@@ -22,9 +22,12 @@ use wcol_engine::stream::partials::{
     partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
 };
 use wcol_engine::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
+use wcol_engine_v2::reducer_v2::frames::{frames_of, snapshot_of};
 use wcol_reducer_v2::agg::{Agg, AggError};
-use wcol_reducer_v2::pwcl::{self, AggSpec, DecodeError, Schema};
+use wcol_reducer_v2::frame::{self, DecodeError};
+use wcol_reducer_v2::schema::{self, AggSpec, Schema};
 use wcol_reducer_v2::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_reducer_v2::table::Batch;
 use wcol_reducer_v2::{
     input_spare, step, Action, Config, ConfigError, Error, Event, Invalid, Limit, Op, Reducer,
 };
@@ -301,19 +304,24 @@ fn labelled_input(
         (snap.limit, snap.offset, snap.order_groups_by_count) = label;
         snap
     });
-    stream_of(snaps.collect())
+    stream_of(&keys.schema(), snaps.collect())
 }
 
-/// One input stream of `snaps` as WCS1 Partial frames, then End; and the frames' payloads.
-fn stream_of(snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<Vec<u8>>) {
+/// One input stream of `snaps`, rows of `schema`, then End; and the engine's payloads of them,
+/// which the oracle merges. Each engine payload is sent as the v2 frames of its groups, as the
+/// engine reads them.
+fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut bytes = Vec::new();
     let mut payloads = Vec::new();
     let mut out = vec![0; MAX_FRAME];
     for snap in snaps {
         let state = partial_snapshot_to_wcol(&snap).unwrap();
         for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
-            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut out).unwrap();
-            bytes.extend_from_slice(&out[..n]);
+            let snap = partial_snapshot_from_wire(&payload).unwrap();
+            for frame in frames_of(schema, &snap).unwrap() {
+                let n = encode_frame(FRAME_PARTIAL, 0, &frame, &mut out).unwrap();
+                bytes.extend_from_slice(&out[..n]);
+            }
             payloads.push(payload);
         }
     }
@@ -416,8 +424,9 @@ fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
         .collect()
 }
 
-/// The reducer's output: Partial frames, decoded by the engine, then exactly one End frame.
-fn output_snapshots(bytes: &[u8]) -> Vec<PartialSnapshot> {
+/// The output of a reducer of `schema`: Partial frames, read as the engine reads them, then
+/// exactly one End frame.
+fn output_snapshots(schema: &Schema, bytes: &[u8]) -> Vec<PartialSnapshot> {
     let mut snaps = Vec::new();
     let mut at = 0;
     loop {
@@ -427,7 +436,7 @@ fn output_snapshots(bytes: &[u8]) -> Vec<PartialSnapshot> {
         let payload = &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len];
         at += HEADER_BYTES + len;
         match header[5] {
-            FRAME_PARTIAL => snaps.push(partial_snapshot_from_wire(payload).unwrap()),
+            FRAME_PARTIAL => snaps.push(snapshot_of(schema.output(), payload).unwrap()),
             FRAME_END => break,
             other => panic!("unexpected output frame {other}"),
         }
@@ -436,20 +445,20 @@ fn output_snapshots(bytes: &[u8]) -> Vec<PartialSnapshot> {
     snaps
 }
 
-/// The reducer's output summarised, its passed rows, and its Partial frames.
-fn read_output(aggs: &[Agg], bytes: &[u8]) -> (Summary, u64, usize) {
-    let snaps = output_snapshots(bytes);
+/// The output of a reducer of `schema` summarised, its passed rows, and its Partial frames.
+fn read_output(schema: &Schema, bytes: &[u8]) -> (Summary, u64, usize) {
+    let snaps = output_snapshots(schema, bytes);
     let mut summary = Summary::new();
     for snap in &snaps {
-        summarize(aggs, &snap.groups, &mut summary);
+        summarize(schema.output().aggs(), &snap.groups, &mut summary);
     }
     let passed = snaps.iter().map(|snap| snap.passed_rows).sum();
     (summary, passed, snaps.len())
 }
 
 /// The label of each Partial frame of the reducer's output.
-fn output_labels(bytes: &[u8]) -> Vec<Label> {
-    let snaps = output_snapshots(bytes);
+fn output_labels(schema: &Schema, bytes: &[u8]) -> Vec<Label> {
+    let snaps = output_snapshots(schema, bytes);
     let label = |snap: &PartialSnapshot| (snap.limit, snap.offset, snap.order_groups_by_count);
     snaps.iter().map(label).collect()
 }
@@ -787,7 +796,7 @@ fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
         c.max_runs = max_runs;
         let r = Reducer::new(c).unwrap();
         let (out, stats) = run(r, bytes.clone(), seed as u64 + 1, chunk, NEVER).unwrap();
-        let (got, passed, frames) = read_output(&aggs, &out);
+        let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_same(
             &got,
             &expect,
@@ -820,7 +829,7 @@ fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
         c.max_runs = max_runs;
         let (out, stats) = run(Reducer::new(c).unwrap(), bytes.clone(), 1, 100_000, NEVER).unwrap();
         assert_same(
-            &read_output(&aggs, &out).0,
+            &read_output(&grouped_schema(), &out).0,
             &expect,
             &format!("runs {max_runs}"),
         );
@@ -860,7 +869,7 @@ fn string_keys_match_the_engine_through_spills_and_small_arenas() {
         (c.key_bytes, c.max_runs) = (key_bytes, max_runs);
         let r = Reducer::new(c).unwrap();
         let (out, stats) = run(r, bytes.clone(), seed as u64 + 11, chunk, NEVER).unwrap();
-        let (got, passed, frames) = read_output(&aggs, &out);
+        let (got, passed, frames) = read_output(&keys.schema(), &out);
         let case = format!("groups {groups} key_bytes {key_bytes} io {io} fan_in {fan_in}");
         assert_same(&got, &expect, &case);
         assert_eq!(passed, expect_passed);
@@ -886,12 +895,12 @@ fn string_output_fills_frames_by_bytes_in_the_final_merge() {
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     let r = Reducer::new(config(keys.schema(), 2, 2_000, 999, 4)).unwrap();
     let (out, stats) = run(r, bytes, 4, 50_000, NEVER).unwrap();
-    let (got, passed, frames) = read_output(&aggs, &out);
+    let (got, passed, frames) = read_output(&keys.schema(), &out);
     assert_same(&got, &expect, "string output");
     assert_eq!(passed, expect_passed);
     assert!(stats.reads > 0, "expected the output to come from a merge");
     // More frames than the rows alone need: string bytes fill them first.
-    let by_rows = got.len().div_ceil(pwcl::max_frame_rows(&keys.schema()));
+    let by_rows = got.len().div_ceil(frame::max_rows(&keys.schema()));
     assert!(frames > by_rows, "{frames} frames for {} groups", got.len());
 }
 
@@ -976,27 +985,37 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
 
 #[test]
 fn a_key_longer_than_any_group_fails_the_reducer() {
-    let keys = Keys::Strings;
-    let schema = keys.schema();
-    let over = schema.max_key_bytes() - schema.key_fixed() + 1;
-    let key = vec![
-        PartialKeyPart::Bytes(vec![b'k'; over]),
-        PartialKeyPart::Null,
-        PartialKeyPart::Null,
-    ];
-    let mut snap = snapshot(&mut Rng(3), keys, 1, 1);
-    snap.groups[0].key = key;
-    let payload =
-        &partial_state_payloads(&partial_snapshot_to_wcol(&snap).unwrap(), usize::MAX).unwrap()[0];
-    let mut frame = vec![0; MAX_FRAME];
-    let n = encode_frame(FRAME_PARTIAL, 0, payload, &mut frame).unwrap();
+    // With a sketch, a row whose sketch is empty has room for a key past the longest: one
+    // whose row fills a frame with longest sketches.
+    let specs = vec![AggSpec {
+        kind: schema::APPROX_DISTINCT,
+        column: 1,
+        agg: Agg::Sketch,
+    }];
+    let schema = Schema::new(1, 0, 1, specs).unwrap();
+    let longest = schema.max_key_bytes() - schema.key_fixed();
+    let mut key = vec![0; schema.max_key_bytes()];
+    let value = vec![b'k'; longest];
+    let len = schema::put_key(&schema, &[schema::Part::Bytes(&value)], &mut key).unwrap();
+    // One byte more: the string's length, after the mask, and its bytes.
+    let mut over = key[..len].to_vec();
+    over[4..8].copy_from_slice(&(longest as u32 + 1).to_be_bytes());
+    over.push(b'k');
+    let batch = Batch {
+        key_offsets: &[0, over.len() as u32],
+        keys: &over,
+        rows: &[0, 0],
+        sketches: &[],
+    };
+    let mut frame = vec![0; 2 * MAX_FRAME];
+    let n = frame::encode(&mut frame, &schema, frame::Label::NONE, 0, batch);
     let e = encode_frame(FRAME_END, 0, &[], &mut frame[n..]).unwrap();
     let r = Reducer::new(config(schema, 1, 10, 0, 2)).unwrap();
     assert_eq!(
         run(r, vec![frame[..n + e].to_vec()], 1, 1_000, NEVER).err(),
         Some(Error::Decode {
             stream: 0,
-            error: DecodeError::KeyTooLong
+            error: DecodeError::Key
         })
     );
 }
@@ -1031,11 +1050,15 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
             c.limit = limit;
             let r = Reducer::new(c).unwrap();
             let (out, _) = run(r, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
-            let (got, passed, frames) = read_output(&aggs, &out);
+            let (got, passed, frames) = read_output(&grouped_schema(), &out);
             let expect = ranked(Keys::Numeric, &expect, limit);
             assert_same(&got, &expect, &format!("{limit:?}, {groups} groups"));
             assert_eq!(passed, expect_passed);
-            assert_eq!(output_labels(&out), vec![label; frames], "{limit:?}");
+            assert_eq!(
+                output_labels(&grouped_schema(), &out),
+                vec![label; frames],
+                "{limit:?}"
+            );
         }
     }
     // With no groups at all, the empty partial carries the label too.
@@ -1044,7 +1067,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     let mut c = config(grouped_schema(), 1, 10, 0, 2);
     c.limit = limit(3, Some(5), Some(0));
     let (out, _) = run(Reducer::new(c).unwrap(), vec![end], 1, 9, NEVER).unwrap();
-    assert_eq!(output_labels(&out), vec![(5, 3, true)]);
+    assert_eq!(output_labels(&grouped_schema(), &out), vec![(5, 3, true)]);
 }
 
 #[test]
@@ -1095,7 +1118,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
                 c.limit = limit;
                 let r = Reducer::new(c).unwrap();
                 let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
-                let (got, passed, _) = read_output(&aggs, &out);
+                let (got, passed, _) = read_output(&keys.schema(), &out);
                 let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
                 assert_same(&got, &ranked(keys, &all, limit), &case);
                 assert_eq!(passed, expect_passed, "{case}");
@@ -1114,10 +1137,10 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
     for group in &mut snap.groups {
         group.stats[0] = int_stat(1, 1);
     }
-    let (bytes, payloads) = stream_of(vec![snap]);
+    let (bytes, payloads) = stream_of(&grouped_schema(), vec![snap]);
     let aggs = grouped_aggs();
     let (all, _) = oracle(&aggs, &payloads);
-    let keep = 2 * pwcl::max_frame_rows(&grouped_schema()) + 1;
+    let keep = 2 * frame::max_rows(&grouped_schema()) + 1;
     assert!(keep < all.len(), "{keep} of {} groups", all.len());
     let limit = Limit {
         skip: 0,
@@ -1135,7 +1158,7 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
             NEVER,
         )
         .unwrap();
-        let (got, _, frames) = read_output(&aggs, &out);
+        let (got, _, frames) = read_output(&grouped_schema(), &out);
         assert!(frames > 2, "{frames} frames");
         assert_same(
             &got,
@@ -1175,7 +1198,7 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
             snap
         })
         .collect();
-    let (bytes, payloads) = stream_of(snaps);
+    let (bytes, payloads) = stream_of(&schema, snaps);
     let (all, _) = oracle(&aggs, &payloads);
     let limit = Limit {
         skip: 4,
@@ -1193,7 +1216,7 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
             NEVER,
         )
         .unwrap();
-        let (got, ..) = read_output(&aggs, &out);
+        let (got, ..) = read_output(&schema, &out);
         assert_same(
             &got,
             &ranked(Keys::Numeric, &all, limit),
@@ -1246,7 +1269,7 @@ fn many_frames_split_by_the_engine_are_decoded() {
     for groups in [100_000, 500] {
         let r = Reducer::new(config(grouped_schema(), 2, groups, 128, 4)).unwrap();
         let (out, _) = run(r, bytes.clone(), 3, 50_000, NEVER).unwrap();
-        let (got, passed, frames) = read_output(&aggs, &out);
+        let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_eq!((got, passed), (expect.clone(), expect_passed));
         assert!(frames > 1, "expected the output to need several frames");
     }
@@ -1266,7 +1289,6 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
             agg: Agg::SumInt,
         },
     ];
-    let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
     let schema = Schema::new(0, 0, 0, specs).unwrap();
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
@@ -1276,7 +1298,7 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
         for stream in [end.clone(), Vec::new()] {
             let r = Reducer::new(config(schema.clone(), inputs, 1, 4, 2)).unwrap();
             let (out, _) = run(r, vec![stream; inputs], 1, 9, NEVER).unwrap();
-            assert_eq!(read_output(&aggs, &out), (empty_row.clone(), 0, 1));
+            assert_eq!(read_output(&schema, &out), (empty_row.clone(), 0, 1));
         }
     }
 }
@@ -1296,7 +1318,7 @@ fn a_producer_that_never_opened_its_stream_contributes_nothing() {
         let c = config(grouped_schema(), 4, groups, 16, 2);
         let inputs = vec![Vec::new(), first.clone(), Vec::new(), second.clone()];
         let (out, _) = run(Reducer::new(c).unwrap(), inputs, 3, 500, NEVER).unwrap();
-        let (got, passed, _) = read_output(&aggs, &out);
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
         assert_same(&got, &expect, &format!("groups {groups}"));
         assert_eq!(passed, expect_passed);
     }
@@ -1322,14 +1344,14 @@ fn failures_are_terminal_and_explicit() {
         })
     ));
 
-    // A corrupt PWCL magic.
+    // A corrupt frame magic.
     let mut bad = bytes.clone();
     bad[HEADER_BYTES] ^= 0xff;
     assert_eq!(
         attempt(bad, 1_000, 10, NEVER).err(),
         Some(Error::Decode {
             stream: 0,
-            error: DecodeError::Magic
+            error: DecodeError::Header
         })
     );
 
@@ -1395,8 +1417,7 @@ fn an_overflowing_sum_fails_the_reducer() {
         key_float_mask: 0,
         key_string_mask: 0,
     };
-    let payload =
-        &partial_state_payloads(&partial_snapshot_to_wcol(&snap).unwrap(), MAX_PAYLOAD).unwrap()[0];
+    let payload = &frames_of(&schema, &snap).unwrap()[0];
     let mut frame = vec![0; MAX_FRAME];
     let n = encode_frame(FRAME_PARTIAL, 0, payload, &mut frame).unwrap();
     let mut bytes = [&frame[..n], &frame[..n]].concat();
@@ -1413,7 +1434,7 @@ fn an_overflowing_sum_fails_the_reducer() {
 
 /// COUNT(DISTINCT) of the last key part, beside COUNT(*), SUM(int) and MIN(float) as in Q9.
 const DISTINCT_KINDS: [(u8, u32, Agg); 4] = [
-    (pwcl::COUNT_DISTINCT, 9, Agg::Count),
+    (schema::COUNT_DISTINCT, 9, Agg::Count),
     (0, u32::MAX, Agg::Count),
     (2, 1, Agg::SumInt),
     (4, 2, Agg::MinFloat),
@@ -1552,7 +1573,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
         // and many groups tie on their distinct count.
         let snaps = |rng: &mut Rng| {
             let snaps = (0..3).map(|_| distinct_snapshot(rng, pairs, 150, 40, 30));
-            stream_of(snaps.collect())
+            stream_of(&pairs.schema(), snaps.collect())
         };
         let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
         let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
@@ -1569,7 +1590,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
                 c.limit = limit;
                 let r = Reducer::new(c).unwrap();
                 let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
-                let (got, passed, _) = read_output(&distinct_aggs(), &out);
+                let (got, passed, _) = read_output(&pairs.schema(), &out);
                 let case = format!("{pairs:?}, {limit:?}, {groups} groups, fan_in {fan_in}");
                 let expect = match pairs.groups() {
                     Some(keys) => ranked(keys, &all, limit),
@@ -1580,7 +1601,12 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
                 assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
                 // Stamped as the engine stamps folded counts: no limit, no offset.
                 let label = (u32::MAX, 0, limit.rank.is_some());
-                assert!(output_labels(&out).iter().all(|&l| l == label), "{case}");
+                assert!(
+                    output_labels(&pairs.schema(), &out)
+                        .iter()
+                        .all(|&l| l == label),
+                    "{case}"
+                );
             }
         }
     }
@@ -1599,7 +1625,7 @@ fn a_count_distinct_over_no_rows_outputs_what_the_engine_does() {
         for inputs in [0, 2] {
             let r = Reducer::new(config(pairs.schema(), inputs, 1, 4, 2)).unwrap();
             let (out, _) = run(r, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
-            assert_eq!(read_output(&distinct_aggs(), &out), (expect.clone(), 0, 1));
+            assert_eq!(read_output(&pairs.schema(), &out), (expect.clone(), 0, 1));
         }
     }
 }
@@ -1611,7 +1637,7 @@ fn a_count_distinct_schema_needs_its_value_and_one_column() {
         column,
         agg: Agg::Count,
     };
-    let distinct = pwcl::COUNT_DISTINCT;
+    let distinct = schema::COUNT_DISTINCT;
     assert!(Schema::new(0, 0, 0, vec![spec(distinct, 4)]).is_err());
     assert!(Schema::new(2, 0, 0, vec![spec(distinct, 4), spec(distinct, 5)]).is_err());
     let s = Schema::new(2, 0b10, 0, vec![spec(distinct, 4), spec(distinct, 4)]).unwrap();
@@ -1649,7 +1675,7 @@ enum Approx {
 
 impl Approx {
     fn kinds(self) -> Vec<(u8, u32, Agg)> {
-        let approx = |column| (pwcl::APPROX_DISTINCT, column, Agg::Sketch);
+        let approx = |column| (schema::APPROX_DISTINCT, column, Agg::Sketch);
         match self {
             Approx::A2 => vec![approx(9)],
             Approx::A3 => vec![
@@ -1659,7 +1685,7 @@ impl Approx {
                 approx(9),
             ],
             Approx::A4 => vec![approx(7), approx(8)],
-            Approx::Pairs => vec![(pwcl::COUNT_DISTINCT, 5, Agg::Count), approx(9)],
+            Approx::Pairs => vec![(schema::COUNT_DISTINCT, 5, Agg::Count), approx(9)],
         }
     }
 
@@ -1717,7 +1743,7 @@ fn sketch_snapshot(rng: &mut Rng, shape: Approx, rows: usize, groups: usize) -> 
             .into_iter()
             .map(|(kind, _, agg)| match (kind, agg) {
                 (_, Agg::Sketch) => sketch_stat(rng, a),
-                (pwcl::COUNT_DISTINCT, _) => int_stat(if counted { count } else { 0 }, 1),
+                (schema::COUNT_DISTINCT, _) => int_stat(if counted { count } else { 0 }, 1),
                 (_, Agg::Count) => int_stat(count, 1),
                 _ => int_stat(count, v),
             })
@@ -1771,10 +1797,10 @@ fn approx_oracle(shape: Approx, payloads: &[Vec<u8>]) -> (Summary, u64, usize) {
 /// The reducer's output as [`approx_oracle`] states it, and its passed rows.
 fn approx_output(shape: Approx, bytes: &[u8]) -> (Summary, u64) {
     let Approx::Pairs = shape else {
-        let (summary, passed, _) = read_output(&shape.aggs(), bytes);
+        let (summary, passed, _) = read_output(&shape.schema(), bytes);
         return (summary, passed);
     };
-    let snaps = output_snapshots(bytes);
+    let snaps = output_snapshots(&shape.schema(), bytes);
     let mut summary = Summary::new();
     for snap in &snaps {
         summarize(
@@ -1805,13 +1831,13 @@ fn small_sketches_fill_output_frames() {
         }
         snap
     });
-    let (bytes, payloads) = stream_of(snaps.collect());
+    let (bytes, payloads) = stream_of(&shape.schema(), snaps.collect());
     let (expect, expect_passed, held) = approx_oracle(shape, &payloads);
     // A frame holds as many groups as fit their encoded sketches: between as many as fit
     // with the shortest output sketch, and with the longest.
     let schema = shape.schema();
     let fit = |sketch: usize| {
-        let fits = |n: usize| pwcl::fits_frame(&schema, n, n * schema.key_fixed(), n * sketch);
+        let fits = |n: usize| frame::fits(&schema, n, n * schema.key_fixed(), n * sketch);
         (1..).take_while(|&n| fits(n)).count()
     };
     let lengths = expect
@@ -1828,7 +1854,7 @@ fn small_sketches_fill_output_frames() {
     for groups in [10_000, 500] {
         let r = Reducer::new(config(shape.schema(), 1, groups, 64, 8)).unwrap();
         let (out, stats) = run(r, vec![bytes.clone()], 3, 1 << 20, NEVER).unwrap();
-        let (got, passed, frames) = read_output(&shape.aggs(), &out);
+        let (got, passed, frames) = read_output(&shape.schema(), &out);
         assert_same(&got, &expect, &format!("{groups} groups"));
         assert_eq!(passed, expect_passed);
         assert_eq!(groups < held, stats.reads > 0, "{groups} groups: spilled?");
@@ -1844,7 +1870,7 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
         let mut rng = Rng(90 + seed as u64);
         let snaps = |rng: &mut Rng| {
             let snaps = (0..3).map(|_| sketch_snapshot(rng, shape, 60, 30));
-            stream_of(snaps.collect())
+            stream_of(&shape.schema(), snaps.collect())
         };
         let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
         let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
@@ -2011,4 +2037,76 @@ fn an_oversized_config_fails_before_allocating() {
         assert!(matches!(Reducer::new(c), Err(ConfigError::TooLarge)));
         assert_eq!(allocs(), before);
     }
+}
+
+#[test]
+fn a_combiner_allocates_its_bytes_once_and_never_after() {
+    use wcol_reducer_v2::combine::{Combiner, CombinerConfig, Route};
+    use wcol_reducer_v2::schema::{Part, APPROX_DISTINCT};
+    use wcol_reducer_v2::sketch::{self, Slot};
+    let aggs = vec![
+        AggSpec {
+            kind: 0,
+            column: 1,
+            agg: Agg::Count,
+        },
+        AggSpec {
+            kind: APPROX_DISTINCT,
+            column: 1,
+            agg: Agg::Sketch,
+        },
+    ];
+    let s = Schema::new(2, 0, 0b10, aggs).unwrap();
+    // 3000 one-row partials over 500 groups with string keys and a sketch each.
+    let (mut offsets, mut keys, mut rows, mut sketches) =
+        (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+    let mut key = vec![0; s.max_key_bytes()];
+    let mut rng = Rng(9);
+    for _ in 0..3000 {
+        let k = rng.below(500);
+        let text = vec![b'k'; k % 40];
+        let len =
+            schema::put_key(&s, &[Part::Int(k as i64), Part::Bytes(&text)], &mut key).unwrap();
+        keys.extend_from_slice(&key[..len]);
+        offsets.push(keys.len() as u32);
+        let start = sketches.len();
+        sketches.extend_from_slice(&sketch::of_value(rng.next() as i64));
+        rows.extend([1, 1, Slot::of(start..sketches.len()).word()]);
+    }
+    let config = CombinerConfig {
+        key_bytes: 2 * s.max_key_bytes(),
+        sketch_bytes: s.max_sketch_bytes() + 4096,
+        schema: s,
+        groups: 64,
+        partitions: 4,
+        route: Route::Key,
+    };
+    let expect = Combiner::bytes_for(&config).unwrap();
+    let before = live_bytes();
+    let mut c = Combiner::new(config).unwrap();
+    assert_eq!(live_bytes() - before, expect as isize);
+    let (before, mut frames, mut at) = (allocs(), 0, 0);
+    let mut send = |c: &mut Combiner| {
+        c.flush();
+        while c.next_frame().unwrap().is_some() {
+            frames += 1;
+        }
+    };
+    c.pass(3000);
+    while at < 3000 {
+        let batch = Batch {
+            key_offsets: &offsets[at..],
+            keys: &keys,
+            rows: &rows[3 * at..],
+            sketches: &sketches,
+        };
+        at += c.add(batch).unwrap();
+        // Short of the end, the table is full.
+        if at < 3000 {
+            send(&mut c);
+        }
+    }
+    send(&mut c);
+    assert_eq!(allocs(), before, "the combiner allocated");
+    assert!(frames > 8, "{frames} frames");
 }

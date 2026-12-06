@@ -1,0 +1,15 @@
+[package]
+name = "wcol-engine-v2"
+version = "0.1.0"
+edition = "2021"
+description = "WCOL's v2 host: the stream pool and the v2 tasks it runs"
+license = "MIT"
+
+[dependencies]
+# Reached only through `wcol_engine::for_v2`.
+wcol-engine = { path = "../wcol-engine", default-features = false }
+wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
+
+[features]
+default = ["wcol-engine/default"]
+native = ["wcol-engine/native"]

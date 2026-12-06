@@ -13,7 +13,7 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 - **Reuse memory.** Prefer bounded, contiguous buffers. Make capacity, valid lengths and data lifetimes explicit.
 - **Use Sans-I/O.** Keep computation independent of networking, storage, clocks and async runtimes. External effects are `Action`s; their results come back as `Event`s.
 - **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time; stale and duplicate completions are ignored.
-- **Separate orchestration from computation.** State machines (`lib.rs`, `spill.rs`) coordinate; kernels (`agg`, `table`, `pwcl`, `stream`) compute. Use ordinary function calls for internal operations.
+- **Separate orchestration from computation.** State machines (`lib.rs`, `spill.rs`) coordinate; kernels (`agg`, `table`, `frame`, `stream`) compute. Use ordinary function calls for internal operations.
 - **Keep concurrency local.** Prefer parallel kernels on disjoint memory over shared mutable state.
 - **Avoid speculative abstractions.** Introduce traits, generics and wrappers only when they solve a concrete problem.
 - **Prefer safe Rust.** The library is `#![forbid(unsafe_code)]`. Introduce `unsafe` only for a demonstrated, measured benefit, with its invariants documented.
@@ -26,7 +26,7 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 - Allocation is fallible: an oversized config returns `ConfigError::TooLarge` before allocating, and allocator refusal returns `ConfigError::OutOfMemory`.
 - Output matches the engine's own partial merge (`merge_partial_snapshots`) under fragmentation, interleaving, tiny tables, spills, stale completions and I/O failures.
 - A spill run counts only once sealed; merged runs are discarded; no run outlives the job.
-- Every encoded frame fits the payload limit in the worst case (`pwcl::fits_frame`), and every encoding decodes with both v2 and the engine.
+- Every encoded frame fits the payload limit in the worst case (`frame::fits`). `frame::open` checks a whole frame once, and no frame it accepts makes decoding panic; the engine reads and writes frames through `wcol_engine_v2::reducer_v2::frames`.
 - Every key is canonical bytes (numeric parts, then string parts), at most `Schema::max_key_bytes` long: a longer one fails decoding, so every group fits a frame of its own. String keys match the engine's merge under the same fragmentation, small arenas and spills as numeric keys.
 - Every output partial carries the label `Config::limit` implies, stamped as the engine's reducer stamps it; inputs' labels are ignored, as the engine ignores them.
 - COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the engine's reducer outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the engine stamps it: no limit, offset 0.

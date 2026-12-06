@@ -7,8 +7,8 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 
-use wcol_engine::exec::stream_pool::StreamPoolSession;
 use wcol_engine::spill::{SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ};
+use wcol_engine_v2::stream_pool::StreamPoolSession;
 
 const MAX_OPEN_RUNS: usize = 64;
 

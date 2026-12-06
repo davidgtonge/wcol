@@ -2,6 +2,7 @@
 members = [
   "wcol",
   "wcol-engine",
+  "wcol-engine-v2",
   "wcol-plan",
   "wcol-node-wasm",
   "wcol-coordinator-wasm",

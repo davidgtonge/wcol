@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use wcol_reducer_v2::pwcl::Schema;
+use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Limit, Reducer};
 

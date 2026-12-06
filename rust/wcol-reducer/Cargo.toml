@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 wcol-engine = { path = "../wcol-engine", default-features = false }
+wcol-engine-v2 = { path = "../wcol-engine-v2", default-features = false }
 httparse = "1"
 # The static (musl) build's own malloc is slow; this is the allocator the Wasm engine uses.
 dlmalloc = { version = "0.2", features = ["global"] }

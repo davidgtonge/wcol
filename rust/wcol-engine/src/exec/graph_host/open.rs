@@ -187,7 +187,7 @@ impl GraphHost {
         })
     }
 
-    pub(crate) fn note_memory_growth(&mut self, force: bool) {
+    pub fn note_memory_growth(&mut self, force: bool) {
         if let Some(aggregate) = self.core.row_aggregate.as_ref() {
             aggregate.publish_growth_gauges();
         }

@@ -113,6 +113,19 @@ pub fn merge_row(
     Ok(())
 }
 
+/// Merge `src` into the empty row `dst`, for aggregates without sketches: each state copied,
+/// and those empty in `src` zeroed, as [`merge_row`] leaves an empty row. Merging into empty
+/// states cannot fail.
+pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
+    debug_assert!(!aggs.contains(&Agg::Sketch));
+    dst.copy_from_slice(src);
+    for (_, span) in spans(aggs) {
+        if src[span.start] == 0 {
+            dst[span].fill(0);
+        }
+    }
+}
+
 /// The sketch a sketch state's words `w` hold, in its holder's `bytes`: the empty sketch when
 /// the state is empty, whose slot is stale.
 pub fn sketch_in<'a>(w: &[u64], bytes: &'a [u8]) -> &'a [u8] {
@@ -340,6 +353,29 @@ mod tests {
     use super::*;
     use crate::testutil::Rng;
     use wcol_engine::ops::query::hll::Hll;
+
+    #[test]
+    fn a_new_row_holds_what_merging_into_an_empty_row_does() {
+        let mut rng = Rng::new(17);
+        for _ in 0..2000 {
+            let aggs: Vec<Agg> = (0..1 + rng.below(5))
+                .map(|_| ALL[rng.below(ALL.len() as u64) as usize])
+                .collect();
+            let rw = row_words(&aggs);
+            // Any words, empty states' leftovers included; counts small enough to merge.
+            let src: Vec<u64> = (0..rw).map(|_| rng.next()).collect();
+            let mut src = src;
+            for (_, span) in spans(&aggs) {
+                src[span.start] = rng.below(3);
+            }
+            let mut merged = vec![0; rw];
+            let mut arena = Arena::new(0).unwrap();
+            merge_row(&aggs, &mut merged, &mut arena, &src, &[]).unwrap();
+            let mut new = vec![u64::MAX; rw];
+            new_row(&aggs, &mut new, &src);
+            assert_eq!(new, merged, "{aggs:?} {src:?}");
+        }
+    }
 
     const ALL: [Agg; 7] = [
         Agg::Count,

@@ -278,11 +278,11 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
 }
 
 #[test]
-fn a_tiny_target_gets_the_engines_floor_which_holds_the_longest_keys() {
+fn a_tiny_target_gets_the_engines_floor_which_holds_a_longest_key() {
     let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
     program.spill = Some((1, 0));
     let c = config(&program, 8).unwrap();
-    assert!(c.groups > 1);
+    assert!(c.groups >= 1);
     assert_eq!(c.key_bytes, c.schema.max_key_bytes());
     let row_words = c.schema.row_words();
     let table = table::bytes_for(c.groups, c.key_bytes, c.sketch_bytes, row_words).unwrap();

@@ -1186,60 +1186,66 @@ mod tests {
     /// buffer, beside the table at full size, fits in `bytes_for`.
     #[test]
     fn every_growth_fits_in_bytes_for_beside_the_full_table() {
-        let schema =
+        let sketched =
             Schema::new(1, 0, 1, vec![spec(schema::APPROX_DISTINCT, Agg::Sketch)]).unwrap();
-        let (key, sketch) = (schema.max_key_bytes(), schema.max_sketch_bytes());
+        // Keys alone: no row words, so a group's largest buffer is its hash.
+        let keys_only = Schema::new(1, 0, 1, Vec::new()).unwrap();
         let mut walked = 0;
-        for groups in [1usize, 2, 3, 7, 100, 1000, 4097] {
-            for start in [
-                1,
-                2,
-                groups / 3,
-                groups / 2,
-                groups.div_ceil(2),
-                groups / 2 + 1,
-                groups,
-            ] {
-                for arena in [1, 3, groups] {
-                    let config = Config {
-                        schema: schema.clone(),
-                        inputs: 1,
-                        stream_bytes: MAX_FRAME,
-                        groups,
-                        start_groups: start.clamp(1, groups),
-                        key_bytes: key * arena,
-                        sketch_bytes: sketch * arena,
-                        io_bytes: Config::min_io_bytes(&schema),
-                        fan_in: 2,
-                        max_runs: 2,
-                        limit: Limit::default(),
-                    };
-                    let full = Config {
-                        start_groups: groups,
-                        ..config.clone()
-                    };
-                    let (bytes, full) = (
-                        Reducer::bytes_for(&config).unwrap(),
-                        Reducer::bytes_for(&full).unwrap(),
-                    );
-                    let rw = dims(&config).unwrap().row_words;
-                    let (g, k, s) = opening(&config, &config.schema);
-                    for (part, open) in [(Part::Groups, g), (Part::Keys, k), (Part::Sketches, s)] {
-                        let (mut have, most) = (open, most(&config, part));
-                        while have < most {
-                            let old = table::largest_buffer(part, have, rw).unwrap();
-                            assert!(
-                                full + old <= bytes,
-                                "{part:?} from {have} of {most}, opened at {open}"
-                            );
-                            have = next_size(have, most);
-                            walked += 1;
+        for schema in [sketched, keys_only] {
+            let (key, sketch) = (schema.max_key_bytes(), schema.max_sketch_bytes());
+            for groups in [1usize, 2, 3, 7, 100, 1000, 4097] {
+                for start in [
+                    1,
+                    2,
+                    groups / 3,
+                    groups / 2,
+                    groups.div_ceil(2),
+                    groups / 2 + 1,
+                    groups,
+                ] {
+                    for arena in [1, 3, groups] {
+                        let config = Config {
+                            schema: schema.clone(),
+                            inputs: 1,
+                            stream_bytes: MAX_FRAME,
+                            groups,
+                            start_groups: start.clamp(1, groups),
+                            key_bytes: key * arena,
+                            sketch_bytes: sketch * arena,
+                            io_bytes: Config::min_io_bytes(&schema),
+                            fan_in: 2,
+                            max_runs: 2,
+                            limit: Limit::default(),
+                        };
+                        let full = Config {
+                            start_groups: groups,
+                            ..config.clone()
+                        };
+                        let (bytes, full) = (
+                            Reducer::bytes_for(&config).unwrap(),
+                            Reducer::bytes_for(&full).unwrap(),
+                        );
+                        let rw = dims(&config).unwrap().row_words;
+                        let (g, k, s) = opening(&config, &config.schema);
+                        for (part, open) in
+                            [(Part::Groups, g), (Part::Keys, k), (Part::Sketches, s)]
+                        {
+                            let (mut have, most) = (open, most(&config, part));
+                            while have < most {
+                                let old = table::largest_buffer(part, have, rw).unwrap();
+                                assert!(
+                                    full + old <= bytes,
+                                    "{part:?} from {have} of {most}, opened at {open}"
+                                );
+                                have = next_size(have, most);
+                                walked += 1;
+                            }
+                            assert_eq!(have, most);
                         }
-                        assert_eq!(have, most);
                     }
                 }
             }
         }
-        assert!(walked > 100);
+        assert!(walked > 200);
     }
 }

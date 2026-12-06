@@ -18,7 +18,7 @@
 //! [`upsert`] never allocates: it reports [`Consumed::Full`], naming the [`Part`] that ran
 //! out, instead of growing. Its owner then [`grow`]s that part, or spills.
 
-use crate::agg::{merge_row, row_words, Agg, AggError};
+use crate::agg::{merge_row, new_row, row_words, Agg, AggError};
 use crate::bytes::le_u64;
 use crate::sketch::Arena;
 use crate::{filled, lengthen, ConfigError, Invalid};
@@ -33,6 +33,8 @@ pub(crate) struct GroupTable {
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
+    /// Each group's key hash, so rebuilding the index reads no key.
+    hashes: Box<[u64]>,
     sketches: Arena,
     slots: Box<[u64]>,
 }
@@ -76,7 +78,7 @@ pub(crate) enum Consumed {
 /// What a full table ran out of. Each grows on its own ([`grow`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
-    /// Groups: their key offsets, rows and index.
+    /// Groups: their key offsets, rows, hashes and index.
     Groups,
     /// The key arena.
     Keys,
@@ -100,6 +102,7 @@ impl GroupTable {
             key_offsets: filled(groups + 1, 0)?,
             keys: filled(key_bytes, 0)?,
             rows: filled(groups * row_words, 0)?,
+            hashes: filled(groups, 0)?,
             sketches: Arena::new(sketch_bytes)?,
             slots: filled(slot_count(groups).ok_or(ConfigError::TooLarge)?, EMPTY)?,
         })
@@ -173,8 +176,10 @@ pub fn bytes_for(
     }
     let total = || {
         let offsets = groups.checked_add(1)?.checked_mul(4)?;
+        // Rows, a hash a group, and the index.
         let words = groups
             .checked_mul(row_words)?
+            .checked_add(groups)?
             .checked_add(slot_count(groups)?)?;
         offsets
             .checked_add(key_bytes)?
@@ -200,6 +205,7 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
     let rw = t.row_words;
     debug_assert_eq!(row_words(aggs), rw);
     debug_assert_eq!(batch.rows.len(), batch.len() * rw);
+    let sketched = aggs.contains(&Agg::Sketch);
     for i in 0..batch.len() {
         let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
         let hash = hash_key(key);
@@ -214,18 +220,27 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
             if end > t.keys.len() {
                 return Ok(Consumed::Full(i, Part::Keys));
             }
-            // A new group's states are all empty: the row merges in whole, its sketches copied.
-            t.rows[id * rw..][..rw].fill(0);
         }
         let dst = &mut t.rows[id * rw..][..rw];
-        match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
-            Err(AggError::Full) => return Ok(Consumed::Full(i, Part::Sketches)),
-            result => result?,
+        match (found, sketched) {
+            // A new group's states are all empty, so the row is its states, as merged into an
+            // empty row. Sketches need copying into the arena, so their rows merge.
+            (Err(_), false) => new_row(aggs, dst, row),
+            _ => {
+                if found.is_err() {
+                    dst.fill(0);
+                }
+                match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
+                    Err(AggError::Full) => return Ok(Consumed::Full(i, Part::Sketches)),
+                    result => result?,
+                }
+            }
         }
         if let Err(slot) = found {
             t.keys[start..end].copy_from_slice(key);
             // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
             t.key_offsets[id + 1] = end as u32;
+            t.hashes[id] = hash;
             t.slots[slot] = (hash & TAG) | id as u64;
             t.len += 1;
         }
@@ -254,6 +269,7 @@ pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
             t.keys.copy_within(start..end, at);
             t.key_offsets[kept + 1] = (at + end - start) as u32;
             t.rows.copy_within(id * rw..(id + 1) * rw, kept * rw);
+            t.hashes[kept] = t.hashes[id];
             kept += 1;
         }
         start = end;
@@ -264,15 +280,16 @@ pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
 
 /// Grow `part` to hold `to` groups or bytes, at least what it holds, keeping every group,
 /// key and sketch where it is, one buffer at a time. Growing the groups rebuilds the index,
-/// whose size follows them. Refused, the table holds what it held: the key offsets, which
-/// give the group capacity, grow last, and longer rows or a larger index beside them are
-/// harmless.
+/// whose size follows them. A refusal before the index leaves the table as it was: the key
+/// offsets, which give the group capacity, grow after the rows and hashes, and longer rows or
+/// hashes beside them are harmless.
 pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<(), ConfigError> {
     match part {
         Part::Groups => {
             let slots = slot_count(to).ok_or(ConfigError::TooLarge)?;
             let rows = to.checked_mul(t.row_words).ok_or(ConfigError::TooLarge)?;
             lengthen(&mut t.rows, rows, 0)?;
+            lengthen(&mut t.hashes, to, 0)?;
             lengthen(&mut t.key_offsets, to + 1, 0)?;
             if slots > t.slots.len() {
                 // The old index is freed before the new one is allocated, so growing never
@@ -295,7 +312,12 @@ pub(crate) fn largest_buffer(part: Part, n: usize, row_words: usize) -> Result<u
     let largest = || match part {
         Part::Groups => {
             let offsets = n.checked_add(1)?.checked_mul(4)?;
-            Some(offsets.max(n.checked_mul(row_words)?.checked_mul(8)?))
+            let hashes = n.checked_mul(8)?;
+            Some(
+                offsets
+                    .max(hashes)
+                    .max(n.checked_mul(row_words)?.checked_mul(8)?),
+            )
         }
         Part::Keys | Part::Sketches => Some(n),
     };
@@ -305,11 +327,14 @@ pub(crate) fn largest_buffer(part: Part, n: usize, row_words: usize) -> Result<u
 /// Rebuild the index over the groups.
 fn reindex(t: &mut GroupTable) {
     t.slots.fill(EMPTY);
-    for id in 0..t.len {
-        let hash = hash_key(t.key(id));
-        if let Err(slot) = find(t, t.key(id), hash) {
-            t.slots[slot] = (hash & TAG) | id as u64;
+    let mask = t.slots.len() - 1;
+    for (id, &hash) in t.hashes[..t.len].iter().enumerate() {
+        // Every key is distinct, so its group goes in the first empty slot from its hash.
+        let mut at = hash as usize & mask;
+        while t.slots[at] != EMPTY {
+            at = (at + 1) & mask;
         }
+        t.slots[at] = (hash & TAG) | id as u64;
     }
 }
 
@@ -754,8 +779,31 @@ mod tests {
             bytes_for(8, 0, 0, usize::MAX / 2),
             Err(ConfigError::TooLarge)
         );
-        // 4 offsets, 10 key bytes, 5 sketch bytes, then 3 rows of 4 words and 8 slots.
-        assert_eq!(bytes_for(3, 10, 5, 4), Ok(4 * 4 + 10 + 5 + 8 * (3 * 4 + 8)));
+        // 4 offsets, 10 key bytes, 5 sketch bytes, then 3 rows of 4 words, 3 hashes and 8 slots.
+        assert_eq!(
+            bytes_for(3, 10, 5, 4),
+            Ok(4 * 4 + 10 + 5 + 8 * (3 * 4 + 3 + 8))
+        );
+    }
+
+    #[test]
+    fn largest_buffer_is_the_largest_that_growing_the_groups_keeps() {
+        for rw in [0, 1, 4] {
+            for n in [1, 2, 3, 100, 1000] {
+                let t = GroupTable::new(n, 16, 0, rw).unwrap();
+                // What `grow` lengthens for groups, measured: the index is freed first.
+                let kept = [
+                    size_of_val(&*t.rows),
+                    size_of_val(&*t.hashes),
+                    size_of_val(&*t.key_offsets),
+                ];
+                assert_eq!(
+                    largest_buffer(Part::Groups, n, rw),
+                    Ok(kept.into_iter().max().unwrap()),
+                    "{rw} row words, {n} groups"
+                );
+            }
+        }
     }
 
     #[test]

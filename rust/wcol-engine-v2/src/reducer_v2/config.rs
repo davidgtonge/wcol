@@ -229,9 +229,9 @@ pub fn schema(
 }
 
 /// The most groups, and their key and sketch arenas, for which `bytes` (of groups, key bytes
-/// and sketch bytes) fits `target`; at least one group. [`MIN_TARGET`] holds several of the
-/// longest keys; one group with a longest key and sketches is the bound below which a spill
-/// could not progress.
+/// and sketch bytes) fits `target`; at least one group. One group with a longest key and
+/// sketches is the bound below which a spill could not progress, and [`MIN_TARGET`] holds it:
+/// a table at the floor may spill at each new group of the longest keys, but always progresses.
 fn table_size(
     schema: &Schema,
     target: usize,

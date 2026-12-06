@@ -21,14 +21,17 @@ pub mod ir {
 }
 
 pub mod program {
+    pub use crate::program::coordinator::{encode_coordinator_steps, ExportColumn};
     pub use crate::program::stream_program::{
-        encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_HASH_REDUCER_V2,
+        encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
+        OP_HASH_REDUCER_V2,
     };
     pub use crate::program::to_ir;
-    pub use crate::program::types::{AggExpr, AggKind};
+    pub use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
     pub use crate::program::{
-        decode_hash_reducer_program, encode_hash_reducer_body, encode_hash_reducer_program,
-        HashReducerProgram,
+        decode_coordinator_steps, decode_hash_reducer_program, decode_schema_inputs,
+        encode_hash_reducer_body, encode_hash_reducer_program, encode_schema_inputs,
+        CoordinatorStep, HashReducerProgram,
     };
 }
 

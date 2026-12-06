@@ -129,6 +129,23 @@ pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
         .ok_or(ConfigError::TooLarge)
 }
 
+/// The aggregates of a reducer's output, for what reads it (the v2 finaliser): a
+/// COUNT(DISTINCT) folds into the COUNT of its group's values, so its value is no longer a key
+/// part. With [`schema`], they give the schema of the output (`Schema::output`).
+pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
+    use wcol_engine::for_v2::program::AggKind as Kind;
+    aggregates
+        .iter()
+        .map(|agg| match agg.kind {
+            Kind::CountDistinct => AggExpr {
+                kind: Kind::Count,
+                ..agg.clone()
+            },
+            _ => agg.clone(),
+        })
+        .collect()
+}
+
 /// The partials' schema, typed as the engine's partial aggregate types them: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
 /// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.

@@ -20,6 +20,9 @@ pub const OP_FINALIZE_FRAGMENT: u8 = 15;
 pub const OP_HASH_REDUCER: u8 = 16;
 /// [`OP_HASH_REDUCER`]'s program run by reducer v2 (`wcol_engine_v2::reducer_v2`): partials only.
 pub const OP_HASH_REDUCER_V2: u8 = 18;
+/// The v2 host's finaliser (`wcol_engine_v2::finalise`): reducers' or scans' v2 frames in, the
+/// row tail out. 19 is the v2 host's scan task.
+pub const OP_FINALISE_V2: u8 = 20;
 /// One reducer's Parquet shard: its final partial in (every group complete and once), rows
 /// through the coordinator steps (no sort or limit) and out as Parquet as each frame arrives.
 pub const OP_SHARD_EXPORT: u8 = 17;

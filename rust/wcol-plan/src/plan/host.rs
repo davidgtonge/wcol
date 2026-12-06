@@ -23,6 +23,8 @@ pub enum V2Refusal {
     ScanTaskNotBuilt,
     /// Reducer v2 cannot run the job's aggregate.
     Reducer(Unsupported),
+    /// The v2 finaliser cannot read the job's partials.
+    Finaliser(Unsupported),
     /// A scan of a v2 job sends rows, not partials; the planner combines in every v2 scan.
     ScansSendRows,
 }
@@ -33,6 +35,9 @@ impl core::fmt::Display for V2Refusal {
         match self {
             Self::ScanTaskNotBuilt => f.write_str("the v2 scan task is not built yet"),
             Self::Reducer(why) => write!(f, "reducer v2 cannot run its aggregate ({why:?})"),
+            Self::Finaliser(why) => {
+                write!(f, "the v2 finaliser cannot read its partials ({why:?})")
+            }
             Self::ScansSendRows => f.write_str("a scan sends rows to reducer v2"),
         }
     }

@@ -217,8 +217,8 @@ its own, and cut-over deletes the old host from `wcol-engine` without touching i
 - **Now:** the stream pool (`stream_pool.rs`, which hosts both hosts' drivers), its 32 `wcs_sp_*`
   exports (`ffi.rs`, kept in both Wasm modules by `STREAM_POOL_FFI`), `port_budget.rs`, and the
   reducer v2 glue (`reducer_v2/`: config, frames, spill).
-- **Later:** the v2 programs (the scan program, `OP_FINALISE_V2`), the scan task (stage 3) and
-  the finaliser task (stage 4).
+- **Later:** the scan program, the scan task (stage 3) and the finaliser task (stage 4). The
+  finaliser's program is in `finalise.rs`.
 - **`wcol-plan` stays shared** and depends on both engine crates: the builders, the host choice
   and `run_native` read the execution graph, which lives there.
 
@@ -283,10 +283,8 @@ Decisions:
    `Host::V2` fails planning with "the v2 scan task is not built yet", a typed error that the
    merge removes.
 
-Built so far:
-
-The host choice (signed off 2026-12-06):
-- **The host choice.** `plan/host.rs` (new, `wcol-plan`): `Host`, `V2Refusal` and
+Built so far. The host choice, signed off and committed (`a56abb3`) on 2026-12-06:
+- **`Host` and its hint.** `plan/host.rs` (new, `wcol-plan`): `Host`, `V2Refusal` and
   `host_from_hints`. The planner config holds `host`, set from the hint by
   `apply_planner_hints`. On the v2 host every hash scan combines (`hash_scan_combines`).
 - **No fallback.** `hash_reducer_for` is gone. `hash_reducer(host, settings, scans_send_partials)`
@@ -301,6 +299,25 @@ The host choice (signed off 2026-12-06):
   reducers share. `wcol_engine_v2::reducer_v2::encode_program` puts it under
   `OP_HASH_REDUCER_V2`, with `plan_header`.
 - **Harness:** `CLICKBENCH_REDUCER` is renamed `CLICKBENCH_HOST`, and sends `host`.
+
+The finaliser program, signed off 2026-12-06:
+- **`wcol_engine_v2::finalise`** (new): `FinaliseProgram` and its wire under `OP_FINALISE_V2`
+  (20, in the engine's opcode list beside reducer v2's): the producer count, the schema
+  inputs, then the coordinator steps. The schema inputs are written by
+  `encode_schema_inputs`, now shared with the hash reducer's body.
+- **The schema inputs are what the finaliser's frames hold** (a detail decision 4 left open).
+  A gather's finaliser reads the scans' partials, COUNT(DISTINCT) pairs and all, so it gets
+  the plan's aggregates. A hash graph's reads the reducers' output, whose pairs are folded, so
+  it gets `reducer_v2::folded(aggregates)`: each COUNT(DISTINCT) as a COUNT. With `schema`,
+  these give exactly `Schema::output`, which a test checks. So one kind of input serves both
+  shapes, with no flag.
+- **The builders choose by host.** The v2 host's gather root, hash root and hash shard exports
+  are v2 finalisers, with the engine's slots, edges and steps. A shard export is a finaliser
+  of one reducer. `V2Refusal::Finaliser` refuses partials whose schema v2 cannot derive.
+- **The JSON row cap** (`cap_fragment_fetch`) caps a v2 finaliser's limit as it does the
+  engine's, through one `cap_steps`.
+- Shard exports of either host stay outside `parquet_export_shard_task_ids`, so neither is
+  concatenated.
 
 Tests:
 - The `"host"` hint: `engine`, `v2`, absent, invalid, and `"reducer"` refused.

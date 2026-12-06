@@ -60,7 +60,16 @@ pub(super) fn build_aggregate_graph(
     } else {
         RootOutputKind::Rows
     };
-    let program = crate::program::encode_finalize_program(producer_count, &steps);
+    let program = match config.host {
+        Host::Engine => crate::program::encode_finalize_program(producer_count, &steps),
+        // A gather's scans send their partials straight to the finaliser.
+        Host::V2 => {
+            let (group_by, aggregates) = final_aggregate(plan)?;
+            let catalog = catalog_of(&programs[0].program)?;
+            v2_finaliser_program(producer_count, catalog, group_by, aggregates, steps)
+                .map_err(|refusal| refusal.to_string())?
+        }
+    };
     let reduce_slot = root_slot(programs);
     tasks.push(ExecutionTask {
         id: reduce_id,
@@ -114,6 +123,44 @@ pub(super) fn catalog_of(program: &[u8]) -> Result<Vec<crate::ir::CatalogColumn>
         .map_err(|err| format!("scan program batch: {err}"))?;
     cur.catalog()
         .map_err(|err| format!("scan program catalog: {err}"))
+}
+
+/// The plan's final aggregate: its group by and aggregates.
+fn final_aggregate(
+    plan: &WcolPhysicalPlan,
+) -> Result<(Vec<u32>, Vec<crate::program::types::AggExpr>), String> {
+    plan.operators
+        .iter()
+        .find_map(|op| match &op.kind {
+            crate::plan::physical_plan::OpKind::FinalAggregate {
+                group_by,
+                aggregates,
+            } => Some((group_by.clone(), aggregates.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| "aggregate graph has no final aggregate".into())
+}
+
+/// The v2 finaliser reading `producer_count` streams of partials of `group_by` and
+/// `aggregates`, then running `steps`; refused when v2 cannot derive their schema.
+pub(super) fn v2_finaliser_program(
+    producer_count: u32,
+    catalog: Vec<crate::ir::CatalogColumn>,
+    group_by: Vec<u32>,
+    aggregates: Vec<crate::program::types::AggExpr>,
+    steps: Vec<crate::program::CoordinatorStep>,
+) -> Result<Vec<u8>, V2Refusal> {
+    wcol_engine_v2::reducer_v2::schema(&group_by, &aggregates, &catalog)
+        .map_err(V2Refusal::Finaliser)?;
+    Ok(wcol_engine_v2::finalise::encode_finalise_program(
+        &wcol_engine_v2::finalise::FinaliseProgram {
+            producer_count,
+            catalog,
+            group_by,
+            aggregates,
+            steps,
+        },
+    ))
 }
 
 /// Reducer v2's rank holds `skip + fetch` counts of 8 bytes; past this the planner gives v2 no
@@ -193,17 +240,7 @@ pub(super) fn build_hash_graph(
     check_stream_pool_layout(scan_count, 1, "hash reducer")?;
     check_stream_pool_layout(partitions, 1, "hash finalizer")?;
     let catalog = catalog_of(&programs[0].program)?;
-    let aggregate = plan
-        .operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            crate::plan::physical_plan::OpKind::FinalAggregate {
-                group_by,
-                aggregates,
-            } => Some((group_by.clone(), aggregates.clone())),
-            _ => None,
-        })
-        .ok_or("hash graph has no final aggregate")?;
+    let aggregate = final_aggregate(plan)?;
     // A COUNT(DISTINCT) partitions on (group, value), or on the group alone when there are
     // enough groups (`hash_exchange_for`).
     if keys != aggregate.0
@@ -294,13 +331,28 @@ pub(super) fn build_hash_graph(
             });
         }
     }
+    // The v2 host's finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
+    let v2_finaliser = |producer_count| {
+        v2_finaliser_program(
+            producer_count,
+            reducer.catalog.clone(),
+            reducer.group_by.clone(),
+            wcol_engine_v2::reducer_v2::folded(&reducer.aggregates),
+            steps.clone(),
+        )
+        .map_err(|refusal| refusal.to_string())
+    };
     if hash_parquet_shard_export(&steps, root_output) {
+        let program = match config.host {
+            Host::Engine => crate::program::coordinator::encode_shard_export_program(&steps),
+            Host::V2 => v2_finaliser(1)?,
+        };
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
             tasks.push(ExecutionTask {
                 id: export_base + partition,
                 slot: SlotId(last_scan + 1 + partition),
-                program: crate::program::coordinator::encode_shard_export_program(&steps),
+                program: program.clone(),
                 request_count: 0,
                 fetched_bytes: 0,
                 work: None,
@@ -319,7 +371,10 @@ pub(super) fn build_hash_graph(
     tasks.push(ExecutionTask {
         id: reduce_id,
         slot: reduce_slot,
-        program: crate::program::encode_finalize_program(partitions, &steps),
+        program: match config.host {
+            Host::Engine => crate::program::encode_finalize_program(partitions, &steps),
+            Host::V2 => v2_finaliser(partitions)?,
+        },
         request_count: 0,
         fetched_bytes: 0,
         work: None,

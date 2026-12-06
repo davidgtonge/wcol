@@ -49,8 +49,8 @@ use crate::schema::Keys;
 use crate::stream::MAX_PAYLOAD;
 use crate::table::{clear, GroupTable};
 use crate::{
-    encode_output, issue, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
-    Stage, Then,
+    encode_output, issue, lengthen, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink,
+    Source, Stage, Then,
 };
 
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
@@ -62,11 +62,18 @@ pub(crate) struct Entry {
     key_end: usize,
 }
 
-pub(crate) fn start_spill(r: &mut Reducer, then: Then) {
+pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
+    // The first spill allocates the spill and merge blocks: a reducer that never spills
+    // never holds them. Only spills make runs, so every merge comes after.
+    if r.ws.spill.is_empty() {
+        let (io, oom) = (r.config.io_bytes, |_| Error::OutOfMemory);
+        lengthen(&mut r.ws.spill, io, 0).map_err(oom)?;
+        lengthen(&mut r.ws.merge, r.config.fan_in * io, 0).map_err(oom)?;
+    }
     if r.runs.len() == r.config.max_runs {
         // At least two runs, so a pass merging them into one makes room.
         start_pass(r, then);
-        return;
+        return Ok(());
     }
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
     r.phase = Phase::Spilling {
@@ -74,6 +81,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) {
         written: 0,
         then,
     };
+    Ok(())
 }
 
 /// Write the next buffer of resident groups, in key order, or seal the run once all are
@@ -445,7 +453,7 @@ pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Er
     } else if r.runs.is_empty() {
         r.phase = Phase::Closing;
     } else if !r.table.is_empty() {
-        start_spill(r, then);
+        start_spill(r, then)?;
     } else {
         match then {
             Then::Finish => start_pass(r, Then::Finish),

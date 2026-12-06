@@ -33,6 +33,10 @@ const STRING_KEY_BYTES: usize = 64;
 const SKETCH_BYTES: usize = 256;
 /// The least group target, as the engine's reducer's.
 const MIN_TARGET: u64 = 64 * 1024;
+/// The most groups a reducer's table opens with, about 100–300 KiB of table. A query with few
+/// groups keeps a table this small, cheap to open and in cache; one with more doubles it up to
+/// the target before it spills.
+const START_GROUPS: usize = 4096;
 
 /// Why v2 cannot run a hash reducer program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +91,7 @@ pub(crate) fn sized_config(
         inputs,
         stream_bytes: MAX_FRAME,
         groups,
+        start_groups: groups.min(START_GROUPS),
         key_bytes,
         sketch_bytes,
         fan_in: FAN_IN,

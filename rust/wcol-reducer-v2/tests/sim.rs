@@ -37,12 +37,23 @@ struct Counting;
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
     static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The most `LIVE` has been since [`reset_peak`].
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+    /// Refuse an allocation that would take `LIVE` past this.
+    static LIMIT: Cell<isize> = const { Cell::new(isize::MAX) };
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size() as isize;
+        if LIVE.try_with(|n| n.get() + size > LIMIT.with(Cell::get)) == Ok(true) {
+            return std::ptr::null_mut();
+        }
         let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
-        let _ = LIVE.try_with(|n| n.set(n.get() + layout.size() as isize));
+        let _ = LIVE.try_with(|n| {
+            n.set(n.get() + size);
+            PEAK.with(|p| p.set(p.get().max(n.get())));
+        });
         unsafe { System.alloc(layout) }
     }
 
@@ -61,6 +72,14 @@ fn allocs() -> u64 {
 
 fn live_bytes() -> isize {
     LIVE.with(Cell::get)
+}
+
+fn reset_peak() {
+    PEAK.with(|p| p.set(live_bytes()));
+}
+
+fn peak_bytes() -> isize {
+    PEAK.with(Cell::get)
 }
 
 struct Rng(u64);
@@ -465,12 +484,16 @@ fn output_labels(schema: &Schema, bytes: &[u8]) -> Vec<Label> {
 
 // --- The simulated host ----------------------------------------------------------------------
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq)]
 struct Stats {
     writes: usize,
     reads: usize,
     discards: usize,
     spilled_bytes: usize,
+    /// The most bytes the reducer held, within a step too.
+    peak: isize,
+    /// The bytes it held at the end.
+    held: isize,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -598,18 +621,18 @@ impl Host {
     }
 }
 
-/// Drive `r` to the end, failing the requests `fail` picks. Other requests are sometimes
-/// deferred (input first) or answered with a stale completion or failure of an earlier
-/// operation; either way the reducer must ask for exactly the same operation again. Asserts
-/// that no step allocates and that a failure is terminal.
+/// Drive a reducer of `c` to the end, failing the requests `fail` picks. Other requests are
+/// sometimes deferred (input first) or answered with a stale completion or failure of an
+/// earlier operation; either way the reducer must ask for exactly the same operation again.
+/// Asserts that it never holds more than `Reducer::bytes_for` and that a failure is terminal.
 fn run(
-    r: Reducer,
+    c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
     fail: FailWhen,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    run_tampered(r, inputs, seed, max_chunk, fail, INTACT, AS_ASKED)
+    run_tampered(c, inputs, seed, max_chunk, fail, INTACT, AS_ASKED)
 }
 
 /// [`run`], with `tamper` applied to every run as it is sealed, and reads served from the
@@ -619,7 +642,7 @@ fn run(
 /// never returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
 /// raised again here.
 fn run_tampered(
-    r: Reducer,
+    c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
@@ -627,7 +650,7 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(move || host_run(r, inputs, seed, max_chunk, fail, tamper, read_at));
+    let host = thread::spawn(move || host_run(c, inputs, seed, max_chunk, fail, tamper, read_at));
     let deadline = Instant::now() + WATCHDOG;
     while !host.is_finished() {
         assert!(
@@ -640,11 +663,36 @@ fn run_tampered(
         .unwrap_or_else(|panic| panic::resume_unwind(panic))
 }
 
+/// [`run`] `c`, whose table grows, and the same config opened at full size: they must spill
+/// alike, the same runs and the same output. The grown run's.
+fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (Vec<u8>, Stats) {
+    let full = Config {
+        start_groups: c.groups,
+        ..c.clone()
+    };
+    let grown = run(c, inputs.clone(), seed, max_chunk, NEVER).unwrap();
+    let opened_full = run(full, inputs, seed, max_chunk, NEVER).unwrap();
+    let alike = |(out, stats): &(Vec<u8>, Stats)| {
+        let spills = Stats {
+            peak: 0,
+            held: 0,
+            ..*stats
+        };
+        (out.clone(), spills)
+    };
+    assert_eq!(
+        alike(&grown),
+        alike(&opened_full),
+        "grown and opened at full size"
+    );
+    grown
+}
+
 /// Far longer than any simulated run takes, even unoptimised.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 fn host_run(
-    mut r: Reducer,
+    c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
@@ -652,6 +700,12 @@ fn host_run(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
+    let most = Reducer::bytes_for(&c).unwrap() as isize;
+    let before = live_bytes();
+    let mut r = Reducer::new(c).unwrap();
+    // What the reducer holds: what it opened with, and what each step grew it by. The host
+    // allocates only between steps.
+    let mut held = live_bytes() - before;
     let n = inputs.len();
     let mut host = Host {
         fed: vec![0; n],
@@ -667,9 +721,13 @@ fn host_run(
     let mut unanswered: Option<Request> = None;
     let mut event = Event::Poll;
     for _ in 0..MAX_STEPS {
-        let before = allocs();
+        let before = live_bytes();
+        reset_peak();
         let action = step(&mut r, event);
-        assert_eq!(allocs(), before, "step allocated");
+        let peak = held + peak_bytes() - before;
+        assert!(peak <= most, "the reducer held {peak} bytes, past {most}");
+        held += live_bytes() - before;
+        (stats.peak, stats.held) = (stats.peak.max(peak), held);
         let Some(request) = Request::of(&action) else {
             assert!(
                 unanswered.is_none(),
@@ -764,6 +822,8 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
         inputs,
         stream_bytes: MAX_FRAME + 100,
         groups,
+        // The smallest table, so every test grows it as far as it can.
+        start_groups: 1,
         key_bytes: arena(max_key),
         sketch_bytes: arena(max_sketches),
         io_bytes: record.saturating_add(io),
@@ -802,8 +862,7 @@ fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
     for (seed, &(groups, io, fan_in, chunk, max_runs)) in cases.iter().enumerate() {
         let mut c = config(grouped_schema(), 3, groups, io, fan_in);
         c.max_runs = max_runs;
-        let r = Reducer::new(c).unwrap();
-        let (out, stats) = run(r, bytes.clone(), seed as u64 + 1, chunk, NEVER).unwrap();
+        let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 1, chunk);
         let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_same(
             &got,
@@ -835,7 +894,7 @@ fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
     let spilled = |max_runs| {
         let mut c = config(grouped_schema(), 2, 8, 64, 4);
         c.max_runs = max_runs;
-        let (out, stats) = run(Reducer::new(c).unwrap(), bytes.clone(), 1, 100_000, NEVER).unwrap();
+        let (out, stats) = run(c, bytes.clone(), 1, 100_000, NEVER).unwrap();
         assert_same(
             &read_output(&grouped_schema(), &out).0,
             &expect,
@@ -875,8 +934,7 @@ fn string_keys_match_the_engine_through_spills_and_small_arenas() {
     for (seed, &(groups, key_bytes, io, fan_in, chunk, max_runs)) in cases.iter().enumerate() {
         let mut c = config(keys.schema(), 3, groups, io, fan_in);
         (c.key_bytes, c.max_runs) = (key_bytes, max_runs);
-        let r = Reducer::new(c).unwrap();
-        let (out, stats) = run(r, bytes.clone(), seed as u64 + 11, chunk, NEVER).unwrap();
+        let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 11, chunk);
         let (got, passed, frames) = read_output(&keys.schema(), &out);
         let case = format!("groups {groups} key_bytes {key_bytes} io {io} fan_in {fan_in}");
         assert_same(&got, &expect, &case);
@@ -901,8 +959,8 @@ fn string_output_fills_frames_by_bytes_in_the_final_merge() {
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let r = Reducer::new(config(keys.schema(), 2, 2_000, 999, 4)).unwrap();
-    let (out, stats) = run(r, bytes, 4, 50_000, NEVER).unwrap();
+    let c = config(keys.schema(), 2, 2_000, 999, 4);
+    let (out, stats) = run(c, bytes, 4, 50_000, NEVER).unwrap();
     let (got, passed, frames) = read_output(&keys.schema(), &out);
     assert_same(&got, &expect, "string output");
     assert_eq!(passed, expect_passed);
@@ -922,15 +980,7 @@ fn a_corrupt_run_fails_the_reducer() {
     let attempt = |tamper: Tamper| {
         let mut c = config(keys.schema(), 1, 20, 0, 4);
         c.key_bytes = keys.schema().max_key_bytes();
-        run_tampered(
-            Reducer::new(c).unwrap(),
-            vec![bytes.clone()],
-            3,
-            1_000,
-            NEVER,
-            tamper,
-            AS_ASKED,
-        )
+        run_tampered(c, vec![bytes.clone()], 3, 1_000, NEVER, tamper, AS_ASKED)
     };
     assert!(attempt(INTACT).is_ok());
     // Run 0's first record, changed in place: the run keeps its length.
@@ -984,29 +1034,13 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 100, 4);
-    let got = run_tampered(
-        Reducer::new(c).unwrap(),
-        vec![bytes],
-        3,
-        1_000,
-        NEVER,
-        last,
-        AS_ASKED,
-    );
+    let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, last, AS_ASKED);
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "after refills");
     // A string-keyed run that fits one block: the last record follows others in it.
     let (bytes, _) = input(&mut rng, Keys::Strings, 2, 100, 400);
     let mut c = config(Keys::Strings.schema(), 1, 20, 0, 4);
     c.key_bytes = Keys::Strings.schema().max_key_bytes();
-    let got = run_tampered(
-        Reducer::new(c).unwrap(),
-        vec![bytes],
-        3,
-        1_000,
-        NEVER,
-        last,
-        AS_ASKED,
-    );
+    let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, last, AS_ASKED);
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
 }
 
@@ -1021,7 +1055,7 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
     assert_eq!(c.io_bytes, record);
     let attempt = |read_at: ReadAt| {
         run_tampered(
-            Reducer::new(c.clone()).unwrap(),
+            c.clone(),
             vec![bytes.clone()],
             3,
             1_000,
@@ -1069,9 +1103,9 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
     let mut frame = vec![0; 2 * MAX_FRAME];
     let n = frame::encode(&mut frame, &schema, frame::Label::NONE, 0, batch);
     let e = encode_frame(FRAME_END, 0, &[], &mut frame[n..]).unwrap();
-    let r = Reducer::new(config(schema, 1, 10, 0, 2)).unwrap();
+    let c = config(schema, 1, 10, 0, 2);
     assert_eq!(
-        run(r, vec![frame[..n + e].to_vec()], 1, 1_000, NEVER).err(),
+        run(c, vec![frame[..n + e].to_vec()], 1, 1_000, NEVER).err(),
         Some(Error::Decode {
             stream: 0,
             error: DecodeError::Key
@@ -1107,8 +1141,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
         for groups in [100_000, 20] {
             let mut c = config(grouped_schema(), 2, groups, 64, 4);
             c.limit = limit;
-            let r = Reducer::new(c).unwrap();
-            let (out, _) = run(r, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
+            let (out, _) = run(c, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
             let (got, passed, frames) = read_output(&grouped_schema(), &out);
             let expect = ranked(Keys::Numeric, &expect, limit);
             assert_same(&got, &expect, &format!("{limit:?}, {groups} groups"));
@@ -1125,7 +1158,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let mut c = config(grouped_schema(), 1, 10, 0, 2);
     c.limit = limit(3, Some(5), Some(0));
-    let (out, _) = run(Reducer::new(c).unwrap(), vec![end], 1, 9, NEVER).unwrap();
+    let (out, _) = run(c, vec![end], 1, 9, NEVER).unwrap();
     assert_eq!(output_labels(&grouped_schema(), &out), vec![(5, 3, true)]);
 }
 
@@ -1175,8 +1208,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
             for (i, &limit) in limits.iter().enumerate() {
                 let mut c = config(keys.schema(), 3, groups, io, fan_in);
                 c.limit = limit;
-                let r = Reducer::new(c).unwrap();
-                let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
+                let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
                 let (got, passed, _) = read_output(&keys.schema(), &out);
                 let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
                 assert_same(&got, &ranked(keys, &all, limit), &case);
@@ -1209,14 +1241,7 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
     for groups in [100_000, 300] {
         let mut c = config(grouped_schema(), 1, groups, 64, 8);
         c.limit = limit;
-        let (out, _) = run(
-            Reducer::new(c).unwrap(),
-            vec![bytes.clone()],
-            2,
-            9_000,
-            NEVER,
-        )
-        .unwrap();
+        let (out, _) = run(c, vec![bytes.clone()], 2, 9_000, NEVER).unwrap();
         let (got, _, frames) = read_output(&grouped_schema(), &out);
         assert!(frames > 2, "{frames} frames");
         assert_same(
@@ -1267,14 +1292,7 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
     for groups in [100_000, 50] {
         let mut c = config(schema.clone(), 1, groups, 64, 8);
         c.limit = limit;
-        let (out, _) = run(
-            Reducer::new(c).unwrap(),
-            vec![bytes.clone()],
-            3,
-            9_000,
-            NEVER,
-        )
-        .unwrap();
+        let (out, _) = run(c, vec![bytes.clone()], 3, 9_000, NEVER).unwrap();
         let (got, ..) = read_output(&schema, &out);
         assert_same(
             &got,
@@ -1326,8 +1344,8 @@ fn many_frames_split_by_the_engine_are_decoded() {
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     for groups in [100_000, 500] {
-        let r = Reducer::new(config(grouped_schema(), 2, groups, 128, 4)).unwrap();
-        let (out, _) = run(r, bytes.clone(), 3, 50_000, NEVER).unwrap();
+        let c = config(grouped_schema(), 2, groups, 128, 4);
+        let (out, _) = run(c, bytes.clone(), 3, 50_000, NEVER).unwrap();
         let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_eq!((got, passed), (expect.clone(), expect_passed));
         assert!(frames > 1, "expected the output to need several frames");
@@ -1355,8 +1373,8 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
     for inputs in [0, 2] {
         // Streams of only an End frame, or producers that never opened theirs.
         for stream in [end.clone(), Vec::new()] {
-            let r = Reducer::new(config(schema.clone(), inputs, 1, 4, 2)).unwrap();
-            let (out, _) = run(r, vec![stream; inputs], 1, 9, NEVER).unwrap();
+            let c = config(schema.clone(), inputs, 1, 4, 2);
+            let (out, _) = run(c, vec![stream; inputs], 1, 9, NEVER).unwrap();
             assert_eq!(read_output(&schema, &out), (empty_row.clone(), 0, 1));
         }
     }
@@ -1376,7 +1394,7 @@ fn a_producer_that_never_opened_its_stream_contributes_nothing() {
     for groups in [100_000, 7] {
         let c = config(grouped_schema(), 4, groups, 16, 2);
         let inputs = vec![Vec::new(), first.clone(), Vec::new(), second.clone()];
-        let (out, _) = run(Reducer::new(c).unwrap(), inputs, 3, 500, NEVER).unwrap();
+        let (out, _) = run(c, inputs, 3, 500, NEVER).unwrap();
         let (got, passed, _) = read_output(&grouped_schema(), &out);
         assert_same(&got, &expect, &format!("groups {groups}"));
         assert_eq!(passed, expect_passed);
@@ -1390,7 +1408,7 @@ fn failures_are_terminal_and_explicit() {
     let attempt = |bytes: Vec<u8>, groups, max_runs, fail| {
         let mut c = config(grouped_schema(), 1, groups, 4, 2);
         c.max_runs = max_runs;
-        run(Reducer::new(c).unwrap(), vec![bytes], 5, 1_000, fail)
+        run(c, vec![bytes], 5, 1_000, fail)
     };
 
     // Truncated mid-frame.
@@ -1482,9 +1500,9 @@ fn an_overflowing_sum_fails_the_reducer() {
     let mut bytes = [&frame[..n], &frame[..n]].concat();
     let e = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
     bytes.extend_from_slice(&frame[..e]);
-    let r = Reducer::new(config(schema, 1, 1, 4, 2)).unwrap();
+    let c = config(schema, 1, 1, 4, 2);
     assert_eq!(
-        run(r, vec![bytes], 1, 100, NEVER).err(),
+        run(c, vec![bytes], 1, 100, NEVER).err(),
         Some(Error::Aggregate(AggError::Overflow))
     );
 }
@@ -1647,8 +1665,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
             for (i, &limit) in limits.iter().enumerate() {
                 let mut c = config(pairs.schema(), 3, groups, io, fan_in);
                 c.limit = limit;
-                let r = Reducer::new(c).unwrap();
-                let (out, stats) = run(r, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
+                let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
                 let (got, passed, _) = read_output(&pairs.schema(), &out);
                 let case = format!("{pairs:?}, {limit:?}, {groups} groups, fan_in {fan_in}");
                 let expect = match pairs.groups() {
@@ -1682,8 +1699,8 @@ fn a_count_distinct_over_no_rows_outputs_what_the_engine_does() {
             None => empty_row.clone(),
         };
         for inputs in [0, 2] {
-            let r = Reducer::new(config(pairs.schema(), inputs, 1, 4, 2)).unwrap();
-            let (out, _) = run(r, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
+            let c = config(pairs.schema(), inputs, 1, 4, 2);
+            let (out, _) = run(c, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
             assert_eq!(read_output(&pairs.schema(), &out), (expect.clone(), 0, 1));
         }
     }
@@ -1912,8 +1929,8 @@ fn small_sketches_fill_output_frames() {
     let (most, least) = (fit(shortest), fit(longest));
     assert!(held > 2 * most, "{held} groups, {most} a frame");
     for groups in [10_000, 500] {
-        let r = Reducer::new(config(shape.schema(), 1, groups, 64, 8)).unwrap();
-        let (out, stats) = run(r, vec![bytes.clone()], 3, 1 << 20, NEVER).unwrap();
+        let c = config(shape.schema(), 1, groups, 64, 8);
+        let (out, stats) = run(c, vec![bytes.clone()], 3, 1 << 20, NEVER).unwrap();
         let (got, passed, frames) = read_output(&shape.schema(), &out);
         assert_same(&got, &expect, &format!("{groups} groups"));
         assert_eq!(passed, expect_passed);
@@ -1962,8 +1979,7 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
             if least {
                 c.sketch_bytes = shape.schema().max_sketch_bytes();
             }
-            let r = Reducer::new(c).unwrap();
-            let (out, stats) = run(r, bytes.clone(), i as u64 + 1, chunk, NEVER).unwrap();
+            let (out, stats) = run_grown(c, bytes.clone(), i as u64 + 1, chunk);
             let case = format!(
                 "{shape:?}, {groups} groups, fan_in {fan_in}, chunk {chunk}, least arena {least}"
             );
@@ -2016,7 +2032,7 @@ fn assert_same(got: &Summary, expect: &Summary, case: &str) {
 }
 
 #[test]
-fn bytes_for_is_what_new_allocates() {
+fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
     let schemas = [Keys::Numeric.schema(), Keys::Strings.schema()];
     let pairs = [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings].map(Pairs::schema);
     let approx = [Approx::A2, Approx::A3, Approx::A4, Approx::Pairs].map(Approx::schema);
@@ -2035,12 +2051,132 @@ fn bytes_for_is_what_new_allocates() {
                 fetch,
                 rank: count.filter(|_| schema.grouped()),
             };
-            let expect = Reducer::bytes_for(&c).unwrap();
-            let before = live_bytes();
-            let r = Reducer::new(c).unwrap();
-            assert_eq!(live_bytes() - before, expect as isize);
-            drop(r);
+            let opened = |c: Config| {
+                let before = live_bytes();
+                let r = Reducer::new(c).unwrap();
+                let opened = live_bytes() - before;
+                drop(r);
+                opened
+            };
+            // Opened at full size, a reducer holds all of `bytes_for` but the spill and merge
+            // blocks; one that grows opens with less.
+            let blocks = (c.io_bytes * (c.fan_in + 1)) as isize;
+            let full = Config {
+                start_groups: groups,
+                ..c.clone()
+            };
+            let most = Reducer::bytes_for(&full).unwrap() as isize;
+            assert_eq!(opened(full), most - blocks);
+            let small = opened(c);
+            assert!(small < most - blocks || groups == 1, "{small} of {most}");
         }
+    }
+}
+
+#[test]
+fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
+    let mut rng = Rng(5);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
+    let c = config(grouped_schema(), 1, 50, 16, 4);
+    let full = Config {
+        start_groups: 50,
+        ..c.clone()
+    };
+    let (most, full_most) = (Reducer::bytes_for(&c), Reducer::bytes_for(&full));
+    let (most, full_most) = (most.unwrap() as isize, full_most.unwrap() as isize);
+    let (_, grown) = run(c, vec![bytes.clone()], 1, 1_000, NEVER).unwrap();
+    let (_, opened_full) = run(full, vec![bytes], 1, 1_000, NEVER).unwrap();
+    assert!(grown.writes > 0, "expected a spill: {grown:?}");
+    // Opened at full size, a reducer that spills holds all of `bytes_for`, which counts no
+    // growth. Grown to full size, it holds the same, and held an old buffer beside a new one
+    // on the way, within what its `bytes_for` adds for that.
+    assert_eq!((opened_full.peak, opened_full.held), (full_most, full_most));
+    assert_eq!(grown.held, full_most);
+    assert!(
+        full_most < grown.peak && grown.peak <= most,
+        "{grown:?}, {most}"
+    );
+}
+
+#[test]
+fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
+    // With a row of one word the index is the table's largest buffer. Held beside its new one
+    // it would pass `bytes_for`, which counts rows, keys and key offsets as old buffers.
+    let count = AggSpec {
+        kind: 0,
+        column: u32::MAX,
+        agg: Agg::Count,
+    };
+    let schema = Schema::new(1, 0, 0, vec![count]).unwrap();
+    let (mut stream, mut frame) = (Vec::new(), vec![0; 2 * MAX_FRAME]);
+    let mut key = vec![0; schema.max_key_bytes()];
+    for first in (0..400).step_by(100) {
+        let (mut key_offsets, mut keys) = (vec![0], Vec::new());
+        for v in first..first + 100 {
+            let n = schema::put_key(&schema, &[schema::Part::Int(v)], &mut key).unwrap();
+            keys.extend_from_slice(&key[..n]);
+            key_offsets.push(keys.len() as u32);
+        }
+        let batch = Batch {
+            key_offsets: &key_offsets,
+            keys: &keys,
+            rows: &[1; 100],
+            sketches: &[],
+        };
+        let n = frame::encode(&mut frame, &schema, frame::Label::NONE, 0, batch);
+        stream.extend_from_slice(&frame[..n]);
+    }
+    let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
+    stream.extend_from_slice(&frame[..n]);
+    // 129 groups grow last from 65, whose index of 256 slots outweighs its rows.
+    let c = config(schema, 1, 129, 16, 4);
+    let most = Reducer::bytes_for(&c).unwrap() as isize;
+    let (_, grown) = run_grown(c, vec![stream], 1, 1_000);
+    assert!(grown.writes > 0, "expected a spill: {grown:?}");
+    assert!(grown.peak <= most, "{grown:?}, {most}");
+}
+
+#[test]
+fn a_refused_growth_fails_the_reducer_out_of_memory() {
+    let mut rng = Rng(5);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
+    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16, 4)).unwrap();
+    let mut host = Host {
+        fed: vec![0],
+        ended: vec![false],
+        inputs: vec![bytes],
+        rng: Rng(1),
+        max_chunk: 1_000,
+    };
+    let mut event = Event::Poll;
+    let error = loop {
+        // The reducer may take nothing more than it opened with.
+        LIMIT.with(|limit| limit.set(live_bytes()));
+        let action = step(&mut r, event);
+        LIMIT.with(|limit| limit.set(isize::MAX));
+        match action {
+            Action::NeedInput => event = host.feed(&mut r).expect("input for the reducer"),
+            Action::Failed(error) => break error,
+            other => panic!("the table grows before anything else: {other:?}"),
+        }
+    };
+    assert_eq!(error, Error::OutOfMemory);
+    assert!(matches!(
+        step(&mut r, Event::Poll),
+        Action::Failed(Error::OutOfMemory)
+    ));
+}
+
+#[test]
+fn a_start_outside_one_to_groups_is_invalid() {
+    let c = config(grouped_schema(), 1, 10, 0, 2);
+    for start in [0, 11] {
+        let c = Config {
+            start_groups: start,
+            ..c.clone()
+        };
+        let invalid = Err(ConfigError::Invalid(Invalid::StartGroups));
+        assert_eq!(Reducer::bytes_for(&c).map(drop), invalid);
     }
 }
 

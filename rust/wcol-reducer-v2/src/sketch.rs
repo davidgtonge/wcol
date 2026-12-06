@@ -196,6 +196,13 @@ impl Arena {
         })
     }
 
+    /// Lengthen to `len` bytes, every slot where it was. `len` must fit a `u32`, as in
+    /// [`Arena::new`].
+    pub(crate) fn grow(&mut self, len: usize) -> Result<(), ConfigError> {
+        u32::try_from(len).map_err(|_| ConfigError::TooLarge)?;
+        crate::lengthen(&mut self.bytes, len, 0)
+    }
+
     /// Abandon every slot.
     pub fn clear(&mut self) {
         self.used = 0;

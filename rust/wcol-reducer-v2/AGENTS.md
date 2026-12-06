@@ -9,7 +9,7 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 - **Separate state from behaviour.** Prefer plain structs, enums and functions over stateful objects.
 - **Make state explicit.** Keep configuration (`Config`), authoritative state, derived state (`Dims`, the table index) and workspace (`Workspace`) apart. Avoid hidden mutable state.
 - **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `Sink`, `AfterSeal`) rather than combinations of flags and optional fields.
-- **Write allocation-free kernels.** Accept borrowed inputs and caller-provided output and scratch buffers. Allocate only at provisioning boundaries (`Reducer::new`), never inside `step` or a hot loop.
+- **Write allocation-free kernels.** Accept borrowed inputs and caller-provided output and scratch buffers. Allocate only at provisioning boundaries (`Reducer::new`, growing a full part of the table, the first spill), never in a kernel or a hot loop.
 - **Reuse memory.** Prefer bounded, contiguous buffers. Make capacity, valid lengths and data lifetimes explicit.
 - **Use Sans-I/O.** Keep computation independent of networking, storage, clocks and async runtimes. External effects are `Action`s; their results come back as `Event`s.
 - **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time; stale and duplicate completions are ignored.
@@ -22,8 +22,9 @@ These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
 
 ## Invariants the tests enforce
 
-- `step` never allocates, and `Reducer::new` allocates exactly `Reducer::bytes_for(&config)`, natively and in Wasm.
-- Allocation is fallible: an oversized config returns `ConfigError::TooLarge` before allocating, and allocator refusal returns `ConfigError::OutOfMemory`.
+- A reducer never holds more than `Reducer::bytes_for(&config)`: its table at the config's size, its spill and merge blocks, and the one old buffer a growing part holds beside its new one, bounded by arithmetic (each part grows from at most half its size; the index is freed before its new one is allocated). One opened at full size that spills holds exactly that. `Reducer::new` opens with less: a table of `start_groups`, and no spill or merge blocks. `step` allocates only to grow the part of the table that ran out, to about double and at most the config's size, and those blocks at the first spill.
+- A table that grows spills exactly where one opened at full size does: the same runs, spilled bytes and output.
+- Allocation is fallible: an oversized config returns `ConfigError::TooLarge` before allocating, and allocator refusal returns `ConfigError::OutOfMemory` from `new`, or fails the reducer with `Error::OutOfMemory` from `step`, after which nothing reads its table.
 - Output matches the engine's own partial merge (`merge_partial_snapshots`) under fragmentation, interleaving, tiny tables, spills, stale completions and I/O failures.
 - A spill run counts only once sealed; merged runs are discarded; no run outlives the job.
 - Every encoded frame fits the payload limit in the worst case (`frame::fits`). `frame::open` checks a whole frame once, and no frame it accepts makes decoding panic; the engine reads and writes frames through `wcol_engine_v2::reducer_v2::frames`.

@@ -186,7 +186,7 @@ impl Combiner {
         }
         match upsert(&mut self.table, self.config.schema.aggs(), batch) {
             Ok(Consumed::All) => Ok(batch.len()),
-            Ok(Consumed::Full(n)) => Ok(n),
+            Ok(Consumed::Full(n, _)) => Ok(n),
             Err(e) => Err(CombineError::Agg(e)),
         }
     }

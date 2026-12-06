@@ -15,13 +15,13 @@
 //! mismatches are rejected without reading the key. The index is derived state: [`clear`]
 //! empties it with the groups.
 //!
-//! Every buffer is allocated by [`GroupTable::new`]; [`upsert`] never allocates and reports
-//! [`Consumed::Full`] instead of growing.
+//! [`upsert`] never allocates: it reports [`Consumed::Full`], naming the [`Part`] that ran
+//! out, instead of growing. Its owner then [`grow`]s that part, or spills.
 
 use crate::agg::{merge_row, row_words, Agg, AggError};
 use crate::bytes::le_u64;
 use crate::sketch::Arena;
-use crate::{filled, ConfigError, Invalid};
+use crate::{filled, lengthen, ConfigError, Invalid};
 
 const EMPTY: u64 = u64::MAX;
 const TAG: u64 = !0xffff_ffff;
@@ -68,9 +68,20 @@ impl<'a> Batch<'a> {
 pub(crate) enum Consumed {
     All,
     /// The table is full: this many leading rows were applied, and the next one needs a new
-    /// group that does not fit, for want of a group or key bytes, or its sketches need more
-    /// arena than is left. Nothing from it or any later row was applied.
-    Full(usize),
+    /// group that does not fit, for want of the [`Part`], or its sketches need more arena than
+    /// is left. Nothing from it or any later row was applied.
+    Full(usize, Part),
+}
+
+/// What a full table ran out of. Each grows on its own ([`grow`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// Groups: their key offsets, rows and index.
+    Groups,
+    /// The key arena.
+    Keys,
+    /// The sketch arena.
+    Sketches,
 }
 
 impl GroupTable {
@@ -100,6 +111,15 @@ impl GroupTable {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Groups, key bytes or sketch bytes the table has room for in all.
+    pub(crate) fn capacity(&self, part: Part) -> usize {
+        match part {
+            Part::Groups => self.key_offsets.len() - 1,
+            Part::Keys => self.keys.len(),
+            Part::Sketches => self.sketches.capacity(),
+        }
     }
 
     pub fn key(&self, id: usize) -> &[u8] {
@@ -188,15 +208,18 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
         let start = t.key_offsets[t.len] as usize;
         let end = start + key.len();
         if found.is_err() {
-            if id + 1 == t.key_offsets.len() || end > t.keys.len() {
-                return Ok(Consumed::Full(i));
+            if id + 1 == t.key_offsets.len() {
+                return Ok(Consumed::Full(i, Part::Groups));
+            }
+            if end > t.keys.len() {
+                return Ok(Consumed::Full(i, Part::Keys));
             }
             // A new group's states are all empty: the row merges in whole, its sketches copied.
             t.rows[id * rw..][..rw].fill(0);
         }
         let dst = &mut t.rows[id * rw..][..rw];
         match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
-            Err(AggError::Full) => return Ok(Consumed::Full(i)),
+            Err(AggError::Full) => return Ok(Consumed::Full(i, Part::Sketches)),
             result => result?,
         }
         if let Err(slot) = found {
@@ -236,8 +259,53 @@ pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
         start = end;
     }
     t.len = kept;
+    reindex(t);
+}
+
+/// Grow `part` to hold `to` groups or bytes, at least what it holds, keeping every group,
+/// key and sketch where it is, one buffer at a time. Growing the groups rebuilds the index,
+/// whose size follows them. Refused, the table holds what it held: the key offsets, which
+/// give the group capacity, grow last, and longer rows or a larger index beside them are
+/// harmless.
+pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<(), ConfigError> {
+    match part {
+        Part::Groups => {
+            let slots = slot_count(to).ok_or(ConfigError::TooLarge)?;
+            let rows = to.checked_mul(t.row_words).ok_or(ConfigError::TooLarge)?;
+            lengthen(&mut t.rows, rows, 0)?;
+            lengthen(&mut t.key_offsets, to + 1, 0)?;
+            if slots > t.slots.len() {
+                // The old index is freed before the new one is allocated, so growing never
+                // holds two. A refusal leaves the table with no index: it must not be read
+                // again, which holds because `OutOfMemory` ends its reducer.
+                t.slots = Box::default();
+                t.slots = filled(slots, EMPTY)?;
+                reindex(t);
+            }
+            Ok(())
+        }
+        Part::Keys => lengthen(&mut t.keys, to, 0),
+        Part::Sketches => t.sketches.grow(to),
+    }
+}
+
+/// Bytes of the largest buffer of `part` at a capacity of `n` groups or bytes that growing it
+/// from there holds beside its new one. Not the index, which [`grow`] frees first.
+pub(crate) fn largest_buffer(part: Part, n: usize, row_words: usize) -> Result<usize, ConfigError> {
+    let largest = || match part {
+        Part::Groups => {
+            let offsets = n.checked_add(1)?.checked_mul(4)?;
+            Some(offsets.max(n.checked_mul(row_words)?.checked_mul(8)?))
+        }
+        Part::Keys | Part::Sketches => Some(n),
+    };
+    largest().ok_or(ConfigError::TooLarge)
+}
+
+/// Rebuild the index over the groups.
+fn reindex(t: &mut GroupTable) {
     t.slots.fill(EMPTY);
-    for id in 0..kept {
+    for id in 0..t.len {
         let hash = hash_key(t.key(id));
         if let Err(slot) = find(t, t.key(id), hash) {
             t.slots[slot] = (hash & TAG) | id as u64;
@@ -364,19 +432,21 @@ mod tests {
         }
     }
 
-    /// Fill `t` from `rows`, then check that it stopped at the first row whose new group does
-    /// not fit, holding exactly the prefix, and that retrying that row changes nothing.
-    fn fill_until_full(t: &mut GroupTable, rows: &Groups) -> usize {
-        let Ok(Consumed::Full(n)) = upsert(t, &AGGS, rows.all()) else {
+    /// Fill `t` from `rows`, then check that it stopped, out of `part`, at the first row whose
+    /// new group does not fit, holding exactly the prefix, and that retrying that row changes
+    /// nothing.
+    fn fill_until_full(t: &mut GroupTable, rows: &Groups, part: Part) -> usize {
+        let Ok(Consumed::Full(n, out_of)) = upsert(t, &AGGS, rows.all()) else {
             panic!("expected the table to fill")
         };
+        assert_eq!(out_of, part);
         let prefix = reference(rows.batch(0..n));
         assert_eq!(groups(t), prefix);
         assert!(!prefix.contains_key(rows.all().key(n)));
         let (len, used) = (t.len(), key_bytes_used(t));
         assert_eq!(
             upsert(t, &AGGS, rows.batch(n..rows.len())),
-            Ok(Consumed::Full(0))
+            Ok(Consumed::Full(0, part))
         );
         assert_eq!((groups(t), t.len(), key_bytes_used(t)), (prefix, len, used));
         n
@@ -386,7 +456,7 @@ mod tests {
     fn a_table_out_of_groups_stops_at_the_first_new_key() {
         let rows = input(5, 500, 100);
         let mut t = GroupTable::new(10, 10_000, 0, RW).unwrap();
-        fill_until_full(&mut t, &rows);
+        fill_until_full(&mut t, &rows, Part::Groups);
         assert_eq!(t.len(), 10);
     }
 
@@ -394,9 +464,59 @@ mod tests {
     fn a_table_out_of_arena_stops_at_the_first_key_that_does_not_fit() {
         let rows = input(7, 500, 100);
         let mut t = GroupTable::new(100, 60, 0, RW).unwrap();
-        let n = fill_until_full(&mut t, &rows);
+        let n = fill_until_full(&mut t, &rows, Part::Keys);
         assert!(t.len() < 100);
         assert!(key_bytes_used(&t) + rows.all().key(n).len() > 60);
+    }
+
+    #[test]
+    fn a_table_grown_whenever_it_fills_holds_what_one_large_enough_does() {
+        let rows = input(11, 3000, 700);
+        let mut t = GroupTable::new(1, 14, 0, RW).unwrap();
+        let mut from = 0;
+        while let Consumed::Full(n, part) = upsert(&mut t, &AGGS, rows.batch(from..3000)).unwrap() {
+            let before = groups(&t);
+            let to = 2 * t.capacity(part);
+            grow(&mut t, part, to).unwrap();
+            assert_eq!(groups(&t), before, "grown {part:?}");
+            from += n;
+        }
+        assert_eq!(groups(&t), reference(rows.all()));
+        assert!(t.capacity(Part::Groups) >= 700 && t.capacity(Part::Keys) >= key_bytes_used(&t));
+    }
+
+    #[test]
+    fn a_refused_growth_leaves_the_table_as_it_was() {
+        let rows = input(13, 500, 100);
+        let mut t = GroupTable::new(10, 1000, 16, RW).unwrap();
+        let n = fill_until_full(&mut t, &rows, Part::Groups);
+        let before = groups(&t);
+        // Rows of `isize::MAX` bytes and more, and a key arena of that, are always refused: the
+        // groups' growth is refused at its rows, before it frees the index.
+        let huge = isize::MAX as usize / 8;
+        assert_eq!(
+            grow(&mut t, Part::Groups, huge),
+            Err(ConfigError::OutOfMemory)
+        );
+        assert_eq!(
+            grow(&mut t, Part::Keys, isize::MAX as usize),
+            Err(ConfigError::OutOfMemory)
+        );
+        assert_eq!(
+            grow(&mut t, Part::Sketches, 1 << 32),
+            Err(ConfigError::TooLarge)
+        );
+        assert_eq!((t.capacity(Part::Groups), groups(&t)), (10, before));
+        assert_eq!(t.capacity(Part::Keys), 1000);
+        // It is still full at the same row, and grows.
+        let rest = rows.batch(n..rows.len());
+        assert_eq!(
+            upsert(&mut t, &AGGS, rest),
+            Ok(Consumed::Full(0, Part::Groups))
+        );
+        grow(&mut t, Part::Groups, 200).unwrap();
+        assert_eq!(upsert(&mut t, &AGGS, rest), Ok(Consumed::All));
+        assert_eq!(groups(&t), reference(rows.all()));
     }
 
     #[test]
@@ -453,8 +573,9 @@ mod tests {
         // A new group, and an existing one whose sketch must move, are both full, and change
         // nothing.
         let before = (t.len(), t.row(0).to_vec(), sketches(&t, 0));
-        assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::Full(0)));
-        assert_eq!(apply(&mut t, sketched(1, 3..20)), Ok(Consumed::Full(0)));
+        let full = Ok(Consumed::Full(0, Part::Sketches));
+        assert_eq!(apply(&mut t, sketched(3, 0..1)), full);
+        assert_eq!(apply(&mut t, sketched(1, 3..20)), full);
         assert_eq!((t.len(), t.row(0).to_vec(), sketches(&t, 0)), before);
         // One that grows in place still merges.
         assert_eq!(apply(&mut t, sketched(1, 0..4)), Ok(Consumed::All));
@@ -463,6 +584,15 @@ mod tests {
         clear(&mut t);
         assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::All));
         assert_eq!(apply(&mut t, sketched(4, 0..4)), Ok(Consumed::All));
+        // Full again, then grown, the arena takes both rows, its slots where they were.
+        assert_eq!(apply(&mut t, sketched(5, 0..1)), full);
+        assert_eq!(apply(&mut t, sketched(4, 4..20)), full);
+        let before = (t.len(), t.row(1).to_vec(), sketches(&t, 1));
+        grow(&mut t, Part::Sketches, 1000).unwrap();
+        assert_eq!((t.len(), t.row(1).to_vec(), sketches(&t, 1)), before);
+        assert_eq!(apply(&mut t, sketched(5, 0..1)), Ok(Consumed::All));
+        assert_eq!(apply(&mut t, sketched(4, 4..20)), Ok(Consumed::All));
+        assert_eq!(sketches(&t, 1), sketched(4, 0..20).2);
     }
 
     #[test]

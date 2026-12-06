@@ -17,7 +17,12 @@
 //!   inputs, which it moves to the front.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
-//! Every buffer is allocated by [`Reducer::new`]; [`step`] does not allocate.
+//! [`Reducer::bytes_for`] is the most a reducer holds. [`Reducer::new`] opens with less: a
+//! table of [`Config::start_groups`] groups, and no spill or merge blocks. [`step`] allocates
+//! only to grow the table's part that ran out, about doubling up to the config's size, and
+//! those blocks at the first spill; it spills only when the part is already at that size, so
+//! the spills are the ones a reducer that opened at full size makes. `bytes_for` counts the
+//! old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
 pub mod agg;
@@ -45,7 +50,7 @@ use sketch::Arena;
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable};
+use table::{upsert, Batch, Consumed, GroupTable, Part};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -53,13 +58,17 @@ pub struct Config {
     pub inputs: usize,
     /// Bytes buffered per input stream: at least [`MAX_FRAME`].
     pub stream_bytes: usize,
-    /// Resident groups; a spill starts when a new group does not fit.
+    /// Resident groups at most; a spill starts when a new group does not fit them.
     pub groups: usize,
-    /// Bytes of resident keys, at least [`Schema::max_key_bytes`]; a spill also starts when a
-    /// new group's key does not fit.
+    /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
+    /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
+    /// config's size, before the table spills.
+    pub start_groups: usize,
+    /// Bytes of resident keys at most, at least [`Schema::max_key_bytes`]; a spill also
+    /// starts when a new group's key does not fit them.
     pub key_bytes: usize,
-    /// Bytes of resident sketches, at least a longest sketch of each approx_count_distinct; a
-    /// spill also starts when a row's sketches need more.
+    /// Bytes of resident sketches at most, at least a longest sketch of each
+    /// approx_count_distinct; a spill also starts when a row's sketches need more.
     pub sketch_bytes: usize,
     /// Bytes per spill write and per merge read, at least one longest run record (a longest
     /// key and a row).
@@ -172,6 +181,8 @@ pub enum Error {
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
     Io(Op),
+    /// The allocator refused to grow a buffer within [`Reducer::bytes_for`].
+    OutOfMemory,
     /// A broken invariant: a bug in the reducer, never caused by input.
     Internal(&'static str),
 }
@@ -216,6 +227,8 @@ pub enum Invalid {
     SketchBytes,
     /// `groups` is outside `1..u32::MAX`.
     Groups,
+    /// `start_groups` is outside `1..=groups`.
+    StartGroups,
     /// The rank names something other than a COUNT of a grouped query.
     Rank,
     /// A combiner with no partitions to send to.
@@ -462,9 +475,9 @@ struct Workspace {
     /// Resident group ids: sorted by key while spilling and to output pairs, in table order to
     /// output groups.
     order: Box<[u32]>,
-    /// One spill write.
+    /// One spill write. Empty until the first spill.
     spill: Box<[u8]>,
-    /// One read block per merge input.
+    /// One read block per merge input. Empty until the first spill.
     merge: Box<[u8]>,
     /// The merge's current group.
     held: Group,
@@ -493,8 +506,10 @@ impl Config {
 }
 
 impl Reducer {
-    /// Bytes [`Reducer::new`] allocates for `config`, failing exactly as it would before it
-    /// allocates: a host can check a config against its memory budget without allocating.
+    /// The most bytes a reducer of `config` holds: its table grown to the config's size, its
+    /// spill and merge blocks, and the old buffer a part holds while it grows. Fails exactly as
+    /// [`Reducer::new`] would before it allocates: a host can check a config against its
+    /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         bytes(config, &dims(config)?)
     }
@@ -508,15 +523,16 @@ impl Reducer {
         for _ in 0..config.inputs {
             streams.push(StreamState::new(filled(config.stream_bytes, 0)?));
         }
-        let table = GroupTable::new(config.groups, config.key_bytes, config.sketch_bytes, rw)?;
+        let (groups, key_bytes, sketch_bytes) = opening(&config, s);
+        let table = GroupTable::new(groups, key_bytes, sketch_bytes, rw)?;
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
             rows: filled(dims.frame_rows * rw, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
-            order: filled(config.groups, 0)?,
-            spill: filled(config.io_bytes, 0)?,
-            merge: filled(config.fan_in * config.io_bytes, 0)?,
+            order: filled(groups, 0)?,
+            spill: Box::default(),
+            merge: Box::default(),
             held: Group::new(Some(dims.max_key), s)?,
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
@@ -545,8 +561,89 @@ impl Reducer {
     }
 }
 
-/// The bytes [`Reducer::new`] allocates for `config`, whose derived sizes are `d`: the total of
-/// every buffer, each counted where it is allocated.
+/// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
+/// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
+/// table takes any row. A part that would open past half its size opens at its size: it never
+/// grows from more than half ([`next_size`]).
+fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
+    let snap = |open: usize, most: usize| match open > most.div_ceil(2) {
+        true => most,
+        false => open,
+    };
+    let groups = snap(config.start_groups, config.groups);
+    let share = |bytes: usize, least: usize| {
+        let scaled = bytes.div_ceil(config.groups).saturating_mul(groups);
+        snap(scaled.clamp(least, bytes), bytes)
+    };
+    (
+        groups,
+        share(config.key_bytes, s.max_key_bytes()),
+        share(config.sketch_bytes, s.max_sketch_bytes()),
+    )
+}
+
+/// The config's size of `part`: groups, key bytes or sketch bytes.
+fn most(config: &Config, part: Part) -> usize {
+    match part {
+        Part::Groups => config.groups,
+        Part::Keys => config.key_bytes,
+        Part::Sketches => config.sketch_bytes,
+    }
+}
+
+/// The size a part of `have` grows to on its way to `most`: the smallest of `most`, its half,
+/// its quarter and so on, each rounded up, past `have`. About double, and the size it grows
+/// from is at most half of `most`, rounded up, so the old buffer a growth holds beside its new
+/// one is bounded ([`growth_bytes`]).
+fn next_size(have: usize, most: usize) -> usize {
+    let mut to = most;
+    while to.div_ceil(2) > have {
+        to = to.div_ceil(2);
+    }
+    to
+}
+
+/// Grow the table's `part` to its [`next_size`], with `ws.order`, which holds an id per group.
+/// False when it is at the config's size already, and only a spill makes room.
+fn grow(r: &mut Reducer, part: Part) -> Result<bool, Error> {
+    let (have, most) = (r.table.capacity(part), most(&r.config, part));
+    if have >= most {
+        return Ok(false);
+    }
+    let to = next_size(have, most);
+    let oom = |_| Error::OutOfMemory;
+    // `order` first: longer than the table needs is harmless, so a refusal at either leaves
+    // the reducer consistent.
+    if part == Part::Groups {
+        lengthen(&mut r.ws.order, to, 0).map_err(oom)?;
+    }
+    table::grow(&mut r.table, part, to).map_err(oom)?;
+    Ok(true)
+}
+
+/// The old buffer a growth holds beside its new one, at its largest. Buffers grow one at a
+/// time, each from at most half its part's size, rounded up ([`next_size`]), so this is the
+/// largest buffer of a part that grows, at that size; `ws.order` is smaller than the key
+/// offsets, and the index is freed before its new one is allocated. Nothing, when no part
+/// grows.
+fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
+    let (groups, keys, sketches) = opening(config, &config.schema);
+    [
+        (Part::Groups, groups),
+        (Part::Keys, keys),
+        (Part::Sketches, sketches),
+    ]
+    .into_iter()
+    .filter(|&(part, open)| open < most(config, part))
+    .try_fold(0, |largest, (part, _)| {
+        let from = most(config, part).div_ceil(2);
+        Ok(largest.max(table::largest_buffer(part, from, d.row_words)?))
+    })
+}
+
+/// The most bytes a reducer of `config`, whose derived sizes are `d`, holds: the total of every
+/// buffer at its largest, each counted where it is allocated, and the old buffer a growing
+/// part holds at most ([`growth_bytes`]).
 fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     let s = &config.schema;
     let parts = [
@@ -582,6 +679,7 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
             size_of::<run::Cursor>() + size_of::<spill::Entry>(),
         ),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
+        (1, growth_bytes(config, d)?),
     ];
     let total = parts
         .iter()
@@ -609,6 +707,10 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     }
     if config.max_runs < 2 {
         return Err(invalid(Invalid::MaxRuns));
+    }
+    // No `groups` is refused as `Groups`, by the table's own check.
+    if config.groups > 0 && !(1..=config.groups).contains(&config.start_groups) {
+        return Err(invalid(Invalid::StartGroups));
     }
     let (s, out) = (&config.schema, config.schema.output());
     let (row_words, max_key, fixed_key) = (s.row_words(), s.max_key_bytes(), s.key_fixed());
@@ -919,7 +1021,7 @@ fn decode_slice(r: &mut Reducer, f: PendingFrame) {
     });
 }
 
-/// Apply `f`'s decoded rows not yet applied, spilling when the table fills.
+/// Apply `f`'s decoded rows not yet applied, growing the table or spilling when it fills.
 fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let ((start, end), rw) = (f.decoded, r.dims.row_words);
     let (from, to) = (f.next - start, end - start);
@@ -930,25 +1032,25 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         rows: &r.ws.rows[from * rw..to * rw],
         sketches: f.header.sketches(payload),
     };
-    let applied = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
-        Ok(Consumed::All) => to - from,
+    let (applied, full) = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
+        Ok(Consumed::All) => (to - from, None),
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
         // table takes any row.
-        Ok(Consumed::Full(0)) if r.table.is_empty() => {
+        Ok(Consumed::Full(0, _)) if r.table.is_empty() => {
             return Err(Error::Internal("an empty table took no row"))
         }
-        Ok(Consumed::Full(n)) => n,
+        Ok(Consumed::Full(n, part)) => (n, Some(part)),
         Err(error) => return Err(Error::Aggregate(error)),
     };
     r.frame = Some(PendingFrame {
         next: f.next + applied,
         ..f
     });
-    // An empty table takes any row, so a spill lets the frame advance.
-    if f.next + applied < end {
-        spill::start_spill(r, Then::Receive);
+    match full {
+        // An empty table takes any row, so a spill lets the frame advance.
+        Some(part) if !grow(r, part)? => spill::start_spill(r, Then::Receive),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error> {
@@ -994,7 +1096,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     } else if r.table.is_empty() {
         spill::start_pass(r, Then::Finish);
     } else {
-        spill::start_spill(r, Then::Finish);
+        spill::start_spill(r, Then::Finish)?;
     }
     Ok(())
 }
@@ -1050,9 +1152,94 @@ pub(crate) fn vec_with<T>(capacity: usize) -> Result<Vec<T>, ConfigError> {
     Ok(v)
 }
 
+/// Lengthen `buf` to `len`, the new items `value`, keeping what it holds; unchanged if the
+/// allocator refuses. Growing a `Vec` in place lets the allocator extend the buffer rather than
+/// copy it.
+pub(crate) fn lengthen<T: Clone>(
+    buf: &mut Box<[T]>,
+    len: usize,
+    value: T,
+) -> Result<(), ConfigError> {
+    let mut v = std::mem::take(buf).into_vec();
+    let reserved = v.try_reserve_exact(len.saturating_sub(v.len()));
+    if reserved.is_ok() {
+        v.resize(len.max(v.len()), value);
+    }
+    *buf = v.into_boxed_slice();
+    reserved.map_err(|_| ConfigError::OutOfMemory)
+}
+
 /// `len` copies of `value`.
 pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Box<[T]>, ConfigError> {
     let mut v = vec_with(len)?;
     v.resize(len, value);
     Ok(v.into_boxed_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agg::Agg;
+    use crate::testutil::spec;
+
+    /// Walks each part's growth from its opening size to the config's: every step's old
+    /// buffer, beside the table at full size, fits in `bytes_for`.
+    #[test]
+    fn every_growth_fits_in_bytes_for_beside_the_full_table() {
+        let schema =
+            Schema::new(1, 0, 1, vec![spec(schema::APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+        let (key, sketch) = (schema.max_key_bytes(), schema.max_sketch_bytes());
+        let mut walked = 0;
+        for groups in [1usize, 2, 3, 7, 100, 1000, 4097] {
+            for start in [
+                1,
+                2,
+                groups / 3,
+                groups / 2,
+                groups.div_ceil(2),
+                groups / 2 + 1,
+                groups,
+            ] {
+                for arena in [1, 3, groups] {
+                    let config = Config {
+                        schema: schema.clone(),
+                        inputs: 1,
+                        stream_bytes: MAX_FRAME,
+                        groups,
+                        start_groups: start.clamp(1, groups),
+                        key_bytes: key * arena,
+                        sketch_bytes: sketch * arena,
+                        io_bytes: Config::min_io_bytes(&schema),
+                        fan_in: 2,
+                        max_runs: 2,
+                        limit: Limit::default(),
+                    };
+                    let full = Config {
+                        start_groups: groups,
+                        ..config.clone()
+                    };
+                    let (bytes, full) = (
+                        Reducer::bytes_for(&config).unwrap(),
+                        Reducer::bytes_for(&full).unwrap(),
+                    );
+                    let rw = dims(&config).unwrap().row_words;
+                    let (g, k, s) = opening(&config, &config.schema);
+                    for (part, open) in [(Part::Groups, g), (Part::Keys, k), (Part::Sketches, s)] {
+                        let (mut have, most) = (open, most(&config, part));
+                        while have < most {
+                            let old = table::largest_buffer(part, have, rw).unwrap();
+                            assert!(
+                                full + old <= bytes,
+                                "{part:?} from {have} of {most}, opened at {open}"
+                            );
+                            have = next_size(have, most);
+                            walked += 1;
+                        }
+                        assert_eq!(have, most);
+                    }
+                }
+            }
+        }
+        assert!(walked > 100);
+    }
 }

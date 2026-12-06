@@ -204,7 +204,12 @@ fn measure_shapes(scale: usize, only: &str) {
         let (heap, mem) = (host::live(), memory());
         let r = Reducer::new(owned).expect("memory for the reducer");
         let (new_heap, new_mem) = (host::live() - heap, memory() - mem);
-        assert_eq!(new_heap, expect, "{}: new allocates bytes_for", shape.name);
+        assert_eq!(
+            new_heap,
+            expect - spill_blocks(&config),
+            "{}: new opens at full size, all of bytes_for but the spill blocks",
+            shape.name
+        );
         drop(r);
 
         let base = host::live();
@@ -276,13 +281,23 @@ fn clickbench_schemas() {
         let schema = Schema::new(parts, 0, strings, specs).expect("a valid schema");
         let config = host::config(schema, INPUTS, groups);
         let expect = Reducer::bytes_for(&config).expect("a config that fits");
+        let blocks = spill_blocks(&config);
         let heap = host::live();
         let r = Reducer::new(config).expect("memory for the reducer");
         let new_heap = host::live() - heap;
-        assert_eq!(new_heap, expect, "{name}: new allocates bytes_for");
+        assert_eq!(
+            new_heap,
+            expect - blocks,
+            "{name}: new allocates bytes_for but the spill blocks"
+        );
         drop(r);
         println!("{name:<24} {:>8.1}M {:>8.1}M", mib(expect), mib(new_heap));
     }
+}
+
+/// The spill and merge blocks, which a reducer allocates at its first spill.
+fn spill_blocks(config: &wcol_reducer_v2::Config) -> usize {
+    config.io_bytes * (config.fan_in + 1)
 }
 
 /// Configs from well inside to far beyond memory: each must fail, if at all, with an error.

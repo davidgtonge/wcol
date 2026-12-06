@@ -476,6 +476,78 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     old host) waits for AC power: the machine was on battery in Low Power Mode.
   - **Workers:** untested there (deferred). `scan_task::check` assumes the Workers slot rule.
 
+## Where scan time goes, and the keyless fold (2026-12-06)
+
+- **The split.** `ScanTask::timings` (`scan_task/timings.rs`) counts nanoseconds in the
+  source (decode), the filter, build, the combiner's merge, and write. The counters are
+  native only (0 on wasm32). `rust/wcol/examples/scan_split.rs` runs each v2 scan of a
+  ClickBench query alone, its reads answered from memory, and prints the split. On the 2m
+  hits subset at 1 node (battery, so orientation only), in ms:
+
+  | query | total | source | build | merge | what |
+  |---|---|---|---|---|---|
+  | Q29 | 1,815 → 10.9 | 4.6 | 1,143 → 4.5 | 666 → 0.7 | 90 offset SUMs, keyless |
+  | Q2 | 83 → 15 | 6–7 | 44 → 7.4 | 32 → 0.1 | keyless |
+  | Q3 | 50 → 12 | 7.5 | 22 → 3.5 | 20 → 0 | keyless |
+  | Q9 | 156 | 20 | 78 | 48 | grouped, COUNT(DISTINCT) |
+  | Q16 | 109 | 30 | 41 | 27 | grouped |
+  | Q33 | 310 | 168 | 46 | 58 | grouped by URL |
+  | A2–A4 | 151–269 | 13–19 | 33–70 | 103–199 | grouped approx distinct |
+  | S1, S9, Q20 | 232–385 | 170–354 | ≤ 30 | ≤ 24 | decode-bound |
+
+- **The keyless fold (`scan_task/combine/fold.rs`).** With no GROUP BY and no
+  COUNT(DISTINCT), every kept row is in the one group. So a build folds the batch's kept
+  rows into one partial instead of one per row, and the combiner merges one partial per
+  batch.
+  - Each distinct input is folded once, in a loop over its column. A fold is a present
+    count, or for integers a count, sum, least and greatest; a float's fold is the same of
+    each value plus its offset. Each aggregate's state is derived from its input's fold.
+  - Integer offsets are derived exactly: `SUM(c + k)` is `Σc + k·n` and `MIN(c + k)` is
+    `MIN(c) + k`. So Q29 reads its column once.
+  - A float's offset is added per value, as a row's partial adds it. Its sum is added in row
+    order, starting from the first value as the combiner does, and its least and greatest go
+    by `float_key`. That matches the per-row rounding within a build only: across builds a
+    build's sum joins the group's as one value, another valid order (ClickBench has no float
+    SUM).
+  - An empty state's words stay zero. Approx distinct keeps a partial per row (`Fold::of` is
+    `None`): a sketch folds no cheaper than the combiner merges it.
+  - `key_to_f64` is now in `for_v2::query`. The fold is boxed in `CombineOutput`, which
+    keeps the task's `Output` variants within clippy's size rule. A fold's build scratch is
+    one row.
+- **Equality.** `clickbench_aggregates_on_the_v2_host_are_the_engine_hosts` now runs at 1, 2
+  and 4 nodes. `same_answer` compares integers exactly and floats within 1e-9.
+  - DuckDB (the review session's check): all 33 queries match at 1, 2 and 4 scans, on the
+    500k and 2m subsets.
+  - All 46 queries equal the engine host at every node count. A one-off run with zero float
+    tolerance also passed: every number was bit-exact, AVG included.
+  - The NULL fixture test gains a keyless query with COUNT(c), SUM with three offsets,
+    MIN/MAX with offsets and AVG with an offset.
+  - Unit tests check that a fold's partial is, word for word, the per-row partials merged
+    by `agg::merge_row`, over whole, filtered, partial and all-NULL ranges. They also check
+    that a filter keeping no rows adds nothing, and that only a keyless combine without
+    sketches folds.
+- **Breaks:** 8, all caught by the unit tests:
+  - a SUM offset not multiplied by n (also caught end to end: Q29 at 1, 2 and 4 nodes, and
+    the fixture);
+  - a MIN offset dropped;
+  - COUNT(*) ignoring the filter;
+  - float offsets sharing one fold;
+  - a keyed combine folding;
+  - resuming from the batch start;
+  - NULLs folded;
+  - empty states written.
+- **Proposed for grouped queries (not done; to approve):**
+  1. **A columnar build.** Today a build reads each row's value through a `match` on the
+     column's shape, makes a `State` and writes it, aggregate by aggregate. Writing each
+     aggregate's states for the whole build in one loop over its column would take the
+     shape `match` out of the row loop. Build is 40–60% of Q9, Q16, D1, D4 and D5.
+  2. **Sketch inserts (reducer crate; ask the reducer session).** A2–A4 spend 70–75% in
+     merge, merging a one-value sketch per row into sparse sketches. An insert of one
+     `(register, rank)`, and for keyless A1 an encode-from-registers so a sketch can fold,
+     belong in `wcol-reducer-v2::sketch`.
+  3. **Decode-bound queries** (S1, S2, S8–S11, Q20, Q33) are the scanner's, not the
+     combine's: string columns dominate.
+
 ## Deferred while the native host comes first (2026-12-06)
 
 The user is focusing on the native host, not Wasm or Workers, until the first v2 benchmark

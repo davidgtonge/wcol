@@ -56,7 +56,7 @@ pub mod query {
     pub use crate::ops::query::batch::{
         clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter, BatchQuery,
     };
-    pub use crate::ops::query::float_key::float_key;
+    pub use crate::ops::query::float_key::{float_key, key_to_f64};
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;
     pub use crate::ops::query::{

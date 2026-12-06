@@ -488,3 +488,122 @@ fn a_full_combiner_flushes_mid_batch_and_takes_the_rest() {
         assert!(partition_of.values().any(|&p| p == 0) && partition_of.values().any(|&p| p == 1));
     }
 }
+
+/// With no key, a build folds its kept rows into one partial: the one their partials merge
+/// to, word for word, offsets, NULLs and all. Each range is folded as one build.
+#[test]
+fn a_keyless_build_folds_its_rows_into_the_partial_they_merge_to() {
+    use AggKind::{Avg, Count, CountStar, Max, Min, Sum};
+    let catalog = catalog();
+    let job = combine(
+        vec![],
+        vec![
+            agg(CountStar, None, 0),
+            agg(Count, Some(2), 0),
+            agg(Sum, Some(0), 0),
+            agg(Sum, Some(0), 3),
+            agg(Sum, Some(0), -7),
+            agg(Min, Some(0), -2),
+            agg(Max, Some(0), 5),
+            agg(Avg, Some(0), 0),
+            agg(Sum, Some(1), 1),
+            agg(Min, Some(1), 0),
+            agg(Max, Some(1), 2),
+            agg(Avg, Some(1), -1),
+        ],
+        4 << 20,
+    );
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let schema = config.schema.clone();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let mut fold = Fold::of(schema.aggs(), &inputs).expect("a keyless combine folds");
+    let rows = Rows::new(2000);
+    let columns = rows.columns();
+    let batch = WcolBatch {
+        row_count: 2000,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut places = Places::default();
+    place(&mut places, &inputs, &batch).unwrap();
+    let columns = Columns {
+        batch: batch.columns,
+        places: &places,
+    };
+    let filtered = every_third_dropped(2000);
+    let none = SelectionMask::with_rows(2000);
+    let rw = schema.row_words();
+    for (selection, range) in [
+        (None, 0..2000),
+        (Some(&filtered), 0..2000),
+        (Some(&filtered), 5..1234),
+        // Row 9 is NULL in every column: COUNT(*) alone counts it.
+        (None, 9..10),
+    ] {
+        let mut rows_built = Built::new(&schema, &config, 2000);
+        let next = build(
+            &mut rows_built,
+            &schema,
+            &inputs,
+            columns,
+            selection,
+            range.clone(),
+        );
+        assert_eq!(next, Ok(range.end));
+        let mut merged = vec![0; rw];
+        let mut arena = sketch::Arena::new(0).unwrap();
+        for words in rows_built.words[..rows_built.rows * rw].chunks(rw) {
+            agg::merge_row(schema.aggs(), &mut merged, &mut arena, words, &[]).unwrap();
+        }
+        let mut folded = Built::new(&schema, &config, 1);
+        let next = fold::build(
+            &mut fold,
+            &mut folded,
+            &schema,
+            columns,
+            selection,
+            range.clone(),
+        );
+        assert_eq!(next, Ok(range.end));
+        assert_eq!((folded.rows, folded.from[0]), (1, range.start as u32));
+        assert_eq!(
+            folded.batch().key(0),
+            rows_built.batch().key(0),
+            "{range:?}"
+        );
+        assert_eq!(folded.words[..rw], merged[..], "{range:?}");
+    }
+    // A build that keeps no row adds nothing.
+    let mut folded = Built::new(&schema, &config, 1);
+    let next = fold::build(
+        &mut fold,
+        &mut folded,
+        &schema,
+        columns,
+        Some(&none),
+        0..2000,
+    );
+    assert_eq!((next, folded.rows), (Ok(2000), 0));
+}
+
+/// A key, or a sketch, keeps a partial a row.
+#[test]
+fn only_a_keyless_combine_without_sketches_folds() {
+    let catalog = catalog();
+    let folds = |group_by, aggregates| {
+        let job = combine(group_by, aggregates, 4 << 20);
+        let schema = config(&job, &catalog, SLOT).unwrap().schema;
+        Fold::of(schema.aggs(), &Inputs::of(&job, &catalog).unwrap()).is_some()
+    };
+    let sum = agg(AggKind::Sum, Some(0), 0);
+    assert!(folds(vec![], vec![sum.clone()]));
+    assert!(!folds(vec![2], vec![sum.clone()]));
+    assert!(!folds(
+        vec![],
+        vec![agg(AggKind::CountDistinct, Some(0), 0)]
+    ));
+    assert!(!folds(
+        vec![],
+        vec![sum, agg(AggKind::ApproxDistinct, Some(1), 0)]
+    ));
+}

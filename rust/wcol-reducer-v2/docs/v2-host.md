@@ -418,12 +418,15 @@ Tests:
 
 ## Stage 2 detail: the combiner
 
-- **`combine.rs`** (new, v2 crate): `Combiner::new(CombinerConfig)` allocates everything; `add`
-  and the flush never allocate. The config holds the schema, the table's groups, key bytes and
-  sketch bytes, the partition count, and `Route`.
-  - `add(batch)` upserts one-row partials and returns how many it took. Fewer than all means
-    the table is full: the caller flushes, then adds the rest. `pass(rows)` counts rows that
-    passed the filter; the first frame of each flush carries them.
+- **`combine.rs`** (new, v2 crate): `Combiner::new(CombinerConfig)` allocates everything;
+  taking rows and the flush never allocate. The config holds the schema, the table's groups,
+  key bytes and sketch bytes, the partition count, and `Route`.
+  - `group_ids(key_offsets, keys, ids)` gives a batch's keys their groups, inserting new ones
+    empty, and `update(ids, inputs)` folds each aggregate's raw column values into them
+    (`agg::update`: a run of one group's rows folds in registers, and aggregates of one column
+    fold it once). Each returns how many leading rows it took. Fewer than all means the table,
+    or its sketch arena, is full: the caller flushes, then gives the rest. `pass(rows)` counts
+    rows that passed the filter; the first frame of each flush carries them.
   - `flush()` puts each group's partition in a counting sort, then `next_frame()` writes one
     frame at a time: `(partition, bytes)`, partitions in order. After the last frame the table
     is empty again.

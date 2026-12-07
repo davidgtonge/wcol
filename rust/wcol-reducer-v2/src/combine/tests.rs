@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use super::*;
 use crate::agg::{self, Agg, Input, State};
@@ -6,6 +7,7 @@ use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
+use crate::table::{upsert, Consumed};
 use crate::testutil::{spec, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
@@ -122,7 +124,47 @@ fn drain(c: &mut Combiner, sent: &mut Sent) {
     assert_eq!(c.next_frame(), Ok(None));
 }
 
-/// Feed `input` in slices of `slice` rows, flushing whenever the table fills, and at the end.
+/// Give `rows` of `input`, one-row partials, to `c` as the scan does: their keys' ids, then
+/// their raw values, each its SUM's (0 without one), which `rows_of` took. Returns how many
+/// leading rows were applied: fewer than all when the table or its sketch arena is full.
+fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, CombineError> {
+    let s = c.config.schema.clone();
+    let sum = agg::spans(s.aggs()).find(|(g, _)| *g == Agg::SumInt);
+    let values: Vec<i64> = rows
+        .clone()
+        .map(|i| match &sum {
+            Some((_, span)) => match agg::read(Agg::SumInt, &input.row(i)[span.clone()]) {
+                State::Int { value, .. } => value as i64,
+                state => panic!("{state:?}"),
+            },
+            None => 0,
+        })
+        .collect();
+    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
+    let present = vec![1; values.len()];
+    let batch = input.batch(rows.clone());
+    let mut ids = vec![0; rows.len()];
+    let n = c.group_ids(batch.key_offsets, batch.keys, &mut ids)?;
+    let inputs: Vec<(Input, i8)> = s
+        .aggs()
+        .iter()
+        .map(|agg| match agg {
+            Agg::Count => (Input::Rows, 0),
+            Agg::MinFloat => {
+                let (values, present) = (&quarters[..n], &present[..n]);
+                (Input::Float { values, present }, 0)
+            }
+            _ => {
+                let (values, present) = (&values[..n], &present[..n]);
+                (Input::Int { values, present }, 0)
+            }
+        })
+        .collect();
+    c.update(&ids[..n], &inputs)
+}
+
+/// Feed `input` in slices of `slice` rows, flushing whenever the table or its sketch arena
+/// fills, and at the end.
 fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
     let mut sent = Vec::new();
     let mut at = 0;
@@ -130,8 +172,7 @@ fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
         let end = (at + slice).min(input.len());
         c.pass((end - at) as u64);
         while at < end {
-            let took = c.add(input.batch(at..end)).unwrap();
-            at += took;
+            at += add(c, input, at..end).unwrap();
             if at < end {
                 drain(c, &mut sent);
             }
@@ -165,12 +206,20 @@ fn frames_merge_to_the_rows_whatever_the_flushes() {
     let s = schema();
     let input = rows(1, 3000, 400);
     let expect = merged(&s, [input.all()]);
-    for (groups, slice) in [(4096, 3000), (50, 7), (1, 1), (17, 1000)] {
-        let mut c = Combiner::new(config(groups, 5)).unwrap();
+    // Ids run out part-way through slices (few groups), and so does the sketch arena (a small
+    // one): either way the scan flushes and carries on, and the groups sent are the same.
+    for (groups, sketch_bytes, slice) in
+        [(4096, 1 << 20, 3000), (50, 0, 7), (1, 0, 1), (17, 0, 1000)]
+    {
+        let mut config = config(groups, 5);
+        config.sketch_bytes += sketch_bytes;
+        let mut c = Combiner::new(config).unwrap();
         let sent = combine(&mut c, &input, slice);
         let frames = decoded(&s, &sent);
         let got = merged(&s, frames.iter().map(|(_, g, _)| g.all()));
         assert_eq!(got, expect, "{groups} groups, slices of {slice}");
+        let passed: u64 = frames.iter().map(|(_, _, passed)| passed).sum();
+        assert_eq!(passed, 3000);
         // Every group goes to one partition, whichever flush sent it.
         let mut owner = BTreeMap::new();
         for (p, g, _) in &frames {
@@ -303,21 +352,21 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
 fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     let input = rows(5, 10, 10);
     let mut c = Combiner::new(config(16, 2)).unwrap();
-    assert_eq!(c.add(input.all()), Ok(10));
+    assert_eq!(add(&mut c, &input, 0..10), Ok(10));
     c.flush();
-    assert_eq!(c.add(input.all()), Err(CombineError::Flushing));
+    assert_eq!(add(&mut c, &input, 0..10), Err(CombineError::Flushing));
     while c.next_partition().is_some() {
         c.next_frame().unwrap();
     }
     // Rows go in straight after the last frame.
-    assert_eq!(c.add(input.all()), Ok(10));
+    assert_eq!(add(&mut c, &input, 0..10), Ok(10));
     // An empty table flushes nothing, and drops its passed rows.
     let mut empty = Combiner::new(config(16, 2)).unwrap();
     empty.pass(3);
     empty.flush();
     assert_eq!(empty.next_partition(), None);
     assert_eq!(empty.next_frame(), Ok(None));
-    assert_eq!(empty.add(input.all()), Ok(10));
+    assert_eq!(add(&mut empty, &input, 0..10), Ok(10));
     empty.flush();
     let (_, frame) = empty.next_frame().unwrap().unwrap();
     assert_eq!(
@@ -442,7 +491,10 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
         ..config(4, 1)
     })
     .unwrap();
-    assert_eq!(c.add(one_group.all()), Ok(one_group.len()));
+    assert_eq!(
+        add(&mut c, &one_group, 0..one_group.len()),
+        Ok(one_group.len())
+    );
     let mut sent = Vec::new();
     c.flush();
     while let Some((p, frame)) = c.next_frame().unwrap() {
@@ -472,70 +524,11 @@ fn a_key_longer_than_the_cap_holds_is_refused_and_nothing_of_its_batch_applied()
     .unwrap();
     let short = rows_of([(1, &b"alpha"[..], 3)]);
     let long = rows_of([(2, &b"alpha"[..], 3), (3, &b"eleven char"[..], 4)]);
-    assert_eq!(c.add(long.all()), Err(CombineError::KeyTooLong));
+    assert_eq!(add(&mut c, &long, 0..2), Err(CombineError::KeyTooLong));
     assert!(c.is_empty());
-    assert_eq!(c.add(short.all()), Ok(1));
+    assert_eq!(add(&mut c, &short, 0..1), Ok(1));
     let at_limit = rows_of([(4, &b"ten chars!"[..], 5)]);
-    assert_eq!(c.add(at_limit.all()), Ok(1));
-}
-
-/// Feed the keys of `input` and their raw values, `v` for each row as `rows_of` takes it, in
-/// slices of `slice` rows: ids, then updates, flushing whenever either finds the table full.
-fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -> Sent {
-    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
-    let present = vec![1; values.len()];
-    let (mut sent, mut ids) = (Vec::new(), vec![0; slice]);
-    let mut at = 0;
-    while at < input.len() {
-        let end = (at + slice).min(input.len());
-        c.pass((end - at) as u64);
-        while at < end {
-            let keys = input.batch(at..end);
-            let n = c.group_ids(keys.key_offsets, keys.keys, &mut ids).unwrap();
-            let ints = Input::Int {
-                values: &values[at..at + n],
-                present: &present[at..at + n],
-            };
-            let floats = Input::Float {
-                values: &quarters[at..at + n],
-                present: &present[at..at + n],
-            };
-            let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];
-            at += c.update(&ids[..n], &inputs).unwrap();
-            if at < end {
-                drain(c, &mut sent);
-            }
-        }
-    }
-    drain(c, &mut sent);
-    sent
-}
-
-#[test]
-fn updating_with_raw_values_sends_what_adding_their_partials_does() {
-    // Ids run out part-way through slices (few groups), and so does the sketch arena (a small
-    // one): either way the scan flushes and carries on, and the groups sent are the same.
-    let s = schema();
-    let mut rng = Rng::new(5);
-    let picked: Vec<(i64, i64)> = (0..3000)
-        .map(|_| (rng.below(400) as i64, rng.below(1000) as i64 - 500))
-        .collect();
-    let input = rows_of(picked.iter().map(|&(k, v)| (k, WORDS[k as usize % 3], v)));
-    let values: Vec<i64> = picked.iter().map(|&(_, v)| v).collect();
-    let expect = merged(&s, [input.all()]);
-    for (groups, sketch_bytes, slice) in
-        [(4096, 1 << 20, 3000), (50, 0, 7), (1, 0, 1), (17, 0, 1000)]
-    {
-        let mut config = config(groups, 5);
-        config.sketch_bytes += sketch_bytes;
-        let mut c = Combiner::new(config).unwrap();
-        let sent = combine_raw(&mut c, &input, &values, slice);
-        let frames = decoded(&s, &sent);
-        let got = merged(&s, frames.iter().map(|(_, g, _)| g.all()));
-        assert_eq!(got, expect, "{groups} groups, slices of {slice}");
-        let passed: u64 = frames.iter().map(|(_, _, passed)| passed).sum();
-        assert_eq!(passed, 3000);
-    }
+    assert_eq!(add(&mut c, &at_limit, 0..1), Ok(1));
 }
 
 #[test]

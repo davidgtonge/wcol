@@ -321,141 +321,340 @@ pub enum Input<'a> {
 /// The group of a row that updates nothing: one the scan's filter dropped.
 pub const NO_GROUP: u32 = u32::MAX;
 
-/// Each row `i` that updates a group, and its group: not [`NO_GROUP`], and present (`None`:
-/// every row is).
-fn updates<'a>(
-    groups: &'a [u32],
-    present: Option<&'a [u8]>,
-) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let rows = groups.iter().enumerate();
-    rows.filter(move |&(i, &g)| g != NO_GROUP && present.is_none_or(|p| p[i] != 0))
-        .map(|(i, &g)| (i, g as usize))
+/// `Mismatch` unless there is an input for each aggregate and each reads its input: COUNT any,
+/// an integer aggregate integers, a float one floats, and a sketch either.
+pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError> {
+    use Input::*;
+    let reads = |agg: Agg, input: Input| match agg {
+        Agg::Count => true,
+        Agg::SumInt | Agg::MinInt | Agg::MaxInt => matches!(input, Int { .. } | IntDict { .. }),
+        Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => {
+            matches!(input, Float { .. } | FloatDict { .. })
+        }
+        Agg::Sketch => !matches!(input, Rows | Present(_)),
+    };
+    let reads_all = aggs
+        .iter()
+        .zip(inputs)
+        .all(|(&agg, &(input, _))| reads(agg, input));
+    match aggs.len() == inputs.len() && reads_all {
+        true => Ok(()),
+        false => Err(AggError::Mismatch),
+    }
 }
 
-/// Update `agg`'s state in group `groups[i]`'s row with row `i`'s value of `input` plus
-/// `offset`, as merging the row's one-value partial would: a state's first value sets it, the
-/// rest combine. The state's words are at `span` in each row of `row_words` in `rows`. Any
-/// aggregate but [`Agg::Sketch`] ([`update_sketches`]).
-///
-/// `Overflow`, before changing the failing row's state, when a count would pass [`MAX_COUNT`]
-/// or an integer sum not fit; the rows before it were applied, so it is terminal. `Mismatch`
-/// for an input the aggregate does not read.
-pub fn update(
-    agg: Agg,
-    span: Range<usize>,
-    rows: &mut [u64],
-    row_words: usize,
-    groups: &[u32],
-    input: Input,
-    offset: i8,
-) -> Result<(), AggError> {
-    use Input::*;
-    let at = |g: usize| g * row_words + span.start..g * row_words + span.end;
-    let (int, float) = (
-        matches!(agg, Agg::SumInt | Agg::MinInt | Agg::MaxInt),
-        matches!(agg, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat),
-    );
-    match input {
-        Rows if agg == Agg::Count => count(rows, groups, None, at),
-        Present(present)
-        | Int { present, .. }
-        | Float { present, .. }
-        | IntDict { present, .. }
-        | FloatDict { present, .. }
-            if agg == Agg::Count =>
-        {
-            count(rows, groups, Some(present), at)
+/// The runs of `groups`: each a group and its rows, from one of the group's rows up to the next
+/// row of another. A run's other rows are [`NO_GROUP`]'s, so it folds in registers and writes
+/// its group's state once; a keyless batch is one run.
+fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+    let mut start = 0;
+    core::iter::from_fn(move || {
+        let first = start + groups[start..].iter().position(|&g| g != NO_GROUP)?;
+        let g = groups[first];
+        let next = groups[first + 1..]
+            .iter()
+            .position(|&h| h != g && h != NO_GROUP);
+        start = next.map_or(groups.len(), |p| first + 1 + p);
+        Some((g as usize, first..start))
+    })
+}
+
+/// A run's present values of one input, which its COUNTs and integer SUMs, MINs and MAXes share,
+/// each adding its offset ([`apply_ints`]). Only what they [`Need`] is folded; the rest is left
+/// at its start.
+#[derive(Clone, Copy)]
+struct Ints {
+    count: u64,
+    sum: i128,
+    min: i64,
+    max: i64,
+}
+
+/// What the aggregates sharing an input need of a run besides its count.
+#[derive(Clone, Copy, Default)]
+struct Need {
+    sum: bool,
+    min_max: bool,
+}
+
+impl Need {
+    fn of(agg: Agg) -> Self {
+        Self {
+            sum: agg == Agg::SumInt,
+            min_max: matches!(agg, Agg::MinInt | Agg::MaxInt),
         }
-        Int { values, present } if int => {
-            ints(agg, rows, groups, present, at, offset, |i| values[i])
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            sum: self.sum | other.sum,
+            min_max: self.min_max | other.min_max,
+        }
+    }
+}
+
+/// The [`Ints`] of `input` over a run's `rows`: a column with no integer values counts alone.
+fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
+    use Input::*;
+    let groups = &groups[rows.clone()];
+    match input {
+        Rows => fold_ints::<false, false>(groups, None, |_| 0),
+        Present(present) | Float { present, .. } | FloatDict { present, .. } => {
+            fold_ints::<false, false>(groups, Some(&present[rows]), |_| 0)
+        }
+        Int { values, present } => {
+            let values = &values[rows.clone()];
+            fold_needed(need, groups, &present[rows], |i| values[i])
         }
         IntDict {
             ids,
             entries,
             present,
-        } if int => ints(agg, rows, groups, present, at, offset, |i| {
-            entries[ids[i] as usize]
-        }),
-        Float { values, present } if float => {
-            floats(agg, rows, groups, present, at, offset, |i| values[i])
+        } => {
+            let ids = &ids[rows.clone()];
+            fold_needed(need, groups, &present[rows], |i| entries[ids[i] as usize])
         }
-        FloatDict {
-            ids,
-            entries,
-            present,
-        } if float => floats(agg, rows, groups, present, at, offset, |i| {
-            entries[ids[i] as usize]
-        }),
-        _ => Err(AggError::Mismatch),
     }
 }
 
-/// Count each row of `groups` whose value is present, in the count at `at(group)` of `rows`.
-fn count(
-    rows: &mut [u64],
+fn fold_needed(need: Need, groups: &[u32], present: &[u8], value: impl Fn(usize) -> i64) -> Ints {
+    let present = Some(present);
+    match (need.sum, need.min_max) {
+        (false, false) => fold_ints::<false, false>(groups, present, value),
+        (true, false) => fold_ints::<true, false>(groups, present, value),
+        (false, true) => fold_ints::<false, true>(groups, present, value),
+        (true, true) => fold_ints::<true, true>(groups, present, value),
+    }
+}
+
+/// The [`Ints`] of a run, `groups` and `present` its rows' and `value(i)` its row `i`'s: the
+/// count always, the sum if `SUM`, the least and greatest if `MIN_MAX`.
+fn fold_ints<const SUM: bool, const MIN_MAX: bool>(
     groups: &[u32],
     present: Option<&[u8]>,
-    at: impl Fn(usize) -> Range<usize>,
-) -> Result<(), AggError> {
-    for (_, g) in updates(groups, present) {
-        let c = &mut rows[at(g).start];
-        if *c == MAX_COUNT {
-            return Err(AggError::Overflow);
-        }
-        *c += 1;
-    }
-    Ok(())
-}
-
-/// [`update`] of an integer SUM, MIN or MAX, row `i`'s value `value(i)`.
-fn ints(
-    agg: Agg,
-    rows: &mut [u64],
-    groups: &[u32],
-    present: &[u8],
-    at: impl Fn(usize) -> Range<usize>,
-    offset: i8,
     value: impl Fn(usize) -> i64,
+) -> Ints {
+    let mut f = Ints {
+        count: 0,
+        sum: 0,
+        min: i64::MAX,
+        max: i64::MIN,
+    };
+    // A batch has fewer than 2^64 rows, so its sum of `i64`s fits `i128`.
+    for (i, &g) in groups.iter().enumerate() {
+        let keep = (g != NO_GROUP) & present.is_none_or(|p| p[i] != 0);
+        f.count += u64::from(keep);
+        if SUM || MIN_MAX {
+            // A NULL's value is not read: a dictionary's id for it need not be an entry's.
+            let v = if keep { value(i) } else { 0 };
+            if SUM {
+                f.sum += i128::from(v);
+            }
+            if MIN_MAX {
+                f.min = if keep { f.min.min(v) } else { f.min };
+                f.max = if keep { f.max.max(v) } else { f.max };
+            }
+        }
+    }
+    f
+}
+
+/// Group state `w` of `agg`, a COUNT or integer SUM, MIN or MAX, with a run's `f`, each value
+/// plus `offset`: what merging the run's one-value partials would leave, exactly. `Overflow`,
+/// `w` unchanged, when its count would pass [`MAX_COUNT`] or its sum not fit; a run's sum is
+/// checked once, so values whose running sum leaves `i128` and comes back are not refused.
+fn apply_ints(agg: Agg, w: &mut [u64], f: Ints, offset: i8) -> Result<(), AggError> {
+    if f.count == 0 {
+        return Ok(());
+    }
+    let count = w[0].checked_add(f.count).filter(|&c| c <= MAX_COUNT);
+    let count = count.ok_or(AggError::Overflow)?;
+    let k = i128::from(offset);
+    let run = match agg {
+        Agg::SumInt => f.sum + k * i128::from(f.count),
+        Agg::MinInt => i128::from(f.min) + k,
+        Agg::MaxInt => i128::from(f.max) + k,
+        _ => {
+            w[0] = count;
+            return Ok(());
+        }
+    };
+    let value = match (w[0], agg) {
+        (0, _) => run,
+        (_, Agg::SumInt) => int_at(w).checked_add(run).ok_or(AggError::Overflow)?,
+        (_, Agg::MinInt) => int_at(w).min(run),
+        _ => int_at(w).max(run),
+    };
+    w[0] = count;
+    set_int(w, value);
+    Ok(())
+}
+
+/// Update every aggregate of `aggs` but sketches ([`update_sketches`]) in group `groups[i]`'s
+/// row with row `i`'s value of its input plus its offset, `inputs` one per aggregate: what
+/// merging each row's one-value partials in row order would leave. The states are at
+/// [`spans`] of rows of `row_words` in `rows`.
+///
+/// Each run of a group's rows ([`runs`]) folds in registers and writes its states once. COUNTs
+/// and integer SUMs, MINs and MAXes of the same input, the same slices, fold it once between
+/// them: SUM(c), SUM(c + 1), … read `c` once. A float SUM adds in row order from the stored
+/// sum, so its bits are merging's.
+///
+/// `Mismatch`, nothing changed, as [`check_inputs`]. `Overflow` when a count would pass
+/// [`MAX_COUNT`] or an integer sum not fit: that state unchanged, but the batch's earlier runs
+/// and other aggregates applied, so it is terminal.
+pub fn update(
+    aggs: &[Agg],
+    rows: &mut [u64],
+    row_words: usize,
+    groups: &[u32],
+    inputs: &[(Input, i8)],
 ) -> Result<(), AggError> {
-    for (i, g) in updates(groups, Some(present)) {
-        let v = i128::from(value(i)) + i128::from(offset);
-        let w = &mut rows[at(g)];
-        let value = match (w[0], agg) {
-            (0, _) => v,
-            (MAX_COUNT, _) => return Err(AggError::Overflow),
-            (_, Agg::SumInt) => int_at(w).checked_add(v).ok_or(AggError::Overflow)?,
-            (_, Agg::MinInt) => int_at(w).min(v),
-            _ => int_at(w).max(v),
-        };
-        w[0] += 1;
-        set_int(w, value);
+    use Input::*;
+    check_inputs(aggs, inputs)?;
+    let ints = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
+    let states = || spans(aggs).zip(inputs);
+    for (a, ((agg, span), &(input, offset))) in states().enumerate() {
+        let at = |g: usize| g * row_words + span.start..g * row_words + span.end;
+        match input {
+            _ if agg == Agg::Sketch => {}
+            Float { values, present } if !ints(agg) => {
+                floats(agg, rows, at, groups, present, offset, |i| values[i])?
+            }
+            FloatDict {
+                ids,
+                entries,
+                present,
+            } if !ints(agg) => floats(agg, rows, at, groups, present, offset, |i| {
+                entries[ids[i] as usize]
+            })?,
+            _ => {
+                let shares = |b: Agg, other: Input| ints(b) && same(other, input);
+                // The first aggregate of an input folds it for every one.
+                if states()
+                    .take(a)
+                    .any(|((b, _), &(other, _))| shares(b, other))
+                {
+                    continue;
+                }
+                let sharing = || {
+                    let rest = states().skip(a);
+                    rest.filter(|((b, _), &(other, _))| shares(*b, other))
+                };
+                // Found once a batch, not a run: a run is often one row.
+                let need = sharing().fold(Need::default(), |n, ((b, _), _)| n.and(Need::of(b)));
+                let alone = sharing().nth(1).is_none();
+                for (g, run) in runs(groups) {
+                    let f = fold(input, need, groups, run);
+                    let row = &mut rows[g * row_words..][..row_words];
+                    match alone {
+                        true => apply_ints(agg, &mut row[span.clone()], f, offset)?,
+                        false => {
+                            for ((b, span), &(_, offset)) in sharing() {
+                                apply_ints(b, &mut row[span], f, offset)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// [`update`] of a float SUM, MIN or MAX, row `i`'s value `value(i)`.
+/// Whether two inputs are the same slices, so the aggregates reading them share a fold.
+fn same(a: Input, b: Input) -> bool {
+    use core::ptr::eq;
+    use Input::*;
+    match (a, b) {
+        (Rows, Rows) => true,
+        (Present(p), Present(q)) => eq(p, q),
+        (
+            Int { values, present },
+            Int {
+                values: v,
+                present: p,
+            },
+        ) => eq(values, v) && eq(present, p),
+        (
+            Float { values, present },
+            Float {
+                values: v,
+                present: p,
+            },
+        ) => eq(values, v) && eq(present, p),
+        (
+            IntDict {
+                ids,
+                entries,
+                present,
+            },
+            IntDict {
+                ids: i,
+                entries: e,
+                present: p,
+            },
+        ) => eq(ids, i) && eq(entries, e) && eq(present, p),
+        (
+            FloatDict {
+                ids,
+                entries,
+                present,
+            },
+            FloatDict {
+                ids: i,
+                entries: e,
+                present: p,
+            },
+        ) => eq(ids, i) && eq(entries, e) && eq(present, p),
+        _ => false,
+    }
+}
+
+/// [`update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row `i`'s value `value(i)`:
+/// each run folds from the stored state in row order and writes it once, its count checked.
 fn floats(
     agg: Agg,
     rows: &mut [u64],
+    at: impl Fn(usize) -> Range<usize>,
     groups: &[u32],
     present: &[u8],
-    at: impl Fn(usize) -> Range<usize>,
     offset: i8,
     value: impl Fn(usize) -> f64,
 ) -> Result<(), AggError> {
-    for (i, g) in updates(groups, Some(present)) {
-        let v = value(i) + f64::from(offset);
+    let k = f64::from(offset);
+    for (g, run) in runs(groups) {
         let w = &mut rows[at(g)];
-        w[1] = match (w[0], agg) {
-            (MAX_COUNT, _) => return Err(AggError::Overflow),
-            // In arrival order, as merging adds.
-            (0, Agg::SumFloat) => v.to_bits(),
-            (_, Agg::SumFloat) => (f64::from_bits(w[1]) + v).to_bits(),
-            (0, _) => float_key(v),
-            (_, Agg::MinFloat) => w[1].min(float_key(v)),
-            _ => w[1].max(float_key(v)),
+        let stored = (w[0] > 0).then_some(w[1]);
+        let (start, kept) = (run.start, (&groups[run.clone()], &present[run.clone()]));
+        let mut count = 0;
+        let mut each = |i: usize| {
+            let keep = (kept.0[i - start] != NO_GROUP) & (kept.1[i - start] != 0);
+            count += u64::from(keep);
+            keep.then(|| value(i) + k)
         };
-        w[0] += 1;
+        let bits = match agg {
+            Agg::SumFloat => {
+                // Adding -0.0 leaves every sum as it is, -0.0 included, so the first value
+                // sets an empty one.
+                let mut sum = stored.map_or(-0.0, f64::from_bits);
+                for i in run {
+                    sum += each(i).unwrap_or(-0.0);
+                }
+                sum.to_bits()
+            }
+            Agg::MinFloat => run.fold(stored.unwrap_or(u64::MAX), |m, i| {
+                each(i).map_or(m, |v| m.min(float_key(v)))
+            }),
+            _ => run.fold(stored.unwrap_or(0), |m, i| {
+                each(i).map_or(m, |v| m.max(float_key(v)))
+            }),
+        };
+        if count > 0 {
+            let total = w[0].checked_add(count).filter(|&c| c <= MAX_COUNT);
+            w[0] = total.ok_or(AggError::Overflow)?;
+            w[1] = bits;
+        }
     }
     Ok(())
 }
@@ -498,7 +697,7 @@ pub fn update_sketches(
     groups: &[u32],
     inputs: &[(Input, i8)],
 ) -> Result<usize, AggError> {
-    debug_assert_eq!(aggs.len(), inputs.len());
+    check_inputs(aggs, inputs)?;
     let sketches = || {
         let spans = spans(aggs).zip(inputs);
         spans.filter_map(|((agg, span), &(input, _))| (agg == Agg::Sketch).then_some((span, input)))
@@ -1130,16 +1329,39 @@ mod tests {
                 1 + rng.below(150) as usize,
                 1 + rng.below(6),
             );
-            let raws: Vec<Raw> = aggs.iter().map(|_| raw(&mut rng, n)).collect();
+            // Aggregates of one column share its slices, and its fold where they can.
+            let columns: Vec<(Raw, u64)> = (0..1 + rng.below(2))
+                .map(|_| (raw(&mut rng, n), rng.next()))
+                .collect();
+            let raws: Vec<&Raw> = aggs
+                .iter()
+                .map(|_| &columns[rng.below(columns.len() as u64) as usize].0)
+                .collect();
             let inputs: Vec<(Input, i8)> = aggs
                 .iter()
                 .zip(&raws)
-                .map(|(&agg, raw)| (input(agg, raw, rng.next()), rng.next() as i8))
+                .map(|(&agg, &raw)| {
+                    let shape = columns
+                        .iter()
+                        .find(|(c, _)| core::ptr::eq(c, raw))
+                        .unwrap()
+                        .1;
+                    (input(agg, raw, shape), rng.next() as i8)
+                })
                 .collect();
+            // Rows in no order, in runs of a group with filtered rows among them, or keyless.
+            let mut group = 0;
             let ids: Vec<u32> = (0..n)
-                .map(|_| match rng.below(8) {
-                    0 => NO_GROUP,
-                    _ => rng.below(groups) as u32,
+                .map(|_| match (case % 3, rng.below(8)) {
+                    (_, 0) => NO_GROUP,
+                    (0, _) => rng.below(groups) as u32,
+                    (1, _) => {
+                        if rng.below(10) == 0 {
+                            group = rng.below(groups) as u32;
+                        }
+                        group
+                    }
+                    _ => 0,
                 })
                 .collect();
             let (mut merged, mut updated) =
@@ -1148,7 +1370,8 @@ mod tests {
                 (Arena::new(1 << 20).unwrap(), Arena::new(1 << 20).unwrap());
             for (i, &id) in ids.iter().enumerate().filter(|&(_, &id)| id != NO_GROUP) {
                 let (mut src, mut sketches) = (vec![0; rw], Vec::new());
-                for (((agg, span), &(input, offset)), raw) in spans(&aggs).zip(&inputs).zip(&raws) {
+                for (((agg, span), &(input, offset)), &raw) in spans(&aggs).zip(&inputs).zip(&raws)
+                {
                     let offset = if agg == Agg::Sketch { 0 } else { offset };
                     let (state, sketched) = partial(agg, raw, input, offset, i);
                     write(agg, &mut src[span.clone()], state).unwrap();
@@ -1165,11 +1388,7 @@ mod tests {
             let applied =
                 update_sketches(&aggs, &mut updated, rw, &mut updated_arena, &ids, &inputs);
             assert_eq!(applied, Ok(n), "case {case}");
-            for ((agg, span), &(input, offset)) in spans(&aggs).zip(&inputs) {
-                if agg != Agg::Sketch {
-                    update(agg, span, &mut updated, rw, &ids, input, offset).unwrap();
-                }
-            }
+            update(&aggs, &mut updated, rw, &ids, &inputs).unwrap();
             assert_eq!(updated, merged, "case {case}: {aggs:?}");
             assert_eq!(
                 updated_arena.bytes(),
@@ -1221,8 +1440,7 @@ mod tests {
             let mut rows = vec![0; 2 * agg.words()];
             write(agg, &mut rows[agg.words()..], full).unwrap();
             let before = rows[agg.words()..].to_vec();
-            let span = 0..agg.words();
-            let result = update(agg, span, &mut rows, agg.words(), &ids, input, 0);
+            let result = update(&[agg], &mut rows, agg.words(), &ids, &[(input, 0)]);
             assert_eq!(result, Err(AggError::Overflow), "{agg:?}");
             assert_eq!(
                 rows[agg.words()..],
@@ -1233,6 +1451,90 @@ mod tests {
                 read(agg, &rows[..agg.words()]);
             assert_eq!(count, 1, "{agg:?}: row 0 applied");
         }
+    }
+
+    #[test]
+    fn a_run_that_overflows_leaves_its_group_as_it_was() {
+        // One run of three rows, a filtered row and a NULL among them: its sum, or its count,
+        // only overflows once the run is folded.
+        let ids = [4, NO_GROUP, 4, 4, 4];
+        let values = [5, 1000, 7, 1000, 9];
+        let present = [1, 1, 1, 0, 1];
+        let int = Input::Int {
+            values: &values,
+            present: &present,
+        };
+        let (sum, count) = (
+            State::Int {
+                count: 1,
+                value: i128::MAX - 20,
+            },
+            State::Count(MAX_COUNT - 2),
+        );
+        let sum_after = State::Int {
+            count: 3,
+            value: i128::MAX - 20 + 12,
+        };
+        for (agg, full, after) in [
+            (Agg::SumInt, sum, sum_after),
+            (Agg::Count, count, State::Count(MAX_COUNT)),
+        ] {
+            let w = agg.words();
+            let mut rows = vec![0; 5 * w];
+            write(agg, &mut rows[4 * w..], full).unwrap();
+            let before = rows.clone();
+            let result = update(&[agg], &mut rows, w, &ids, &[(int, 0)]);
+            assert_eq!(result, Err(AggError::Overflow), "{agg:?}");
+            assert_eq!(rows, before, "{agg:?}");
+            // Without its last row the run fits.
+            let mut ids = ids;
+            ids[4] = NO_GROUP;
+            update(&[agg], &mut rows, w, &ids, &[(int, 0)]).unwrap();
+            assert_eq!(read(agg, &rows[4 * w..]), after, "{agg:?}");
+        }
+    }
+
+    #[test]
+    fn aggregates_of_one_column_and_its_offsets_share_one_fold() {
+        // Q29's shape: SUM(c), SUM(c + 1), … SUM(c + 89), keyless, with MIN, MAX and COUNT of
+        // c and COUNT(*) beside them.
+        let mut rng = Rng::new(29);
+        let n = 1000;
+        let values: Vec<i64> = (0..n).map(|_| rng.below(4000) as i64 - 1000).collect();
+        let present: Vec<u8> = (0..n).map(|_| u8::from(rng.below(9) != 0)).collect();
+        let ids: Vec<u32> = (0..n)
+            .map(|_| if rng.below(5) == 0 { NO_GROUP } else { 0 })
+            .collect();
+        let c = Input::Int {
+            values: &values,
+            present: &present,
+        };
+        let mut aggs = vec![Agg::SumInt; 90];
+        let mut inputs: Vec<(Input, i8)> = (0..90).map(|k| (c, k as i8)).collect();
+        aggs.extend([Agg::MinInt, Agg::MaxInt, Agg::Count, Agg::Count]);
+        inputs.extend([(c, -3), (c, 4), (c, 0), (Input::Rows, 0)]);
+        let rw = row_words(&aggs);
+        let mut rows = vec![0; rw];
+        update(&aggs, &mut rows, rw, &ids, &inputs).unwrap();
+        let kept: Vec<i64> = (0..n)
+            .filter(|&i| ids[i] != NO_GROUP && present[i] != 0)
+            .map(|i| values[i])
+            .collect();
+        let count = kept.len() as u64;
+        let sum: i128 = kept.iter().map(|&v| i128::from(v)).sum();
+        let int = |value| State::Int { count, value };
+        let (min, max) = (kept.iter().min().unwrap(), kept.iter().max().unwrap());
+        let mut expect: Vec<State> = (0..90).map(|k| int(sum + k * i128::from(count))).collect();
+        expect.extend([
+            int(i128::from(*min) - 3),
+            int(i128::from(*max) + 4),
+            State::Count(count),
+            State::Count(ids.iter().filter(|&&g| g != NO_GROUP).count() as u64),
+        ]);
+        let got: Vec<State> = spans(&aggs)
+            .map(|(agg, span)| read(agg, &rows[span]))
+            .collect();
+        assert_eq!(got, expect);
     }
 
     #[test]
@@ -1286,39 +1588,54 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_a_groups_rows_up_to_another_groups_with_filtered_rows_in_it() {
+        const X: u32 = NO_GROUP;
+        let cases = [
+            (vec![], vec![]),
+            (vec![X, X], vec![]),
+            (vec![X, 0, X, 0, 0, X], vec![(0, 1..6)]),
+            (
+                vec![2, X, 2, 1, X, 1, 2, X],
+                vec![(2, 0..3), (1, 3..6), (2, 6..8)],
+            ),
+            (vec![0, 1, 0], vec![(0, 0..1), (1, 1..2), (0, 2..3)]),
+        ];
+        for (groups, expect) in cases {
+            assert_eq!(runs(&groups).collect::<Vec<_>>(), expect, "{groups:?}");
+        }
+    }
+
+    #[test]
     fn inputs_of_the_wrong_type_are_rejected() {
-        let mut rows = vec![0; 3];
+        let mut rows = vec![0; 4];
         let floats = Input::Float {
             values: &[1.0],
             present: &[1],
         };
-        assert_eq!(
-            update(Agg::SumInt, 0..3, &mut rows, 3, &[0], floats, 0),
-            Err(AggError::Mismatch)
-        );
-        assert_eq!(
-            update(Agg::Sketch, 0..2, &mut rows, 3, &[0], floats, 0),
-            Err(AggError::Mismatch)
-        );
-        assert_eq!(
-            update(
-                Agg::MinFloat,
-                0..2,
-                &mut rows,
-                3,
-                &[0],
-                Input::Present(&[1]),
-                0
+        // Nothing changes, not even an aggregate before the one whose input is wrong.
+        let rows_then = |input| vec![(Input::Rows, 0), (input, 0)];
+        let cases = [
+            (vec![Agg::Count, Agg::SumInt], rows_then(floats)),
+            (
+                vec![Agg::Count, Agg::MinFloat],
+                rows_then(Input::Present(&[1])),
             ),
-            Err(AggError::Mismatch)
-        );
+            (vec![Agg::Count, Agg::MaxFloat], rows_then(Input::Rows)),
+            (vec![Agg::Count], vec![]),
+        ];
+        for (aggs, inputs) in cases {
+            let rw = row_words(&aggs);
+            let result = update(&aggs, &mut rows[..rw], rw, &[0], &inputs);
+            assert_eq!(result, Err(AggError::Mismatch), "{aggs:?}");
+            assert_eq!(rows, [0; 4]);
+        }
         let mut arena = Arena::new(64).unwrap();
         for input in [Input::Rows, Input::Present(&[1])] {
             let (rows, inputs) = (&mut rows[..2], [(input, 0)]);
             let result = update_sketches(&[Agg::Sketch], rows, 2, &mut arena, &[0], &inputs);
             assert_eq!(result, Err(AggError::Mismatch));
         }
-        assert_eq!(rows, [0; 3]);
+        assert_eq!(rows, [0; 4]);
     }
 
     #[test]

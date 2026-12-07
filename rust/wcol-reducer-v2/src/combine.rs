@@ -1,9 +1,9 @@
-//! A scan's combiner (`docs/v2-host.md`): rows' one-row states merged into a table of groups,
+//! A scan's combiner (`docs/v2-host.md`): rows' raw values folded into a table of groups,
 //! and the table sent on, when full and at the end, as frames to the reducer each group
 //! belongs to.
 //!
 //! Every buffer is allocated by [`Combiner::new`], [`Combiner::bytes_for`] bytes of them;
-//! [`Combiner::add`] and the flush never allocate. A combiner never spills: a flush is how it
+//! [`Combiner::group_ids`], [`Combiner::update`] and the flush never allocate. A combiner never spills: a flush is how it
 //! makes room, and the reducers merge what several flushes send.
 //!
 //! A group's reducer is a hash of its canonical key, so every scan of a job sends a group to
@@ -15,7 +15,7 @@ use crate::frame::{self, Label, Staged};
 use crate::schema::Schema;
 use crate::sketch::Arena;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, upsert, Batch, Consumed, Group, GroupTable};
+use crate::table::{self, clear, group, Batch, Group, GroupTable};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -51,7 +51,8 @@ pub struct CombinerConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CombineError {
-    /// [`Combiner::add`] while a flush's frames are still to be taken.
+    /// [`Combiner::group_ids`] or [`Combiner::update`] while a flush's frames are still to be
+    /// taken.
     Flushing,
     /// A state overflowed. Terminal, as in the reducer: rows before it were applied.
     Agg(AggError),
@@ -170,21 +171,6 @@ impl Combiner {
         self.passed += rows;
     }
 
-    /// Merge `batch`'s rows, one-row partials of the config's schema, into their groups.
-    /// Returns how many leading rows it took: fewer than all when the table is full, and the
-    /// caller then flushes and adds the rest.
-    pub fn add(&mut self, batch: Batch) -> Result<usize, CombineError> {
-        if self.flush.is_some() {
-            return Err(CombineError::Flushing);
-        }
-        self.check_keys(batch.key_offsets)?;
-        match upsert(&mut self.table, self.config.schema.aggs(), batch) {
-            Ok(Consumed::All) => Ok(batch.len()),
-            Ok(Consumed::Full(n, _)) => Ok(n),
-            Err(e) => Err(CombineError::Agg(e)),
-        }
-    }
-
     /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`:
     /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`.
     /// New groups are inserted with every state empty, zero words. Returns how many leading keys have ids:
@@ -216,11 +202,12 @@ impl Combiner {
         Ok(n)
     }
 
-    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none) with row `i`'s values of
-    /// `inputs`: each aggregate's, in the schema's order, and the constant added to its values
-    /// (as [`crate::agg::update`]). Returns how many leading rows were applied, each wholly:
-    /// fewer than all when the sketches' arena is full, the rest untouched; the caller then
-    /// flushes, and asks for the rest's ids again. An error is terminal, as [`Combiner::add`]'s.
+    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
+    /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
+    /// constant added to its values ([`crate::agg::update`]). Returns how many leading rows were
+    /// applied, each wholly: fewer than all when the sketches' arena is full, the rest
+    /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
+    /// terminal: the batch's earlier rows were applied.
     pub fn update(
         &mut self,
         groups: &[u32],
@@ -236,17 +223,12 @@ impl Combiner {
         let rw = self.config.schema.row_words();
         let (rows, arena) = self.table.states_mut();
         // Sketches first: they may not fit, and then the other aggregates take the same rows.
-        let mut n = groups.len();
-        if aggs.contains(&Agg::Sketch) {
-            n = update_sketches(aggs, rows, rw, arena, groups, inputs)
-                .map_err(CombineError::Agg)?;
-        }
-        for ((agg, span), &(input, offset)) in crate::agg::spans(aggs).zip(inputs) {
-            if agg != Agg::Sketch {
-                update(agg, span, rows, rw, &groups[..n], input, offset)
-                    .map_err(CombineError::Agg)?;
-            }
-        }
+        let n = match aggs.contains(&Agg::Sketch) {
+            true => update_sketches(aggs, rows, rw, arena, groups, inputs),
+            false => Ok(groups.len()),
+        };
+        let n = n.map_err(CombineError::Agg)?;
+        update(aggs, rows, rw, &groups[..n], inputs).map_err(CombineError::Agg)?;
         Ok(n)
     }
 

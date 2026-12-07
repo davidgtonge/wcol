@@ -2237,9 +2237,9 @@ fn an_oversized_config_fails_before_allocating() {
 
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
+    use wcol_reducer_v2::agg::Input;
     use wcol_reducer_v2::combine::{Combiner, CombinerConfig, Route};
     use wcol_reducer_v2::schema::{Part, APPROX_DISTINCT};
-    use wcol_reducer_v2::sketch::{self, Slot};
     let aggs = vec![
         AggSpec {
             kind: 0,
@@ -2253,9 +2253,8 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
         },
     ];
     let s = Schema::new(2, 0, 0b10, aggs).unwrap();
-    // 3000 one-row partials over 500 groups with string keys and a sketch each.
-    let (mut offsets, mut keys, mut rows, mut sketches) =
-        (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+    // 3000 rows over 500 groups with string keys, and a value each to sketch.
+    let (mut offsets, mut keys, mut values) = (vec![0u32], Vec::new(), Vec::new());
     let mut key = vec![0; s.max_key_bytes()];
     let mut rng = Rng(9);
     for _ in 0..3000 {
@@ -2265,10 +2264,9 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             schema::put_key(&s, &[Part::Int(k as i64), Part::Bytes(&text)], &mut key).unwrap();
         keys.extend_from_slice(&key[..len]);
         offsets.push(keys.len() as u32);
-        let start = sketches.len();
-        sketches.extend_from_slice(&sketch::of_value(rng.next() as i64));
-        rows.extend([1, 1, Slot::of(start..sketches.len()).word()]);
+        values.push(rng.next() as i64);
     }
+    let (present, mut ids) = (vec![1; 3000], vec![0; 3000]);
     let config = CombinerConfig {
         key_bytes: 2 * s.max_key_bytes(),
         sketch_bytes: s.max_sketch_bytes() + 4096,
@@ -2291,13 +2289,10 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let batch = Batch {
-            key_offsets: &offsets[at..],
-            keys: &keys,
-            rows: &rows[3 * at..],
-            sketches: &sketches,
-        };
-        at += c.add(batch).unwrap();
+        let n = c.group_ids(&offsets[at..], &keys, &mut ids).unwrap();
+        let (values, present) = (&values[at..at + n], &present[at..at + n]);
+        let inputs = [(Input::Rows, 0), (Input::Int { values, present }, 0)];
+        at += c.update(&ids[..n], &inputs).unwrap();
         // Short of the end, the table is full.
         if at < 3000 {
             send(&mut c);

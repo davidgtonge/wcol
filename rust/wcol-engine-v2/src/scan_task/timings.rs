@@ -12,9 +12,9 @@ pub struct Timings {
     pub source: u64,
     /// The filter's selection of each batch.
     pub filter: u64,
-    /// A combine's partials, or a row output's projection and copy.
+    /// A combine keying its rows, or a row output's projection and copy.
     pub build: u64,
-    /// The combiner merging partials into its table.
+    /// The combiner giving a combine's keys their groups, and updating their states.
     pub merge: u64,
     /// Frames encoded and written to ports.
     pub write: u64,

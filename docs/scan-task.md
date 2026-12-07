@@ -13,7 +13,7 @@ reverted on 2026-12-06 (see decision 6).
 One task kind, `Driver::ScanV2`, runs every scan of a v2 job:
 
 ```text
-ParquetScanV2 ─► filter ─┬─ Combine: one-row states ─► Combiner ─► v2 frames, one port per partition
+ParquetScanV2 ─► filter ─┬─ Combine: keys, group ids, updates ─► Combiner ─► v2 frames, one port per partition
  (lent batch)  (selection)│
                           └─ Rows: project (one copy) ─┬─ top-k ─────────► row frames, port 0
                                                        ├─ range split ───► row frames, one port per range
@@ -42,8 +42,8 @@ Checked in `wcol-phase6`:
     `push_batch_partition`, `push_end`, `poll_write`).
   - `ParquetEncode` has direct methods (`push_rows`, `finish_file`, `take_output`).
     `PartitionedParquetEncode` has them privately, behind `Operator::poll`.
-- **Combine:** v2's `Combiner` (stage 2: `bytes_for`, `new`, `pass`, `add`, `flush`,
-  `next_frame`), with `put_key`, `agg::write` and `sketch::of_value` for one-row states.
+- **Combine:** v2's `Combiner` (`bytes_for`, `new`, `pass`, `group_ids`, `update`, `flush`,
+  `next_frame`), with `put_key` for the keys and `agg::Input` for each aggregate's values.
 - **The stream pool:** a driver is an opcode in `open_graph`, a `Driver` variant, and a step
   function. Reads use the `read_at` slot that `Driver::Graph` uses today. Claims are reads at
   `CLAIM_TICKETS`, so they need nothing new.
@@ -686,6 +686,96 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   - runs of two taking per-row states;
   - per-row empty states written;
   - a run starting at its last row.
+
+## Direct aggregation step 1, the scan's half (2026-12-07)
+
+The reducer's half (`46f6fd2`) gave `Combiner` `group_ids` and `update`. The scan now keys
+its rows and updates their groups from the batch's columns, with no partial per row or run.
+
+- **Why.** A build was 760 ms of the 2m subset's scans: keys 488.5, folding runs 136.1,
+  per-row states 78.5, zeroing 5.8. Its partials were merged again into the table (698 ms).
+  The states and the fold are gone, and the merge becomes updates in place.
+- **What changed (`combine.rs`; `combine/fold.rs` is deleted).**
+  - `Keyed` keys the lent batch a segment at a time. Each distinct key is written once; each
+    kept row points at its key (`refs`), a dropped row at none. A row whose values equal the
+    kept row's before it points at the same key, as runs did: NULL equals NULL, -0.0 is 0.0,
+    a NaN equals nothing. A segment ends when its key bytes are full, sized as the build
+    was. A batch is about 1,024 rows, so a segment is usually the whole batch.
+  - `Combiner::group_ids` gives the segment's keys their groups, once per key. Then
+    `Combiner::update` applies every aggregate's input over the segment's rows, once per
+    segment: `input` maps a column to `agg::Input` (COUNT reads presence, the others numbers,
+    a dictionary's by id; text is refused). Dropped rows go as `NO_GROUP`.
+  - **Dictionary slots.** With one dictionary column as the key, an entry is keyed once a
+    segment, and once its key has a group, its later rows take that group with no key
+    written (`GIVEN`), in later batches too, until a flush or another dictionary. A
+    dictionary is told by its row group, column and entries' address: each row group's
+    dictionary is a new `Arc`, as the engine's kernels expect. The slots are the one buffer
+    not sized at open: they grow to the largest dictionary keyed.
+  - **A full table** no longer rebuilds anything. `group_ids` gives as many keys as fit,
+    `update` takes the rows before the first whose key has no group, then the combiner
+    flushes. A sketch arena filling mid-update does the same. The task resumes from that row
+    once the frames have gone (`CombineOutput::resume`), keying the rest again: groups die
+    with a flush. The selection is copied at `take` (`Keyed::kept`), so the task no longer
+    runs the filter again.
+  - `build` time is now keying rows; `merge` is group ids and updates.
+- **Measured** on AC power, Low Power Mode off, load 1.8–2.0: `scan_split`, 2m subset, 1
+  scan, fastest of 3, two rounds alternating with `04c1096` built the same way. Every
+  query's scans: 3,270 → 3,493 ms. Build 736 → 464, merge 673 → 1,171. In ms:
+
+  | query | total | build | merge |
+  |---|---|---|---|
+  | A3 | 183.8 → 139.2 | 48.1 → 8.6 | 121.4 → 116.1 |
+  | A2 | 144.6 → 116.0 | 31.9 → 8.6 | 103.4 → 97.8 |
+  | A1 | 67.6 → 44.0 | 21.2 → 2.1 | 41.3 → 36.7 |
+  | D4 | 86.6 → 62.0 | 56.0 → 26.0 | 11.2 → 16.5 |
+  | Q32 | 138.8 → 129.0 | 50.4 → 31.9 | 25.7 → 35.9 |
+  | Q9 | 61.4 → 57.6 | 36.4 → 15.2 | 4.0 → 21.5 |
+  | Q12 | 30.7 → 32.9 | 7.0 → 6.0 | 3.8 → 7.0 |
+  | S7 | 35.2 → 37.7 | 8.4 → 7.4 | 3.8 → 7.3 |
+  | Q15 | 23.8 → 27.2 | 11.4 → 9.9 | 3.0 → 8.0 |
+  | Q2 | 12.8 → 18.6 | 7.2 → 2.1 | 0.0 → 11.0 |
+  | Q29 | 8.8 → 366.1 | 4.1 → 2.1 | 0.7 → 359.7 |
+
+  - **Where merge goes** (scratch timers): the combiner's `update` is most of it, a
+    read-modify-write of a group's state per row per aggregate. Q29's 90 SUMs of one column
+    take 359 ms there, where the keyless fold summed the column once. Keyless queries went
+    from no merge to 1.7–11 ms. Over every scanned row, the groups pass takes about 1–2 ms
+    a query and the kernels walk dropped rows too, which is what Q12–Q14 and S7 add.
+  - `group_ids` is about 3.5 ms on Q12–Q14 and S7, as the old merge was: keys looked up
+    are close to distinct keys. Q12 looks up 130k keys for 201k kept rows: SearchPhrase is
+    mostly unique within a row group, and the slots give 26k rows their group. Q13, Q14
+    and S7 have two key parts, so no slots. On a dictionary key with repeats the slots
+    work: D1 gives 1,765k of 1,781k kept rows their group, merge 6.2 → 5.3.
+- **Tests.** The partial and fold tests are replaced. New unit tests check:
+  - each aggregate's `Input` for every column shape, and text refused;
+  - keying: refs across dropped rows and after a batch that kept them, runs at one key,
+    -0.0 and NaN, one key per dictionary entry a segment, a segment ending when its key
+    bytes are full, and a key too long for a frame;
+  - a dictionary entry's group going to its later rows and the next batch's, and not past
+    a flush or to another dictionary;
+  - end to end on 2,000 rows taken twice: every aggregate kind with offsets, keyless and
+    keyed by `g`, plain and dictionary columns, with and without a sketch, in a table that
+    holds every group and one that fills mid-batch. The frames, merged across flushes,
+    equal the states computed row by row; each group goes to one partition and the passed
+    rows add up;
+  - a sketch arena filling before the table: every row once.
+- **Breaks:** 14. 13 are caught by the unit tests:
+  - resume counting a row twice;
+  - resume skipping a row;
+  - an entry's key from an earlier segment;
+  - an entry's group kept across a flush;
+  - an entry's group kept across dictionaries;
+  - a NULL dictionary row keyed as its id's entry;
+  - COUNT ignoring NULL presence;
+  - a dropped row keeping a stale key;
+  - a key the combiner did not give used;
+  - a run of a given entry taking no group;
+  - a run compared across dropped rows;
+  - a full sketch arena ignored;
+  - the selection not kept.
+
+  The 14th changes nothing: an entry's group set for a key the combiner did not give is
+  never read, since that key stops the update and the flush clears every entry's group.
 
 ## Deferred while the native host comes first (2026-12-06)
 

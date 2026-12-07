@@ -152,9 +152,8 @@ impl ScanTask {
                             .lent(&mut views)
                             .map_err(ScanTaskError::Scan)?
                             .ok_or(ScanTaskError::Scan("a cut batch is no longer lent".into()))?;
-                        take(&batch, filter.as_mut(), timings, |batch, selection| {
-                            combine.take(batch, selection)
-                        })?;
+                        // Its rows are keyed and its selection kept: the filter is not run again.
+                        combine.resume(&batch).map_err(ScanTaskError::Scan)?;
                         return Ok(Action::Progress);
                     }
                 }

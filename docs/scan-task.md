@@ -718,6 +718,20 @@ its rows and updates their groups from the batch's columns, with no partial per 
     with a flush. The selection is copied at `take` (`Keyed::kept`), so the task no longer
     runs the filter again.
   - `build` time is now keying rows; `merge` is group ids and updates.
+  - **Kept rows by their bits.** Keying and giving rows their groups walk the selection's
+    set bits (`KeptRows`), so they cost what the kept rows do. A segment's dropped rows take
+    `NO_GROUP` in one fill. Skipping whole dropped words would not do: Q12–Q14's filter
+    drops about 87% of rows, scattered, so a 32-row word is all dropped about 1% of the
+    time.
+  - Measured on top of `c51932a9` (AC power, Low Power Mode off, load 2.7–3.5; two rounds
+    alternating with `04c1096` and `c51932a9`): every query's scans 3,501 → 3,460 ms. The
+    groups pass on Q12–Q14, S7, Q30 and Q31 went from about 2 ms to 0.4, and those queries
+    are now below `04c1096` (Q12 30.5 → 29.8, Q13 36.9 → 35.8, S7 35.2 → 34.4). The
+    keyless filtered queries (S3–S6, Q1, Q7, Q10, Q11, Q20) each got about 2 ms faster. Queries
+    that keep every row pay about 1 ms more keying the bits (Q4 27.2 → 28.3, Q32 130.3 →
+    133.5).
+  - Of merge's 1,146 ms over every query, the combiner's `update` is 948, `group_ids` 187,
+    the groups pass 42 and `inputs` 5 (scratch timers).
 - **Measured** on AC power, Low Power Mode off, load 1.8–2.0: `scan_split`, 2m subset, 1
   scan, fastest of 3, two rounds alternating with `04c1096` built the same way. Every
   query's scans: 3,270 → 3,493 ms. Build 736 → 464, merge 673 → 1,171. In ms:

@@ -43,7 +43,7 @@ const MAX_PARTS: usize = 32;
 /// Bytes of string key parts a segment holds besides the longest key: a segment of long keys
 /// has fewer rows.
 const STRING_KEY_BYTES: usize = 64 * 1024;
-/// A row's [`Keyed::refs`]: the filter dropped it.
+/// No key: before a segment's first kept row.
 const NO_KEY: u32 = u32::MAX;
 /// A row's [`Keyed::refs`]: its group is in [`Keyed::groups`] already, its dictionary entry's.
 const GIVEN: u32 = u32::MAX - 1;
@@ -123,12 +123,12 @@ struct Keyed {
     n_keys: usize,
     /// Each key's dictionary entry, or [`NO_ENTRY`].
     key_entries: Box<[u32]>,
-    /// Each row's key, or [`NO_KEY`] or [`GIVEN`].
+    /// Each kept row's key, or [`GIVEN`]; a dropped row's is not read.
     refs: Box<[u32]>,
     /// Each key's group: the first `given` keys have one.
     ids: Box<[u32]>,
     given: usize,
-    /// Each row's group, for the combiner's update.
+    /// Each row's group, for the combiner's update: [`NO_GROUP`] for a dropped row.
     groups: Box<[u32]>,
     /// With one dictionary column as the key, each entry's key in the segment, or its group.
     slots: Vec<Slot>,
@@ -452,12 +452,8 @@ impl Keyed {
         self.live_from = self.segment + 1;
     }
 
-    fn is_kept(&self, row: usize) -> bool {
-        self.kept[row >> 5] >> (row & 31) & 1 != 0
-    }
-
-    /// Key `rows` as a new segment, until its key bytes are full: each kept row takes the kept
-    /// row's before it when their values are equal. With one dictionary column as the key, a
+    /// Key `rows` as a new segment, until its key bytes are full: a dropped row takes no group,
+    /// and each kept row takes the kept row's before it when their values are equal. With one dictionary column as the key, a
     /// row takes its entry's group if it has one, else its entry's key in the segment. Any
     /// other row takes a new key. Returns the row after the segment's last.
     fn key(
@@ -495,11 +491,9 @@ impl Keyed {
         let (mut values, mut last) = ([Value::Null; MAX_PARTS], [Value::Null; MAX_PARTS]);
         let mut parts = [Part::Null; MAX_PARTS];
         let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
-        for row in rows.clone() {
-            if !self.is_kept(row) {
-                self.refs[row] = NO_KEY;
-                continue;
-            }
+        self.groups[rows.clone()].fill(NO_GROUP);
+        let mut kept = KeptRows::new(&self.kept, rows.clone());
+        while let Some(row) = kept.next(&self.kept) {
             for (k, v) in values[..n_parts].iter_mut().enumerate() {
                 *v = value(columns.key(k), row);
             }
@@ -600,18 +594,55 @@ impl Keyed {
         Ok((at < rows.end).then_some(at))
     }
 
-    /// Each of `rows`' group, until a row whose key has none: the table was full. Returns the
-    /// row after the last with one.
+    /// Each of `rows`' kept rows' group, until one whose key has none: the table was full.
+    /// Returns the row after the last with one.
     fn groups_of(&mut self, rows: Range<usize>) -> usize {
-        for row in rows.clone() {
+        let mut kept = KeptRows::new(&self.kept, rows.clone());
+        while let Some(row) = kept.next(&self.kept) {
             match self.refs[row] {
-                NO_KEY => self.groups[row] = NO_GROUP,
                 GIVEN => {}
                 key if (key as usize) < self.given => self.groups[row] = self.ids[key as usize],
                 _ => return row,
             }
         }
         rows.end
+    }
+}
+
+/// The kept rows of a range, in order, by their selection bits: a pass over them costs what
+/// the kept rows do, not every row. Each word is read when reached, so the bits need not stay
+/// borrowed between rows.
+struct KeptRows {
+    word: usize,
+    bits: u32,
+    end: usize,
+}
+
+impl KeptRows {
+    fn new(kept: &[u32], rows: Range<usize>) -> Self {
+        let word = rows.start >> 5;
+        let bits = match rows.is_empty() {
+            true => 0,
+            false => kept[word] & (u32::MAX << (rows.start & 31)),
+        };
+        Self {
+            word,
+            bits,
+            end: rows.end,
+        }
+    }
+
+    fn next(&mut self, kept: &[u32]) -> Option<usize> {
+        while self.bits == 0 {
+            self.word += 1;
+            if self.word << 5 >= self.end {
+                return None;
+            }
+            self.bits = kept[self.word];
+        }
+        let row = (self.word << 5) + self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        (row < self.end).then_some(row)
     }
 }
 

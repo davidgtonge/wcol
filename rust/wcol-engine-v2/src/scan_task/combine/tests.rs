@@ -336,26 +336,55 @@ fn key_at<'k>(keyed: &'k Keyed, schema: &'k Schema, k: u32) -> Vec<Part<'k>> {
     read_key(schema, &keyed.keys[span]).collect()
 }
 
-/// Each kept row points at its key, a dropped row at none, even after a batch that kept it,
-/// and kept rows one after another with equal values, NULLs too, at one key.
+/// A range's kept rows are its set selection bits, from a row within a word to one within
+/// another.
+#[test]
+fn kept_rows_are_a_ranges_set_bits() {
+    let kept = [0b1001_0110, 0, 1 << 31 | 1];
+    let rows = |range: Range<usize>| {
+        let mut cursor = KeptRows::new(&kept, range);
+        std::iter::from_fn(|| cursor.next(&kept)).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(0..96), [1, 2, 4, 7, 64, 95]);
+    assert_eq!(rows(2..65), [2, 4, 7, 64]);
+    assert_eq!(rows(3..64), [4, 7]);
+    assert_eq!(rows(8..95), [64]);
+    assert_eq!(rows(40..40), Vec::<usize>::new());
+}
+
+/// Each kept row points at its key, and kept rows one after another with equal values, NULLs
+/// too, at one key. A dropped row has no group, even after a batch that gave it one.
 #[test]
 fn kept_rows_point_at_their_keys_and_a_run_at_one() {
+    let catalog = catalog();
+    let job = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
     let (schema, inputs, mut keyed) = keying(vec![0], 40);
+    let mut combiner = Combiner::new(config).unwrap();
     let mut rows = Rows::new(40);
     rows.ints = (0..40).map(|r| r / 2).collect();
     let columns = rows.columns();
     keyed.keep(None, 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(keyed.groups_of(0..40), 40);
+    assert!(keyed.groups[..40].iter().all(|&g| g != NO_GROUP));
     let selection = every_third_dropped(40);
     keyed.keep(Some(&selection), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(keyed.groups_of(0..40), 40);
     let mut runs = 0;
     let mut last: Option<(Option<i64>, u32)> = None;
     for r in 0..40 {
         if !selection.is_selected(r) {
-            assert_eq!(keyed.refs[r], NO_KEY, "row {r}");
+            assert_eq!(keyed.groups[r], NO_GROUP, "row {r}");
             continue;
         }
+        assert_eq!(
+            keyed.groups[r], keyed.ids[keyed.refs[r] as usize],
+            "row {r}"
+        );
         let value = (r % 5 != 4).then_some(r as i64 / 2);
         let part = value.map_or(Part::Null, Part::Int);
         assert_eq!(key_at(&keyed, &schema, keyed.refs[r]), [part], "row {r}");

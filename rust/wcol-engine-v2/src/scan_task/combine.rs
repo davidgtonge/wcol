@@ -12,6 +12,9 @@
 //! plus the aggregate's offset (`SUM(c + 3)`); approx distinct sketches a number, a float by
 //! its order key.
 //!
+//! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
+//! the rows take their group from the selection in one pass.
+//!
 //! With one dictionary column as the key, an entry's group, once given, goes to its later rows
 //! with no key written, in this batch and the next ones of the same dictionary, until a flush.
 //!
@@ -115,6 +118,8 @@ pub(super) struct CombineOutput {
 struct Keyed {
     /// The longest key a frame holds.
     longest: usize,
+    /// The key's parts: none puts every row in one group.
+    key_parts: usize,
     /// The batch's rows the filter kept: bit `r % 32` of word `r / 32`.
     kept: Box<[u32]>,
     /// The segment's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`.
@@ -422,6 +427,7 @@ impl Keyed {
         };
         Self {
             longest,
+            key_parts: schema.key_parts(),
             kept: vec![0; batch_rows.div_ceil(32)].into(),
             key_offsets: vec![0; batch_rows + 1].into(),
             keys: vec![0; batch_rows * schema.key_fixed() + strings].into(),
@@ -488,6 +494,18 @@ impl Keyed {
         }
         self.segment += 1;
         (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);
+        if self.key_parts == 0 {
+            // The one key, the empty one, if any row is kept.
+            if KeptRows::new(&self.kept, rows.clone())
+                .next(&self.kept)
+                .is_some()
+            {
+                let len = put_key(schema, &[], &mut self.keys)
+                    .map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
+                (self.n_keys, self.key_offsets[1]) = (1, len as u32);
+            }
+            return Ok(rows.end);
+        }
         let (mut values, mut last) = ([Value::Null; MAX_PARTS], [Value::Null; MAX_PARTS]);
         let mut parts = [Part::Null; MAX_PARTS];
         let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
@@ -597,6 +615,9 @@ impl Keyed {
     /// Each of `rows`' kept rows' group, until one whose key has none: the table was full.
     /// Returns the row after the last with one.
     fn groups_of(&mut self, rows: Range<usize>) -> usize {
+        if self.key_parts == 0 {
+            return self.one_group(rows);
+        }
         let mut kept = KeptRows::new(&self.kept, rows.clone());
         while let Some(row) = kept.next(&self.kept) {
             match self.refs[row] {
@@ -606,6 +627,30 @@ impl Keyed {
             }
         }
         rows.end
+    }
+
+    /// With no key, each of `rows`' group from the selection: the one group, or [`NO_GROUP`]
+    /// for a dropped row. Returns the first kept row if the combiner had no room for the
+    /// group, the rows before it dropped, else the row after `rows`.
+    fn one_group(&mut self, rows: Range<usize>) -> usize {
+        let stop = match self.n_keys > self.given {
+            true => KeptRows::new(&self.kept, rows.clone())
+                .next(&self.kept)
+                .unwrap_or(rows.end),
+            false => rows.end,
+        };
+        let id = match self.given {
+            0 => NO_GROUP,
+            _ => self.ids[0],
+        };
+        let kept = &self.kept;
+        for (row, group) in (rows.start..stop).zip(&mut self.groups[rows.start..stop]) {
+            *group = match kept[row >> 5] >> (row & 31) & 1 {
+                0 => NO_GROUP,
+                _ => id,
+            };
+        }
+        stop
     }
 }
 

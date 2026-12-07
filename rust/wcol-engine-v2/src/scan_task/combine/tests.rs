@@ -500,6 +500,53 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
     assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
 }
 
+/// With no key, nothing is keyed but the one empty key, when a row is kept; each row takes the
+/// one group from the selection, from a row within a word, and a dropped row none, even one
+/// that had a group. A combiner with no room for the group stops at the first kept row.
+#[test]
+fn a_keyless_batch_takes_its_one_group_from_the_selection() {
+    let catalog = catalog();
+    let job = combine(vec![], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let (schema, inputs, mut keyed) = keying(vec![], 40);
+    let mut combiner = Combiner::new(config).unwrap();
+    let rows = Rows::new(40);
+    let columns = rows.columns();
+    let selection = every_third_dropped(40);
+    keyed.keep(Some(&selection), 40);
+    keyed.groups[..40].fill(7);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 5..40), Ok(40));
+    assert_eq!(keyed.n_keys, 1);
+    assert_eq!(key_at(&keyed, &schema, 0), Vec::<Part>::new());
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(keyed.groups_of(5..40), 40);
+    let one = keyed.ids[0];
+    for r in 5..40 {
+        let group = if selection.is_selected(r) {
+            one
+        } else {
+            NO_GROUP
+        };
+        assert_eq!(keyed.groups[r], group, "row {r}");
+    }
+    assert_eq!(keyed.groups[..5], [7; 5], "rows before the range");
+    // No row kept: no key, and no group.
+    keyed.keep(Some(&SelectionMask::with_rows(40)), 40);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
+    assert_eq!(keyed.n_keys, 0);
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(keyed.groups_of(0..40), 40);
+    assert!(keyed.groups[..40].iter().all(|&g| g == NO_GROUP));
+    // The first kept row is 3; the combiner gives no group.
+    let mut late = SelectionMask::with_rows(40);
+    (3..40).for_each(|r| late.set_selected(r, true));
+    keyed.keep(Some(&late), 40);
+    keyed.groups[..40].fill(7);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
+    assert_eq!(keyed.groups_of(0..40), 3);
+    assert_eq!(keyed.groups[..3], [NO_GROUP; 3]);
+}
+
 /// A segment ends at the row whose key its bytes have no room for; the next takes it.
 #[test]
 fn a_segment_ends_when_its_key_bytes_are_full() {
@@ -693,7 +740,8 @@ fn states_of(r: usize, sketched: bool) -> Vec<Stat> {
     states
 }
 
-/// Each kept row updates its group, by `g` or with no key, once: what the frames hold, merged
+/// Each kept row, of a filtered batch or a whole one, updates its group, by `g` or with no
+/// key, once: what the frames hold, merged
 /// across flushes, is every aggregate's state of the group's rows. The same whether `g` and `f`
 /// are plain or dictionary columns, with or without a sketch, with or without a combiner
 /// filling mid-batch; each group goes to one partition, and the passed rows add up. The batch
@@ -734,12 +782,15 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
         },
         text,
     ];
-    let selection = every_third_dropped(n);
-    for (group_by, sketched) in [
-        (vec![], false),
-        (vec![], true),
-        (vec![0], false),
-        (vec![0], true),
+    let (filtered, all) = (every_third_dropped(n), SelectionMask::all(n));
+    for (selection, group_by, sketched) in [
+        (&filtered, vec![], false),
+        (&filtered, vec![], true),
+        (&filtered, vec![0], false),
+        (&filtered, vec![0], true),
+        (&all, vec![], false),
+        (&all, vec![], true),
+        (&all, vec![0], false),
     ] {
         let keyed = !group_by.is_empty();
         let job = |table_bytes| combine(group_by.clone(), every_aggregate(sketched), table_bytes);
@@ -772,9 +823,12 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
                 columns,
             };
             for (table_bytes, fills) in [(4 << 20, false), (least as u64 + 4096, keyed)] {
-                let at = format!("{group_by:?}, {shape}, sketched {sketched}, {table_bytes} bytes");
+                let at = format!(
+                    "{group_by:?}, {shape}, sketched {sketched}, {table_bytes} bytes, all rows {}",
+                    selection.all_selected()
+                );
                 let mut output = CombineOutput::open(&job(table_bytes), &catalog, SLOT, n).unwrap();
-                let (frames, takes) = run(&mut output, &batch, &selection, 2);
+                let (frames, takes) = run(&mut output, &batch, selection, 2);
                 assert_eq!(takes > 2, fills, "{at}: {takes} takes");
                 let (mut merged, mut passed) = (BTreeMap::<String, Vec<Stat>>::new(), 0);
                 let mut partition_of = BTreeMap::new();

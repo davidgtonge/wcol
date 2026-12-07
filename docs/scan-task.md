@@ -732,6 +732,11 @@ its rows and updates their groups from the batch's columns, with no partial per 
     133.5).
   - Of merge's 1,146 ms over every query, the combiner's `update` is 948, `group_ids` 187,
     the groups pass 42 and `inputs` 5 (scratch timers).
+  - **No key.** With no key parts every kept row is in one group, so nothing is keyed but
+    the empty key, once a segment if a row is kept, and `one_group` gives each row the
+    group or `NO_GROUP` from its selection bit in one pass. Keying and the groups pass had
+    cost 2.4 and 1.8 ms per 2M rows on Q2, Q3 and Q29, walking rows that all had key 0.
+    (Not yet measured.)
 - **Measured** on AC power, Low Power Mode off, load 1.8–2.0: `scan_split`, 2m subset, 1
   scan, fastest of 3, two rounds alternating with `04c1096` built the same way. Every
   query's scans: 3,270 → 3,493 ms. Build 736 → 464, merge 673 → 1,171. In ms:

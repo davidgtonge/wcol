@@ -62,7 +62,7 @@ fn dictionaries_are_widened_as_the_engine_holds_them() {
     }
     let int32 = dictionary_entries(Entries::Int32(&le([
         (-2i32).to_le_bytes(),
-        7i32.to_le_bytes()
+        7i32.to_le_bytes(),
     ])));
     assert_eq!(int32.0, DictEntries::Int(Arc::new(vec![-2, 7])));
     assert_eq!(int32.1, 16);

@@ -320,31 +320,80 @@ pub struct Scanner {
 
 /// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
 pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
+    reservation(footer, config).map(|r| r.total())
+}
+
+/// What [`Scanner::new`] allocates for `config`, by what holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reservation {
+    /// The page arena.
+    pub pages: usize,
+    /// A row group's dictionaries, their byte-array ends and their acceptance bytes.
+    pub dictionaries: usize,
+    /// The string buffer.
+    pub strings: usize,
+    /// Each column's batch of values, ids and present bytes, and the batch selection.
+    pub outputs: usize,
+    /// The read window's buffers.
+    pub reads: usize,
+    /// The page header buffer.
+    pub header: usize,
+    /// Per-column and per-row-group state.
+    pub bookkeeping: usize,
+}
+
+impl Reservation {
+    pub fn total(&self) -> usize {
+        [
+            self.pages,
+            self.dictionaries,
+            self.strings,
+            self.outputs,
+            self.reads,
+            self.header,
+            self.bookkeeping,
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
+/// [`bytes_for`], by part.
+pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Error> {
     check(footer, config)?;
     let n = config.columns.len();
     let output = |&column: &usize| {
         let (physical, rows) = (physical(footer, column), config.batch_rows);
         Output::bytes_for(physical, rows, id_room(footer, column))
     };
-    let outputs = config.columns.iter().map(output);
-    let parts = [
-        Arena::bytes_for(config.page_bytes, n),
-        Dictionaries::bytes_for(config.dictionary_bytes),
-        config.header_bytes,
-        outputs.fold(0, usize::saturating_add),
-        bytes::<Output>(n),
-        config.string_bytes,
-        bytes::<Range<usize>>(n),
-        bytes::<ChunkReader>(n),
-        // The fill order and the load queue.
-        bytes::<usize>(n).saturating_mul(2),
-        bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
-        bytes::<usize>(config.queued_row_groups),
-        bytes::<Buffer>(config.window),
-        config.window.saturating_mul(config.read_bytes),
-        selection::words_for(config.batch_rows).saturating_mul(size_of::<u32>()),
-    ];
-    Ok(parts.into_iter().fold(0, usize::saturating_add))
+    let sum = |parts: &[usize]| parts.iter().copied().fold(0, usize::saturating_add);
+    Ok(Reservation {
+        pages: Arena::bytes_for(config.page_bytes, n),
+        dictionaries: Dictionaries::bytes_for(config.dictionary_bytes),
+        strings: config.string_bytes,
+        outputs: sum(&[
+            config
+                .columns
+                .iter()
+                .map(output)
+                .fold(0, usize::saturating_add),
+            selection::words_for(config.batch_rows).saturating_mul(size_of::<u32>()),
+        ]),
+        reads: sum(&[
+            bytes::<Buffer>(config.window),
+            config.window.saturating_mul(config.read_bytes),
+        ]),
+        header: config.header_bytes,
+        bookkeeping: sum(&[
+            bytes::<Output>(n),
+            bytes::<Range<usize>>(n),
+            bytes::<ChunkReader>(n),
+            // The fill order and the load queue.
+            bytes::<usize>(n).saturating_mul(2),
+            bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
+            bytes::<usize>(config.queued_row_groups),
+        ]),
+    })
 }
 
 /// Column `column`'s output has room for dictionary ids if its footer says its pages may hold
@@ -1122,10 +1171,13 @@ impl Scanner {
         self.apply_fallback(rows)?;
         self.counters.batches += 1;
         self.counters.batch_rows += rows as u64;
-        self.counters.page_arena_peak = self
-            .counters
-            .page_arena_peak
-            .max(self.arena.peak() as u64);
+        self.counters.page_arena_peak = self.counters.page_arena_peak.max(self.arena.peak() as u64);
+        let counters = &mut self.counters;
+        counters.dictionary_peak = counters
+            .dictionary_peak
+            .max(Dictionaries::bytes_for(self.dictionaries.used()) as u64);
+        let packed: usize = self.outputs.iter().map(Output::packed_bytes).sum();
+        counters.string_peak = counters.string_peak.max(packed as u64);
         self.progress = Progress::Lent { rows };
         Ok(Decode::Batch(rows))
     }

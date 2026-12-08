@@ -279,6 +279,11 @@ impl ScanTask {
         counters
     }
 
+    /// What the scan reserved, by part, and the most of each it has held.
+    pub fn memory(&self) -> super::ScanMemory {
+        self.source.memory()
+    }
+
     /// Combiner traffic: empty when the scan sends rows rather than frames.
     pub fn combine_stats(&self) -> wcol_reducer_v2::CombineStats {
         match &self.output {

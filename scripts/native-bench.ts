@@ -65,6 +65,8 @@ type Pipeline = {
     batch_rows_avg: number;
     page_arena_peak: number;
   };
+  /** Each scan memory part's reservation and the most a scan held; peak null where unmeasured. */
+  scan_memory?: Record<string, { reserved: number; peak: number | null }>;
   reduce: {
     frames: number;
     rows: number;
@@ -243,6 +245,13 @@ for (const outcome of outcomes) {
       console.log(
         `      copy    decomp ${mib(c.decompressed_bytes)}MiB  materialized ${mib(c.materialized_bytes)}MiB  keys ${mib(c.key_bytes_constructed)}MiB retained ${retained}  frames emitted ${mib(c.frame_bytes_emitted)}MiB  batches ${c.batches} rows/batch ${avg(batchAvg)}  arena peak ${mib(c.page_arena_peak)}MiB`,
       );
+    }
+    if (p.scan_memory) {
+      const mib = (n: number) => (n / (1 << 20)).toFixed(2);
+      const parts = Object.entries(p.scan_memory)
+        .filter(([, part]) => part.reserved > 0)
+        .map(([name, part]) => `${name} ${part.peak == null ? "" : `${mib(part.peak)}/`}${mib(part.reserved)}`);
+      console.log(`      memory  (peak/reserved MiB) ${parts.join("  ")}`);
     }
   }
 }

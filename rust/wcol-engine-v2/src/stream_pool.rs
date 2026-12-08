@@ -42,6 +42,8 @@ pub struct PipelineStats {
     pub batch_rows: u64,
     /// Peak live page-arena bytes across scans.
     pub page_arena_peak: u64,
+    /// Scan memory reserved and held, each part's largest across scans.
+    pub scan_memory: crate::scan_task::ScanMemory,
 }
 
 impl PipelineStats {
@@ -58,6 +60,7 @@ impl PipelineStats {
         self.batches += other.batches;
         self.batch_rows += other.batch_rows;
         self.page_arena_peak = self.page_arena_peak.max(other.page_arena_peak);
+        self.scan_memory = self.scan_memory.larger(other.scan_memory);
     }
 }
 
@@ -335,6 +338,7 @@ impl StreamPoolSession {
                     batches: counters.batches,
                     batch_rows: counters.batch_rows,
                     page_arena_peak: counters.page_arena_peak,
+                    scan_memory: scan.task.memory(),
                     ..PipelineStats::default()
                 }
             }

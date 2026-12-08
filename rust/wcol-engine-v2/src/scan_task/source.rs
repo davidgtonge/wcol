@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use wcol_scanner_v2::column::{ColumnError, Entries};
 use wcol_scanner_v2::schedule::Op;
-use wcol_scanner_v2::{Action, Batch, Column, Error, Event, Scanner};
+use wcol_scanner_v2::{reservation, Action, Batch, Column, Error, Event, Scanner};
+
+use super::scan_memory::ScanMemory;
 
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::ClaimUnit;
@@ -64,6 +66,8 @@ pub struct ParquetScanV2 {
     reads: Vec<(Op, usize)>,
     finished: VecDeque<Finished>,
     lending: Lending,
+    /// What the scan reserved at open; peaks come from its counters.
+    reserved: ScanMemory,
 }
 
 /// What a lent batch is built from besides the scanner's.
@@ -77,6 +81,9 @@ struct Lending {
     dictionaries: Vec<Option<DictionaryValues>>,
     /// Backing bytes copied into those `Arc`s this scan has made.
     dict_copied: u64,
+    /// Of those, the bytes of `row_group`'s, and the most any row group's took.
+    dict_held: u64,
+    dict_held_peak: u64,
     row_group: Option<usize>,
     /// Rows of `row_group` lent so far.
     rows_lent: u64,
@@ -174,6 +181,15 @@ impl ParquetScanV2 {
             ids: vec![0; batch_rows],
             present: vec![1; batch_rows],
         });
+        let reserved = ScanMemory {
+            reserved: reservation(&footer.footer, &config)
+                .map_err(|error| describe(error, &names, &footer.row_groups))?,
+            dictionary_copy_reserved: config.dictionary_bytes.saturating_mul(2),
+            row_ids_reserved: row_ids.as_ref().map_or(0, |ids| {
+                ids.ids.len() * size_of::<i64>() + ids.present.len()
+            }),
+            ..ScanMemory::default()
+        };
         let scanner = Scanner::new(footer.footer, config)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
         Ok(Self {
@@ -188,6 +204,8 @@ impl ParquetScanV2 {
             lending: Lending {
                 dictionaries: vec![None; footer.columns.len()],
                 dict_copied: 0,
+                dict_held: 0,
+                dict_held_peak: 0,
                 columns: footer.columns,
                 row_groups: footer.row_groups,
                 source: source.source,
@@ -196,6 +214,7 @@ impl ParquetScanV2 {
                 row_ids,
                 roles: Vec::new(),
             },
+            reserved,
         })
     }
 
@@ -223,6 +242,18 @@ impl ParquetScanV2 {
         let mut counters = self.scanner.counters();
         counters.materialized_bytes += self.lending.dict_copied;
         counters
+    }
+
+    /// What this scan reserved, by part, and the most of each it has held.
+    pub fn memory(&self) -> ScanMemory {
+        let counters = self.scanner.counters();
+        ScanMemory {
+            page_peak: counters.page_arena_peak,
+            dictionary_peak: counters.dictionary_peak,
+            string_peak: counters.string_peak,
+            dictionary_copy_peak: self.lending.dict_held_peak,
+            ..self.reserved
+        }
     }
 
     /// Exclusive nanoseconds of page load versus value decode.
@@ -480,6 +511,8 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         source,
         dictionaries,
         dict_copied,
+        dict_held,
+        dict_held_peak,
         row_group,
         rows_lent,
         row_ids,
@@ -493,6 +526,7 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
             .for_each(|dictionary| *dictionary = None);
         *row_group = Some(batch.row_group);
         *rows_lent = 0;
+        *dict_held = 0;
     }
     let file_row_group = row_groups[batch.row_group];
     for (k, dictionary) in dictionaries.iter_mut().enumerate() {
@@ -509,6 +543,8 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         {
             let (entries, copied) = dictionary_entries(entries);
             *dict_copied += copied;
+            *dict_held += copied;
+            *dict_held_peak = (*dict_held_peak).max(*dict_held);
             *dictionary = Some(DictionaryValues {
                 scope: file_row_group,
                 column: columns[k],

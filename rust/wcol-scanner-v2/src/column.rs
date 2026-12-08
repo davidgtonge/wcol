@@ -134,6 +134,11 @@ impl Dictionaries {
             .saturating_add(bytes / 4)
     }
 
+    /// Bytes of the room the row group's dictionaries take.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
     /// Empty them, at the end of a row group. Its columns' dictionaries go with them, so its
     /// columns must not be filled again.
     pub fn clear(&mut self) {
@@ -337,6 +342,16 @@ impl Output {
         };
         let ids = id_rows(rows, ids).saturating_mul(size_of::<u32>());
         rows.saturating_add(values).saturating_add(ids)
+    }
+
+    /// Bytes of this column's string region its packed values take.
+    pub fn packed_bytes(&self) -> usize {
+        match self.values {
+            Values::Bytes {
+                used, lent: false, ..
+            } => used,
+            _ => 0,
+        }
     }
 
     pub fn rows(&self) -> usize {

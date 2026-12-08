@@ -30,6 +30,11 @@ pub struct Counters {
     pub batch_rows: u64,
     /// Peak live page-arena bytes, including pages a lent batch still pins.
     pub page_arena_peak: u64,
+    /// What dictionary room just large enough for the row group whose dictionaries took the
+    /// most would allocate, ends and acceptance bytes included: comparable to its reservation.
+    pub dictionary_peak: u64,
+    /// Peak bytes of packed byte-array values in one batch, of the string buffer.
+    pub string_peak: u64,
 }
 
 impl std::ops::Add for Counters {
@@ -49,6 +54,8 @@ impl std::ops::Add for Counters {
             batches: self.batches + rhs.batches,
             batch_rows: self.batch_rows + rhs.batch_rows,
             page_arena_peak: self.page_arena_peak.max(rhs.page_arena_peak),
+            dictionary_peak: self.dictionary_peak.max(rhs.dictionary_peak),
+            string_peak: self.string_peak.max(rhs.string_peak),
         }
     }
 }
@@ -64,7 +71,7 @@ mod tests {
     use super::Counters;
 
     #[test]
-    fn add_sums_each_field() {
+    fn add_sums_counts_and_keeps_the_larger_peak() {
         let a = Counters {
             plain_simd_rows: 1,
             dict_id_rows: 2,
@@ -77,6 +84,8 @@ mod tests {
             batches: 9,
             batch_rows: 90,
             page_arena_peak: 100,
+            dictionary_peak: 3,
+            string_peak: 30,
         };
         let b = Counters {
             plain_simd_rows: 10,
@@ -90,6 +99,8 @@ mod tests {
             batches: 1,
             batch_rows: 10,
             page_arena_peak: 40,
+            dictionary_peak: 5,
+            string_peak: 20,
         };
         assert_eq!(
             a + b,
@@ -105,6 +116,8 @@ mod tests {
                 batches: 10,
                 batch_rows: 100,
                 page_arena_peak: 100,
+                dictionary_peak: 5,
+                string_peak: 30,
             }
         );
     }

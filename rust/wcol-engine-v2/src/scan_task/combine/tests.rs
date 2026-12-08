@@ -8,8 +8,8 @@ use wcol_engine::for_v2::query::{PartialKeyPart, PartialStat};
 use wcol_engine::for_v2::stream::DictionaryValues;
 use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
-use crate::reducer_v2::frames::snapshot_of;
 use crate::reducer_v2::frames::project_frames;
+use crate::reducer_v2::frames::snapshot_of;
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
 
 const INT64: i32 = 2;
@@ -746,13 +746,21 @@ fn tuples_keep_their_groups_when_the_id_hash_grows() {
         },
     ];
     keyed.keep(None, rows);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..rows), Ok(rows));
+    assert_eq!(
+        key(&mut keyed, &schema, &inputs, &columns, 0..rows),
+        Ok(rows)
+    );
     assert_eq!(keyed.n_keys, rows);
     keyed.look_up(&mut combiner).unwrap();
-    let first: Vec<u32> = (0..rows).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
+    let first: Vec<u32> = (0..rows)
+        .map(|r| keyed.ids[keyed.refs[r] as usize])
+        .collect();
     // Again, until every tuple's group is cached: the hash may grow between segments.
     for _ in 0..3 {
-        assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..rows), Ok(rows));
+        assert_eq!(
+            key(&mut keyed, &schema, &inputs, &columns, 0..rows),
+            Ok(rows)
+        );
         keyed.look_up(&mut combiner).unwrap();
         let again: Vec<u32> = (0..rows)
             .map(|r| match keyed.refs[r] {

@@ -428,6 +428,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "batch_rows_avg": batch_avg,
                 "page_arena_peak": pipeline.page_arena_peak,
             },
+            "scan_memory": scan_memory(&pipeline.scan_memory),
         },
     });
     out["task_kind"] = json!(task_kind);
@@ -435,6 +436,24 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     out["task_combine_bytes"] = json!(task_combine_bytes);
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
     out
+}
+
+/// Each scan memory part's reservation beside the most of it a scan held (`null` where use
+/// is not measured: those parts are used whole).
+fn scan_memory(m: &wcol_engine_v2::scan_task::ScanMemory) -> Value {
+    let r = m.reserved;
+    let part = |reserved: usize, peak: Option<u64>| json!({ "reserved": reserved, "peak": peak });
+    json!({
+        "pages": part(r.pages, Some(m.page_peak)),
+        "dictionaries": part(r.dictionaries, Some(m.dictionary_peak)),
+        "dictionary_copy": part(m.dictionary_copy_reserved, Some(m.dictionary_copy_peak)),
+        "strings": part(r.strings, Some(m.string_peak)),
+        "outputs": part(r.outputs, None),
+        "reads": part(r.reads, None),
+        "header": part(r.header, None),
+        "row_ids": part(m.row_ids_reserved, None),
+        "bookkeeping": part(r.bookkeeping, None),
+    })
 }
 
 fn ms(time: Duration) -> f64 {

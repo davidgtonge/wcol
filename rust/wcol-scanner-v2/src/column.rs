@@ -99,7 +99,9 @@ pub struct Dictionaries {
     bytes: Vec<u8>,
     ends: Vec<u32>,
     used: usize,
-    /// One byte per dictionary entry, filled once when a fused dictionary is loaded.
+    /// One byte per dictionary entry, filled once when a fused dictionary is loaded. A
+    /// dictionary of `n` entries takes at least `4 * n` of `bytes`, so a quarter of them holds
+    /// every entry's byte.
     accept: Vec<u8>,
     accept_used: usize,
 }
@@ -120,7 +122,7 @@ impl Dictionaries {
             bytes: filled(bytes, 0)?,
             ends: filled(bytes / 4, 0)?,
             used: 0,
-            accept: filled(bytes, 0)?,
+            accept: filled(bytes / 4, 0)?,
             accept_used: 0,
         })
     }
@@ -129,7 +131,7 @@ impl Dictionaries {
     pub fn bytes_for(bytes: usize) -> usize {
         bytes
             .saturating_add(bytes / 4 * size_of::<u32>())
-            .saturating_add(bytes)
+            .saturating_add(bytes / 4)
     }
 
     /// Empty them, at the end of a row group. Its columns' dictionaries go with them, so its
@@ -174,13 +176,8 @@ impl Dictionaries {
                 page::dictionary(page, physical, entries, out)?;
             }
         }
+        // `n <= needs / 4`, so the acceptance bytes stay within a quarter of `used`.
         let accept_at = self.accept_used;
-        if accept_at.saturating_add(n) > self.accept.len() {
-            return Err(Problem::DictionaryTooLarge {
-                needs: accept_at + n,
-                free: self.accept.len().saturating_sub(accept_at),
-            });
-        }
         self.accept_used = accept_at + n;
         self.used += needs;
         Ok(Dictionary {

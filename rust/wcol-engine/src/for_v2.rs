@@ -88,8 +88,8 @@ pub mod scan {
     pub use crate::ops::parquet_source::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
     pub use crate::program::row_id::{row_id, RowPosition};
     pub use crate::program::scan_v2::{
-        chunk_columns, fragment_footer, groups_footer, scan_config, FragmentFooter, Scan, ScanV2,
-        ScanV2Error,
+        chunk_columns, dictionary_copy_bytes, fragment_footer, groups_footer, scan_config,
+        FragmentFooter, Scan, ScanV2, ScanV2Error,
     };
 }
 

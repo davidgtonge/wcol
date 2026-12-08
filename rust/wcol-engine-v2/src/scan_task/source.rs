@@ -19,7 +19,7 @@ use super::scan_memory::ScanMemory;
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::ClaimUnit;
 use wcol_engine::for_v2::scan::{
-    row_id, scan_config, RowPosition, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT,
+    dictionary_copy_bytes, row_id, scan_config, RowPosition, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT,
 };
 use wcol_engine::for_v2::stream::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 
@@ -184,7 +184,10 @@ impl ParquetScanV2 {
         let reserved = ScanMemory {
             reserved: reservation(&footer.footer, &config)
                 .map_err(|error| describe(error, &names, &footer.row_groups))?,
-            dictionary_copy_reserved: config.dictionary_bytes.saturating_mul(2),
+            dictionary_copy_reserved: dictionary_copy_bytes(
+                &footer.footer,
+                config.dictionary_bytes,
+            ),
             row_ids_reserved: row_ids.as_ref().map_or(0, |ids| {
                 ids.ids.len() * size_of::<i64>() + ids.present.len()
             }),

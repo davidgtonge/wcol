@@ -6,6 +6,7 @@
 use std::fmt;
 
 use wcol_scanner_v2::codec::Codec;
+use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsupported};
 use wcol_scanner_v2::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
@@ -291,11 +292,8 @@ fn largest(
 }
 
 /// The memory a scanner v2 scan of every column of `footer` with `scan` holds: the scanner's
-/// ([`bytes_for`]), the engine's copy of a row group's dictionaries, and the row-id column.
-///
-/// The copy is at most twice `dictionary_bytes`. The scanner charges a dictionary at least
-/// 4 bytes an entry, and the engine holds a number entry in 8 and a byte array as the
-/// scanner does, with one more offset.
+/// ([`bytes_for`]), the engine's copy of a row group's dictionaries
+/// ([`dictionary_copy_bytes`]), and the row-id column.
 pub fn scan_bytes(
     footer: &FragmentFooter,
     scan: &ScanV2,
@@ -303,12 +301,43 @@ pub fn scan_bytes(
 ) -> Result<usize, ScanV2Error> {
     let config = scan_config(scan, footer.columns.len(), batch_rows);
     let scanner = bytes_for(&footer.footer, &config).map_err(ScanV2Error::Scanner)?;
-    let dictionaries = config.dictionary_bytes.saturating_mul(2);
+    let dictionaries = dictionary_copy_bytes(&footer.footer, config.dictionary_bytes);
     let row_ids = match footer.row_id {
         Some(_) => batch_rows.saturating_mul(ROW_ID_BYTES),
         None => 0,
     };
     Ok(scanner.saturating_add(dictionaries).saturating_add(row_ids))
+}
+
+/// The most the engine's copy of a row group's dictionaries takes, when the scanner's take at
+/// most `dictionary_bytes` of its room: each dictionary's share of the room times how much
+/// larger the engine's form of its type is, at most, plus a few bytes for each column.
+///
+/// The scanner charges a dictionary of `n` entries the larger of its page and `4n` bytes. The
+/// engine widens numbers to 8 bytes, which is twice a 4-byte entry and the same as an 8-byte
+/// one, and holds byte arrays as their bytes and `n + 1` offsets: a PLAIN page's bytes, which
+/// hold a length an entry, plus one offset, or for fixed-length arrays of `w` bytes at most
+/// twice the larger of `4n` and `wn`. The room is shared, so the type that grows most bounds
+/// it. Each column's copy also holds its leading offset and two `Arc` blocks.
+pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize {
+    let dictionary_columns = (0..footer.columns.len()).filter(|&c| {
+        (0..footer.row_groups.len()).any(|g| {
+            let chunk = footer.chunk(g, c);
+            chunk.dictionary.is_some() || chunk.may_use(Encoding::Dictionary)
+        })
+    });
+    let growth = |c: usize| match footer.columns[c].layout.map(|l| l.physical) {
+        Ok(Physical::Int64 | Physical::Double | Physical::ByteArray) => 1,
+        _ => 2,
+    };
+    let (columns, most) = dictionary_columns.fold((0usize, 0usize), |(n, most), c| {
+        (n + 1, most.max(growth(c)))
+    });
+    let arc = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
+    let fixed = size_of::<u32>() + 2 * arc;
+    dictionary_bytes
+        .saturating_mul(most)
+        .saturating_add(columns.saturating_mul(fixed))
 }
 
 /// A row id's value and its present byte.

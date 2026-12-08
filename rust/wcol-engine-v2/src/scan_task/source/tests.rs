@@ -101,6 +101,77 @@ fn dictionaries_are_widened_as_the_engine_holds_them() {
     );
 }
 
+/// A dictionary that fills the scanner's room, charged as the scanner charges it, takes no
+/// more than `dictionary_copy_bytes` once the engine has copied it, whatever its type; and the
+/// types that do not grow are not charged twice over.
+#[test]
+fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
+    use wcol_scanner_v2::codec::Codec;
+    use wcol_scanner_v2::encoding::{Encoding, Physical};
+    use wcol_scanner_v2::footer::{self, Footer};
+    let footer_of = |physical| {
+        let column = footer::Column {
+            name: "c".into(),
+            layout: Ok(footer::Layout {
+                physical,
+                optional: false,
+            }),
+        };
+        let chunk = footer::Chunk {
+            start: 4,
+            len: 10,
+            uncompressed: 10,
+            dictionary: None,
+            codec: Ok(Codec::Uncompressed),
+            encodings: Some(Encoding::Dictionary.codes()),
+        };
+        Footer::new(vec![column], vec![1], vec![chunk]).unwrap()
+    };
+    let n = 1000;
+    let (four, eight) = (vec![0u8; 4 * n], vec![0u8; 8 * n]);
+    let bools = vec![1u8; n];
+    let ends = |width: u32| (1..=n as u32).map(|i| i * width).collect::<Vec<u32>>();
+    let (one, sixteen, empty) = (ends(1), ends(16), vec![0u32; n]);
+    let bytes = vec![b'x'; 16 * n];
+    // Each type's entries, and the scanner's charge: the larger of `4n` and the PLAIN page,
+    // which holds a 4-byte length before each byte array.
+    let cases = [
+        (Physical::Boolean, Entries::Bools(&bools), 4 * n, 2),
+        (Physical::Int32, Entries::Int32(&four), 4 * n, 2),
+        (Physical::Float, Entries::Float(&four), 4 * n, 2),
+        (Physical::Int64, Entries::Int64(&eight), 8 * n, 1),
+        (Physical::Double, Entries::Double(&eight), 8 * n, 1),
+        (
+            Physical::ByteArray,
+            Entries::Bytes(&one, &bytes[..n]),
+            5 * n,
+            1,
+        ),
+        (Physical::ByteArray, Entries::Bytes(&empty, &[]), 4 * n, 1),
+        (
+            Physical::FixedLenByteArray(1),
+            Entries::Bytes(&one, &bytes[..n]),
+            4 * n,
+            2,
+        ),
+        (
+            Physical::FixedLenByteArray(16),
+            Entries::Bytes(&sixteen, &bytes),
+            16 * n,
+            2,
+        ),
+    ];
+    for (physical, entries, charge, growth) in cases {
+        let (_, copied) = dictionary_entries(entries);
+        let charged = dictionary_copy_bytes(&footer_of(physical), charge);
+        assert!(
+            copied as usize <= charged,
+            "{physical:?}: {copied} > {charged}"
+        );
+        assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
+    }
+}
+
 #[test]
 fn columns_are_lent_as_they_are_under_their_catalog_ids() {
     let present = [1, 0, 1];

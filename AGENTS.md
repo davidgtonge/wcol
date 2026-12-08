@@ -251,6 +251,14 @@ This is the rule for every scanner and reducer kernel, not an optimization appli
 
 Borrowing changes lifetimes, so state the invariant explicitly. A buffer lives as long as anything still borrows from it, not as long as the unit that consumed it: a page stays pinned while any lent value remains, and a batch is a consumption boundary, not a memory ownership boundary.
 
+### 14. State must stay valid for as long as it is used
+
+Caches, reservations and recorded positions are state with a lifetime. State the invariant that keeps each valid, and test it at its edges.
+
+- **A cached identity stays valid for the cache's lifetime.** A key like an address identifies its value only while that value is alive: whoever caches by address holds the value too. (A freed dictionary's address reused by the next one made a stale acceptance table pass the wrong rows.)
+- **Reservations derive from the representation.** Size a buffer from what its contents actually need, and write down the bound it relies on. (One acceptance byte per entry, with every entry charged at least 4 bytes, is a quarter of the dictionary room, not all of it.)
+- **Storage does not move while positions into it are outstanding.** Grow or compact only at a boundary where nothing holds an index into it. (A tuple cache that grew mid-segment moved the slots its pending groups were about to fill.)
+
 ## Acceptance standard
 
 Before considering the work complete, ask:

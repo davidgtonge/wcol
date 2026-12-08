@@ -1487,4 +1487,47 @@ mod tests {
         let out = holding(Physical::Int64, IdRoom::None, &[1, 1]);
         let _ = out.view(3, &[], None, None);
     }
+
+    /// Narrow entries (a byte, a bit, nothing) are still charged 4 bytes each, so dictionaries
+    /// that fill the room exactly also fill the acceptance quarter exactly, and no further.
+    #[test]
+    fn narrow_and_empty_entries_fill_the_room_and_its_acceptance_quarter_together() {
+        let n = 16;
+        let bools = [0b1010_1010u8, 0xff];
+        let empty = [0u8; 64]; // 16 zero lengths
+        let one_byte: Vec<u8> = (0..16).collect();
+        let cases = [
+            (&bools[..], Physical::Boolean),
+            (&empty[..], Physical::ByteArray),
+            (&one_byte[..], Physical::FixedLenByteArray(1)),
+        ];
+        let mut dictionaries = Dictionaries::new(cases.len() * 4 * n).unwrap();
+        let added: Vec<Dictionary> = cases
+            .iter()
+            .map(|&(page, physical)| dictionaries.add(page, physical, n as u32).unwrap())
+            .collect();
+        assert_eq!(dictionaries.used, dictionaries.bytes.len());
+        assert_eq!(dictionaries.accept_used, dictionaries.accept.len());
+        assert!(added.iter().all(|&d| dictionaries.accept(d).len() == n));
+        let bits: Vec<u8> = (0..n as u8)
+            .map(|i| u8::from(i % 2 == 1 || i >= 8))
+            .collect();
+        assert_eq!(
+            dictionaries.entries(added[0], Physical::Boolean),
+            Entries::Bools(&bits)
+        );
+        assert_eq!(
+            dictionaries.entries(added[1], Physical::ByteArray),
+            Entries::Bytes(&[0; 16], &[])
+        );
+        let ends: Vec<u32> = (1..=16).collect();
+        assert_eq!(
+            dictionaries.entries(added[2], Physical::FixedLenByteArray(1)),
+            Entries::Bytes(&ends, &one_byte)
+        );
+        assert!(matches!(
+            dictionaries.add(&[1], Physical::Boolean, 1),
+            Err(Problem::DictionaryTooLarge { needs: 4, free: 0 })
+        ));
+    }
 }

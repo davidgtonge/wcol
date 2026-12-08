@@ -270,6 +270,8 @@ fn selection_words(selection: &SelectionMask) -> std::borrow::Cow<'_, [u32]> {
 pub struct BatchFilter {
     filters: Vec<ColumnFilter>,
     scratch: Vec<wcol_predicate::DictScratch>,
+    /// Each filter's scratch dictionary, held while its table is cached.
+    held: Vec<filter::Held>,
     width: usize,
 }
 
@@ -283,6 +285,7 @@ impl BatchFilter {
         Ok(filter::compile(predicates, catalog).map(|filters| {
             let scratch = wcol_predicate::scratch_for(&filters);
             Self {
+                held: vec![filter::Held::default(); filters.len()],
                 filters,
                 scratch,
                 width: catalog.len(),
@@ -302,7 +305,13 @@ impl BatchFilter {
         let _phase = phase(&PHASE_FILTER_NS);
         let cols = cols_of(batch, self.width)?;
         let mut mask = mask::full_mask(rows);
-        filter::evaluate_conjunction(&self.filters, &mut self.scratch, &cols, &mut mask)?;
+        filter::evaluate_conjunction(
+            &self.filters,
+            &mut self.scratch,
+            &mut self.held,
+            &cols,
+            &mut mask,
+        )?;
         Ok(SelectionMask::from_words(rows, mask))
     }
 
@@ -329,7 +338,13 @@ impl BatchFilter {
         let cols = cols_of(batch, self.width)?;
         words.resize(mask::words_for(rows), 0);
         mask::clear_tail(&mut words, rows);
-        filter::evaluate_conjunction(&self.filters, &mut self.scratch, &cols, &mut words)?;
+        filter::evaluate_conjunction(
+            &self.filters,
+            &mut self.scratch,
+            &mut self.held,
+            &cols,
+            &mut words,
+        )?;
         Ok(SelectionMask::from_words(rows, words))
     }
 }

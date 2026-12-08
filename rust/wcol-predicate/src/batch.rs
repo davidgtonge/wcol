@@ -5,9 +5,7 @@ use std::sync::Arc;
 use crate::float::FloatPred;
 use crate::integer::IntPred;
 use crate::mask;
-use crate::text::{
-    dict_entry_slice, retain_slices, test_bytes, utf8_span, TextPred,
-};
+use crate::text::{dict_entry_slice, retain_slices, test_bytes, utf8_span, TextPred};
 
 /// One input column of a batch, by catalog id.
 #[derive(Clone, Copy)]
@@ -61,10 +59,13 @@ pub enum CompiledPredicate {
     Text(TextPred),
 }
 
-/// Caller-owned dictionary acceptance. Identity and buffer lifetime stay with the executor.
+/// Caller-owned dictionary acceptance, known by its dictionary's buffer addresses. An address
+/// names a dictionary only while it is alive: the executor keeps a dictionary alive for as
+/// long as its scratch may be reused, or another one allocated at the same address would take
+/// its cached table.
 #[derive(Clone, Debug, Default)]
 pub struct DictScratch {
-    identity: usize,
+    identity: [usize; 2],
     acceptance: Vec<u8>,
 }
 
@@ -94,7 +95,7 @@ impl Filter {
 impl DictScratch {
     fn fill<T: Copy>(
         &mut self,
-        identity: usize,
+        identity: [usize; 2],
         entries: &[T],
         predicate: impl Fn(T) -> bool,
     ) -> &[u8] {
@@ -106,7 +107,7 @@ impl DictScratch {
         &self.acceptance
     }
 
-    fn lazy(&mut self, identity: usize, len: usize) -> &mut [u8] {
+    fn lazy(&mut self, identity: [usize; 2], len: usize) -> &mut [u8] {
         if self.identity != identity || self.acceptance.len() != len {
             self.acceptance.clear();
             self.acceptance.resize(len, 0xFF);
@@ -183,7 +184,7 @@ fn retain_int(
             nulls,
             entries,
         } => {
-            let table = scratch.fill(dict_id(entries), entries, |v| pred.test(v));
+            let table = scratch.fill([dict_id(entries), 0], entries, |v| pred.test(v));
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -225,7 +226,7 @@ fn retain_float(
             nulls,
             entries,
         } => {
-            let table = scratch.fill(dict_id(entries), entries, |v| pred.test(v));
+            let table = scratch.fill([dict_id(entries), 0], entries, |v| pred.test(v));
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -272,7 +273,7 @@ fn retain_text(
             offsets,
             bytes,
         } => {
-            let identity = dict_id(offsets) ^ dict_id(bytes).rotate_left(1);
+            let identity = [dict_id(offsets), dict_id(bytes)];
             let entry_count = offsets.len().saturating_sub(1);
             let table = scratch.lazy(identity, entry_count);
             mask::retain(mask, |row| {

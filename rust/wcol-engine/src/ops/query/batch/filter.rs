@@ -1,5 +1,7 @@
 //! Column-at-a-time filter kernels: adapter from engine IR to [`wcol_predicate`].
 
+use std::sync::Arc;
+
 use super::{ColRef, Cols};
 use crate::ir::{CatalogColumn, CmpOp, Predicate, Scalar};
 use wcol_predicate::batch::{ColView, DictScratch, Filter};
@@ -16,13 +18,53 @@ pub(crate) fn compile(predicates: &[Predicate], catalog: &[CatalogColumn]) -> Op
     wcol_predicate::compile(&specs, &columns)
 }
 
+/// The dictionary a filter's scratch table was computed from. The scratch knows a dictionary
+/// by its address, and each row group brings a new one: holding the last keeps its address
+/// from being the next one's while the table is cached.
+#[derive(Clone, Default)]
+pub(crate) enum Held {
+    #[default]
+    Nothing,
+    Int(Arc<Vec<i64>>),
+    Float(Arc<Vec<f64>>),
+    Bytes(Arc<Vec<u32>>, Arc<Vec<u8>>),
+}
+
+impl Held {
+    /// Hold `col`'s dictionary, unless it is the one already held.
+    fn hold(&mut self, col: Option<&ColRef<'_>>) {
+        let held = match (col, &*self) {
+            (Some(ColRef::Dict { entries, .. }), Held::Int(h)) if Arc::ptr_eq(entries, h) => return,
+            (Some(ColRef::DictF64 { entries, .. }), Held::Float(h)) if Arc::ptr_eq(entries, h) => {
+                return
+            }
+            (Some(ColRef::DictBytes { offsets, bytes, .. }), Held::Bytes(o, b))
+                if Arc::ptr_eq(offsets, o) && Arc::ptr_eq(bytes, b) =>
+            {
+                return
+            }
+            (Some(ColRef::Dict { entries, .. }), _) => Held::Int(Arc::clone(entries)),
+            (Some(ColRef::DictF64 { entries, .. }), _) => Held::Float(Arc::clone(entries)),
+            (Some(ColRef::DictBytes { offsets, bytes, .. }), _) => {
+                Held::Bytes(Arc::clone(offsets), Arc::clone(bytes))
+            }
+            _ => return,
+        };
+        *self = held;
+    }
+}
+
 /// AND the predicates onto `mask`. Each one tests only rows that are still selected.
 pub(crate) fn evaluate_conjunction(
     filters: &[Filter],
     scratch: &mut [DictScratch],
+    held: &mut [Held],
     cols: &Cols<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
+    for (filter, held) in filters.iter().zip(held.iter_mut()) {
+        held.hold(cols.get(filter.column() as usize).and_then(Option::as_ref));
+    }
     let views = cols_to_views(cols);
     wcol_predicate::evaluate_conjunction(filters, scratch, &views, mask)
 }

@@ -5,6 +5,7 @@ pub mod combine;
 pub mod copy_stats;
 pub mod program;
 pub mod source;
+#[cfg(test)]
 pub mod split_combine;
 pub mod task;
 pub mod timings;

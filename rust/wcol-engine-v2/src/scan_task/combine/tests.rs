@@ -9,7 +9,8 @@ use wcol_engine::for_v2::stream::DictionaryValues;
 use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
 use crate::reducer_v2::frames::snapshot_of;
-use crate::scan_task::split_combine::{end_stream, group_rows, project_frames, reduce};
+use crate::reducer_v2::frames::project_frames;
+use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
 
 const INT64: i32 = 2;
 const DOUBLE: i32 = 5;
@@ -1722,10 +1723,9 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
         end_stream(&mut frames);
         reduce(dist_schema.clone(), &[&frames], 4 << 20, 0, None, None).unwrap()
     };
-    let mut ord_union = project_frames(&ord_schema, &union, &ord_reduced.bytes).unwrap();
-    let mut dist_union = project_frames(&dist_schema, &union, &dist_reduced.bytes).unwrap();
-    end_stream(&mut ord_union);
-    end_stream(&mut dist_union);
+    // Projection keeps each stream's End frame.
+    let ord_union = project_frames(&ord_schema, &union, &ord_reduced.bytes).unwrap();
+    let dist_union = project_frames(&dist_schema, &union, &dist_reduced.bytes).unwrap();
     let merged = reduce(
         union.clone(),
         &[&ord_union, &dist_union],

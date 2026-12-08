@@ -376,8 +376,9 @@ with bounded edges, rather than a tier-by-tier loop over edges buffered without 
 - **`ReducerV2` is checked `Send` at compile time** (`native-host.md` section 7), so v2's
   drivers stay movable between threads. The session is not `Send` yet: the engine's driver
   holds its spill bridge in an `Rc` until cut-over. The single-thread executor needs neither.
-- `run_hash_aggregate`, `run_graph` and `query_bench` stay, to move onto it at cut-over
-  (decision 5).
+- `run_hash_aggregate` and `run_graph` stay, to move onto it at cut-over (decision 5).
+  `query_bench` was deleted on 2026-12-08: it drove only the engine host, and `native_bench`
+  benchmarks v2.
 
 Tests:
 - The `"host"` hint: `engine`, `v2`, absent, invalid, and `"reducer"` refused.

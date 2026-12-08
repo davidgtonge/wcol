@@ -179,11 +179,6 @@ path = "tests/plan/hand_parser_clickbench.rs"
 required-features = ["native"]
 
 [[bin]]
-name = "query_bench"
-path = "src/bin/query_bench.rs"
-required-features = ["native"]
-
-[[bin]]
 name = "scan_v2_sizes"
 path = "src/bin/scan_v2_sizes.rs"
 required-features = ["native"]

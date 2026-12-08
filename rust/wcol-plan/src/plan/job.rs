@@ -3,15 +3,11 @@
 //! SQL still chooses the rows. This module checks the request and, once the caller
 //! has the query's output field names, binds `partitionBy` to those fields.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::plan::distributed::{
-    task_id_hex, verify_output_manifest, verify_scan_task_coverage, OutputObjectRecord,
-    ParquetOutputPolicy, ScanTaskInput, TaskId,
-};
-use crate::plan::physical::IngestGroup;
+use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::sql_parser::{parse_statement, KMeansOptions, Statement};
 
 /// One object. A prefix, a glob, and a list are not a source.
@@ -175,107 +171,6 @@ pub fn bind_partition_columns(
         indexes.push(u32::try_from(index).map_err(|_| "output column index does not fit")?);
     }
     Ok(indexes)
-}
-
-/// `<prefix>_manifest.json`. A prefix of `hits/` publishes `hits/_manifest.json`.
-pub fn manifest_object_key(prefix: &str) -> String {
-    if prefix.ends_with('/') {
-        format!("{prefix}_manifest.json")
-    } else {
-        format!("{prefix}/_manifest.json")
-    }
-}
-
-/// First job id for a client key. A missing key always starts a new job.
-#[derive(Clone, Debug, Default)]
-pub struct IdempotencyTable {
-    jobs: HashMap<String, String>,
-}
-
-impl IdempotencyTable {
-    pub fn start(&mut self, key: Option<&str>, job_id: impl Into<String>) -> String {
-        let job_id = job_id.into();
-        let Some(key) = key else {
-            return job_id;
-        };
-        self.jobs.entry(key.to_string()).or_insert(job_id).clone()
-    }
-}
-
-/// Objects one successful attempt wrote. A later attempt of the same task replaces it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttemptReport {
-    pub task_id: TaskId,
-    pub attempt: u32,
-    pub objects: Vec<OutputObjectRecord>,
-}
-
-/// Accepted attempts. Publication keeps only the current successful attempt of each planned task.
-#[derive(Clone, Debug, Default)]
-pub struct AttemptLog {
-    current: HashMap<TaskId, AttemptReport>,
-}
-
-impl AttemptLog {
-    pub fn accept(&mut self, report: AttemptReport) -> Result<(), String> {
-        if report.objects.is_empty() {
-            return Err("attempt published no objects".into());
-        }
-        for object in &report.objects {
-            if object.task_id != report.task_id || object.attempt != report.attempt {
-                return Err("output record does not match the attempt".into());
-            }
-            if object.object_key.is_empty() {
-                return Err("output object key is empty".into());
-            }
-        }
-        if let Some(existing) = self.current.get(&report.task_id) {
-            if existing.attempt > report.attempt {
-                return Err(format!(
-                    "stale attempt {} for task {}",
-                    report.attempt,
-                    task_id_hex(&report.task_id)
-                ));
-            }
-            if existing.attempt == report.attempt {
-                if existing.objects == report.objects {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "attempt {} for task {} reported different objects",
-                    report.attempt,
-                    task_id_hex(&report.task_id)
-                ));
-            }
-        }
-        self.current.insert(report.task_id.clone(), report);
-        Ok(())
-    }
-
-    /// The commit set. Every planned scan task has one accepted attempt, and the
-    /// output records pass [`verify_output_manifest`].
-    pub fn publish(
-        &self,
-        groups: &[IngestGroup],
-        tasks: &[ScanTaskInput],
-    ) -> Result<Vec<OutputObjectRecord>, String> {
-        verify_scan_task_coverage(groups, tasks)?;
-        let mut records = Vec::new();
-        for task in tasks {
-            let report = self.current.get(&task.task_id).ok_or_else(|| {
-                format!(
-                    "task {} has no successful attempt",
-                    task_id_hex(&task.task_id)
-                )
-            })?;
-            records.extend(report.objects.clone());
-        }
-        if self.current.len() != tasks.len() {
-            return Err("attempt log has a task that was not planned".into());
-        }
-        verify_output_manifest(&records)?;
-        Ok(records)
-    }
 }
 
 fn parse_json(
@@ -490,7 +385,6 @@ mod tests {
         assert_eq!(job.bind_partition_by(&fields).unwrap(), vec![0]);
         let err = job.bind_partition_by(&["UserID".into()]).unwrap_err();
         assert!(err.contains("not an output column"), "{err}");
-        assert_eq!(manifest_object_key("hits/"), "hits/_manifest.json");
         assert_eq!(job.idempotency_key(), Some("client-token"));
     }
 
@@ -577,50 +471,5 @@ mod tests {
         ] {
             assert!(parse_job_request(&body(bad)).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn a_later_attempt_replaces_the_published_objects() {
-        let groups = vec![IngestGroup {
-            row_group: 42,
-            rows: 10,
-            chunks: Vec::new(),
-        }];
-        let tasks = vec![ScanTaskInput {
-            task_id: TaskId(7),
-            source_row_groups: vec![42],
-        }];
-        let mut log = AttemptLog::default();
-        log.accept(report(1, "old")).unwrap();
-        log.accept(report(2, "new")).unwrap();
-        assert!(log.accept(report(1, "late")).is_err());
-        let published = log.publish(&groups, &tasks).unwrap();
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].attempt, 2);
-        assert!(published[0].object_key.contains("new"));
-    }
-
-    fn report(attempt: u32, name: &str) -> AttemptReport {
-        let task_id = TaskId(7);
-        AttemptReport {
-            task_id: task_id.clone(),
-            attempt,
-            objects: vec![OutputObjectRecord {
-                task_id,
-                attempt,
-                object_key: format!("_jobs/job/{name}.parquet"),
-                rows: 3,
-                bytes: 10,
-                partition_values: vec!["2013-07-01".into()],
-            }],
-        }
-    }
-
-    #[test]
-    fn the_same_idempotency_key_returns_the_first_job() {
-        let mut table = IdempotencyTable::default();
-        assert_eq!(table.start(Some("client-token"), "job-1"), "job-1");
-        assert_eq!(table.start(Some("client-token"), "job-2"), "job-1");
-        assert_eq!(table.start(None, "job-3"), "job-3");
     }
 }

@@ -12,10 +12,8 @@ pub mod job_plan;
 pub mod late_rows;
 pub mod logical;
 pub mod logical_from_parser;
-pub mod logical_wire;
 pub mod node_fragment;
 pub mod output_plan;
-pub mod page_compaction;
 pub mod parquet_concat;
 pub mod physical_plan;
 pub mod query_dispatch;
@@ -37,12 +35,7 @@ pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, encode_coordinator_program, CoordinatorStep,
     ExportColumn,
 };
-pub use distributed::{
-    attempt_object_key, coordinator_reduce_finalize_rows, coordinator_reduce_partials,
-    estimate_output_bytes, verify_output_manifest, verify_scan_task_coverage,
-    workers_for_target_file, OutputObjectRecord, ParquetOutputPolicy, ScanTaskInput, SourceVersion,
-    TaskId,
-};
+pub use distributed::coordinator_reduce_partials;
 pub use execution_graph::{
     attach_output_plan, edge_transport, encode_execution_plan_wire, execution_plan_from_dispatch,
     worker_slot, EdgeTransport, ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind,
@@ -50,12 +43,8 @@ pub use execution_graph::{
     WIRE_TAG_METADATA_PARTIAL,
 };
 pub use hash_group::{run_hash_aggregate, HashAggregateStats};
-pub use job::{
-    bind_partition_columns, manifest_object_key, parse_job_request, AttemptLog, AttemptReport,
-    IdempotencyTable, JobRequest, NamedObject, ObjectLocation,
-};
+pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 pub use logical_from_parser::{lower_query_plan, lower_sql_v0_to_logical};
-pub use logical_wire::{decode_logical_plan, encode_logical_plan, LogicalWireError};
 pub use node_fragment::{
     decode_node_fragment, encode_node_fragment, encode_node_fragment_program, node_fragments,
     FragmentError, FragmentStep, FragmentTail, NodeFragment,
@@ -66,13 +55,7 @@ pub use output_plan::{
     plan_has_global_sort_or_limit, OutputDestination, OutputFinalizer, OutputFormat, OutputLayout,
     OutputPlan,
 };
-pub use page_compaction::{
-    catalog_from_leaves, encode_page_compact_wire, plan_page_compaction,
-    plan_preserve_row_group_concat, validate_compaction_inputs, verify_page_compaction_manifest,
-    CompactionInputFile, CopySegment, MergedColumnPlan, MergedRowGroupPlan, PageCompactionPartPlan,
-    PageCompactionPartRecord, PageCompactionPlan, PageCompactionPolicy,
-};
-pub use parquet_concat::{concat_parquet_row_groups, CommittedParquetShard};
+pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
     estimated_distinct_groups, hash_reducer_count, lower_to_physical, AggExpr, AggKind, ByteSpan,
     ChunkMeta, CmpOp, Compare, FetchPiece, FetchRequest, Literal, LogicalOp, LogicalRead, NodeId,

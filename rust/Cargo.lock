@@ -609,7 +609,6 @@ dependencies = [
  "wcol-engine",
  "wcol-engine-v2",
  "wcol-plan",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -666,7 +665,6 @@ dependencies = [
  "thiserror",
  "wcol-engine",
  "wcol-engine-v2",
- "xxhash-rust",
 ]
 
 [[package]]

@@ -13,62 +13,10 @@ use std::cell::RefCell;
 use std::slice;
 
 use crate::error::{clear_last_error, set_last_error, WcolError};
-use crate::ir::CatalogColumn;
-use crate::plan::columns_for_sql;
-use crate::program::stream_program::PlanCursor;
 
 thread_local! {
     static PLAN_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Catalog bytes (`encode_catalog`) + SQL → needed column ids in `out` (`u32` count, then ids).
-/// Returns bytes written, or `0` on error.
-#[no_mangle]
-pub unsafe extern "C" fn wcol_columns_for_sql(
-    catalog_ptr: *const u8,
-    catalog_len: u32,
-    sql_ptr: *const u8,
-    sql_len: u32,
-    out_ptr: *mut u8,
-    out_cap: u32,
-) -> u32 {
-    if catalog_ptr.is_null()
-        || catalog_len == 0
-        || sql_ptr.is_null()
-        || sql_len == 0
-        || out_ptr.is_null()
-        || out_cap < 4
-    {
-        return ffi_fail("invalid columns_for_sql buffer");
-    }
-    let catalog_bytes = slice::from_raw_parts(catalog_ptr, catalog_len as usize);
-    let mut cursor = PlanCursor::new(catalog_bytes);
-    let catalog: Vec<CatalogColumn> = match cursor.catalog() {
-        Ok(c) => c,
-        Err(e) => return ffi_fail_msg(format!("catalog: {e}")),
-    };
-    let sql_bytes = slice::from_raw_parts(sql_ptr, sql_len as usize);
-    let sql = match std::str::from_utf8(sql_bytes) {
-        Ok(s) => s,
-        Err(_) => return ffi_fail("sql is not utf-8"),
-    };
-    let needed = match columns_for_sql(sql, &catalog) {
-        Ok(n) => n,
-        Err(e) => return ffi_fail_msg(e),
-    };
-    let out_len = 4 + needed.columns.len() * 4;
-    if out_len > out_cap as usize {
-        return ffi_fail("columns_for_sql output buffer too small");
-    }
-    let out = slice::from_raw_parts_mut(out_ptr, out_cap as usize);
-    out[..4].copy_from_slice(&(needed.columns.len() as u32).to_le_bytes());
-    for (i, id) in needed.columns.iter().enumerate() {
-        let at = 4 + i * 4;
-        out[at..at + 4].copy_from_slice(&id.to_le_bytes());
-    }
-    clear_last_error();
-    out_len as u32
 }
 
 /// Plan a query from SQL and a Parquet footer (see [`plan_query_dispatch_wire`](crate::plan::plan_query_dispatch_wire)).
@@ -278,10 +226,9 @@ unsafe impl Send for FfiSymbol {}
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 10;
+pub const EXPORTED_FFI_LEN: usize = 9;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
-    FfiSymbol(wcol_columns_for_sql as *const ()),
     FfiSymbol(wcol_plan_query as *const ()),
     FfiSymbol(wcol_plan_output_ptr as *const ()),
     FfiSymbol(wcol_result_json as *const ()),

@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_offsets_survive_lowering_and_the_logical_wire() {
+    fn aggregate_offsets_survive_lowering() {
         let sql = "SELECT SUM(UserID), SUM(UserID + 1), SUM(UserID + 2) FROM hits";
         let logical = lower_sql_v0_to_logical(sql, &hits_columns(), "hits").unwrap();
         let LogicalOp::Aggregate { aggregates, .. } = &logical.root else {
@@ -279,10 +279,6 @@ mod tests {
             text.contains("sum(1 +1)") && text.contains("sum(1 +2)"),
             "{text}"
         );
-
-        let bytes = crate::plan::logical_wire::encode_logical_plan(&logical);
-        let back = crate::plan::logical_wire::decode_logical_plan(&bytes).unwrap();
-        assert_eq!(back, logical);
 
         // Physical aggregates lower to the engine IR with the same offsets.
         let ir = crate::plan::to_ir::aggregates(aggregates).unwrap();

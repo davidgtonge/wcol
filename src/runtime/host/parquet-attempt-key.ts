@@ -1,4 +1,4 @@
-/** Canonical attempt object keys (matches Rust `attempt_object_key`). */
+/** Where an attempt writes: a retry gets a new `attempt`, so two tries never share an R2 key. */
 
 export function taskIdHex(taskId: number): string {
   const view = new DataView(new ArrayBuffer(8));

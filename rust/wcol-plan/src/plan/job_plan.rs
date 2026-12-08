@@ -718,16 +718,17 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
+/// Page copy reads only the footers; the host still sends each file's size.
 pub fn concat_program_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count);
     for _ in 0..count {
-        let file_size = take_u64(&mut cur)?;
+        take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
         let plan = crate::formats::parquet::plan_footer(footer_bytes)
             .map_err(|err| format!("footer: {err}"))?;
-        footers.push((file_size, plan));
+        footers.push(plan);
     }
     crate::plan::parquet_concat::concat_program_from_footers(&footers)
 }

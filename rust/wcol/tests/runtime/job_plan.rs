@@ -513,7 +513,7 @@ fn finaliser_concat_copies_every_input_into_one_file() {
     let input = parts[0].as_slice();
     let plans: Vec<_> = [input, input]
         .iter()
-        .map(|file| (file.len() as u64, footer(file).plan))
+        .map(|file| footer(file).plan)
         .collect();
     let program = wcol::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
     let merged = run_task(&[input, input], &program, &[], &[]);

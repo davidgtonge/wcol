@@ -48,14 +48,7 @@ pub use formats::parquet::{ParquetDecode, ParquetEncode, ParquetEncodeConfig};
 pub use ir::CatalogColumn;
 pub use ops::query::{encoded_partials_equivalent, partial_first_sum_i, SelectionMask};
 pub use plan::columns_for_sql;
-pub use plan::{
-    attempt_object_key, coordinator_reduce_finalize_rows, coordinator_reduce_partials,
-    estimate_output_bytes, plan_page_compaction, verify_output_manifest,
-    verify_page_compaction_manifest, verify_scan_task_coverage, workers_for_target_file,
-    CompactionInputFile, IngestMemoryProfile, OutputObjectRecord, PageCompactionPartRecord,
-    PageCompactionPlan, PageCompactionPolicy, ParquetOutputPolicy, ScanTaskInput, SourceVersion,
-    TaskId,
-};
+pub use plan::{coordinator_reduce_partials, IngestMemoryProfile};
 pub use stream::OwnedWcolBatch;
 pub use wcol_engine::spill;
 pub use wcol_engine::stream::native_poll;

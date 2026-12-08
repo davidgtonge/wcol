@@ -11,7 +11,6 @@ wcol-engine-v2 = { path = "../wcol-engine-v2" }
 # Field-level thrift for rewriting a source footer in a row-group split.
 compact-parquet-thrift = "0.4.0"
 thiserror = "2"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde_json = "1"
 
 [features]

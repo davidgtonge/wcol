@@ -43,7 +43,6 @@ pub mod stream;
 pub mod table;
 #[cfg(test)]
 mod testutil;
-pub mod upsert_bench;
 
 use agg::AggError;
 pub use combine::CombineStats;

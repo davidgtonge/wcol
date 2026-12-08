@@ -43,7 +43,7 @@ Checked in `wcol-phase6`:
   - `ParquetEncode` has direct methods (`push_rows`, `finish_file`, `take_output`).
     `PartitionedParquetEncode` has them privately, behind `Operator::poll`.
 - **Combine:** v2's `Combiner` (`bytes_for`, `new`, `pass`, `group_ids`, `update`, `flush`,
-  `next_frame`), with `put_key` for the keys and `agg::Input` for each aggregate's values.
+  `next_frame_into`), with `put_key` for the keys and `agg::Input` for each aggregate's values.
 - **The stream pool:** a driver is an opcode in `open_graph`, a `Driver` variant, and a step
   function. Reads use the `read_at` slot that `Driver::Graph` uses today. Claims are reads at
   `CLAIM_TICKETS`, so they need nothing new.
@@ -89,12 +89,10 @@ Checked in `wcol-phase6`:
      planning error, never a fallback.
 3. **One pure step per batch,** for each output:
    - **Combine:**
-     - `one_row_states(view, selection, from_row, scratch) -> rows_built` writes keys, states
-       and sketches into scratch allocated at open.
-     - `Combiner::add` takes them, and a short take means flush, drain, then add the rest.
+     - The kept rows' keys go to `Combiner::group_ids`, and their raw values to `update` (or a
+       fold's partial to `merge_group`). A short take means flush, drain, then ask again for
+       the rest.
      - `pass` counts the selected rows.
-     - Scratch is bounded in bytes, not rows, because a string key can be up to
-       `max_key_bytes`. So a batch can take several builds.
    - **Rows:**
      - project copies the selected rows once;
      - then top-k, a range split, or Parquet;
@@ -106,7 +104,8 @@ Checked in `wcol-phase6`:
    - This needs one addition to the combiner: `next_partition() -> Option<u32>`, the next
      frame's partition before it is staged. Then the task asks for a frame only when that port
      has room.
-   - Today `next_frame` moves on at once, so a frame for a full port would need copying.
+   - `next_frame_into` encodes the frame into the slot the host lends; the combiner has no
+     frame buffer of its own (2026-12-08).
    - **Forwarded rows are written from the lent batch (2026-12-08).** Local aggregation goes
      Batch → Group table → Partition order → Frame; forwarding goes Batch → Partition order →
      Frame, through the same sort and drain. A forwarded drain reads each row's key and values
@@ -426,8 +425,8 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     (`batch_rows` rows, and string bytes of the longest key a frame holds plus 64 KiB). A key
     longer than a frame holds is an error naming the key's columns, as the combiner's
     `KeyTooLong` would be.
-- **A full combiner mid-batch (the user's choice 1, the batch lent again).** `Combiner::add`
-  taking fewer than a build's partials records the batch row to go on from, and flushes.
+- **A full combiner mid-batch (the user's choice 1, the batch lent again).** `group_ids` or
+  `update` taking fewer than the batch's rows records the batch row to go on from, and flushes.
   Once its frames have gone, the task takes the same batch again with
   `ParquetScanV2::lent`, which rebuilds the views over `Scanner::lent` without advancing row
   ids or dictionaries, re-runs the filter, and goes on from that row. Nothing is copied.

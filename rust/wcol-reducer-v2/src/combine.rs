@@ -23,7 +23,7 @@ use crate::encode::encode_one;
 use crate::frame::{self, Label, Rows};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, upsert, Batch, Consumed, Group, GroupTable};
+use crate::table::{self, clear, group, Group, GroupTable};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -65,10 +65,10 @@ pub struct CombinerConfig {
     /// Reducers, at least 1.
     pub partitions: u32,
     pub route: Route,
-    /// The longest frame [`Combiner::next_frame`] writes, header included: the slot a host
-    /// copies frames into whole. At most [`MAX_FRAME`], and at least a frame of one group with
-    /// no string values and its sketches at their largest. A smaller frame costs less memory
-    /// and holds shorter string keys.
+    /// The longest frame [`Combiner::next_frame_into`] writes, header included: the slot a host
+    /// lends it. At most [`MAX_FRAME`], and at least a frame of one group with
+    /// no string values and its sketches at their largest. A smaller frame needs a smaller
+    /// slot and holds shorter string keys.
     pub frame_bytes: usize,
     /// Whether this combiner hashes locally, forwards, or decides from the first window.
     pub mode: CombineMode,
@@ -158,13 +158,11 @@ pub struct Combiner {
     starts: Box<[u32]>,
     /// Frames waiting to be taken; `None` while filling.
     drain: Drain,
-    /// The frame written when the caller lends no buffer.
-    frame: Box<[u8]>,
     /// One forwarded row's partial, encoded on its way into the frame.
     row: Box<[u64]>,
     /// Sort lent rows by partition and write them as one-row partials, skipping the table.
     forwarding: bool,
-    /// Rows applied through [`Combiner::add`], [`Combiner::update`] or [`Combiner::forward`].
+    /// Rows applied through [`Combiner::update`], [`Combiner::forward`] or a fold.
     consumed: u64,
     /// [`consumed`] at the last flush, so Adaptive sees this filling's rows.
     adapt_seen: u64,
@@ -366,7 +364,7 @@ fn frame_len(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
 impl Combiner {
     /// The bytes [`Combiner::new`] allocates for `config`, or why it would fail.
     pub fn bytes_for(config: &CombinerConfig) -> Result<usize, ConfigError> {
-        let payload = payload(config)?;
+        payload(config)?;
         let rw = config.schema.row_words();
         let table = match starts_forward(config) {
             true => 0,
@@ -378,17 +376,13 @@ impl Combiner {
                 .checked_mul(2)?
                 .checked_add(config.partitions as usize + 1)?
                 .checked_mul(4)?;
-            table
-                .checked_add(ids)?
-                .checked_add(rw.checked_mul(8)?)?
-                .checked_add(payload + HEADER_BYTES)
+            table.checked_add(ids)?.checked_add(rw.checked_mul(8)?)
         })()
         .ok_or(ConfigError::TooLarge)
     }
 
     pub fn new(config: CombinerConfig) -> Result<Self, ConfigError> {
         Self::bytes_for(&config)?;
-        let payload = payload(&config)?;
         let rw = config.schema.row_words();
         let forwarding = starts_forward(&config);
         let table = match forwarding {
@@ -407,7 +401,6 @@ impl Combiner {
             order: filled(config.groups, 0)?,
             starts: filled(config.partitions as usize + 1, 0)?,
             drain: Drain::None,
-            frame: filled(payload + HEADER_BYTES, 0)?,
             row: filled(rw, 0)?,
             forwarding,
             consumed: 0,
@@ -462,30 +455,6 @@ impl Combiner {
     /// Count `rows` that passed the filter: the next flush's first frame carries them.
     pub fn pass(&mut self, rows: u64) {
         self.passed += rows;
-    }
-
-    /// Merge `batch`'s rows, one-row partials of the config's schema, into their groups.
-    /// Returns how many leading rows it took: fewer than all when the table is full, and the
-    /// caller then flushes and adds the rest.
-    pub fn add(&mut self, batch: Batch) -> Result<usize, CombineError> {
-        if self.drain.busy() {
-            return Err(CombineError::Flushing);
-        }
-        self.check_keys(batch.key_offsets)?;
-        let Some(table) = self.table.as_mut() else {
-            return Err(CombineError::Internal("add is for local combining"));
-        };
-        let before = table.len();
-        let took = match upsert(table, self.config.schema.aggs(), batch) {
-            Ok(Consumed::All) => batch.len(),
-            Ok(Consumed::Full(n, _)) => n,
-            Err(e) => return Err(CombineError::Agg(e)),
-        };
-        let new = (table.len() - before) as u64;
-        self.inserted += new;
-        self.updated += took as u64 - new;
-        self.consumed += took as u64;
-        Ok(took)
     }
 
     /// Forward `rows`' batch rows that `kept` lists, in batch order, as one-row partials: sort
@@ -600,7 +569,8 @@ impl Combiner {
     /// `inputs`: each aggregate's, in the schema's order, and the constant added to its values
     /// (as [`crate::agg::update`]). Returns how many leading rows were applied, each wholly:
     /// fewer than all when the sketches' arena is full, the rest untouched; the caller then
-    /// flushes, and asks for the rest's ids again. An error is terminal, as [`Combiner::add`]'s.
+    /// flushes, and asks for the rest's ids again. An error is terminal: rows before the failing
+    /// one were applied.
     pub fn update(
         &mut self,
         groups: &[u32],
@@ -676,7 +646,7 @@ impl Combiner {
         partition_of(&self.config, key)
     }
 
-    /// Start sending the table on: take frames with [`Combiner::next_frame`]. An empty
+    /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
     /// combiner sends nothing, its passed rows dropped. Forwarding holds nothing between
     /// batches to send.
     pub fn flush(&mut self) {
@@ -749,7 +719,7 @@ impl Combiner {
         )
     }
 
-    /// The partition of the frame [`Combiner::next_frame`] would write, without writing it, so
+    /// The partition of the frame [`Combiner::next_frame_into`] would write, without writing it, so
     /// a host can wait for that port's room; `None` when no flush has frames left.
     pub fn next_partition(&self) -> Option<u32> {
         match self.drain {
@@ -758,29 +728,17 @@ impl Combiner {
         }
     }
 
-    /// The next frame: its partition, and the frame (header and payload), at most
-    /// `frame_bytes`. The last frame ends the flush, the table empty again; `None` when no
-    /// flush has frames left. `rows` is what was forwarded, while forwarding.
-    pub fn next_frame(
-        &mut self,
-        rows: Option<&Forwarded>,
-    ) -> Result<Option<(u32, &[u8])>, CombineError> {
-        match self.next_frame_into(&mut [], rows)? {
-            None => Ok(None),
-            Some((partition, len)) => Ok(Some((partition, &self.frame[..len]))),
-        }
-    }
-
-    /// Encode the next frame into `out` when `out` holds a whole frame; otherwise into
-    /// `self.frame` (tests, empty `out`). Returns the partition and the encoded length.
-    /// A short non-empty `out` is backpressure: nothing encoded, drain unchanged. A forwarded
-    /// drain reads its rows from `rows`, the [`Forwarded`] given to [`Self::forward`].
+    /// Encode the next frame (header and payload) into `out`. Returns its partition and
+    /// length; the last frame ends the flush, the table empty again, and `None` when no flush
+    /// has frames left. An `out` shorter than `frame_bytes` is backpressure: nothing encoded,
+    /// drain unchanged. A forwarded drain reads its rows from `rows`, the [`Forwarded`] given
+    /// to [`Self::forward`].
     pub fn next_frame_into(
         &mut self,
         out: &mut [u8],
         rows: Option<&Forwarded>,
     ) -> Result<Option<(u32, usize)>, CombineError> {
-        if !out.is_empty() && out.len() < self.config.frame_bytes {
+        if out.len() < self.config.frame_bytes {
             return Ok(None);
         }
         let Drain::Frames {
@@ -816,11 +774,7 @@ impl Combiner {
                 "a group does not fit an empty frame",
             ));
         }
-        let dest = match out.len() >= self.config.frame_bytes {
-            true => out,
-            false => &mut self.frame,
-        };
-        let len = frame::encode(dest, schema, Label::NONE, passed, run.take(n));
+        let len = frame::encode(out, schema, Label::NONE, passed, run.take(n));
         self.note_frame(len, n);
         let next = next + n;
         if next < end {

@@ -132,28 +132,6 @@ impl GroupTable {
         })
     }
 
-    /// [`new`] with an explicit power-of-two index. `slots` must exceed `groups` so a probe
-    /// always reaches empty. For load-factor measurements; production opens with
-    /// [`INDEX_FACTOR`].
-    pub(crate) fn with_slots(
-        groups: usize,
-        key_bytes: usize,
-        sketch_bytes: usize,
-        row_words: usize,
-        slots: usize,
-    ) -> Result<Self, ConfigError> {
-        let mut t = Self::new(groups, key_bytes, sketch_bytes, row_words)?;
-        if slots < 2 || !slots.is_power_of_two() || slots <= groups {
-            return Err(ConfigError::TooLarge);
-        }
-        t.slots = empty_slots(slots)?;
-        Ok(t)
-    }
-
-    pub(crate) fn slot_count(&self) -> usize {
-        self.slots.len()
-    }
-
     pub fn len(&self) -> usize {
         self.len
     }
@@ -356,156 +334,11 @@ fn forget_last(t: &mut GroupTable) {
 /// applied, so the table no longer corresponds to a prefix the caller tracks: the reducer must
 /// fail rather than spill or resume.
 pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<Consumed, AggError> {
-    upsert_from(t, aggs, batch, 0)
-}
-
-/// Largest wave [`upsert_wave`] hashes and prefetches before claiming buckets in order.
-pub const WAVE_MAX: usize = 64;
-
-/// Caller-owned scratch for [`upsert_wave`]: hashes, home slots and the first index word of
-/// each home. Nothing in the kernel allocates.
-pub struct ProbeScratch {
-    hashes: [u64; WAVE_MAX],
-    homes: [usize; WAVE_MAX],
-    first: [u64; WAVE_MAX],
-}
-
-impl ProbeScratch {
-    pub const fn new() -> Self {
-        Self {
-            hashes: [0; WAVE_MAX],
-            homes: [0; WAVE_MAX],
-            first: [0; WAVE_MAX],
-        }
-    }
-}
-
-/// Hash `width` keys, load their home buckets (independent reads), then probe and insert each
-/// against the live table in batch order so duplicates and colliding empties stay correct.
-/// `width` is clamped to `1..=WAVE_MAX`. Growth is not handled here: a full part returns
-/// [`Consumed::Full`] at the first row that does not fit, as [`upsert`] does.
-pub(crate) fn upsert_wave(
-    t: &mut GroupTable,
-    aggs: &[Agg],
-    batch: Batch,
-    width: usize,
-    scratch: &mut ProbeScratch,
-) -> Result<Consumed, AggError> {
-    let width = width.clamp(1, WAVE_MAX);
     let rw = t.row_words;
     debug_assert_eq!(row_words(aggs), rw);
     debug_assert_eq!(batch.rows.len(), batch.len() * rw);
     let sketched = aggs.contains(&Agg::Sketch);
-    let n = batch.len();
-    let mut i = 0;
-    while i < n {
-        let w = (n - i).min(width);
-        let mask = t.slots.len() - 1;
-        for k in 0..w {
-            let hash = hash_key(batch.key(i + k));
-            scratch.hashes[k] = hash;
-            scratch.homes[k] = hash as usize & mask;
-        }
-        for k in 0..w {
-            // Independent loads so the CPU can keep several home misses in flight. Claims
-            // still go through the live table below; these words only warm the cache.
-            scratch.first[k] = core::hint::black_box(t.slots[scratch.homes[k]]);
-        }
-        for k in 0..w {
-            let key = batch.key(i + k);
-            let row = &batch.rows[(i + k) * rw..][..rw];
-            match apply_hashed(
-                t,
-                aggs,
-                key,
-                row,
-                batch.sketches,
-                scratch.hashes[k],
-                sketched,
-            )? {
-                Ok(()) => {}
-                Err(part) => return Ok(Consumed::Full(i + k, part)),
-            }
-        }
-        i += w;
-    }
-    Ok(Consumed::All)
-}
-
-/// Largest lookahead [`upsert_pipeline`] prepares ahead of the live insert.
-pub const PIPE_MAX: usize = 4;
-
-/// Hash `key` and speculatively load its home bucket. The load is a cache hint only: a
-/// preceding insert in the pipeline may have changed that word.
-fn prepare_home(t: &GroupTable, key: &[u8]) -> u64 {
-    let hash = hash_key(key);
-    let home = hash as usize & (t.slots.len() - 1);
-    let _ = core::hint::black_box(t.slots[home]);
-    hash
-}
-
-/// Prepare the next row's hash and home load, then insert the oldest prepared row against the
-/// live table. `lookahead` is clamped to `1..=PIPE_MAX`. The speculative load is never used
-/// for occupancy. Growth is not handled here: a full part returns [`Consumed::Full`] at the
-/// row being inserted, as [`upsert`] does.
-#[inline(never)]
-pub(crate) fn upsert_pipeline(
-    t: &mut GroupTable,
-    aggs: &[Agg],
-    batch: Batch,
-    lookahead: usize,
-) -> Result<Consumed, AggError> {
-    let look = lookahead.clamp(1, PIPE_MAX);
-    let rw = t.row_words;
-    debug_assert_eq!(row_words(aggs), rw);
-    debug_assert_eq!(batch.rows.len(), batch.len() * rw);
-    let sketched = aggs.contains(&Agg::Sketch);
-    let n = batch.len();
-    if n == 0 {
-        return Ok(Consumed::All);
-    }
-    // `look + 1` slots so the next home load can be issued before the oldest insert without
-    // overwriting that insert's hash.
-    let cap = look + 1;
-    let mut hashes = [0u64; PIPE_MAX + 1];
-    let mut qhead = 0usize;
-    let mut qlen = 0usize;
-    let mut next = 0usize;
-    while next < look && next < n {
-        hashes[(qhead + qlen) % cap] = prepare_home(t, batch.key(next));
-        qlen += 1;
-        next += 1;
-    }
-    for i in 0..n {
-        if next < n {
-            hashes[(qhead + qlen) % cap] = prepare_home(t, batch.key(next));
-            qlen += 1;
-            next += 1;
-        }
-        let hash = hashes[qhead];
-        qhead = (qhead + 1) % cap;
-        qlen -= 1;
-        let key = batch.key(i);
-        let row = &batch.rows[i * rw..][..rw];
-        match apply_hashed(t, aggs, key, row, batch.sketches, hash, sketched)? {
-            Ok(()) => {}
-            Err(part) => return Ok(Consumed::Full(i, part)),
-        }
-    }
-    Ok(Consumed::All)
-}
-
-fn upsert_from(
-    t: &mut GroupTable,
-    aggs: &[Agg],
-    batch: Batch,
-    start: usize,
-) -> Result<Consumed, AggError> {
-    let rw = t.row_words;
-    debug_assert_eq!(row_words(aggs), rw);
-    debug_assert_eq!(batch.rows.len(), batch.len() * rw);
-    let sketched = aggs.contains(&Agg::Sketch);
-    for i in start..batch.len() {
+    for i in 0..batch.len() {
         let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
         match apply_hashed(t, aggs, key, row, batch.sketches, hash_key(key), sketched)? {
             Ok(()) => {}
@@ -720,25 +553,18 @@ fn reindex(t: &mut GroupTable) {
 
 /// `Ok(id)` of `key`'s group, or `Err(slot)`: the empty slot where it belongs.
 pub(crate) fn find(t: &GroupTable, key: &[u8], hash: u64) -> Result<usize, usize> {
-    find_n(t, key, hash).0
-}
-
-/// [`find`] and how many slots it read, including the empty or matching one.
-pub(crate) fn find_n(t: &GroupTable, key: &[u8], hash: u64) -> (Result<usize, usize>, u32) {
     let mask = t.slots.len() - 1;
     let mut at = hash as usize & mask;
-    let mut n = 1;
     loop {
         let slot = t.slots[at];
         if slot == EMPTY {
-            return (Err(at), n);
+            return Err(at);
         }
         let id = (slot & !TAG) as usize;
         if slot & TAG == hash & TAG && t.key(id) == key {
-            return (Ok(id), n);
+            return Ok(id);
         }
         at = (at + 1) & mask;
-        n += 1;
     }
 }
 
@@ -842,80 +668,6 @@ mod tests {
             // Each distinct key is stored once.
             let stored: usize = expect.keys().map(Vec::len).sum();
             assert_eq!(key_bytes_used(&t), stored);
-        }
-    }
-
-    #[test]
-    fn a_wave_matches_upsert_across_widths_and_repeats() {
-        let mut scratch = ProbeScratch::new();
-        for width in [1, 4, 8, 16, 32, 64] {
-            for (n, distinct) in [(2000, 300), (512, 512), (800, 20), (64, 1)] {
-                let rows = input(3, n, distinct as u64);
-                let mut scalar =
-                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
-                let mut wave =
-                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
-                assert_eq!(upsert(&mut scalar, &AGGS, rows.all()), Ok(Consumed::All));
-                assert_eq!(
-                    upsert_wave(&mut wave, &AGGS, rows.all(), width, &mut scratch),
-                    Ok(Consumed::All)
-                );
-                assert_eq!(
-                    groups(&wave),
-                    groups(&scalar),
-                    "width {width} n {n} d {distinct}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_wave_stops_at_the_same_full_row_as_upsert() {
-        let rows = input(5, 500, 100);
-        let mut scratch = ProbeScratch::new();
-        for width in [1, 8, 64] {
-            let mut scalar = GroupTable::new(10, 10_000, 0, RW).unwrap();
-            let mut wave = GroupTable::new(10, 10_000, 0, RW).unwrap();
-            let a = upsert(&mut scalar, &AGGS, rows.all());
-            let b = upsert_wave(&mut wave, &AGGS, rows.all(), width, &mut scratch);
-            assert_eq!(b, a, "width {width}");
-            assert_eq!(groups(&wave), groups(&scalar), "width {width}");
-        }
-    }
-
-    #[test]
-    fn a_pipeline_matches_upsert_across_lookahead_and_repeats() {
-        for look in [1, 2, 4] {
-            for (n, distinct) in [(2000, 300), (512, 512), (800, 20), (64, 1)] {
-                let rows = input(3, n, distinct as u64);
-                let mut scalar =
-                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
-                let mut pipe =
-                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
-                assert_eq!(upsert(&mut scalar, &AGGS, rows.all()), Ok(Consumed::All));
-                assert_eq!(
-                    upsert_pipeline(&mut pipe, &AGGS, rows.all(), look),
-                    Ok(Consumed::All)
-                );
-                assert_eq!(
-                    groups(&pipe),
-                    groups(&scalar),
-                    "lookahead {look} n {n} d {distinct}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_pipeline_stops_at_the_same_full_row_as_upsert() {
-        let rows = input(5, 500, 100);
-        for look in [1, 2, 4] {
-            let mut scalar = GroupTable::new(10, 10_000, 0, RW).unwrap();
-            let mut pipe = GroupTable::new(10, 10_000, 0, RW).unwrap();
-            let a = upsert(&mut scalar, &AGGS, rows.all());
-            let b = upsert_pipeline(&mut pipe, &AGGS, rows.all(), look);
-            assert_eq!(b, a, "lookahead {look}");
-            assert_eq!(groups(&pipe), groups(&scalar), "lookahead {look}");
         }
     }
 

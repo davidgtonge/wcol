@@ -520,9 +520,8 @@ approved, with the changes below folded in.
                ═move═► input slot ─► reducer decodes in place
   ```
 
-  - **Producer side:** `Combiner::next_frame` returns a frame in the combiner's own buffer
-    (`combine.rs:220`), which the driver copies into the slot. The target writes each frame
-    straight into the slot. The scan task's `Rows` output goes through the WCS egress, which
+  - **Producer side:** done. `Combiner::next_frame_into` writes each frame straight into the
+    slot, and the combiner's own frame buffer is gone (2026-12-08). The scan task's `Rows` output goes through the WCS egress, which
     also allocates two `Vec`s for each frame (the egress work deferred on 2026-12-05).
   - **Consumer side:** the reducer copies each input slot into its stream buffer, then borrows
     keys and sketches from there (`native-frames.md`). The target decodes from the slot.

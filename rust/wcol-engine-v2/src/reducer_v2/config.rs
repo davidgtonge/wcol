@@ -109,7 +109,8 @@ pub(crate) fn sized_config(
 
 /// The config of a scan's combiner that holds at most `budget` bytes in all
 /// ([`Combiner::bytes_for`]): the most groups that fit, planned as the reducer's table is. Its
-/// frames are at most `frame_bytes`, the host's output slot.
+/// frames are at most `frame_bytes`, the host's output slot. It combines locally until a
+/// flush shows that does not shrink the partials.
 pub fn combiner_config(
     schema: Schema,
     budget: usize,
@@ -125,7 +126,7 @@ pub fn combiner_config(
         partitions,
         route,
         frame_bytes,
-        mode: CombineMode::LocalAggregate,
+        mode: CombineMode::Adaptive,
     };
     let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
         (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);

@@ -6,6 +6,7 @@ use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
+use crate::table::{upsert, Batch, Consumed};
 use crate::testutil::{spec, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
@@ -176,10 +177,46 @@ fn number_rows(seed: u64, n: usize, distinct: u64) -> Groups {
 /// What a combiner sent: each frame's partition and payload.
 type Sent = Vec<(u32, Vec<u8>)>;
 
+/// Merge `batch`'s rows, one-row partials of the config's schema, into their groups: the
+/// tests' reference way in, beside the scan's ids and updates. Returns how many leading rows
+/// it took: fewer than all when the table is full.
+fn add(c: &mut Combiner, batch: Batch) -> Result<usize, CombineError> {
+    if c.drain.busy() {
+        return Err(CombineError::Flushing);
+    }
+    c.check_keys(batch.key_offsets)?;
+    let Some(table) = c.table.as_mut() else {
+        return Err(CombineError::Internal("add is for local combining"));
+    };
+    let before = table.len();
+    let took = match upsert(table, c.config.schema.aggs(), batch) {
+        Ok(Consumed::All) => batch.len(),
+        Ok(Consumed::Full(n, _)) => n,
+        Err(e) => return Err(CombineError::Agg(e)),
+    };
+    let new = (table.len() - before) as u64;
+    c.inserted += new;
+    c.updated += took as u64 - new;
+    c.consumed += took as u64;
+    Ok(took)
+}
+
+/// The next frame, in a slot of `frame_bytes` as a host lends one.
+fn next_frame(
+    c: &mut Combiner,
+    rows: Option<&Forwarded>,
+) -> Result<Option<(u32, Vec<u8>)>, CombineError> {
+    let mut out = vec![0; c.config.frame_bytes];
+    Ok(c.next_frame_into(&mut out, rows)?.map(|(partition, len)| {
+        out.truncate(len);
+        (partition, out)
+    }))
+}
+
 /// Take every frame already waiting, lending `rows` when they were forwarded.
 fn take_frames(c: &mut Combiner, rows: Option<&Forwarded>, sent: &mut Sent) {
     while let Some(next) = c.next_partition() {
-        let (p, frame) = c.next_frame(rows).unwrap().unwrap();
+        let (p, frame) = next_frame(c, rows).unwrap().unwrap();
         assert_eq!(p, next);
         assert!(frame.len() <= MAX_FRAME);
         sent.push((p, frame[HEADER_BYTES..].to_vec()));
@@ -192,7 +229,7 @@ fn drain(c: &mut Combiner, sent: &mut Sent) {
     take_frames(c, None, sent);
     // The last frame ended the flush.
     assert!(c.is_empty());
-    assert_eq!(c.next_frame(None), Ok(None));
+    assert_eq!(next_frame(c, None), Ok(None));
 }
 
 /// Number partials' raw values, as a scan reads them: each SUM's value, present when counted.
@@ -286,7 +323,7 @@ fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
                 at = end;
                 continue;
             }
-            let took = c.add(input.batch(at..end)).unwrap();
+            let took = add(c, input.batch(at..end)).unwrap();
             at += took;
             if at < end {
                 if c.next_partition().is_none() {
@@ -463,23 +500,23 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
 fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     let input = rows(5, 10, 10);
     let mut c = Combiner::new(config(16, 2)).unwrap();
-    assert_eq!(c.add(input.all()), Ok(10));
+    assert_eq!(add(&mut c, input.all()), Ok(10));
     c.flush();
-    assert_eq!(c.add(input.all()), Err(CombineError::Flushing));
+    assert_eq!(add(&mut c, input.all()), Err(CombineError::Flushing));
     while c.next_partition().is_some() {
-        c.next_frame(None).unwrap();
+        next_frame(&mut c, None).unwrap();
     }
     // Rows go in straight after the last frame.
-    assert_eq!(c.add(input.all()), Ok(10));
+    assert_eq!(add(&mut c, input.all()), Ok(10));
     // An empty table flushes nothing, and drops its passed rows.
     let mut empty = Combiner::new(config(16, 2)).unwrap();
     empty.pass(3);
     empty.flush();
     assert_eq!(empty.next_partition(), None);
-    assert_eq!(empty.next_frame(None), Ok(None));
-    assert_eq!(empty.add(input.all()), Ok(10));
+    assert_eq!(next_frame(&mut empty, None), Ok(None));
+    assert_eq!(add(&mut empty, input.all()), Ok(10));
     empty.flush();
-    let (_, frame) = empty.next_frame(None).unwrap().unwrap();
+    let (_, frame) = next_frame(&mut empty, None).unwrap().unwrap();
     assert_eq!(
         open(&frame[HEADER_BYTES..], &schema()).unwrap().passed_rows,
         0
@@ -556,40 +593,6 @@ fn capped_frames_fit_their_cap_and_merge_to_the_same_groups() {
 }
 
 #[test]
-fn a_lent_buffer_gets_the_same_frames_as_the_combiners_own() {
-    let input = rows(7, 4000, 2500);
-    let config = CombinerConfig {
-        frame_bytes: 24 << 10,
-        ..config(4096, 3)
-    };
-    let (mut own, mut lent) = (
-        Combiner::new(config.clone()).unwrap(),
-        Combiner::new(config.clone()).unwrap(),
-    );
-    // Both take the same leading rows, however many fit.
-    let took: Vec<usize> = [&mut own, &mut lent]
-        .into_iter()
-        .map(|c| {
-            c.pass(input.len() as u64);
-            let took = c.add(input.all()).unwrap();
-            c.flush();
-            took
-        })
-        .collect();
-    assert_eq!(took[0], took[1]);
-    let mut out = vec![0xAA; config.frame_bytes];
-    let mut frames = 0;
-    while let Some((p, frame)) = own.next_frame(None).unwrap() {
-        let frame = frame.to_vec();
-        let (q, len) = lent.next_frame_into(&mut out, None).unwrap().unwrap();
-        assert_eq!((q, &out[..len]), (p, &frame[..]));
-        frames += 1;
-    }
-    assert_eq!(lent.next_frame_into(&mut out, None), Ok(None));
-    assert!(frames > 3, "{frames}");
-}
-
-#[test]
 fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
     // A string key and a sketch; and a sketch alone.
     let strings = schema();
@@ -614,10 +617,10 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
                 "{refused}"
             );
         }
-        // A smaller frame takes less memory.
-        assert!(
-            Combiner::bytes_for(&at(smallest)).unwrap()
-                < Combiner::bytes_for(&at(MAX_FRAME)).unwrap()
+        // The frame's slot is the host's: the combiner's own bytes do not grow with it.
+        assert_eq!(
+            Combiner::bytes_for(&at(smallest)),
+            Combiner::bytes_for(&at(MAX_FRAME))
         );
     }
     // One group of `strings`, an empty string in its key, whose values set the most registers a
@@ -637,10 +640,10 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
         ..config(4, 1)
     })
     .unwrap();
-    assert_eq!(c.add(one_group.all()), Ok(one_group.len()));
+    assert_eq!(add(&mut c, one_group.all()), Ok(one_group.len()));
     let mut sent = Vec::new();
     c.flush();
-    while let Some((p, frame)) = c.next_frame(None).unwrap() {
+    while let Some((p, frame)) = next_frame(&mut c, None).unwrap() {
         assert!(frame.len() <= smallest);
         sent.push((p, frame[HEADER_BYTES..].to_vec()));
     }
@@ -667,11 +670,11 @@ fn a_key_longer_than_the_cap_holds_is_refused_and_nothing_of_its_batch_applied()
     .unwrap();
     let short = rows_of([(1, &b"alpha"[..], 3)]);
     let long = rows_of([(2, &b"alpha"[..], 3), (3, &b"eleven char"[..], 4)]);
-    assert_eq!(c.add(long.all()), Err(CombineError::KeyTooLong));
+    assert_eq!(add(&mut c, long.all()), Err(CombineError::KeyTooLong));
     assert!(c.is_empty());
-    assert_eq!(c.add(short.all()), Ok(1));
+    assert_eq!(add(&mut c, short.all()), Ok(1));
     let at_limit = rows_of([(4, &b"ten chars!"[..], 5)]);
-    assert_eq!(c.add(at_limit.all()), Ok(1));
+    assert_eq!(add(&mut c, at_limit.all()), Ok(1));
 }
 
 /// Feed the keys of `input` and their raw values, `v` for each row as `rows_of` takes it, in
@@ -936,7 +939,7 @@ fn forwarded_rows_resume_when_the_order_fills_and_merge_like_local() {
 }
 
 /// A forwarded drain under backpressure: a short buffer takes nothing and moves nothing on,
-/// and a lent buffer gets the bytes the combiner's own does.
+/// and the frame a whole one then takes is the one a combiner never held back sends.
 #[test]
 fn forwarded_frames_go_out_once_under_backpressure() {
     let s = numbers();
@@ -977,8 +980,8 @@ fn forwarded_frames_go_out_once_under_backpressure() {
                 .next_frame_into(&mut out, Some(&rows))
                 .unwrap()
                 .unwrap();
-            let (r, frame) = own.next_frame(Some(&rows)).unwrap().unwrap();
-            assert_eq!((q, &out[..len]), (r, frame));
+            let (r, frame) = next_frame(&mut own, Some(&rows)).unwrap().unwrap();
+            assert_eq!((q, &out[..len]), (r, &frame[..]));
             assert!(len <= config.frame_bytes);
             sent.push((p, out[HEADER_BYTES..len].to_vec()));
         }
@@ -997,11 +1000,11 @@ fn forwarded_frames_go_out_once_under_backpressure() {
     // A forwarded drain needs its rows, and taking more rows waits for it.
     lent.forward(&rows, 0..10).unwrap();
     assert!(matches!(
-        lent.next_frame(None),
+        next_frame(&mut lent, None),
         Err(CombineError::Internal(_))
     ));
     assert_eq!(lent.forward(&rows, 10..20), Err(CombineError::Flushing));
-    assert_eq!(lent.add(input.all()), Err(CombineError::Flushing));
+    assert_eq!(add(&mut lent, input.all()), Err(CombineError::Flushing));
 }
 
 #[test]
@@ -1014,7 +1017,7 @@ fn mixed_local_and_forward_frames_merge_to_local() {
     let mut sent = Vec::new();
     let mut at = 0;
     while at < 300 {
-        let took = local.add(input.batch(at..300)).unwrap();
+        let took = add(&mut local, input.batch(at..300)).unwrap();
         at += took;
         if at < 300 {
             drain(&mut local, &mut sent);
@@ -1027,7 +1030,7 @@ fn mixed_local_and_forward_frames_merge_to_local() {
     })
     .unwrap();
     assert!(
-        forward.add(input.all()).is_err(),
+        add(&mut forward, input.all()).is_err(),
         "add is for local combining"
     );
     let raw = Raw::of(&input);

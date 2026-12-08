@@ -418,6 +418,11 @@ Tests:
 
 ## Stage 2 detail: the combiner
 
+As of 2026-12-08 a scan gives the combiner keys and raw values (`group_ids`, `update`, or
+`merge_group` for a fold) and takes each frame into the host's slot with `next_frame_into`.
+`add`, `next_frame` and the combiner's own frame buffer are gone; `add` survives as the
+combiner tests' reference way in. The notes below are the stage as first built.
+
 - **`combine.rs`** (new, v2 crate): `Combiner::new(CombinerConfig)` allocates everything; `add`
   and the flush never allocate. The config holds the schema, the table's groups, key bytes and
   sketch bytes, the partition count, and `Route`.

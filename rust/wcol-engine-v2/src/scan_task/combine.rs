@@ -32,9 +32,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use wcol_reducer_v2::agg::{Agg, Input, NO_GROUP};
-use wcol_reducer_v2::combine::{
-    CombineError, CombineMode, Combiner, CombinerConfig, Forwarded, Route,
-};
+use wcol_reducer_v2::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_reducer_v2::schema::{put_key, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
@@ -583,16 +581,6 @@ fn frame_bytes(slot_bytes: usize) -> usize {
     slot_bytes.min(MAX_FRAME)
 }
 
-/// Default is Adaptive: local combining until a flush shows it does not shrink the
-/// partials. `WCOL_COMBINE_MODE=local` or `forward` forces one strategy for benches.
-fn combine_mode() -> CombineMode {
-    match std::env::var("WCOL_COMBINE_MODE").ok().as_deref() {
-        Some("forward") => CombineMode::PartitionForward,
-        Some("local") => CombineMode::LocalAggregate,
-        _ => CombineMode::Adaptive,
-    }
-}
-
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner
 /// checks, and what the task opens.
 pub fn config(
@@ -637,8 +625,7 @@ impl CombineOutput {
         slot_bytes: usize,
         batch_rows: usize,
     ) -> Result<Self, Unsupported> {
-        let mut config = config(combine, catalog, slot_bytes)?;
-        config.mode = combine_mode();
+        let config = config(combine, catalog, slot_bytes)?;
         let inputs = Inputs::of(combine, catalog)?;
         let schema = config.schema.clone();
         let keyed = Keyed::new(&schema, &config, batch_rows);

@@ -59,12 +59,17 @@ fn partition(key: &[u8]) -> u32 {
     (((hash >> 32) * u64::from(PARTITIONS)) >> 32) as u32
 }
 
-fn drain(c: &mut Combiner, sink: &mut Vec<u8>) {
-    c.flush();
+/// Take every waiting frame into `slot`, as a host lends it, and keep its bytes.
+fn take(c: &mut Combiner, rows: Option<&Forwarded>, slot: &mut [u8], sink: &mut Vec<u8>) {
     while c.next_partition().is_some() {
-        let (_, frame) = c.next_frame(None).unwrap().unwrap();
-        sink.extend_from_slice(frame);
+        let (_, len) = c.next_frame_into(slot, rows).unwrap().unwrap();
+        sink.extend_from_slice(&slot[..len]);
     }
+}
+
+fn drain(c: &mut Combiner, slot: &mut [u8], sink: &mut Vec<u8>) {
+    c.flush();
+    take(c, None, slot, sink);
 }
 
 fn combiner(
@@ -83,6 +88,7 @@ fn combiner(
     let mut groups = vec![NO_GROUP; BATCH];
     let mut refs = vec![0u32; BATCH];
     let mut sink = Vec::with_capacity(ROWS * 32);
+    let mut slot = vec![0; MAX_FRAME];
     let started = Instant::now();
     let mut row = 0;
     while row < ROWS {
@@ -128,10 +134,7 @@ fn combiner(
             let mut from = Some(0);
             while let Some(at) = from {
                 from = c.forward(&rows, at..n as u32).unwrap();
-                while c.next_partition().is_some() {
-                    let (_, frame) = c.next_frame(Some(&rows)).unwrap().unwrap();
-                    sink.extend_from_slice(frame);
-                }
+                take(&mut c, Some(&rows), &mut slot, &mut sink);
             }
         } else {
             let mut at = 0;
@@ -140,7 +143,7 @@ fn combiner(
                     .group_ids(&offsets[at..=n], &key_buf, &mut ids[at..n])
                     .unwrap();
                 if given == 0 {
-                    drain(&mut c, &mut sink);
+                    drain(&mut c, &mut slot, &mut sink);
                     continue;
                 }
                 groups[at..at + given].copy_from_slice(&ids[at..at + given]);
@@ -165,13 +168,13 @@ fn combiner(
                 c.update(&groups[at..at + given], &inputs).unwrap();
                 at += given;
                 if at < n {
-                    drain(&mut c, &mut sink);
+                    drain(&mut c, &mut slot, &mut sink);
                 }
             }
         }
         row += n;
     }
-    drain(&mut c, &mut sink);
+    drain(&mut c, &mut slot, &mut sink);
     (started.elapsed().as_nanos(), sink.len())
 }
 

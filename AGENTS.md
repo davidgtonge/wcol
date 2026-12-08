@@ -238,6 +238,19 @@ After implementation:
 - Run formatting, linting and relevant tests.
 - Report any remaining architectural duplication or technical debt.
 
+### 13. Move data once
+
+**Borrow input. Own retained state. Write directly to the destination. Materialize intermediate data only when necessary.**
+
+This is the rule for every scanner and reducer kernel, not an optimization applied query by query.
+
+- **Borrow input.** Decoders expose values where they already lie (a pinned page, a frame) rather than copying them into another buffer.
+- **Own retained state.** Copy only what outlives its source: a group's key, an aggregate's state, a dictionary kept past its row group.
+- **Write directly to the destination.** Compute the layout first, then write into the caller's buffer. Do not build an intermediate representation only to serialize it again.
+- **Materialize only when necessary,** and count it: copy counters must show where bytes move, and an unmeasured counter reads as unmeasured, not zero.
+
+Borrowing changes lifetimes, so state the invariant explicitly. A buffer lives as long as anything still borrows from it, not as long as the unit that consumed it: a page stays pinned while any lent value remains, and a batch is a consumption boundary, not a memory ownership boundary.
+
 ## Acceptance standard
 
 Before considering the work complete, ask:
@@ -249,6 +262,7 @@ Before considering the work complete, ask:
 5. Are concurrency and failure semantics explicit?
 6. Does the implementation follow the physical graph rather than reconstructing orchestration?
 7. Have obsolete code paths been removed?
+8. Is each byte moved only where it must be: borrowed, retained, or written to its destination?
 
 **Prefer the smallest coherent implementation that preserves the architecture and satisfies the correctness requirements.**
 

@@ -707,6 +707,62 @@ fn a_large_dictionary_product_hashes_id_tuples() {
     assert_eq!(keyed.groups[..6], [a, b, a, c, b, a]);
 }
 
+/// More tuples in one segment than the packed-id hash starts with: the hash grows, and every
+/// tuple's group still goes to its own cache slot, so the next batch finds each its own.
+#[test]
+fn tuples_keep_their_groups_when_the_id_hash_grows() {
+    let catalog = catalog();
+    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let schema = config.schema.clone();
+    let rows = 4 * HASH_START;
+    let mut keyed = Keyed::new(&schema, &config, rows);
+    let mut combiner = Combiner::new(config).unwrap();
+    let left = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+    };
+    let right = DictionaryValues {
+        column: 3,
+        ..left.clone()
+    };
+    let present = vec![1u8; rows];
+    let (a, b): (Vec<u32>, Vec<u32>) = (0..rows as u32).map(|r| (r * 7 % 3_989, r)).unzip();
+    let columns = [
+        WcolColumn::DictId {
+            column: 0,
+            ids: &a,
+            nulls: &present,
+            dictionary: &left,
+        },
+        WcolColumn::DictId {
+            column: 3,
+            ids: &b,
+            nulls: &present,
+            dictionary: &right,
+        },
+    ];
+    keyed.keep(None, rows);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..rows), Ok(rows));
+    assert_eq!(keyed.n_keys, rows);
+    keyed.look_up(&mut combiner).unwrap();
+    let first: Vec<u32> = (0..rows).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
+    // Again, until every tuple's group is cached: the hash may grow between segments.
+    for _ in 0..3 {
+        assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..rows), Ok(rows));
+        keyed.look_up(&mut combiner).unwrap();
+        let again: Vec<u32> = (0..rows)
+            .map(|r| match keyed.refs[r] {
+                GIVEN => keyed.groups[r],
+                k => keyed.ids[k as usize],
+            })
+            .collect();
+        assert_eq!(again, first);
+    }
+}
+
 /// A PLAIN key part next to a dictionary column keeps the canonical path: later batches
 /// write keys again.
 #[test]

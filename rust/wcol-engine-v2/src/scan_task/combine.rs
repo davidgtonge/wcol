@@ -348,48 +348,43 @@ impl DictCache {
         }
     }
 
+    /// Cache `slot` for the tuple `tag` at `at`, where [`Self::probe`] found it. A segment's
+    /// keys keep their positions until [`Keyed::look_up`] stamps their groups, so the hash
+    /// never moves within a segment: past half full it takes no more tuples, and
+    /// [`Self::grow_between_segments`] makes room before the next.
     fn stamp(&mut self, at: usize, slot: Slot, tag: u128) -> Option<usize> {
-        let grow = match &self.kind {
-            DictKind::Hash {
-                occupied,
-                mask,
-                slots,
-                ..
-            } => {
-                matches!(slots.get(at).copied(), Some(Slot::Empty))
-                    && occupied + 1 > (*mask + 1) / 2
-            }
-            _ => false,
-        };
-        if grow {
-            self.grow_hash();
-        }
-        let at = match &self.kind {
-            DictKind::Hash {
-                packed,
-                slots,
-                mask,
-                ..
-            } => hash_probe(tag, packed, slots, *mask)?.at,
-            _ => at,
-        };
         match &mut self.kind {
-            DictKind::Off => return None,
-            DictKind::Dense { slots, .. } => slots[at] = slot,
+            DictKind::Off => None,
+            DictKind::Dense { slots, .. } => {
+                slots[at] = slot;
+                Some(at)
+            }
             DictKind::Hash {
                 packed,
                 slots,
+                mask,
                 occupied,
-                ..
             } => {
                 if matches!(slots[at], Slot::Empty) {
+                    if *occupied + 1 > (*mask + 1) / 2 {
+                        return None;
+                    }
                     *occupied += 1;
                 }
                 packed[at] = tag;
                 slots[at] = slot;
+                Some(at)
             }
         }
-        Some(at)
+    }
+
+    /// Grow a half-full hash, before a segment's first probe.
+    fn grow_between_segments(&mut self) {
+        if let DictKind::Hash { occupied, mask, .. } = &self.kind {
+            if *occupied + 1 > (*mask + 1) / 2 {
+                self.grow_hash();
+            }
+        }
     }
 
     fn stamp_slot(&mut self, at: usize, slot: Slot) {
@@ -1053,6 +1048,7 @@ impl Keyed {
             Some(keys) => self.cache.bind(keys, self.segment, &mut self.live_from),
             None => self.cache.unbind(self.segment, &mut self.live_from),
         }
+        self.cache.grow_between_segments();
         self.stats.cache_bytes = self.stats.cache_bytes.max(self.cache.bytes() as u64);
         self.segment += 1;
         (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);

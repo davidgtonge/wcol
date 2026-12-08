@@ -631,24 +631,31 @@ const TOO_LONG: Error = Error::Column(ColumnError {
     problem: Problem::ValueTooLong,
 });
 
-/// PLAIN values are lent from their page: a column whose footer leaves it no string region
-/// still holds them all.
+/// PLAIN values are lent from their page: a column whose footer leaves it no string region,
+/// listing only ids or only PLAIN, still holds them all.
 #[test]
 fn lent_plain_values_need_no_string_room() {
     let _watchdog = watchdog();
     let pages = [(13, PLAIN), (27, PLAIN)];
-    let (scanned, got, truth) = scan_pages(&pages, file::Listing::Ids);
-    assert_eq!(scanned, Ok(()));
-    assert_rows(&got, &truth);
+    for listing in [file::Listing::Ids, file::Listing::Values] {
+        let (scanned, got, truth) = scan_pages(&pages, listing);
+        assert_eq!(scanned, Ok(()));
+        assert_rows(&got, &truth);
+    }
 }
 
-/// Delta-encoded values are packed into the string region: with none, a value that is not
-/// empty is too long, an error naming the column and row group.
+/// Delta-encoded values are packed into the string region: with none, as when the footer lists
+/// only ids or only PLAIN, a value that is not empty is too long, an error naming the column
+/// and row group.
 #[test]
 fn packed_values_past_their_room_are_too_long() {
     let _watchdog = watchdog();
-    for encoding in [DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY] {
-        let (scanned, got, _) = scan_pages(&[(40, encoding)], file::Listing::Ids);
+    let listings = [file::Listing::Ids, file::Listing::Values];
+    for (encoding, listing) in [DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY]
+        .into_iter()
+        .flat_map(|e| listings.map(|l| (e, l)))
+    {
+        let (scanned, got, _) = scan_pages(&[(40, encoding)], listing);
         assert_eq!(scanned, Err(TOO_LONG), "encoding {encoding}");
         assert_rows(&got, &[]);
     }
@@ -687,11 +694,23 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
         let (mut file, mut config, order) = synthetic(&mut rng);
         let groups = &file.row_groups;
         let ids = |g: usize, c: usize| groups[g].rows > 0 && groups[g].chunks[c].pages[2] > 0;
+        // Values the scan packs need string room the PLAIN listing does not give, which would
+        // fail first (`ValueTooLong`): this test is about ids, so its column has none.
+        let packs = |c: usize| {
+            let fixed = matches!(
+                file.footer.columns[c].layout.map(|l| l.physical),
+                Ok(Physical::FixedLenByteArray(_))
+            );
+            groups.iter().any(|g| {
+                let pages = &g.chunks[c].pages;
+                g.rows > 0 && (pages[5] + pages[6] > 0 || fixed && pages[1] > 0)
+            })
+        };
         let columns: Vec<usize> = config
             .columns
             .iter()
             .copied()
-            .filter(|&c| order.iter().any(|&g| ids(g, c)))
+            .filter(|&c| !packs(c) && order.iter().any(|&g| ids(g, c)))
             .collect();
         let Some(&c) = columns.get(rng.below(columns.len().max(1) as u64) as usize) else {
             continue;

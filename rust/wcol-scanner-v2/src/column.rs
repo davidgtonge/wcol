@@ -21,7 +21,6 @@
 //! resolved in place, and ids pages in a batch of values are resolved as they are read.
 
 use std::collections::TryReserveError;
-use std::sync::OnceLock;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
@@ -52,7 +51,8 @@ pub enum Problem {
     /// A page header longer than the header buffer.
     HeaderTooLarge,
     /// A single value larger than the column's whole string region: its share of the scan's
-    /// string buffer, which is none when the footer says its pages hold only dictionary ids.
+    /// string buffer, which is none when the footer says its pages hold only dictionary ids
+    /// or PLAIN byte arrays, which are lent from the page.
     ValueTooLong,
     /// Dictionary ids in a column whose footer says its pages hold none, so that its output has
     /// no room for them.
@@ -1065,7 +1065,7 @@ impl ChunkReader {
                     lent,
                 },
             ) => {
-                if page.reader.lends_bytes() && lend_plain() && (*lent || filled == 0) {
+                if page.reader.lends_bytes() && (*lent || filled == 0) {
                     *lent = true;
                     let page_ptr = bytes.as_ptr() as usize;
                     page.reader
@@ -1173,15 +1173,6 @@ impl ChunkReader {
         }
         Ok(read)
     }
-}
-
-/// PLAIN BYTE_ARRAY values are lent from the page unless `WCOL_PACK_PLAIN=1`.
-fn lend_plain() -> bool {
-    static LEND: OnceLock<bool> = OnceLock::new();
-    *LEND.get_or_init(|| match std::env::var("WCOL_PACK_PLAIN") {
-        Ok(value) => !matches!(value.as_str(), "1" | "on" | "true" | "yes"),
-        Err(_) => true,
-    })
 }
 
 fn value_bytes(values: &Values, filled: usize, read: usize) -> u64 {

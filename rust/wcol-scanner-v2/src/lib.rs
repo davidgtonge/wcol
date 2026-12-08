@@ -592,20 +592,20 @@ fn entry_factor(physical: Physical) -> usize {
 }
 
 /// Column `column`'s claim on the string buffer in row group `row_group`: its chunk's
-/// uncompressed size, if it holds byte arrays and the footer says its data pages may hold values
-/// rather than dictionary ids. A column with no claim gets no region; a scan in which no column
-/// claims any needs no `string_bytes`. Panics if either index is out of range.
+/// uncompressed size, if its data pages may hold values that are packed rather than lent, as
+/// the footer says: a byte array's DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY values, or any
+/// fixed-length array's values. PLAIN byte arrays are lent from their page, and dictionary ids
+/// stay ids, so neither claims. A footer that does not say claims. A column with no claim gets
+/// no region; a scan in which no column claims any needs no `string_bytes`. Panics if either
+/// index is out of range.
 pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<u64> {
     let chunk = footer.chunk(row_group, column);
-    let values = [
-        Encoding::Plain,
-        Encoding::DeltaLengthByteArray,
-        Encoding::DeltaByteArray,
-    ];
-    let bytes = footer.columns[column]
-        .layout
-        .is_ok_and(|layout| holds_bytes(layout.physical));
-    let claims = bytes && values.iter().any(|&e| chunk.may_use(e));
+    let packed: &[Encoding] = match footer.columns[column].layout.map(|l| l.physical) {
+        Ok(Physical::ByteArray) => &[Encoding::DeltaLengthByteArray, Encoding::DeltaByteArray],
+        Ok(Physical::FixedLenByteArray(_)) => &[Encoding::Plain, Encoding::DeltaByteArray],
+        _ => &[],
+    };
+    let claims = packed.iter().any(|&e| chunk.may_use(e));
     claims.then_some(chunk.uncompressed)
 }
 
@@ -1550,6 +1550,46 @@ mod tests {
         let fit = |gap| fit_reads(&gapped, &[0, 1], 8, 2 << 20, gap).unwrap();
         assert_eq!(fit(9), (2, 100));
         assert_eq!(fit(10), (1, 210));
+    }
+
+    /// Only values that are packed claim string room: a byte array's delta values, any
+    /// fixed-length array's values, and anything a footer does not describe.
+    #[test]
+    fn string_room_is_claimed_only_where_values_are_packed() {
+        use Encoding as E;
+        let claims = |physical, encodings: Option<&[E]>| {
+            let column = footer::Column {
+                name: "c".into(),
+                layout: Ok(footer::Layout {
+                    physical,
+                    optional: true,
+                }),
+            };
+            let codes = encodings.map(|es| es.iter().fold(0, |set, e| set | e.codes()));
+            let chunk = footer::Chunk {
+                start: 4,
+                len: 10,
+                uncompressed: 77,
+                dictionary: None,
+                codec: Ok(codec::Codec::Uncompressed),
+                encodings: codes,
+            };
+            let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
+            string_share(&footer, 0, 0).is_some()
+        };
+        let bytes = Physical::ByteArray;
+        assert!(!claims(bytes, Some(&[E::Plain])));
+        assert!(!claims(bytes, Some(&[E::Dictionary])));
+        assert!(!claims(bytes, Some(&[E::Plain, E::Dictionary])));
+        assert!(claims(bytes, Some(&[E::DeltaLengthByteArray])));
+        assert!(claims(bytes, Some(&[E::Plain, E::DeltaByteArray])));
+        assert!(claims(bytes, None));
+        let fixed = Physical::FixedLenByteArray(16);
+        assert!(claims(fixed, Some(&[E::Plain])));
+        assert!(claims(fixed, Some(&[E::DeltaByteArray])));
+        assert!(!claims(fixed, Some(&[E::Dictionary])));
+        assert!(claims(fixed, None));
+        assert!(!claims(Physical::Int64, None));
     }
 
     #[test]

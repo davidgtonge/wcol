@@ -27,6 +27,7 @@ use crate::codec::Decompressor;
 use crate::encoding::{plain_bools, Encoding, Physical};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
+use crate::state::ColumnPlan;
 use crate::{filled, Malformed};
 
 /// Why a column chunk cannot be decoded, and where.
@@ -248,6 +249,9 @@ pub struct Context<'a> {
     pub strings: &'a mut [u8],
     /// Batch selection, when a fused filter is running.
     pub selection: Option<&'a mut crate::selection::Selection>,
+    /// What the scan does with the column: the predicates its pages evaluate, and whether its
+    /// values are kept. Borrowed from the scan, which plans each column once.
+    pub plan: &'a ColumnPlan,
     /// Kernel coverage; `None` while only loading a page.
     pub counters: Option<&'a mut crate::Counters>,
     /// Page load versus value decode; `None` in tests that only check bytes.
@@ -496,11 +500,6 @@ pub struct ChunkReader {
     paged: u64,
     dictionary: Option<Dictionary>,
     phase: Phase,
-    role: crate::state::ColumnRole,
-    spec: Option<wcol_predicate::PredicateSpec>,
-    preds: Vec<wcol_predicate::CompiledPredicate>,
-    /// Set when this batch included a page whose encoding was not fused.
-    needs_fallback: bool,
 }
 
 /// Where a column is in its chunk's pages.
@@ -557,52 +556,17 @@ impl ChunkReader {
                 0 => Phase::Done,
                 _ => Phase::Between,
             },
-            role: crate::state::ColumnRole::Materialize,
-            spec: None,
-            preds: Vec::new(),
-            needs_fallback: false,
         }
     }
 
-    pub fn reset_batch_fusion(&mut self) {
-        self.needs_fallback = false;
-    }
-
-    pub fn needs_fallback(&self) -> bool {
-        self.needs_fallback
-    }
-
-    /// Attach filter fusion for this planned column (`slot`).
-    pub fn with_fusion(
-        &mut self,
-        fusion: &crate::state::Fusion,
-        filters: &[wcol_predicate::Filter],
-    ) {
-        self.role = fusion
-            .roles
-            .get(self.slot)
-            .copied()
-            .unwrap_or(crate::state::ColumnRole::Materialize);
-        self.spec = fusion
-            .specs
-            .iter()
-            .find(|spec| spec.column() as usize == self.slot)
-            .cloned();
-        self.preds = filters
-            .iter()
-            .filter(|filter| filter.column as usize == self.slot)
-            .map(|filter| filter.pred.clone())
-            .collect();
-    }
-
-    fn fill_dict_accept(&mut self, dictionaries: &mut Dictionaries) {
+    fn fill_dict_accept(&self, dictionaries: &mut Dictionaries, plan: &ColumnPlan) {
         let Some(dict) = self.dictionary else {
             return;
         };
-        if self.preds.is_empty() {
+        if plan.preds.is_empty() {
             return;
         }
-        let preds = self.preds.clone();
+        let preds = &plan.preds;
         let n = dict.entries as usize;
         let at = dict.at;
         let accept_at = dict.accept_at;
@@ -612,7 +576,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Int32(src),
-                    &preds,
+                    preds,
                 );
             }
             Physical::Int64 => {
@@ -620,7 +584,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Int64(src),
-                    &preds,
+                    preds,
                 );
             }
             Physical::Boolean => {
@@ -628,7 +592,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Bools(src),
-                    &preds,
+                    preds,
                 );
             }
             Physical::Float => {
@@ -636,7 +600,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Float(src),
-                    &preds,
+                    preds,
                 );
             }
             Physical::Double => {
@@ -644,7 +608,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Double(src),
-                    &preds,
+                    preds,
                 );
             }
             Physical::ByteArray | Physical::FixedLenByteArray(_) => {
@@ -654,7 +618,7 @@ impl ChunkReader {
                 fill_acceptance(
                     &mut dictionaries.accept[accept_at..][..n],
                     Entries::Bytes(ends, data),
-                    &preds,
+                    preds,
                 );
             }
         }
@@ -830,7 +794,7 @@ impl ChunkReader {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
                 self.dictionary = Some(added?);
-                self.fill_dict_accept(cx.dictionaries);
+                self.fill_dict_accept(cx.dictionaries, cx.plan);
                 self.phase = Phase::Between;
             }
             Kind::Data(data) => {
@@ -846,8 +810,7 @@ impl ChunkReader {
                         self.column.physical,
                         data.encoding,
                         self.column.optional,
-                        self.role,
-                        self.spec.as_ref(),
+                        cx.plan,
                     ),
                 });
                 self.paged += u64::from(data.rows);
@@ -926,9 +889,6 @@ impl ChunkReader {
             rows: filled,
         } = out;
         let filled = *filled;
-        if self.role.needs_scan_fallback(page.kernel) {
-            self.needs_fallback = true;
-        }
         if page.mode == Mode::Ids && ids.is_empty() {
             return Err(Problem::UndeclaredIds);
         }
@@ -960,13 +920,11 @@ impl ChunkReader {
         let (bytes, previous) = room.split_at_mut(page.size);
         let present = &mut present[filled..filled + rows];
         if !matches!(page.kernel, crate::state::PageKernel::Materialize) {
-            let extra = self.preds.len() > 1;
-            let store = self.role.keep_decoded_values(page.kernel, extra);
             let values_out = match values {
-                Values::Int64(v) if store => Some(&mut v[filled..]),
+                Values::Int64(v) if page.kernel.materialize() => Some(&mut v[filled..]),
                 _ => None,
             };
-            let ids_out = if self.role.materialize() {
+            let ids_out = if cx.plan.materialize {
                 Some(&mut ids[filled..])
             } else {
                 None
@@ -996,15 +954,29 @@ impl ChunkReader {
                     cx.counters.as_deref_mut(),
                 )?,
                 crate::state::PageKernel::PlainBytes { .. } => {
-                    crate::dispatch::consume_plain_bytes(
+                    let read = crate::dispatch::consume_plain_bytes(
                         &mut page.reader,
                         bytes,
                         present,
                         filled,
                         cx.selection.as_deref_mut(),
-                        &self.preds,
+                        &cx.plan.preds,
                         cx.counters.as_deref_mut(),
-                    )?
+                    )?;
+                    // The rows' values are not kept, but they are rows of a packed output: they
+                    // get empty values, so that every row has its offsets for packing, filtering
+                    // and keeping to go on from.
+                    if let Values::Bytes {
+                        offsets,
+                        used,
+                        lent,
+                        ..
+                    } = values
+                    {
+                        debug_assert!(!*lent, "a column only filtered is never lent");
+                        offsets[filled + 1..=filled + read].fill(*used as u32);
+                    }
+                    read
                 }
                 _ => crate::dispatch::consume_plain_i32(
                     &mut page.reader,
@@ -1017,24 +989,6 @@ impl ChunkReader {
                     cx.counters.as_deref_mut(),
                 )?,
             };
-            if extra && store {
-                if let Some(mask) = cx.selection.as_mut() {
-                    if let Values::Int64(v) = values {
-                        crate::predicate::and_preds_i64(
-                            mask,
-                            filled,
-                            &v[filled..filled + read],
-                            &present[..read],
-                            &self.preds,
-                        );
-                    }
-                }
-            }
-            if !self.role.materialize() && store {
-                if let Some(c) = cx.counters.as_mut() {
-                    c.filter_only_materialized_bytes += value_bytes(values, filled, read);
-                }
-            }
             self.phase = Phase::Reading(page);
             return match read {
                 0 if filled == 0 => Err(Problem::ValueTooLong),
@@ -1116,7 +1070,7 @@ impl ChunkReader {
             0 if filled == 0 => return Err(Problem::ValueTooLong),
             read => read,
         };
-        if self.role.filter() {
+        if !cx.plan.preds.is_empty() {
             if let Some(mask) = cx.selection.as_mut() {
                 match values {
                     Values::Int64(v) => crate::predicate::and_preds_i64(
@@ -1124,14 +1078,14 @@ impl ChunkReader {
                         filled,
                         &v[filled..filled + read],
                         &present[..read],
-                        &self.preds,
+                        &cx.plan.preds,
                     ),
                     Values::Double(v) => crate::predicate::and_preds_f64(
                         mask,
                         filled,
                         &v[filled..filled + read],
                         &present[..read],
-                        &self.preds,
+                        &cx.plan.preds,
                     ),
                     Values::Bytes {
                         offsets,
@@ -1148,7 +1102,7 @@ impl ChunkReader {
                                 Some(lengths),
                                 bytes,
                                 &present[..read],
-                                &self.preds,
+                                &cx.plan.preds,
                             );
                         } else {
                             crate::predicate::and_preds_bytes(
@@ -1159,13 +1113,13 @@ impl ChunkReader {
                                 None,
                                 cx.strings,
                                 &present[..read],
-                                &self.preds,
+                                &cx.plan.preds,
                             );
                         }
                     }
                 }
             }
-            if !self.role.materialize() {
+            if !cx.plan.materialize {
                 if let Some(c) = cx.counters.as_mut() {
                     c.filter_only_materialized_bytes += value_bytes(values, filled, read);
                 }

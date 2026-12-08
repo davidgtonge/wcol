@@ -7,7 +7,32 @@ use wcol_scanner_v2::decode::plain;
 use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::predicate;
 use wcol_scanner_v2::selection::Selection;
-use wcol_scanner_v2::state::{ColumnRole, PageKernel};
+use wcol_scanner_v2::state::{ColumnPlan, ColumnRole, PageKernel};
+
+/// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
+fn plan(physical: i32, materialize: bool, specs: &[PredicateSpec]) -> ColumnPlan {
+    let meta = ColumnMeta {
+        kind: match physical {
+            6 | 7 => ColumnKind::Text,
+            _ => ColumnKind::Number,
+        },
+        physical,
+    };
+    let preds = wcol_predicate::compile(specs, &[meta])
+        .expect("compiles")
+        .into_iter()
+        .map(|filter| filter.pred)
+        .collect();
+    ColumnPlan { materialize, preds }
+}
+
+fn int(op: CmpOp, value: i64) -> PredicateSpec {
+    PredicateSpec::Compare {
+        column: 0,
+        op,
+        value: ScalarSpec::Int(value),
+    }
+}
 
 fn plain_bytes(values: &[i32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -55,40 +80,52 @@ fn fused_eq_clears_nulls() {
 
 #[test]
 fn page_kernel_selects_eq_and_gt_for_plain_int32() {
-    let eq = PredicateSpec::Compare {
-        column: 0,
-        op: CmpOp::Eq,
-        value: ScalarSpec::Int(7),
-    };
-    let gt = PredicateSpec::Compare {
-        column: 0,
-        op: CmpOp::Gt,
-        value: ScalarSpec::Int(7),
+    let select = |optional, plan: &ColumnPlan| {
+        PageKernel::select(Physical::Int32, Encoding::Plain, optional, plan)
     };
     assert!(matches!(
-        PageKernel::select(
-            Physical::Int32,
-            Encoding::Plain,
-            false,
-            ColumnRole::FilterMask,
-            Some(&eq),
-        ),
+        select(false, &plan(1, false, &[int(CmpOp::Eq, 7)])),
         PageKernel::PlainInt32Eq { target: 7, .. }
     ));
     assert!(matches!(
-        PageKernel::select(
-            Physical::Int32,
-            Encoding::Plain,
-            true,
-            ColumnRole::Both,
-            Some(&gt),
-        ),
+        select(true, &plan(1, true, &[int(CmpOp::Gt, 7)])),
         PageKernel::PlainInt32Gt {
             target: 7,
             materialize: true,
             ..
         }
     ));
+    // `>= 8` is `> 7`, and two predicates that merge into one value are that value.
+    assert!(matches!(
+        select(false, &plan(1, false, &[int(CmpOp::Ge, 8)])),
+        PageKernel::PlainInt32Gt { target: 7, .. }
+    ));
+    assert!(matches!(
+        select(
+            false,
+            &plan(1, false, &[int(CmpOp::Ge, 7), int(CmpOp::Le, 7)])
+        ),
+        PageKernel::PlainInt32Eq { target: 7, .. }
+    ));
+}
+
+/// A PLAIN kernel evaluates one comparison: a column whose predicate it cannot evaluate whole is
+/// read into values and evaluated there, never fused in part.
+#[test]
+fn a_predicate_no_plain_kernel_evaluates_whole_is_read_and_evaluated() {
+    for specs in [
+        vec![int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)],
+        vec![int(CmpOp::Gt, 5), int(CmpOp::Ne, 8)],
+        vec![int(CmpOp::Lt, 10)],
+        vec![int(CmpOp::Ne, 8)],
+    ] {
+        for (physical, code) in [(Physical::Int32, 1), (Physical::Int64, 2)] {
+            let kernel =
+                PageKernel::select(physical, Encoding::Plain, false, &plan(code, false, &specs));
+            assert_eq!(kernel, PageKernel::Materialize, "{specs:?} {physical:?}");
+            assert!(kernel.materialize());
+        }
+    }
 }
 
 #[test]
@@ -226,46 +263,21 @@ fn generic_consumer_matches_manual_fuse() {
 }
 
 #[test]
-fn dictionary_page_is_not_fused_and_needs_fallback() {
-    let eq = PredicateSpec::Compare {
-        column: 0,
-        op: CmpOp::Eq,
-        value: ScalarSpec::Int(7),
-    };
+fn a_dictionary_page_is_fused_and_other_encodings_are_read() {
+    let filter = plan(1, false, &[int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)]);
     for encoding in [
         Encoding::Dictionary,
         Encoding::Rle,
         Encoding::DeltaBinaryPacked,
     ] {
-        let kernel = PageKernel::select(
-            Physical::Int32,
-            encoding,
-            false,
-            ColumnRole::FilterMask,
-            Some(&eq),
-        );
+        let kernel = PageKernel::select(Physical::Int32, encoding, false, &filter);
         match encoding {
-            Encoding::Dictionary => {
-                assert!(
-                    matches!(kernel, PageKernel::DictFilter { .. }),
-                    "{encoding:?}"
-                );
-                assert!(!ColumnRole::FilterMask.needs_scan_fallback(kernel));
-            }
-            _ => {
-                assert_eq!(kernel, PageKernel::Materialize, "{encoding:?}");
-                assert!(ColumnRole::FilterMask.needs_scan_fallback(kernel));
-            }
+            Encoding::Dictionary => assert!(
+                matches!(kernel, PageKernel::DictFilter { .. }),
+                "{encoding:?}"
+            ),
+            _ => assert_eq!(kernel, PageKernel::Materialize, "{encoding:?}"),
         }
-        assert!(
-            !ColumnRole::FilterMask.needs_scan_fallback(PageKernel::select(
-                Physical::Int32,
-                Encoding::Plain,
-                false,
-                ColumnRole::FilterMask,
-                Some(&eq),
-            ))
-        );
     }
 }
 
@@ -296,30 +308,12 @@ fn fallback_covers_rows_of_an_unfused_page() {
 
 #[test]
 fn filtermask_fused_pages_do_not_keep_values() {
-    let eq = PredicateSpec::Compare {
-        column: 0,
-        op: CmpOp::Eq,
-        value: ScalarSpec::Int(7),
-    };
-    let fused = PageKernel::select(
-        Physical::Int32,
-        Encoding::Plain,
-        false,
-        ColumnRole::FilterMask,
-        Some(&eq),
-    );
+    let filter = plan(1, false, &[int(CmpOp::Eq, 7)]);
+    let fused = PageKernel::select(Physical::Int32, Encoding::Plain, false, &filter);
     assert!(!fused.materialize());
-    assert!(!ColumnRole::FilterMask.keep_decoded_values(fused, false));
-    assert!(!ColumnRole::Materialize.keep_decoded_values(fused, false));
-    let unfused = PageKernel::select(
-        Physical::Int32,
-        Encoding::DeltaBinaryPacked,
-        false,
-        ColumnRole::FilterMask,
-        Some(&eq),
-    );
+    let unfused = PageKernel::select(Physical::Int32, Encoding::DeltaBinaryPacked, false, &filter);
     assert_eq!(unfused, PageKernel::Materialize);
-    assert!(ColumnRole::FilterMask.keep_decoded_values(unfused, false));
+    assert!(unfused.materialize());
 }
 
 #[test]
@@ -423,18 +417,13 @@ fn two_predicates_on_one_column_both_apply() {
 
 #[test]
 fn page_kernel_selects_plain_int64() {
-    let eq = PredicateSpec::Compare {
-        column: 0,
-        op: CmpOp::Eq,
-        value: ScalarSpec::Int(7),
-    };
+    let eq = [int(CmpOp::Eq, 7)];
     assert!(matches!(
         PageKernel::select(
             Physical::Int64,
             Encoding::Plain,
             false,
-            ColumnRole::FilterMask,
-            Some(&eq),
+            &plan(2, false, &eq)
         ),
         PageKernel::PlainInt64Eq { target: 7, .. }
     ));
@@ -443,8 +432,7 @@ fn page_kernel_selects_plain_int64() {
             Physical::Int32,
             Encoding::Dictionary,
             false,
-            ColumnRole::FilterMask,
-            Some(&eq),
+            &plan(1, false, &eq)
         ),
         PageKernel::DictFilter { .. }
     ));
@@ -452,18 +440,17 @@ fn page_kernel_selects_plain_int64() {
 
 #[test]
 fn page_kernel_selects_plain_bytes_like() {
-    let like = PredicateSpec::Like {
+    let like = [PredicateSpec::Like {
         column: 0,
         pattern: "%google%".into(),
         negated: false,
-    };
+    }];
     assert!(matches!(
         PageKernel::select(
             Physical::ByteArray,
             Encoding::Plain,
             false,
-            ColumnRole::FilterMask,
-            Some(&like),
+            &plan(6, false, &like)
         ),
         PageKernel::PlainBytes {
             materialize: false,
@@ -475,8 +462,7 @@ fn page_kernel_selects_plain_bytes_like() {
             Physical::ByteArray,
             Encoding::Plain,
             false,
-            ColumnRole::Both,
-            Some(&like),
+            &plan(6, true, &like)
         ),
         PageKernel::Materialize
     );

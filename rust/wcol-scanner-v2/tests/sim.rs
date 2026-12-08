@@ -30,8 +30,10 @@ use wcol_scanner_v2::encoding::Physical;
 use wcol_scanner_v2::footer::{self, Footer, Unsupported};
 use wcol_scanner_v2::schedule::Op;
 use wcol_scanner_v2::{
-    bytes_for, footer_budgets, Action, Batch, Column, Config, Error, Event, Scanner, Setting,
+    bytes_for, footer_budgets, Action, Batch, Column, ColumnRole, Config, Error, Event, Fusion,
+    Scanner, Setting,
 };
+use wcol_scanner_v2::{PredCmpOp as CmpOp, PredicateSpec, ScalarSpec};
 
 /// The header buffer: room for every test file's page headers, the largest 70 bytes.
 const HEADER_BYTES: usize = 128;
@@ -79,11 +81,29 @@ fn scan(
     rng: &mut Rng,
     seen: &mut Seen,
     fail: bool,
+    to: impl FnMut(&Batch),
+) -> Result<(), Error> {
+    let fusion = Fusion::default();
+    scan_fused(bytes, footer, config, fusion, order, rng, seen, fail, to)
+}
+
+/// [`scan`], the scanner evaluating `fusion`'s predicates.
+#[allow(clippy::too_many_arguments)]
+fn scan_fused(
+    bytes: &[u8],
+    footer: Footer,
+    config: Config,
+    fusion: Fusion,
+    order: &[usize],
+    rng: &mut Rng,
+    seen: &mut Seen,
+    fail: bool,
     mut to: impl FnMut(&Batch),
 ) -> Result<(), Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
     let rows_of = footer.row_groups.clone();
     let mut scanner = Scanner::new(footer, config)?;
+    scanner.set_fusion(fusion)?;
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
     let mut batched = vec![0u64; rows_of.len()];
@@ -967,6 +987,167 @@ fn row_groups_given_wrongly_are_errors() {
     // Given none at all, the scan is done at once.
     let (mut scanner, _) = asking(&file, config);
     assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
+}
+
+/// A column's fused predicates keep exactly the rows that pass all of them, however its pages
+/// are encoded, whether or not its values are kept, and beside a string column that may end
+/// batches early. Several predicates on one column are one conjunction, which every page
+/// evaluates whole.
+#[test]
+fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
+    let _watchdog = watchdog();
+    for seed in 1..=400u64 {
+        let mut rng = Rng(seed);
+        let physical = [Physical::Int32, Physical::Int64, Physical::ByteArray][seed as usize % 3];
+        let optional = rng.one_in(2);
+        let rows = 1 + rng.below(2000) as usize;
+        let truth: Vec<Option<Value>> = (0..rows)
+            .map(|_| match optional && rng.one_in(5) {
+                true => None,
+                false if physical == Physical::ByteArray => {
+                    Some(Value::Bytes(format!("v{}", rng.below(40)).into_bytes()))
+                }
+                false => Some(support::value(&mut rng, physical, 40)),
+            })
+            .collect();
+        // Another string column, kept, whose lent pages and room can end a batch before the
+        // filtered column's rows do.
+        let beside = rng.one_in(2).then(|| {
+            let other: Vec<Option<Value>> = (0..rows)
+                .map(|_| {
+                    let len = 1 + rng.below(30) as usize;
+                    Some(Value::Bytes(vec![b'a' + rng.below(26) as u8; len]))
+                })
+                .collect();
+            (rng.below(2) as u32, other)
+        });
+        let column = beside.as_ref().map_or(0, |(other, _)| 1 - other);
+        let (specs, pass) = predicates(&mut rng, column, physical, &truth);
+        let expected: Vec<bool> = truth
+            .iter()
+            .map(|v| v.as_ref().is_some_and(&pass))
+            .collect();
+        let role = match rng.one_in(2) {
+            true => ColumnRole::FilterMask,
+            false => ColumnRole::Both,
+        };
+        let (layouts, truths, roles) = match beside {
+            None => (vec![(physical, optional)], vec![truth], vec![role]),
+            Some((0, other)) => (
+                vec![(Physical::ByteArray, false), (physical, optional)],
+                vec![other, truth],
+                vec![ColumnRole::Materialize, role],
+            ),
+            Some((_, other)) => (
+                vec![(physical, optional), (Physical::ByteArray, false)],
+                vec![truth, other],
+                vec![role, ColumnRole::Materialize],
+            ),
+        };
+        let columns: Vec<usize> = (0..layouts.len()).collect();
+        let file = file::file_of(&mut rng, &layouts, truths, Pages::Random);
+        let budgets = footer_budgets(&file.footer, &columns).unwrap();
+        let config = config(
+            &mut rng,
+            columns,
+            (
+                budgets.page_bytes,
+                budgets.dictionary_bytes,
+                budgets.string_bytes,
+            ),
+        );
+        let mut kept = Vec::with_capacity(rows);
+        scan_fused(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            Fusion { roles, specs },
+            &[0],
+            &mut rng,
+            &mut Seen::default(),
+            false,
+            |batch| {
+                let words = batch.selection().expect("a fused scan selects");
+                kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
+            },
+        )
+        .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        let first = kept.iter().zip(&expected).position(|(k, e)| k != e);
+        assert_eq!(
+            first,
+            None,
+            "seed {seed}, {physical:?} {role:?}, {} kept of {} expected",
+            kept.iter().filter(|&&k| k).count(),
+            expected.iter().filter(|&&e| e).count()
+        );
+    }
+}
+
+/// Whether a value passes a column's predicates.
+type Passes = Box<dyn Fn(&Value) -> bool>;
+
+/// Two predicates on planned column `column` of `physical` type, and the test they make, with
+/// thresholds among `truth`'s values: ranges that merge into one, and pairs that do not.
+fn predicates(
+    rng: &mut Rng,
+    column: u32,
+    physical: Physical,
+    truth: &[Option<Value>],
+) -> (Vec<PredicateSpec>, Passes) {
+    let compare = |op, value| PredicateSpec::Compare { column, op, value };
+    let like = |pattern: &str| PredicateSpec::Like {
+        column,
+        pattern: pattern.to_string(),
+        negated: false,
+    };
+    let bytes = |v: &Value| match v {
+        Value::Bytes(b) => b.clone(),
+        _ => unreachable!("a string column"),
+    };
+    let int = |v: &Value| match v {
+        Value::Int32(v) => i64::from(*v),
+        Value::Int64(v) => *v,
+        _ => unreachable!("an integer column"),
+    };
+    if physical == Physical::ByteArray {
+        return match rng.below(2) {
+            0 => (
+                vec![like("%1%"), like("%2%")],
+                Box::new(move |v| bytes(v).contains(&b'1') && bytes(v).contains(&b'2')),
+            ),
+            _ => (
+                vec![
+                    compare(CmpOp::Ne, ScalarSpec::Text("v12".into())),
+                    like("%1%"),
+                ],
+                Box::new(move |v| bytes(v) != b"v12" && bytes(v).contains(&b'1')),
+            ),
+        };
+    }
+    let mut present: Vec<i64> = truth.iter().flatten().map(int).collect();
+    present.sort_unstable();
+    present.dedup();
+    let at = |q: usize| present.get(present.len() * q / 4).copied().unwrap_or(0);
+    let (lo, hi) = (at(1), at(3));
+    let (lo_, hi_) = (ScalarSpec::Int(lo), ScalarSpec::Int(hi));
+    match rng.below(4) {
+        0 => (
+            vec![compare(CmpOp::Gt, lo_), compare(CmpOp::Lt, hi_)],
+            Box::new(move |v| int(v) > lo && int(v) < hi),
+        ),
+        1 => (
+            vec![compare(CmpOp::Ge, lo_), compare(CmpOp::Le, hi_)],
+            Box::new(move |v| int(v) >= lo && int(v) <= hi),
+        ),
+        2 => (
+            vec![compare(CmpOp::Gt, lo_), compare(CmpOp::Ne, hi_)],
+            Box::new(move |v| int(v) > lo && int(v) != hi),
+        ),
+        _ => (
+            vec![compare(CmpOp::Eq, hi_)],
+            Box::new(move |v| int(v) == hi),
+        ),
+    }
 }
 
 /// A short string column beside a long one, sized by `footer_budgets` as the engine sizes a

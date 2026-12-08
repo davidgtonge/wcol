@@ -38,11 +38,10 @@ use column::{
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
 use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
-use wcol_predicate::{CompiledPredicate, Filter};
 
 pub use clock::SourceNs;
 pub use counters::Counters;
-pub use state::{plan_fusion, ColumnRole, Fusion, FusionPlan, PageKernel};
+pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, PageKernel};
 pub use wcol_predicate::{CmpOp as PredCmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
@@ -311,9 +310,9 @@ pub struct Scanner {
     next_op: u64,
     drops: u64,
     failed: Option<Error>,
-    fusion: state::Fusion,
+    /// Each planned column's plan, as its filters compiled.
+    plans: Vec<state::ColumnPlan>,
     selection: selection::Selection,
-    fallback: Vec<Filter>,
     counters: Counters,
     source_ns: clock::SourceNs,
 }
@@ -377,7 +376,8 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
                 .iter()
                 .map(output)
                 .fold(0, usize::saturating_add),
-            selection::words_for(config.batch_rows).saturating_mul(size_of::<u32>()),
+            // The selection, and the results of rows read past a batch.
+            selection::words_for(config.batch_rows).saturating_mul(2 * size_of::<u32>()),
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),
@@ -388,6 +388,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
             bytes::<Output>(n),
             bytes::<Range<usize>>(n),
             bytes::<ChunkReader>(n),
+            bytes::<state::ColumnPlan>(n),
             // The fill order and the load queue.
             bytes::<usize>(n).saturating_mul(2),
             bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
@@ -419,14 +420,6 @@ fn bytes<T>(len: usize) -> usize {
 fn physical(footer: &Footer, column: usize) -> Physical {
     let layout = footer.columns[column].layout;
     layout.expect("checked").physical
-}
-
-fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
-    valid && if negated { !pass } else { pass }
-}
-
-fn apply_int_present(pred: &wcol_predicate::IntPred, negated: bool, v: i64, present: u8) -> bool {
-    keep_row(pred.test(v), negated, present != 0)
 }
 
 fn physical_tag(physical: Physical) -> i32 {
@@ -771,9 +764,8 @@ impl Scanner {
             next_op: 0,
             drops: 0,
             failed: None,
-            fusion: state::Fusion::default(),
+            plans: vec![state::ColumnPlan::keep(); n],
             selection: selection::Selection::all(config.batch_rows),
-            fallback: Vec::new(),
             counters: Counters::default(),
             source_ns: clock::SourceNs::default(),
             footer,
@@ -781,7 +773,8 @@ impl Scanner {
         })
     }
 
-    /// Compile fused filters. `specs` use planned column indexes. Empty roles materialize every column.
+    /// Compile fused filters into each column's plan. `specs` use planned column indexes. Empty
+    /// roles materialize every column.
     pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
         let n = self.config.columns.len();
         let meta: Vec<wcol_predicate::ColumnMeta> = (0..n)
@@ -801,9 +794,20 @@ impl Scanner {
         let Some(compiled) = wcol_predicate::compile(&fusion.specs, &meta) else {
             return Err(Error::Config(Setting::Fusion));
         };
-        self.fallback = compiled;
-        self.fusion = fusion;
+        for (slot, plan) in self.plans.iter_mut().enumerate() {
+            plan.materialize = fusion.roles.get(slot).is_none_or(|role| role.materialize());
+            plan.preds = compiled
+                .iter()
+                .filter(|filter| filter.column() as usize == slot)
+                .map(|filter| filter.pred.clone())
+                .collect();
+        }
         Ok(())
+    }
+
+    /// Whether any column is filtered, so that batches carry a selection.
+    fn filters(&self) -> bool {
+        self.plans.iter().any(|plan| !plan.preds.is_empty())
     }
 
     /// Encoding-level kernel coverage for this scan so far.
@@ -816,13 +820,9 @@ impl Scanner {
         self.source_ns
     }
 
-    /// Packed selection of the current batch, after fused and fallback filters.
+    /// Packed selection of the current batch, after its columns' filters.
     pub fn selection(&self) -> Option<&[u32]> {
-        if self.fusion.specs.is_empty() {
-            None
-        } else {
-            Some(&self.selection.words)
-        }
+        self.filters().then_some(&self.selection.words[..])
     }
 
     /// The buffer read `op` fills, from when [`Action::Read`] asks for it until the host says
@@ -890,55 +890,8 @@ impl Scanner {
             strings: &self.strings,
             regions: &self.regions,
             arena: &self.arena,
-            selection: if self.fusion.specs.is_empty() {
-                None
-            } else {
-                Some(&self.selection.words)
-            },
+            selection: self.filters().then_some(&self.selection.words[..]),
         }
-    }
-
-    fn apply_fallback(&mut self, rows: usize) -> Result<(), Error> {
-        if self.fallback.is_empty() {
-            return Ok(());
-        }
-        let fallback = std::mem::take(&mut self.fallback);
-        {
-            let batch = Batch {
-                row_group: self.row_groups[0],
-                rows,
-                outputs: &self.outputs,
-                columns: &self.columns,
-                dictionaries: &self.dictionaries,
-                strings: &self.strings,
-                regions: &self.regions,
-                arena: &self.arena,
-                selection: None,
-            };
-            for filter in &fallback {
-                if selection::is_zero(&self.selection.words) {
-                    break;
-                }
-                let column = filter.column() as usize;
-                let fused_specs = self
-                    .fusion
-                    .specs
-                    .iter()
-                    .filter(|spec| spec.column() as usize == column)
-                    .count();
-                let page_unfused = self.columns.get(column).is_some_and(|c| c.needs_fallback());
-                // Unsupported pages evaluate their own rows immediately. A fused kernel
-                // evaluates one spec. Extra same-column specs still go through fallback
-                // when this batch stored values.
-                if page_unfused || fused_specs <= 1 {
-                    continue;
-                }
-                self.counters.residual_rows += rows as u64;
-                retain_fallback(filter, &batch, &mut self.selection.words);
-            }
-        }
-        self.fallback = fallback;
-        Ok(())
     }
 
     /// In order: keep the window full, ask for row groups, load what has arrived, decode.
@@ -1030,9 +983,8 @@ impl Scanner {
             for (slot, &index) in self.config.columns.iter().enumerate() {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
-                let mut reader = ChunkReader::new(index, g, slot, column, chunk, rows);
-                reader.with_fusion(&self.fusion, &self.fallback);
-                self.columns.push(reader);
+                self.columns
+                    .push(ChunkReader::new(index, g, slot, column, chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self
@@ -1044,18 +996,19 @@ impl Scanner {
             self.queue.clear();
             self.queue.extend(0..n);
             self.done = 0;
-            self.progress = self.filling(rows);
+            self.fill(rows);
             return;
         }
     }
 
-    /// The next batch of a row group of `rows` rows.
-    fn filling(&self, rows: u64) -> Progress {
+    /// Begin the next batch of a row group of `rows` rows, every row selected. Only here: a
+    /// batch's first column may stop at a page and go on when it arrives, and its rows read
+    /// before then are already filtered.
+    fn fill(&mut self, rows: u64) {
         let left = rows - self.done;
-        Progress::Filling {
-            at: 0,
-            rows: left.min(self.config.batch_rows as u64) as usize,
-        }
+        let rows = left.min(self.config.batch_rows as u64) as usize;
+        self.selection.reset(rows);
+        self.progress = Progress::Filling { at: 0, rows };
     }
 
     /// Keep the rows read past the lent batch of `rows` rows, and end the row group if the
@@ -1067,7 +1020,7 @@ impl Scanner {
         self.done += rows as u64;
         let total = self.footer.row_groups[self.row_groups[0]];
         if self.done < total {
-            self.progress = self.filling(total);
+            self.fill(total);
             return;
         }
         self.dictionaries.clear();
@@ -1143,6 +1096,7 @@ impl Scanner {
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
                 strings: &mut [],
+                plan: &self.plans[k],
                 selection: None,
                 counters: Some(&mut self.counters),
                 source_ns: Some(&mut self.source_ns),
@@ -1169,12 +1123,6 @@ impl Scanner {
         let Progress::Filling { mut at, mut rows } = self.progress else {
             return Ok(Decode::Waiting);
         };
-        if at == 0 {
-            self.selection.reset(rows);
-            for column in &mut self.columns {
-                column.reset_batch_fusion();
-            }
-        }
         while let Some(&k) = self.order.get(at) {
             let mut cx = Context {
                 arena: &mut self.arena,
@@ -1182,6 +1130,7 @@ impl Scanner {
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
                 strings: &mut self.strings[self.regions[k].clone()],
+                plan: &self.plans[k],
                 selection: Some(&mut self.selection),
                 counters: Some(&mut self.counters),
                 source_ns: Some(&mut self.source_ns),
@@ -1217,9 +1166,7 @@ impl Scanner {
                 }
             }
         }
-        self.selection.rows = rows;
-        wcol_predicate::mask::clear_tail(&mut self.selection.words, rows);
-        self.apply_fallback(rows)?;
+        self.selection.end(rows);
         self.counters.batches += 1;
         self.counters.batch_rows += rows as u64;
         self.counters.page_arena_peak = self.counters.page_arena_peak.max(self.arena.peak() as u64);
@@ -1256,89 +1203,6 @@ fn taken<'a>(
     move |i| match i < n {
         true => columns[i].at(),
         false => footer.chunk(row_groups[i / n], config.columns[i % n]).start,
-    }
-}
-
-fn retain_fallback(filter: &Filter, batch: &Batch<'_>, mask: &mut [u32]) {
-    let col = batch.column(filter.column() as usize);
-    match &filter.pred {
-        CompiledPredicate::Int { pred, negated } => match col {
-            Column::Int64 { values, present } => {
-                selection::retain(mask, |row| {
-                    apply_int_present(pred, *negated, values[row], present[row])
-                });
-            }
-            Column::Ids {
-                ids,
-                present,
-                dictionary: Entries::Int32(entries),
-            } => {
-                let (entry_width, from_le) =
-                    (4usize, |b: [u8; 4]| i64::from(i32::from_le_bytes(b)));
-                selection::retain(mask, |row| {
-                    if present[row] == 0 {
-                        return false;
-                    }
-                    let at = ids[row] as usize * entry_width;
-                    let mut le = [0u8; 4];
-                    le.copy_from_slice(&entries[at..at + 4]);
-                    apply_int_present(pred, *negated, from_le(le), 1)
-                });
-            }
-            Column::Ids {
-                ids,
-                present,
-                dictionary: Entries::Int64(entries),
-            } => {
-                selection::retain(mask, |row| {
-                    if present[row] == 0 {
-                        return false;
-                    }
-                    let at = ids[row] as usize * 8;
-                    let mut le = [0u8; 8];
-                    le.copy_from_slice(&entries[at..at + 8]);
-                    apply_int_present(pred, *negated, i64::from_le_bytes(le), 1)
-                });
-            }
-            _ => {}
-        },
-        CompiledPredicate::Float { pred, negated } => match col {
-            Column::Double { values, present } => {
-                selection::retain(mask, |row| {
-                    keep_row(pred.test(values[row]), *negated, present[row] != 0)
-                });
-            }
-            _ => {}
-        },
-        CompiledPredicate::Text(pred) => match col {
-            Column::Bytes {
-                offsets,
-                lengths,
-                bytes,
-                present,
-            } => {
-                wcol_predicate::text::retain_slices(pred, mask, |row| {
-                    (present[row] != 0)
-                        .then(|| wcol_predicate::text::utf8_span(offsets, lengths, bytes, row))
-                });
-            }
-            Column::Ids {
-                ids,
-                present,
-                dictionary: Entries::Bytes(ends, data),
-            } => {
-                wcol_predicate::text::retain_slices(pred, mask, |row| {
-                    if present[row] == 0 {
-                        return None;
-                    }
-                    let id = ids[row] as usize;
-                    let start = if id == 0 { 0 } else { ends[id - 1] as usize };
-                    let end = ends[id] as usize;
-                    Some(&data[start..end])
-                });
-            }
-            _ => {}
-        },
     }
 }
 

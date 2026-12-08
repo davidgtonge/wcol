@@ -20,7 +20,7 @@ use wcol_scanner_v2::column::{
 use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::footer::Chunk;
 use wcol_scanner_v2::page::ColumnType;
-use wcol_scanner_v2::Column;
+use wcol_scanner_v2::{Column, ColumnPlan};
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -208,6 +208,7 @@ fn read_chunk(
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        plan: &ColumnPlan::keep(),
         selection: None,
         counters: None,
         source_ns: None,
@@ -343,6 +344,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        plan: &ColumnPlan::keep(),
         selection: None,
         counters: None,
         source_ns: None,
@@ -469,6 +471,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
             decompressor: &mut decompressor,
             header: &mut header,
             strings: &mut [],
+            plan: &ColumnPlan::keep(),
             selection: None,
             counters: None,
             source_ns: None,
@@ -526,6 +529,7 @@ fn ids_without_room_are_an_error() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut [],
+        plan: &ColumnPlan::keep(),
         selection: None,
         counters: None,
         source_ns: None,
@@ -564,6 +568,7 @@ fn any_bytes_may_be_given_at_any_time() {
             decompressor: &mut decompressor,
             header: &mut header,
             strings: &mut strings,
+            plan: &ColumnPlan::keep(),
             selection: None,
             counters: None,
             source_ns: None,
@@ -606,6 +611,7 @@ fn a_row_group_of_no_rows_is_not_read() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        plan: &ColumnPlan::keep(),
         selection: None,
         counters: None,
         source_ns: None,

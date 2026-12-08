@@ -54,11 +54,13 @@ range), `ChunkReader.spec` (the *first* spec only) and `ChunkReader.preds` (comp
 ClickBench does not catch it: its two-sided ranges are on columns where every row passes or on
 predicates the scanner does not fuse. No test has two specs on one `FilterMask` column.
 
-The fix is a deletion: choose each page's kernel from the column's compiled (merged) predicate, so
-every page evaluates all of a column's predicates, and delete the fallback (`apply_fallback`,
-`retain_fallback`, `needs_fallback`, `needs_scan_fallback`, `keep_decoded_values`' extra-predicate
-arm: about 150 lines). Then `Fusion.specs` is needed only to compile once, and each column holds
-one compiled predicate.
+**Fixed** in the commit after this note: each column now holds one compiled predicate (a
+`ColumnPlan`), each page's kernel is chosen from it, and the fallback is deleted. The randomized
+test written for the fix found three more ways the selection could be wrong, all fixed with it:
+a batch's selection was reset when its first column resumed after waiting for a page; rows a
+filter-only string column filtered on PLAIN pages had no offsets, so a packed page after them
+read a stale start (a panic); and rows read past a batch lost their filter results in the next.
+`rust/wcol-scanner-v2/docs/scanner.md` ("Filters") states the rules.
 
 ## Counting
 

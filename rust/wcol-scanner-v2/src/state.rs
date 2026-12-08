@@ -1,6 +1,8 @@
 //! Resumable page kernel: selected once when a data page opens, matched on each resume.
 
+use wcol_predicate::integer::IntPred;
 use wcol_predicate::spec::{CmpOp, ColumnMeta, PredicateSpec, ScalarSpec};
+use wcol_predicate::CompiledPredicate;
 
 use crate::encoding::{Encoding, Physical};
 
@@ -29,40 +31,6 @@ impl ColumnRole {
     pub fn filter(self) -> bool {
         matches!(self, Self::FilterMask | Self::Both)
     }
-
-    /// True when this page did not evaluate the fused predicate itself.
-    /// Unsupported encodings evaluate the predicate on this page's rows immediately
-    /// ([`crate::predicate`] page-local), not via a whole-batch rematerialize.
-    pub fn needs_scan_fallback(self, kernel: PageKernel) -> bool {
-        self.filter() && !kernel.evaluates_filter()
-    }
-
-    /// Whether this page writes decoded values into the batch output.
-    ///
-    /// Fused [`FilterMask`](Self::FilterMask) kernels do not: the predicate is already
-    /// on the selection. Unsupported pages still materialize *this page* so the
-    /// predicate can run against those rows. `WCOL_SCAN_KEEP_FILTER_VALUES=1`
-    /// restores storing every filter column (the old whole-batch fallback).
-    pub fn keep_decoded_values(self, kernel: PageKernel, extra_preds: bool) -> bool {
-        if keep_filter_values() {
-            return kernel.materialize() || self.filter();
-        }
-        kernel.materialize()
-            || (extra_preds
-                && self.filter()
-                && kernel.evaluates_filter()
-                && !matches!(
-                    kernel,
-                    PageKernel::DictFilter { .. } | PageKernel::PlainBytes { .. }
-                ))
-    }
-}
-
-fn keep_filter_values() -> bool {
-    match std::env::var("WCOL_SCAN_KEEP_FILTER_VALUES") {
-        Ok(value) => matches!(value.as_str(), "1" | "on" | "true" | "yes"),
-        Err(_) => false,
-    }
 }
 
 /// Filter fusion settings. Empty specs mean no fused filter (materialize only).
@@ -72,6 +40,25 @@ pub struct Fusion {
     pub roles: Vec<ColumnRole>,
     /// Predicates; `column` is the planned column index.
     pub specs: Vec<PredicateSpec>,
+}
+
+/// What a scan does with one planned column, decided once when its filters are compiled: whether
+/// its values are kept for the caller, and the predicates, a conjunction, that every page of it
+/// evaluates whole. Several on one column are its one predicate, as compiling merged them.
+#[derive(Clone, Debug)]
+pub struct ColumnPlan {
+    pub materialize: bool,
+    pub preds: Vec<CompiledPredicate>,
+}
+
+impl ColumnPlan {
+    /// A column kept and not filtered: the plan of every column of a scan without filters.
+    pub fn keep() -> Self {
+        Self {
+            materialize: true,
+            preds: Vec::new(),
+        }
+    }
 }
 
 /// Which predicates this scanner will evaluate, and which remain for the caller.
@@ -174,126 +161,99 @@ impl PageKernel {
         }
     }
 
-    /// True when this kernel itself AND-ed the fused predicate onto the selection.
-    pub fn evaluates_filter(self) -> bool {
-        !matches!(self, Self::Materialize)
-    }
-
+    /// The kernel for a data page of a column planned as `plan`. A fused kernel evaluates the
+    /// column's whole predicate; any other page is decoded into the column's values and
+    /// evaluated there ([`Self::Materialize`]), so no page leaves a predicate unevaluated.
     pub fn select(
         physical: Physical,
         encoding: Encoding,
         optional: bool,
-        role: ColumnRole,
-        spec: Option<&PredicateSpec>,
+        plan: &ColumnPlan,
     ) -> Self {
-        let materialize = role.materialize();
-        let filter = role.filter();
-        if !filter || spec.is_none() {
+        let materialize = plan.materialize;
+        let preds = plan.preds.as_slice();
+        let int = |p: &CompiledPredicate| matches!(p, CompiledPredicate::Int { .. });
+        let text = |p: &CompiledPredicate| matches!(p, CompiledPredicate::Text(_));
+        if preds.is_empty() {
             return Self::Materialize;
         }
-        if encoding == Encoding::Dictionary {
-            return match (physical, spec) {
-                (
-                    Physical::Int32 | Physical::Int64 | Physical::Boolean,
-                    Some(
-                        PredicateSpec::Compare {
-                            value: ScalarSpec::Int(_),
-                            ..
-                        }
-                        | PredicateSpec::In { .. },
-                    ),
-                )
-                | (
-                    Physical::ByteArray,
-                    Some(
-                        PredicateSpec::Compare {
-                            value: ScalarSpec::Text(_),
-                            ..
-                        }
-                        | PredicateSpec::Like { .. }
-                        | PredicateSpec::In { .. },
-                    ),
-                ) => Self::DictFilter {
+        match (encoding, physical) {
+            // Each entry's acceptance is filled from every predicate, then ids update the mask.
+            (Encoding::Dictionary, Physical::Int32 | Physical::Int64 | Physical::Boolean)
+                if preds.iter().all(int) =>
+            {
+                Self::DictFilter {
                     optional,
                     materialize,
-                },
-                _ => Self::Materialize,
-            };
-        }
-        if encoding != Encoding::Plain {
-            return Self::Materialize;
-        }
-        if physical == Physical::ByteArray
-            && !materialize
-            && matches!(
-                spec,
-                Some(
-                    PredicateSpec::Compare {
-                        value: ScalarSpec::Text(_),
-                        op: CmpOp::Eq | CmpOp::Ne,
-                        ..
-                    } | PredicateSpec::Like { .. }
-                )
-            )
-        {
-            // FilterMask only: borrowed page slices, no string-buffer copy.
-            // Both still materializes (existing read path) so SELECT of the filtered
-            // column keeps its values; scan fallback re-evaluates the predicate.
-            return Self::PlainBytes {
-                optional,
-                materialize: false,
-            };
-        }
-        match (physical, spec) {
-            (
-                Physical::Int32,
-                Some(PredicateSpec::Compare {
-                    op: CmpOp::Eq,
-                    value: ScalarSpec::Int(t),
-                    ..
-                }),
-            ) => Self::PlainInt32Eq {
-                target: *t,
-                optional,
-                materialize,
-            },
-            (
-                Physical::Int32,
-                Some(PredicateSpec::Compare {
-                    op: CmpOp::Gt,
-                    value: ScalarSpec::Int(t),
-                    ..
-                }),
-            ) => Self::PlainInt32Gt {
-                target: *t,
-                optional,
-                materialize,
-            },
-            (
-                Physical::Int64,
-                Some(PredicateSpec::Compare {
-                    op: CmpOp::Eq,
-                    value: ScalarSpec::Int(t),
-                    ..
-                }),
-            ) => Self::PlainInt64Eq {
-                target: *t,
-                optional,
-                materialize,
-            },
-            (
-                Physical::Int64,
-                Some(PredicateSpec::Compare {
-                    op: CmpOp::Gt,
-                    value: ScalarSpec::Int(t),
-                    ..
-                }),
-            ) => Self::PlainInt64Gt {
-                target: *t,
-                optional,
-                materialize,
-            },
+                }
+            }
+            (Encoding::Dictionary, Physical::ByteArray) if preds.iter().all(text) => {
+                Self::DictFilter {
+                    optional,
+                    materialize,
+                }
+            }
+            // A column kept goes through the read path, which packs or lends its values.
+            (Encoding::Plain, Physical::ByteArray) if !materialize && preds.iter().all(text) => {
+                Self::PlainBytes {
+                    optional,
+                    materialize,
+                }
+            }
+            (Encoding::Plain, Physical::Int32 | Physical::Int64) => {
+                match (physical, plain_int(preds, physical)) {
+                    (Physical::Int32, Some(IntKernel::Eq(target))) => Self::PlainInt32Eq {
+                        target,
+                        optional,
+                        materialize,
+                    },
+                    (Physical::Int32, Some(IntKernel::Gt(target))) => Self::PlainInt32Gt {
+                        target,
+                        optional,
+                        materialize,
+                    },
+                    (Physical::Int64, Some(IntKernel::Eq(target))) => Self::PlainInt64Eq {
+                        target,
+                        optional,
+                        materialize,
+                    },
+                    (Physical::Int64, Some(IntKernel::Gt(target))) => Self::PlainInt64Gt {
+                        target,
+                        optional,
+                        materialize,
+                    },
+                    _ => Self::Materialize,
+                }
+            }
             _ => Self::Materialize,
         }
+    }
+}
+
+/// The comparison a PLAIN integer kernel runs.
+enum IntKernel {
+    Eq(i64),
+    Gt(i64),
+}
+
+/// The PLAIN integer kernel that evaluates `preds` whole, if one does: a single range that is
+/// one value, or bounded only below. Compiling narrows an INT32 column's ranges to its type,
+/// so its upper bound is then `i32::MAX`.
+fn plain_int(preds: &[CompiledPredicate], physical: Physical) -> Option<IntKernel> {
+    let [CompiledPredicate::Int {
+        pred: IntPred::Range { lo, hi },
+        negated: false,
+    }] = preds
+    else {
+        return None;
+    };
+    let top = match physical {
+        Physical::Int32 => i64::from(i32::MAX),
+        _ => i64::MAX,
+    };
+    match (*lo, *hi) {
+        (lo, hi) if lo == hi => Some(IntKernel::Eq(lo)),
+        (lo, hi) if hi == top => lo.checked_sub(1).map(IntKernel::Gt),
+        _ => None,
     }
 }

@@ -374,3 +374,34 @@ all, column by column      105      738.6       189.8    0.26            197.9
 - **The kernels alone** (`examples/kernels.rs`, three runs): PLAIN INT32 decodes about 11.5
   billion values a second widened against about 19 billion narrow, which is about 3 µs a
   32,768-row batch against 1.7; PLAIN booleans are unchanged; RLE booleans are 10% slower.
+
+## Filters (2026-12-08)
+
+`Scanner::set_fusion` compiles the planner's predicates once into a `ColumnPlan` per column:
+whether its values are kept, and its compiled predicates, a conjunction. Compiling merges
+predicates on one column (`> 100 AND < 300` is one range). Readers borrow their column's plan
+through `Context`; nothing is copied per row group.
+
+Three rules keep a batch's selection right:
+
+- **A page evaluates its column's whole predicate.** `PageKernel::select` picks a fused kernel
+  only when it evaluates all of the plan's predicates: dictionary acceptance and PLAIN byte
+  arrays evaluate every predicate, and a PLAIN integer kernel runs one comparison, so it is
+  chosen only for a range that is one value or bounded only below. Any other page is read into
+  values and evaluated there. There is no fallback after the batch: it once ran the column's
+  predicates over values a filter-only column never stored.
+- **A batch's selection is reset only when the batch begins** (`Scanner::fill`). A column can
+  stop at a page boundary and go on when the page arrives; its rows read before then are
+  already filtered.
+- **Rows read past a batch keep their results.** A string column can read further than a later
+  one reaches, and those rows begin the next batch. `Selection::end` keeps their bits, and
+  `Selection::reset` puts them at the front of the next batch.
+
+Rows a filter-only string column filters on PLAIN pages are not kept, but are rows of its
+output: they get empty values, so every row has offsets for the packed pages, filters and
+`keep_from` that come after.
+
+`fused_predicates_keep_the_rows_that_pass_all_of_them` (`tests/sim.rs`) checks every rule on
+random files: integer and string columns, merged and unmerged predicates, filter-only or kept,
+beside a kept string column, with reads arriving late. Each rule was broken before these fixes,
+and the test fails when any one of them is.

@@ -1,0 +1,280 @@
+# LOC audit: what can be deleted, merged or simplified
+
+Measured 2026-12-08 at `8e6fb9a` (branch `scanner-v2-integration`). No code was changed for this
+note. Line counts are production code lines (no blanks, comments, inline `#[cfg(test)]` modules,
+`tests/` or `examples/`), from a script in the scratchpad; module-level `#[cfg(test)]` files are
+reclassified by hand (see "Counting").
+
+## Summary
+
+1. **Production Rust is about 64k lines, and half of it is the engine host.** `wcol-engine` is
+   31.0k, of which about **20k is reachable only from the engine host** (`Host::Engine`,
+   `GraphHost`, `BatchQuery`, the engine's Parquet decoder, its operators and spill). The v2 path
+   (scanner v2, engine-v2, reducer-v2, predicate) is about 20k. Removing the engine host is the one
+   change that makes WCOL substantially smaller; everything else below is in the hundreds.
+2. **Four features still need the engine host, even for `"host":"v2"` jobs**, and `Host::Engine`
+   is still the default (`wcol-plan/src/plan/host.rs:60`). Each must be ported or dropped before
+   the 20k can go: row-query roots, footer-only answers, Parquet concat, and CREATE MODEL (see
+   "Legacy engine").
+3. **About 3k lines are dead or test-only today** and can be deleted without porting anything.
+4. **The scanner and the reducer already share their machinery.** The scan-side `Combiner`
+   lives in `wcol-reducer-v2` and runs on the reducer's `GroupTable`, `hash_key`, aggregate row
+   layout, `frame::encode`/`open` and `Schema`. Real duplication left is 150–250 lines. What is not
+   shared (key preparation from raw columns on one side, spill/merge on the other) has no
+   counterpart to share with.
+5. **The same fact is held in several places in the scan path, and one case is a live
+   wrong-result bug.** A filter-only column with two predicates loses rows (below). It is the
+   clearest example of the hypothesis that inconsistent duplicated state causes the bugs.
+
+## A wrong-result bug found by this audit
+
+A column used only for filtering (`ColumnRole::FilterMask`) with two predicates the scanner fuses
+returns too few rows. On `hits_subset_500k.parquet`, v2 host, natively:
+
+| Query | v2 | DuckDB |
+|---|---|---|
+| `SELECT COUNT(*) FROM hits WHERE RegionID > 100 AND RegionID < 300` | 135,280 | 276,425 |
+| `SELECT COUNT(*) FROM hits WHERE ResolutionWidth > 1000 AND ResolutionWidth < 1400` | 34,692 | 134,666 |
+| `SELECT SUM(RegionID) FROM hits WHERE RegionID > 100 AND RegionID < 300` | 61,544,163 | 61,544,163 |
+
+The third query is correct because `RegionID` is also an output, so its values are stored.
+
+The column's predicates are held four ways: `Fusion.specs` (the uncompiled specs),
+`Scanner.fallback` (compiled, and `wcol_predicate::compile` merges `> 100 AND < 300` into one
+range), `ChunkReader.spec` (the *first* spec only) and `ChunkReader.preds` (compiled, merged):
+
+- The page kernel is chosen from `spec`, so a PLAIN page evaluates `> 100` only
+  (`wcol-scanner-v2/src/column.rs:586-590, 845-851`).
+- Whether values are stored is decided from `preds.len() > 1`, which is false after merging, so
+  nothing is stored (`column.rs:963-964`, `state.rs:51-62`). Dictionary ids are not written
+  either for a filter-only column (`column.rs:969-973`).
+- `apply_fallback` counts `specs` (2), decides the kernel evaluated only one, and runs the merged
+  range over the batch's unwritten values or ids (`lib.rs:918-937, 1262-1343`).
+
+ClickBench does not catch it: its two-sided ranges are on columns where every row passes or on
+predicates the scanner does not fuse. No test has two specs on one `FilterMask` column.
+
+The fix is a deletion: choose each page's kernel from the column's compiled (merged) predicate, so
+every page evaluates all of a column's predicates, and delete the fallback (`apply_fallback`,
+`retain_fallback`, `needs_fallback`, `needs_scan_fallback`, `keep_decoded_values`' extra-predicate
+arm: about 150 lines). Then `Fusion.specs` is needed only to compile once, and each column holds
+one compiled predicate.
+
+## Counting
+
+| Crate | Production | Tests |
+|---|---:|---:|
+| wcol-engine | 30,982 | 5,647 |
+| wcol-plan | 11,014 | 4,681 |
+| wcol-engine-v2 | 6,769 | 4,808 |
+| wcol-reducer-v2 | 5,854 | 5,361 |
+| wcol-scanner-v2 | 5,792 | 6,457 |
+| wcol-predicate | 1,754 | 486 |
+| wcol (bins) | 1,242 | 11,763 |
+| wcol-reducer | 808 | 0 |
+| **Total** | **64,243** | |
+
+Reclassified as tests because their `mod` is `#[cfg(test)]`: `wcol-engine-v2` `testutil.rs` (273)
+and `scan_task/split_combine.rs` (125), `wcol-reducer-v2` `testutil.rs`, `wcol-scanner-v2`
+`testing.rs`, `wcol-engine` `ops/query/batch/retain_capacity.rs` (384), `wcol-plan`
+`batch_parity/`. Still counted as production but test-only:
+`wcol-engine/src/ops/exchange/range_sort_order.rs` (414, a `#[path]` test module).
+
+TypeScript: `src/runtime` about 5.4k lines, `cloudflare/` about 8.0k (with blank lines).
+
+## Legacy engine (`wcol-engine`, 31.0k)
+
+| Bucket | Lines | What |
+|---|---:|---|
+| Engine host only | ~20.0k | `exec/graph_host` 2.25k, `graph_scheduler` 685, `fetch_stage` 374, `colocated_plan`, `wcs_port`, runtime; the engine Parquet decoder (`formats/parquet` minus schema/sink) 3.8k; `BatchQuery` (`ops/query/batch` minus `BatchFilter`) ~4.2k; PWCL snapshot/merge/finalize ~550; engine spill ~2.1k; PWCL wire (`stream/partials.rs`, `partial_wcs`) 1.2k; engine ops ~1.6k; node-fragment wire and `IngestMemoryProfile` ~610; `page_compact.rs` 506; k-means ~1.2k |
+| Shared, stays | ~10.3k | Parquet sink 2.0k; `stream/batch`, `projection`, `stream_wcs`; row egress/ingress; program codec, types, `to_ir`, `scan_v2`; sort rows, top-k, project, range split, hll; `BatchFilter`; `schema.rs` (the planner's footer reader) |
+
+v2 also reaches into engine-host files for a few small items that must move first:
+`plan_operator` (`exec/wcol_session.rs`), `shared_spill_budget` (`graph_host/hash.rs:75`), the
+`CLAIM_*` constants (`ops/parquet_source.rs`), `text_hash` (`group_table.rs`),
+`COMBINER_FLUSH_BYTES` and `ESTIMATED_GROUP_BYTES` (`ops/aggregate`).
+
+**What still needs the engine host under `"host":"v2"`:**
+
+1. **Row-query roots.** v2 plans still emit `OP_COORDINATOR_FRAGMENT`, which runs on `GraphHost`:
+   every row query (`query_dispatch.rs:336-346`; ClickBench Q19, Q23–Q26), late reads
+   (`late_rows.rs:400`) and range-sort workers for ordered Parquet exports (`builders.rs:607`).
+   Port: a finaliser input for row frames that reuses `finalise/tail.rs`, which already sorts,
+   limits, projects and writes Parquet. Unblocks the `GraphHost` framework (~4.1k), `SortOp`,
+   `LimitOp`.
+2. **Footer-only answers (Q0, Q6).** `query_dispatch.rs:229-243` builds an engine `AggregateOp`
+   and a PWCL payload that TypeScript renders through `partial_json` (`result.rs:448`). Port: emit
+   rows. Unblocks ~1.9k of PWCL, `AggregateOp` and finalize code.
+3. **Single-file Parquet concat.** `OP_PAGE_COMPACT` (`parquet_concat.rs:43`) runs
+   `page_compact.rs` in `LinearColocatedGraph`. Port: a v2 page-copy driver, or do the concat in
+   TypeScript. Unblocks ~525.
+4. **CREATE MODEL (k-means).** Requires `OP_NODE_FRAGMENT` (`fragment.rs:269-286`,
+   `job_plan.rs:147-160`), so it fails under v2. Port it or drop the feature: ~1.2k Rust, ~650
+   TypeScript (`iterative-*`, `kmeans.ts`, `resident-graph.ts`) and the resident-pool protocol.
+
+Then run v2 on Miniflare (it is untested on Workers, `docs/scan-task.md:491`), make it the
+default, and delete. `docs/wasm-size.md` measured the Wasm effect: −846 KB (−303 KB gzipped).
+
+## Planner (`wcol-plan`, 11.0k)
+
+- **Nine plan representations:** SQL AST, `QueryPlan`, `WcolLogicalPlan`, `WcolPhysicalPlan`,
+  `NodeFragment` (own wire and opcode), task programs (`ScanProgram` re-derived from
+  `NodeFragment`, `HashReducerProgram`, `FinaliseProgram`, coordinator steps, page-compact wire),
+  `ExecutionPlan`, `JobPlan`, and at run time `LinearColocatedGraph`. Expressions exist three times
+  (parser `plan.rs`, `program::types`, `ir`, bridged by `to_ir`) and column descriptors three
+  times (`schema::Leaf`, `CatalogColumn`, the scanner's `Column`). After the engine host goes, the
+  `NodeFragment` wire, the coordinator opcodes and `LinearColocatedGraph` go, and `ScanProgram`
+  can be built directly.
+- **One decision, many places:**
+  - The host choice is branched on in 11 places (`query_dispatch.rs:286-291`; `builders.rs:64,
+    143, 236, 264, 408, 447`; `exchange.rs:145-152`; `config.rs:111-116, 284`;
+    `job_plan.rs:670-683`), and TypeScript re-derives it from opcodes (`execution-graph.ts:21-41`).
+  - Combine eligibility is decided or recovered five times (`config.rs:278-285`,
+    `exchange.rs:145-152`, engine-v2 `scan_program`, `builders.rs:137-170`, `builders.rs:219`).
+  - Decode-what-was-just-encoded: `catalog_of` (`builders.rs:119`) and `cap_fragment_fetch`
+    (`job_plan.rs:423-448`).
+- **Read coalescing exists twice:** `physical_plan/fetch.rs` (253, feeds only the engine's
+  `FetchStage`) and scanner v2's `fit_reads`.
+- **Two sources of truth for the same number:** the port budget (`port-budget.ts` and
+  `port_budget.rs`; the planner sizes slots with one, TypeScript opens pools with the other), the
+  `STEP_*` bits and 128-port caps (`stream-pool.ts:6-14`, `stream_pool.rs:69-78`), and
+  `NODE_REDUCER_MEMORY_BYTES` (`reducer-choice.ts:16`) beside Rust's 16 MiB × 128.
+- **Two footer readers:** the engine's `formats/parquet/schema.rs` (377) for the planner, and
+  scanner v2's `footer.rs` (344). The scanner's thrift reader (~150 of the 344) is used only by
+  tests: production builds its `Footer` from the program. Merging means scanner v2's reader keeping
+  statistics, dictionary page sizes and page-index flags, and the planner reading through it.
+  It saves 150–250 lines; the gain is one set of footer rules.
+
+## Scan path (scanner v2, `ParquetScanV2`, `ScanTask`)
+
+**The hypothesis is half right.**
+
+- **Right:** the scan task holds derivable copies.
+  - `Combines.holding` always equals `items[active].resuming()` (`task.rs:538-546`).
+  - The Combiner's `forwarding` equals `table.is_none()`.
+  - `keys_hashed` always equals `group_probes`.
+  - `Selection.rows` is never read.
+  - The selection mask is copied per computation (`Keyed.kept`) and once more for the rows path.
+- **Wrong:** "Drain" is not a phase after "Consume". A forwarding combiner drains *while* the
+  batch is still lent (`Combiner::needs_rows`), so Consume and Drain alternate per segment, across
+  several computations, on one lent batch. The combiner already owns its partition cursor; the
+  scan task holds none, only `CombineOutput.ending` for End frames. A truer model is
+  `Lent { active, row } | Draining { needs_batch } | Ending { port } | Done`, with `(active, row)`
+  held once in `Combines`, which removes `holding` and each item's `resume`.
+- **Wrong:** the scanner's state is mostly real. Bytes arrive in arbitrary pieces, so each column
+  needs a resumable page phase. Columns of one batch can end at different rows (a string batch is
+  cut short), so per-column rows and `keep_from` are needed. Pinned pages, the read window and the
+  row-group queue are needed too. In `ParquetScanV2`, partially filled reads and claims are real
+  I/O state.
+
+**Repeated per-value decisions** that preparation could make once:
+
+- `keep_decoded_values` reads an environment variable on every page read (`state.rs:46-66`).
+- `with_fusion` re-clones specs and compiled predicates (including hash sets and LIKE matchers)
+  every row group (`column.rs:576-596`), and `fill_dict_accept` clones them again per dictionary.
+- `entry_pass` matches (predicate, type) for every dictionary entry (`column.rs:1206-1272`),
+  although `wcol_predicate::evaluate_dictionary` already picks a typed loop once.
+- Combine key building matches the column type per kept row × key part (`combine.rs:1103, 1128,
+  1435-1466`), then `put_key` re-matches each part.
+
+**Copies:**
+
+- Each page header copies up to 64 KiB into the header buffer, even when a 70-byte header lies
+  whole in the input (`column.rs:742-746`, `HEADER_BYTES` at `lib.rs:470`). Parsing in place, and
+  copying only a header split across reads, would avoid it.
+- Whole reads are copied from the host into the scanner's read buffer (`source.rs:396`), which is
+  phase 6 step 7.
+
+**Deletable, about 450 lines:**
+
+- The scanner fallback (~150, the bug fix).
+- Environment switches in production (~60): `WCOL_SCAN_KEEP_FILTER_VALUES`,
+  `WCOL_SCAN_FUSION_WORDS`, `WCOL_SCAN_FUSION` with its unfused `filter()` path, and
+  `WCOL_COMBINE_MODE`.
+- Dead code (~70): unreachable `Materialize` arms (`dispatch.rs:86-91, 153-158`), bench-only
+  predicates (`predicate.rs:18-72`), `ParquetScanV2::selection` and `host_reads_pending`,
+  `rows_left`, `Selection.rows`.
+- The bench driver `take_keyless_offset_sums` with `CombineOutput::take` (~55).
+- Duplicate counters (~70): `CopyStats` (every field restates another counter),
+  `PipelineStats.page_arena_peak` (duplicates `scan_memory.page_peak`), the scanner's own
+  `clock.rs` beside `timings.rs`, and one of `keys_hashed`/`group_probes`.
+- A second decode path, `consume_plain_*`/`consume_dict` (`page.rs:398-631`) beside
+  `read`/`decode` (~150 net if merged; this one is a merge, not a deletion).
+
+## Combiner and reducer
+
+| Step | Scan side | Reducer | Verdict |
+|---|---|---|---|
+| Key preparation | `Keyed` + `DictCache` from raw columns | keys arrive canonical | different; key format shared |
+| Hash | `table::hash_key` | same | shared |
+| Find-or-insert | `table::group` via `Combiner::group_ids` | `apply_hashed` | shared core, two wrappers |
+| State layout | `agg::spans`/`words` | same | shared |
+| Update / merge | `agg::update` | `agg::merge_row` | different by design |
+| Partition | `sort_by_partition`, `partition_of` | — | combiner only |
+| Drain | encodes from the table into the host's slot | `take_resident` → `hold` → `stage` → `encode_output` → host copy | one concept, two implementations |
+| Spill | — (flushes) | `spill.rs`, `run.rs` | reducer only |
+| Frame fit | `frame_len` | `frame::stage`, `project_frames` | three loops |
+| Encode / decode | `frame::encode` | same, `open`, `decode_rows` | shared |
+
+**The overlap is smaller than hoped, because it is already shared.** Deduplicating what remains
+saves 150–250 lines:
+
+- one frame-fit loop instead of three (~40);
+- one public WCS1 header parser instead of two hand-written ones (`finalise/task.rs:186-199`,
+  `reducer_v2/frames.rs:350-360`) (~20);
+- `key_len` shared by `put_key` and `Keyed` (~45);
+- the frame statistics code once (~20);
+- `group` and `apply_hashed` through one find-or-insert (~20);
+- three raw-value-to-state paths beside `agg::update`: `encode_one`, `int_fold`, `int_plan`.
+
+The structural win is the drain. A reducer that never spilled copies each group three times before
+the host copies it (`spill.rs:394-405`, `frame.rs:145-170`, `frame.rs:197`); the combiner copies
+once. Giving the reducer the combiner's table drain removes those copies. Its risks: the
+copy-the-row fast path for new groups (`push_new_row`, `table.rs:569`) and the undo when a sketch
+merge does not fit (`forget_last`, `table.rs:336`). Benchmark it before committing to it.
+
+**Test and bench code in production files, about 1.1k lines:**
+
+- `wcol-reducer-v2/src/upsert_bench.rs` (624, a `pub mod` used only by `examples/upsert.rs`),
+  plus the table code only it uses: `upsert_wave`, `upsert_pipeline`, `ProbeScratch`,
+  `prepare_home`, `find_n` (~130), and their tests.
+- `wcol-engine-v2/src/reducer_v2/frames.rs` `frames_of`/`snapshot_of` and helpers (~220), used
+  only by tests and `examples/bench.rs` (the doc already says they go at cut-over).
+- The test-only `Combiner` API: `add`, `partition`, `next_frame` and the fallback `frame` buffer.
+  Production always lends a slot, yet `bytes_for` budgets that buffer (up to 64 KiB per
+  combiner).
+- Stale docs:
+  - `v2-host.md:421-437` and `docs/scan-task.md:91-95, 429` describe `Combiner::add` and
+    `frame::stage` as the combiner's path. Production uses `group_ids` + `update` and its own fit.
+
+## Dead today
+
+| What | Lines |
+|---|---:|
+| `wcol-plan` `bind.rs` and the `wcol_columns_for_sql` export (no caller in TypeScript; retires ~1.6k of `batch_parity` tests) | 221 |
+| general `plan_page_compaction` and the `page_compact_plan` bin (production never calls it) | ~420 |
+| `job.rs` `AttemptLog`, `distributed.rs` `verify_*` helpers (tests only) | ~180 |
+| `logical_wire.rs` (tests only) | 163 |
+| `upsert_bench.rs` and the table code only it uses | ~750 |
+| `frames_of`/`snapshot_of` | ~220 |
+| scanner thrift footer reader (tests only) | ~150 |
+| stream-pool echo driver, `OP_WCS_PARTIAL_REDUCE` (tests only) | ~130 |
+| scan path: env switches, dead arms, bench helpers, duplicate counters | ~250 |
+| `query_bench` bin (engine host only; `native_bench` covers v2) | 420 |
+| **About** | **3,000** |
+
+Test helpers can move behind `#[cfg(test)]` or a feature instead of being deleted outright, where
+tests still need them.
+
+## Suggested order
+
+1. **Fix the fused-predicate bug by deleting the fallback** and holding one compiled predicate per
+   column, with a test that has two specs on one filter-only column, PLAIN and dictionary.
+2. **Delete what is dead today** (~3k). Each item is independent and needs no design.
+3. **Remove the engine host** (~20k Rust, ~1k TypeScript, −846 KB Wasm): port the row-query root
+   to the finaliser, emit footer-only answers as rows, move concat, decide CREATE MODEL; validate
+   v2 on Miniflare; flip the default; delete. This is phase 6 step 8, widened to the features that
+   still route through `GraphHost`.
+4. **Then simplify what is left:** the scan task's state to one `(active, row)`, the reducer's
+   drain onto the combiner's, one frame-fit loop, and planner representations collapsed once
+   `NodeFragment` has no consumer.

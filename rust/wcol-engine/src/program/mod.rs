@@ -25,7 +25,10 @@ pub use ingest::{
     decode_groups_from_ingest, dict_columns_from_ingest_groups, ingest_groups_from_plan,
     IngestGroup, IngestGroupChunk, IngestMemoryProfile,
 };
-pub use page_copy::{CopySegment, MergedColumnPlan, MergedRowGroupPlan};
+pub use page_copy::{
+    decode_page_copy, encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
+    MAX_COPY_INPUTS,
+};
 pub use scan_v2::{
     fragment_footer, scan_bytes, scan_config, size_scan, FragmentFooter, ParquetScanner, Reads,
     Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,

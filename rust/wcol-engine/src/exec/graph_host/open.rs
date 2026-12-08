@@ -3,11 +3,6 @@
 use super::*;
 
 impl GraphHost {
-    pub fn open_page_compact(cur: &mut PlanCursor<'_>, capacity: usize) -> WcolResult<Self> {
-        let graph = crate::formats::parquet::page_compact::open_page_compact_graph(cur)?;
-        Self::new(graph, GraphHostIngress::HostParquet, capacity)
-    }
-
     /// [`OP_NODE_FRAGMENT`](crate::program::stream_program::OP_NODE_FRAGMENT): run one node of a
     /// physical plan. Reads are the plan's fetches; operators come from the fragment, not SQL.
     pub fn open_node_fragment(cur: &mut PlanCursor<'_>, capacity: usize) -> WcolResult<Self> {

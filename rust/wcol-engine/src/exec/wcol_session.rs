@@ -4,7 +4,7 @@ use crate::error::{WcolError, WcolResult};
 use crate::exec::graph_host::GraphHost;
 use crate::program::stream_program::{
     PlanCursor, OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_HASH_REDUCER_V2,
-    OP_NODE_FRAGMENT, OP_PAGE_COMPACT, OP_SHARD_EXPORT, OP_WCS_PARTIAL_REDUCE, PLAN_V2,
+    OP_NODE_FRAGMENT, OP_SHARD_EXPORT, OP_WCS_PARTIAL_REDUCE, PLAN_V2,
 };
 
 /// Graph executor opened from a v2 program. The stream-pool FFI holds this type.
@@ -25,7 +25,6 @@ pub fn open_wcol_plan_shared(
     match op {
         OP_NODE_FRAGMENT => GraphHost::open_node_fragment(&mut cur, capacity),
         OP_COORDINATOR_FRAGMENT => GraphHost::open_coordinator_fragment(&mut cur, capacity),
-        OP_PAGE_COMPACT => GraphHost::open_page_compact(&mut cur, capacity),
         OP_WCS_PARTIAL_REDUCE => GraphHost::open_wcs_partial_reduce(&mut cur, capacity),
         OP_FINALIZE_FRAGMENT => GraphHost::open_finalize_fragment(&mut cur, capacity),
         OP_SHARD_EXPORT => GraphHost::open_shard_export(&mut cur, capacity),

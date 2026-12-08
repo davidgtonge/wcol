@@ -1,7 +1,5 @@
 //! Page-copy concat: every source row group copied into one file without decode.
 
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use compact_parquet_thrift::encode::{
@@ -9,10 +7,9 @@ use compact_parquet_thrift::encode::{
     UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
-use wcol::exec::wcol_session::open_wcol_plan;
 use wcol::formats::parquet::open_plan;
 use wcol::plan::concat_program_from_footers;
-use wcol::stream::core::Action;
+use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
 fn write_three_row_group_fixture(path: &PathBuf) {
     write_fixture(
@@ -68,48 +65,37 @@ fn write_fixture(path: &PathBuf, columns: &[Column<'_>]) {
     std::fs::write(path, &out).unwrap();
 }
 
-/// Concat `path` into a file of its own; the output and the reads it took.
+/// Concat `path` into a file of its own in a stream pool, as Workers run it: the output and
+/// the reads it took.
 fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
-    let (mut file, plan) = open_plan(path).unwrap();
+    let (_, plan) = open_plan(path).unwrap();
+    let file = std::fs::read(path).unwrap();
     let wire = concat_program_from_footers(&[plan]).unwrap();
-    let mut host = open_wcol_plan(&wire, 256 * 1024).unwrap();
-    let mut output = Vec::new();
-    let mut reads: HashMap<u32, (u16, u64, u32)> = HashMap::new();
-    for _ in 0..500_000 {
-        match host.poll() {
-            Action::HaveOutput => {
-                let chunk = host.output();
-                output.extend_from_slice(chunk);
-                host.consume_output(chunk.len()).unwrap();
-            }
-            Action::ReadAt => {
-                let (ticket, source, offset, len) = host.read_at();
-                reads.insert(ticket, (source, offset, len));
-                let mut bytes = vec![0u8; len as usize];
-                file.seek(SeekFrom::Start(offset)).unwrap();
-                file.read_exact(&mut bytes).unwrap();
-                {
-                    let dst = host.input();
-                    dst[..len as usize].copy_from_slice(&bytes);
-                }
-                host.commit_input(len as usize).unwrap();
-                host.complete_read(ticket).unwrap();
-            }
-            Action::Finished => {
-                let chunk = host.output();
-                if !chunk.is_empty() {
-                    output.extend_from_slice(chunk);
-                    host.consume_output(chunk.len()).unwrap();
-                }
-                break;
-            }
-            Action::NeedInput | Action::Yield => {}
-            Action::SpillExec => panic!("{}", wcol::stream::native_poll::SPILL_EXEC_NATIVE),
-            Action::Failed => panic!("compact host failed: {:?}", host.error()),
+    let mut pool = StreamPoolSession::open_graph(&wire, 0, 0, 1, 64 << 10, 64 << 10, 1).unwrap();
+    let (mut output, mut reads) = (Vec::new(), 0);
+    loop {
+        let status = pool.step(100);
+        assert_eq!(status & STEP_FAILED, 0, "{:?}", pool.error());
+        let bytes = pool.output(0);
+        let drained = !bytes.is_empty();
+        if drained {
+            output.extend_from_slice(bytes);
+            pool.output_release(0).unwrap();
+        }
+        let (ticket, _, offset, length) = pool.read_at();
+        if ticket != 0 {
+            pool.take_read_at();
+            reads += 1;
+            let bytes = file[offset as usize..][..length as usize].to_vec();
+            pool.complete_read_at(ticket, bytes).unwrap();
+        } else if status & STEP_FINISHED != 0 && !drained {
+            break;
+        } else {
+            assert!(drained || status & STEP_PROGRESS != 0, "the copy is stuck");
         }
     }
     assert!(output.starts_with(b"PAR1"), "output len {}", output.len());
-    (output, reads.len())
+    (output, reads)
 }
 
 fn footer_plan(output: &[u8]) -> wcol::formats::parquet::Plan {
@@ -128,6 +114,16 @@ fn page_compact_copies_each_row_group() {
     assert_eq!(out_plan.rows, 12);
     assert_eq!(out_plan.chunks.len(), 3);
     assert_eq!(reads, 3);
+    // The pages are the source's, byte for byte, in row-group order after the magic.
+    let source = std::fs::read(&path).unwrap();
+    let (_, plan) = open_plan(&path).unwrap();
+    let pages: Vec<u8> = plan
+        .chunks
+        .iter()
+        .flat_map(|chunk| &source[chunk.start as usize..][..chunk.compressed_size as usize])
+        .copied()
+        .collect();
+    assert_eq!(&output[4..4 + pages.len()], pages);
 }
 
 #[test]

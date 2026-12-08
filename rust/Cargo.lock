@@ -642,6 +642,7 @@ dependencies = [
 name = "wcol-engine-v2"
 version = "0.1.0"
 dependencies = [
+ "compact-parquet-thrift",
  "wcol-engine",
  "wcol-reducer-v2",
  "wcol-scanner-v2",

@@ -19,7 +19,7 @@ use crate::port_budget::{port_bytes, OUTPUT_SLOTS};
 use crate::reducer_v2::Unsupported;
 use crate::row_sink::RowSink;
 
-/// What the task needs of its host.
+/// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Read `length` bytes of `source` at `offset`, or a claim from `CLAIM_SOURCE`, and give

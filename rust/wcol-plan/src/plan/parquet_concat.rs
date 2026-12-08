@@ -1,13 +1,10 @@
 //! The query finaliser's Parquet concat: one opcode-11 program that copies every shard's
 //! row groups, in shard order, into one file without decoding a page.
 
-use wcol_engine::formats::parquet::page_compact::FOOTER_BUILD;
-
 use crate::formats::parquet::schema::{Leaf, Plan};
 use crate::ops::query::CatalogColumn;
 use crate::plan::sql_parser::ColumnKind;
-use crate::plan::stream_program::{encode_catalog, OP_PAGE_COMPACT, PLAN_V2};
-use crate::program::{CopySegment, MergedColumnPlan, MergedRowGroupPlan};
+use crate::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
 /// `footers[i]`, and each source row group becomes one output row group.
@@ -20,10 +17,12 @@ pub fn concat_program_from_footers(footers: &[Plan]) -> Result<Vec<u8>, String> 
             row_groups.push(copy_row_group(plan, input, row_group)?);
         }
     }
-    if row_groups.is_empty() {
-        return Err("concat inputs contain no row groups".to_string());
-    }
-    encode(footers.len(), &row_groups, &footers[0].leaves)
+    let program = PageCopyProgram {
+        inputs: footers.len(),
+        columns: catalog(&footers[0].leaves),
+        row_groups,
+    };
+    encode_page_copy(&program).map_err(|err| err.to_string())
 }
 
 /// Page copy takes only what the shard writer produces: one schema, uncompressed and
@@ -68,33 +67,28 @@ fn row_group_count(plan: &Plan) -> u32 {
         .unwrap_or(0)
 }
 
-fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> Result<MergedRowGroupPlan, String> {
+fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> Result<CopiedRowGroup, String> {
     let chunk = |leaf: usize| {
         plan.chunks
             .iter()
             .find(|c| c.row_group == row_group && c.leaf as usize == leaf)
             .ok_or_else(|| format!("input {input} row group {row_group} has no leaf {leaf}"))
     };
-    let num_rows = chunk(0)?.rows;
-    let columns = (0..plan.leaves.len())
+    let chunks = (0..plan.leaves.len())
         .map(|leaf| {
             let chunk = chunk(leaf)?;
-            let length = u32::try_from(chunk.compressed_size)
-                .map_err(|_| "segment length overflow".to_string())?;
-            Ok(MergedColumnPlan {
-                leaf: leaf as u32,
-                num_values: chunk.num_values,
-                uncompressed_size: chunk.uncompressed_size,
-                compressed_size: chunk.compressed_size,
-                segments: vec![CopySegment {
-                    input_index: input,
-                    offset: chunk.start,
-                    length,
-                }],
+            Ok(CopiedChunk {
+                start: chunk.start,
+                compressed: chunk.compressed_size,
+                uncompressed: chunk.uncompressed_size,
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(MergedRowGroupPlan { num_rows, columns })
+    Ok(CopiedRowGroup {
+        input,
+        rows: chunk(0)?.rows,
+        chunks,
+    })
 }
 
 fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
@@ -111,41 +105,11 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
         .collect()
 }
 
-/// Opcode 11: copy each column's segments in row-group order, then build the footer.
-fn encode(
-    inputs: usize,
-    row_groups: &[MergedRowGroupPlan],
-    leaves: &[Leaf],
-) -> Result<Vec<u8>, String> {
-    let mut out = vec![PLAN_V2];
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_PAGE_COMPACT);
-    let inputs = u32::try_from(inputs).map_err(|_| "too many concat inputs".to_string())?;
-    out.extend_from_slice(&inputs.to_le_bytes());
-    encode_catalog(&mut out, &catalog(leaves));
-    out.extend_from_slice(&(row_groups.len() as u32).to_le_bytes());
-    for group in row_groups {
-        out.extend_from_slice(&group.num_rows.to_le_bytes());
-        for column in &group.columns {
-            out.extend_from_slice(&column.num_values.to_le_bytes());
-            out.extend_from_slice(&column.uncompressed_size.to_le_bytes());
-            out.extend_from_slice(&column.compressed_size.to_le_bytes());
-            out.extend_from_slice(&(column.segments.len() as u32).to_le_bytes());
-            for segment in &column.segments {
-                out.extend_from_slice(&segment.input_index.to_le_bytes());
-                out.extend_from_slice(&segment.offset.to_le_bytes());
-                out.extend_from_slice(&segment.length.to_le_bytes());
-            }
-        }
-    }
-    out.push(FOOTER_BUILD);
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::formats::parquet::open_plan;
+    use crate::program::{decode_page_copy, PlanCursor};
     use std::path::PathBuf;
 
     /// The fixture's footer as one of our own shards: page copy only takes the
@@ -163,10 +127,12 @@ mod tests {
     }
 
     #[test]
-    fn concat_program_preserves_input_order_in_read_at_sources() {
+    fn each_shards_row_groups_follow_the_shard_before() {
         let plan = shard_plan();
-        let program = concat_program_from_footers(&[plan.clone(), plan]).unwrap();
-        let inputs = u32::from_le_bytes(program[6..10].try_into().unwrap());
-        assert_eq!(inputs, 2);
+        let wire = concat_program_from_footers(&[plan.clone(), plan.clone()]).unwrap();
+        let program = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
+        let groups = row_group_count(&plan) as usize;
+        let inputs: Vec<u16> = program.row_groups.iter().map(|group| group.input).collect();
+        assert_eq!(inputs, [vec![0; groups], vec![1; groups]].concat());
     }
 }

@@ -293,11 +293,6 @@ impl LinearColocatedGraph {
                     });
                 }
             }
-            // A page-copy sink waiting on its own host reads hands back to the host, which
-            // completes them; polling it again before then would read as a stall.
-            if self.sink_awaits_reads() {
-                return Ok(ByteSinkDrive::AwaitHost);
-            }
             if self.sink_batch.is_some() {
                 return Err("row sink did not accept the pending batch".to_string());
             }
@@ -437,30 +432,7 @@ impl LinearColocatedGraph {
             };
             return parquet.complete_host_read(ticket, bytes);
         }
-        self.complete_sink_read(ticket, &bytes)
-    }
-
-    fn sink_awaits_reads(&self) -> bool {
-        self.sink
-            .as_ref()
-            .and_then(|sink| {
-                sink.as_any()
-                    .downcast_ref::<crate::formats::parquet::page_compact::PageCompact>()
-            })
-            .is_some_and(|compact| compact.reads_in_flight())
-    }
-
-    pub fn complete_sink_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
-        let Some(sink) = self.sink.as_mut() else {
-            return Err("complete_read on graph without sink".to_string());
-        };
-        let Some(compact) = sink
-            .as_any_mut()
-            .downcast_mut::<crate::formats::parquet::page_compact::PageCompact>()
-        else {
-            return Err("complete_read on graph without page compact sink".to_string());
-        };
-        compact.complete_host_read(ticket, bytes)
+        Err("complete_read on graph without a parquet source".to_string())
     }
 
     pub fn cancel_ingest_read(&mut self, ticket: u32) -> Result<(), String> {
@@ -470,20 +442,7 @@ impl LinearColocatedGraph {
             };
             return parquet.cancel_host_read(ticket);
         }
-        self.cancel_sink_read(ticket)
-    }
-
-    pub fn cancel_sink_read(&mut self, ticket: u32) -> Result<(), String> {
-        let Some(sink) = self.sink.as_mut() else {
-            return Err("cancel_read on graph without sink".to_string());
-        };
-        let Some(compact) = sink
-            .as_any_mut()
-            .downcast_mut::<crate::formats::parquet::page_compact::PageCompact>()
-        else {
-            return Err("cancel_read on graph without page compact sink".to_string());
-        };
-        compact.cancel_host_read(ticket)
+        Err("cancel_read on graph without a parquet source".to_string())
     }
 
     pub fn push_ingest_partial(&mut self, input: &mut &[u8]) -> Result<(), String> {

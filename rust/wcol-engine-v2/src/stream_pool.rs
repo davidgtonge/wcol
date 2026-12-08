@@ -4,15 +4,18 @@
 use crate::finalise::{
     decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Streamed,
 };
+use crate::page_copy::PageCopy;
 use crate::reducer_v2::ReducerV2;
 use crate::row_sink::RowSink;
 use crate::scan_task::program::decode_scan_program;
-use crate::scan_task::task::{Action as Scan, ScanTask};
+use crate::scan_task::task::{Action as TaskAction, ScanTask};
 use crate::scan_task::timings::Timings;
 use crate::scan_task::{CopyStats, KeyingStats};
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
-use wcol_engine::for_v2::program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
+use wcol_engine::for_v2::program::{
+    decode_page_copy, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
+};
 use wcol_engine::for_v2::stream::Action;
 use wcol_reducer_v2::stream::{self, StreamState};
 use wcol_reducer_v2::{CombineStats, ReduceStats};
@@ -123,15 +126,64 @@ enum Driver {
     /// A v2 finaliser: its rows leave on output port 0.
     FinaliseV2(Box<FinaliseV2>),
     /// The v2 host's scan task (`docs/scan-task.md`).
-    ScanV2(Box<ScanV2>),
+    ScanV2(Box<Reading<ScanTask>>),
+    /// The Parquet concat: the file's bytes leave on output port 0.
+    PageCopy(Box<Reading<PageCopy>>),
 }
 
-struct ScanV2 {
-    task: ScanTask,
+/// A task that reads from the host and writes to its output ports, stepped by
+/// [`StreamPoolSession::step_reading_ports`]: the scan task, or the page copy.
+trait HostReader {
+    fn step(&mut self) -> Result<TaskAction, String>;
+    /// Bytes for `port`, as many as `out` holds; 0 when what waits might not fit.
+    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String>;
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String>;
+}
+
+impl HostReader for ScanTask {
+    fn step(&mut self) -> Result<TaskAction, String> {
+        ScanTask::step(self).map_err(|err| err.to_string())
+    }
+
+    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
+        ScanTask::write(self, port, out).map_err(|err| err.to_string())
+    }
+
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
+        ScanTask::complete_read(self, ticket, &bytes).map_err(|err| err.to_string())
+    }
+}
+
+impl HostReader for PageCopy {
+    fn step(&mut self) -> Result<TaskAction, String> {
+        Ok(PageCopy::step(self))
+    }
+
+    fn write(&mut self, _port: u32, out: &mut [u8]) -> Result<usize, String> {
+        Ok(PageCopy::write(self, out))
+    }
+
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
+        PageCopy::complete_read(self, ticket, bytes)
+    }
+}
+
+struct Reading<T> {
+    task: T,
     finished: bool,
     /// The read the task offers, `(ticket, source, offset, len)`, until the host takes it;
     /// all zero when none is offered.
     read_at: (u32, u16, u64, u32),
+}
+
+impl<T> Reading<T> {
+    fn new(task: T) -> Box<Self> {
+        Box::new(Self {
+            task,
+            finished: false,
+            read_at: (0, 0, 0, 0),
+        })
+    }
 }
 
 pub struct StreamPoolSession {
@@ -214,11 +266,20 @@ impl StreamPoolSession {
                 output_ports,
                 input_bytes,
                 output_bytes,
-                Driver::ScanV2(Box::new(ScanV2 {
-                    task,
-                    finished: false,
-                    read_at: (0, 0, 0, 0),
-                })),
+                Driver::ScanV2(Reading::new(task)),
+            );
+        }
+        if op == OP_PAGE_COMPACT {
+            if output_ports == 0 {
+                return Err(WcolError::from("a page copy needs an output port"));
+            }
+            let copy = PageCopy::open(&decode_page_copy(&mut body)?).map_err(WcolError::msg)?;
+            return Self::open(
+                input_ports,
+                output_ports,
+                input_bytes,
+                output_bytes,
+                Driver::PageCopy(Reading::new(copy)),
             );
         }
         let mut host = open_wcol_plan_shared(program, scratch_capacity, budget_share)?;
@@ -493,6 +554,7 @@ impl StreamPoolSession {
             Driver::ReducerV2(v2) => u32::from(v2.finished),
             Driver::FinaliseV2(f) => u32::from(f.finished()),
             Driver::ScanV2(scan) => u32::from(scan.finished),
+            Driver::PageCopy(copy) => u32::from(copy.finished),
         }
     }
 
@@ -539,12 +601,11 @@ impl StreamPoolSession {
                 max_work as usize,
             ),
             Driver::ScanV2(scan) => (
-                Self::step_scan_v2_ports(
-                    &mut self.outputs,
-                    &mut self.error,
-                    scan,
-                    max_work as usize,
-                ),
+                Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work),
+                false,
+            ),
+            Driver::PageCopy(copy) => (
+                Self::step_reading_ports(&mut self.outputs, &mut self.error, copy, max_work),
                 false,
             ),
         };
@@ -599,6 +660,7 @@ impl StreamPoolSession {
             Driver::ReducerV2(v2) => v2.finished,
             Driver::FinaliseV2(f) => f.finished(),
             Driver::ScanV2(scan) => scan.finished,
+            Driver::PageCopy(copy) => copy.finished,
         }
     }
 
@@ -1062,43 +1124,43 @@ impl StreamPoolSession {
     /// Step the scan task until it waits on the host: for a read it offers, one in flight, or
     /// room in the output slot. Its frames are packed into port 0's slot while they fit, and
     /// whatever the slot holds is published when the step ends.
-    fn step_scan_v2_ports(
+    fn step_reading_ports<T: HostReader>(
         outputs: &mut [OutPort],
         error: &mut Option<WcolError>,
-        scan: &mut ScanV2,
-        max_work: usize,
+        reading: &mut Reading<T>,
+        max_work: u32,
     ) -> u32 {
         let mut work = 0;
         // An offered read stays offered until the host takes it (`take_read_at`).
-        while work < max_work && !scan.finished && scan.read_at == (0, 0, 0, 0) {
-            let action = match scan.task.step() {
+        while work < max_work && !reading.finished && reading.read_at == (0, 0, 0, 0) {
+            let action = match reading.task.step() {
                 Ok(action) => action,
                 Err(err) => {
-                    *error = Some(WcolError::msg(err.to_string()));
+                    *error = Some(WcolError::msg(err));
                     break;
                 }
             };
             match action {
-                Scan::Read {
+                TaskAction::Read {
                     ticket,
                     source,
                     offset,
                     length,
                 } => {
-                    scan.read_at = (ticket, source, offset, length);
+                    reading.read_at = (ticket, source, offset, length);
                     work += 1;
                 }
-                Scan::Write { port } => {
+                TaskAction::Write { port } => {
                     let Some(out) = outputs.get_mut(port as usize) else {
                         *error = Some(WcolError::msg(format!(
-                            "the scan writes port {port}, which the pool lacks"
+                            "the task writes port {port}, which the pool lacks"
                         )));
                         break;
                     };
                     if out.full || out.len == out.buf.data.len() {
                         break;
                     }
-                    match scan.task.write(port, &mut out.buf.data[out.len..]) {
+                    match reading.task.write(port, &mut out.buf.data[out.len..]) {
                         // A frame that may not fit what is left goes in the next slot, as
                         // reducer v2's do.
                         Ok(0) if out.len > 0 => {
@@ -1107,7 +1169,7 @@ impl StreamPoolSession {
                         }
                         Ok(0) => {
                             *error =
-                                Some(WcolError::from("the scan wrote nothing to an empty slot"));
+                                Some(WcolError::from("the task wrote nothing to an empty slot"));
                             break;
                         }
                         Ok(n) => {
@@ -1115,20 +1177,20 @@ impl StreamPoolSession {
                             work += 1;
                         }
                         Err(err) => {
-                            *error = Some(WcolError::msg(err.to_string()));
+                            *error = Some(WcolError::msg(err));
                             break;
                         }
                     }
                 }
-                Scan::Progress => work += 1,
-                Scan::Wait => break,
-                Scan::Finished => scan.finished = true,
+                TaskAction::Progress => work += 1,
+                TaskAction::Wait => break,
+                TaskAction::Finished => reading.finished = true,
             }
         }
         for out in outputs.iter_mut().filter(|out| !out.full && out.len > 0) {
             (out.buf.len, out.full) = (out.len, true);
         }
-        work as u32
+        work
     }
 
     fn drain_host_output(
@@ -1201,6 +1263,7 @@ impl StreamPoolSession {
         match &self.driver {
             Driver::Graph { read_at, .. } => *read_at,
             Driver::ScanV2(scan) => scan.read_at,
+            Driver::PageCopy(copy) => copy.read_at,
             Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => (0, 0, 0, 0),
         }
     }
@@ -1208,9 +1271,13 @@ impl StreamPoolSession {
     pub fn complete_read_at(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
         // Completion is by ticket and leaves the exposed slot alone: it may already
         // hold a newer request, which the host claims with `take_read_at`.
-        if let Driver::ScanV2(scan) = &mut self.driver {
-            if let Err(err) = scan.task.complete_read(ticket, &bytes) {
-                let message = err.to_string();
+        let reading: Option<&mut dyn HostReader> = match &mut self.driver {
+            Driver::ScanV2(scan) => Some(&mut scan.task),
+            Driver::PageCopy(copy) => Some(&mut copy.task),
+            _ => None,
+        };
+        if let Some(task) = reading {
+            if let Err(message) = task.complete_read(ticket, bytes) {
                 self.error = Some(WcolError::msg(message.clone()));
                 return Err(WcolError::msg(message));
             }
@@ -1235,6 +1302,7 @@ impl StreamPoolSession {
         match &mut self.driver {
             Driver::Graph { read_at, .. } => *read_at = (0, 0, 0, 0),
             Driver::ScanV2(scan) => scan.read_at = (0, 0, 0, 0),
+            Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
             Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => {}
         }
     }
@@ -1245,7 +1313,8 @@ impl StreamPoolSession {
             Driver::Echo { .. }
             | Driver::ReducerV2(_)
             | Driver::FinaliseV2(_)
-            | Driver::ScanV2(_) => None,
+            | Driver::ScanV2(_)
+            | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1255,7 +1324,8 @@ impl StreamPoolSession {
             Driver::Echo { .. }
             | Driver::ReducerV2(_)
             | Driver::FinaliseV2(_)
-            | Driver::ScanV2(_) => None,
+            | Driver::ScanV2(_)
+            | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1267,7 +1337,10 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&m.v2),
                 Input::Stream(_) => None,
             },
-            Driver::Echo { .. } | Driver::Graph { .. } | Driver::ScanV2(_) => None,
+            Driver::Echo { .. }
+            | Driver::Graph { .. }
+            | Driver::ScanV2(_)
+            | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1278,7 +1351,10 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&mut m.v2),
                 Input::Stream(_) => None,
             },
-            Driver::Echo { .. } | Driver::Graph { .. } | Driver::ScanV2(_) => None,
+            Driver::Echo { .. }
+            | Driver::Graph { .. }
+            | Driver::ScanV2(_)
+            | Driver::PageCopy(_) => None,
         }
     }
 

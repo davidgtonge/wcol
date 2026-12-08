@@ -36,17 +36,18 @@ pub mod program {
     pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
     pub use crate::program::stream_program::{
         encode_catalog, encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
-        OP_HASH_REDUCER_V2, OP_SCAN_V2,
+        OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
     };
     pub use crate::program::to_ir;
     pub use crate::program::types::{
         AggExpr, AggKind, ClaimUnit, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
     };
     pub use crate::program::{
-        decode_coordinator_steps, decode_hash_reducer_program, decode_schema_inputs,
-        encode_hash_reducer_body, encode_hash_reducer_program, encode_schema_inputs,
-        CoordinatorStep, FragmentError, FragmentStep, HashReducerProgram, IngestGroup,
-        IngestGroupChunk, NodeFragment, PartitionInput,
+        decode_coordinator_steps, decode_hash_reducer_program, decode_page_copy,
+        decode_schema_inputs, encode_hash_reducer_body, encode_hash_reducer_program,
+        encode_schema_inputs, CoordinatorStep, CopiedChunk, CopiedRowGroup, FragmentError,
+        FragmentStep, HashReducerProgram, IngestGroup, IngestGroupChunk, NodeFragment,
+        PageCopyProgram, PartitionInput,
     };
 }
 

@@ -8,6 +8,7 @@
 
 pub mod ffi;
 pub mod finalise;
+mod page_copy;
 pub mod port_budget;
 pub mod reducer_v2;
 mod row_sink;

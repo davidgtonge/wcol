@@ -92,6 +92,10 @@ source → filter → project → top-k / limit ══════════�
   `OwnedWcolBatch` rows for the row tail.
 - **Gather plans** (few groups, or no GROUP BY) are the same pieces without the reducer tier:
   scans feed the finaliser directly.
+- **Page copy** (`Driver::PageCopy`, 2026-12-08): the Parquet concat (`OP_PAGE_COMPACT`). It
+  copies each shard's column chunks whole into one file, then writes a footer that places them,
+  without decoding a page (`wcol-engine-v2/src/page_copy.rs`). The pool steps it with the scan
+  task's loop: both read from the host and write to ports through the same `Action`s.
 
 ## Decisions to approve
 

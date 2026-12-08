@@ -10,7 +10,6 @@ pub mod alloc_track;
 mod dictionary;
 mod encode;
 mod numeric_scan;
-pub mod page_compact;
 mod page_cursor;
 mod page_scratch;
 mod partitioned;

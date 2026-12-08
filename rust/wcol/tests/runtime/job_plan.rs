@@ -516,7 +516,8 @@ fn finaliser_concat_copies_every_input_into_one_file() {
         .map(|file| footer(file).plan)
         .collect();
     let program = wcol::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
-    let merged = run_task(&[input, input], &program, &[], &[]);
+    // Both inputs are the same file, so one file answers every source's reads.
+    let merged = run_pool(input, &program, &[], 1).remove(0);
     let read = |bytes: &[u8]| -> serde_json::Value {
         serde_json::from_str(&query(bytes, "SELECT COUNT(*), SUM(p), COUNT(p) FROM t", 1)).unwrap()
     };

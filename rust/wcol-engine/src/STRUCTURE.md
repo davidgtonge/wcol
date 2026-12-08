@@ -42,7 +42,7 @@ In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../
 | What `wcol-engine-v2` may use of this crate | [`for_v2.rs`](for_v2.rs) |
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |
 | Parquet footer, decode and scans | [`formats/parquet/schema.rs`](formats/parquet/schema.rs), [`formats/parquet/batch_decode.rs`](formats/parquet/batch_decode.rs), [`formats/parquet/numeric_scan.rs`](formats/parquet/numeric_scan.rs) |
-| Parquet output: encoder, `partitionBy`, page-copy compaction | [`formats/parquet/encode.rs`](formats/parquet/encode.rs), [`formats/parquet/partitioned.rs`](formats/parquet/partitioned.rs), [`formats/parquet/page_compact.rs`](formats/parquet/page_compact.rs) |
+| Parquet output: encoder, `partitionBy`; the concat's page-copy program (run by `wcol-engine-v2`'s [`page_copy.rs`](../../wcol-engine-v2/src/page_copy.rs)) | [`formats/parquet/encode.rs`](formats/parquet/encode.rs), [`formats/parquet/partitioned.rs`](formats/parquet/partitioned.rs), [`program/page_copy.rs`](program/page_copy.rs) |
 | Operators | [`ops/`](ops/mod.rs): [`filter.rs`](ops/filter.rs), [`project.rs`](ops/project.rs), [`limit.rs`](ops/limit.rs), [`sort/`](ops/sort/mod.rs), [`topk.rs`](ops/topk.rs), [`aggregate/`](ops/aggregate/mod.rs), [`reduce.rs`](ops/reduce.rs), [`finalize.rs`](ops/finalize.rs) |
 | Hash and range exchange | [`ops/exchange/`](ops/exchange/mod.rs) |
 | Group tables, batch kernels, group spill | [`ops/query/batch/`](ops/query/batch/mod.rs) |

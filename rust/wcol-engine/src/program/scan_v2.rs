@@ -7,7 +7,7 @@ use std::fmt;
 
 use wcol_scanner_v2::codec::Codec;
 use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsupported};
-use wcol_scanner_v2::{bytes_for, footer_budgets, Config, Error, HEADER_BYTES};
+use wcol_scanner_v2::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::ir::CatalogColumn;
 use crate::program::{FragmentError, IngestGroup, NodeFragment};
@@ -204,8 +204,9 @@ pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
     }
 }
 
-/// Size scanner v2's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads as
-/// given, its string buffer as the footer bounds it, and its pages and dictionaries in what
+/// Size scanner v2's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads
+/// within those given, as few and as small buffers as its chunks need ([`fit_reads`]), its
+/// string buffer as the footer bounds it, and its pages and dictionaries in what
 /// that leaves, each up to the footer's bound.
 ///
 /// The footer bounds a page only by its whole chunk, which holds many pages, and a dictionary
@@ -225,12 +226,22 @@ pub fn size_scan(
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let budgets = footer_budgets(&footer.footer, &columns).map_err(ScanV2Error::Scanner)?;
     let wide = |bytes: usize| bytes as u64;
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let (window, read_bytes) = fit_reads(
+        &footer.footer,
+        &columns,
+        reads.window as usize,
+        size(reads.read_bytes),
+        reads.gap_bytes,
+    )
+    .map_err(ScanV2Error::Scanner)?;
     let fixed = ScanV2 {
         page_bytes: 0,
         dictionary_bytes: 0,
         string_bytes: wide(budgets.string_bytes),
-        window: reads.window,
-        read_bytes: reads.read_bytes,
+        // At most the window given, so it fits in a u32.
+        window: window as u32,
+        read_bytes: wide(read_bytes),
         gap_bytes: reads.gap_bytes,
     };
     let bytes = scan_bytes(footer, &fixed, batch_rows)?;

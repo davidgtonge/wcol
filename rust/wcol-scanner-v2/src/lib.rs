@@ -469,6 +469,51 @@ pub const STRING_BYTES: usize = 4 << 20;
 /// largest (70 bytes) and still small beside the rest of a scan.
 pub const HEADER_BYTES: usize = 64 << 10;
 
+/// The read window a scan of `columns` needs, within `window` buffers of `read_bytes`: as
+/// `(window, read_bytes)`. A read never runs past a run of a row group's chunks adjacent in the
+/// file (gaps of at most `gap_bytes`), so no buffer needs more than the longest run, and the
+/// window needs no more buffers than all row groups' runs take reads: reading ahead across row
+/// groups keeps its concurrency, and a scan with little to read does not hold all of `window`.
+/// With nothing to read, one byte of one buffer.
+pub fn fit_reads(
+    footer: &Footer,
+    columns: &[usize],
+    window: usize,
+    read_bytes: usize,
+    gap_bytes: u64,
+) -> Result<(usize, usize), Error> {
+    check_columns(footer, columns)?;
+    let runs = |g: usize| {
+        let mut spans: Vec<(u64, u64)> = columns
+            .iter()
+            .map(|&c| footer.chunk(g, c))
+            .map(|chunk| (chunk.start, chunk.start.saturating_add(chunk.len)))
+            .collect();
+        spans.sort_unstable();
+        let mut runs: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match runs.last_mut() {
+                Some(run) if start >= run.1 && start - run.1 <= gap_bytes => run.1 = end,
+                _ => runs.push((start, end)),
+            }
+        }
+        runs.into_iter().map(|(start, end)| end - start)
+    };
+    let longest = read_row_groups(footer).flat_map(runs).max().unwrap_or(1);
+    let read_bytes = read_bytes
+        .min(usize::try_from(longest).unwrap_or(usize::MAX))
+        .max(1);
+    let reads = |g: usize| {
+        runs(g)
+            .map(|len| usize::try_from(len.div_ceil(read_bytes as u64)).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    };
+    let total = read_row_groups(footer)
+        .map(reads)
+        .fold(0, usize::saturating_add);
+    Ok((window.min(total).max(1), read_bytes))
+}
+
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
 /// alone, so that any file the footer describes fits:
 ///
@@ -1052,6 +1097,12 @@ impl Scanner {
                     };
                     self.next_op += 1;
                     schedule::issue(&mut self.buffers, &mut self.chunks, buffer, read);
+                    let held = self.buffers.iter().map(|b| match b {
+                        Buffer::Free => 0,
+                        Buffer::Reading(read) | Buffer::Filled(read) => read.len as u64,
+                    });
+                    let held: u64 = held.sum();
+                    self.counters.read_peak = self.counters.read_peak.max(held);
                     return Some(Step::Read(read));
                 }
                 Next::Drop { buffer } => {
@@ -1441,6 +1492,64 @@ mod tests {
             (huge.page_bytes, huge.dictionary_bytes),
             (usize::MAX, usize::MAX)
         );
+    }
+
+    /// Two INT64 columns whose chunks lie at `spans`, row group by row group, of `rows` each.
+    fn placed(rows: &[u64], spans: &[(u64, u64)]) -> Footer {
+        let column = |i| footer::Column {
+            name: format!("c{i}"),
+            layout: Ok(footer::Layout {
+                physical: Physical::Int64,
+                optional: false,
+            }),
+        };
+        let chunk = |&(start, len): &(u64, u64)| footer::Chunk {
+            start,
+            len,
+            uncompressed: len,
+            dictionary: None,
+            codec: Ok(codec::Codec::Uncompressed),
+            encodings: Some(Encoding::Plain.codes()),
+        };
+        Footer::new(
+            (0..2).map(column).collect(),
+            rows.to_vec(),
+            spans.iter().map(chunk).collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_read_window_holds_what_the_scan_reads_and_no_more() {
+        // Two row groups of two adjacent 100-byte chunks; a third row group of no rows, never
+        // read, of huge ones.
+        let footer = placed(
+            &[1, 1, 0],
+            &[
+                (4, 100),
+                (104, 100),
+                (204, 100),
+                (304, 100),
+                (404, 1 << 40),
+                (1 << 41, 1),
+            ],
+        );
+        let fit = |columns: &[usize], window, read_bytes, gap| {
+            fit_reads(&footer, columns, window, read_bytes, gap).unwrap()
+        };
+        // One read of each row group's 200 bytes: two buffers of 200, not eight of 2 MiB.
+        assert_eq!(fit(&[0, 1], 8, 2 << 20, 0), (2, 200));
+        // Reads cut at 64 bytes take four a row group, so the window keeps its eight buffers.
+        assert_eq!(fit(&[0, 1], 8, 64, 0), (8, 64));
+        assert_eq!(fit(&[0, 1], 4, 64, 0), (4, 64));
+        // One column: a chunk a row group.
+        assert_eq!(fit(&[1], 8, 2 << 20, 0), (2, 100));
+        assert_eq!(fit(&[], 8, 2 << 20, 0), (1, 1));
+        // Chunks 10 bytes apart join only within the gap allowed.
+        let gapped = placed(&[1], &[(4, 100), (114, 100)]);
+        let fit = |gap| fit_reads(&gapped, &[0, 1], 8, 2 << 20, gap).unwrap();
+        assert_eq!(fit(9), (2, 100));
+        assert_eq!(fit(10), (1, 210));
     }
 
     #[test]

@@ -251,6 +251,7 @@ impl ParquetScanV2 {
             page_peak: counters.page_arena_peak,
             dictionary_peak: counters.dictionary_peak,
             string_peak: counters.string_peak,
+            read_peak: counters.read_peak,
             dictionary_copy_peak: self.lending.dict_held_peak,
             ..self.reserved
         }

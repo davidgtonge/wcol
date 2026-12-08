@@ -265,8 +265,10 @@ scanner v2, were built after it and signed off the same day.
   sizes with it, and the node will scan with it (step 4). The engine depends on
   `wcol-scanner-v2` for it.
 - **Sizing at dispatch.** With `V2`, `dispatch_prepared` sizes each node's scan
-  (`size_scan`): its string buffer from `footer_budgets`, reads from `fetch_depth`,
-  `max_request_bytes` and `max_gap_bytes`, and its pages and dictionaries in what
+  (`size_scan`): its string buffer from `footer_budgets`, reads within `fetch_depth`,
+  `max_request_bytes` and `max_gap_bytes` (`fit_reads`: no buffer longer than a row group's
+  longest run of adjacent chunks, and no more buffers than all its runs take reads, so a small
+  scan does not hold 16 MiB of reads), and its pages and dictionaries in what
   `SCAN_BYTES_LIMIT` (60 MiB) leaves (below). A scan whose reads, strings and batch outputs
   reach the limit, or a chunk scanner v2 cannot decode (zstd), is a plan error naming the node.
   Nothing falls back to the engine's scanner.

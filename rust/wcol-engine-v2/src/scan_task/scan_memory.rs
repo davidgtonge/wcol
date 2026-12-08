@@ -17,6 +17,8 @@ pub struct ScanMemory {
     pub dictionary_peak: u64,
     /// Most string-buffer bytes one batch packed.
     pub string_peak: u64,
+    /// Most read-window bytes held at once.
+    pub read_peak: u64,
     /// Most bytes the engine's copy of a row group's dictionaries took.
     pub dictionary_copy_peak: u64,
 }
@@ -42,6 +44,7 @@ impl ScanMemory {
             page_peak: self.page_peak.max(other.page_peak),
             dictionary_peak: self.dictionary_peak.max(other.dictionary_peak),
             string_peak: self.string_peak.max(other.string_peak),
+            read_peak: self.read_peak.max(other.read_peak),
             dictionary_copy_peak: self.dictionary_copy_peak.max(other.dictionary_copy_peak),
         }
     }

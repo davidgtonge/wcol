@@ -449,7 +449,7 @@ fn scan_memory(m: &wcol_engine_v2::scan_task::ScanMemory) -> Value {
         "dictionary_copy": part(m.dictionary_copy_reserved, Some(m.dictionary_copy_peak)),
         "strings": part(r.strings, Some(m.string_peak)),
         "outputs": part(r.outputs, None),
-        "reads": part(r.reads, None),
+        "reads": part(r.reads, Some(m.read_peak)),
         "header": part(r.header, None),
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),

@@ -764,8 +764,10 @@ fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
         assert!(scan.page_bytes > 0);
         // AdvEngineID holds numbers: the scan needs no string buffer.
         assert_eq!(scan.string_bytes, 0);
+        // Within the planner's 8 reads of 2 MiB, the window holds what AdvEngineID's chunks
+        // need: a read of each row group's chunk, the longest 6397 bytes.
         let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
-        assert_eq!(reads, (8, 2 << 20, 128 << 10));
+        assert_eq!(reads, (5, 6397, 128 << 10));
     }
     // Only the v2 host's scan task runs them: GraphHost refuses, and does not scan them its way.
     let (_, catalog, fragment) = fragments(q1, &config).unwrap().remove(0);

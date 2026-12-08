@@ -96,7 +96,7 @@ fn fragments_without_a_footer_are_errors() {
 }
 
 #[test]
-fn a_sized_scan_is_the_footers_budgets_and_the_planners_reads() {
+fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     // The limit leaves this small scan room for everything the footer bounds.
     let footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
     let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
@@ -108,8 +108,10 @@ fn a_sized_scan_is_the_footers_budgets_and_the_planners_reads() {
             page_bytes: budgets.page_bytes as u64,
             dictionary_bytes: budgets.dictionary_bytes as u64,
             string_bytes: budgets.string_bytes as u64,
-            window: 8,
-            read_bytes: 2 << 20,
+            // Each row group's chunks are one run within the gap (4000..6000 and 2000..3800):
+            // a read each, not the planner's eight of 2 MiB.
+            window: 2,
+            read_bytes: 2000,
             gap_bytes: 128 << 10,
         }
     );
@@ -117,7 +119,7 @@ fn a_sized_scan_is_the_footers_budgets_and_the_planners_reads() {
     assert_eq!(config.columns, columns);
     assert_eq!(
         (config.window, config.ahead, config.queued_row_groups),
-        (8, 7, 8)
+        (2, 1, 2)
     );
     assert_eq!(config.header_bytes, HEADER_BYTES);
 }

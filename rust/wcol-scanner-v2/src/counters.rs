@@ -35,6 +35,8 @@ pub struct Counters {
     pub dictionary_peak: u64,
     /// Peak bytes of packed byte-array values in one batch, of the string buffer.
     pub string_peak: u64,
+    /// Most bytes the read window held at once, read or being read.
+    pub read_peak: u64,
 }
 
 impl std::ops::Add for Counters {
@@ -56,6 +58,7 @@ impl std::ops::Add for Counters {
             page_arena_peak: self.page_arena_peak.max(rhs.page_arena_peak),
             dictionary_peak: self.dictionary_peak.max(rhs.dictionary_peak),
             string_peak: self.string_peak.max(rhs.string_peak),
+            read_peak: self.read_peak.max(rhs.read_peak),
         }
     }
 }
@@ -86,6 +89,7 @@ mod tests {
             page_arena_peak: 100,
             dictionary_peak: 3,
             string_peak: 30,
+            read_peak: 7,
         };
         let b = Counters {
             plain_simd_rows: 10,
@@ -101,6 +105,7 @@ mod tests {
             page_arena_peak: 40,
             dictionary_peak: 5,
             string_peak: 20,
+            read_peak: 9,
         };
         assert_eq!(
             a + b,
@@ -118,6 +123,7 @@ mod tests {
                 page_arena_peak: 100,
                 dictionary_peak: 5,
                 string_peak: 30,
+                read_peak: 9,
             }
         );
     }

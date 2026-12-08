@@ -26,6 +26,43 @@ reclassified by hand (see "Counting").
    wrong-result bug.** A filter-only column with two predicates loses rows (below). It is the
    clearest example of the hypothesis that inconsistent duplicated state causes the bugs.
 
+## Progress
+
+Production Rust is **61,662** lines after steps 1 and 2 (2026-12-08), down from 64,243. The
+count uses the same script and reclassifications as "Counting" below.
+
+**Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
+
+**Step 2** (`085cf73`…`f9195ac`, −2,384) deleted:
+
+| Area | What | Lines |
+|---|---|---:|
+| `wcol-plan` | General page compaction (concat now builds its program straight from the footers), `logical_wire.rs`, the `wcol_columns_for_sql` export, the attempt log and `verify_*` helpers | −811 |
+| `wcol` bins | `query_bench`, `page_compact_plan` | −599 |
+| `wcol-reducer-v2` | `upsert_bench.rs` and the table code only it used. Also the combiner's own frame buffer and `next_frame`, since the slot is always lent and an empty one is backpressure. `add` moved into the tests. | −805 |
+| scan path | Fusion and word-level-mask switches (and the arms only they reached), dense retain kernels, `WCOL_COMBINE_MODE`, fusion benches and examples, dead accessors, the `group_probes` counter | −169 |
+
+Kept from the "Dead today" list, and why:
+
+- **Scanner `footer::read`** (~200). It is not dead, but it is a second Thrift footer reader
+  beside `wcol-engine`'s `plan_footer`:
+  - each walks the schema;
+  - the engine already borrows the scanner's `chunk_start` and `chunk_encodings`.
+
+  Moving it into test support would hide the duplicate, not remove it. Fold the two into one
+  reader in step 5.
+- **`bind.rs`** (221). The engine host's `batch_parity` tests still use it, so it goes with them
+  in step 4.
+- **`frames_of`/`snapshot_of`** (~220) and **`OP_WCS_PARTIAL_REDUCE`**. They are oracles against
+  the engine host's `PartialSnapshot`, so they go in step 4.
+- **The stream-pool echo driver.** The TypeScript stream-pool tests use it as their fixture.
+- **`CopyStats`, `page_arena_peak` and the scanner's `clock.rs`.** They wait for step 6's
+  instrumentation de-duplication.
+- **The concat wire's per-file sizes.** TypeScript still sends them and Rust now skips them. The
+  wire change belongs with step 5.
+- **The engine's `FOOTER_VERBATIM` decode branch,** which has no producer left. It goes with
+  footer-only answers in step 3.
+
 ## A wrong-result bug found by this audit
 
 A column used only for filtering (`ColumnRole::FilterMask`) with two predicates the scanner fuses

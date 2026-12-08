@@ -252,8 +252,10 @@ fn empty_slots(n: usize) -> Result<Vec<u64>, ConfigError> {
     Ok(slots)
 }
 
+/// Capacity for exactly `cap` items, as `bytes_for` counts them. `try_reserve_exact` counts
+/// from the length: a key arena that grows is rarely full, its next key not fitting.
 fn reserve_vec<T>(v: &mut Vec<T>, cap: usize) -> Result<(), ConfigError> {
-    v.try_reserve_exact(cap.saturating_sub(v.capacity()))
+    v.try_reserve_exact(cap.saturating_sub(v.len()))
         .map_err(|_| ConfigError::OutOfMemory)
 }
 
@@ -964,6 +966,14 @@ mod tests {
             let to = 2 * t.capacity(part);
             grow(&mut t, part, to).unwrap();
             assert_eq!(groups(&t), before, "grown {part:?}");
+            // Exactly what `bytes_for` counts, however full the part was.
+            let held = (t.keys.capacity(), t.rows.capacity(), t.hashes.capacity());
+            assert_eq!(
+                held,
+                (t.key_bytes, t.groups * RW, t.groups),
+                "grown {part:?}"
+            );
+            assert_eq!(t.key_offsets.capacity(), t.groups + 1);
             from += n;
         }
         assert_eq!(groups(&t), reference(rows.all()));

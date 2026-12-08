@@ -336,27 +336,45 @@ pub struct Chunk {
     pub encodings: Vec<(i32, i32)>,
     /// Bytes of byte-array values on pages of values rather than dictionary ids.
     pub value_bytes: usize,
-    /// Of those, the bytes on pages the scanner cannot lend values from, so always packs:
-    /// every encoding but PLAIN BYTE_ARRAY.
-    pub packed_value_bytes: usize,
 }
 
 pub const DATA_PAGE: i32 = 0;
 pub const DICTIONARY_PAGE: i32 = 2;
 pub const DATA_PAGE_V2: i32 = 3;
 
-const PLAIN: i32 = 0;
+pub const PLAIN: i32 = 0;
 const RLE: i32 = 3;
 const DELTA_BINARY_PACKED: i32 = 5;
-const DELTA_LENGTH_BYTE_ARRAY: i32 = 6;
-const DELTA_BYTE_ARRAY: i32 = 7;
+pub const DELTA_LENGTH_BYTE_ARRAY: i32 = 6;
+pub const DELTA_BYTE_ARRAY: i32 = 7;
+
+/// How a chunk's data pages are cut and encoded.
+#[derive(Clone, Copy)]
+pub enum Pages<'a> {
+    /// Random sizes, a dictionary two times in three, and every encoding the type allows.
+    Random,
+    /// No dictionary, and these pages in order: each its rows and its encoding's Thrift code.
+    /// They must cover the rows.
+    Fixed(&'a [(usize, i32)]),
+}
 
 /// `rows` as a column chunk of `column` type, in pages of random sizes, V1 and V2, in every
 /// encoding the type allows. With a dictionary, pages are dictionary-encoded until a random
 /// row, then fall back to other encodings, now and then going back to the dictionary.
 pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk {
+    chunk_with(rng, column, rows, Pages::Random)
+}
+
+/// `rows` as a column chunk of `column` type, its pages as `pages` says. Fixed pages are still
+/// V1 or V2 at random, which neither lending nor packing depends on.
+pub fn chunk_with(
+    rng: &mut Rng,
+    column: ColumnType,
+    rows: &[Option<Value>],
+    pages: Pages,
+) -> Chunk {
     let physical = column.physical;
-    let use_dictionary = !rng.one_in(3);
+    let use_dictionary = matches!(pages, Pages::Random) && !rng.one_in(3);
     let mut entries: Vec<Vec<u8>> = Vec::new();
     if use_dictionary {
         for value in rows.iter().flatten() {
@@ -379,7 +397,6 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
         pages: [0; 7],
         encodings: Vec::new(),
         value_bytes: 0,
-        packed_value_bytes: 0,
     };
     let add = |out: &mut Chunk, header: Vec<u8>, body: Vec<u8>, size: usize, room: usize| {
         out.uncompressed += header.len() + size;
@@ -405,9 +422,22 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
         add(&mut out, header, stored, page.len(), page.len());
     }
     let most = 1 + rng.below(200) as usize;
+    let mut fixed = match pages {
+        Pages::Random => [].iter(),
+        Pages::Fixed(pages) => pages.iter(),
+    };
     let mut at = 0;
     while at < rows.len() {
-        let n = (1 + rng.below(most as u64) as usize).min(rows.len() - at);
+        let (n, chosen) = match pages {
+            Pages::Random => (
+                (1 + rng.below(most as u64) as usize).min(rows.len() - at),
+                None,
+            ),
+            Pages::Fixed(_) => {
+                let &(n, encoding) = fixed.next().expect("fixed pages cover the rows");
+                (n, Some(encoding))
+            }
+        };
         let page_rows = &rows[at..at + n];
         let ids = use_dictionary && (at < fallback || rng.one_in(8));
         at += n;
@@ -423,9 +453,10 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
                 .sum::<usize>(),
         };
         out.value_bytes += value_bytes;
-        let encoding = match ids {
-            true => [2, 8][rng.below(2) as usize],
-            false => {
+        let encoding = match (chosen, ids) {
+            (Some(encoding), _) => encoding,
+            (None, true) => [2, 8][rng.below(2) as usize],
+            (None, false) => {
                 let choices: &[i32] = match physical {
                     Physical::Boolean => &[PLAIN, RLE],
                     Physical::Int32 | Physical::Int64 => &[PLAIN, DELTA_BINARY_PACKED],
@@ -435,9 +466,6 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
                 choices[rng.below(choices.len() as u64) as usize]
             }
         };
-        if encoding != PLAIN || physical != Physical::ByteArray {
-            out.packed_value_bytes += value_bytes;
-        }
         let values = match encoding {
             2 | 8 => {
                 let ids: Vec<u32> = present

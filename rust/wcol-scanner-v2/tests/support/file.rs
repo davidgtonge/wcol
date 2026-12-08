@@ -8,7 +8,7 @@ use wcol_scanner_v2::footer::{self, Footer};
 use wcol_scanner_v2::page::{self, ColumnType};
 use wcol_scanner_v2::string_share;
 
-use super::{Chunk, Rng, Value};
+use super::{Chunk, Pages, Rng, Value};
 
 /// A synthetic file and what it was written from.
 pub struct File {
@@ -154,12 +154,13 @@ pub fn file(rng: &mut Rng) -> File {
     finish(bytes, layouts, row_groups)
 }
 
-/// A file of one row group, uncompressed, whose columns hold `truths`, all of one length.
-/// Each chunk's footer lists nothing of its encodings.
+/// A file of one row group, uncompressed, whose columns hold `truths`, all of one length, in
+/// pages as `pages` says. Each chunk's footer lists nothing of its encodings.
 pub fn file_of(
     rng: &mut Rng,
     layouts: &[(Physical, bool)],
     truths: Vec<Vec<Option<Value>>>,
+    pages: Pages,
 ) -> File {
     let mut bytes = b"PAR1".to_vec();
     let mut group = Group {
@@ -176,7 +177,7 @@ pub fn file_of(
             optional,
             codec: Codec::Uncompressed,
         };
-        let chunk = super::chunk(rng, column, &truth);
+        let chunk = super::chunk_with(rng, column, &truth, pages);
         group.starts.push(bytes.len() as u64);
         bytes.extend(&chunk.bytes);
         group.types.push(column);
@@ -248,7 +249,6 @@ fn empty_chunk() -> Chunk {
         pages: [0; 7],
         encodings: vec![(super::DATA_PAGE, 0)],
         value_bytes: 0,
-        packed_value_bytes: 0,
     }
 }
 

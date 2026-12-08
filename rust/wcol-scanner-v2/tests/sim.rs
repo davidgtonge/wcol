@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 
 use oracle::{first_difference, Column as Rows};
 use support::Value;
-use support::{file, watchdog, Rng};
+use support::{file, watchdog, Pages, Rng};
+use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
 use wcol_scanner_v2::column::{ColumnError, Entries, Problem};
 use wcol_scanner_v2::encoding::Physical;
 use wcol_scanner_v2::footer::{self, Footer, Unsupported};
@@ -578,54 +579,100 @@ fn rows_the_pages_do_not_hold_are_errors() {
     );
 }
 
-/// A footer saying a byte-array chunk's pages hold only dictionary ids, when some hold values,
-/// leaves its column no room in the string buffer: a packed value that is not empty is too
-/// long, an error naming the column and row group. PLAIN values lent from their page need no
-/// room, so a chunk whose value pages are all PLAIN may still scan.
-#[test]
-fn a_footer_listing_too_little_leaves_values_no_room() {
-    let _watchdog = watchdog();
-    let (mut rng, mut seen) = (Rng(40), Seen::default());
-    let (mut scans, mut packed) = (0, 0);
-    while scans < 100 {
-        let (mut file, config, order) = synthetic(&mut rng);
-        let chunks: Vec<(usize, usize)> = config
-            .columns
-            .iter()
-            .flat_map(|&c| (0..file.row_groups.len()).map(move |g| (g, c)))
-            .filter(|&(g, c)| file.row_groups[g].chunks[c].value_bytes > 0)
-            .collect();
-        let Some(&(g, c)) = chunks.get(rng.below(chunks.len().max(1) as u64) as usize) else {
-            continue;
-        };
-        file.row_groups[g].listings[c] = file::Listing::Ids;
-        let footer = file::footer(&file);
-        scans += 1;
-        let scanned = scan(
-            &file.bytes,
-            footer,
-            config,
-            &order,
-            &mut rng,
-            &mut seen,
-            false,
-            |_| {},
-        );
-        let too_long = Err(Error::Column(ColumnError {
-            column: c,
-            row_group: g,
-            problem: Problem::ValueTooLong,
-        }));
-        // A PLAIN page packs too when it follows packed rows within one batch.
-        match file.row_groups[g].chunks[c].packed_value_bytes {
-            0 => assert!(scanned == Ok(()) || scanned == too_long, "{scanned:?}"),
-            _ => {
-                assert_eq!(scanned, too_long);
-                packed += 1;
-            }
-        }
+/// One optional byte-array column of 40 non-empty values, every fifth NULL, in `pages`, its
+/// footer listing `listing`, scanned in batches of up to 1000 rows, so a batch crosses pages:
+/// how the scan ended, the rows it gave before that, and the values it was written from. A
+/// footer listing only ids gives the column no string region; any other gives it room for its
+/// longest value.
+fn scan_pages(
+    pages: &[(usize, i32)],
+    listing: file::Listing,
+) -> (Result<(), Error>, Rows, Vec<Option<Value>>) {
+    let mut rng = Rng(42);
+    let truth: Vec<Option<Value>> = (0..40)
+        .map(|i| (i % 5 != 4).then(|| Value::Bytes(format!("value {i}").into_bytes())))
+        .collect();
+    let layouts = [(Physical::ByteArray, true)];
+    let mut file = file::file_of(&mut rng, &layouts, vec![truth.clone()], Pages::Fixed(pages));
+    file.row_groups[0].listings[0] = listing;
+    file.footer = file::footer(&file);
+    let budgets = (
+        file.page_bytes(),
+        file.dictionary_bytes(),
+        file.string_bytes(&[0], 0),
+    );
+    let config = Config {
+        batch_rows: 1000,
+        ..config(&mut rng, vec![0], budgets)
+    };
+    let mut got = rows::empty(Physical::ByteArray);
+    let scanned = scan(
+        &file.bytes,
+        file.footer.clone(),
+        config,
+        &[0],
+        &mut rng,
+        &mut Seen::default(),
+        false,
+        |batch| rows::append(&mut got, batch.column(0)),
+    );
+    (scanned, got, truth)
+}
+
+fn assert_rows(got: &Rows, truth: &[Option<Value>]) {
+    if let Some(diff) = first_difference(got, &rows::expected(Physical::ByteArray, truth)) {
+        panic!("{diff}");
     }
-    assert!(packed > 10, "{packed} of {scans} scans had to pack");
+}
+
+const TOO_LONG: Error = Error::Column(ColumnError {
+    column: 0,
+    row_group: 0,
+    problem: Problem::ValueTooLong,
+});
+
+/// PLAIN values are lent from their page: a column whose footer leaves it no string region
+/// still holds them all.
+#[test]
+fn lent_plain_values_need_no_string_room() {
+    let _watchdog = watchdog();
+    let pages = [(13, PLAIN), (27, PLAIN)];
+    let (scanned, got, truth) = scan_pages(&pages, file::Listing::Ids);
+    assert_eq!(scanned, Ok(()));
+    assert_rows(&got, &truth);
+}
+
+/// Delta-encoded values are packed into the string region: with none, a value that is not
+/// empty is too long, an error naming the column and row group.
+#[test]
+fn packed_values_past_their_room_are_too_long() {
+    let _watchdog = watchdog();
+    for encoding in [DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY] {
+        let (scanned, got, _) = scan_pages(&[(40, encoding)], file::Listing::Ids);
+        assert_eq!(scanned, Err(TOO_LONG), "encoding {encoding}");
+        assert_rows(&got, &[]);
+    }
+}
+
+/// A chunk that goes from lent pages to packed ones and back, within one batch, decodes to what
+/// was written when its footer gives it room. Listing only ids, its lent first page is still
+/// given, a batch of its own, and its first packed page is too long.
+#[test]
+fn lent_and_packed_pages_alternate_within_a_batch() {
+    let _watchdog = watchdog();
+    let pages = [
+        (8, PLAIN),
+        (7, DELTA_LENGTH_BYTE_ARRAY),
+        (9, PLAIN),
+        (6, DELTA_BYTE_ARRAY),
+        (10, PLAIN),
+    ];
+    let (scanned, got, truth) = scan_pages(&pages, file::Listing::Every);
+    assert_eq!(scanned, Ok(()));
+    assert_rows(&got, &truth);
+    let (scanned, got, truth) = scan_pages(&pages, file::Listing::Ids);
+    assert_eq!(scanned, Err(TOO_LONG));
+    assert_rows(&got, &truth[..8]);
 }
 
 /// A footer saying a column's pages hold no dictionary ids in any row group, when some do,
@@ -914,7 +961,7 @@ fn footer_budgets_hold_a_short_column_beside_a_long_one() {
         let long = vec![bytes(b'a', 3 << 20), bytes(b'b', 3 << 20)];
         let short = vec![bytes(b'c', 1000), bytes(b'd', 10)];
         let layouts = [(Physical::ByteArray, false); 2];
-        let file = file::file_of(&mut rng, &layouts, vec![long, short]);
+        let file = file::file_of(&mut rng, &layouts, vec![long, short], Pages::Random);
         let budgets = footer_budgets(&file.footer, &[0, 1]).unwrap();
         let config = Config {
             header_bytes: wcol_scanner_v2::HEADER_BYTES,

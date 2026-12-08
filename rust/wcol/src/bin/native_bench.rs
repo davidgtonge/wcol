@@ -329,13 +329,113 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     split.insert("other".into(), json!(ms(wall.saturating_sub(counted))));
     let tasks: usize = graphs.iter().map(|graph| graph.ops.len()).sum();
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
-    json!({
+    let mut pipeline = wcol_engine_v2::stream_pool::PipelineStats::default();
+    let mut task_open_bytes = Vec::new();
+    let mut task_combine_bytes = Vec::new();
+    let mut task_reduce_bytes = Vec::new();
+    let mut task_kind = Vec::new();
+    for graph in graphs {
+        pipeline.absorb(graph.run.pipeline);
+        for (op, bytes) in graph.ops.iter().zip(&graph.run.task_open_bytes) {
+            task_kind.push(kind(*op));
+            task_open_bytes.push(*bytes);
+        }
+        for stats in &graph.run.task_pipeline {
+            task_combine_bytes.push(stats.combine.bytes_emitted);
+            task_reduce_bytes.push(stats.reduce.bytes);
+        }
+    }
+    let ns = |n: u64| n as f64 / 1e6;
+    let avg = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
+    let batch_avg = avg(pipeline.batch_rows, pipeline.batches);
+    let mut out = json!({
         "ms": ms(wall),
         "peak_bytes": peak_bytes,
         "spilled_bytes": spilled,
         "tasks": tasks,
         "split_ms": split,
-    })
+        "pipeline": {
+            "combine": {
+                "rows": pipeline.combine.rows,
+                "inserted": pipeline.combine.inserted,
+                "updated": pipeline.combine.updated,
+                "frames": pipeline.combine.frames,
+                "frame_rows": pipeline.combine.frame_rows,
+                "bytes": pipeline.combine.bytes_emitted,
+                "frame_bytes_min": pipeline.combine.frame_bytes_min,
+                "frame_bytes_max": pipeline.combine.frame_bytes_max,
+                "frame_bytes_avg": avg(pipeline.combine.bytes_emitted, pipeline.combine.frames),
+                "flushes": pipeline.combine.flushes,
+            },
+            "keying": {
+                "keys_built": pipeline.keying.keys_built,
+                "keys_hashed": pipeline.keying.keys_hashed,
+                "dict_hits": pipeline.keying.dict_hits,
+                "group_probes": pipeline.keying.group_probes,
+                "cache_bytes": pipeline.keying.cache_bytes,
+                "rows": pipeline.keying.rows,
+            },
+            "scan": {
+                "source_ms": ns(pipeline.scan.source),
+                "decompress_ms": ns(pipeline.scan.decompress),
+                "decode_ms": ns(pipeline.scan.decode),
+                "filter_ms": ns(pipeline.scan.filter),
+                "key_ms": ns(pipeline.scan.key),
+                "lookup_ms": ns(pipeline.scan.lookup),
+                "update_ms": ns(pipeline.scan.update),
+                "flush_ms": ns(pipeline.scan.flush),
+                "write_ms": ns(pipeline.scan.write),
+                "resume_ms": ns(pipeline.scan.resume),
+            },
+            "reduce": {
+                "frames": pipeline.reduce.frames,
+                "rows": pipeline.reduce.rows,
+                "bytes": pipeline.reduce.bytes,
+                "frame_bytes_min": pipeline.reduce.frame_bytes_min,
+                "frame_bytes_max": pipeline.reduce.frame_bytes_max,
+                "frame_bytes_avg": avg(pipeline.reduce.bytes, pipeline.reduce.frames),
+                "new_groups": pipeline.reduce.new_groups,
+                "old_groups": pipeline.reduce.old_groups,
+                "apply_ms": ns(pipeline.reduce.apply_ns),
+                "inspect_ms": ns(pipeline.reduce.inspect_ns),
+                "open_ms": ns(pipeline.reduce.open_ns),
+                "decode_ms": ns(pipeline.reduce.decode_ns),
+                "upsert_ms": ns(pipeline.reduce.upsert_ns),
+                "grow_ms": ns(pipeline.reduce.grow_ns),
+                "grow_reserve_ms": ns(pipeline.reduce.grow_reserve_ns),
+                "grow_slots_ms": ns(pipeline.reduce.grow_slots_ns),
+                "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
+                "release_ms": ns(pipeline.reduce.release_ns),
+                "output_ms": ns(pipeline.reduce.output_ns),
+                "finalize_ms": ns(pipeline.reduce.finalize_ns),
+                "other_ms": ns(pipeline.reduce.other_ns),
+                "accounted_ms": ns(pipeline.reduce.accounted_ns()),
+                "step_ms": ns(pipeline.reduce.step_ns),
+                "clocks": pipeline.reduce.clocks,
+                "wait_polls": pipeline.reduce_wait_polls,
+                "wait_ms": ns(pipeline.reduce_wait_ns),
+                "input_ms": ns(pipeline.reduce_input_ns),
+                "port_output_ms": ns(pipeline.reduce_output_ns),
+            },
+            "copy": {
+                "decompressed_bytes": pipeline.copy.decompressed_bytes,
+                "materialized_bytes": pipeline.copy.materialized_bytes,
+                "key_bytes_constructed": pipeline.copy.key_bytes_constructed,
+                "key_bytes_retained": pipeline.copy.key_bytes_retained,
+                "frame_bytes_staged": pipeline.copy.frame_bytes_staged,
+                "frame_bytes_emitted": pipeline.copy.frame_bytes_emitted,
+                "batches": pipeline.batches,
+                "batch_rows": pipeline.batch_rows,
+                "batch_rows_avg": batch_avg,
+                "page_arena_peak": pipeline.page_arena_peak,
+            },
+        },
+    });
+    out["task_kind"] = json!(task_kind);
+    out["task_open_bytes"] = json!(task_open_bytes);
+    out["task_combine_bytes"] = json!(task_combine_bytes);
+    out["task_reduce_bytes"] = json!(task_reduce_bytes);
+    out
 }
 
 fn ms(time: Duration) -> f64 {

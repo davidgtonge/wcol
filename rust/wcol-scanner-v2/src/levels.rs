@@ -23,6 +23,13 @@ pub struct Hybrid {
     run: Run,
 }
 
+/// One hybrid run: a repeated value, or packed values borrowed from the consume scratch.
+#[derive(Clone, Copy, Debug)]
+pub enum RunEmit<'a> {
+    Repeat { value: u32, count: u32 },
+    Packed(&'a [u32]),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Run {
     /// Between runs.
@@ -127,6 +134,52 @@ impl Hybrid {
             }
         }
         Ok(done)
+    }
+
+    /// Consume up to `n` values as RLE runs or packed blocks without changing [`Self::decode`].
+    pub fn consume(
+        &mut self,
+        input: &[u8],
+        mut n: usize,
+        scratch: &mut [u32],
+        mut emit: impl FnMut(RunEmit<'_>),
+    ) -> Result<usize, Malformed> {
+        let input = input.get(..self.end).ok_or(Malformed::Truncated)?;
+        let start = n;
+        while n > 0 {
+            if matches!(self.run, Run::None) {
+                if self.at == self.end {
+                    break;
+                }
+                self.run = self.start_run(input)?;
+                continue;
+            }
+            match self.run {
+                Run::Repeat { value, left } => {
+                    let count = left.min(n);
+                    emit(RunEmit::Repeat {
+                        value,
+                        count: count as u32,
+                    });
+                    n -= count;
+                    self.run = next_repeat(value, left - count);
+                }
+                Run::Packed { .. } => {
+                    let take_n = n.min(scratch.len());
+                    if take_n == 0 {
+                        break;
+                    }
+                    let got = self.decode(input, &mut scratch[..take_n])?;
+                    if got == 0 {
+                        break;
+                    }
+                    emit(RunEmit::Packed(&scratch[..got]));
+                    n -= got;
+                }
+                Run::None => break,
+            }
+        }
+        Ok(start - n)
     }
 
     /// Read the next run's header, and a repeated run's value, from `input` at `self.at`.
@@ -344,5 +397,25 @@ mod tests {
                 assert_eq!(h.decode(&input, &mut out), Err(Malformed::Varint));
             }
         }
+    }
+
+    #[test]
+    fn consume_emits_repeat_runs() {
+        let mut input = Vec::new();
+        uleb(6u64 << 1, &mut input);
+        input.push(3);
+        let mut h = Hybrid::new(0, input.len(), 8).unwrap();
+        let mut scratch = [0u32; 8];
+        let mut runs = Vec::new();
+        let mut blocks = 0;
+        let n = h
+            .consume(&input, 6, &mut scratch, |emit| match emit {
+                crate::levels::RunEmit::Repeat { value, count } => runs.push((value, count)),
+                crate::levels::RunEmit::Packed(_) => blocks += 1,
+            })
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(runs, vec![(3, 6)]);
+        assert_eq!(blocks, 0);
     }
 }

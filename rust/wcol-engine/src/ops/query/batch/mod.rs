@@ -7,6 +7,7 @@
 //! Output is a [`PartialSnapshot`], so partial encoding, reduce and finalize stay on that type.
 
 mod filter;
+pub use filter::{to_meta, to_spec};
 mod profile;
 pub use profile::{
     clear_spill_boundaries, last_resident_group_bytes, last_resident_groups,
@@ -52,7 +53,7 @@ use crate::stream::partials::{
 };
 use crate::stream::{SelectionMask, WcolBatch, WcolColumn};
 use chunked::Chunked;
-use filter::ColumnFilter;
+use filter::PredColumnFilter as ColumnFilter;
 use hashbrown::hash_table::{Entry as HashEntry, HashTable};
 use pair_groups::{PairGroups, PairKey};
 use rustc_hash::FxBuildHasher;
@@ -88,6 +89,7 @@ pub(crate) enum ColRef<'a> {
     },
     Utf8 {
         offsets: &'a [u32],
+        lengths: Option<&'a [u32]>,
         bytes: &'a [u8],
         nulls: &'a [u8],
     },
@@ -212,16 +214,25 @@ fn cols_of<'a>(batch: &WcolBatch<'a>, width: usize) -> Result<Cols<'a>, String> 
             WcolColumn::Utf8 {
                 column,
                 offsets,
+                lengths,
                 bytes,
                 nulls,
             } => {
-                if offsets.len() != rows + 1 {
+                let expect = match lengths {
+                    None => rows + 1,
+                    Some(_) => rows,
+                };
+                if offsets.len() != expect {
                     return Err("utf8 offsets length mismatch".to_string());
+                }
+                if lengths.is_some_and(|len| len.len() != rows) {
+                    return Err("utf8 lengths length mismatch".to_string());
                 }
                 (
                     column,
                     ColRef::Utf8 {
                         offsets,
+                        lengths,
                         bytes,
                         nulls,
                     },
@@ -258,6 +269,7 @@ fn selection_words(selection: &SelectionMask) -> std::borrow::Cow<'_, [u32]> {
 /// `WHERE` predicates as packed masks.
 pub struct BatchFilter {
     filters: Vec<ColumnFilter>,
+    scratch: Vec<wcol_predicate::DictScratch>,
     width: usize,
 }
 
@@ -268,9 +280,13 @@ impl BatchFilter {
         catalog: &[CatalogColumn],
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
-        Ok(filter::compile(predicates, catalog).map(|filters| Self {
-            filters,
-            width: catalog.len(),
+        Ok(filter::compile(predicates, catalog).map(|filters| {
+            let scratch = wcol_predicate::scratch_for(&filters);
+            Self {
+                filters,
+                scratch,
+                width: catalog.len(),
+            }
         }))
     }
 
@@ -286,8 +302,35 @@ impl BatchFilter {
         let _phase = phase(&PHASE_FILTER_NS);
         let cols = cols_of(batch, self.width)?;
         let mut mask = mask::full_mask(rows);
-        filter::evaluate_conjunction(&mut self.filters, &cols, &mut mask)?;
+        filter::evaluate_conjunction(&self.filters, &mut self.scratch, &cols, &mut mask)?;
         Ok(SelectionMask::from_words(rows, mask))
+    }
+
+    /// AND these predicates onto an existing packed mask (partial fusion: fused bits first).
+    pub fn and_words(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        words: &[u32],
+    ) -> Result<SelectionMask, String> {
+        self.and_owned_words(batch, words.to_vec())
+    }
+
+    /// [`Self::and_words`] taking ownership of the fused mask so it is not copied again.
+    pub fn and_owned_words(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        mut words: Vec<u32>,
+    ) -> Result<SelectionMask, String> {
+        let rows = batch.row_count;
+        if self.filters.is_empty() {
+            return Ok(SelectionMask::from_words(rows, words));
+        }
+        let _phase = phase(&PHASE_FILTER_NS);
+        let cols = cols_of(batch, self.width)?;
+        words.resize(mask::words_for(rows), 0);
+        mask::clear_tail(&mut words, rows);
+        filter::evaluate_conjunction(&self.filters, &mut self.scratch, &cols, &mut words)?;
+        Ok(SelectionMask::from_words(rows, words))
     }
 }
 

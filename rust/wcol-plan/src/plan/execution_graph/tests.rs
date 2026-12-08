@@ -276,6 +276,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         rank: Some(0),
         group_budget: 1 << 20,
         spill,
+        emit_aggregates: None,
     }
 }
 
@@ -354,11 +355,75 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget() {
     assert!(!programs.is_empty());
     for node in &programs {
         let mut cur = crate::program::PlanCursor::new(&node.program[6..]);
-        let ScanOutput::Combine(combine) = decode_scan_program(&mut cur).unwrap().output else {
+        let ScanOutput::Combine(combines) = decode_scan_program(&mut cur).unwrap().output else {
             panic!("a v2 aggregate scan that does not combine");
         };
-        assert_eq!(combine.table_bytes, COMBINER_FLUSH_BYTES);
+        assert_eq!(combines.len(), 1);
+        assert_eq!(combines[0].table_bytes, COMBINER_FLUSH_BYTES);
     }
+}
+
+#[test]
+fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
+    use crate::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2};
+    use crate::program::types::AggKind;
+    use wcol_engine_v2::scan_task::program::ScanOutput;
+    let config = PhysicalPlannerConfig {
+        host: Host::V2,
+        ..PhysicalPlannerConfig::default()
+    };
+    let mut config = config;
+    config.hash_aggregate.reducers = Some(2);
+    let (dispatch, plan) = plan_query_dispatch(
+        "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
+        "flat",
+        &flat_footer(),
+        2,
+        8,
+        &config,
+    )
+    .unwrap();
+    let QueryDispatch::Nodes(programs) = &dispatch else {
+        panic!("expected nodes dispatch");
+    };
+    for node in programs {
+        let mut cur = crate::program::PlanCursor::new(&node.program[6..]);
+        let ScanOutput::Combine(combines) =
+            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur)
+                .unwrap()
+                .output
+        else {
+            panic!("a mixed scan that does not combine");
+        };
+        assert_eq!(combines.len(), 2);
+        assert_eq!(combines[0].aggregates[0].kind, AggKind::CountStar);
+        assert_eq!(combines[1].aggregates[0].kind, AggKind::CountDistinct);
+        assert_eq!(combines[0].partitions, 2);
+        assert_eq!(combines[1].partitions, 2);
+    }
+    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
+    let ExecutionPlan::Graph { tasks, edges, .. } = &exec else {
+        panic!("expected graph");
+    };
+    let scans = tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_SCAN_V2)
+        .count();
+    let reducers = tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
+        .count();
+    assert_eq!(scans, programs.len());
+    assert_eq!(reducers, 4);
+    let scan_to_reducer = edges
+        .iter()
+        .filter(|edge| edge.partition != WHOLE_STREAM)
+        .count();
+    assert_eq!(scan_to_reducer, scans * 4);
+    assert_eq!(finaliser.producer_count, 4);
+    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    assert_eq!(kinds, vec![AggKind::CountStar, AggKind::Count]);
 }
 
 #[test]

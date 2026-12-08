@@ -197,9 +197,12 @@ pub(crate) fn col_string_bytes<'a>(col: ColRef<'a>, row: usize) -> Result<&'a [u
             bytes,
             ids[row] as usize,
         )),
-        ColRef::Utf8 { offsets, bytes, .. } => {
-            Ok(super::string_filter::utf8_row_slice(offsets, bytes, row))
-        }
+        ColRef::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            ..
+        } => Ok(crate::stream::utf8_span(offsets, lengths, bytes, row)),
         _ => Err("expected a string column".to_string()),
     }
 }

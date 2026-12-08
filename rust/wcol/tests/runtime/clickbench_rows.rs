@@ -18,7 +18,7 @@ use wcol::plan::{
     SortTarget, WcolPhysicalPlan,
 };
 use wcol::stream::core::{Action, WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-use wcol::stream::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol::Operator;
 
 const BATCH_ROWS: u32 = 8_192;
@@ -69,15 +69,15 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
         } => {
             if present(nulls) {
-                let text =
-                    std::str::from_utf8(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
-                        .unwrap()
-                        .to_string();
+                let text = std::str::from_utf8(utf8_span(offsets, *lengths, bytes, row))
+                    .unwrap()
+                    .to_string();
                 Cell::Text(text)
             } else {
                 Cell::Null

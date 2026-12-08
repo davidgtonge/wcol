@@ -12,6 +12,8 @@ publish = false
 [features]
 default = ["gzip"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
+# Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
+simd = ["wcol-predicate/simd"]
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default
@@ -25,6 +27,7 @@ crc32fast = { version = "1.5", optional = true }
 # Page headers (and, later, the footer): an allocation-free Thrift Compact reader. The engine
 # reads its headers with it too.
 compact-parquet-thrift = "0.4.0"
+wcol-predicate = { path = "../wcol-predicate" }
 
 # The current scanner is the differential oracle and the benchmark baseline: tests and examples
 # only.
@@ -32,6 +35,11 @@ compact-parquet-thrift = "0.4.0"
 wcol-engine = { path = "../wcol-engine", default-features = false, features = ["gzip"] }
 # gzip members to test against, with the optional header fields set.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+criterion = { version = "0.5", default-features = false, features = ["html_reports", "cargo_bench_support"] }
+
+[[bench]]
+name = "fusion"
+harness = false
 
 # The tests that read the gzip test files, or make gzip pages. `gzip_feature` checks the build
 # without it.

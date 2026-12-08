@@ -6,6 +6,7 @@
 //! batch is returned out of no loop.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -35,8 +36,9 @@ pub enum Next<'s> {
         offset: u64,
         length: u32,
     },
-    /// Rows lent until the next call.
-    Rows(WcolBatch<'s>),
+    /// Rows lent until the next call, with a fused selection the scanner still owns.
+    /// The slice is valid until the next [`ParquetScanV2::next`]: a lent batch pins it.
+    Rows(WcolBatch<'s>, Option<&'s [u32]>),
     /// The scan moved on, with nothing for the host.
     Stepped,
     /// Reads or a claim are in flight, and nothing else can be done.
@@ -73,10 +75,14 @@ struct Lending {
     source: u16,
     /// The engine's copy of the dictionaries of `row_group`, by footer column.
     dictionaries: Vec<Option<DictionaryValues>>,
+    /// Backing bytes copied into those `Arc`s this scan has made.
+    dict_copied: u64,
     row_group: Option<usize>,
     /// Rows of `row_group` lent so far.
     rows_lent: u64,
     row_ids: Option<RowIds>,
+    /// Planned-column roles. Empty: every column is lent.
+    roles: Vec<wcol_scanner_v2::ColumnRole>,
 }
 
 /// The row-id column, allocated for a whole batch at open.
@@ -181,14 +187,52 @@ impl ParquetScanV2 {
             finished: VecDeque::new(),
             lending: Lending {
                 dictionaries: vec![None; footer.columns.len()],
+                dict_copied: 0,
                 columns: footer.columns,
                 row_groups: footer.row_groups,
                 source: source.source,
                 row_group: None,
                 rows_lent: 0,
                 row_ids,
+                roles: Vec::new(),
             },
         })
+    }
+
+    /// Compile fused filters. `specs` use planned column indexes (footer order).
+    pub fn set_fusion(&mut self, fusion: wcol_scanner_v2::Fusion) -> Result<(), String> {
+        let roles = fusion.roles.clone();
+        let fused = !fusion.specs.is_empty();
+        self.scanner
+            .set_fusion(fusion)
+            .map_err(|error| describe(error, &self.names, &self.lending.row_groups))?;
+        if fused && self.scanner.selection().is_none() {
+            return Err("fused predicates produced no selection".into());
+        }
+        self.lending.roles = roles;
+        Ok(())
+    }
+
+    /// Packed selection of the current batch when fusion is enabled.
+    pub fn selection(&self) -> Option<&[u32]> {
+        self.scanner.selection()
+    }
+
+    /// Encoding-level kernel coverage for this scan so far.
+    pub fn counters(&self) -> wcol_scanner_v2::Counters {
+        let mut counters = self.scanner.counters();
+        counters.materialized_bytes += self.lending.dict_copied;
+        counters
+    }
+
+    /// Exclusive nanoseconds of page load versus value decode.
+    pub fn source_ns(&self) -> wcol_scanner_v2::SourceNs {
+        self.scanner.source_ns()
+    }
+
+    /// Footer-order catalog ids, so a program filter column can be mapped to a planned index.
+    pub fn planned_columns(&self) -> &[u32] {
+        &self.lending.columns
     }
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
@@ -227,7 +271,11 @@ impl ParquetScanV2 {
             }
             Action::Batch(batch) => {
                 begin(&batch, &mut self.lending)?;
-                lend(batch, &self.lending, views).map(Next::Rows)
+                if !self.lending.roles.is_empty() && batch.selection().is_none() {
+                    return Err("fused predicates produced no selection".into());
+                }
+                let selection = batch.selection();
+                lend(batch, &self.lending, views).map(|rows| Next::Rows(rows, selection))
             }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
@@ -252,14 +300,17 @@ impl ParquetScanV2 {
     }
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to
-    /// [`ParquetScanV2::next`]; `None` if that call lent none.
+    /// [`ParquetScanV2::next`]; `None` if that call lent none. The fused selection is the
+    /// scanner's, still pinned with the batch.
     pub fn lent<'s>(
         &'s self,
         views: &'s mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<WcolBatch<'s>>, String> {
-        let lent = self.scanner.lent();
-        lent.map(|batch| lend(batch, &self.lending, views))
-            .transpose()
+    ) -> Result<Option<(WcolBatch<'s>, Option<&'s [u32]>)>, String> {
+        let Some(batch) = self.scanner.lent() else {
+            return Ok(None);
+        };
+        let selection = batch.selection();
+        lend(batch, &self.lending, views).map(|rows| Some((rows, selection)))
     }
 
     fn answer(&self) -> Option<Answer> {
@@ -428,9 +479,11 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         row_groups,
         source,
         dictionaries,
+        dict_copied,
         row_group,
         rows_lent,
         row_ids,
+        roles,
     } = lending;
     if *row_group != Some(batch.row_group) {
         // A new `Arc` for each row group's dictionary: the kernels tell dictionaries apart by
@@ -443,6 +496,9 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     }
     let file_row_group = row_groups[batch.row_group];
     for (k, dictionary) in dictionaries.iter_mut().enumerate() {
+        if !lent_slot(roles, k) {
+            continue;
+        }
         if let (
             None,
             Column::Ids {
@@ -451,10 +507,12 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
             },
         ) = (&dictionary, batch.column(k))
         {
+            let (entries, copied) = dictionary_entries(entries);
+            *dict_copied += copied;
             *dictionary = Some(DictionaryValues {
                 scope: file_row_group,
                 column: columns[k],
-                entries: dictionary_entries(entries),
+                entries,
             });
         }
     }
@@ -477,11 +535,15 @@ fn lend<'s>(
         row_groups,
         dictionaries,
         row_ids,
+        roles,
         ..
     } = lending;
     let file_row_group = row_groups[batch.row_group];
     views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
     for (k, (&id, dictionary)) in columns.iter().zip(dictionaries).enumerate() {
+        if !lent_slot(roles, k) {
+            continue;
+        }
         views.push(column_view(batch.column(k), id, dictionary.as_ref())?);
     }
     if let Some(ids) = row_ids {
@@ -522,6 +584,14 @@ fn fill_row_ids(
     Ok(())
 }
 
+fn lent_slot(roles: &[wcol_scanner_v2::ColumnRole], k: usize) -> bool {
+    roles
+        .get(k)
+        .copied()
+        .unwrap_or(wcol_scanner_v2::ColumnRole::Materialize)
+        .materialize()
+}
+
 /// Scanner v2's column as the engine's: the same slices, under catalog column `id`.
 fn column_view<'a>(
     column: Column<'a>,
@@ -541,11 +611,13 @@ fn column_view<'a>(
         },
         Column::Bytes {
             offsets,
+            lengths,
             bytes,
             present,
         } => WcolColumn::Utf8 {
             column: id,
             offsets,
+            lengths,
             bytes,
             nulls: present,
         },
@@ -559,9 +631,13 @@ fn column_view<'a>(
     })
 }
 
-/// A dictionary's entries as the engine holds them: numbers widened to `i64` or `f64`, and
-/// byte arrays' ends after a leading 0.
-fn dictionary_entries(entries: Entries<'_>) -> DictEntries {
+/// A dictionary's entries as the engine holds them: numbers as `i64` or `f64`, and byte
+/// arrays' offsets after a leading 0.
+///
+/// The returned `Arc` is pointer-sized; the `u64` is its backing allocation. BOOL/INT32/FLOAT
+/// widen (necessary for the engine's numeric kernels). INT64/DOUBLE and byte arrays are a
+/// same-width copy so the engine retains entries after the scanner clears the row-group arena.
+fn dictionary_entries(entries: Entries<'_>) -> (DictEntries, u64) {
     fn widen<const N: usize, T>(bytes: &[u8], value: impl Fn([u8; N]) -> T) -> Arc<Vec<T>> {
         let entry = |chunk: &[u8]| {
             let mut entry = [0; N];
@@ -571,23 +647,43 @@ fn dictionary_entries(entries: Entries<'_>) -> DictEntries {
         Arc::new(bytes.chunks_exact(N).map(entry).collect())
     }
     match entries {
-        Entries::Bools(bytes) => DictEntries::Int(widen(bytes, |[b]| i64::from(b))),
+        Entries::Bools(bytes) => {
+            let out = widen(bytes, |[b]| i64::from(b));
+            let copied = (out.len() * size_of::<i64>()) as u64;
+            (DictEntries::Int(out), copied)
+        }
         Entries::Int32(bytes) => {
-            DictEntries::Int(widen(bytes, |e| i64::from(i32::from_le_bytes(e))))
+            let out = widen(bytes, |e| i64::from(i32::from_le_bytes(e)));
+            let copied = (out.len() * size_of::<i64>()) as u64;
+            (DictEntries::Int(out), copied)
         }
-        Entries::Int64(bytes) => DictEntries::Int(widen(bytes, i64::from_le_bytes)),
+        Entries::Int64(bytes) => {
+            let out = widen(bytes, i64::from_le_bytes);
+            let copied = (out.len() * size_of::<i64>()) as u64;
+            (DictEntries::Int(out), copied)
+        }
         Entries::Float(bytes) => {
-            DictEntries::Float(widen(bytes, |e| f64::from(f32::from_le_bytes(e))))
+            let out = widen(bytes, |e| f64::from(f32::from_le_bytes(e)));
+            let copied = (out.len() * size_of::<f64>()) as u64;
+            (DictEntries::Float(out), copied)
         }
-        Entries::Double(bytes) => DictEntries::Float(widen(bytes, f64::from_le_bytes)),
+        Entries::Double(bytes) => {
+            let out = widen(bytes, f64::from_le_bytes);
+            let copied = (out.len() * size_of::<f64>()) as u64;
+            (DictEntries::Float(out), copied)
+        }
         Entries::Bytes(ends, bytes) => {
             let mut offsets = Vec::with_capacity(ends.len() + 1);
             offsets.push(0);
             offsets.extend_from_slice(ends);
-            DictEntries::Bytes {
-                offsets: Arc::new(offsets),
-                bytes: Arc::new(bytes.to_vec()),
-            }
+            let copied = (offsets.len() * size_of::<u32>() + bytes.len()) as u64;
+            (
+                DictEntries::Bytes {
+                    offsets: Arc::new(offsets),
+                    bytes: Arc::new(bytes.to_vec()),
+                },
+                copied,
+            )
         }
     }
 }

@@ -47,46 +47,57 @@ fn reads_in_flight_have_tickets_apart_from_claims() {
 }
 
 #[test]
+fn filter_mask_slots_are_not_lent() {
+    use wcol_scanner_v2::ColumnRole;
+    assert!(lent_slot(&[], 0));
+    assert!(!lent_slot(&[ColumnRole::FilterMask], 0));
+    assert!(lent_slot(&[ColumnRole::Both], 0));
+    assert!(lent_slot(&[ColumnRole::Materialize], 0));
+}
+
+#[test]
 fn dictionaries_are_widened_as_the_engine_holds_them() {
     fn le<const N: usize>(values: impl IntoIterator<Item = [u8; N]>) -> Vec<u8> {
         values.into_iter().flatten().collect()
     }
-    assert_eq!(
-        dictionary_entries(Entries::Int32(&le([
-            (-2i32).to_le_bytes(),
-            7i32.to_le_bytes()
-        ]))),
-        DictEntries::Int(Arc::new(vec![-2, 7]))
-    );
+    let int32 = dictionary_entries(Entries::Int32(&le([
+        (-2i32).to_le_bytes(),
+        7i32.to_le_bytes()
+    ])));
+    assert_eq!(int32.0, DictEntries::Int(Arc::new(vec![-2, 7])));
+    assert_eq!(int32.1, 16);
     assert_eq!(
         dictionary_entries(Entries::Bools(&[1, 0])),
-        DictEntries::Int(Arc::new(vec![1, 0]))
+        (DictEntries::Int(Arc::new(vec![1, 0])), 16)
     );
     assert_eq!(
         dictionary_entries(Entries::Int64(&le([
             i64::MIN.to_le_bytes(),
             3i64.to_le_bytes()
         ]))),
-        DictEntries::Int(Arc::new(vec![i64::MIN, 3]))
+        (DictEntries::Int(Arc::new(vec![i64::MIN, 3])), 16)
     );
     assert_eq!(
         dictionary_entries(Entries::Float(&le([
             1.5f32.to_le_bytes(),
             (-0.25f32).to_le_bytes()
         ]))),
-        DictEntries::Float(Arc::new(vec![1.5, -0.25]))
+        (DictEntries::Float(Arc::new(vec![1.5, -0.25])), 16)
     );
     assert_eq!(
         dictionary_entries(Entries::Double(&le([0.1f64.to_le_bytes()]))),
-        DictEntries::Float(Arc::new(vec![0.1]))
+        (DictEntries::Float(Arc::new(vec![0.1])), 8)
     );
     // Scanner v2 keeps each entry's end; the engine its offsets, from 0.
     assert_eq!(
         dictionary_entries(Entries::Bytes(&[2, 2, 5], b"abcde")),
-        DictEntries::Bytes {
-            offsets: Arc::new(vec![0, 2, 2, 5]),
-            bytes: Arc::new(b"abcde".to_vec()),
-        }
+        (
+            DictEntries::Bytes {
+                offsets: Arc::new(vec![0, 2, 2, 5]),
+                bytes: Arc::new(b"abcde".to_vec()),
+            },
+            16 + 5
+        )
     );
 }
 
@@ -118,6 +129,7 @@ fn columns_are_lent_as_they_are_under_their_catalog_ids() {
         })
     );
     let bytes = Column::Bytes {
+        lengths: None,
         offsets: &[0, 1, 1, 3],
         bytes: b"abc",
         present: &present,
@@ -125,9 +137,26 @@ fn columns_are_lent_as_they_are_under_their_catalog_ids() {
     assert_eq!(
         column_view(bytes, 2, None),
         Ok(WcolColumn::Utf8 {
+            lengths: None,
             column: 2,
             offsets: &[0, 1, 1, 3],
             bytes: b"abc",
+            nulls: &present
+        })
+    );
+    let lent = Column::Bytes {
+        lengths: Some(&[2, 0, 3]),
+        offsets: &[4, 0, 7],
+        bytes: b"xxxxabxxxdef",
+        present: &present,
+    };
+    assert_eq!(
+        column_view(lent, 2, None),
+        Ok(WcolColumn::Utf8 {
+            lengths: Some(&[2, 0, 3]),
+            column: 2,
+            offsets: &[4, 0, 7],
+            bytes: b"xxxxabxxxdef",
             nulls: &present
         })
     );

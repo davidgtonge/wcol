@@ -4,7 +4,7 @@
 //! (`wcol-reducer-v2/docs/hosting.md`), so an error here when a program opens is a planning bug.
 
 use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::combine::{Combiner, CombinerConfig, Route};
+use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_reducer_v2::schema::{AggSpec, Schema};
 use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
@@ -96,6 +96,7 @@ pub(crate) fn sized_config(
         stream_bytes: MAX_FRAME,
         groups,
         start_groups: groups.min(START_GROUPS),
+        growth_factor: 2,
         key_bytes,
         sketch_bytes,
         fan_in: FAN_IN,
@@ -124,6 +125,7 @@ pub fn combiner_config(
         partitions,
         route,
         frame_bytes,
+        mode: CombineMode::LocalAggregate,
     };
     let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
         (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);

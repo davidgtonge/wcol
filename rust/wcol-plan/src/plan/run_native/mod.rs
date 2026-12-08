@@ -28,6 +28,7 @@ mod wiring;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use wcol_engine::formats::parquet::alloc_track;
 use wcol_engine::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
 use wcol_engine::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
@@ -35,7 +36,7 @@ use wcol_engine::spill::{
 };
 use wcol_engine_v2::port_budget::Slots;
 use wcol_engine_v2::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+    PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 
 use crate::plan::execution_graph::{ExecutionPlan, ExecutionTask};
@@ -78,6 +79,13 @@ pub struct NativeRun {
     pub step_time: Vec<Duration>,
     /// Time the host spent moving bytes on edges: the copies stage 1 removes.
     pub edge_time: Duration,
+    /// Combiner and reducer traffic, summed across this graph's tasks.
+    pub pipeline: PipelineStats,
+    /// Live heap each session added at open, in plan order: the tables and slots that
+    /// dominate a task's memory. Zero unless `alloc-track-native` is on.
+    pub task_open_bytes: Vec<u64>,
+    /// Combiner and reducer traffic of each task, in plan order.
+    pub task_pipeline: Vec<PipelineStats>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +167,8 @@ struct Task {
     /// What a sink wrote.
     output: Vec<u8>,
     step_time: Duration,
+    /// Live heap this session added when it opened.
+    open_bytes: u64,
 }
 
 /// An edge's progress through the producer's current output slot.
@@ -216,6 +226,7 @@ impl<'a> Executor<'a> {
         let mut tasks = Vec::with_capacity(plan.len());
         for (task, ports) in plan.iter().zip(ports) {
             let slots = Slots::for_ports(ports.inputs as usize, ports.outputs as usize);
+            let live = alloc_track::snapshot().live_bytes;
             let session = StreamPoolSession::open_graph(
                 &task.program,
                 SCRATCH_BYTES,
@@ -229,6 +240,7 @@ impl<'a> Executor<'a> {
                 task: task.id,
                 error: err.to_string(),
             })?;
+            let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
             tasks.push(Task {
                 id: task.id,
                 session,
@@ -239,6 +251,7 @@ impl<'a> Executor<'a> {
                 spilling: false,
                 output: Vec::new(),
                 step_time: Duration::ZERO,
+                open_bytes,
             });
         }
         let mut incident = vec![Vec::new(); tasks.len()];
@@ -543,6 +556,14 @@ impl<'a> Executor<'a> {
 
     fn into_run(self, open_time: Duration) -> NativeRun {
         let step_time = self.tasks.iter().map(|task| task.step_time).collect();
+        let task_open_bytes = self.tasks.iter().map(|task| task.open_bytes).collect();
+        let mut pipeline = PipelineStats::default();
+        let mut task_pipeline = Vec::with_capacity(self.tasks.len());
+        for task in &self.tasks {
+            let stats = task.session.pipeline_stats();
+            pipeline.absorb(stats);
+            task_pipeline.push(stats);
+        }
         NativeRun {
             sinks: self
                 .tasks
@@ -557,6 +578,9 @@ impl<'a> Executor<'a> {
             open_time,
             step_time,
             edge_time: self.edge_time,
+            pipeline,
+            task_open_bytes,
+            task_pipeline,
         }
     }
 }

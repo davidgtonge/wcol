@@ -8,7 +8,7 @@
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ir::SortKey;
 use crate::ops::query::float_key::float_key;
-use crate::stream::{DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
+use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A full sort that exceeds this fails with [`SORT_TOO_LARGE`]. Spilling is out of scope.
 pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
@@ -277,6 +277,7 @@ fn column_kinds(batches: &[OwnedWcolBatch]) -> Result<Vec<(u32, Resolved)>, Stri
                 WcolColumn::I64 { .. } => seen.saw_i64 = true,
                 WcolColumn::Utf8 {
                     offsets,
+                    lengths,
                     bytes,
                     nulls,
                     ..
@@ -285,7 +286,7 @@ fn column_kinds(batches: &[OwnedWcolBatch]) -> Result<Vec<(u32, Resolved)>, Stri
                         if nulls[row] == 0 {
                             continue;
                         }
-                        let text = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
+                        let text = utf8_span(offsets, *lengths, bytes, row);
                         match canonical_integer(text) {
                             Some(value) => seen.past_i64 |= i64::try_from(value).is_err(),
                             None => {
@@ -362,11 +363,12 @@ fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(),
             WcolColumn::Utf8 { nulls, .. } if nulls[row] == 0 => (0, 0),
             WcolColumn::Utf8 {
                 offsets,
+                lengths,
                 bytes,
                 nulls,
                 ..
             } => (
-                canonical_integer(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
+                canonical_integer(utf8_span(offsets, *lengths, bytes, row))
                     .ok_or("sort column changed type")?,
                 nulls[row],
             ),
@@ -396,12 +398,13 @@ fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(),
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
         } => push_bytes(
             col,
-            &bytes[offsets[row] as usize..offsets[row + 1] as usize],
+            utf8_span(offsets, *lengths, bytes, row),
             nulls[row],
         )?,
         WcolColumn::DictId {

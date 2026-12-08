@@ -304,6 +304,7 @@ fn hash_program(shape: &Shape, budget: Option<u64>) -> Vec<u8> {
         rank: shape.limit.rank.map(|agg| agg as u32),
         group_budget: budget.map_or(0, |b| 2 * b),
         spill: budget.map(|b| (b, 0)),
+        emit_aggregates: None,
     })
 }
 

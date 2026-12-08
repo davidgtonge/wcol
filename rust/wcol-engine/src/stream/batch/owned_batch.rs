@@ -1,5 +1,7 @@
 use super::selection_mask::SelectionMask;
-use super::wcol_batch::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+use super::wcol_batch::{
+    pack_utf8, utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
+};
 use crate::error::{WcolError, WcolResult};
 use crate::stream::partials::{PartialSketchColumn, PartialStateSchemaV1, PartialStringKeyColumn};
 
@@ -403,14 +405,13 @@ impl OwnedWcolBatch {
                     WcolColumn::Utf8 {
                         column,
                         offsets,
+                        lengths,
                         bytes,
                         nulls,
-                    } => out.push_utf8_column(
-                        column,
-                        offsets.to_vec(),
-                        bytes.to_vec(),
-                        nulls.to_vec(),
-                    ),
+                    } => {
+                        let (offsets, bytes) = pack_utf8(offsets, lengths, bytes, view.row_count);
+                        out.push_utf8_column(column, offsets, bytes, nulls.to_vec());
+                    }
                 }
             }
             out.set_row_count(view.row_count)
@@ -502,15 +503,14 @@ impl OwnedWcolBatch {
                 WcolColumn::Utf8 {
                     column,
                     offsets,
+                    lengths,
                     bytes,
                     nulls,
                 } => {
                     let dest = self
                         .column_mut_utf8(*column)
                         .ok_or("gather column id mismatch")?;
-                    let start = offsets[row] as usize;
-                    let end = offsets[row + 1] as usize;
-                    dest.2.extend_from_slice(&bytes[start..end]);
+                    dest.2.extend_from_slice(utf8_span(offsets, *lengths, bytes, row));
                     dest.1.push(
                         u32::try_from(dest.2.len())
                             .map_err(|_| "utf8 gather overflow".to_string())?,
@@ -631,6 +631,7 @@ impl OwnedWcolBatch {
                 } => WcolColumn::Utf8 {
                     column: *column,
                     offsets: offsets.as_slice(),
+                    lengths: None,
                     bytes: bytes.as_slice(),
                     nulls: nulls.as_slice(),
                 },

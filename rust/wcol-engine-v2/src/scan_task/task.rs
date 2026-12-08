@@ -4,14 +4,15 @@
 
 use std::fmt;
 
-use wcol_engine::for_v2::ir::CatalogColumn;
-use wcol_engine::for_v2::program::{to_ir, Predicate};
+use wcol_engine::for_v2::ir::{CatalogColumn, Predicate as IrPredicate};
+use wcol_engine::for_v2::predicate::to_spec;
+use wcol_engine::for_v2::program::{to_ir, Predicate, SortTarget};
 use wcol_engine::for_v2::query::{BatchFilter, SelectionMask};
 use wcol_engine::for_v2::rows::{ProjectOp, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
 use super::combine::{self, CombineOutput};
-use super::program::{Rows, ScanOutput, ScanProgram};
+use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
 use super::source::{Next, ParquetScanV2};
 use super::timings::{since, tick, Timings};
 use crate::port_budget::{port_bytes, OUTPUT_SLOTS};
@@ -67,13 +68,29 @@ pub struct ScanTask {
     output: Output,
     phase: Phase,
     timings: Timings,
+    residual_rows: u64,
 }
 
 /// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
 /// whichever is larger.
 enum Output {
     Rows(Box<RowOutput>),
-    Combine(Box<CombineOutput>),
+    Combine(Box<Combines>),
+}
+
+/// Sequential computations on one lent batch. Decode and filter run once; each computation
+/// consumes the same columns and selection. Backpressure keeps the batch and resumes the
+/// active computation without repeating work the others have already done.
+struct Combines {
+    items: Vec<CombineOutput>,
+    /// Computation currently consuming the lent batch.
+    active: usize,
+    /// The current batch is still lent: `items[active]` has rows left, or later
+    /// computations have not taken it yet.
+    holding: bool,
+    /// Residual batch-filter mask for the held batch. Fused bits stay in the scanner;
+    /// `None` here means feed uses the lent fused slice, or every row when that is also `None`.
+    selection: Option<SelectionMask>,
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -106,20 +123,46 @@ impl ScanTask {
         let batch_rows = program.batch_rows as usize;
         let output = match &program.output {
             ScanOutput::Rows(rows) => Output::Rows(Box::new(RowOutput::open(rows, catalog)?)),
-            ScanOutput::Combine(combine) => Output::Combine(Box::new(
-                CombineOutput::open(combine, catalog, slot_bytes, batch_rows)
+            ScanOutput::Combine(combines) => Output::Combine(Box::new(
+                Combines::open(combines, catalog, slot_bytes, batch_rows)
                     .map_err(ScanTaskError::Combine)?,
             )),
         };
-        let filter = filter(&program.filter, catalog).map_err(ScanTaskError::Open)?;
-        let source = ParquetScanV2::open(&program.source, catalog, batch_rows)
+        let mut source = ParquetScanV2::open(&program.source, catalog, batch_rows)
             .map_err(ScanTaskError::Open)?;
+        let filter = if program.filter.is_empty() {
+            None
+        } else if fusion_enabled() {
+            let split =
+                split_fusion(program, source.planned_columns()).map_err(ScanTaskError::Open)?;
+            if !split.fused.specs.is_empty() {
+                source
+                    .set_fusion(split.fused)
+                    .map_err(ScanTaskError::Open)?;
+            }
+            if split.remaining.is_empty() {
+                None
+            } else {
+                Some(
+                    BatchFilter::from_predicates(&split.remaining, catalog)
+                        .map_err(ScanTaskError::Open)?
+                        .ok_or_else(|| {
+                            ScanTaskError::Open(
+                                "the remaining filter is not supported by the batch kernel".into(),
+                            )
+                        })?,
+                )
+            }
+        } else {
+            filter(&program.filter, catalog).map_err(ScanTaskError::Open)?
+        };
         Ok(Self {
             source,
             filter,
             output,
             phase: Phase::Scanning,
             timings: Timings::default(),
+            residual_rows: 0,
         })
     }
 
@@ -144,16 +187,19 @@ impl ScanTask {
                     output,
                     phase,
                     timings,
+                    residual_rows,
                 } = self;
                 let mut views = Vec::new();
-                if let Output::Combine(combine) = output {
-                    if combine.resuming() {
-                        let batch = source
+                if let Output::Combine(combines) = output {
+                    if combines.holding {
+                        let (batch, fused) = source
                             .lent(&mut views)
                             .map_err(ScanTaskError::Scan)?
                             .ok_or(ScanTaskError::Scan("a cut batch is no longer lent".into()))?;
-                        // Its rows are keyed and its selection kept: the filter is not run again.
-                        combine.resume(&batch).map_err(ScanTaskError::Scan)?;
+                        // The filter is not run again: residual bits are kept, fused bits
+                        // stay pinned in the scanner, and computations before `active`
+                        // have already consumed this batch.
+                        combines.feed(&batch, fused).map_err(ScanTaskError::Scan)?;
                         return Ok(Action::Progress);
                     }
                 }
@@ -172,16 +218,11 @@ impl ScanTask {
                         offset,
                         length,
                     }),
-                    Next::Rows(batch) => {
-                        take(
-                            &batch,
-                            filter.as_mut(),
-                            timings,
-                            |batch, selection| match output {
-                                Output::Rows(rows) => rows.take(batch, selection),
-                                Output::Combine(combine) => combine.take(batch, selection),
-                            },
-                        )?;
+                    Next::Rows(batch, fused) => {
+                        if filter.is_some() {
+                            *residual_rows += batch.row_count as u64;
+                        }
+                        take(&batch, fused, filter.as_mut(), timings, output)?;
                         Ok(Action::Progress)
                     }
                     Next::Stepped => Ok(Action::Progress),
@@ -213,22 +254,69 @@ impl ScanTask {
         let started = tick();
         let written = match &mut self.output {
             Output::Rows(rows) => rows.sink.write(port, out),
-            Output::Combine(combine) => combine.write(port, out),
+            Output::Combine(combines) => combines.write(port, out),
         };
         self.timings.write += since(started);
         written.map_err(ScanTaskError::Scan)
     }
 
+    /// Encoding-level kernel coverage, including residual batch-filter rows.
+    pub fn counters(&self) -> wcol_scanner_v2::Counters {
+        let mut counters = self.source.counters();
+        counters.residual_rows += self.residual_rows;
+        counters
+    }
+
+    /// Combiner traffic: empty when the scan sends rows rather than frames.
+    pub fn combine_stats(&self) -> wcol_reducer_v2::CombineStats {
+        match &self.output {
+            Output::Rows(_) => wcol_reducer_v2::CombineStats::default(),
+            Output::Combine(combines) => combines.stats(),
+        }
+    }
+
+    /// Dictionary-native keying: empty when the scan sends rows rather than frames.
+    pub fn keying_stats(&self) -> super::KeyingStats {
+        match &self.output {
+            Output::Rows(_) => super::KeyingStats::default(),
+            Output::Combine(combines) => combines.keying_stats(),
+        }
+    }
+
+    /// Logical bytes written at copy boundaries. Allocation policy is unchanged.
+    pub fn copy_stats(&self) -> super::CopyStats {
+        let counters = self.counters();
+        let keying = self.keying_stats();
+        let combine = self.combine_stats();
+        super::CopyStats {
+            decompressed_bytes: counters.decompressed_bytes,
+            materialized_bytes: counters.materialized_bytes,
+            key_bytes_constructed: keying.key_bytes_constructed,
+            key_bytes_retained: None,
+            frame_bytes_staged: combine.bytes_staged,
+            frame_bytes_emitted: combine.bytes_emitted,
+        }
+    }
+
     /// Where the task's time has gone so far: natively, 0 in Wasm.
     pub fn timings(&self) -> Timings {
-        let (build, merge) = match &self.output {
-            Output::Rows(_) => (self.timings.build, 0),
-            Output::Combine(combine) => combine.timings(),
-        };
-        Timings {
-            build,
-            merge,
-            ..self.timings
+        let ns = self.source.source_ns();
+        match &self.output {
+            Output::Rows(_) => {
+                let mut t = self.timings;
+                t.decompress = ns.decompress;
+                t.decode = ns.decode;
+                t
+            }
+            Output::Combine(combines) => {
+                let mut t = combines.timings();
+                t.source = self.timings.source;
+                t.decompress = ns.decompress;
+                t.decode = ns.decode;
+                t.filter = self.timings.filter;
+                t.write = self.timings.write;
+                t
+            }
         }
     }
 
@@ -236,7 +324,7 @@ impl ScanTask {
     pub fn ports(&self) -> u32 {
         match &self.output {
             Output::Rows(rows) => rows.sink.ports(),
-            Output::Combine(combine) => combine.ports(),
+            Output::Combine(combines) => combines.ports(),
         }
     }
 }
@@ -247,31 +335,52 @@ impl ScanTask {
 pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
     match &program.output {
         ScanOutput::Rows(_) => Ok(()),
-        ScanOutput::Combine(c) => {
-            let slot_bytes = port_bytes(OUTPUT_SLOTS, c.partitions as usize);
-            combine::config(c, &program.catalog, slot_bytes)
-                .map(drop)
-                .map_err(ScanTaskError::Combine)
+        ScanOutput::Combine(combines) => {
+            let ports: usize = combines.iter().map(|c| c.partitions as usize).sum();
+            let slot_bytes = port_bytes(OUTPUT_SLOTS, ports.max(1));
+            for combine in combines {
+                combine::config(combine, &program.catalog, slot_bytes)
+                    .map(drop)
+                    .map_err(ScanTaskError::Combine)?;
+            }
+            Ok(())
         }
     }
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a
-/// combine counts its own.
+/// combine counts its own. Fused bits are borrowed from the scanner; a residual filter
+/// materializes one mask, the AND of those bits and its predicates.
 fn take(
     batch: &WcolBatch<'_>,
+    fused_words: Option<&[u32]>,
     filter: Option<&mut BatchFilter>,
     timings: &mut Timings,
-    output: impl FnOnce(&WcolBatch<'_>, Option<&SelectionMask>) -> Result<(), String>,
+    output: &mut Output,
 ) -> Result<(), ScanTaskError> {
     let started = tick();
-    let selection = filter
-        .map(|filter| filter.selection(batch))
-        .transpose()
-        .map_err(ScanTaskError::Scan)?;
+    let residual = match filter {
+        None => None,
+        Some(filter) => Some(match fused_words {
+            Some(words) => filter
+                .and_words(batch, words)
+                .map_err(ScanTaskError::Scan)?,
+            None => filter.selection(batch).map_err(ScanTaskError::Scan)?,
+        }),
+    };
     timings.filter += since(started);
     let started = tick();
-    let taken = output(batch, selection.as_ref());
+    let taken = match output {
+        Output::Rows(rows) => {
+            let mask = match residual {
+                Some(mask) => Some(mask),
+                None => fused_words
+                    .map(|words| SelectionMask::from_words(batch.row_count, words.to_vec())),
+            };
+            rows.take(batch, mask.as_ref())
+        }
+        Output::Combine(combines) => combines.begin(batch, fused_words, residual),
+    };
     timings.build += since(started);
     taken.map_err(ScanTaskError::Scan)
 }
@@ -280,17 +389,137 @@ impl Output {
     fn pending_port(&self) -> Option<u32> {
         match self {
             Output::Rows(rows) => rows.sink.pending_port(),
-            Output::Combine(combine) => combine.pending_port(),
+            Output::Combine(combines) => combines.pending_port(),
         }
     }
 
     fn end(&mut self) -> Result<(), String> {
         match self {
             Output::Rows(rows) => rows.end(),
-            Output::Combine(combine) => {
-                combine.end();
+            Output::Combine(combines) => {
+                combines.end();
                 Ok(())
             }
+        }
+    }
+}
+
+impl Combines {
+    fn open(
+        combines: &[super::program::Combine],
+        catalog: &[CatalogColumn],
+        slot_bytes: usize,
+        batch_rows: usize,
+    ) -> Result<Self, Unsupported> {
+        if combines.is_empty() {
+            return Err(Unsupported::Invalid(
+                "a scan combine has no computations".into(),
+            ));
+        }
+        let mut items = Vec::with_capacity(combines.len());
+        let mut base = 0u32;
+        for combine in combines {
+            let mut item = CombineOutput::open(combine, catalog, slot_bytes, batch_rows)?;
+            item.set_port_base(base);
+            base += combine.partitions;
+            items.push(item);
+        }
+        Ok(Self {
+            items,
+            active: 0,
+            holding: false,
+            selection: None,
+        })
+    }
+
+    fn pending_port(&self) -> Option<u32> {
+        self.items.iter().find_map(CombineOutput::pending_port)
+    }
+
+    fn ports(&self) -> u32 {
+        self.items.iter().map(CombineOutput::ports).sum()
+    }
+
+    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
+        for item in &mut self.items {
+            let base = item.port_base();
+            if port >= base && port < base + item.ports() {
+                return item.write(port, out);
+            }
+        }
+        Err(format!("no computation writes port {port}"))
+    }
+
+    fn end(&mut self) {
+        for item in &mut self.items {
+            item.end();
+        }
+    }
+
+    fn stats(&self) -> wcol_reducer_v2::CombineStats {
+        let mut stats = wcol_reducer_v2::CombineStats::default();
+        for item in &self.items {
+            stats.absorb(item.stats());
+        }
+        stats
+    }
+
+    fn keying_stats(&self) -> super::KeyingStats {
+        let mut stats = super::KeyingStats::default();
+        for item in &self.items {
+            stats.absorb(item.keying_stats());
+        }
+        stats
+    }
+
+    fn timings(&self) -> Timings {
+        let mut timings = Timings::default();
+        for item in &self.items {
+            timings.absorb(item.timings());
+        }
+        timings
+    }
+
+    fn begin(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        fused: Option<&[u32]>,
+        residual: Option<SelectionMask>,
+    ) -> Result<(), String> {
+        self.active = 0;
+        self.holding = true;
+        self.selection = residual;
+        self.feed(batch, fused)
+    }
+
+    fn feed(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> Result<(), String> {
+        let words = self
+            .selection
+            .as_ref()
+            .and_then(SelectionMask::words)
+            .or(fused);
+        let passed = match words {
+            None => batch.row_count as u64,
+            Some(w) => w.iter().map(|word| u64::from(word.count_ones())).sum(),
+        };
+        loop {
+            let item = &mut self.items[self.active];
+            if item.resuming() {
+                item.resume(batch)?;
+            } else {
+                item.take_words(batch, words, passed)?;
+            }
+            if item.resuming() {
+                self.holding = true;
+                return Ok(());
+            }
+            if self.active + 1 >= self.items.len() {
+                self.holding = false;
+                self.active = 0;
+                self.selection = None;
+                return Ok(());
+            }
+            self.active += 1;
         }
     }
 }
@@ -306,6 +535,122 @@ fn filter(
     BatchFilter::from_predicates(&to_ir::predicates(predicates)?, catalog)?
         .ok_or_else(|| "the filter is not supported by the batch kernel".to_string())
         .map(Some)
+}
+
+fn fusion_enabled() -> bool {
+    match std::env::var("WCOL_SCAN_FUSION") {
+        Ok(value) => !matches!(value.as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
+}
+
+struct FusionSplit {
+    fused: wcol_scanner_v2::Fusion,
+    remaining: Vec<IrPredicate>,
+}
+
+/// The scanner accepts the predicates it can evaluate; the rest stay on [`BatchFilter`].
+/// Output requirements decide materialize; accepted predicates decide filter.
+///
+/// A predicate whose column is not among `planned` is not a missing scan: row ids are filled
+/// after decode and never appear in the Parquet footer. Those stay on [`BatchFilter`], which
+/// runs once the lent batch includes them.
+fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, String> {
+    let ir = to_ir::predicates(&program.filter)?;
+    let needed = needed_catalog_ids(&program.output);
+    let mut specs = Vec::with_capacity(ir.len());
+    let mut spec_from_ir = Vec::with_capacity(ir.len());
+    let mut remaining = Vec::new();
+    for (i, predicate) in ir.iter().enumerate() {
+        let mut spec = to_spec(predicate);
+        let catalog_id = spec.column();
+        if program.catalog.get(catalog_id as usize).is_none() {
+            return Err(format!("filter column {catalog_id} is not in the catalog"));
+        }
+        let Some(planned_idx) = planned.iter().position(|&id| id == catalog_id) else {
+            remaining.push(predicate.clone());
+            continue;
+        };
+        spec.set_column(planned_idx as u32);
+        specs.push(spec);
+        spec_from_ir.push(i);
+    }
+    let meta: Vec<wcol_scanner_v2::ColumnMeta> = planned
+        .iter()
+        .map(|&catalog_id| {
+            let col = &program.catalog[catalog_id as usize];
+            wcol_scanner_v2::ColumnMeta {
+                kind: match col.physical {
+                    6 | 7 => wcol_scanner_v2::ColumnKind::Text,
+                    _ => wcol_scanner_v2::ColumnKind::Number,
+                },
+                physical: col.physical,
+            }
+        })
+        .collect();
+    let plan = wcol_scanner_v2::plan_fusion(&specs, &meta);
+    let mut fused_slots = vec![false; planned.len()];
+    let mut residual_slots = vec![false; planned.len()];
+    for &i in &plan.residual {
+        remaining.push(ir[spec_from_ir[i]].clone());
+        residual_slots[specs[i].column() as usize] = true;
+    }
+    for spec in &plan.accepted {
+        fused_slots[spec.column() as usize] = true;
+    }
+    let mut roles = vec![wcol_scanner_v2::ColumnRole::Materialize; planned.len()];
+    for (i, &catalog_id) in planned.iter().enumerate() {
+        let materialize = needed.iter().any(|&id| id == catalog_id) || residual_slots[i];
+        roles[i] = wcol_scanner_v2::ColumnRole::from_usage(materialize, fused_slots[i]);
+    }
+    Ok(FusionSplit {
+        fused: wcol_scanner_v2::Fusion {
+            roles,
+            specs: plan.accepted,
+        },
+        remaining,
+    })
+}
+
+fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
+    match output {
+        ScanOutput::Rows(rows) => {
+            let mut ids = rows.columns.clone();
+            if let Some(top) = &rows.top_k {
+                for key in &top.keys {
+                    if let SortTarget::Column(column) = key.target {
+                        ids.push(column);
+                    }
+                }
+            }
+            match &rows.send {
+                RowSend::Parquet {
+                    partition_columns, ..
+                } => ids.extend_from_slice(partition_columns),
+                RowSend::Ranges { keys, .. } => {
+                    for key in keys {
+                        if let SortTarget::Column(column) = key.target {
+                            ids.push(column);
+                        }
+                    }
+                }
+                RowSend::Coordinator => {}
+            }
+            ids
+        }
+        ScanOutput::Combine(combines) => {
+            let mut ids = Vec::new();
+            for combine in combines {
+                ids.extend_from_slice(&combine.group_by);
+                for agg in &combine.aggregates {
+                    if let Some(column) = agg.column {
+                        ids.push(column);
+                    }
+                }
+            }
+            ids
+        }
+    }
 }
 
 impl RowOutput {

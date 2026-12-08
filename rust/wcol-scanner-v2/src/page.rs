@@ -11,6 +11,7 @@ use compact_parquet_thrift::parquet::{page_header, PageHeader};
 use compact_parquet_thrift::Error as Thrift;
 
 use crate::codec::{Codec, Decompressor};
+use crate::decode;
 use crate::delta::{DeltaBytes, DeltaInts, DeltaLengthBytes};
 use crate::encoding::{
     plain, plain_bools, plain_bytes, supported, Encoding, Ids, Physical, RleBools,
@@ -59,6 +60,18 @@ pub struct Data {
     pub encoding: Encoding,
     physical: Physical,
     levels: Levels,
+}
+
+#[cfg(test)]
+impl Data {
+    pub(crate) fn plain_required_int32(rows: u32) -> Self {
+        Self {
+            rows,
+            encoding: Encoding::Plain,
+            physical: Physical::Int32,
+            levels: Levels::None,
+        }
+    }
 }
 
 /// Where a data page's definition levels are.
@@ -379,6 +392,251 @@ impl DataPage {
         }
         Ok(rows)
     }
+
+    /// PLAIN INT32 rows as `(row, Option<value>)`. Levels are decoded first; the value kernel
+    /// is [`decode::plain`].
+    pub fn consume_plain_i32(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        mut emit: impl FnMut(usize, Option<i32>),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        let (at, end) = match &mut self.values {
+            Values::Plain { at, end } => (at, *end),
+            _ => panic!("PLAIN INT32 consume on a non-PLAIN page"),
+        };
+        if matches!(self.definitions, Definitions::Required) {
+            decode::plain::i32_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
+        } else {
+            decode::plain::i32_optional(page, at, end, &present[..rows], &mut emit)?;
+        }
+        self.rows -= rows as u32;
+        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
+            let decoded = present[..rows].iter().filter(|&&p| p != 0).count();
+            *nulls = nulls
+                .checked_sub((rows - decoded) as u32)
+                .ok_or(Malformed::NullCount)?;
+            if self.rows == 0 && *nulls != 0 {
+                return Err(Malformed::NullCount);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Required PLAIN INT32 rows in borrowed 32-value byte blocks (128 bytes), no `i32` scratch.
+    pub fn consume_plain_i32_words(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        mut emit: impl FnMut(usize, &[u8]),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        if !matches!(self.definitions, Definitions::Required) {
+            panic!("PLAIN INT32 words consume on an optional page");
+        }
+        let (at, end) = match &mut self.values {
+            Values::Plain { at, end } => (at, *end),
+            _ => panic!("PLAIN INT32 consume on a non-PLAIN page"),
+        };
+        let mut row = 0usize;
+        decode::plain::i32_plain_blocks(page, at, end, rows, |chunk| {
+            emit(row, chunk);
+            row += chunk.len() / 4;
+        })?;
+        self.rows -= rows as u32;
+        Ok(rows)
+    }
+
+    /// PLAIN INT64 rows as `(row, Option<value>)`.
+    pub fn consume_plain_i64(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        mut emit: impl FnMut(usize, Option<i64>),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        let (at, end) = match &mut self.values {
+            Values::Plain { at, end } => (at, *end),
+            _ => panic!("PLAIN INT64 consume on a non-PLAIN page"),
+        };
+        if matches!(self.definitions, Definitions::Required) {
+            decode::plain::i64_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
+        } else {
+            decode::plain::i64_optional(page, at, end, &present[..rows], &mut emit)?;
+        }
+        self.rows -= rows as u32;
+        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
+            let decoded = present[..rows].iter().filter(|&&p| p != 0).count();
+            *nulls = nulls
+                .checked_sub((rows - decoded) as u32)
+                .ok_or(Malformed::NullCount)?;
+            if self.rows == 0 && *nulls != 0 {
+                return Err(Malformed::NullCount);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Required PLAIN INT64 rows in blocks of at most 32, for word-level mask construction.
+    pub fn consume_plain_i64_words(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        mut emit: impl FnMut(usize, &[i64]),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        if !matches!(self.definitions, Definitions::Required) {
+            panic!("PLAIN INT64 words consume on an optional page");
+        }
+        let (at, end) = match &mut self.values {
+            Values::Plain { at, end } => (at, *end),
+            _ => panic!("PLAIN INT64 consume on a non-PLAIN page"),
+        };
+        let mut row = 0usize;
+        decode::plain::i64_blocks(page, at, end, rows, 32, |chunk| {
+            emit(row, chunk);
+            row += chunk.len();
+        })?;
+        self.rows -= rows as u32;
+        Ok(rows)
+    }
+
+    /// Dictionary ids: RLE runs, packed blocks, and (for optional columns) NULL rows.
+    pub fn consume_dict(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        scratch: &mut [u32],
+        mut emit: impl FnMut(DictEmit<'_>),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        let n_present = read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        let ids = match &mut self.values {
+            Values::Ids(ids) => ids,
+            _ => panic!("dictionary consume on a non-dictionary page"),
+        };
+        if matches!(self.definitions, Definitions::Required) {
+            let mut row = 0usize;
+            ids.consume(page, rows, scratch, |op| match op {
+                crate::levels::RunEmit::Repeat { value, count } => {
+                    emit(DictEmit::Run {
+                        row,
+                        id: value,
+                        count,
+                    });
+                    row += count as usize;
+                }
+                crate::levels::RunEmit::Packed(block) => {
+                    emit(DictEmit::Block { row, ids: block });
+                    row += block.len();
+                }
+            })?;
+        } else {
+            let mut dense = 0usize;
+            let mut row = 0usize;
+            while dense < n_present {
+                let take_n = (n_present - dense).min(scratch.len());
+                ids.decode(page, &mut scratch[..take_n])?;
+                let mut i = 0;
+                while i < take_n {
+                    while row < rows && present[row] == 0 {
+                        emit(DictEmit::Null { row });
+                        row += 1;
+                    }
+                    let start = row;
+                    let begin = i;
+                    while i < take_n && row < rows && present[row] != 0 {
+                        i += 1;
+                        row += 1;
+                    }
+                    emit(DictEmit::Block {
+                        row: start,
+                        ids: &scratch[begin..i],
+                    });
+                }
+                dense += take_n;
+            }
+            while row < rows {
+                emit(DictEmit::Null { row });
+                row += 1;
+            }
+        }
+        self.rows -= rows as u32;
+        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
+            *nulls = nulls
+                .checked_sub((rows - n_present) as u32)
+                .ok_or(Malformed::NullCount)?;
+            if self.rows == 0 && *nulls != 0 {
+                return Err(Malformed::NullCount);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether values are PLAIN BYTE_ARRAY that can be lent from this page.
+    /// FIXED_LEN_BYTE_ARRAY stays packed: its decoder is width-based, not length-prefixed.
+    pub fn lends_bytes(&self) -> bool {
+        self.physical == Physical::ByteArray && matches!(self.values, Values::Plain { .. })
+    }
+
+    /// PLAIN BYTE_ARRAY rows as `(row, Option<&[u8]>)` borrowed from the page.
+    pub fn consume_plain_bytes(
+        &mut self,
+        page: &[u8],
+        present: &mut [u8],
+        mut emit: impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<usize, Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        let n_present = read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        let (at, end) = match &mut self.values {
+            Values::Plain { at, end } => (at, *end),
+            _ => panic!("PLAIN bytes consume on a non-PLAIN page"),
+        };
+        if matches!(self.definitions, Definitions::Required) {
+            let mut row = 0usize;
+            decode::plain::byte_arrays(page, at, end, rows, |slice| {
+                emit(row, Some(slice));
+                row += 1;
+            })?;
+        } else {
+            let mut row = 0usize;
+            decode::plain::byte_arrays(page, at, end, n_present, |slice| {
+                while row < rows && present[row] == 0 {
+                    emit(row, None);
+                    row += 1;
+                }
+                emit(row, Some(slice));
+                row += 1;
+            })?;
+            while row < rows {
+                emit(row, None);
+                row += 1;
+            }
+        }
+        self.rows -= rows as u32;
+        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
+            *nulls = nulls
+                .checked_sub((rows - n_present) as u32)
+                .ok_or(Malformed::NullCount)?;
+            if self.rows == 0 && *nulls != 0 {
+                return Err(Malformed::NullCount);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+/// Dense dictionary-id events. Packed ids are borrowed from the consume scratch.
+#[derive(Clone, Copy, Debug)]
+pub enum DictEmit<'a> {
+    Run { row: usize, id: u32, count: u32 },
+    Block { row: usize, ids: &'a [u32] },
+    Null { row: usize },
 }
 
 /// Decode a dictionary page of `entries` PLAIN values of `physical` type into `out`, whole:
@@ -423,9 +681,12 @@ fn decode(
     use Physical as P;
     match (values, out) {
         (Values::Plain { at, end }, Out::Int64(o)) if physical == P::Int32 => {
-            plain(page, at, *end, &mut o[..n], |b| {
-                i64::from(i32::from_le_bytes(b))
-            })?
+            let dest = &mut o[..n];
+            let mut i = 0;
+            decode::plain::i32(page, at, *end, n, |v| {
+                dest[i] = i64::from(v);
+                i += 1;
+            })?;
         }
         (Values::Plain { at, end }, Out::Int64(o)) if physical == P::Int64 => {
             plain(page, at, *end, &mut o[..n], i64::from_le_bytes)?
@@ -747,6 +1008,52 @@ mod tests {
                 assert_eq!(values[row], want, "buffer of {cap}, row {row}");
             }
         }
+    }
+
+    #[test]
+    fn plain_byte_arrays_are_lent_from_the_page() {
+        let column = ColumnType {
+            physical: Physical::ByteArray,
+            optional: false,
+            codec: Codec::Uncompressed,
+        };
+        let mut page = Vec::new();
+        for s in [b"ab".as_slice(), b"", b"cdef"] {
+            page.extend((s.len() as u32).to_le_bytes());
+            page.extend(s);
+        }
+        let page_data = data(v1(3, 0), column);
+        let mut reader = DataPage::new(&page, page_data, None).unwrap();
+        assert!(reader.lends_bytes());
+        let mut present = [1u8; 3];
+        let page_start = page.as_ptr() as usize;
+        let page_end = page_start + page.len();
+        let mut got = Vec::new();
+        let rows = reader
+            .consume_plain_bytes(&page, &mut present, |row, slice| {
+                let inside = slice.is_some_and(|s| {
+                    let start = s.as_ptr() as usize;
+                    start >= page_start && start + s.len() <= page_end
+                });
+                got.push((row, slice.map(ToOwned::to_owned), inside));
+            })
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert_eq!(
+            got,
+            [
+                (0, Some(b"ab".to_vec()), true),
+                (1, Some(b"".to_vec()), true),
+                (2, Some(b"cdef".to_vec()), true),
+            ]
+        );
+        let fixed = ColumnType {
+            physical: Physical::FixedLenByteArray(2),
+            optional: false,
+            codec: Codec::Uncompressed,
+        };
+        let fixed_reader = DataPage::new(&[1, 2, 3, 4], data(v1(2, 0), fixed), None).unwrap();
+        assert!(!fixed_reader.lends_bytes());
     }
 
     #[test]

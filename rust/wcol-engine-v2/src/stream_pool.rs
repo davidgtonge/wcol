@@ -8,11 +8,58 @@ use crate::reducer_v2::ReducerV2;
 use crate::row_sink::RowSink;
 use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as Scan, ScanTask};
+use crate::scan_task::timings::Timings;
+use crate::scan_task::{CopyStats, KeyingStats};
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
 use wcol_engine::for_v2::program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
 use wcol_engine::for_v2::stream::Action;
 use wcol_reducer_v2::stream::{self, StreamState};
+use wcol_reducer_v2::{CombineStats, ReduceStats};
+
+/// One task's combiner and reducer traffic, summed by the native host across a graph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineStats {
+    pub combine: CombineStats,
+    /// Dictionary-native keying: keys built versus id-tuple cache hits.
+    pub keying: KeyingStats,
+    /// Exclusive scan-task clocks, summed across scans.
+    pub scan: Timings,
+    pub reduce: ReduceStats,
+    /// Reducer `NeedInput` polls that found no full slot.
+    pub reduce_wait_polls: u64,
+    /// Nanoseconds of those empty polls, included in the reducer's `step_time`.
+    pub reduce_wait_ns: u64,
+    /// Nanoseconds copying full input slots into the reducer.
+    pub reduce_input_ns: u64,
+    /// Nanoseconds copying reducer output into the slot.
+    pub reduce_output_ns: u64,
+    /// Logical copy-boundary bytes the scan observed.
+    pub copy: CopyStats,
+    /// Batches the scanner lent.
+    pub batches: u64,
+    /// Rows in those batches.
+    pub batch_rows: u64,
+    /// Peak live page-arena bytes across scans.
+    pub page_arena_peak: u64,
+}
+
+impl PipelineStats {
+    pub fn absorb(&mut self, other: Self) {
+        self.combine.absorb(other.combine);
+        self.keying.absorb(other.keying);
+        self.scan.absorb(other.scan);
+        self.reduce.absorb(other.reduce);
+        self.reduce_wait_polls += other.reduce_wait_polls;
+        self.reduce_wait_ns += other.reduce_wait_ns;
+        self.reduce_input_ns += other.reduce_input_ns;
+        self.reduce_output_ns += other.reduce_output_ns;
+        self.copy.absorb(other.copy);
+        self.batches += other.batches;
+        self.batch_rows += other.batch_rows;
+        self.page_arena_peak = self.page_arena_peak.max(other.page_arena_peak);
+    }
+}
 
 /// Streams one pool task may take in or send out: the most scans one reducer reads, and the
 /// most reducers one scan feeds. The host splits fixed buffer totals across the ports
@@ -273,6 +320,34 @@ impl StreamPoolSession {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_ref().map(WcolError::as_str)
+    }
+
+    /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
+    pub fn pipeline_stats(&self) -> PipelineStats {
+        match &self.driver {
+            Driver::ScanV2(scan) => {
+                let counters = scan.task.counters();
+                PipelineStats {
+                    combine: scan.task.combine_stats(),
+                    keying: scan.task.keying_stats(),
+                    scan: scan.task.timings(),
+                    copy: scan.task.copy_stats(),
+                    batches: counters.batches,
+                    batch_rows: counters.batch_rows,
+                    page_arena_peak: counters.page_arena_peak,
+                    ..PipelineStats::default()
+                }
+            }
+            Driver::ReducerV2(v2) => PipelineStats {
+                reduce: v2.reducer.stats(),
+                reduce_wait_polls: v2.wait_polls,
+                reduce_wait_ns: v2.wait_ns,
+                reduce_input_ns: v2.input_ns,
+                reduce_output_ns: v2.output_ns,
+                ..PipelineStats::default()
+            },
+            _ => PipelineStats::default(),
+        }
     }
 
     pub fn input_ptr(&mut self, port: u32) -> *mut u8 {
@@ -748,16 +823,51 @@ impl StreamPoolSession {
                 })
             };
             let result = match step(&mut v2.reducer, event) {
-                V2::NeedInput => Self::next_reducer_v2_input(inputs, &mut v2.reducer)
-                    .map(|event| event.map(|event| v2.next = event).is_some()),
-                V2::Output { op, bytes } => output(&bytes[v2.moved..]).map(|took| {
-                    took.inspect(|&n| {
-                        if let Some(event) = done(&mut v2.moved, n, bytes.len(), op) {
+                V2::NeedInput => {
+                    let started = std::time::Instant::now();
+                    Self::next_reducer_v2_input(inputs, &mut v2.reducer).map(|event| match event {
+                        Some(event) => {
+                            v2.input_ns +=
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             v2.next = event;
+                            true
+                        }
+                        None => {
+                            v2.wait_polls += 1;
+                            v2.wait_ns +=
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            false
                         }
                     })
-                    .is_some()
-                }),
+                }
+                V2::Output { op, bytes } => (|| {
+                    let started = std::time::Instant::now();
+                    if v2.emit.is_some() && v2.moved == 0 {
+                        let pad = v2.emit.as_ref().unwrap();
+                        v2.emitted = Some(
+                            crate::reducer_v2::frames::project_frames(&pad.from, &pad.to, bytes)
+                                .map_err(WcolError::msg)?,
+                        );
+                    }
+                    let bytes_len = v2
+                        .emitted
+                        .as_ref()
+                        .map(|emitted| emitted.len())
+                        .unwrap_or(bytes.len());
+                    let took = {
+                        let bytes = v2.emitted.as_deref().unwrap_or(bytes);
+                        output(&bytes[v2.moved..])?
+                    };
+                    v2.output_ns += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    Ok(took
+                        .inspect(|&n| {
+                            if let Some(event) = done(&mut v2.moved, n, bytes_len, op) {
+                                v2.next = event;
+                                v2.emitted = None;
+                            }
+                        })
+                        .is_some())
+                })(),
                 V2::Write { op, run, bytes } => {
                     v2.waiting = Some(op);
                     v2.spill.write(run, &bytes[v2.moved..]).map(|n| {

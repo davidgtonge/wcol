@@ -127,6 +127,7 @@ pub(super) fn hash_exchange_for(
     estimated_groups: u64,
     source_rows: u64,
     metadata: &ParquetMetadataCatalog,
+    host: crate::plan::host::Host,
 ) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = &shape.aggregate else {
@@ -141,6 +142,15 @@ pub(super) fn hash_exchange_for(
     if keys.is_empty() || leaf_physical.is_empty() {
         return Ok(None);
     }
+    let families = match host {
+        crate::plan::host::Host::V2 => {
+            wcol_engine_v2::scan_task::program::scan_computations(&agg.group_by, &agg.aggregates)
+                .len()
+                .max(1) as u32
+        }
+        crate::plan::host::Host::Engine => 1,
+    };
+    let port_cap = (wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32 / families).max(1);
     // COUNT(DISTINCT) beside SUM/COUNT/AVG is summable once each (group, value) is on one
     // reducer. The estimate then includes the distinct column, so a value with no footer
     // bound cannot stay on the gather plan. Every aggregate partitions: an approximate
@@ -163,19 +173,25 @@ pub(super) fn hash_exchange_for(
                     "hash reducer override must be a power of two",
                 ));
             }
-            if fixed as usize > wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS {
+            if fixed as usize > wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS
+                || fixed > port_cap
+            {
                 return Err(PlanError::Unsupported(
                     "hash reducer count exceeds the per-node output stream limit",
                 ));
             }
             fixed
         }
-        None => auto_reducer_count(
-            estimated_groups,
-            source_rows,
-            group_state_bytes(&agg.aggregates),
-            hash,
-        )?,
+        None => {
+            let mut hash = hash.clone();
+            hash.max_reducers = hash.max_reducers.min(port_cap);
+            auto_reducer_count(
+                estimated_groups,
+                source_rows,
+                group_state_bytes(&agg.aggregates),
+                &hash,
+            )?
+        }
     };
     if reducers <= 1 {
         return Ok(None);

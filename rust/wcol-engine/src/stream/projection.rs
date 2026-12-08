@@ -330,6 +330,7 @@ pub fn projection_columns_for_range<'a>(
             WcolColumn::Utf8 {
                 column,
                 offsets,
+                lengths: None,
                 bytes,
                 nulls,
             } => out.push(ProjectionColumn::Utf8 {
@@ -338,6 +339,11 @@ pub fn projection_columns_for_range<'a>(
                 bytes,
                 nulls: &nulls[row_start..row_end],
             }),
+            WcolColumn::Utf8 { lengths: Some(_), .. } => {
+                return Err(WcolError::from(
+                    "a lent utf8 column is copied before it is projected",
+                ));
+            }
         }
     }
     Ok(out)

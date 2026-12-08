@@ -6,7 +6,7 @@ use crate::ir::Scalar;
 use crate::ops::query::float_key::float_key;
 use crate::ops::sort::cmp_sort_presence;
 use crate::program::types::{SortKey, SortTarget};
-use crate::stream::{DictEntries, OwnedWcolBatch, WcolColumn};
+use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
 
 /// Range shuffle parameters: composite sort keys and interior split points.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,10 +152,12 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
     Ok(Some(match col {
         WcolColumn::I64 { values, .. } => Scalar::Int(values[row]),
         WcolColumn::F64 { values, .. } => Scalar::Number(values[row]),
-        WcolColumn::Utf8 { offsets, bytes, .. } => Scalar::Text(
-            String::from_utf8_lossy(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
-                .into_owned(),
-        ),
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            ..
+        } => Scalar::Text(String::from_utf8_lossy(utf8_span(offsets, *lengths, bytes, row)).into_owned()),
         WcolColumn::DictId {
             ids, dictionary, ..
         } => {

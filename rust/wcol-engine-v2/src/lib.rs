@@ -13,5 +13,7 @@ pub mod reducer_v2;
 mod row_sink;
 pub mod scan_task;
 pub mod stream_pool;
+
+pub use wcol_reducer_v2::{CombineStats, ReduceStats};
 #[cfg(test)]
 mod testutil;

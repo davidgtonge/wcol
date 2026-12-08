@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress};
 use crate::ops::ProjectOp;
-use crate::stream::{OwnedWcolBatch, SelectionMask, WcolColumn};
+use crate::stream::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use super::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -380,6 +380,7 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
         }),
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
@@ -387,13 +388,7 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
             if !present(nulls) {
                 return Ok(PartitionValue::Null);
             }
-            let start = *offsets.get(row).ok_or("partition row missing")? as usize;
-            let end = *offsets.get(row + 1).ok_or("partition row missing")? as usize;
-            Ok(PartitionValue::Bytes(
-                bytes
-                    .get(start..end)
-                    .ok_or("partition value out of range")?,
-            ))
+            Ok(PartitionValue::Bytes(utf8_span(offsets, lengths, bytes, row)))
         }
         WcolColumn::DictId {
             ids,

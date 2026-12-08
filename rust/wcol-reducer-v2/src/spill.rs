@@ -75,6 +75,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
         start_pass(r, then);
         return Ok(());
     }
+    r.charge(crate::Charge::Finalize);
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
     r.phase = Phase::Spilling {
         run: new_run(r),
@@ -166,10 +167,12 @@ pub(crate) fn output_table(r: &mut Reducer) {
     let n = r.table.len();
     let sink = match r.config.schema.keys() {
         Keys::Pairs { .. } => {
+            r.charge(crate::Charge::Finalize);
             sort_groups(&r.table, &mut r.ws.order[..n]);
             output_sink(r)
         }
         Keys::Groups(_) => {
+            r.charge(crate::Charge::Finalize);
             let ws = &mut r.ws;
             if let Some(rank) = r.dims.rank {
                 rank::cut_table(

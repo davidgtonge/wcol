@@ -14,7 +14,14 @@ wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 
 [dev-dependencies]
 wcol-engine = { path = "../wcol-engine", default-features = false, features = ["test-fixtures"] }
+criterion = { version = "0.5", default-features = false, features = ["html_reports", "cargo_bench_support"] }
+
+[[bench]]
+name = "keyless_fold"
+harness = false
 
 [features]
 default = ["wcol-engine/default"]
 native = ["wcol-engine/native"]
+# Portable SIMD in scanner v2 / wcol-predicate. Requires nightly-2026-05-01.
+simd = ["wcol-scanner-v2/simd", "wcol-engine/simd"]

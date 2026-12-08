@@ -127,14 +127,51 @@ pub enum WcolColumn<'a> {
         nulls: &'a [u8],
         dictionary: &'a DictionaryValues,
     },
-    /// PLAIN BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY rows in one contiguous arena.
+    /// PLAIN BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY rows.
     Utf8 {
         column: u32,
-        /// Row `r` is `bytes[offsets[r]..offsets[r+1]]` (valid when `nulls[r] != 0`).
+        /// Packed: row `r` is `bytes[offsets[r]..offsets[r+1]]`.
+        /// Lent: `offsets[r]` is the start in `bytes` and `lengths` holds the size.
         offsets: &'a [u32],
+        /// `None` means packed offsets (`len == rows + 1`). `Some` means page-lent starts.
+        lengths: Option<&'a [u32]>,
         bytes: &'a [u8],
         nulls: &'a [u8],
     },
+}
+
+/// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.
+#[inline]
+pub fn utf8_span<'a>(
+    offsets: &'a [u32],
+    lengths: Option<&'a [u32]>,
+    bytes: &'a [u8],
+    row: usize,
+) -> &'a [u8] {
+    match lengths {
+        None => &bytes[offsets[row] as usize..offsets[row + 1] as usize],
+        Some(len) => {
+            let start = offsets[row] as usize;
+            &bytes[start..start + len[row] as usize]
+        }
+    }
+}
+
+/// Copy `rows` of a Utf8 column into packed offsets and bytes. Keepers retain this.
+pub fn pack_utf8(
+    offsets: &[u32],
+    lengths: Option<&[u32]>,
+    bytes: &[u8],
+    rows: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    let mut packed_off = Vec::with_capacity(rows + 1);
+    let mut packed = Vec::new();
+    packed_off.push(0);
+    for row in 0..rows {
+        packed.extend_from_slice(utf8_span(offsets, lengths, bytes, row));
+        packed_off.push(packed.len() as u32);
+    }
+    (packed_off, packed)
 }
 
 impl WcolColumn<'_> {

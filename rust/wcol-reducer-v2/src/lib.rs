@@ -28,9 +28,11 @@
 pub mod agg;
 mod bytes;
 pub mod combine;
+mod encode;
 mod fold;
 pub mod frame;
 mod heap;
+pub mod int_fold;
 mod key;
 mod rank;
 mod run;
@@ -41,8 +43,10 @@ pub mod stream;
 pub mod table;
 #[cfg(test)]
 mod testutil;
+pub mod upsert_bench;
 
 use agg::AggError;
+pub use combine::CombineStats;
 use frame::DecodeError;
 pub use key::Layout;
 use schema::{Keys, Schema};
@@ -61,9 +65,11 @@ pub struct Config {
     /// Resident groups at most; a spill starts when a new group does not fit them.
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
-    /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
-    /// config's size, before the table spills.
+    /// `groups`. Its arenas open at the same share. A full part grows by [`growth_factor`], up
+    /// to the config's size, before the table spills.
     pub start_groups: usize,
+    /// How many times a full part grows: 2 doubles. Values below 2 are treated as 2.
+    pub growth_factor: u8,
     /// Bytes of resident keys at most, at least [`Schema::max_key_bytes`]; a spill also
     /// starts when a new group's key does not fit them.
     pub key_bytes: usize,
@@ -238,6 +244,129 @@ pub enum Invalid {
     FrameBytes,
 }
 
+/// Exclusive time inside [`step`]: each nanosecond of a step is charged to one bucket.
+/// Hashing and table probes are inside `upsert_ns`; [`new_groups`] vs [`old_groups`] splits
+/// insertion (copy of the incoming partial when there are no sketches) from merge.
+/// `step_ns` is the whole `step` body; [`accounted_ns`] is the buckets without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReduceStats {
+    pub frames: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub frame_bytes_min: u64,
+    pub frame_bytes_max: u64,
+    pub new_groups: u64,
+    pub old_groups: u64,
+    /// Host events: commit, end, completions.
+    pub apply_ns: u64,
+    pub inspect_ns: u64,
+    pub open_ns: u64,
+    pub decode_ns: u64,
+    pub upsert_ns: u64,
+    pub grow_ns: u64,
+    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data, no zeroing of unused
+    /// key/row capacity), EMPTY-init of new index slots, reinsert from stored hashes.
+    pub grow_reserve_ns: u64,
+    pub grow_slots_ns: u64,
+    pub grow_reindex_ns: u64,
+    pub release_ns: u64,
+    pub output_ns: u64,
+    pub finalize_ns: u64,
+    /// Drive/receive dispatch not in a named region.
+    pub other_ns: u64,
+    /// Whole [`step`] bodies. Host copies around `step` are outside this.
+    pub step_ns: u64,
+    /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
+    pub clocks: u64,
+}
+
+impl ReduceStats {
+    fn note_frame(&mut self, len: usize, rows: usize) {
+        self.frames += 1;
+        self.rows += rows as u64;
+        self.bytes += len as u64;
+        let len = len as u64;
+        if self.frames == 1 {
+            self.frame_bytes_min = len;
+        } else {
+            self.frame_bytes_min = self.frame_bytes_min.min(len);
+        }
+        self.frame_bytes_max = self.frame_bytes_max.max(len);
+    }
+
+    /// Exclusive buckets inside [`step`], not including `step_ns` itself.
+    pub fn accounted_ns(&self) -> u64 {
+        self.apply_ns
+            + self.inspect_ns
+            + self.open_ns
+            + self.decode_ns
+            + self.upsert_ns
+            + self.grow_ns
+            + self.release_ns
+            + self.output_ns
+            + self.finalize_ns
+            + self.other_ns
+    }
+
+    pub fn absorb(&mut self, other: Self) {
+        let frames = self.frames;
+        self.frames += other.frames;
+        self.rows += other.rows;
+        self.bytes += other.bytes;
+        self.new_groups += other.new_groups;
+        self.old_groups += other.old_groups;
+        self.apply_ns += other.apply_ns;
+        self.inspect_ns += other.inspect_ns;
+        self.open_ns += other.open_ns;
+        self.decode_ns += other.decode_ns;
+        self.upsert_ns += other.upsert_ns;
+        self.grow_ns += other.grow_ns;
+        self.grow_reserve_ns += other.grow_reserve_ns;
+        self.grow_slots_ns += other.grow_slots_ns;
+        self.grow_reindex_ns += other.grow_reindex_ns;
+        self.release_ns += other.release_ns;
+        self.output_ns += other.output_ns;
+        self.finalize_ns += other.finalize_ns;
+        self.other_ns += other.other_ns;
+        self.step_ns += other.step_ns;
+        self.clocks += other.clocks;
+        self.frame_bytes_min = match (frames, other.frames) {
+            (0, _) => other.frame_bytes_min,
+            (_, 0) => self.frame_bytes_min,
+            _ => self.frame_bytes_min.min(other.frame_bytes_min),
+        };
+        self.frame_bytes_max = self.frame_bytes_max.max(other.frame_bytes_max);
+    }
+}
+
+/// Which exclusive bucket [`Reducer`] is charging. Host time between `step` calls is not a
+/// bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Charge {
+    Apply,
+    Inspect,
+    Open,
+    Decode,
+    Upsert,
+    Grow,
+    Release,
+    Output,
+    Finalize,
+    Other,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Tick = std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type Tick = ();
+
+pub(crate) fn tick() -> Tick {
+    #[cfg(not(target_arch = "wasm32"))]
+    return std::time::Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    ()
+}
+
 pub struct Reducer {
     config: Config,
     dims: Dims,
@@ -256,6 +385,10 @@ pub struct Reducer {
     pending: Option<(Op, Io)>,
     next_op: u64,
     ws: Workspace,
+    stats: ReduceStats,
+    clock: Tick,
+    step_at: Tick,
+    bucket: Charge,
 }
 
 /// A pass: groups from `source`, in key order, into `sink`.
@@ -556,8 +689,75 @@ impl Reducer {
             pending: None,
             next_op: 0,
             ws,
+            stats: ReduceStats::default(),
+            clock: tick(),
+            step_at: tick(),
+            bucket: Charge::Apply,
             config,
         })
+    }
+
+    pub fn stats(&self) -> ReduceStats {
+        self.stats
+    }
+
+    fn begin_step(&mut self) {
+        let now = tick();
+        self.step_at = now;
+        self.clock = now;
+        self.bucket = Charge::Apply;
+    }
+
+    pub(crate) fn charge(&mut self, next: Charge) {
+        if self.bucket == next {
+            return;
+        }
+        self.flush_charge();
+        self.bucket = next;
+    }
+
+    fn flush_charge(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            let ns = u64::try_from(now.saturating_duration_since(self.clock).as_nanos())
+                .unwrap_or(u64::MAX);
+            *self.stats.bucket_mut(self.bucket) += ns;
+            self.stats.clocks += 1;
+            self.clock = now;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {}
+    }
+
+    fn end_step(&mut self) {
+        self.flush_charge();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stats.step_ns += u64::try_from(
+                self.clock
+                    .saturating_duration_since(self.step_at)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX);
+        }
+    }
+}
+
+impl ReduceStats {
+    fn bucket_mut(&mut self, charge: Charge) -> &mut u64 {
+        match charge {
+            Charge::Apply => &mut self.apply_ns,
+            Charge::Inspect => &mut self.inspect_ns,
+            Charge::Open => &mut self.open_ns,
+            Charge::Decode => &mut self.decode_ns,
+            Charge::Upsert => &mut self.upsert_ns,
+            Charge::Grow => &mut self.grow_ns,
+            Charge::Release => &mut self.release_ns,
+            Charge::Output => &mut self.output_ns,
+            Charge::Finalize => &mut self.finalize_ns,
+            Charge::Other => &mut self.other_ns,
+        }
     }
 }
 
@@ -591,14 +791,14 @@ fn most(config: &Config, part: Part) -> usize {
     }
 }
 
-/// The size a part of `have` grows to on its way to `most`: the smallest of `most`, its half,
-/// its quarter and so on, each rounded up, past `have`. About double, and the size it grows
-/// from is at most half of `most`, rounded up, so the old buffer a growth holds beside its new
-/// one is bounded ([`growth_bytes`]).
-fn next_size(have: usize, most: usize) -> usize {
+/// The size a part of `have` grows to on its way to `most`: the smallest of `most`, `most/factor`,
+/// and so on, each rounded up, past `have`. The size it grows from is at most half of `most`,
+/// rounded up, so the old buffer a growth holds beside its new one is bounded ([`growth_bytes`]).
+fn next_size(have: usize, most: usize, factor: usize) -> usize {
+    let factor = factor.max(2);
     let mut to = most;
-    while to.div_ceil(2) > have {
-        to = to.div_ceil(2);
+    while to.div_ceil(factor) > have {
+        to = to.div_ceil(factor);
     }
     to
 }
@@ -606,18 +806,22 @@ fn next_size(have: usize, most: usize) -> usize {
 /// Grow the table's `part` to its [`next_size`], with `ws.order`, which holds an id per group.
 /// False when it is at the config's size already, and only a spill makes room.
 fn grow(r: &mut Reducer, part: Part) -> Result<bool, Error> {
+    r.charge(Charge::Grow);
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     if have >= most {
         return Ok(false);
     }
-    let to = next_size(have, most);
+    let to = next_size(have, most, r.config.growth_factor as usize);
     let oom = |_| Error::OutOfMemory;
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {
         lengthen(&mut r.ws.order, to, 0).map_err(oom)?;
     }
-    table::grow(&mut r.table, part, to).map_err(oom)?;
+    let ns = table::grow(&mut r.table, part, to).map_err(oom)?;
+    r.stats.grow_reserve_ns += ns.reserve;
+    r.stats.grow_slots_ns += ns.slots;
+    r.stats.grow_reindex_ns += ns.reindex;
     Ok(true)
 }
 
@@ -787,12 +991,14 @@ pub fn input_spare(r: &mut Reducer, stream: usize) -> &mut [u8] {
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.
 pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
+    r.begin_step();
     if !matches!(r.phase, Phase::Finished | Phase::Failed(_)) {
         if let Err(error) = apply(r, event).and_then(|()| drive(r)) {
             r.phase = Phase::Failed(error);
             r.pending = None;
         }
     }
+    r.end_step();
     action(r)
 }
 
@@ -891,11 +1097,26 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                     return Ok(());
                 }
             }
-            Phase::Spilling { run, written, then } => spill::spill(r, run, written, then)?,
-            Phase::Merging(m) => spill::merge(r, m)?,
-            Phase::Sealing { run, .. } => issue(r, Io::Seal { run: run.id }),
-            Phase::Discarding { left, then } => spill::discard(r, left, then)?,
-            Phase::Closing => close(r),
+            Phase::Spilling { run, written, then } => {
+                r.charge(Charge::Other);
+                spill::spill(r, run, written, then)?;
+            }
+            Phase::Merging(m) => {
+                r.charge(Charge::Finalize);
+                spill::merge(r, m)?;
+            }
+            Phase::Sealing { run, .. } => {
+                r.charge(Charge::Other);
+                issue(r, Io::Seal { run: run.id });
+            }
+            Phase::Discarding { left, then } => {
+                r.charge(Charge::Other);
+                spill::discard(r, left, then)?;
+            }
+            Phase::Closing => {
+                r.charge(Charge::Output);
+                close(r);
+            }
             Phase::Finished | Phase::Failed(_) => return Ok(()),
         }
     }
@@ -950,6 +1171,7 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
         apply_frame(r, f)?;
         return Ok(true);
     }
+    r.charge(Charge::Inspect);
     let mut waiting = false;
     let mut ready = None;
     let n = r.streams.len();
@@ -980,12 +1202,19 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
 fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let (_, end) = f.decoded;
     match (f.next == end, end == f.header.rows) {
-        (true, true) => release_frame(r, f),
+        (true, true) => {
+            r.charge(Charge::Release);
+            release_frame(r, f)
+        }
         (true, false) => {
+            r.charge(Charge::Decode);
             decode_slice(r, f);
             Ok(())
         }
-        (false, _) => apply_slice(r, f),
+        (false, _) => {
+            r.charge(Charge::Upsert);
+            apply_slice(r, f)
+        }
     }
 }
 
@@ -1032,6 +1261,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         rows: &r.ws.rows[from * rw..to * rw],
         sketches: f.header.sketches(payload),
     };
+    let before = r.table.len();
     let (applied, full) = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
         Ok(Consumed::All) => (to - from, None),
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
@@ -1042,14 +1272,20 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         Ok(Consumed::Full(n, part)) => (n, Some(part)),
         Err(error) => return Err(Error::Aggregate(error)),
     };
+    let new = r.table.len().saturating_sub(before);
+    r.stats.new_groups += new as u64;
+    r.stats.old_groups += applied.saturating_sub(new) as u64;
     r.frame = Some(PendingFrame {
         next: f.next + applied,
         ..f
     });
     match full {
         // An empty table takes any row, so a spill lets the frame advance.
-        Some(part) if !grow(r, part)? => spill::start_spill(r, Then::Receive),
-        _ => Ok(()),
+        Some(part) => match grow(r, part)? {
+            false => spill::start_spill(r, Then::Receive),
+            true => Ok(()),
+        },
+        None => Ok(()),
     }
 }
 
@@ -1057,9 +1293,11 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
     match frame.kind {
         FrameKind::End => stream::consume(&mut r.streams[stream], frame),
         FrameKind::Partial => {
+            r.charge(Charge::Open);
             let payload = stream::payload(&r.streams[stream], frame);
             let header = frame::open(payload, &r.config.schema)
                 .map_err(|error| Error::Decode { stream, error })?;
+            r.stats.note_frame(payload.len(), header.rows);
             r.frame = Some(PendingFrame {
                 stream,
                 frame,
@@ -1075,6 +1313,7 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
 
 /// Every stream has ended: output the resident groups, or spill them and merge every run.
 fn finish(r: &mut Reducer) -> Result<(), Error> {
+    r.charge(Charge::Other);
     let schema = &r.config.schema;
     if !schema.grouped() && r.table.is_empty() {
         // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
@@ -1117,6 +1356,7 @@ fn close(r: &mut Reducer) {
 /// output partial, labelled as every output is, and return its length. The first frame sent
 /// carries every input's passed rows; later frames carry none.
 fn encode_output(r: &mut Reducer, n: usize) -> usize {
+    r.charge(Charge::Output);
     let passed = if r.frame_sent { 0 } else { r.passed_rows };
     let rw = r.dims.row_words;
     let ws = &mut r.ws;
@@ -1210,6 +1450,7 @@ mod tests {
                             stream_bytes: MAX_FRAME,
                             groups,
                             start_groups: start.clamp(1, groups),
+                            growth_factor: 2,
                             key_bytes: key * arena,
                             sketch_bytes: sketch * arena,
                             io_bytes: Config::min_io_bytes(&schema),
@@ -1237,7 +1478,7 @@ mod tests {
                                     full + old <= bytes,
                                     "{part:?} from {have} of {most}, opened at {open}"
                                 );
-                                have = next_size(have, most);
+                                have = next_size(have, most, 2);
                                 walked += 1;
                             }
                             assert_eq!(have, most);

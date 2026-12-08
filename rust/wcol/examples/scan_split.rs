@@ -18,6 +18,8 @@ use wcol_engine_v2::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
 use wcol_engine_v2::scan_task::timings::Timings;
+use wcol_engine_v2::scan_task::Counters;
+use wcol_engine_v2::CombineStats;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,7 +34,9 @@ fn main() {
         "/../../scripts/clickbench-queries.tsv"
     );
     let tsv = std::fs::read_to_string(root).unwrap();
-    println!("query   total  source  filter   build   merge   write  (ms, fastest of {runs})");
+    println!(
+        "query   total  source  decomp  decode  filter     key  lookup  update   flush   write  resume   frames    bytes  rows/fr  ins     upd  (ms, fastest of {runs})"
+    );
     for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
         if !labels.is_empty() && !labels.iter().any(|l| l == label) {
             continue;
@@ -84,45 +88,64 @@ fn main() {
         }
         let best = (0..runs)
             .map(|_| {
-                scans
-                    .iter()
-                    .fold((0, Timings::default()), |(total, sum), task| {
+                scans.iter().fold(
+                    (
+                        0,
+                        Timings::default(),
+                        Counters::default(),
+                        CombineStats::default(),
+                    ),
+                    |(total, sum, counters, stats), task| {
                         let units = task.work.as_ref().map_or(&[][..], |w| &w.own_units);
-                        let (ns, t) = run(&file, &task.program, units);
-                        (total + ns, add(sum, t))
-                    })
+                        let (ns, t, c, s) = run(&file, &task.program, units);
+                        let mut stats = stats;
+                        stats.absorb(s);
+                        (total + ns, add(sum, t), counters + c, stats)
+                    },
+                )
             })
-            .min_by_key(|(total, _)| *total)
+            .min_by_key(|(total, _, _, _)| *total)
             .unwrap();
         let ms = |ns: u64| ns as f64 / 1e6;
-        let (total, t) = best;
+        let (total, t, _c, s) = best;
+        let rows_per = if s.frames == 0 {
+            0.0
+        } else {
+            s.frame_rows as f64 / s.frames as f64
+        };
         println!(
-            "{label:<5} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1}",
+            "{label:<5} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8} {:>8} {:>7.1} {:>7} {:>7}",
             ms(total),
             ms(t.source),
+            ms(t.decompress),
+            ms(t.decode),
             ms(t.filter),
-            ms(t.build),
-            ms(t.merge),
-            ms(t.write)
+            ms(t.key),
+            ms(t.lookup),
+            ms(t.update),
+            ms(t.flush),
+            ms(t.write),
+            ms(t.resume),
+            s.frames,
+            s.bytes_emitted,
+            rows_per,
+            s.inserted,
+            s.updated,
         );
     }
 }
 
 fn add(a: Timings, b: Timings) -> Timings {
-    Timings {
-        source: a.source + b.source,
-        filter: a.filter + b.filter,
-        build: a.build + b.build,
-        merge: a.merge + b.merge,
-        write: a.write + b.write,
-    }
+    let mut sum = a;
+    sum.absorb(b);
+    sum
 }
 
-/// Run one scan task to its end: its whole time, and its split.
-fn run(file: &[u8], program: &[u8], units: &[u32]) -> (u64, Timings) {
+/// Run one scan task to its end: its whole time, its split, and kernel coverage.
+fn run(file: &[u8], program: &[u8], units: &[u32]) -> (u64, Timings, Counters, CombineStats) {
     let scan = decode_scan_program(&mut PlanCursor::new(&program[6..])).unwrap();
     let ports = match &scan.output {
-        ScanOutput::Combine(combine) => combine.partitions as usize,
+        ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
         ScanOutput::Rows(_) => 1,
     };
     let slot_bytes = port_bytes(OUTPUT_SLOTS, ports);
@@ -154,7 +177,7 @@ fn run(file: &[u8], program: &[u8], units: &[u32]) -> (u64, Timings) {
         }
     }
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
-    (ns, task.timings())
+    (ns, task.timings(), task.counters(), task.combine_stats())
 }
 
 fn footer(file: &[u8]) -> JobFooter {

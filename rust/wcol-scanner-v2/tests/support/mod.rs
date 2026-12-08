@@ -336,6 +336,9 @@ pub struct Chunk {
     pub encodings: Vec<(i32, i32)>,
     /// Bytes of byte-array values on pages of values rather than dictionary ids.
     pub value_bytes: usize,
+    /// Of those, the bytes on pages the scanner cannot lend values from, so always packs:
+    /// every encoding but PLAIN BYTE_ARRAY.
+    pub packed_value_bytes: usize,
 }
 
 pub const DATA_PAGE: i32 = 0;
@@ -376,6 +379,7 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
         pages: [0; 7],
         encodings: Vec::new(),
         value_bytes: 0,
+        packed_value_bytes: 0,
     };
     let add = |out: &mut Chunk, header: Vec<u8>, body: Vec<u8>, size: usize, room: usize| {
         out.uncompressed += header.len() + size;
@@ -408,13 +412,17 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
         let ids = use_dictionary && (at < fallback || rng.one_in(8));
         at += n;
         let present: Vec<&Value> = page_rows.iter().flatten().collect();
-        if !ids {
-            let lengths = present.iter().map(|v| match v {
-                Value::Bytes(b) => b.len(),
-                _ => 0,
-            });
-            out.value_bytes += lengths.sum::<usize>();
-        }
+        let value_bytes = match ids {
+            true => 0,
+            false => present
+                .iter()
+                .map(|v| match v {
+                    Value::Bytes(b) => b.len(),
+                    _ => 0,
+                })
+                .sum::<usize>(),
+        };
+        out.value_bytes += value_bytes;
         let encoding = match ids {
             true => [2, 8][rng.below(2) as usize],
             false => {
@@ -427,6 +435,9 @@ pub fn chunk(rng: &mut Rng, column: ColumnType, rows: &[Option<Value>]) -> Chunk
                 choices[rng.below(choices.len() as u64) as usize]
             }
         };
+        if encoding != PLAIN || physical != Physical::ByteArray {
+            out.packed_value_bytes += value_bytes;
+        }
         let values = match encoding {
             2 | 8 => {
                 let ids: Vec<u32> = present

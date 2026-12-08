@@ -56,6 +56,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         rank: None,
         group_budget: 0,
         spill: Some((16 << 20, 0)),
+        emit_aggregates: None,
     }
 }
 

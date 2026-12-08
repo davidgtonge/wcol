@@ -21,6 +21,7 @@
 //! resolved in place, and ids pages in a batch of values are resolved as they are read.
 
 use std::collections::TryReserveError;
+use std::sync::OnceLock;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
@@ -98,6 +99,9 @@ pub struct Dictionaries {
     bytes: Vec<u8>,
     ends: Vec<u32>,
     used: usize,
+    /// One byte per dictionary entry, filled once when a fused dictionary is loaded.
+    accept: Vec<u8>,
+    accept_used: usize,
 }
 
 /// Where a chunk's dictionary is in [`Dictionaries`]: from `bytes[at..]`, and its ends, for
@@ -106,6 +110,7 @@ pub struct Dictionaries {
 struct Dictionary {
     entries: u32,
     at: usize,
+    accept_at: usize,
 }
 
 impl Dictionaries {
@@ -115,18 +120,23 @@ impl Dictionaries {
             bytes: filled(bytes, 0)?,
             ends: filled(bytes / 4, 0)?,
             used: 0,
+            accept: filled(bytes, 0)?,
+            accept_used: 0,
         })
     }
 
     /// What [`Self::new`] allocates.
     pub fn bytes_for(bytes: usize) -> usize {
-        bytes.saturating_add(bytes / 4 * size_of::<u32>())
+        bytes
+            .saturating_add(bytes / 4 * size_of::<u32>())
+            .saturating_add(bytes)
     }
 
     /// Empty them, at the end of a row group. Its columns' dictionaries go with them, so its
     /// columns must not be filled again.
     pub fn clear(&mut self) {
         self.used = 0;
+        self.accept_used = 0;
     }
 
     /// Decode a dictionary page of `entries` values into the free room.
@@ -164,8 +174,25 @@ impl Dictionaries {
                 page::dictionary(page, physical, entries, out)?;
             }
         }
+        let accept_at = self.accept_used;
+        if accept_at.saturating_add(n) > self.accept.len() {
+            return Err(Problem::DictionaryTooLarge {
+                needs: accept_at + n,
+                free: self.accept.len().saturating_sub(accept_at),
+            });
+        }
+        self.accept_used = accept_at + n;
         self.used += needs;
-        Ok(Dictionary { entries, at })
+        Ok(Dictionary {
+            entries,
+            at,
+            accept_at,
+        })
+    }
+
+    /// Acceptance bytes for `dictionary`, one per entry.
+    fn accept(&self, dictionary: Dictionary) -> &[u8] {
+        &self.accept[dictionary.accept_at..][..dictionary.entries as usize]
     }
 
     /// A dictionary's entries, for a column of `physical` type.
@@ -217,6 +244,12 @@ pub struct Context<'a> {
     /// The string region of the column being filled: where its byte-array values go, from the
     /// front. Loading does not use it.
     pub strings: &'a mut [u8],
+    /// Batch selection, when a fused filter is running.
+    pub selection: Option<&'a mut crate::selection::Selection>,
+    /// Kernel coverage; `None` while only loading a page.
+    pub counters: Option<&'a mut crate::Counters>,
+    /// Page load versus value decode; `None` in tests that only check bytes.
+    pub source_ns: Option<&'a mut crate::SourceNs>,
 }
 
 /// One column's rows in the batch being built, from the front: its values or its dictionary
@@ -253,11 +286,14 @@ enum Values {
     /// FLOAT and DOUBLE.
     Double(Vec<f64>),
     Bytes {
-        /// Row `r`'s value is at `offsets[r]..offsets[r + 1]` in the column's string region:
-        /// one more than the rows, the first always 0.
+        /// Packed: row `r` is `strings[offsets[r]..offsets[r + 1]]`.
+        /// Lent: `offsets[r]` is the start in the pinned page and `lengths[r]` is the size.
         offsets: Vec<u32>,
-        /// Bytes of the region in use.
+        /// Bytes of the packed region in use. Unused when `lent`.
         used: usize,
+        lengths: Vec<u32>,
+        /// Values are slices of the current page, not the packed string buffer.
+        lent: bool,
     },
 }
 
@@ -274,6 +310,8 @@ impl Output {
             Physical::ByteArray | Physical::FixedLenByteArray(_) => Values::Bytes {
                 offsets: filled(rows.saturating_add(1), 0)?,
                 used: 0,
+                lengths: filled(rows, 0)?,
+                lent: false,
             },
         };
         Ok(Self {
@@ -295,9 +333,10 @@ impl Output {
             | Physical::Float
             | Physical::Double => rows.saturating_mul(8),
             // An offset a row, and the leading 0.
-            Physical::ByteArray | Physical::FixedLenByteArray(_) => {
-                rows.saturating_add(1).saturating_mul(size_of::<u32>())
-            }
+            Physical::ByteArray | Physical::FixedLenByteArray(_) => rows
+                .saturating_add(1)
+                .saturating_add(rows)
+                .saturating_mul(size_of::<u32>()),
         };
         let ids = id_rows(rows, ids).saturating_mul(size_of::<u32>());
         rows.saturating_add(values).saturating_add(ids)
@@ -321,6 +360,7 @@ impl Output {
         &'a self,
         rows: usize,
         strings: &'a [u8],
+        page: Option<&'a [u8]>,
         dictionary: Option<Entries<'a>>,
     ) -> crate::Column<'a> {
         assert!(rows <= self.rows, "{rows} rows of {}", self.rows);
@@ -339,12 +379,39 @@ impl Output {
                 values: &v[..rows],
                 present,
             },
-            (Mode::Values, Values::Bytes { offsets, .. }) => crate::Column::Bytes {
-                offsets: &offsets[..=rows],
-                bytes: &strings[..offsets[rows] as usize],
-                present,
-            },
+            (
+                Mode::Values,
+                Values::Bytes {
+                    offsets,
+                    lengths,
+                    lent,
+                    ..
+                },
+            ) => {
+                if *lent {
+                    crate::Column::Bytes {
+                        offsets: &offsets[..rows],
+                        lengths: Some(&lengths[..rows]),
+                        bytes: page.unwrap_or(&[]),
+                        present,
+                    }
+                } else {
+                    crate::Column::Bytes {
+                        offsets: &offsets[..=rows],
+                        lengths: None,
+                        bytes: &strings[..offsets[rows] as usize],
+                        present,
+                    }
+                }
+            }
         }
+    }
+
+    fn is_lent_bytes(&self) -> bool {
+        matches!(
+            (&self.mode, &self.values),
+            (Mode::Values, Values::Bytes { lent: true, .. })
+        )
     }
 
     /// Start the next batch with the rows from `row` on, moved to the front: the rows a column
@@ -358,14 +425,36 @@ impl Output {
             (Mode::Ids, _) => self.ids.copy_within(row..rows, 0),
             (Mode::Values, Values::Int64(v)) => v.copy_within(row..rows, 0),
             (Mode::Values, Values::Double(v)) => v.copy_within(row..rows, 0),
-            (Mode::Values, Values::Bytes { offsets, used }) => {
-                let base = offsets[row];
-                for offset in &mut offsets[row..=rows] {
-                    *offset -= base;
+            (
+                Mode::Values,
+                Values::Bytes {
+                    offsets,
+                    used,
+                    lengths,
+                    lent,
+                },
+            ) => {
+                if *lent {
+                    // Every lent row is on the current page, which stays pinned until the
+                    // output is empty: rows past the batch keep their starts in that page.
+                    offsets.copy_within(row..rows, 0);
+                    lengths.copy_within(row..rows, 0);
+                    *lent = kept > 0;
+                    *used = 0;
+                    if !*lent {
+                        // Packed offsets start at 0; a lent start would be read as one.
+                        offsets[0] = 0;
+                    }
+                } else {
+                    let base = offsets[row];
+                    for offset in &mut offsets[row..=rows] {
+                        *offset -= base;
+                    }
+                    offsets.copy_within(row..=rows, 0);
+                    lengths.copy_within(row..rows, 0);
+                    strings.copy_within(base as usize..*used, 0);
+                    *used -= base as usize;
                 }
-                offsets.copy_within(row..=rows, 0);
-                strings.copy_within(base as usize..*used, 0);
-                *used -= base as usize;
             }
         }
         self.rows = kept;
@@ -395,6 +484,11 @@ pub struct ChunkReader {
     paged: u64,
     dictionary: Option<Dictionary>,
     phase: Phase,
+    role: crate::state::ColumnRole,
+    spec: Option<wcol_predicate::PredicateSpec>,
+    preds: Vec<wcol_predicate::CompiledPredicate>,
+    /// Set when this batch included a page whose encoding was not fused.
+    needs_fallback: bool,
 }
 
 /// Where a column is in its chunk's pages.
@@ -422,6 +516,7 @@ struct Page {
     size: usize,
     /// Ids when dictionary-encoded.
     mode: Mode,
+    kernel: crate::state::PageKernel,
 }
 
 impl ChunkReader {
@@ -450,6 +545,106 @@ impl ChunkReader {
                 0 => Phase::Done,
                 _ => Phase::Between,
             },
+            role: crate::state::ColumnRole::Materialize,
+            spec: None,
+            preds: Vec::new(),
+            needs_fallback: false,
+        }
+    }
+
+    pub fn reset_batch_fusion(&mut self) {
+        self.needs_fallback = false;
+    }
+
+    pub fn needs_fallback(&self) -> bool {
+        self.needs_fallback
+    }
+
+    /// Attach filter fusion for this planned column (`slot`).
+    pub fn with_fusion(
+        &mut self,
+        fusion: &crate::state::Fusion,
+        filters: &[wcol_predicate::Filter],
+    ) {
+        self.role = fusion
+            .roles
+            .get(self.slot)
+            .copied()
+            .unwrap_or(crate::state::ColumnRole::Materialize);
+        self.spec = fusion
+            .specs
+            .iter()
+            .find(|spec| spec.column() as usize == self.slot)
+            .cloned();
+        self.preds = filters
+            .iter()
+            .filter(|filter| filter.column as usize == self.slot)
+            .map(|filter| filter.pred.clone())
+            .collect();
+    }
+
+    fn fill_dict_accept(&mut self, dictionaries: &mut Dictionaries) {
+        let Some(dict) = self.dictionary else {
+            return;
+        };
+        if self.preds.is_empty() {
+            return;
+        }
+        let preds = self.preds.clone();
+        let n = dict.entries as usize;
+        let at = dict.at;
+        let accept_at = dict.accept_at;
+        match self.column.physical {
+            Physical::Int32 => {
+                let src = &dictionaries.bytes[at..][..n * 4];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Int32(src),
+                    &preds,
+                );
+            }
+            Physical::Int64 => {
+                let src = &dictionaries.bytes[at..][..n * 8];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Int64(src),
+                    &preds,
+                );
+            }
+            Physical::Boolean => {
+                let src = &dictionaries.bytes[at..][..n];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Bools(src),
+                    &preds,
+                );
+            }
+            Physical::Float => {
+                let src = &dictionaries.bytes[at..][..n * 4];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Float(src),
+                    &preds,
+                );
+            }
+            Physical::Double => {
+                let src = &dictionaries.bytes[at..][..n * 8];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Double(src),
+                    &preds,
+                );
+            }
+            Physical::ByteArray | Physical::FixedLenByteArray(_) => {
+                let ends = &dictionaries.ends[at / 4..][..n];
+                let len = ends.last().map_or(0, |&end| end as usize);
+                let data = &dictionaries.bytes[at..][..len];
+                fill_acceptance(
+                    &mut dictionaries.accept[accept_at..][..n],
+                    Entries::Bytes(ends, data),
+                    &preds,
+                );
+            }
         }
     }
 
@@ -471,6 +666,11 @@ impl ChunkReader {
     pub fn dictionary<'d>(&self, dictionaries: &'d Dictionaries) -> Option<Entries<'d>> {
         let physical = self.column.physical;
         self.dictionary.map(|d| dictionaries.entries(d, physical))
+    }
+
+    /// The column's current decompressed page, if its slot still holds one.
+    pub fn page<'a>(&self, arena: &'a crate::arena::Arena) -> Option<&'a [u8]> {
+        arena.page(self.slot)
     }
 
     fn error(&self, problem: Problem) -> ColumnError {
@@ -589,6 +789,7 @@ impl ChunkReader {
         bytes: &[u8],
         cx: &mut Context<'_>,
     ) -> Result<(), Problem> {
+        let started = crate::clock::tick();
         let piece = &bytes[..bytes.len().min(header.stored - fed)];
         let room = cx
             .arena
@@ -599,15 +800,25 @@ impl ChunkReader {
         self.next += piece.len() as u64;
         let fed = fed + piece.len();
         if fed < header.stored {
+            if let Some(ns) = cx.source_ns.as_mut() {
+                ns.decompress += crate::clock::since(started);
+            }
             self.phase = Phase::Body { header, fed };
             return Ok(());
         }
         header.finish(fed, page, cx.decompressor)?;
+        if let Some(ns) = cx.source_ns.as_mut() {
+            ns.decompress += crate::clock::since(started);
+        }
+        if let Some(c) = cx.counters.as_mut() {
+            c.decompressed_bytes += header.size as u64;
+        }
         match header.kind {
             Kind::Dictionary { entries } => {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
                 self.dictionary = Some(added?);
+                self.fill_dict_accept(cx.dictionaries);
                 self.phase = Phase::Between;
             }
             Kind::Data(data) => {
@@ -619,6 +830,13 @@ impl ChunkReader {
                         Encoding::Dictionary => Mode::Ids,
                         _ => Mode::Values,
                     },
+                    kernel: crate::state::PageKernel::select(
+                        self.column.physical,
+                        data.encoding,
+                        self.column.optional,
+                        self.role,
+                        self.spec.as_ref(),
+                    ),
                 });
                 self.paged += u64::from(data.rows);
             }
@@ -637,6 +855,10 @@ impl ChunkReader {
         loop {
             if let Phase::Reading(page) = self.phase {
                 if page.reader.rows_left() == 0 {
+                    if out.rows > 0 && out.is_lent_bytes() {
+                        // Pin the exhausted page until the lent batch is consumed.
+                        return Ok(Fill::Reached);
+                    }
                     self.end_page(cx.arena)
                         .map_err(|problem| self.error(problem))?;
                 }
@@ -646,7 +868,11 @@ impl ChunkReader {
             }
             match self.phase {
                 Phase::Reading(page) => {
+                    let started = crate::clock::tick();
                     let read = self.read(page, rows - out.rows, out, cx);
+                    if let Some(ns) = cx.source_ns.as_mut() {
+                        ns.decode += crate::clock::since(started);
+                    }
                     match read.map_err(|problem| self.error(problem))? {
                         0 => return Ok(Fill::Reached),
                         read => out.rows += read,
@@ -688,6 +914,9 @@ impl ChunkReader {
             rows: filled,
         } = out;
         let filled = *filled;
+        if self.role.needs_scan_fallback(page.kernel) {
+            self.needs_fallback = true;
+        }
         if page.mode == Mode::Ids && ids.is_empty() {
             return Err(Problem::UndeclaredIds);
         }
@@ -711,13 +940,96 @@ impl ChunkReader {
             // A page of ids in a batch of values is resolved as it is read.
             (Mode::Values, ..) => {}
         }
+        let accept = self.dictionary.map(|d| cx.dictionaries.accept(d));
         let room = cx
             .arena
             .page_mut(self.slot)
             .expect("a column's page is in its slot");
         let (bytes, previous) = room.split_at_mut(page.size);
         let present = &mut present[filled..filled + rows];
-        let read = match (*mode, values) {
+        if !matches!(page.kernel, crate::state::PageKernel::Materialize) {
+            let extra = self.preds.len() > 1;
+            let store = self.role.keep_decoded_values(page.kernel, extra);
+            let values_out = match values {
+                Values::Int64(v) if store => Some(&mut v[filled..]),
+                _ => None,
+            };
+            let ids_out = if self.role.materialize() {
+                Some(&mut ids[filled..])
+            } else {
+                None
+            };
+            let read = match page.kernel {
+                crate::state::PageKernel::PlainInt64Eq { .. }
+                | crate::state::PageKernel::PlainInt64Gt { .. } => {
+                    crate::dispatch::consume_plain_i64(
+                        &mut page.reader,
+                        bytes,
+                        present,
+                        page.kernel,
+                        filled,
+                        cx.selection.as_deref_mut(),
+                        values_out,
+                        cx.counters.as_deref_mut(),
+                    )?
+                }
+                crate::state::PageKernel::DictFilter { .. } => crate::dispatch::consume_dict(
+                    &mut page.reader,
+                    bytes,
+                    present,
+                    filled,
+                    cx.selection.as_deref_mut(),
+                    ids_out,
+                    accept.expect("dictionary kernel without a dictionary"),
+                    cx.counters.as_deref_mut(),
+                )?,
+                crate::state::PageKernel::PlainBytes { .. } => {
+                    crate::dispatch::consume_plain_bytes(
+                        &mut page.reader,
+                        bytes,
+                        present,
+                        filled,
+                        cx.selection.as_deref_mut(),
+                        &self.preds,
+                        cx.counters.as_deref_mut(),
+                    )?
+                }
+                _ => crate::dispatch::consume_plain_i32(
+                    &mut page.reader,
+                    bytes,
+                    present,
+                    page.kernel,
+                    filled,
+                    cx.selection.as_deref_mut(),
+                    values_out,
+                    cx.counters.as_deref_mut(),
+                )?,
+            };
+            if extra && store {
+                if let Some(mask) = cx.selection.as_mut() {
+                    if let Values::Int64(v) = values {
+                        crate::predicate::and_preds_i64(
+                            mask,
+                            filled,
+                            &v[filled..filled + read],
+                            &present[..read],
+                            &self.preds,
+                        );
+                    }
+                }
+            }
+            if !self.role.materialize() && store {
+                if let Some(c) = cx.counters.as_mut() {
+                    c.filter_only_materialized_bytes += value_bytes(values, filled, read);
+                }
+            }
+            self.phase = Phase::Reading(page);
+            return match read {
+                0 if filled == 0 => Err(Problem::ValueTooLong),
+                read => Ok(read),
+            };
+        }
+        let read = match (*mode, &mut *values) {
             (Mode::Ids, _) => page
                 .reader
                 .read(bytes, present, Out::Ids(&mut ids[filled..])),
@@ -730,15 +1042,51 @@ impl ChunkReader {
                         resolve(read, entries(), values, filled);
                     })
             }
-            // Ends are written from `offsets[1]`, after the leading 0.
-            (Mode::Values, Values::Bytes { offsets, used }) => {
-                let out = Out::Bytes {
-                    ends: &mut offsets[filled + 1..],
-                    data: &mut *cx.strings,
+            // Ends are written from `offsets[1]`, after the leading 0. PLAIN pages lend
+            // slices of the pinned page instead of packing a string buffer.
+            (
+                Mode::Values,
+                Values::Bytes {
+                    offsets,
                     used,
-                    previous,
-                };
-                page.reader.read(bytes, present, out)
+                    lengths,
+                    lent,
+                },
+            ) => {
+                if page.reader.lends_bytes() && lend_plain() && (*lent || filled == 0) {
+                    *lent = true;
+                    let page_ptr = bytes.as_ptr() as usize;
+                    page.reader
+                        .consume_plain_bytes(bytes, present, |row, slice| match slice {
+                            Some(value) => {
+                                offsets[filled + row] = (value.as_ptr() as usize - page_ptr) as u32;
+                                lengths[filled + row] = value.len() as u32;
+                            }
+                            None => {
+                                offsets[filled + row] = 0;
+                                lengths[filled + row] = 0;
+                            }
+                        })
+                } else {
+                    *lent = false;
+                    let before = *used;
+                    let read = page.reader.read(
+                        bytes,
+                        present,
+                        Out::Bytes {
+                            ends: &mut offsets[filled + 1..],
+                            data: &mut *cx.strings,
+                            used,
+                            previous,
+                        },
+                    );
+                    if read.is_ok() {
+                        if let Some(c) = cx.counters.as_mut() {
+                            c.materialized_bytes += (*used - before) as u64;
+                        }
+                    }
+                    read
+                }
             }
             (Mode::Values, Values::Int64(v)) => {
                 page.reader
@@ -750,12 +1098,174 @@ impl ChunkReader {
             }
         };
         self.phase = Phase::Reading(page);
-        match read? {
+        let read = match read? {
             // Only byte arrays stop before a row: one that does not fit an empty region never
             // will.
-            0 if filled == 0 => Err(Problem::ValueTooLong),
-            read => Ok(read),
+            0 if filled == 0 => return Err(Problem::ValueTooLong),
+            read => read,
+        };
+        if self.role.filter() {
+            if let Some(mask) = cx.selection.as_mut() {
+                match values {
+                    Values::Int64(v) => crate::predicate::and_preds_i64(
+                        mask,
+                        filled,
+                        &v[filled..filled + read],
+                        &present[..read],
+                        &self.preds,
+                    ),
+                    Values::Double(v) => crate::predicate::and_preds_f64(
+                        mask,
+                        filled,
+                        &v[filled..filled + read],
+                        &present[..read],
+                        &self.preds,
+                    ),
+                    Values::Bytes {
+                        offsets,
+                        lengths,
+                        lent,
+                        ..
+                    } => {
+                        if *lent {
+                            crate::predicate::and_preds_bytes(
+                                mask,
+                                filled,
+                                read,
+                                offsets,
+                                Some(lengths),
+                                bytes,
+                                &present[..read],
+                                &self.preds,
+                            );
+                        } else {
+                            crate::predicate::and_preds_bytes(
+                                mask,
+                                filled,
+                                read,
+                                offsets,
+                                None,
+                                cx.strings,
+                                &present[..read],
+                                &self.preds,
+                            );
+                        }
+                    }
+                }
+            }
+            if !self.role.materialize() {
+                if let Some(c) = cx.counters.as_mut() {
+                    c.filter_only_materialized_bytes += value_bytes(values, filled, read);
+                }
+            }
         }
+        Ok(read)
+    }
+}
+
+/// PLAIN BYTE_ARRAY values are lent from the page unless `WCOL_PACK_PLAIN=1`.
+fn lend_plain() -> bool {
+    static LEND: OnceLock<bool> = OnceLock::new();
+    *LEND.get_or_init(|| match std::env::var("WCOL_PACK_PLAIN") {
+        Ok(value) => !matches!(value.as_str(), "1" | "on" | "true" | "yes"),
+        Err(_) => true,
+    })
+}
+
+fn value_bytes(values: &Values, filled: usize, read: usize) -> u64 {
+    match values {
+        Values::Int64(_) | Values::Double(_) => (read as u64).saturating_mul(8),
+        Values::Bytes {
+            offsets,
+            lengths,
+            lent,
+            ..
+        } => {
+            if *lent {
+                lengths
+                    .get(filled..filled + read)
+                    .map(|w| w.iter().map(|&n| u64::from(n)).sum())
+                    .unwrap_or(0)
+            } else {
+                let start = u64::from(offsets.get(filled).copied().unwrap_or(0));
+                let end = u64::from(offsets.get(filled + read).copied().unwrap_or(0)).max(start);
+                end - start
+            }
+        }
+    }
+}
+
+fn fill_acceptance(
+    accept: &mut [u8],
+    entries: Entries<'_>,
+    preds: &[wcol_predicate::CompiledPredicate],
+) {
+    for (i, slot) in accept.iter_mut().enumerate() {
+        *slot = u8::from(preds.iter().all(|pred| entry_pass(pred, entries, i)));
+    }
+}
+
+fn entry_pass(pred: &wcol_predicate::CompiledPredicate, entries: Entries<'_>, i: usize) -> bool {
+    use wcol_predicate::CompiledPredicate::{Float, Int, Text};
+    match (pred, entries) {
+        (Int { pred, negated }, Entries::Int32(bytes)) => {
+            let at = i * 4;
+            let mut le = [0u8; 4];
+            le.copy_from_slice(&bytes[at..at + 4]);
+            let pass = pred.test(i64::from(i32::from_le_bytes(le)));
+            if *negated {
+                !pass
+            } else {
+                pass
+            }
+        }
+        (Int { pred, negated }, Entries::Int64(bytes)) => {
+            let at = i * 8;
+            let mut le = [0u8; 8];
+            le.copy_from_slice(&bytes[at..at + 8]);
+            let pass = pred.test(i64::from_le_bytes(le));
+            if *negated {
+                !pass
+            } else {
+                pass
+            }
+        }
+        (Int { pred, negated }, Entries::Bools(bytes)) => {
+            let pass = pred.test(i64::from(bytes[i]));
+            if *negated {
+                !pass
+            } else {
+                pass
+            }
+        }
+        (Text(pred), Entries::Bytes(ends, data)) => {
+            let start = if i == 0 { 0 } else { ends[i - 1] as usize };
+            let end = ends[i] as usize;
+            wcol_predicate::text::test_bytes(pred, &data[start..end])
+        }
+        (Float { pred, negated }, Entries::Float(bytes)) => {
+            let at = i * 4;
+            let mut le = [0u8; 4];
+            le.copy_from_slice(&bytes[at..at + 4]);
+            let pass = pred.test(f64::from(f32::from_le_bytes(le)));
+            if *negated {
+                !pass
+            } else {
+                pass
+            }
+        }
+        (Float { pred, negated }, Entries::Double(bytes)) => {
+            let at = i * 8;
+            let mut le = [0u8; 8];
+            le.copy_from_slice(&bytes[at..at + 8]);
+            let pass = pred.test(f64::from_le_bytes(le));
+            if *negated {
+                !pass
+            } else {
+                pass
+            }
+        }
+        _ => false,
     }
 }
 
@@ -820,7 +1330,7 @@ mod tests {
         v[..5].copy_from_slice(&[10, 0, 30, 40, 0]);
         out.keep_from(2, &mut []);
         assert_eq!(
-            out.view(out.rows(), &[], None),
+            out.view(out.rows(), &[], None, None),
             crate::Column::Int64 {
                 values: &[30, 40, 0],
                 present: &[1, 1, 0]
@@ -834,7 +1344,7 @@ mod tests {
         v[..3].copy_from_slice(&[1.5, 2.5, 0.0]);
         out.keep_from(1, &mut []);
         assert_eq!(
-            out.view(out.rows(), &[], None),
+            out.view(out.rows(), &[], None, None),
             crate::Column::Double {
                 values: &[2.5, 0.0],
                 present: &[1, 0]
@@ -850,7 +1360,7 @@ mod tests {
         out.keep_from(1, &mut []);
         let dictionary = Entries::Int32(&[]);
         assert_eq!(
-            out.view(out.rows(), &[], Some(dictionary)),
+            out.view(out.rows(), &[], None, Some(dictionary)),
             crate::Column::Ids {
                 ids: &[2, 0, 3],
                 present: &[1, 0, 1],
@@ -863,7 +1373,7 @@ mod tests {
     fn keep_from_moves_byte_arrays_and_rebases_their_offsets() {
         let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 0, 1, 1]);
         let mut strings = *b"abcdefghij";
-        let Values::Bytes { offsets, used } = &mut out.values else {
+        let Values::Bytes { offsets, used, .. } = &mut out.values else {
             unreachable!()
         };
         // "ab", NULL, "cdef", "ghi"; the last byte is not the column's.
@@ -871,9 +1381,10 @@ mod tests {
         *used = 9;
         out.keep_from(1, &mut strings);
         assert_eq!(
-            out.view(out.rows(), &strings, None),
+            out.view(out.rows(), &strings, None, None),
             crate::Column::Bytes {
                 offsets: &[0, 0, 4, 7],
+                lengths: None,
                 bytes: b"cdefghi",
                 present: &[0, 1, 1]
             }
@@ -885,10 +1396,77 @@ mod tests {
     }
 
     #[test]
+    fn a_lent_view_is_starts_and_lengths_into_the_page() {
+        let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 0, 1]);
+        let Values::Bytes {
+            offsets,
+            lengths,
+            lent,
+            ..
+        } = &mut out.values
+        else {
+            unreachable!()
+        };
+        *lent = true;
+        offsets[..3].copy_from_slice(&[4, 0, 7]);
+        lengths[..3].copy_from_slice(&[2, 0, 3]);
+        let page = b"xxxxabxxxdef";
+        assert_eq!(
+            out.view(out.rows(), &[], Some(page), None),
+            crate::Column::Bytes {
+                offsets: &[4, 0, 7],
+                lengths: Some(&[2, 0, 3]),
+                bytes: page,
+                present: &[1, 0, 1]
+            }
+        );
+    }
+
+    #[test]
+    fn keep_from_keeps_leftover_lent_rows_in_their_page() {
+        let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 0, 1]);
+        let Values::Bytes {
+            offsets,
+            lengths,
+            lent,
+            ..
+        } = &mut out.values
+        else {
+            unreachable!()
+        };
+        *lent = true;
+        offsets[..3].copy_from_slice(&[4, 0, 7]);
+        lengths[..3].copy_from_slice(&[2, 0, 3]);
+        out.keep_from(1, &mut []);
+        let page = b"xxxxabxxxdef";
+        assert_eq!(
+            out.view(out.rows(), &[], Some(page), None),
+            crate::Column::Bytes {
+                offsets: &[0, 7],
+                lengths: Some(&[0, 3]),
+                bytes: page,
+                present: &[0, 1]
+            }
+        );
+        // Taking the rest gives the page back to packing, from offset 0.
+        out.keep_from(2, &mut []);
+        assert!(!out.is_lent_bytes());
+        assert_eq!(
+            out.view(0, &[], None, None),
+            crate::Column::Bytes {
+                offsets: &[0],
+                lengths: None,
+                bytes: b"",
+                present: &[]
+            }
+        );
+    }
+
+    #[test]
     fn keep_from_the_last_row_empties_the_output() {
         let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 1]);
         let mut strings = *b"abc";
-        let Values::Bytes { offsets, used } = &mut out.values else {
+        let Values::Bytes { offsets, used, .. } = &mut out.values else {
             unreachable!()
         };
         offsets[..3].copy_from_slice(&[0, 1, 3]);
@@ -896,9 +1474,10 @@ mod tests {
         out.keep_from(2, &mut strings);
         assert_eq!(out.rows(), 0);
         assert_eq!(
-            out.view(0, &strings, None),
+            out.view(0, &strings, None, None),
             crate::Column::Bytes {
                 offsets: &[0],
+                lengths: None,
                 bytes: b"",
                 present: &[]
             }
@@ -909,6 +1488,6 @@ mod tests {
     #[should_panic(expected = "3 rows of 2")]
     fn view_refuses_rows_past_the_output() {
         let out = holding(Physical::Int64, IdRoom::None, &[1, 1]);
-        let _ = out.view(3, &[], None);
+        let _ = out.view(3, &[], None, None);
     }
 }

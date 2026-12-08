@@ -17,16 +17,98 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { clickbenchQueries } from "./clickbench-catalog.ts";
+import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
 import { duckSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
+
+type Pipeline = {
+  combine: {
+    rows: number;
+    inserted: number;
+    updated: number;
+    frames: number;
+    frame_rows: number;
+    bytes: number;
+    frame_bytes_min: number;
+    frame_bytes_max: number;
+    frame_bytes_avg: number;
+    flushes: number;
+  };
+  keying?: {
+    keys_built: number;
+    keys_hashed: number;
+    dict_hits: number;
+    group_probes: number;
+    cache_bytes: number;
+    rows: number;
+  };
+  scan?: {
+    source_ms: number;
+    decompress_ms: number;
+    decode_ms: number;
+    filter_ms: number;
+    key_ms: number;
+    lookup_ms: number;
+    update_ms: number;
+    flush_ms: number;
+    write_ms: number;
+    resume_ms: number;
+  };
+  copy?: {
+    decompressed_bytes: number;
+    materialized_bytes: number;
+    key_bytes_constructed: number;
+    key_bytes_retained: number | null;
+    frame_bytes_staged: number;
+    frame_bytes_emitted: number;
+    batches: number;
+    batch_rows: number;
+    batch_rows_avg: number;
+    page_arena_peak: number;
+  };
+  reduce: {
+    frames: number;
+    rows: number;
+    bytes: number;
+    frame_bytes_min: number;
+    frame_bytes_max: number;
+    frame_bytes_avg: number;
+    new_groups: number;
+    old_groups: number;
+    apply_ms?: number;
+    inspect_ms?: number;
+    open_ms?: number;
+    decode_ms: number;
+    upsert_ms: number;
+    grow_ms?: number;
+    grow_reserve_ms?: number;
+    grow_slots_ms?: number;
+    grow_reindex_ms?: number;
+    release_ms?: number;
+    output_ms: number;
+    finalize_ms: number;
+    other_ms?: number;
+    accounted_ms?: number;
+    step_ms?: number;
+    clocks?: number;
+    wait_polls: number;
+    wait_ms: number;
+    input_ms: number;
+    port_output_ms?: number;
+  };
+};
 
 type Run = {
   ms: number;
   peak_bytes: number;
   spilled_bytes: number;
   tasks: number;
+  task_kind?: string[];
+  task_open_bytes?: number[];
+  task_combine_bytes?: number[];
+  task_reduce_bytes?: number[];
   split_ms: Record<string, number>;
+  pipeline?: Pipeline;
 };
 
 type Reported =
@@ -50,7 +132,8 @@ assert(fs.existsSync(file), `missing ${file}`);
 assert(fs.statSync(file).size <= MAX_FILE_BYTES, `${file} is over 1 GiB: ask before running DuckDB on it`);
 assert(runs > 0 && nodes > 0, "RUNS and NODES must be positive");
 
-const queries = clickbenchQueries(ROOT).filter((query) => only.size === 0 || only.has(query.name));
+const catalog = only.size === 0 ? clickbenchQueries(ROOT) : catalogQueries(ROOT);
+const queries = catalog.filter((query) => only.size === 0 || only.has(query.name));
 assert(queries.length > 0, "no queries selected");
 
 const rust = path.join(ROOT, "rust");
@@ -123,6 +206,46 @@ for (const outcome of outcomes) {
       ` ${split}`,
     ].join("  "),
   );
+  const kinds = outcome.v2.task_kind ?? [];
+  const open = outcome.v2.task_open_bytes ?? [];
+  const wire = outcome.v2.task_combine_bytes ?? [];
+  if (open.length > 0) {
+    const perTask = kinds.map((kind, i) => `${kind} ${mib(open[i] ?? 0)}`).join("  ");
+    const combineWire = wire.reduce((sum, n) => sum + n, 0);
+    const maxOpen = open.reduce((max, n) => (n > max ? n : max), 0);
+    console.log(`      task open ${perTask}  max ${mib(maxOpen)}  combine wire ${mib(combineWire)}`);
+  }
+  const p = outcome.v2.pipeline;
+  if (p) {
+    const avg = (n: number) => (n < 10 ? n.toFixed(1) : n.toFixed(0));
+    console.log(
+      `      combine frames ${p.combine.frames} rows/fr ${avg(p.combine.frames ? p.combine.frame_rows / p.combine.frames : 0)} bytes/fr ${avg(p.combine.frame_bytes_avg)} (${p.combine.frame_bytes_min}–${p.combine.frame_bytes_max}) ins ${p.combine.inserted} upd ${p.combine.updated}`,
+    );
+    if (p.keying) {
+      const kib = (p.keying.cache_bytes / 1024).toFixed(1);
+      console.log(
+        `      keying  rows ${p.keying.rows} built ${p.keying.keys_built} hashed ${p.keying.keys_hashed} dictHits ${p.keying.dict_hits} probes ${p.keying.group_probes} cache ${kib}KiB`,
+      );
+    }
+    if (p.scan) {
+      const s = p.scan;
+      console.log(
+        `      scan    source ${fixed(s.source_ms)} decomp ${fixed(s.decompress_ms)} decode ${fixed(s.decode_ms)} filter ${fixed(s.filter_ms)} key ${fixed(s.key_ms)} lookup ${fixed(s.lookup_ms)} update ${fixed(s.update_ms)} flush ${fixed(s.flush_ms)} write ${fixed(s.write_ms)} resume ${fixed(s.resume_ms)}`,
+      );
+    }
+    console.log(
+      `      reduce  frames ${p.reduce.frames} rows ${p.reduce.rows} new ${p.reduce.new_groups} old ${p.reduce.old_groups} apply ${fixed(p.reduce.apply_ms ?? 0)} inspect ${fixed(p.reduce.inspect_ms ?? 0)} open ${fixed(p.reduce.open_ms ?? 0)} decode ${fixed(p.reduce.decode_ms)} upsert ${fixed(p.reduce.upsert_ms)} grow ${fixed(p.reduce.grow_ms ?? 0)} (res ${fixed(p.reduce.grow_reserve_ms ?? 0)} slots ${fixed(p.reduce.grow_slots_ms ?? 0)} reidx ${fixed(p.reduce.grow_reindex_ms ?? 0)}) fin ${fixed(p.reduce.finalize_ms)} rel ${fixed(p.reduce.release_ms ?? 0)} other ${fixed(p.reduce.other_ms ?? 0)} accounted ${fixed(p.reduce.accounted_ms ?? 0)} step ${fixed(p.reduce.step_ms ?? 0)} in ${fixed(p.reduce.input_ms)} port ${fixed(p.reduce.port_output_ms ?? 0)} wait ${fixed(p.reduce.wait_ms)}`,
+    );
+    if (p.copy) {
+      const c = p.copy;
+      const mib = (n: number) => (n / (1 << 20)).toFixed(2);
+      const retained = c.key_bytes_retained == null ? "unmeasured" : String(c.key_bytes_retained);
+      const batchAvg = c.batches ? c.batch_rows / c.batches : 0;
+      console.log(
+        `      copy    decomp ${mib(c.decompressed_bytes)}MiB  materialized ${mib(c.materialized_bytes)}MiB  keys ${mib(c.key_bytes_constructed)}MiB retained ${retained}  frames staged ${mib(c.frame_bytes_staged)}MiB emitted ${mib(c.frame_bytes_emitted)}MiB  batches ${c.batches} rows/batch ${avg(batchAvg)}  arena peak ${mib(c.page_arena_peak)}MiB`,
+      );
+    }
+  }
 }
 const count = (status: Outcome["status"]) => outcomes.filter((outcome) => outcome.status === status).length;
 console.log(

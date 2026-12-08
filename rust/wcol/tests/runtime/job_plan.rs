@@ -1855,6 +1855,65 @@ fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
+/// Fusion on vs off: fused INT compares (Q19 Eq, Q1 Ne, Q7 Ne) and fused LIKE (Q20).
+/// (Q7 Ne on an INT32 — remaining today). Answers must match.
+#[test]
+fn clickbench_fusion_on_off_answers_match() {
+    let file = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
+    )
+    .unwrap();
+    let queries = [
+        (
+            "Q1",
+            "SELECT COUNT(*) FROM t WHERE AdvEngineID <> 0",
+            false,
+        ),
+        (
+            "Q19",
+            "SELECT UserID FROM t WHERE UserID = 435090932899640449",
+            true,
+        ),
+        (
+            "Q20",
+            "SELECT COUNT(*) FROM t WHERE URL LIKE '%google%'",
+            false,
+        ),
+        (
+            "Q7",
+            "SELECT AdvEngineID, COUNT(*) FROM t WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
+            true,
+        ),
+    ];
+    let plan = |sql: &str| {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{V2}}}"#
+        );
+        let (request, _) = job_sources(&body).unwrap();
+        plan_job(&request, &[footer(&file)], 1, 1024, None, None, &body)
+    };
+    let mut timed = Vec::new();
+    for (label, sql, order) in queries {
+        std::env::remove_var("WCOL_SCAN_FUSION");
+        let on_plan = plan(sql).unwrap_or_else(|err| panic!("{label} on: {err}"));
+        let started = std::time::Instant::now();
+        let on = native_answer(&file, &on_plan, Order::Tiers);
+        let on_ms = started.elapsed();
+        std::env::set_var("WCOL_SCAN_FUSION", "0");
+        let off_plan = plan(sql).unwrap_or_else(|err| panic!("{label} off: {err}"));
+        let started = std::time::Instant::now();
+        let off = native_answer(&file, &off_plan, Order::Tiers);
+        let off_ms = started.elapsed();
+        std::env::remove_var("WCOL_SCAN_FUSION");
+        assert!(
+            same_answer(&on, &off, order),
+            "{label} fusion on/off differ\n  on:  {on:.400}\n  off: {off:.400}"
+        );
+        timed.push(format!("{label}: fusion on {:?}, off {:?}", on_ms, off_ms));
+    }
+    println!("{}", timed.join("; "));
+}
+
 /// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,
 /// spilling or not. `run_graph` runs two tiers, so it cannot run this graph.
 #[test]

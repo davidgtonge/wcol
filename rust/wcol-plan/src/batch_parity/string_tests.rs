@@ -12,7 +12,7 @@ use crate::ops::query::{
 };
 use crate::stream::partial_wcs::partial_state_to_wcs_payload;
 use crate::stream::partials::partial_snapshot_from_wire;
-use crate::stream::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use crate::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 const POOL: &[&str] = &[
     "",
@@ -158,11 +158,12 @@ fn rows_of(batches: &[OwnedWcolBatch]) -> Vec<Row> {
                     WcolColumn::I64 { values, .. } => cells.2 = values[row],
                     WcolColumn::Utf8 {
                         offsets,
+                        lengths,
                         bytes,
                         nulls,
                         ..
                     } => {
-                        let text = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
+                        let text = utf8_span(offsets, lengths, bytes, row);
                         cells.1 =
                             (nulls[row] != 0).then(|| String::from_utf8(text.to_vec()).unwrap());
                     }

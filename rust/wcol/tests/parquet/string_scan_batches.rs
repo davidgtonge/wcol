@@ -14,7 +14,7 @@ use wcol::formats::parquet::schema::Leaf;
 use wcol::formats::parquet::{open_plan, NumericScan};
 use wcol::ops::query::CatalogColumn;
 use wcol::plan::sql_parser::ColumnKind;
-use wcol::stream::{OwnedWcolBatch, WcolColumn};
+use wcol::stream::{utf8_span, OwnedWcolBatch, WcolColumn};
 
 fn temp_parquet(bytes: &[u8]) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -198,13 +198,14 @@ fn parquet_decode_round_trips_utf8_columns() {
     match view.columns[0] {
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
         } => {
             assert_eq!(nulls, &[1, 1]);
-            assert_eq!(&bytes[offsets[0] as usize..offsets[1] as usize], b"hi");
-            assert_eq!(&bytes[offsets[1] as usize..offsets[2] as usize], b"there");
+            assert_eq!(utf8_span(offsets, lengths, bytes, 0), b"hi");
+            assert_eq!(utf8_span(offsets, lengths, bytes, 1), b"there");
         }
         _ => panic!("expected utf8 column"),
     }

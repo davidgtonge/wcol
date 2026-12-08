@@ -5,7 +5,7 @@
 
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-use crate::stream::batch::{WcolBatch, WcolColumn};
+use crate::stream::batch::{utf8_span, WcolBatch, WcolColumn};
 
 /// Supported exchange hash version (mixed into the XXH3 seed).
 pub const WCOL_EXCHANGE_HASH_VERSION_DEFAULT: u32 = 1;
@@ -266,18 +266,22 @@ fn feed_key_component_row(
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
         } => {
-            if nulls.len() != batch.row_count || offsets.len() != batch.row_count.saturating_add(1)
-            {
+            let expect = match lengths {
+                None => batch.row_count.saturating_add(1),
+                Some(_) => batch.row_count,
+            };
+            if nulls.len() != batch.row_count || offsets.len() != expect {
                 return Err("misaligned utf8 key column".to_string());
             }
             if nulls[row] == 0 {
                 buf.push(TAG_NULL);
             } else {
-                push_bytes(buf, byte_span(offsets, bytes, row)?)?;
+                push_bytes(buf, utf8_span(offsets, *lengths, bytes, row))?;
             }
         }
     }

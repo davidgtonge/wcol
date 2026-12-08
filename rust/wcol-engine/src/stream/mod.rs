@@ -14,7 +14,7 @@ pub use wcs::{
 };
 
 pub use batch::{
-    DictEntries, DictionaryValues, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
+    utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
     WcolValueKind,
 };
 pub use partial_wcs::{

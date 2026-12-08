@@ -50,8 +50,8 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     .unwrap();
     assert!(matches!(
         filter.filters[0],
-        filter::ColumnFilter::Text {
-            pred: string_filter::TextPred::Empty(false),
+        filter::PredColumnFilter {
+            pred: wcol_predicate::CompiledPredicate::Text(wcol_predicate::TextPred::Empty(false)),
             ..
         }
     ));
@@ -76,4 +76,30 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     let mut hits = Vec::new();
     mask::for_each_set(selection_words(&selected).as_ref(), |row| hits.push(row));
     assert_eq!(hits, vec![0, 4]);
+}
+
+#[test]
+fn and_words_keeps_already_cleared_bits() {
+    let catalog = vec![text_col("Title")];
+    let mut filter = BatchFilter::from_predicates(
+        &[Predicate::Compare {
+            column: 0,
+            op: CmpOp::Eq,
+            value: Scalar::Text("Google".into()),
+        }],
+        &catalog,
+    )
+    .unwrap()
+    .unwrap();
+    let (off, bytes, nulls) = utf8(&["Google", "Other", "Google"]);
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_utf8_column(0, off, bytes, nulls);
+    batch.set_row_count(3).unwrap();
+    let mut columns = Vec::new();
+    let view = batch.view_with(&mut columns);
+    let fused = vec![0b001u32];
+    let selected = filter.and_words(&view, &fused).unwrap();
+    let mut hits = Vec::new();
+    mask::for_each_set(selection_words(&selected).as_ref(), |row| hits.push(row));
+    assert_eq!(hits, vec![0]);
 }

@@ -8,7 +8,9 @@ use std::collections::BinaryHeap;
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ops::query::float_key::float_key;
 use crate::ops::sort::{sort_rows, RowSortKey};
-use crate::stream::{DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use crate::stream::{
+    utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
+};
 
 pub struct TopKOp {
     keys: Vec<RowSortKey>,
@@ -305,6 +307,7 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
@@ -312,9 +315,7 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
             if nulls[row] == 0 {
                 Ok(Part::Null)
             } else {
-                Ok(Part::Bytes(
-                    bytes[offsets[row] as usize..offsets[row + 1] as usize].to_vec(),
-                ))
+                Ok(Part::Bytes(utf8_span(offsets, *lengths, bytes, row).to_vec()))
             }
         }
         WcolColumn::DictId {

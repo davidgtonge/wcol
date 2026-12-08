@@ -17,6 +17,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Fragments that choose scanner v2 are sized and scanned with it. Its gzip pages come with
 # `scanner-v2-gzip`, so the default Wasm stays Snappy only.
 wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
+wcol-predicate = { path = "../wcol-predicate" }
 # Parquet gzip pages (RFC 1952). Off unless a crate asks for it: the default node Wasm
 # stays inside its size budget, and `miniz_oxide` (via flate2's Rust backend) is pure Rust
 # so the same decoder builds for Wasm and for native.
@@ -52,3 +53,5 @@ alloc-track-native = []
 test-fixtures = []
 memory-plateau = ["alloc-track-native"]
 native = []
+# Portable SIMD in scanner v2 / wcol-predicate. Requires nightly-2026-05-01.
+simd = ["wcol-scanner-v2/simd"]

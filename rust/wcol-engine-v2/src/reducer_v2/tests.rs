@@ -46,6 +46,7 @@ fn program(run: Run) -> Vec<u8> {
         rank: run.rank,
         group_budget: 0,
         spill: run.spill.map(|target| (target, 2)),
+        emit_aggregates: None,
     };
     match run.reducer {
         Reducer::Engine => encode_hash_reducer_program(&program),

@@ -63,25 +63,20 @@ pub fn append(rows: &mut Rows, column: Column) {
         (Column::Int64 { values, .. }, Values::Int(o)) => o.extend(values),
         (Column::Double { values, .. }, Values::Float(o)) => o.extend(values),
         (
-            Column::Bytes { offsets, bytes, .. },
+            Column::Bytes {
+                offsets,
+                lengths,
+                bytes,
+                ..
+            },
             Values::Bytes {
                 offsets: o,
                 bytes: b,
             },
         ) => {
-            assert_eq!(offsets[0], 0, "offsets start at 0");
-            assert_eq!(
-                offsets.len(),
-                present.len() + 1,
-                "an offset a row, and the first"
-            );
-            assert_eq!(
-                bytes.len(),
-                offsets[present.len()] as usize,
-                "the batch's bytes only"
-            );
-            for w in offsets.windows(2) {
-                b.extend(&bytes[w[0] as usize..w[1] as usize]);
+            for row in 0..present.len() {
+                let slice = wcol_predicate::text::utf8_span(offsets, lengths, bytes, row);
+                b.extend_from_slice(slice);
                 o.push(b.len() as u32);
             }
         }

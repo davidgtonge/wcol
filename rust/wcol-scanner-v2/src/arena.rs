@@ -26,6 +26,8 @@ pub struct Arena {
     pages: Vec<Option<Range<usize>>>,
     /// Where the next page goes: just past the last one placed.
     end: usize,
+    /// High-water of [`Self::end`] after a place, including pages pinned for a lent batch.
+    peak: usize,
     /// Room to sort the live slots by position when compacting, so that it allocates nothing.
     order: Vec<usize>,
 }
@@ -39,6 +41,7 @@ impl Arena {
             bytes: filled(bytes, 0)?,
             pages: filled(slots, None)?,
             end: 0,
+            peak: 0,
             order,
         })
     }
@@ -87,8 +90,19 @@ impl Arena {
         }
         let range = self.end..self.end + size;
         self.end = range.end;
+        self.peak = self.peak.max(self.end);
         self.pages[slot] = Some(range.clone());
         Ok(&mut self.bytes[range])
+    }
+
+    /// Bytes currently held: live pages, including those a lent batch still pins.
+    pub fn occupied(&self) -> usize {
+        self.end
+    }
+
+    /// Peak of [`Self::occupied`] since open.
+    pub fn peak(&self) -> usize {
+        self.peak
     }
 
     /// Move the live pages to the front, keeping their order. Moving them in order of position

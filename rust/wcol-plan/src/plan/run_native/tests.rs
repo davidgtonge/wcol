@@ -18,6 +18,7 @@ fn echo(id: u32, input_bytes: u32, output_bytes: u32) -> Task {
         spilling: false,
         output: Vec::new(),
         step_time: Duration::ZERO,
+        open_bytes: 0,
     }
 }
 

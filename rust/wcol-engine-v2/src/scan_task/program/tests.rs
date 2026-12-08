@@ -114,18 +114,55 @@ fn a_scan_reads_what_its_fragment_reads() {
 #[test]
 fn an_aggregate_combines_into_its_partitions_or_one() {
     let steps = vec![filter(0, 1), count_by(2), partials(8)];
-    let ScanOutput::Combine(combine) = output(steps) else {
+    let ScanOutput::Combine(combines) = output(steps) else {
         panic!("not a combine");
     };
-    assert_eq!((combine.group_by, combine.partitions), (vec![2], 8));
+    assert_eq!(combines.len(), 1);
     assert_eq!(
-        (combine.aggregates.len(), combine.table_bytes),
+        (combines[0].group_by.clone(), combines[0].partitions),
+        (vec![2], 8)
+    );
+    assert_eq!(
+        (combines[0].aggregates.len(), combines[0].table_bytes),
         (1, 4 << 20)
     );
     let ScanOutput::Combine(gather) = output(vec![count_by(2)]) else {
         panic!("not a combine");
     };
-    assert_eq!(gather.partitions, 1);
+    assert_eq!(gather[0].partitions, 1);
+}
+
+#[test]
+fn mixed_grouped_distinct_is_two_computations() {
+    let mixed = FragmentStep::PartialAggregate {
+        group_by: vec![0],
+        aggregates: vec![
+            AggExpr {
+                kind: AggKind::CountStar,
+                column: None,
+                offset: 0,
+            },
+            AggExpr {
+                kind: AggKind::CountDistinct,
+                column: Some(2),
+                offset: 0,
+            },
+        ],
+    };
+    let program = translate(vec![mixed, partials(4)]).unwrap();
+    let ScanOutput::Combine(combines) = &program.output else {
+        panic!("not a combine");
+    };
+    assert_eq!(combines.len(), 2);
+    assert_eq!(combines[0].group_by, vec![0]);
+    assert_eq!(combines[0].aggregates.len(), 1);
+    assert_eq!(combines[0].aggregates[0].kind, AggKind::CountStar);
+    assert_eq!(combines[1].aggregates.len(), 1);
+    assert_eq!(combines[1].aggregates[0].kind, AggKind::CountDistinct);
+    assert_eq!(combines[0].partitions, 4);
+    assert_eq!(combines[1].partitions, 4);
+    assert_eq!(combines[0].table_bytes, 2 << 20);
+    assert_eq!(round_trip(&program), program);
 }
 
 #[test]
@@ -301,10 +338,10 @@ fn a_damaged_program_is_refused() {
     padded.push(0);
     assert!(decode(&padded).is_err());
     let mut zero = translate(vec![count_by(2)]).unwrap();
-    let ScanOutput::Combine(combine) = &mut zero.output else {
+    let ScanOutput::Combine(combines) = &mut zero.output else {
         panic!("not a combine");
     };
-    combine.partitions = 0;
+    combines[0].partitions = 0;
     assert!(decode(&encode_scan_program(&zero)).is_err());
 }
 

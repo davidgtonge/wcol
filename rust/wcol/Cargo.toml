@@ -29,6 +29,8 @@ gzip = ["wcol-engine/gzip", "wcol-engine/scanner-v2-gzip"]
 zstd = ["wcol-engine/zstd"]
 memory-plateau = ["alloc-track-native", "wcol-engine/memory-plateau"]
 native = []
+# Portable SIMD in scanner v2. Requires nightly-2026-05-01.
+simd = ["wcol-engine/simd", "wcol-engine-v2/simd"]
 
 [[test]]
 name = "pipeline_json"

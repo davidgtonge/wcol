@@ -824,6 +824,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
         groups,
         // The smallest table, so every test grows it as far as it can.
         start_groups: 1,
+        growth_factor: 2,
         key_bytes: arena(max_key),
         sketch_bytes: arena(max_sketches),
         io_bytes: record.saturating_add(io),
@@ -2237,7 +2238,7 @@ fn an_oversized_config_fails_before_allocating() {
 
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
-    use wcol_reducer_v2::combine::{Combiner, CombinerConfig, Route};
+    use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_reducer_v2::schema::{Part, APPROX_DISTINCT};
     use wcol_reducer_v2::sketch::{self, Slot};
     let aggs = vec![
@@ -2277,6 +2278,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
         partitions: 4,
         route: Route::Key,
         frame_bytes: MAX_FRAME,
+        mode: CombineMode::LocalAggregate,
     };
     let expect = Combiner::bytes_for(&config).unwrap();
     let before = live_bytes();

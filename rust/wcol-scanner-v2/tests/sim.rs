@@ -579,13 +579,14 @@ fn rows_the_pages_do_not_hold_are_errors() {
 }
 
 /// A footer saying a byte-array chunk's pages hold only dictionary ids, when some hold values,
-/// leaves its column no room in the string buffer: a value that is not empty is too long, an
-/// error naming the column and row group.
+/// leaves its column no room in the string buffer: a packed value that is not empty is too
+/// long, an error naming the column and row group. PLAIN values lent from their page need no
+/// room, so a chunk whose value pages are all PLAIN may still scan.
 #[test]
 fn a_footer_listing_too_little_leaves_values_no_room() {
     let _watchdog = watchdog();
     let (mut rng, mut seen) = (Rng(40), Seen::default());
-    let mut scans = 0;
+    let (mut scans, mut packed) = (0, 0);
     while scans < 100 {
         let (mut file, config, order) = synthetic(&mut rng);
         let chunks: Vec<(usize, usize)> = config
@@ -610,13 +611,21 @@ fn a_footer_listing_too_little_leaves_values_no_room() {
             false,
             |_| {},
         );
-        let too_long = ColumnError {
+        let too_long = Err(Error::Column(ColumnError {
             column: c,
             row_group: g,
             problem: Problem::ValueTooLong,
-        };
-        assert_eq!(scanned, Err(Error::Column(too_long)));
+        }));
+        // A PLAIN page packs too when it follows packed rows within one batch.
+        match file.row_groups[g].chunks[c].packed_value_bytes {
+            0 => assert!(scanned == Ok(()) || scanned == too_long, "{scanned:?}"),
+            _ => {
+                assert_eq!(scanned, too_long);
+                packed += 1;
+            }
+        }
     }
+    assert!(packed > 10, "{packed} of {scans} scans had to pack");
 }
 
 /// A footer saying a column's pages hold no dictionary ids in any row group, when some do,

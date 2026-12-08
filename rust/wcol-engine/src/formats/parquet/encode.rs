@@ -7,7 +7,7 @@ use compact_parquet_thrift::encode::{
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress};
 use crate::stream::OwnedWcolBatch;
-use crate::stream::WcolColumn;
+use crate::stream::{utf8_span, WcolColumn};
 
 const FOOTER_BUDGET: usize = 64 * 1024;
 
@@ -1522,6 +1522,7 @@ fn cell_payload(
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
@@ -1530,7 +1531,7 @@ fn cell_payload(
             if present == 0 {
                 return Ok((0, Payload::Missing));
             }
-            let value = bytes[offsets[row] as usize..offsets[row + 1] as usize].to_vec();
+            let value = utf8_span(offsets, *lengths, bytes, row).to_vec();
             if schema.physical == 7 && value.len() != schema.type_length as usize {
                 return Err("value length does not match FIXED_LEN_BYTE_ARRAY".to_string());
             }

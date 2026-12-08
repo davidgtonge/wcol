@@ -9,14 +9,21 @@
 
 pub mod arena;
 mod bytes;
+mod clock;
 pub mod codec;
 pub mod column;
+pub mod counters;
+pub mod decode;
 pub mod delta;
+pub mod dispatch;
 pub mod encoding;
 pub mod footer;
 pub mod levels;
 pub mod page;
+pub mod predicate;
 pub mod schedule;
+pub mod selection;
+pub mod state;
 #[cfg(test)]
 mod testing;
 
@@ -31,6 +38,12 @@ use column::{
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
 use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
+use wcol_predicate::{CompiledPredicate, Filter};
+
+pub use clock::SourceNs;
+pub use counters::Counters;
+pub use state::{plan_fusion, ColumnRole, Fusion, FusionPlan, PageKernel};
+pub use wcol_predicate::{CmpOp as PredCmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +109,8 @@ pub enum Setting {
     /// No room for a page header.
     HeaderBytes,
     QueuedRowGroups,
+    /// Fused predicates did not compile.
+    Fusion,
 }
 
 impl From<TryReserveError> for Error {
@@ -162,10 +177,11 @@ pub enum Column<'a> {
         values: &'a [f64],
         present: &'a [u8],
     },
-    /// Byte arrays: row `r` is `bytes[offsets[r]..offsets[r + 1]]`, with one more offset than
-    /// rows, the first 0.
+    /// Byte arrays: packed (`lengths` is `None`, `offsets` has one more entry than rows)
+    /// or lent from a pinned page (`lengths` is `Some`, `offsets` are starts in `bytes`).
     Bytes {
         offsets: &'a [u32],
+        lengths: Option<&'a [u32]>,
         bytes: &'a [u8],
         present: &'a [u8],
     },
@@ -198,6 +214,8 @@ pub struct Batch<'a> {
     dictionaries: &'a Dictionaries,
     strings: &'a [u8],
     regions: &'a [Range<usize>],
+    arena: &'a Arena,
+    selection: Option<&'a [u32]>,
 }
 
 impl std::fmt::Debug for Batch<'_> {
@@ -217,7 +235,18 @@ impl<'a> Batch<'a> {
         let outputs: &'a [Output] = self.outputs;
         let columns: &'a [ChunkReader] = self.columns;
         let dictionary = columns[k].dictionary(self.dictionaries);
-        outputs[k].view(self.rows, &strings[self.regions[k].clone()], dictionary)
+        let page = columns[k].page(self.arena);
+        outputs[k].view(
+            self.rows,
+            &strings[self.regions[k].clone()],
+            page,
+            dictionary,
+        )
+    }
+
+    /// Packed selection of this batch when fusion is enabled.
+    pub fn selection(&self) -> Option<&'a [u32]> {
+        self.selection
     }
 }
 
@@ -282,6 +311,11 @@ pub struct Scanner {
     next_op: u64,
     drops: u64,
     failed: Option<Error>,
+    fusion: state::Fusion,
+    selection: selection::Selection,
+    fallback: Vec<Filter>,
+    counters: Counters,
+    source_ns: clock::SourceNs,
 }
 
 /// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
@@ -308,6 +342,7 @@ pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
         bytes::<usize>(config.queued_row_groups),
         bytes::<Buffer>(config.window),
         config.window.saturating_mul(config.read_bytes),
+        selection::words_for(config.batch_rows).saturating_mul(size_of::<u32>()),
     ];
     Ok(parts.into_iter().fold(0, usize::saturating_add))
 }
@@ -335,6 +370,26 @@ fn bytes<T>(len: usize) -> usize {
 fn physical(footer: &Footer, column: usize) -> Physical {
     let layout = footer.columns[column].layout;
     layout.expect("checked").physical
+}
+
+fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
+    valid && if negated { !pass } else { pass }
+}
+
+fn apply_int_present(pred: &wcol_predicate::IntPred, negated: bool, v: i64, present: u8) -> bool {
+    keep_row(pred.test(v), negated, present != 0)
+}
+
+fn physical_tag(physical: Physical) -> i32 {
+    match physical {
+        Physical::Boolean => 0,
+        Physical::Int32 => 1,
+        Physical::Int64 => 2,
+        Physical::Float => 4,
+        Physical::Double => 5,
+        Physical::ByteArray => 6,
+        Physical::FixedLenByteArray(_) => 7,
+    }
 }
 
 fn holds_bytes(physical: Physical) -> bool {
@@ -622,9 +677,58 @@ impl Scanner {
             next_op: 0,
             drops: 0,
             failed: None,
+            fusion: state::Fusion::default(),
+            selection: selection::Selection::all(config.batch_rows),
+            fallback: Vec::new(),
+            counters: Counters::default(),
+            source_ns: clock::SourceNs::default(),
             footer,
             config,
         })
+    }
+
+    /// Compile fused filters. `specs` use planned column indexes. Empty roles materialize every column.
+    pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
+        let n = self.config.columns.len();
+        let meta: Vec<wcol_predicate::ColumnMeta> = (0..n)
+            .map(|k| {
+                let physical = physical(&self.footer, self.config.columns[k]);
+                wcol_predicate::ColumnMeta {
+                    kind: match physical {
+                        Physical::ByteArray | Physical::FixedLenByteArray(_) => {
+                            wcol_predicate::ColumnKind::Text
+                        }
+                        _ => wcol_predicate::ColumnKind::Number,
+                    },
+                    physical: physical_tag(physical),
+                }
+            })
+            .collect();
+        let Some(compiled) = wcol_predicate::compile(&fusion.specs, &meta) else {
+            return Err(Error::Config(Setting::Fusion));
+        };
+        self.fallback = compiled;
+        self.fusion = fusion;
+        Ok(())
+    }
+
+    /// Encoding-level kernel coverage for this scan so far.
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Exclusive nanoseconds of page load versus value decode. Native only; 0 in Wasm.
+    pub fn source_ns(&self) -> SourceNs {
+        self.source_ns
+    }
+
+    /// Packed selection of the current batch, after fused and fallback filters.
+    pub fn selection(&self) -> Option<&[u32]> {
+        if self.fusion.specs.is_empty() {
+            None
+        } else {
+            Some(&self.selection.words)
+        }
     }
 
     /// The buffer read `op` fills, from when [`Action::Read`] asks for it until the host says
@@ -691,7 +795,56 @@ impl Scanner {
             dictionaries: &self.dictionaries,
             strings: &self.strings,
             regions: &self.regions,
+            arena: &self.arena,
+            selection: if self.fusion.specs.is_empty() {
+                None
+            } else {
+                Some(&self.selection.words)
+            },
         }
+    }
+
+    fn apply_fallback(&mut self, rows: usize) -> Result<(), Error> {
+        if self.fallback.is_empty() {
+            return Ok(());
+        }
+        let fallback = std::mem::take(&mut self.fallback);
+        {
+            let batch = Batch {
+                row_group: self.row_groups[0],
+                rows,
+                outputs: &self.outputs,
+                columns: &self.columns,
+                dictionaries: &self.dictionaries,
+                strings: &self.strings,
+                regions: &self.regions,
+                arena: &self.arena,
+                selection: None,
+            };
+            for filter in &fallback {
+                if selection::is_zero(&self.selection.words) {
+                    break;
+                }
+                let column = filter.column() as usize;
+                let fused_specs = self
+                    .fusion
+                    .specs
+                    .iter()
+                    .filter(|spec| spec.column() as usize == column)
+                    .count();
+                let page_unfused = self.columns.get(column).is_some_and(|c| c.needs_fallback());
+                // Unsupported pages evaluate their own rows immediately. A fused kernel
+                // evaluates one spec. Extra same-column specs still go through fallback
+                // when this batch stored values.
+                if page_unfused || fused_specs <= 1 {
+                    continue;
+                }
+                self.counters.residual_rows += rows as u64;
+                retain_fallback(filter, &batch, &mut self.selection.words);
+            }
+        }
+        self.fallback = fallback;
+        Ok(())
     }
 
     /// In order: keep the window full, ask for row groups, load what has arrived, decode.
@@ -783,8 +936,9 @@ impl Scanner {
             for (slot, &index) in self.config.columns.iter().enumerate() {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
-                self.columns
-                    .push(ChunkReader::new(index, g, slot, column, chunk, rows));
+                let mut reader = ChunkReader::new(index, g, slot, column, chunk, rows);
+                reader.with_fusion(&self.fusion, &self.fallback);
+                self.columns.push(reader);
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self
@@ -889,6 +1043,9 @@ impl Scanner {
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
                 strings: &mut [],
+                selection: None,
+                counters: Some(&mut self.counters),
+                source_ns: Some(&mut self.source_ns),
             };
             took = true;
             match self.columns[k].load(input, input_at, &mut cx)? {
@@ -912,6 +1069,12 @@ impl Scanner {
         let Progress::Filling { mut at, mut rows } = self.progress else {
             return Ok(Decode::Waiting);
         };
+        if at == 0 {
+            self.selection.reset(rows);
+            for column in &mut self.columns {
+                column.reset_batch_fusion();
+            }
+        }
         while let Some(&k) = self.order.get(at) {
             let mut cx = Context {
                 arena: &mut self.arena,
@@ -919,6 +1082,9 @@ impl Scanner {
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
                 strings: &mut self.strings[self.regions[k].clone()],
+                selection: Some(&mut self.selection),
+                counters: Some(&mut self.counters),
+                source_ns: Some(&mut self.source_ns),
             };
             let out = &mut self.outputs[k];
             match self.columns[k].fill(rows, out, &mut cx)? {
@@ -951,6 +1117,15 @@ impl Scanner {
                 }
             }
         }
+        self.selection.rows = rows;
+        wcol_predicate::mask::clear_tail(&mut self.selection.words, rows);
+        self.apply_fallback(rows)?;
+        self.counters.batches += 1;
+        self.counters.batch_rows += rows as u64;
+        self.counters.page_arena_peak = self
+            .counters
+            .page_arena_peak
+            .max(self.arena.peak() as u64);
         self.progress = Progress::Lent { rows };
         Ok(Decode::Batch(rows))
     }
@@ -978,6 +1153,89 @@ fn taken<'a>(
     move |i| match i < n {
         true => columns[i].at(),
         false => footer.chunk(row_groups[i / n], config.columns[i % n]).start,
+    }
+}
+
+fn retain_fallback(filter: &Filter, batch: &Batch<'_>, mask: &mut [u32]) {
+    let col = batch.column(filter.column() as usize);
+    match &filter.pred {
+        CompiledPredicate::Int { pred, negated } => match col {
+            Column::Int64 { values, present } => {
+                selection::retain(mask, |row| {
+                    apply_int_present(pred, *negated, values[row], present[row])
+                });
+            }
+            Column::Ids {
+                ids,
+                present,
+                dictionary: Entries::Int32(entries),
+            } => {
+                let (entry_width, from_le) =
+                    (4usize, |b: [u8; 4]| i64::from(i32::from_le_bytes(b)));
+                selection::retain(mask, |row| {
+                    if present[row] == 0 {
+                        return false;
+                    }
+                    let at = ids[row] as usize * entry_width;
+                    let mut le = [0u8; 4];
+                    le.copy_from_slice(&entries[at..at + 4]);
+                    apply_int_present(pred, *negated, from_le(le), 1)
+                });
+            }
+            Column::Ids {
+                ids,
+                present,
+                dictionary: Entries::Int64(entries),
+            } => {
+                selection::retain(mask, |row| {
+                    if present[row] == 0 {
+                        return false;
+                    }
+                    let at = ids[row] as usize * 8;
+                    let mut le = [0u8; 8];
+                    le.copy_from_slice(&entries[at..at + 8]);
+                    apply_int_present(pred, *negated, i64::from_le_bytes(le), 1)
+                });
+            }
+            _ => {}
+        },
+        CompiledPredicate::Float { pred, negated } => match col {
+            Column::Double { values, present } => {
+                selection::retain(mask, |row| {
+                    keep_row(pred.test(values[row]), *negated, present[row] != 0)
+                });
+            }
+            _ => {}
+        },
+        CompiledPredicate::Text(pred) => match col {
+            Column::Bytes {
+                offsets,
+                lengths,
+                bytes,
+                present,
+            } => {
+                wcol_predicate::text::retain_slices(pred, mask, |row| {
+                    (present[row] != 0)
+                        .then(|| wcol_predicate::text::utf8_span(offsets, lengths, bytes, row))
+                });
+            }
+            Column::Ids {
+                ids,
+                present,
+                dictionary: Entries::Bytes(ends, data),
+            } => {
+                wcol_predicate::text::retain_slices(pred, mask, |row| {
+                    if present[row] == 0 {
+                        return None;
+                    }
+                    let id = ids[row] as usize;
+                    let start = if id == 0 { 0 } else { ends[id - 1] as usize };
+                    let end = ends[id] as usize;
+                    Some(&data[start..end])
+                });
+            }
+            _ => {}
+        },
     }
 }
 

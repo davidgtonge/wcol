@@ -7,12 +7,12 @@
 //! Pass B sees the groups in canonical key order and [`admit`]s those above the threshold and
 //! the first tied ones.
 //!
-//! Resident groups are not in key order, so [`cut_table`] runs pass B differently: it orders
-//! only the groups tied at the threshold.
+//! Resident groups are not in key order, so [`cut_table`] runs pass B differently: a bounded
+//! heap of `ties` keys, or one pass of smallest keys when every count is the same.
 
 use crate::heap::{sift_down, sift_up};
 use crate::key;
-use crate::table::{retain, GroupTable};
+use crate::table::{retain_ids, GroupTable};
 
 /// Which groups pass B outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +72,11 @@ pub fn admit(cut: &mut Cut, count: u64) -> bool {
 }
 
 /// Both passes over resident groups, whose counts are word `word` of their rows: keep the
-/// groups above the threshold, and those tied at it up to the last tie kept in key order, found
-/// by selecting among the tied groups alone. `heap` holds `keep` counts, `ids` at least the
-/// table's groups, and `last` a longest key.
+/// groups above the threshold, and those tied at it up to the last tie kept in key order.
+///
+/// Ties are chosen with a bounded heap of `ties` keys, not by collecting every tied group.
+/// When every ranking value is identical, pass A is enough to select the `keep` smallest keys.
+/// `heap` holds `keep` counts, `ids` at least the table's groups, and `last` a longest key.
 pub fn cut_table(
     t: &mut GroupTable,
     word: usize,
@@ -82,27 +84,90 @@ pub fn cut_table(
     ids: &mut [u32],
     last: &mut [u8],
 ) {
-    let len = (0..t.len()).fold(0, |len, id| observe(heap, len, t.row(id)[word]));
-    let Cut::Top { threshold, ties } = cut(heap, len) else {
+    let (n, k) = (t.len(), heap.len());
+    if k == 0 || n <= k {
         return;
-    };
-    let mut tied = 0;
-    for id in 0..t.len() {
-        if t.row(id)[word] == threshold {
-            ids[tied] = id as u32;
-            tied += 1;
+    }
+    let first = t.row(0)[word];
+    let mut all_equal = true;
+    let mut obs = 0;
+    let mut selected = 0;
+    let mut cutoff_len = 0;
+    for id in 0..n {
+        let count = t.row(id)[word];
+        if count != first {
+            all_equal = false;
+        }
+        obs = observe(heap, obs, count);
+        if all_equal {
+            selected = consider_smallest(t, &mut ids[..k], selected, last, &mut cutoff_len, id);
         }
     }
-    // The threshold is a kept count, so at least one tie is kept, and every kept tie is a
-    // group: `0 < ties <= tied`.
-    let by_key = |&a: &u32, &b: &u32| key::cmp(t.key(a as usize), t.key(b as usize));
-    let (_, &mut cutoff, _) = ids[..tied].select_nth_unstable_by(ties - 1, by_key);
-    let cutoff = t.key(cutoff as usize);
-    last[..cutoff.len()].copy_from_slice(cutoff);
-    let last = &last[..cutoff.len()];
-    retain(t, |key, row| {
-        row[word] > threshold || row[word] == threshold && key::cmp(key, last).is_le()
-    });
+    if all_equal {
+        retain_ids(t, &mut ids[..k]);
+        return;
+    }
+    let Cut::Top { threshold, ties } = cut(heap, obs) else {
+        return;
+    };
+    let mut above = 0;
+    for id in 0..n {
+        if t.row(id)[word] > threshold {
+            ids[above] = id as u32;
+            above += 1;
+        }
+    }
+    let mut selected = 0;
+    let mut cutoff_len = 0;
+    for id in 0..n {
+        if t.row(id)[word] == threshold {
+            selected =
+                consider_smallest(t, &mut ids[above..k], selected, last, &mut cutoff_len, id);
+        }
+    }
+    debug_assert_eq!(selected, ties);
+    retain_ids(t, &mut ids[..k]);
+}
+
+/// Keep the `heap.len()` smallest keys: a max-heap, `last` caching the largest of them.
+fn consider_smallest(
+    t: &GroupTable,
+    heap: &mut [u32],
+    len: usize,
+    last: &mut [u8],
+    cutoff_len: &mut usize,
+    id: usize,
+) -> usize {
+    let k = heap.len();
+    if len < k {
+        heap[len] = id as u32;
+        let len = len + 1;
+        if len == k {
+            for i in (0..k / 2).rev() {
+                sift_key(t, heap, i);
+            }
+            *cutoff_len = cache_key(t, heap[0], last);
+        }
+        return len;
+    }
+    if key::cmp(t.key(id), &last[..*cutoff_len]).is_ge() {
+        return len;
+    }
+    heap[0] = id as u32;
+    sift_key(t, heap, 0);
+    *cutoff_len = cache_key(t, heap[0], last);
+    len
+}
+
+fn cache_key(t: &GroupTable, id: u32, last: &mut [u8]) -> usize {
+    let key = t.key(id as usize);
+    last[..key.len()].copy_from_slice(key);
+    key.len()
+}
+
+fn sift_key(t: &GroupTable, heap: &mut [u32], i: usize) {
+    let less = |a: u32, b: u32| key::cmp(t.key(a as usize), t.key(b as usize)).is_gt();
+    sift_down(heap, i, less);
 }
 
 #[cfg(test)]
@@ -180,6 +245,31 @@ mod tests {
         let counts = [3, 9, 3, 3, 9, 3];
         assert_eq!(top(&counts, &[5, 4, 3, 2, 1, 0], 4), [0, 1, 2, 4]);
         assert_eq!(top(&counts, &[0, 1, 2, 3, 4, 5], 2), [1, 4]);
+    }
+
+    #[test]
+    fn all_equal_counts_keep_the_smallest_keys() {
+        let n = 80;
+        let keep = 7;
+        let mut rows = Groups::new(1);
+        for i in 0..n {
+            let mut key = (i as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .to_be_bytes()
+                .to_vec();
+            key.resize(8 + i % 3, 0);
+            rows.push(&key, &[1]);
+        }
+        let mut t = GroupTable::new(n, n * 10, 0, 1).unwrap();
+        upsert(&mut t, &[Agg::Count], rows.all()).unwrap();
+        let mut expect: Vec<_> = (0..n).map(|i| rows.key(i).to_vec()).collect();
+        expect.sort();
+        expect.truncate(keep);
+        let (mut heap, mut ids, mut last) = (vec![0; keep], vec![0; n], vec![0; 10]);
+        cut_table(&mut t, 0, &mut heap, &mut ids, &mut last);
+        let mut got: Vec<_> = (0..t.len()).map(|id| t.key(id).to_vec()).collect();
+        got.sort();
+        assert_eq!(got, expect);
     }
 
     #[test]

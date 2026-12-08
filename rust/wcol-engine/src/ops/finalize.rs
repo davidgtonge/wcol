@@ -318,7 +318,7 @@ mod tests {
         let batch = finalized_groups_batch(&snap).unwrap();
         let mut columns = Vec::new();
         let view = batch.view_with(&mut columns);
-        let crate::stream::WcolColumn::Utf8 { offsets, bytes, .. } = view.columns[1] else {
+        let crate::stream::WcolColumn::Utf8 { lengths: None, offsets, bytes, .. } = view.columns[1] else {
             panic!("expected text");
         };
         let text = |row: usize| {

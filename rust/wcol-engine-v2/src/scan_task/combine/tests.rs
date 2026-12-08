@@ -6,9 +6,10 @@ use wcol_engine::for_v2::ir::ColumnKind;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
 use wcol_engine::for_v2::query::{PartialKeyPart, PartialStat};
 use wcol_engine::for_v2::stream::DictionaryValues;
-use wcol_reducer_v2::schema::read_key;
+use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
 use crate::reducer_v2::frames::snapshot_of;
+use crate::scan_task::split_combine::{end_stream, group_rows, project_frames, reduce};
 
 const INT64: i32 = 2;
 const DOUBLE: i32 = 5;
@@ -28,6 +29,8 @@ fn catalog() -> Vec<CatalogColumn> {
         column("g", ColumnKind::Number, INT64),
         column("f", ColumnKind::Number, DOUBLE),
         column("s", ColumnKind::Text, BYTE_ARRAY),
+        column("g2", ColumnKind::Number, INT64),
+        column("g3", ColumnKind::Number, INT64),
     ]
 }
 
@@ -92,6 +95,7 @@ fn values_are_read_in_every_column_shape() {
         ),
         (
             WcolColumn::Utf8 {
+                lengths: None,
                 column: 0,
                 offsets: &[0, 3, 3],
                 bytes: b"xyz",
@@ -127,6 +131,45 @@ fn text_is_keyed_by_its_hash_only_when_hashed() {
 fn groups_go_by_their_group_and_keyless_partials_by_the_whole_key() {
     assert_eq!(route(&[3]), Route::Group);
     assert_eq!(route(&[]), Route::Key);
+}
+
+/// Unique keys fill a small table, Adaptive switches to forwarding, and later rows still
+/// merge to the same groups.
+#[test]
+fn unique_keys_switch_to_forward_from_the_scan() {
+    let n = 80;
+    let catalog = catalog();
+    let job_of =
+        |table_bytes| combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], table_bytes);
+    let small = config(&job_of(0), &catalog, SLOT).err();
+    let Some(Unsupported::Budget(least)) = small else {
+        panic!("{small:?}");
+    };
+    let job = job_of(least as u64 + 4096);
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
+    assert!(!output.combiner.forwarding());
+    let ints: Vec<i64> = (0..n as i64).collect();
+    let nulls = vec![1u8; n];
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: &ints,
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let (frames, _) = run(&mut output, &batch, &SelectionMask::all(n), 2);
+    let mut by_key: BTreeMap<String, u64> = BTreeMap::new();
+    for (_, payload) in &frames {
+        for group in snapshot_of(&schema, payload).unwrap().groups {
+            *by_key.entry(format!("{:?}", group.key)).or_insert(0) += group.stats[0].count;
+        }
+    }
+    assert_eq!(by_key.len(), n);
+    assert!(by_key.values().all(|&c| c == 2), "{by_key:?}");
 }
 
 #[test]
@@ -180,6 +223,7 @@ impl Rows {
                 nulls: &self.nulls,
             },
             WcolColumn::Utf8 {
+                lengths: None,
                 column: 2,
                 offsets: &self.offsets,
                 bytes: &self.bytes,
@@ -220,6 +264,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         nulls: &present,
     };
     let text = WcolColumn::Utf8 {
+        lengths: None,
         column: 2,
         offsets: &[0, 1, 1, 2],
         bytes: b"ab",
@@ -500,6 +545,211 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
     assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
 }
 
+/// Three dictionary columns: a tuple is keyed once, later rows take its group, and a flush
+/// or a new dictionary drops the mapping. Duplicate dictionary entries with equal values
+/// still share a group.
+#[test]
+fn dictionary_id_tuples_map_to_groups_until_a_flush() {
+    let catalog = catalog();
+    let job = combine(
+        vec![0, 3, 4],
+        vec![agg(AggKind::CountStar, None, 0)],
+        4 << 20,
+    );
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let schema = config.schema.clone();
+    let mut keyed = Keyed::new(&schema, &config, 8);
+    let mut combiner = Combiner::new(config).unwrap();
+    let os = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::Int(Arc::new(vec![1, 2])),
+    };
+    let ua = DictionaryValues {
+        column: 3,
+        entries: DictEntries::Int(Arc::new(vec![10, 20, 10])),
+        ..os.clone()
+    };
+    let refresh = DictionaryValues {
+        column: 4,
+        entries: DictEntries::Int(Arc::new(vec![0, 1])),
+        ..os.clone()
+    };
+    let present = [1u8; 8];
+    let columns = [
+        WcolColumn::DictId {
+            column: 0,
+            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
+            nulls: &present,
+            dictionary: &os,
+        },
+        WcolColumn::DictId {
+            column: 3,
+            ids: &[0, 1, 0, 2, 1, 0, 2, 1],
+            nulls: &present,
+            dictionary: &ua,
+        },
+        WcolColumn::DictId {
+            column: 4,
+            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
+            nulls: &present,
+            dictionary: &refresh,
+        },
+    ];
+    keyed.keep(None, 8);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
+    // (1,10,0), (2,20,1), (1,10,0), (1,10,0) via ua entry 2, (2,20,1), ...
+    assert_eq!(keyed.n_keys, 3);
+    keyed.look_up(&mut combiner).unwrap();
+    let (a, b, dup) = (keyed.ids[0], keyed.ids[1], keyed.ids[2]);
+    assert_eq!(dup, a, "equal logical values share a group");
+    assert_ne!(a, b);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
+    assert_eq!(keyed.n_keys, 0);
+    assert!(keyed.refs[..8].iter().all(|&r| r == GIVEN));
+    assert_eq!(keyed.groups[..8], [a, b, a, a, b, a, a, b]);
+    assert!(
+        keyed.stats.dict_hits >= 8,
+        "later rows of known tuples skip put_key: {:?}",
+        keyed.stats
+    );
+    assert_eq!(keyed.stats.keys_built, 3);
+    keyed.flushed();
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
+    assert_eq!(keyed.n_keys, 3, "a flush drops cached groups");
+    keyed.look_up(&mut combiner).unwrap();
+    let next_os = DictionaryValues {
+        scope: 1,
+        ..os.clone()
+    };
+    let next_ua = DictionaryValues {
+        scope: 1,
+        ..ua.clone()
+    };
+    let next_refresh = DictionaryValues {
+        scope: 1,
+        ..refresh.clone()
+    };
+    let columns = [
+        WcolColumn::DictId {
+            column: 0,
+            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
+            nulls: &present,
+            dictionary: &next_os,
+        },
+        WcolColumn::DictId {
+            column: 3,
+            ids: &[0, 1, 0, 2, 1, 0, 2, 1],
+            nulls: &present,
+            dictionary: &next_ua,
+        },
+        WcolColumn::DictId {
+            column: 4,
+            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
+            nulls: &present,
+            dictionary: &next_refresh,
+        },
+    ];
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
+    assert_eq!(keyed.n_keys, 3, "a new dictionary drops cached groups");
+}
+
+/// A cardinality product over the cache budget hashes packed dictionary ids instead of
+/// allocating a dense table, and still maps a seen tuple to its group.
+#[test]
+fn a_large_dictionary_product_hashes_id_tuples() {
+    let catalog = catalog();
+    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let schema = config.schema.clone();
+    let mut keyed = Keyed::new(&schema, &config, 6);
+    let mut combiner = Combiner::new(config).unwrap();
+    let left = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+    };
+    let right = DictionaryValues {
+        column: 3,
+        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+        ..left.clone()
+    };
+    let present = [1u8; 6];
+    let columns = [
+        WcolColumn::DictId {
+            column: 0,
+            ids: &[3, 9, 3, 1, 9, 3],
+            nulls: &present,
+            dictionary: &left,
+        },
+        WcolColumn::DictId {
+            column: 3,
+            ids: &[7, 2, 7, 4, 2, 7],
+            nulls: &present,
+            dictionary: &right,
+        },
+    ];
+    keyed.keep(None, 6);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..6), Ok(6));
+    assert_eq!(keyed.n_keys, 3);
+    assert!(
+        keyed.cache.bytes() <= DICT_CACHE_BYTES,
+        "cache {} bytes",
+        keyed.cache.bytes()
+    );
+    keyed.look_up(&mut combiner).unwrap();
+    let (a, b, c) = (keyed.ids[0], keyed.ids[1], keyed.ids[2]);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..6), Ok(6));
+    assert_eq!(keyed.n_keys, 0);
+    assert_eq!(keyed.refs[..6], [GIVEN; 6]);
+    assert_eq!(keyed.groups[..6], [a, b, a, c, b, a]);
+}
+
+/// A PLAIN key part next to a dictionary column keeps the canonical path: later batches
+/// write keys again.
+#[test]
+fn mixed_encodings_keep_the_canonical_key_path() {
+    let catalog = catalog();
+    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let schema = config.schema.clone();
+    let mut keyed = Keyed::new(&schema, &config, 4);
+    let mut combiner = Combiner::new(config).unwrap();
+    let dict = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::Int(Arc::new(vec![10, 20])),
+    };
+    let present = [1u8; 4];
+    let ints = [1i64, 1, 2, 1];
+    let columns = [
+        WcolColumn::DictId {
+            column: 0,
+            ids: &[0, 0, 1, 0],
+            nulls: &present,
+            dictionary: &dict,
+        },
+        WcolColumn::I64 {
+            column: 3,
+            values: &ints,
+            nulls: &present,
+        },
+    ];
+    keyed.keep(None, 4);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..4), Ok(4));
+    assert_eq!(keyed.n_keys, 3);
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..4), Ok(4));
+    assert_eq!(
+        keyed.n_keys, 3,
+        "PLAIN parts do not cache groups by dict id"
+    );
+    assert!(keyed.refs[..4].iter().all(|&r| r != GIVEN));
+}
+
 /// With no key, nothing is keyed but the one empty key, when a row is kept; each row takes the
 /// one group from the selection, from a row within a word, and a dropped row none, even one
 /// that had a group. A combiner with no room for the group stops at the first kept row.
@@ -556,6 +806,7 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
     let words: Vec<u8> = (0..n).flat_map(|r| vec![b'a' + r as u8; long]).collect();
     let offsets: Vec<u32> = (0..=n).map(|r| (r * long) as u32).collect();
     let column = [WcolColumn::Utf8 {
+        lengths: None,
         column: 2,
         offsets: &offsets,
         bytes: &words,
@@ -580,6 +831,7 @@ fn a_key_longer_than_a_frame_holds_is_an_error() {
     let (schema, inputs, mut keyed) = keying(vec![2], 2);
     let long = vec![b'x'; SLOT];
     let column = [WcolColumn::Utf8 {
+        lengths: None,
         column: 2,
         offsets: &[0, 1, 1 + SLOT as u32],
         bytes: &[b"a".as_slice(), &long].concat(),
@@ -910,4 +1162,586 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
         *into = (into.0 + 1, into.1 + present);
     }
     assert_eq!(merged, expected);
+}
+
+/// Keyless integer offsets share one column fold: `SUM(x + k)` is `Σx + k·n`, `MIN(x + 10)`
+/// is `min + 10`, and `COUNT(x)` is the present count.
+#[test]
+fn keyless_integer_offsets_share_one_column_fold() {
+    let n = 40;
+    let catalog = catalog();
+    let values: Vec<i64> = (0..n as i64).collect();
+    let nulls: Vec<u8> = (0..n).map(|r| u8::from(r % 5 != 4)).collect();
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: &values,
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let selection = every_third_dropped(n);
+    let mut aggregates = vec![
+        agg(AggKind::CountStar, None, 0),
+        agg(AggKind::Count, Some(0), 0),
+        agg(AggKind::Min, Some(0), 10),
+        agg(AggKind::Max, Some(0), -3),
+    ];
+    aggregates.extend((0..90).map(|k| agg(AggKind::Sum, Some(0), k as i8)));
+    let job = combine(vec![], aggregates, 4 << 20);
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
+    assert!(output.fold.is_some(), "keyless integer aggregates compile");
+    let (frames, _) = run(&mut output, &batch, &selection, 1);
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    let mut merged = vec![Stat::default(); schema.aggs().len()];
+    for (_, payload) in &frames {
+        for group in snapshot_of(&schema, payload).unwrap().groups {
+            for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
+            {
+                *state = state.merge(Stat::of(agg_kind, stat), agg_kind);
+            }
+        }
+    }
+    let mut expected = vec![Stat::default(); schema.aggs().len()];
+    for r in (0..n).filter(|&r| selection.is_selected(r)) {
+        let present = r % 5 != 4;
+        let x = r as i128;
+        let row = {
+            let mut states = vec![
+                Stat::one(true, 0, 0.0),
+                Stat::one(present, 0, 0.0),
+                Stat::one(present, x + 10, 0.0),
+                Stat::one(present, x - 3, 0.0),
+            ];
+            states.extend((0..90).map(|k| Stat::one(present, x + k, 0.0)));
+            states
+        };
+        for ((state, next), &agg_kind) in expected.iter_mut().zip(row).zip(schema.aggs()) {
+            *state = state.merge(next, agg_kind);
+        }
+    }
+    assert_eq!(merged, expected);
+}
+
+/// An all-null integer column still produces empty SUM/MIN (SQL NULL) while COUNT(*) counts
+/// kept rows.
+#[test]
+fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
+    let n = 16;
+    let catalog = catalog();
+    let values = vec![7i64; n];
+    let nulls = vec![0u8; n];
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: &values,
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let job = combine(
+        vec![],
+        vec![
+            agg(AggKind::CountStar, None, 0),
+            agg(AggKind::Count, Some(0), 0),
+            agg(AggKind::Sum, Some(0), 2),
+            agg(AggKind::Min, Some(0), 10),
+        ],
+        4 << 20,
+    );
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
+    assert!(output.fold.is_some());
+    let selection = SelectionMask::all(n);
+    let (frames, _) = run(&mut output, &batch, &selection, 1);
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    let mut merged = vec![Stat::default(); 4];
+    for (_, payload) in &frames {
+        for group in snapshot_of(&schema, payload).unwrap().groups {
+            for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
+            {
+                *state = state.merge(Stat::of(agg_kind, stat), agg_kind);
+            }
+        }
+    }
+    assert_eq!(
+        merged,
+        [
+            Stat {
+                count: n as u64,
+                int: 0,
+                float: 0.0
+            },
+            Stat::default(),
+            Stat::default(),
+            Stat::default(),
+        ]
+    );
+}
+
+fn keyless_job(aggregates: Vec<AggExpr>) -> Combine {
+    combine(vec![], aggregates, 4 << 20)
+}
+
+fn merge_frames(schema: &Schema, frames: &[(u32, Vec<u8>)]) -> Vec<Stat> {
+    let mut merged = vec![Stat::default(); schema.aggs().len()];
+    for (_, payload) in frames {
+        for group in snapshot_of(schema, payload).unwrap().groups {
+            for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
+            {
+                *state = state.merge(Stat::of(agg_kind, stat), agg_kind);
+            }
+        }
+    }
+    merged
+}
+
+fn take_keyless(
+    aggregates: Vec<AggExpr>,
+    values: &[i64],
+    nulls: &[u8],
+    selection: &SelectionMask,
+) -> Vec<Stat> {
+    let catalog = catalog();
+    let column = WcolColumn::I64 {
+        column: 0,
+        values,
+        nulls,
+    };
+    let columns = [column];
+    let batch = WcolBatch {
+        row_count: values.len(),
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let job = keyless_job(aggregates);
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, values.len().max(1)).unwrap();
+    assert!(output.fold.is_some());
+    let (frames, _) = run(&mut output, &batch, selection, 1);
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    merge_frames(&schema, &frames)
+}
+
+/// `x + k` that does not fit in `i64` is still accumulated in `i128`, including negative offsets.
+#[test]
+fn keyless_fold_keeps_i64_offset_overflow_in_i128() {
+    let values = [i64::MAX, i64::MAX, i64::MIN];
+    let nulls = [1, 1, 1];
+    let selection = SelectionMask::all(3);
+    let aggregates = vec![
+        agg(AggKind::Sum, Some(0), 1),
+        agg(AggKind::Sum, Some(0), -1),
+        agg(AggKind::Min, Some(0), 1),
+        agg(AggKind::Max, Some(0), -1),
+        agg(AggKind::Min, Some(0), -128),
+        agg(AggKind::Max, Some(0), 127),
+    ];
+    let merged = take_keyless(aggregates, &values, &nulls, &selection);
+    let n = 3i128;
+    let sum = i128::from(i64::MAX) * 2 + i128::from(i64::MIN);
+    assert_eq!(
+        merged,
+        [
+            Stat {
+                count: 3,
+                int: sum + n,
+                float: 0.0
+            },
+            Stat {
+                count: 3,
+                int: sum - n,
+                float: 0.0
+            },
+            Stat {
+                count: 3,
+                int: i128::from(i64::MIN) + 1,
+                float: 0.0
+            },
+            Stat {
+                count: 3,
+                int: i128::from(i64::MAX) - 1,
+                float: 0.0
+            },
+            Stat {
+                count: 3,
+                int: i128::from(i64::MIN) - 128,
+                float: 0.0
+            },
+            Stat {
+                count: 3,
+                int: i128::from(i64::MAX) + 127,
+                float: 0.0
+            },
+        ]
+    );
+}
+
+/// No rows, and a selection that keeps none, leave SUM/MIN empty and COUNT(*) at zero.
+#[test]
+fn empty_input_and_empty_selection_leave_sum_empty() {
+    let aggregates = vec![
+        agg(AggKind::CountStar, None, 0),
+        agg(AggKind::Sum, Some(0), 5),
+        agg(AggKind::Min, Some(0), -2),
+    ];
+    let empty = take_keyless(aggregates.clone(), &[], &[], &SelectionMask::all(0));
+    assert_eq!(empty, vec![Stat::default(); 3]);
+    let values = [1i64, 2, 3];
+    let nulls = [1, 1, 1];
+    let none = take_keyless(
+        aggregates,
+        &values,
+        &nulls,
+        &SelectionMask::with_rows(values.len()),
+    );
+    assert_eq!(none, vec![Stat::default(); 3]);
+}
+
+/// Two batches merged through the combiner equal one fold of their concatenation.
+#[test]
+fn two_keyless_partials_merge_to_the_full_fold() {
+    let catalog = catalog();
+    let aggregates = vec![
+        agg(AggKind::CountStar, None, 0),
+        agg(AggKind::Sum, Some(0), -7),
+        agg(AggKind::Min, Some(0), 4),
+        agg(AggKind::Max, Some(0), -3),
+    ];
+    let job = keyless_job(aggregates.clone());
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    let left = [i64::MAX, 0];
+    let right = [i64::MIN, 12];
+    let nulls = [1, 1];
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, 2).unwrap();
+    assert!(output.fold.is_some());
+    let left_cols = [WcolColumn::I64 {
+        column: 0,
+        values: &left,
+        nulls: &nulls,
+    }];
+    output
+        .take(
+            &WcolBatch {
+                row_count: 2,
+                dict_scope: 0,
+                columns: &left_cols,
+            },
+            Some(&SelectionMask::all(2)),
+        )
+        .unwrap();
+    let right_cols = [WcolColumn::I64 {
+        column: 0,
+        values: &right,
+        nulls: &nulls,
+    }];
+    output
+        .take(
+            &WcolBatch {
+                row_count: 2,
+                dict_scope: 0,
+                columns: &right_cols,
+            },
+            Some(&SelectionMask::all(2)),
+        )
+        .unwrap();
+    output.end();
+    let mut frames = Vec::new();
+    let mut slot = vec![0; SLOT];
+    while let Some(port) = output.combiner.next_partition() {
+        let n = output.write(port, &mut slot).unwrap();
+        frames.push((port, slot[HEADER_BYTES..n].to_vec()));
+    }
+    let merged = merge_frames(&schema, &frames);
+    let both = [i64::MAX, 0, i64::MIN, 12];
+    let once = take_keyless(aggregates, &both, &[1, 1, 1, 1], &SelectionMask::all(4));
+    assert_eq!(merged, once);
+}
+
+fn least_table_bytes(job: &Combine, catalog: &[CatalogColumn]) -> u64 {
+    let small = config(job, catalog, SLOT).err();
+    let Some(Unsupported::Budget(least)) = small else {
+        panic!("{small:?}");
+    };
+    least as u64 + 4096
+}
+
+/// Drive `output` over `batch` `times`, draining through a buffer smaller than a frame so
+/// each write is refused until the slot is whole: the scan task's backpressure.
+fn run_tiny(
+    output: &mut CombineOutput,
+    batch: &WcolBatch<'_>,
+    selection: &SelectionMask,
+    times: usize,
+) -> (Vec<u8>, usize) {
+    let mut frames = Vec::new();
+    let mut slot = vec![0; SLOT];
+    let mut drain = |output: &mut CombineOutput| {
+        while let Some(port) = output.pending_port() {
+            assert_eq!(output.write(port, &mut slot[..HEADER_BYTES - 1]), Ok(0));
+            let n = output.write(port, &mut slot).unwrap();
+            assert!(n >= HEADER_BYTES);
+            if n > HEADER_BYTES {
+                frames.extend_from_slice(&slot[..n]);
+            }
+        }
+    };
+    let mut takes = 0;
+    for _ in 0..times {
+        output.take(batch, Some(selection)).unwrap();
+        takes += 1;
+        drain(output);
+        while output.resuming() {
+            output.resume(batch).unwrap();
+            takes += 1;
+            drain(output);
+        }
+    }
+    output.end();
+    drain(output);
+    (frames, takes)
+}
+
+fn reduce_counts(schema: &Schema, streams: &[&[u8]]) -> BTreeMap<Vec<u8>, Vec<u64>> {
+    let mut owned: Vec<Vec<u8>> = streams.iter().map(|s| (*s).to_vec()).collect();
+    for frames in &mut owned {
+        end_stream(frames);
+    }
+    let refs: Vec<&[u8]> = owned.iter().map(|s| s.as_slice()).collect();
+    let reduced = reduce(schema.clone(), &refs, 4 << 20, 0, None, None).unwrap();
+    let mut counts = BTreeMap::new();
+    for (key, row) in group_rows(schema, &reduced.bytes).unwrap() {
+        counts.insert(key, row);
+    }
+    counts
+}
+
+/// Duplicate values across two scanners and mid-batch flushes fold to one distinct count
+/// per (group, value). The same batch taken twice does not double COUNT(DISTINCT).
+#[test]
+fn distinct_values_are_counted_once_across_scans_flushes_and_reducers() {
+    let n = 400;
+    let catalog = catalog();
+    let g: Vec<i64> = (0..n as i64).map(|r| r % 7).collect();
+    let v: Vec<i64> = (0..n as i64).map(|r| r % 11).collect();
+    let present = vec![1u8; n];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &[
+            WcolColumn::I64 {
+                column: 0,
+                values: &g,
+                nulls: &present,
+            },
+            WcolColumn::I64 {
+                column: 3,
+                values: &v,
+                nulls: &present,
+            },
+        ],
+    };
+    let selection = SelectionMask::all(n);
+    let job = |table_bytes| {
+        combine(
+            vec![0],
+            vec![agg(AggKind::CountDistinct, Some(3), 0)],
+            table_bytes,
+        )
+    };
+    let schema = config(&job(4 << 20), &catalog, SLOT).unwrap().schema;
+    assert!(schema.pairs());
+
+    let mut unique = std::collections::BTreeSet::new();
+    for r in 0..n {
+        unique.insert((g[r], v[r]));
+    }
+    let mut expected: BTreeMap<i64, u64> = BTreeMap::new();
+    for (group, _) in unique {
+        *expected.entry(group).or_insert(0) += 1;
+    }
+
+    let mut one = CombineOutput::open(&job(4 << 20), &catalog, SLOT, n).unwrap();
+    let (frames_one, _) = run_tiny(&mut one, &batch, &selection, 1);
+    let once = reduce_counts(&schema, &[&frames_one]);
+
+    let mut flushed = CombineOutput::open(
+        &job(least_table_bytes(&job(0), &catalog)),
+        &catalog,
+        SLOT,
+        n,
+    )
+    .unwrap();
+    let (frames_flush, takes) = run_tiny(&mut flushed, &batch, &selection, 1);
+    assert!(takes > 1, "a small table flushes mid-batch: {takes} takes");
+    let after_flush = reduce_counts(&schema, &[&frames_flush]);
+    assert_eq!(after_flush, once);
+
+    let mut first = CombineOutput::open(&job(4 << 20), &catalog, SLOT, n).unwrap();
+    let mut second = CombineOutput::open(&job(4 << 20), &catalog, SLOT, n).unwrap();
+    let (frames_a, _) = run_tiny(&mut first, &batch, &selection, 1);
+    let (frames_b, _) = run_tiny(&mut second, &batch, &selection, 1);
+    let across_scans = reduce_counts(&schema, &[&frames_a, &frames_b]);
+    assert_eq!(across_scans, once, "two scanners send the same pairs");
+
+    let mut twice = CombineOutput::open(&job(4 << 20), &catalog, SLOT, n).unwrap();
+    let (frames_twice, _) = run_tiny(&mut twice, &batch, &selection, 2);
+    let after_twice = reduce_counts(&schema, &[&frames_twice]);
+    assert_eq!(
+        after_twice, once,
+        "a second take of the same batch is not a new value"
+    );
+
+    let mut got: BTreeMap<i64, u64> = BTreeMap::new();
+    for (key, row) in once {
+        let parts: Vec<_> = read_key(schema.output(), &key).collect();
+        let Part::Int(group) = parts[0] else {
+            panic!("{parts:?}");
+        };
+        got.insert(group, row[0]);
+    }
+    assert_eq!(got, expected);
+}
+
+/// A group whose distinct column is exclusively NULL still arrives from COUNT(*). Empty
+/// distinct state is identity: COUNT(DISTINCT) is 0, COUNT(*) is the rows.
+#[test]
+fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream() {
+    let catalog = catalog();
+    let g = [0i64, 0, 0, 1, 1];
+    let v = [10i64, 11, 10, 0, 0];
+    let g_nulls = [1u8; 5];
+    let v_nulls = [1u8, 1, 1, 0, 0];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: &g,
+            nulls: &g_nulls,
+        },
+        WcolColumn::I64 {
+            column: 3,
+            values: &v,
+            nulls: &v_nulls,
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: 5,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let selection = SelectionMask::all(5);
+    let ordinary = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let distinct = combine(
+        vec![0],
+        vec![agg(AggKind::CountDistinct, Some(3), 0)],
+        4 << 20,
+    );
+    let mixed = vec![
+        agg(AggKind::CountStar, None, 0),
+        agg(AggKind::CountDistinct, Some(3), 0),
+    ];
+    let union =
+        crate::reducer_v2::schema(&[0], &crate::reducer_v2::folded(&mixed), &catalog).unwrap();
+    let mut ord = CombineOutput::open(&ordinary, &catalog, SLOT, 5).unwrap();
+    let mut dist = CombineOutput::open(&distinct, &catalog, SLOT, 5).unwrap();
+    let (ord_frames, _) = run_tiny(&mut ord, &batch, &selection, 1);
+    let (dist_frames, _) = run_tiny(&mut dist, &batch, &selection, 1);
+    let ord_schema = config(&ordinary, &catalog, SLOT).unwrap().schema;
+    let dist_schema = config(&distinct, &catalog, SLOT).unwrap().schema;
+    let ord_reduced = {
+        let mut frames = ord_frames.clone();
+        end_stream(&mut frames);
+        reduce(ord_schema.clone(), &[&frames], 4 << 20, 0, None, None).unwrap()
+    };
+    let dist_reduced = {
+        let mut frames = dist_frames.clone();
+        end_stream(&mut frames);
+        reduce(dist_schema.clone(), &[&frames], 4 << 20, 0, None, None).unwrap()
+    };
+    let mut ord_union = project_frames(&ord_schema, &union, &ord_reduced.bytes).unwrap();
+    let mut dist_union = project_frames(&dist_schema, &union, &dist_reduced.bytes).unwrap();
+    end_stream(&mut ord_union);
+    end_stream(&mut dist_union);
+    let merged = reduce(
+        union.clone(),
+        &[&ord_union, &dist_union],
+        4 << 20,
+        0,
+        None,
+        None,
+    )
+    .unwrap();
+    let groups = group_rows(&union, &merged.bytes).unwrap();
+    let mut by_group: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    for (key, row) in groups {
+        let parts: Vec<_> = read_key(&union, &key).collect();
+        let Part::Int(group) = parts[0] else {
+            panic!("{parts:?}");
+        };
+        by_group.insert(group, (row[0], row[1]));
+    }
+    assert_eq!(by_group.get(&0), Some(&(3, 2)), "{by_group:?}");
+    assert_eq!(
+        by_group.get(&1),
+        Some(&(2, 0)),
+        "all-NULL distinct values: COUNT(*) from the ordinary stream, COUNT(DISTINCT) identity {by_group:?}"
+    );
+}
+
+/// Group-key routing sends every pair of a heavy group to one reducer. Pair routing hashes
+/// the whole (group, value) key, so the distinct work spreads — only valid once a later
+/// reducer has globally deduplicated pairs, before counts add.
+#[test]
+fn pair_routing_spreads_a_skewed_distinct_column_that_group_routing_concentrates() {
+    let catalog = catalog();
+    let job = combine(
+        vec![0],
+        vec![agg(AggKind::CountDistinct, Some(3), 0)],
+        4 << 20,
+    );
+    let mut cfg = config(&job, &catalog, SLOT).unwrap();
+    assert_eq!(cfg.route, Route::Group);
+    cfg.partitions = 8;
+    let schema = cfg.schema.clone();
+    cfg.route = Route::Group;
+    let by_group = Combiner::new(cfg.clone()).unwrap();
+    cfg.route = Route::Key;
+    let by_pair = Combiner::new(cfg).unwrap();
+
+    let heavy = 4_000i64;
+    let light_groups = 7i64;
+    let light_values = 8i64;
+    let mut key = vec![0u8; schema.max_key_bytes()];
+    let mut loads = |combiner: &Combiner| {
+        let mut load = vec![0u64; 8];
+        for v in 0..heavy {
+            let n = put_key(&schema, &[Part::Int(0), Part::Int(v)], &mut key).unwrap();
+            load[combiner.partition(&key[..n]) as usize] += 1;
+        }
+        for g in 1..=light_groups {
+            for v in 0..light_values {
+                let n = put_key(&schema, &[Part::Int(g), Part::Int(v)], &mut key).unwrap();
+                load[combiner.partition(&key[..n]) as usize] += 1;
+            }
+        }
+        load
+    };
+    let group_load = loads(&by_group);
+    let pair_load = loads(&by_pair);
+    let group_max = *group_load.iter().max().unwrap();
+    let pair_max = *pair_load.iter().max().unwrap();
+    assert!(
+        group_max >= heavy as u64,
+        "group routing keeps the heavy group's pairs together: {group_load:?}"
+    );
+    assert!(
+        pair_max * 2 < group_max,
+        "pair routing spreads that work: group {group_load:?} pair {pair_load:?}"
+    );
+    assert!(
+        pair_load.iter().filter(|&&n| n > 0).count() >= 4,
+        "pair routing uses several reducers: {pair_load:?}"
+    );
 }

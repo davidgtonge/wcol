@@ -356,7 +356,15 @@ pub fn plan_late_read(
             .max()
             .unwrap_or(0)
     };
-    let groups = column_groups(&query.projection, width, config.late_rows.group_bytes);
+    let groups = column_groups(
+        &query.projection,
+        width,
+        config.late_rows.group_bytes,
+        |group| {
+            let logical = query.read_back(group, &ids);
+            scans_whole(&logical, &narrowed, read_back_rows, config).unwrap_or(false)
+        },
+    );
     // The job's scan budget, shared by the column groups: each group spreads its winning row
     // groups over its share, so no scan decodes every row group holding a pick.
     let share = (config.max_nodes / groups.len().max(1) as u32).max(1);
@@ -410,22 +418,34 @@ fn winning_groups(ids: &[i64]) -> Result<BTreeSet<(u16, u32)>, String> {
         .collect()
 }
 
-/// `columns` in order, cut into runs whose widths sum to at most `budget`. A column wider
-/// than `budget` is a run of its own.
-fn column_groups(columns: &[u32], width: impl Fn(u32) -> u64, budget: u64) -> Vec<Vec<u32>> {
+/// `columns` in order, cut into runs whose widths sum to at most `budget` and that `fits`
+/// accepts. A column wider than `budget`, or that does not fit with its neighbours, is a run
+/// of its own. `fits` is whether scanner v2 can hold the run's pages without squeezing the
+/// arena below the footer's bound — the same check as a one-pass scan.
+fn column_groups(
+    columns: &[u32],
+    width: impl Fn(u32) -> u64,
+    budget: u64,
+    mut fits: impl FnMut(&[u32]) -> bool,
+) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut used = 0u64;
     for &column in columns {
         let bytes = width(column);
-        match groups.last_mut() {
-            Some(group) if used.saturating_add(bytes) <= budget => {
-                group.push(column);
-                used += bytes;
+        let join = groups.last().is_some_and(|group| {
+            if used.saturating_add(bytes) > budget {
+                return false;
             }
-            _ => {
-                groups.push(vec![column]);
-                used = bytes;
-            }
+            let mut trial = group.clone();
+            trial.push(column);
+            fits(&trial)
+        });
+        if join {
+            groups.last_mut().expect("join").push(column);
+            used += bytes;
+        } else {
+            groups.push(vec![column]);
+            used = bytes;
         }
     }
     groups
@@ -439,8 +459,12 @@ mod tests {
     fn column_groups_fill_the_budget_in_order() {
         let width = |column: u32| [10, 20, 5, 50, 1][column as usize];
         assert_eq!(
-            column_groups(&[0, 1, 2, 3, 4], width, 35),
+            column_groups(&[0, 1, 2, 3, 4], width, 35, |_| true),
             vec![vec![0, 1, 2], vec![3], vec![4]]
+        );
+        assert_eq!(
+            column_groups(&[0, 1, 2], width, 35, |group| group.len() < 2),
+            vec![vec![0], vec![1], vec![2]]
         );
     }
 

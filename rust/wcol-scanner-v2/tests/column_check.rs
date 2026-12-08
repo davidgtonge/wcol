@@ -208,6 +208,9 @@ fn read_chunk(
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        selection: None,
+        counters: None,
+        source_ns: None,
     };
     let mut reader = ChunkReader::new(0, 0, 0, column, at, rows);
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
@@ -340,6 +343,9 @@ fn a_read_page_gives_its_room_back_at_once() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        selection: None,
+        counters: None,
+        source_ns: None,
     };
     for (slot, start) in [(0, 4), (1, 4 + page.len() as u64)] {
         let mut reader = ChunkReader::new(slot, 0, slot, column, chunk(start), 100);
@@ -463,6 +469,9 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
             decompressor: &mut decompressor,
             header: &mut header,
             strings: &mut [],
+            selection: None,
+            counters: None,
+            source_ns: None,
         };
         let mut reader = ChunkReader::new(0, 0, 0, column, at, rows as u64);
         let mut out = Output::new(column.physical, batch, IdRoom::Rows).unwrap();
@@ -473,7 +482,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
                 assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
             }
             assert_eq!(out.rows(), batch.min(left));
-            let view = out.view(out.rows(), &[], reader.dictionary(cx.dictionaries));
+            let view = out.view(out.rows(), &[], None, reader.dictionary(cx.dictionaries));
             rows::append(&mut got, view);
             if whole {
                 let is_ids = |&(_, code): &(i32, i32)| {
@@ -517,6 +526,9 @@ fn ids_without_room_are_an_error() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut [],
+        selection: None,
+        counters: None,
+        source_ns: None,
     };
     let mut reader = ChunkReader::new(0, 0, 0, column, at, 300);
     let mut out = Output::new(column.physical, 300, IdRoom::None).unwrap();
@@ -552,6 +564,9 @@ fn any_bytes_may_be_given_at_any_time() {
             decompressor: &mut decompressor,
             header: &mut header,
             strings: &mut strings,
+            selection: None,
+            counters: None,
+            source_ns: None,
         };
         while reader.fill(MOST, &mut out, &mut cx) == Ok(Fill::NeedPage) {
             let Ok(Load::Need { at }) = reader.load(&[], 0, &mut cx) else {
@@ -565,7 +580,7 @@ fn any_bytes_may_be_given_at_any_time() {
         }
         rows::append(
             &mut rows,
-            out.view(out.rows(), &strings, reader.dictionary(&dictionaries)),
+            out.view(out.rows(), &strings, None, reader.dictionary(&dictionaries)),
         );
         out.keep_from(out.rows(), &mut strings);
         batches += 1;
@@ -591,6 +606,9 @@ fn a_row_group_of_no_rows_is_not_read() {
         decompressor: &mut decompressor,
         header: &mut header,
         strings: &mut strings,
+        selection: None,
+        counters: None,
+        source_ns: None,
     };
     let mut reader = ChunkReader::new(0, 0, 0, column, at, 0);
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();

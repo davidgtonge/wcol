@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Limit, Reducer};
+use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Limit, ReduceStats, Reducer};
 
 struct Tracking;
 
@@ -68,6 +68,7 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         groups,
         // Opened at full size, as the reducer was measured before tables grew.
         start_groups: groups,
+        growth_factor: 2,
         // 4096 records of numeric keys, or one string key's longest record.
         io_bytes: (4096 * record).min(1 << 20).max(record),
         fan_in: 16,
@@ -78,6 +79,12 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
 
 /// Run v2 under `config` over `inputs` to the end, keeping spill runs in memory.
 pub fn run_v2(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats) {
+    let (out, stats, _) = run_v2_full(inputs, config);
+    (out, stats)
+}
+
+/// [`run_v2`] with exclusive reducer buckets.
+pub fn run_v2_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats, ReduceStats) {
     let mut stats = V2Stats::default();
     let mut r = Reducer::new(config).unwrap();
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -129,7 +136,7 @@ pub fn run_v2(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats) {
                 out.extend_from_slice(bytes);
                 Event::Done(op)
             }
-            Action::Finished => return (out, stats),
+            Action::Finished => return (out, stats, r.stats()),
             Action::Failed(error) => panic!("v2 failed: {error:?}"),
         };
     }

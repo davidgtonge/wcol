@@ -12,7 +12,7 @@ use wcol::formats::parquet::open_plan;
 use wcol::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
 use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
 use wcol::program::{decode_node_fragment_program, NodeFragment, ParquetScanner, Scan};
-use wcol::stream::{DictEntries, OwnedWcolBatch, WcolColumn};
+use wcol::stream::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
 use wcol::CatalogColumn;
 use wcol_engine_v2::scan_task::program::{
     decode_scan_program, encode_scan_program, scan_program, ScanProgram,
@@ -259,13 +259,12 @@ fn value(column: &WcolColumn<'_>, row: usize) -> String {
         WcolColumn::Utf8 {
             column,
             offsets,
+            lengths,
             bytes,
             nulls,
         } => format!(
             "{column}={}",
-            present(nulls, row, || text(
-                &bytes[offsets[row] as usize..offsets[row + 1] as usize]
-            ))
+            present(nulls, row, || text(utf8_span(offsets, lengths, bytes, row)))
         ),
         WcolColumn::DictId {
             column,

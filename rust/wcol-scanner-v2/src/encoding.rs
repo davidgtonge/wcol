@@ -170,9 +170,46 @@ impl Ids {
         if self.hybrid.decode(input, out)? < out.len() {
             return Err(Malformed::Truncated);
         }
-        // One comparison over the whole slice, rather than a branch per id.
-        match out.iter().max() {
-            Some(&id) if id >= self.entries => Err(Malformed::DictionaryId(id)),
+        self.check(out.iter().max().copied())?;
+        Ok(())
+    }
+
+    /// Consume up to `n` ids as RLE runs or packed blocks. Ids are checked against the dictionary.
+    pub fn consume(
+        &mut self,
+        input: &[u8],
+        n: usize,
+        scratch: &mut [u32],
+        mut emit: impl FnMut(crate::levels::RunEmit<'_>),
+    ) -> Result<usize, Malformed> {
+        let mut err = None;
+        let entries = self.entries;
+        let got = self.hybrid.consume(input, n, scratch, |op| {
+            if err.is_some() {
+                return;
+            }
+            let max = match op {
+                crate::levels::RunEmit::Repeat { value, .. } => Some(value),
+                crate::levels::RunEmit::Packed(ids) => ids.iter().max().copied(),
+            };
+            if let Some(id) = max {
+                if id >= entries {
+                    err = Some(Malformed::DictionaryId(id));
+                    return;
+                }
+            }
+            emit(op);
+        })?;
+        match err {
+            Some(e) => Err(e),
+            None if got < n => Err(Malformed::Truncated),
+            None => Ok(got),
+        }
+    }
+
+    fn check(&self, max: Option<u32>) -> Result<(), Malformed> {
+        match max {
+            Some(id) if id >= self.entries => Err(Malformed::DictionaryId(id)),
             _ => Ok(()),
         }
     }

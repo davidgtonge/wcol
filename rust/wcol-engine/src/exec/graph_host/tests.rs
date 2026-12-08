@@ -133,6 +133,7 @@ fn hash_reducer(producers: u32) -> GraphHost {
         rank: None,
         group_budget: 0,
         spill: None,
+        emit_aggregates: None,
     });
     let mut cur = PlanCursor::new(&program[6..]);
     GraphHost::open_hash_reducer(&mut cur, 64 * 1024, 1).unwrap()
@@ -234,6 +235,7 @@ fn grouped_text_reducer(producers: u32) -> GraphHost {
         rank: None,
         group_budget: 0,
         spill: None,
+        emit_aggregates: None,
     });
     let mut cur = PlanCursor::new(&program[6..]);
     GraphHost::open_hash_reducer(&mut cur, 64 * 1024, 1).unwrap()

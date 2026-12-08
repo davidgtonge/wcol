@@ -132,6 +132,40 @@ pub(super) fn catalog_of(program: &[u8]) -> Result<Vec<crate::ir::CatalogColumn>
         .map_err(|err| format!("scan program catalog: {err}"))
 }
 
+/// Computations the scans actually combine. The graph follows the scan program: one family
+/// when the scans are engine fragments, or each `Combine` of a v2 scan.
+fn scan_families(
+    programs: &[NodeProgram],
+    host: Host,
+    aggregate: &(Vec<u32>, Vec<crate::program::types::AggExpr>),
+) -> Vec<(Vec<u32>, Vec<crate::program::types::AggExpr>)> {
+    let one = || vec![(aggregate.0.clone(), aggregate.1.clone())];
+    if host != Host::V2 {
+        return one();
+    }
+    let Some(program) = programs.first() else {
+        return one();
+    };
+    if program.program.get(5) != Some(&crate::program::stream_program::OP_SCAN_V2) {
+        return one();
+    }
+    let mut cur = crate::program::PlanCursor::new(&program.program[6..]);
+    match wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur) {
+        Ok(scan) => {
+            let combines = scan.output.combines();
+            if combines.is_empty() {
+                one()
+            } else {
+                combines
+                    .iter()
+                    .map(|c| (c.group_by.clone(), c.aggregates.clone()))
+                    .collect()
+            }
+        }
+        Err(_) => one(),
+    }
+}
+
 /// The plan's final aggregate: its group by and aggregates.
 fn final_aggregate(
     plan: &WcolPhysicalPlan,
@@ -245,9 +279,6 @@ pub(super) fn build_hash_graph(
         return Err("hash graph has no scans or reducers".into());
     }
     let scan_count = programs.len() as u32;
-    check_stream_pool_layout(0, partitions, "hash scan")?;
-    check_stream_pool_layout(scan_count, 1, "hash reducer")?;
-    check_stream_pool_layout(partitions, 1, "hash finalizer")?;
     let catalog = catalog_of(&programs[0].program)?;
     let aggregate = final_aggregate(plan)?;
     // A COUNT(DISTINCT) partitions on (group, value), or on the group alone when there are
@@ -257,6 +288,12 @@ pub(super) fn build_hash_graph(
     {
         return Err("hash exchange keys are not the group by and distinct columns".into());
     }
+    let families = scan_families(programs, config.host, &aggregate);
+    let family_count = families.len() as u32;
+    let scan_ports = partitions.saturating_mul(family_count);
+    check_stream_pool_layout(0, scan_ports, "hash scan")?;
+    check_stream_pool_layout(scan_count, 1, "hash reducer")?;
+    check_stream_pool_layout(scan_ports, 1, "hash finalizer")?;
     let mut skip = 0u64;
     let mut fetch = None;
     for op in plan.operators.iter().filter(|op| op.node.is_none()) {
@@ -273,24 +310,11 @@ pub(super) fn build_hash_graph(
     let target = config.hash_aggregate.target_group_bytes;
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
-    let reducer = hash_reducer(
-        config.host,
-        HashReducerProgram {
-            producer_count: programs.len() as u32,
-            catalog,
-            group_by: aggregate.0,
-            aggregates: aggregate.1,
-            skip,
-            fetch,
-            rank,
-            group_budget: hard,
-            spill: spill.then_some((target, 0)),
-        },
-        scans_send_partials(plan, programs),
-    )
-    .map_err(|refusal| refusal.to_string())?;
+    let emit_aggregates =
+        (family_count > 1).then(|| wcol_engine_v2::reducer_v2::folded(&aggregate.1));
+    let send_partials = scans_send_partials(plan, programs);
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
-    let mut tasks = Vec::with_capacity(programs.len() + partitions as usize + 1);
+    let mut tasks = Vec::with_capacity(programs.len() + scan_ports as usize + 1);
     for (index, node) in programs.iter().enumerate() {
         tasks.push(ExecutionTask {
             id: index as u32,
@@ -302,15 +326,39 @@ pub(super) fn build_hash_graph(
         });
     }
     let reducer_base = tasks.len() as u32;
-    for partition in 0..partitions {
-        tasks.push(ExecutionTask {
-            id: reducer_base + partition,
-            slot: SlotId(last_scan + 1 + partition),
-            program: hash_reducer_program(config.host, &reducer, partition),
-            request_count: 0,
-            fetched_bytes: 0,
-            work: None,
-        });
+    let mut reducer_catalog = catalog.clone();
+    let mut reducer_group_by = aggregate.0.clone();
+    for (family, (group_by, aggregates)) in families.iter().enumerate() {
+        let reducer = hash_reducer(
+            config.host,
+            HashReducerProgram {
+                producer_count: programs.len() as u32,
+                catalog: catalog.clone(),
+                group_by: group_by.clone(),
+                aggregates: aggregates.clone(),
+                skip,
+                fetch,
+                rank: if family_count > 1 { None } else { rank },
+                group_budget: hard,
+                spill: spill.then_some((target, 0)),
+                emit_aggregates: emit_aggregates.clone(),
+            },
+            send_partials,
+        )
+        .map_err(|refusal| refusal.to_string())?;
+        reducer_catalog = reducer.catalog.clone();
+        reducer_group_by = reducer.group_by.clone();
+        for partition in 0..partitions {
+            let global = family as u32 * partitions + partition;
+            tasks.push(ExecutionTask {
+                id: reducer_base + global,
+                slot: SlotId(last_scan + 1 + global),
+                program: hash_reducer_program(config.host, &reducer, global),
+                request_count: 0,
+                fetched_bytes: 0,
+                work: None,
+            });
+        }
     }
     let steps = match finalize {
         Some(steps) => steps,
@@ -325,55 +373,69 @@ pub(super) fn build_hash_graph(
     } else {
         RootOutputKind::Rows
     };
-    let mut edges = Vec::with_capacity(programs.len() * partitions as usize + partitions as usize);
+    let mut edges = Vec::with_capacity(programs.len() * scan_ports as usize + scan_ports as usize);
     for (index, node) in programs.iter().enumerate() {
-        for partition in 0..partitions {
+        for global in 0..scan_ports {
             edges.push(ExecutionEdge {
                 from: index as u32,
-                to: reducer_base + partition,
+                to: reducer_base + global,
                 transport: edge_transport(
                     worker_slot(node.node),
-                    SlotId(last_scan + 1 + partition),
+                    SlotId(last_scan + 1 + global),
                     config,
                 ),
-                partition,
+                partition: global,
             });
         }
     }
     // The v2 host's finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
+    // Complementary producers pad to this union schema; the scanner does not know why.
+    let emit_folded = wcol_engine_v2::reducer_v2::folded(&aggregate.1);
     let v2_finaliser = |producer_count, input| {
         v2_finaliser_program(
             producer_count,
             input,
-            reducer.catalog.clone(),
-            reducer.group_by.clone(),
-            wcol_engine_v2::reducer_v2::folded(&reducer.aggregates),
+            reducer_catalog.clone(),
+            reducer_group_by.clone(),
+            emit_folded.clone(),
             steps.clone(),
         )
         .map_err(|refusal| refusal.to_string())
     };
     if hash_parquet_shard_export(&steps, root_output) {
-        let program = match config.host {
-            Host::Engine => crate::program::coordinator::encode_shard_export_program(&steps),
-            // One reducer's groups, each final: streamed, so a partition's size is unbounded.
-            Host::V2 => v2_finaliser(1, FinaliseInput::Stream)?,
-        };
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
+            let program = match config.host {
+                Host::Engine => crate::program::coordinator::encode_shard_export_program(&steps),
+                Host::V2 => v2_finaliser(family_count, FinaliseInput::Stream)?,
+            };
+            let export_slot = if family_count == 1 {
+                SlotId(last_scan + 1 + partition)
+            } else {
+                SlotId(last_scan + 1 + scan_ports + partition)
+            };
             tasks.push(ExecutionTask {
                 id: export_base + partition,
-                slot: SlotId(last_scan + 1 + partition),
-                program: program.clone(),
+                slot: export_slot,
+                program,
                 request_count: 0,
                 fetched_bytes: 0,
                 work: None,
             });
-            edges.push(ExecutionEdge {
-                from: reducer_base + partition,
-                to: export_base + partition,
-                transport: EdgeTransport::Colocated,
-                partition: WHOLE_STREAM,
-            });
+            for family in 0..family_count {
+                let global = family * partitions + partition;
+                let from_slot = SlotId(last_scan + 1 + global);
+                edges.push(ExecutionEdge {
+                    from: reducer_base + global,
+                    to: export_base + partition,
+                    transport: if from_slot == export_slot {
+                        EdgeTransport::Colocated
+                    } else {
+                        edge_transport(from_slot, export_slot, config)
+                    },
+                    partition: WHOLE_STREAM,
+                });
+            }
         }
         return Ok(execution_graph(tasks, edges, export_base, root_output));
     }
@@ -385,12 +447,12 @@ pub(super) fn build_hash_graph(
         program: match config.host {
             Host::Engine => crate::program::encode_finalize_program(partitions, &steps),
             // Its table is sized as a reducer's, and its spill runs follow the reducers'
-            // sessions, `0..partitions`.
+            // sessions, `0..scan_ports`.
             Host::V2 => v2_finaliser(
-                partitions,
+                scan_ports,
                 FinaliseInput::Merge {
                     spill_target: target,
-                    partition: partitions,
+                    partition: scan_ports,
                 },
             )?,
         },
@@ -398,11 +460,11 @@ pub(super) fn build_hash_graph(
         fetched_bytes: 0,
         work: None,
     });
-    for partition in 0..partitions {
+    for global in 0..scan_ports {
         edges.push(ExecutionEdge {
-            from: reducer_base + partition,
+            from: reducer_base + global,
             to: reduce_id,
-            transport: edge_transport(SlotId(last_scan + 1 + partition), reduce_slot, config),
+            transport: edge_transport(SlotId(last_scan + 1 + global), reduce_slot, config),
             partition: WHOLE_STREAM,
         });
     }

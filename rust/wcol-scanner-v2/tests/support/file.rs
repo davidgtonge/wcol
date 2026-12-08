@@ -248,6 +248,7 @@ fn empty_chunk() -> Chunk {
         pages: [0; 7],
         encodings: vec![(super::DATA_PAGE, 0)],
         value_bytes: 0,
+        packed_value_bytes: 0,
     }
 }
 

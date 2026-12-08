@@ -13,9 +13,9 @@ use wcol_engine::for_v2::program::codec::{
     read_var_u32, LogicalWireError,
 };
 use wcol_engine::for_v2::program::{
-    decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, ClaimUnit,
-    FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, NodeFragment, PartitionInput,
-    PlanCursor, Predicate, SortKey, OP_SCAN_V2,
+    decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, AggKind,
+    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, NodeFragment,
+    PartitionInput, PlanCursor, Predicate, SortKey, OP_SCAN_V2,
 };
 use wcol_engine::for_v2::scan::{
     chunk_columns, groups_footer, FragmentFooter, Scan, ScanV2, ScanV2Error,
@@ -68,10 +68,58 @@ pub struct ScanProgram {
 /// What a scan makes of the rows that pass its filter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanOutput {
-    /// Their groups' states, combined, as v2 frames on one port per partition.
-    Combine(Combine),
+    /// One or more computations on the same decoded, filtered batch. Each writes v2 frames
+    /// on `partitions` ports; computation `i` uses ports `[i * partitions, (i + 1) * partitions)`.
+    Combine(Vec<Combine>),
     /// The rows themselves.
     Rows(Rows),
+}
+
+impl ScanOutput {
+    /// The scan's combine computations, if it combines.
+    pub fn combines(&self) -> &[Combine] {
+        match self {
+            Self::Combine(combines) => combines,
+            Self::Rows(_) => &[],
+        }
+    }
+}
+
+/// Computations a scan combines from one aggregate: each at the minimum cardinality it needs.
+/// Decode and filter do not depend on this split; the scanner does not know why the planner
+/// separated the aggregates.
+///
+/// Mixed grouped `COUNT(DISTINCT)` and ordinary aggregates become two computations:
+/// group-keyed ordinary states, and pair-keyed distinct values. They converge through
+/// existing reduction after the distinct producer folds pairs into group counts.
+pub fn scan_computations(
+    group_by: &[u32],
+    aggregates: &[AggExpr],
+) -> Vec<(Vec<u32>, Vec<AggExpr>)> {
+    let split = !group_by.is_empty()
+        && aggregates
+            .iter()
+            .any(|agg| agg.kind == AggKind::CountDistinct)
+        && aggregates
+            .iter()
+            .any(|agg| agg.kind != AggKind::CountDistinct)
+        && aggregates
+            .iter()
+            .all(|agg| agg.kind != AggKind::ApproxDistinct);
+    if !split {
+        return vec![(group_by.to_vec(), aggregates.to_vec())];
+    }
+    let ordinary: Vec<_> = aggregates
+        .iter()
+        .filter(|agg| agg.kind != AggKind::CountDistinct)
+        .cloned()
+        .collect();
+    let distinct: Vec<_> = aggregates
+        .iter()
+        .filter(|agg| agg.kind == AggKind::CountDistinct)
+        .cloned()
+        .collect();
+    vec![(group_by.to_vec(), ordinary), (group_by.to_vec(), distinct)]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,12 +227,28 @@ pub fn scan_program(
             {
                 return Err(ScanProgramError::AggregateWithRowStep);
             }
-            ScanOutput::Combine(Combine {
-                group_by: group_by.clone(),
-                aggregates: aggregates.clone(),
-                partitions: steps.partitions.unwrap_or(1),
-                table_bytes,
-            })
+            {
+                let partitions = steps.partitions.unwrap_or(1);
+                // Several computations need several output ports. A gather scan has one
+                // port to the finaliser, so it keeps a single combine.
+                let parts = if partitions > 1 {
+                    scan_computations(group_by, aggregates)
+                } else {
+                    vec![(group_by.clone(), aggregates.clone())]
+                };
+                let each = table_bytes / parts.len().max(1) as u64;
+                ScanOutput::Combine(
+                    parts
+                        .into_iter()
+                        .map(|(group_by, aggregates)| Combine {
+                            group_by,
+                            aggregates,
+                            partitions,
+                            table_bytes: each.max(1),
+                        })
+                        .collect(),
+                )
+            }
         }
         None if steps.partitions.is_some() => {
             return Err(ScanProgramError::PartitionWithoutAggregate)
@@ -414,17 +478,43 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     })
 }
 
+fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {
+    push_u32_list(out, &combine.group_by);
+    push_u32(out, combine.aggregates.len() as u32);
+    for agg in &combine.aggregates {
+        encode_agg(agg, out);
+    }
+    push_u32(out, combine.partitions);
+    push_u64(out, combine.table_bytes);
+}
+
+fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
+    let group_by = read_list(cur, read_u32)?;
+    let aggregates = read_list(cur, decode_agg)?;
+    let partitions = read_u32(cur)?;
+    if partitions == 0 {
+        return Err(LogicalWireError::UnknownTag);
+    }
+    Ok(Combine {
+        group_by,
+        aggregates,
+        partitions,
+        table_bytes: read_u64(cur)?,
+    })
+}
+
 fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     match output {
-        ScanOutput::Combine(combine) => {
+        ScanOutput::Combine(combines) if combines.len() == 1 => {
             out.push(0);
-            push_u32_list(out, &combine.group_by);
-            push_u32(out, combine.aggregates.len() as u32);
-            for agg in &combine.aggregates {
-                encode_agg(agg, out);
+            encode_combine(&combines[0], out);
+        }
+        ScanOutput::Combine(combines) => {
+            out.push(2);
+            push_u32(out, combines.len() as u32);
+            for combine in combines {
+                encode_combine(combine, out);
             }
-            push_u32(out, combine.partitions);
-            push_u64(out, combine.table_bytes);
         }
         ScanOutput::Rows(rows) => {
             out.push(1);
@@ -462,19 +552,17 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
 
 fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
     Ok(match read_u8(cur)? {
-        0 => {
-            let group_by = read_list(cur, read_u32)?;
-            let aggregates = read_list(cur, decode_agg)?;
-            let partitions = read_u32(cur)?;
-            if partitions == 0 {
+        0 => ScanOutput::Combine(vec![decode_combine(cur)?]),
+        2 => {
+            let n = read_u32(cur)? as usize;
+            if n < 2 {
                 return Err(LogicalWireError::UnknownTag);
             }
-            ScanOutput::Combine(Combine {
-                group_by,
-                aggregates,
-                partitions,
-                table_bytes: read_u64(cur)?,
-            })
+            let mut combines = Vec::with_capacity(n);
+            for _ in 0..n {
+                combines.push(decode_combine(cur)?);
+            }
+            ScanOutput::Combine(combines)
         }
         1 => {
             let columns = read_list(cur, read_u32)?;

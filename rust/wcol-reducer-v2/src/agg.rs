@@ -18,6 +18,7 @@
 
 use core::ops::Range;
 
+#[cfg(test)]
 use crate::bytes::copy_short;
 use crate::sketch::{self, Arena, Slot};
 
@@ -117,6 +118,7 @@ pub fn merge_row(
 /// Merge `src` into the empty row `dst`, for aggregates without sketches: each state copied,
 /// and those empty in `src` zeroed, as [`merge_row`] leaves an empty row. Merging into empty
 /// states cannot fail.
+#[cfg(test)]
 pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
     debug_assert!(!aggs.contains(&Agg::Sketch));
     copy_short(dst, src);

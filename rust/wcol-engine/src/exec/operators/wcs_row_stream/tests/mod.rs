@@ -1,5 +1,5 @@
 use super::*;
-use crate::stream::{DictEntries, DictionaryValues, WcolColumn};
+use crate::stream::{utf8_span, DictEntries, DictionaryValues, WcolColumn};
 use std::sync::Arc;
 
 mod codec;
@@ -103,11 +103,12 @@ pub(super) fn cells(batch: &OwnedWcolBatch) -> Vec<(u32, Vec<Option<Vec<u8>>>)> 
                     }
                     WcolColumn::Utf8 {
                         offsets,
+                        lengths,
                         bytes,
                         nulls,
                         ..
                     } => (nulls[row] != 0)
-                        .then(|| bytes[offsets[row] as usize..offsets[row + 1] as usize].to_vec()),
+                        .then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()),
                     WcolColumn::DictId {
                         ids,
                         nulls,

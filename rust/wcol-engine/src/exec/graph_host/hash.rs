@@ -94,6 +94,7 @@ impl GraphHost {
             rank,
             group_budget,
             spill,
+            emit_aggregates: _,
         } = crate::program::decode_hash_reducer_program(cur)?;
         let limit = fetch.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let offset = u32::try_from(skip).unwrap_or(u32::MAX);

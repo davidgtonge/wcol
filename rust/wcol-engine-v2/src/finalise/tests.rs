@@ -124,6 +124,7 @@ fn another_program_is_not_a_finaliser() {
         rank: None,
         group_budget: 0,
         spill: None,
+        emit_aggregates: None,
     });
     let err = decode_finalise_program(&reducer).unwrap_err();
     assert!(err.to_string().contains("not a v2 finaliser"), "{err}");

@@ -13,7 +13,7 @@ use wcol::formats::parquet::{
 };
 use wcol::ops::query::CatalogColumn;
 use wcol::plan::sql_parser::ColumnKind;
-use wcol::stream::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 fn drive_encode(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -183,9 +183,12 @@ fn cell_at(col: &WcolColumn<'_>, row: usize) -> Cell {
     match col {
         WcolColumn::I64 { values, .. } => Cell::Int(values[row]),
         WcolColumn::F64 { values, .. } => Cell::Float(values[row].to_bits()),
-        WcolColumn::Utf8 { offsets, bytes, .. } => {
-            Cell::Bytes(bytes[offsets[row] as usize..offsets[row + 1] as usize].to_vec())
-        }
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            ..
+        } => Cell::Bytes(utf8_span(offsets, *lengths, bytes, row).to_vec()),
         WcolColumn::DictId {
             ids, dictionary, ..
         } => {

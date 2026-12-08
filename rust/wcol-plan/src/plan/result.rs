@@ -17,7 +17,8 @@ use crate::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireE
 use crate::program::types::{SortKey, SortTarget};
 use crate::stream::partials::partial_snapshot_from_wire;
 use crate::stream::{
-    DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_DATA_BATCH, FRAME_DICTIONARY,
+    utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_DATA_BATCH,
+    FRAME_DICTIONARY,
 };
 
 /// One result column: its name and the row-frame column id that holds it.
@@ -537,6 +538,7 @@ fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(
         }
         WcolColumn::Utf8 {
             offsets,
+            lengths,
             bytes,
             nulls,
             ..
@@ -544,8 +546,7 @@ fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(
             if nulls[row] == 0 {
                 out.push_str("null");
             } else {
-                let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-                write_json_string(out, &bytes[start..end]);
+                write_json_string(out, utf8_span(offsets, *lengths, bytes, row));
             }
         }
         WcolColumn::DictId {

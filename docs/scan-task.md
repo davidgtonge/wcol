@@ -69,11 +69,18 @@ Checked in `wcol-phase6`:
 
    ```rust
    enum ScanOutput {
-       Combine { group_by, aggregates, partitions: u32, route: Route, table: TableSize },
+       Combine(Vec<Combine>),
        Rows { project: Vec<u32>, top_k: Option<(Vec<SortKey>, u64)>, send: RowSend },
    }
+   struct Combine { group_by, aggregates, partitions: u32, table_bytes: u64 }
    enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, partition_columns } }
    ```
+
+   A scan may combine more than one computation on the same decoded, filtered batch.
+   Each computation has its own combiner and `partitions` ports. Decode and filter do
+   not know how many consume the result. Mid-batch backpressure keeps the batch and
+   resumes the active computation without repeating the others. The planner decides
+   which aggregates each computation populates; the scanner does not.
 
    The combiner's schema comes from `reducer_v2::config::schema(group_by, aggregates,
    catalog)`, so the scan and the reducer derive it the same way.
@@ -795,6 +802,42 @@ its rows and updates their groups from the batch's columns, with no partial per 
 
   The 14th changes nothing: an entry's group set for a key the combiner did not give is
   never read, since that key stops the update and the flush clears every entry's group.
+
+## Dictionary keys: measured and rejected (2026-12-06)
+
+- **What was tried.** First, which key columns the 2m subset dictionary-encodes (footer
+  only): MobilePhoneModel, MobilePhone, RegionID, OS, UserAgent, SearchEngineID, EventDate
+  and TraficSourceID in all 17 row groups; SearchPhrase in 14 (row groups 11–13 are PLAIN);
+  UserID and ClientIP only in the last. URL and WatchID never are, so no dictionary work can
+  move Q33. The scanner lends a byte-array batch that starts on an ids page as ids, so
+  SearchPhrase and MobilePhoneModel keys reach `combine.rs` as `WcolColumn::DictId`.
+  - **(a)** The run test compared a dictionary column's id, as a `Value::Int`, instead of
+    looking its entry up. The entry was read only when a row started a new partial.
+  - **(b)** A hashed text key (`hashes_text_distinct`, Q5) took each entry's `text_hash`
+    from a cache kept per dictionary.
+- **Why.** `sample` on Q5 put 17% of its samples in `value` (the per-row entry lookup), 9%
+  in SipHash (`text_hash`) and 7.5% in `memcmp` (the run test on text). On Q12 those were
+  about 2%: its build is `put_key` and the combiner's hashing.
+- **Measured** on AC power, Low Power Mode off, load 2.1–2.8: `scan_split`, 2m subset, 1
+  scan, fastest of 3, three rounds alternating with `2520313` built the same way. In ms:
+  - (a): Q5 41.2 → 37.3, Q16 59.7 → 56.7, D1 19.6 → 18.0, D5 47.1 → 45.0, Q9 64.5 → 62.6.
+    Q4 29.1 → 30.3 and Q15 24.8 → 25.8, A2 145.3 → 148.0. Q10–Q14 within ±1%. Every
+    query's scans: 3,303 → 3,300.
+  - (b), on top of (a), added nothing measurable (Q5 38.1 → 37.4). Since run collapsing, text
+    is hashed once per new run, not once per row. It would also have been memory the scan
+    does not size at open.
+  - An earlier form of (a) wrapped values in a token enum and called `value` twice for a new
+    partial. It cost Q32 7% and Q4 8%.
+- **Rejected:** flat overall. It gains on dictionary keys and loses about 1 ms on Q4 and
+  Q15, whose keys are not dictionary-encoded. The user said to skip it. The patch is not
+  kept in the tree.
+- **What would move these queries.** Q10–Q14 spend 49–77% of their scan in source and
+  filter. Of what build and merge spend, the key bytes `put_key` copies and the combiner's
+  hash and compare are most. Only mapping dictionary ids straight to group slots removes
+  those, as the old engine's batch GROUP BY does
+  (`rust/wcol-engine/src/ops/query/batch/groups.rs`, an array from id to slot reset when the
+  dictionary changes). That needs the combiner in `wcol-reducer-v2` to expose its slots, so
+  it belongs with direct aggregation.
 
 ## Deferred while the native host comes first (2026-12-06)
 

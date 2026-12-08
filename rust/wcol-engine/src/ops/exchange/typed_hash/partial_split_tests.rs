@@ -119,6 +119,7 @@ fn raw_part(batch: &OwnedWcolBatch, column: u32, row: usize) -> PartialKeyPart {
             crate::ops::query::float_key::canonical_f64(values[row]).to_bits(),
         ),
         WcolColumn::Utf8 {
+            lengths: None,
             offsets,
             bytes,
             nulls,

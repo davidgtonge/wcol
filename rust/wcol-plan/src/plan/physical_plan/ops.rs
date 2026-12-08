@@ -45,7 +45,14 @@ pub(super) fn build_ops(
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
     let estimated_row_bytes = source_rows.saturating_mul(16);
-    let hash_parts = hash_exchange_for(shape, hash, estimated_groups, source_rows, metadata)?;
+    let hash_parts = hash_exchange_for(
+        shape,
+        hash,
+        estimated_groups,
+        source_rows,
+        metadata,
+        config.host,
+    )?;
     let range_parts = range_exchange_for(
         shape,
         nodes.len(),

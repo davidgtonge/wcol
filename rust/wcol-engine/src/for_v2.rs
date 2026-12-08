@@ -17,7 +17,7 @@ pub mod graph {
 }
 
 pub mod ir {
-    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Scalar, SortKey};
+    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Predicate, Scalar, SortKey};
 }
 
 /// The scan task's test fragment and catalog.
@@ -48,6 +48,10 @@ pub mod program {
         CoordinatorStep, FragmentError, FragmentStep, HashReducerProgram, IngestGroup,
         IngestGroupChunk, NodeFragment, PartitionInput,
     };
+}
+
+pub mod predicate {
+    pub use crate::ops::query::batch::{to_meta, to_spec};
 }
 
 pub mod query {
@@ -102,5 +106,7 @@ pub mod stream {
     pub use crate::stream::core::Action;
     pub use crate::stream::partials::{partial_snapshot_from_wire, partial_state_payloads};
     pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
-    pub use crate::stream::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
+    pub use crate::stream::{
+        utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn,
+    };
 }

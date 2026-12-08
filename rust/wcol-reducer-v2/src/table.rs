@@ -15,30 +15,49 @@
 //! mismatches are rejected without reading the key. The index is derived state: [`clear`]
 //! empties it with the groups.
 //!
+//! Key, row and hash storage is reserved capacity, initialized on first write: growing those
+//! buffers does not zero unused slots. Hash-table buckets are initialized to empty, because
+//! empty must be distinguishable from occupied. Stored hashes mean a growth rebuilds the index
+//! without hashing keys again.
+//!
 //! [`group`] is the one find-or-insert: [`upsert`] merges partials into the groups it gives,
 //! and the scan's combiner updates them with raw values. Neither allocates: each reports the
 //! [`Part`] that ran out instead of growing, and its owner then [`grow`]s that part, spills or
 //! flushes.
 
-use crate::agg::{merge_row, new_row, row_words, Agg, AggError};
-use crate::bytes::{copy_short, le_u64};
+use crate::agg::{merge_row, row_words, spans, Agg, AggError};
+use crate::bytes::le_u64;
 use crate::sketch::Arena;
-use crate::{filled, lengthen, ConfigError, Invalid};
+use crate::{vec_with, ConfigError, Invalid};
 
 const EMPTY: u64 = u64::MAX;
 const TAG: u64 = !0xffff_ffff;
+/// Index slots per group before rounding up to a power of two: at most half full.
+const INDEX_FACTOR: usize = 2;
 
 pub(crate) struct GroupTable {
     row_words: usize,
     len: usize,
-    /// One more than the group capacity; the first is always 0.
-    key_offsets: Box<[u32]>,
-    keys: Box<[u8]>,
-    rows: Box<[u64]>,
+    /// Groups the table has room for; [`key_offsets`]/[`hashes`]/[`rows`] capacity.
+    groups: usize,
+    /// Key bytes the arena has room for.
+    key_bytes: usize,
+    /// `len + 1` offsets, first always 0. Capacity is `groups + 1`.
+    key_offsets: Vec<u32>,
+    keys: Vec<u8>,
+    rows: Vec<u64>,
     /// Each group's key hash, so rebuilding the index reads no key.
-    hashes: Box<[u64]>,
+    hashes: Vec<u64>,
     sketches: Arena,
-    slots: Box<[u64]>,
+    slots: Vec<u64>,
+}
+
+/// Breakdown of [`grow`]: exclusive nanoseconds, hashes never recomputed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GrowNs {
+    pub reserve: u64,
+    pub slots: u64,
+    pub reindex: u64,
 }
 
 /// Rows and their keys: row `i`'s key is `keys[key_offsets[i]..key_offsets[i + 1]]`, and its
@@ -97,17 +116,42 @@ impl GroupTable {
         row_words: usize,
     ) -> Result<Self, ConfigError> {
         bytes_for(groups, key_bytes, sketch_bytes, row_words)?;
+        let mut key_offsets = vec_with(groups + 1)?;
+        key_offsets.push(0);
         Ok(Self {
             row_words,
             len: 0,
-            // Products and the slot count are checked by `bytes_for`.
-            key_offsets: filled(groups + 1, 0)?,
-            keys: filled(key_bytes, 0)?,
-            rows: filled(groups * row_words, 0)?,
-            hashes: filled(groups, 0)?,
+            groups,
+            key_bytes,
+            key_offsets,
+            keys: vec_with(key_bytes)?,
+            rows: vec_with(groups.saturating_mul(row_words))?,
+            hashes: vec_with(groups)?,
             sketches: Arena::new(sketch_bytes)?,
-            slots: filled(slot_count(groups).ok_or(ConfigError::TooLarge)?, EMPTY)?,
+            slots: empty_slots(slot_count(groups, INDEX_FACTOR).ok_or(ConfigError::TooLarge)?)?,
         })
+    }
+
+    /// [`new`] with an explicit power-of-two index. `slots` must exceed `groups` so a probe
+    /// always reaches empty. For load-factor measurements; production opens with
+    /// [`INDEX_FACTOR`].
+    pub(crate) fn with_slots(
+        groups: usize,
+        key_bytes: usize,
+        sketch_bytes: usize,
+        row_words: usize,
+        slots: usize,
+    ) -> Result<Self, ConfigError> {
+        let mut t = Self::new(groups, key_bytes, sketch_bytes, row_words)?;
+        if slots < 2 || !slots.is_power_of_two() || slots <= groups {
+            return Err(ConfigError::TooLarge);
+        }
+        t.slots = empty_slots(slots)?;
+        Ok(t)
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     pub fn len(&self) -> usize {
@@ -121,8 +165,8 @@ impl GroupTable {
     /// Groups, key bytes or sketch bytes the table has room for in all.
     pub(crate) fn capacity(&self, part: Part) -> usize {
         match part {
-            Part::Groups => self.key_offsets.len() - 1,
-            Part::Keys => self.keys.len(),
+            Part::Groups => self.groups,
+            Part::Keys => self.key_bytes,
             Part::Sketches => self.sketches.capacity(),
         }
     }
@@ -188,7 +232,7 @@ pub fn bytes_for(
         let words = groups
             .checked_mul(row_words)?
             .checked_add(groups)?
-            .checked_add(slot_count(groups)?)?;
+            .checked_add(slot_count(groups, INDEX_FACTOR)?)?;
         offsets
             .checked_add(key_bytes)?
             .checked_add(sketch_bytes)?
@@ -197,9 +241,45 @@ pub fn bytes_for(
     total().ok_or(ConfigError::TooLarge)
 }
 
-/// Index slots: at least twice the capacity, so the index is at most half full.
-fn slot_count(groups: usize) -> Option<usize> {
-    groups.checked_mul(2)?.checked_next_power_of_two()
+/// Index slots: at least `factor` times the capacity, rounded up to a power of two.
+fn slot_count(groups: usize, factor: usize) -> Option<usize> {
+    groups.checked_mul(factor)?.checked_next_power_of_two()
+}
+
+fn empty_slots(n: usize) -> Result<Vec<u64>, ConfigError> {
+    let mut slots = vec_with(n)?;
+    slots.resize(n, EMPTY);
+    Ok(slots)
+}
+
+fn reserve_vec<T>(v: &mut Vec<T>, cap: usize) -> Result<(), ConfigError> {
+    v.try_reserve_exact(cap.saturating_sub(v.capacity()))
+        .map_err(|_| ConfigError::OutOfMemory)
+}
+
+fn grow_tick() -> Option<std::time::Instant> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(std::time::Instant::now())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        start
+            .and_then(|t| u64::try_from(t.elapsed().as_nanos()).ok())
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = start;
+        0
+    }
 }
 
 /// A key's group: one the table held, or one just inserted, whose row's words are stale until
@@ -212,29 +292,41 @@ pub(crate) enum Group {
 
 /// `key`'s group, inserted when new: the one find-or-insert of the reducer's table and the
 /// scan's combiner. `Err(part)`, the table unchanged, when the key is new and `part` has no room
-/// for it.
+/// for it. A new group's row is empty words, so the combiner can update it in place.
 pub(crate) fn group(t: &mut GroupTable, key: &[u8]) -> Result<Group, Part> {
     let hash = hash_key(key);
     let slot = match find(t, key, hash) {
         Ok(id) => return Ok(Group::Old(id)),
         Err(slot) => slot,
     };
+    let id = occupy(t, key, hash, slot)?;
+    t.rows.resize(t.rows.len() + t.row_words, 0);
+    Ok(Group::New(id))
+}
+
+/// Insert `key` as a new group: key bytes, offset, stored hash and index slot. The row is not
+/// written; the caller extends it.
+pub(crate) fn occupy(
+    t: &mut GroupTable,
+    key: &[u8],
+    hash: u64,
+    slot: usize,
+) -> Result<usize, Part> {
     let id = t.len;
-    if id + 1 == t.key_offsets.len() {
+    if id == t.groups {
         return Err(Part::Groups);
     }
-    let start = t.key_offsets[id] as usize;
+    let start = t.keys.len();
     let end = start + key.len();
-    if end > t.keys.len() {
+    if end > t.key_bytes {
         return Err(Part::Keys);
     }
-    copy_short(&mut t.keys[start..end], key);
-    // `end` is within the arena, whose length `bytes_for` bounds by `u32::MAX`.
-    t.key_offsets[id + 1] = end as u32;
-    t.hashes[id] = hash;
+    t.keys.extend_from_slice(key);
+    t.key_offsets.push(end as u32);
+    t.hashes.push(hash);
     t.slots[slot] = (hash & TAG) | id as u64;
     t.len += 1;
-    Ok(Group::New(id))
+    Ok(id)
 }
 
 /// Take back the group [`group`] last inserted. No key inserted since probed past its slot, so
@@ -247,6 +339,10 @@ fn forget_last(t: &mut GroupTable) {
         at = (at + 1) & mask;
     }
     t.slots[at] = EMPTY;
+    t.keys.truncate(t.key_offsets[id] as usize);
+    t.key_offsets.pop();
+    t.hashes.pop();
+    t.rows.truncate(id * t.row_words);
     t.len = id;
 }
 
@@ -258,49 +354,241 @@ fn forget_last(t: &mut GroupTable) {
 /// applied, so the table no longer corresponds to a prefix the caller tracks: the reducer must
 /// fail rather than spill or resume.
 pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<Consumed, AggError> {
+    upsert_from(t, aggs, batch, 0)
+}
+
+/// Largest wave [`upsert_wave`] hashes and prefetches before claiming buckets in order.
+pub const WAVE_MAX: usize = 64;
+
+/// Caller-owned scratch for [`upsert_wave`]: hashes, home slots and the first index word of
+/// each home. Nothing in the kernel allocates.
+pub struct ProbeScratch {
+    hashes: [u64; WAVE_MAX],
+    homes: [usize; WAVE_MAX],
+    first: [u64; WAVE_MAX],
+}
+
+impl ProbeScratch {
+    pub const fn new() -> Self {
+        Self {
+            hashes: [0; WAVE_MAX],
+            homes: [0; WAVE_MAX],
+            first: [0; WAVE_MAX],
+        }
+    }
+}
+
+/// Hash `width` keys, load their home buckets (independent reads), then probe and insert each
+/// against the live table in batch order so duplicates and colliding empties stay correct.
+/// `width` is clamped to `1..=WAVE_MAX`. Growth is not handled here: a full part returns
+/// [`Consumed::Full`] at the first row that does not fit, as [`upsert`] does.
+pub(crate) fn upsert_wave(
+    t: &mut GroupTable,
+    aggs: &[Agg],
+    batch: Batch,
+    width: usize,
+    scratch: &mut ProbeScratch,
+) -> Result<Consumed, AggError> {
+    let width = width.clamp(1, WAVE_MAX);
     let rw = t.row_words;
     debug_assert_eq!(row_words(aggs), rw);
     debug_assert_eq!(batch.rows.len(), batch.len() * rw);
     let sketched = aggs.contains(&Agg::Sketch);
-    for i in 0..batch.len() {
-        let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
-        let found = match group(t, key) {
-            Ok(found) => found,
-            Err(part) => return Ok(Consumed::Full(i, part)),
-        };
-        match (found, sketched) {
-            // A new group's states are all empty, so the row is its states, as merged into an
-            // empty row. Sketches need copying into the arena, so their rows merge.
-            (Group::New(id), false) => new_row(aggs, &mut t.rows[id * rw..][..rw], row),
-            (Group::Old(id) | Group::New(id), _) => {
-                let dst = &mut t.rows[id * rw..][..rw];
-                if found == Group::New(id) {
-                    dst.fill(0);
-                }
-                match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
-                    Err(AggError::Full) => {
-                        if found == Group::New(id) {
-                            forget_last(t);
-                        }
-                        return Ok(Consumed::Full(i, Part::Sketches));
-                    }
-                    result => result?,
-                }
+    let n = batch.len();
+    let mut i = 0;
+    while i < n {
+        let w = (n - i).min(width);
+        let mask = t.slots.len() - 1;
+        for k in 0..w {
+            let hash = hash_key(batch.key(i + k));
+            scratch.hashes[k] = hash;
+            scratch.homes[k] = hash as usize & mask;
+        }
+        for k in 0..w {
+            // Independent loads so the CPU can keep several home misses in flight. Claims
+            // still go through the live table below; these words only warm the cache.
+            scratch.first[k] = core::hint::black_box(t.slots[scratch.homes[k]]);
+        }
+        for k in 0..w {
+            let key = batch.key(i + k);
+            let row = &batch.rows[(i + k) * rw..][..rw];
+            match apply_hashed(
+                t,
+                aggs,
+                key,
+                row,
+                batch.sketches,
+                scratch.hashes[k],
+                sketched,
+            )? {
+                Ok(()) => {}
+                Err(part) => return Ok(Consumed::Full(i + k, part)),
             }
+        }
+        i += w;
+    }
+    Ok(Consumed::All)
+}
+
+/// Largest lookahead [`upsert_pipeline`] prepares ahead of the live insert.
+pub const PIPE_MAX: usize = 4;
+
+/// Hash `key` and speculatively load its home bucket. The load is a cache hint only: a
+/// preceding insert in the pipeline may have changed that word.
+fn prepare_home(t: &GroupTable, key: &[u8]) -> u64 {
+    let hash = hash_key(key);
+    let home = hash as usize & (t.slots.len() - 1);
+    let _ = core::hint::black_box(t.slots[home]);
+    hash
+}
+
+/// Prepare the next row's hash and home load, then insert the oldest prepared row against the
+/// live table. `lookahead` is clamped to `1..=PIPE_MAX`. The speculative load is never used
+/// for occupancy. Growth is not handled here: a full part returns [`Consumed::Full`] at the
+/// row being inserted, as [`upsert`] does.
+#[inline(never)]
+pub(crate) fn upsert_pipeline(
+    t: &mut GroupTable,
+    aggs: &[Agg],
+    batch: Batch,
+    lookahead: usize,
+) -> Result<Consumed, AggError> {
+    let look = lookahead.clamp(1, PIPE_MAX);
+    let rw = t.row_words;
+    debug_assert_eq!(row_words(aggs), rw);
+    debug_assert_eq!(batch.rows.len(), batch.len() * rw);
+    let sketched = aggs.contains(&Agg::Sketch);
+    let n = batch.len();
+    if n == 0 {
+        return Ok(Consumed::All);
+    }
+    // `look + 1` slots so the next home load can be issued before the oldest insert without
+    // overwriting that insert's hash.
+    let cap = look + 1;
+    let mut hashes = [0u64; PIPE_MAX + 1];
+    let mut qhead = 0usize;
+    let mut qlen = 0usize;
+    let mut next = 0usize;
+    while next < look && next < n {
+        hashes[(qhead + qlen) % cap] = prepare_home(t, batch.key(next));
+        qlen += 1;
+        next += 1;
+    }
+    for i in 0..n {
+        if next < n {
+            hashes[(qhead + qlen) % cap] = prepare_home(t, batch.key(next));
+            qlen += 1;
+            next += 1;
+        }
+        let hash = hashes[qhead];
+        qhead = (qhead + 1) % cap;
+        qlen -= 1;
+        let key = batch.key(i);
+        let row = &batch.rows[i * rw..][..rw];
+        match apply_hashed(t, aggs, key, row, batch.sketches, hash, sketched)? {
+            Ok(()) => {}
+            Err(part) => return Ok(Consumed::Full(i, part)),
         }
     }
     Ok(Consumed::All)
+}
+
+fn upsert_from(
+    t: &mut GroupTable,
+    aggs: &[Agg],
+    batch: Batch,
+    start: usize,
+) -> Result<Consumed, AggError> {
+    let rw = t.row_words;
+    debug_assert_eq!(row_words(aggs), rw);
+    debug_assert_eq!(batch.rows.len(), batch.len() * rw);
+    let sketched = aggs.contains(&Agg::Sketch);
+    for i in start..batch.len() {
+        let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
+        match apply_hashed(t, aggs, key, row, batch.sketches, hash_key(key), sketched)? {
+            Ok(()) => {}
+            Err(part) => return Ok(Consumed::Full(i, part)),
+        }
+    }
+    Ok(Consumed::All)
+}
+
+/// Probe the live table with a precomputed `hash` and insert or merge. `Err(part)` if this row
+/// needs room the table does not have; rows before it were applied.
+fn apply_hashed(
+    t: &mut GroupTable,
+    aggs: &[Agg],
+    key: &[u8],
+    row: &[u64],
+    sketches: &[u8],
+    hash: u64,
+    sketched: bool,
+) -> Result<Result<(), Part>, AggError> {
+    let rw = t.row_words;
+    match find(t, key, hash) {
+        Ok(id) => match merge_row(
+            aggs,
+            &mut t.rows[id * rw..][..rw],
+            &mut t.sketches,
+            row,
+            sketches,
+        ) {
+            Err(AggError::Full) => Ok(Err(Part::Sketches)),
+            result => result.map(|()| Ok(())),
+        },
+        Err(slot) => match occupy(t, key, hash, slot) {
+            Err(part) => Ok(Err(part)),
+            Ok(_) if !sketched => {
+                push_new_row(t, aggs, row);
+                Ok(Ok(()))
+            }
+            Ok(id) => {
+                t.rows.resize(t.rows.len() + rw, 0);
+                match merge_row(
+                    aggs,
+                    &mut t.rows[id * rw..][..rw],
+                    &mut t.sketches,
+                    row,
+                    sketches,
+                ) {
+                    Err(AggError::Full) => {
+                        forget_last(t);
+                        Ok(Err(Part::Sketches))
+                    }
+                    result => result.map(|()| Ok(())),
+                }
+            }
+        },
+    }
+}
+
+/// Append `src` as a new group's row, zeroing empty aggregate spans, without pre-zeroing the
+/// unused capacity.
+pub(crate) fn push_new_row(t: &mut GroupTable, aggs: &[Agg], src: &[u64]) {
+    let start = t.rows.len();
+    t.rows.extend_from_slice(src);
+    let dst = &mut t.rows[start..];
+    for (_, span) in spans(aggs) {
+        if dst[span.start] == 0 {
+            dst[span].fill(0);
+        }
+    }
 }
 
 /// Drop every group, keeping the buffers. Arena bytes stay but are unreachable.
 pub(crate) fn clear(t: &mut GroupTable) {
     t.slots.fill(EMPTY);
     t.sketches.clear();
+    t.key_offsets.truncate(1);
+    t.keys.clear();
+    t.rows.clear();
+    t.hashes.clear();
     t.len = 0;
 }
 
 /// Keep only the groups `keep` accepts, in id order, and rebuild the index over them. Sketches
 /// stay where they are: their slots move with their rows.
+#[cfg(test)]
 pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
     let rw = t.row_words;
     let (mut kept, mut start) = (0, 0);
@@ -318,35 +606,81 @@ pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
         }
         start = end;
     }
-    t.len = kept;
+    compact_len(t, kept);
     reindex(t);
 }
 
-/// Grow `part` to hold `to` groups or bytes, at least what it holds, keeping every group,
-/// key and sketch where it is, one buffer at a time. Growing the groups rebuilds the index,
-/// whose size follows them. A refusal before the index leaves the table as it was: the key
-/// offsets, which give the group capacity, grow after the rows and hashes, and longer rows or
-/// hashes beside them are harmless.
-pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<(), ConfigError> {
+/// Keep only `ids`, in increasing id order, and rebuild the index. `ids` is sorted in place.
+pub(crate) fn retain_ids(t: &mut GroupTable, ids: &mut [u32]) {
+    ids.sort_unstable();
+    let rw = t.row_words;
+    let mut kept = 0;
+    for &id in ids.iter() {
+        let id = id as usize;
+        let start = t.key_offsets[id] as usize;
+        let end = t.key_offsets[id + 1] as usize;
+        let at = t.key_offsets[kept] as usize;
+        t.keys.copy_within(start..end, at);
+        t.key_offsets[kept + 1] = (at + end - start) as u32;
+        t.rows.copy_within(id * rw..(id + 1) * rw, kept * rw);
+        t.hashes[kept] = t.hashes[id];
+        kept += 1;
+    }
+    compact_len(t, kept);
+    reindex(t);
+}
+
+fn compact_len(t: &mut GroupTable, kept: usize) {
+    t.len = kept;
+    t.key_offsets.truncate(kept + 1);
+    t.keys.truncate(t.key_offsets[kept] as usize);
+    t.rows.truncate(kept * t.row_words);
+    t.hashes.truncate(kept);
+}
+
+/// Grow `part` to hold `to` groups or bytes, at least what it holds. Key, row and hash buffers
+/// reserve capacity without zeroing unused slots. Growing the groups rebuilds the index, whose
+/// size follows them, from stored hashes. A refusal before the index leaves extra reserved
+/// capacity, which is harmless.
+pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, ConfigError> {
+    let mut ns = GrowNs::default();
     match part {
         Part::Groups => {
-            let slots = slot_count(to).ok_or(ConfigError::TooLarge)?;
+            let slots = slot_count(to, INDEX_FACTOR).ok_or(ConfigError::TooLarge)?;
             let rows = to.checked_mul(t.row_words).ok_or(ConfigError::TooLarge)?;
-            lengthen(&mut t.rows, rows, 0)?;
-            lengthen(&mut t.hashes, to, 0)?;
-            lengthen(&mut t.key_offsets, to + 1, 0)?;
+            let t0 = grow_tick();
+            reserve_vec(&mut t.rows, rows)?;
+            reserve_vec(&mut t.hashes, to)?;
+            reserve_vec(&mut t.key_offsets, to + 1)?;
+            t.groups = to;
+            ns.reserve = grow_elapsed(t0);
             if slots > t.slots.len() {
                 // The old index is freed before the new one is allocated, so growing never
                 // holds two. A refusal leaves the table with no index: it must not be read
                 // again, which holds because `OutOfMemory` ends its reducer.
-                t.slots = Box::default();
-                t.slots = filled(slots, EMPTY)?;
+                let t0 = grow_tick();
+                t.slots = Vec::new();
+                t.slots = empty_slots(slots)?;
+                ns.slots = grow_elapsed(t0);
+                let t0 = grow_tick();
                 reindex(t);
+                ns.reindex = grow_elapsed(t0);
             }
-            Ok(())
+            Ok(ns)
         }
-        Part::Keys => lengthen(&mut t.keys, to, 0),
-        Part::Sketches => t.sketches.grow(to),
+        Part::Keys => {
+            let t0 = grow_tick();
+            reserve_vec(&mut t.keys, to)?;
+            t.key_bytes = to;
+            ns.reserve = grow_elapsed(t0);
+            Ok(ns)
+        }
+        Part::Sketches => {
+            let t0 = grow_tick();
+            t.sketches.grow(to)?;
+            ns.reserve = grow_elapsed(t0);
+            Ok(ns)
+        }
     }
 }
 
@@ -383,19 +717,26 @@ fn reindex(t: &mut GroupTable) {
 }
 
 /// `Ok(id)` of `key`'s group, or `Err(slot)`: the empty slot where it belongs.
-fn find(t: &GroupTable, key: &[u8], hash: u64) -> Result<usize, usize> {
+pub(crate) fn find(t: &GroupTable, key: &[u8], hash: u64) -> Result<usize, usize> {
+    find_n(t, key, hash).0
+}
+
+/// [`find`] and how many slots it read, including the empty or matching one.
+pub(crate) fn find_n(t: &GroupTable, key: &[u8], hash: u64) -> (Result<usize, usize>, u32) {
     let mask = t.slots.len() - 1;
     let mut at = hash as usize & mask;
+    let mut n = 1;
     loop {
         let slot = t.slots[at];
         if slot == EMPTY {
-            return Err(at);
+            return (Err(at), n);
         }
         let id = (slot & !TAG) as usize;
         if slot & TAG == hash & TAG && t.key(id) == key {
-            return Ok(id);
+            return (Ok(id), n);
         }
         at = (at + 1) & mask;
+        n += 1;
     }
 }
 
@@ -403,7 +744,7 @@ fn find(t: &GroupTable, key: &[u8], hash: u64) -> Result<usize, usize> {
 /// length is not a multiple of eight, so there is no variable-length copy. The length, mixed in
 /// first, keeps keys that share those words apart. Keys shorter than a word are rare: a grouped
 /// canonical key has at least twelve bytes, and an ungrouped one none.
-fn hash_key(key: &[u8]) -> u64 {
+pub(crate) fn hash_key(key: &[u8]) -> u64 {
     let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
     let mut h = 0x9e37_79b9_7f4a_7c15 ^ key.len() as u64;
     if key.len() < 8 {
@@ -431,6 +772,7 @@ mod tests {
     use crate::agg::{read_at, write_at, State};
     use crate::testutil::{Groups, Rng};
     use std::collections::HashMap;
+    use std::mem::size_of;
 
     const AGGS: [Agg; 2] = [Agg::Count, Agg::SumInt];
     /// Count (1 word) and SumInt (3 words).
@@ -498,6 +840,80 @@ mod tests {
             // Each distinct key is stored once.
             let stored: usize = expect.keys().map(Vec::len).sum();
             assert_eq!(key_bytes_used(&t), stored);
+        }
+    }
+
+    #[test]
+    fn a_wave_matches_upsert_across_widths_and_repeats() {
+        let mut scratch = ProbeScratch::new();
+        for width in [1, 4, 8, 16, 32, 64] {
+            for (n, distinct) in [(2000, 300), (512, 512), (800, 20), (64, 1)] {
+                let rows = input(3, n, distinct as u64);
+                let mut scalar =
+                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
+                let mut wave =
+                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
+                assert_eq!(upsert(&mut scalar, &AGGS, rows.all()), Ok(Consumed::All));
+                assert_eq!(
+                    upsert_wave(&mut wave, &AGGS, rows.all(), width, &mut scratch),
+                    Ok(Consumed::All)
+                );
+                assert_eq!(
+                    groups(&wave),
+                    groups(&scalar),
+                    "width {width} n {n} d {distinct}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wave_stops_at_the_same_full_row_as_upsert() {
+        let rows = input(5, 500, 100);
+        let mut scratch = ProbeScratch::new();
+        for width in [1, 8, 64] {
+            let mut scalar = GroupTable::new(10, 10_000, 0, RW).unwrap();
+            let mut wave = GroupTable::new(10, 10_000, 0, RW).unwrap();
+            let a = upsert(&mut scalar, &AGGS, rows.all());
+            let b = upsert_wave(&mut wave, &AGGS, rows.all(), width, &mut scratch);
+            assert_eq!(b, a, "width {width}");
+            assert_eq!(groups(&wave), groups(&scalar), "width {width}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_matches_upsert_across_lookahead_and_repeats() {
+        for look in [1, 2, 4] {
+            for (n, distinct) in [(2000, 300), (512, 512), (800, 20), (64, 1)] {
+                let rows = input(3, n, distinct as u64);
+                let mut scalar =
+                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
+                let mut pipe =
+                    GroupTable::new(distinct.max(1), distinct.max(1) * 14, 0, RW).unwrap();
+                assert_eq!(upsert(&mut scalar, &AGGS, rows.all()), Ok(Consumed::All));
+                assert_eq!(
+                    upsert_pipeline(&mut pipe, &AGGS, rows.all(), look),
+                    Ok(Consumed::All)
+                );
+                assert_eq!(
+                    groups(&pipe),
+                    groups(&scalar),
+                    "lookahead {look} n {n} d {distinct}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pipeline_stops_at_the_same_full_row_as_upsert() {
+        let rows = input(5, 500, 100);
+        for look in [1, 2, 4] {
+            let mut scalar = GroupTable::new(10, 10_000, 0, RW).unwrap();
+            let mut pipe = GroupTable::new(10, 10_000, 0, RW).unwrap();
+            let a = upsert(&mut scalar, &AGGS, rows.all());
+            let b = upsert_pipeline(&mut pipe, &AGGS, rows.all(), look);
+            assert_eq!(b, a, "lookahead {look}");
+            assert_eq!(groups(&pipe), groups(&scalar), "lookahead {look}");
         }
     }
 
@@ -835,11 +1251,12 @@ mod tests {
         for rw in [0, 1, 4] {
             for n in [1, 2, 3, 100, 1000] {
                 let t = GroupTable::new(n, 16, 0, rw).unwrap();
-                // What `grow` lengthens for groups, measured: the index is freed first.
+                // Reserved capacity of what `grow` holds beside the new buffer; the index is
+                // freed first.
                 let kept = [
-                    size_of_val(&*t.rows),
-                    size_of_val(&*t.hashes),
-                    size_of_val(&*t.key_offsets),
+                    t.rows.capacity() * size_of::<u64>(),
+                    t.hashes.capacity() * size_of::<u64>(),
+                    t.key_offsets.capacity() * size_of::<u32>(),
                 ];
                 assert_eq!(
                     largest_buffer(Part::Groups, n, rw),

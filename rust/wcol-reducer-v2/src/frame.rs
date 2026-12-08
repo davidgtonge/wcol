@@ -173,10 +173,9 @@ pub trait Rows {
     /// How many groups.
     fn count(&self) -> usize;
     fn key(&self, i: usize) -> &[u8];
-    /// Group `i`'s states, `words` of them.
-    fn row(&self, i: usize, words: usize) -> &[u64];
-    /// The bytes the rows' sketch slots point into.
-    fn sketches(&self) -> &[u8];
+    /// Group `i`'s states, `words` of them, and the bytes their sketch slots point into: read
+    /// where they lie, or written into the source's own scratch.
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]);
 }
 
 impl Rows for Batch<'_> {
@@ -188,12 +187,8 @@ impl Rows for Batch<'_> {
         Batch::key(self, i)
     }
 
-    fn row(&self, i: usize, words: usize) -> &[u64] {
-        &self.rows[i * words..][..words]
-    }
-
-    fn sketches(&self) -> &[u8] {
-        self.sketches
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
+        (&self.rows[i * words..][..words], self.sketches)
     }
 }
 
@@ -204,15 +199,20 @@ pub fn encode(
     schema: &Schema,
     label: Label,
     passed: u64,
-    rows: impl Rows,
+    mut rows: impl Rows,
 ) -> usize {
     let (n, rw) = (rows.count(), schema.row_words());
-    let sketches = rows.sketches();
-    let (mut key_len, mut sketch_bytes) = (0, 0);
-    for i in 0..n {
-        key_len += rows.key(i).len();
-        sketch_bytes += row_sketch_bytes(schema, rows.row(i, rw), sketches);
-    }
+    let key_len = (0..n).map(|i| rows.key(i).len()).sum();
+    // Read only for sketches: a row written into scratch is then written once.
+    let sketch_bytes = match has_sketches(schema) {
+        false => 0,
+        true => (0..n)
+            .map(|i| {
+                let (row, sketches) = rows.row(i, rw);
+                row_sketch_bytes(schema, row, sketches)
+            })
+            .sum(),
+    };
     let len = bytes(schema, n, key_len, sketch_bytes);
     debug_assert!(len <= MAX_PAYLOAD);
     let p = &mut out[HEADER_BYTES..][..len];
@@ -244,7 +244,7 @@ pub fn encode(
     let mut at = 0;
     let mut words = row_bytes.chunks_exact_mut(8);
     for i in 0..n {
-        let row = rows.row(i, rw);
+        let (row, sketches) = rows.row(i, rw);
         for (g, span) in agg::spans(schema.aggs()) {
             let w = &row[span];
             let sketch_words;
@@ -421,6 +421,11 @@ pub fn decode_rows(
     for (w, b) in out.iter_mut().zip(words.chunks_exact(8)) {
         *w = le_u64(b, 0);
     }
+}
+
+/// Whether `schema` has a sketch aggregate, whose rows add sketch bytes to a frame.
+pub fn has_sketches(schema: &Schema) -> bool {
+    schema.aggs().contains(&Agg::Sketch)
 }
 
 /// The word spans of a row's sketch states.

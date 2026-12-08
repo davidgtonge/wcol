@@ -254,7 +254,19 @@ impl ScanTask {
         let started = tick();
         let written = match &mut self.output {
             Output::Rows(rows) => rows.sink.write(port, out),
-            Output::Combine(combines) => combines.write(port, out),
+            Output::Combine(combines) => {
+                // Forwarded rows are read where they lie: the batch is still lent.
+                let mut views = Vec::new();
+                let batch = match combines.needs_rows(port) {
+                    true => self
+                        .source
+                        .lent(&mut views)
+                        .map_err(ScanTaskError::Scan)?
+                        .map(|(batch, _)| batch),
+                    false => None,
+                };
+                combines.write(port, out, batch.as_ref())
+            }
         };
         self.timings.write += since(started);
         written.map_err(ScanTaskError::Scan)
@@ -293,7 +305,6 @@ impl ScanTask {
             materialized_bytes: counters.materialized_bytes,
             key_bytes_constructed: keying.key_bytes_constructed,
             key_bytes_retained: None,
-            frame_bytes_staged: combine.bytes_staged,
             frame_bytes_emitted: combine.bytes_emitted,
         }
     }
@@ -440,14 +451,24 @@ impl Combines {
         self.items.iter().map(CombineOutput::ports).sum()
     }
 
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
-        for item in &mut self.items {
-            let base = item.port_base();
-            if port >= base && port < base + item.ports() {
-                return item.write(port, out);
-            }
-        }
-        Err(format!("no computation writes port {port}"))
+    fn item(&mut self, port: u32) -> Result<&mut CombineOutput, String> {
+        self.items
+            .iter_mut()
+            .find(|item| (item.port_base()..item.port_base() + item.ports()).contains(&port))
+            .ok_or_else(|| format!("no computation writes port {port}"))
+    }
+
+    fn needs_rows(&mut self, port: u32) -> bool {
+        self.item(port).is_ok_and(|item| item.needs_rows())
+    }
+
+    fn write(
+        &mut self,
+        port: u32,
+        out: &mut [u8],
+        batch: Option<&WcolBatch<'_>>,
+    ) -> Result<usize, String> {
+        self.item(port)?.write(port, out, batch)
     }
 
     fn end(&mut self) {

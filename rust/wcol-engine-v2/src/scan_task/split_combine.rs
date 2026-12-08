@@ -191,12 +191,14 @@ pub fn split_scan(
     distinct.end();
     drain(
         &mut ordinary,
+        None,
         &mut slot,
         &mut ordinary_frames,
         &mut ordinary_write_ns,
     )?;
     drain(
         &mut distinct,
+        None,
         &mut slot,
         &mut distinct_frames,
         &mut distinct_write_ns,
@@ -434,7 +436,7 @@ fn feed(
 ) -> Result<(), String> {
     combine.take(batch, None)?;
     loop {
-        drain(combine, slot, frames, write_ns)?;
+        drain(combine, Some(batch), slot, frames, write_ns)?;
         if !combine.resuming() {
             return Ok(());
         }
@@ -444,13 +446,14 @@ fn feed(
 
 fn drain(
     combine: &mut CombineOutput,
+    batch: Option<&WcolBatch<'_>>,
     slot: &mut [u8],
     frames: &mut Vec<u8>,
     write_ns: &mut u64,
 ) -> Result<(), String> {
     while combine.pending_port().is_some() {
         let started = tick();
-        let n = combine.write(combine.pending_port().expect("pending"), slot)?;
+        let n = combine.write(combine.pending_port().expect("pending"), slot, batch)?;
         *write_ns += since(started);
         keep_data(frames, &slot[..n])?;
     }

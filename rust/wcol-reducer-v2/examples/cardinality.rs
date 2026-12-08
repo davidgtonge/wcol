@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use wcol_reducer_v2::agg::{write, Agg, Input, State, NO_GROUP};
-use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Route};
+use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_reducer_v2::frame::{self, Label};
 use wcol_reducer_v2::schema::{put_key, AggSpec, Part, Schema};
 use wcol_reducer_v2::stream::MAX_FRAME;
@@ -62,7 +62,7 @@ fn partition(key: &[u8]) -> u32 {
 fn drain(c: &mut Combiner, sink: &mut Vec<u8>) {
     c.flush();
     while c.next_partition().is_some() {
-        let (_, frame) = c.next_frame().unwrap().unwrap();
+        let (_, frame) = c.next_frame(None).unwrap().unwrap();
         sink.extend_from_slice(frame);
     }
 }
@@ -82,8 +82,6 @@ fn combiner(
     let mut ids = vec![0u32; BATCH];
     let mut groups = vec![NO_GROUP; BATCH];
     let mut refs = vec![0u32; BATCH];
-    let mut order = vec![0u32; BATCH];
-    let mut starts = vec![0u32; PARTITIONS as usize + 1];
     let mut sink = Vec::with_capacity(ROWS * 32);
     let started = Instant::now();
     let mut row = 0;
@@ -103,46 +101,36 @@ fn combiner(
         }
         c.pass(n as u64);
         if c.forwarding() {
-            starts.fill(0);
-            for i in 0..n {
-                let key = &key_buf[offsets[i] as usize..offsets[i + 1] as usize];
-                starts[c.partition(key) as usize + 1] += 1;
-            }
-            for p in 0..PARTITIONS as usize {
-                starts[p + 1] += starts[p];
-            }
-            for i in 0..n {
-                let key = &key_buf[offsets[i] as usize..offsets[i + 1] as usize];
-                let p = c.partition(key) as usize;
-                order[starts[p] as usize] = i as u32;
-                starts[p] += 1;
-            }
-            let mut at = 0;
-            while at < n {
-                let span = row..row + n;
-                let inputs = [
-                    (Input::Rows, 0i8),
-                    (
-                        Input::Int {
-                            values: &values[span.clone()],
-                            present: &present[span.clone()],
-                        },
-                        0,
-                    ),
-                    (
-                        Input::Int {
-                            values: &values[span],
-                            present: &present[row..row + n],
-                        },
-                        0,
-                    ),
-                ];
-                let took = c
-                    .write(&offsets[..=n], &key_buf, &refs, &inputs, &order[at..n])
-                    .unwrap();
-                at += took;
-                if at < n {
-                    drain(&mut c, &mut sink);
+            let span = row..row + n;
+            let inputs = [
+                (Input::Rows, 0i8),
+                (
+                    Input::Int {
+                        values: &values[span.clone()],
+                        present: &present[span.clone()],
+                    },
+                    0,
+                ),
+                (
+                    Input::Int {
+                        values: &values[span.clone()],
+                        present: &present[span],
+                    },
+                    0,
+                ),
+            ];
+            let rows = Forwarded {
+                key_offsets: &offsets[..=n],
+                keys: &key_buf,
+                refs: &refs,
+                inputs: &inputs,
+            };
+            let mut from = Some(0);
+            while let Some(at) = from {
+                from = c.forward(&rows, at..n as u32).unwrap();
+                while c.next_partition().is_some() {
+                    let (_, frame) = c.next_frame(Some(&rows)).unwrap().unwrap();
+                    sink.extend_from_slice(frame);
                 }
             }
         } else {

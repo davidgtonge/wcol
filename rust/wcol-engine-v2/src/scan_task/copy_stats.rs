@@ -12,8 +12,6 @@ pub struct CopyStats {
     pub key_bytes_constructed: u64,
     /// Bytes of keys still in combiner tables. `None` until that occupancy is instrumented.
     pub key_bytes_retained: Option<u64>,
-    /// Serialization intermediates before a frame hits the host slot.
-    pub frame_bytes_staged: u64,
     /// Encoded frames written to the host.
     pub frame_bytes_emitted: u64,
 }
@@ -27,7 +25,6 @@ impl CopyStats {
             (None, other) | (other, None) => other,
             (Some(a), Some(b)) => Some(a.max(b)),
         };
-        self.frame_bytes_staged += other.frame_bytes_staged;
         self.frame_bytes_emitted += other.frame_bytes_emitted;
     }
 }
@@ -43,7 +40,6 @@ mod tests {
             materialized_bytes: 2,
             key_bytes_constructed: 3,
             key_bytes_retained: Some(10),
-            frame_bytes_staged: 4,
             frame_bytes_emitted: 5,
         };
         a.absorb(CopyStats {
@@ -51,7 +47,6 @@ mod tests {
             materialized_bytes: 20,
             key_bytes_constructed: 30,
             key_bytes_retained: Some(8),
-            frame_bytes_staged: 40,
             frame_bytes_emitted: 50,
         });
         assert_eq!(
@@ -61,7 +56,6 @@ mod tests {
                 materialized_bytes: 22,
                 key_bytes_constructed: 33,
                 key_bytes_retained: Some(10),
-                frame_bytes_staged: 44,
                 frame_bytes_emitted: 55,
             }
         );

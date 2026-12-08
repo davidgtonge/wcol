@@ -298,14 +298,21 @@ fn computation(
     }
 }
 
-fn tiny_write(combines: &mut Combines, frames: &mut [Vec<u8>], slot: &mut [u8]) {
+fn tiny_write(
+    combines: &mut Combines,
+    lent: Option<&WcolBatch<'_>>,
+    frames: &mut [Vec<u8>],
+    slot: &mut [u8],
+) {
     while let Some(port) = combines.pending_port() {
         assert_eq!(
-            combines.write(port, &mut slot[..HEADER_BYTES - 1]).unwrap(),
+            combines
+                .write(port, &mut slot[..HEADER_BYTES - 1], lent)
+                .unwrap(),
             0,
             "a frame does not fit a buffer smaller than a header"
         );
-        let n = combines.write(port, slot).unwrap();
+        let n = combines.write(port, slot, lent).unwrap();
         assert!(n >= HEADER_BYTES);
         if n > HEADER_BYTES {
             frames[port as usize].extend_from_slice(&slot[..n]);
@@ -372,18 +379,16 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         let mut frames = vec![Vec::new(); 4];
         let mut slot = vec![0; SLOT];
         let mut takes = 0u32;
-        combines
-            .begin(&batch, selection.words(), None)
-            .unwrap();
+        combines.begin(&batch, selection.words(), None).unwrap();
         takes += 1;
-        tiny_write(&mut combines, &mut frames, &mut slot);
+        tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);
         while combines.holding {
             combines.feed(&batch, selection.words()).unwrap();
             takes += 1;
-            tiny_write(&mut combines, &mut frames, &mut slot);
+            tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);
         }
         combines.end();
-        tiny_write(&mut combines, &mut frames, &mut slot);
+        tiny_write(&mut combines, None, &mut frames, &mut slot);
         (frames, takes)
     };
 

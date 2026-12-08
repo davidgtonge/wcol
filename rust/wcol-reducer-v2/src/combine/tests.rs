@@ -176,10 +176,10 @@ fn number_rows(seed: u64, n: usize, distinct: u64) -> Groups {
 /// What a combiner sent: each frame's partition and payload.
 type Sent = Vec<(u32, Vec<u8>)>;
 
-/// Take every frame already waiting, without sealing the rest of the partitions.
-fn take_frames(c: &mut Combiner, sent: &mut Sent) {
+/// Take every frame already waiting, lending `rows` when they were forwarded.
+fn take_frames(c: &mut Combiner, rows: Option<&Forwarded>, sent: &mut Sent) {
     while let Some(next) = c.next_partition() {
-        let (p, frame) = c.next_frame().unwrap().unwrap();
+        let (p, frame) = c.next_frame(rows).unwrap().unwrap();
         assert_eq!(p, next);
         assert!(frame.len() <= MAX_FRAME);
         sent.push((p, frame[HEADER_BYTES..].to_vec()));
@@ -189,27 +189,110 @@ fn take_frames(c: &mut Combiner, sent: &mut Sent) {
 /// Take every frame of a flush, checking each against the partition announced for it.
 fn drain(c: &mut Combiner, sent: &mut Sent) {
     c.flush();
-    take_frames(c, sent);
+    take_frames(c, None, sent);
     // The last frame ended the flush.
     assert!(c.is_empty());
-    assert_eq!(c.next_frame(), Ok(None));
+    assert_eq!(c.next_frame(None), Ok(None));
+}
+
+/// Number partials' raw values, as a scan reads them: each SUM's value, present when counted.
+struct Raw {
+    values: Vec<i64>,
+    quarters: Vec<f64>,
+    present: Vec<u8>,
+    refs: Vec<u32>,
+}
+
+impl Raw {
+    fn of(input: &Groups) -> Self {
+        let span = agg::spans(numbers().aggs()).nth(1).unwrap().1;
+        let (values, present) = (0..input.len())
+            .map(
+                |i| match agg::read(Agg::SumInt, &input.row(i)[span.clone()]) {
+                    State::Int { count, value } => {
+                        (i64::try_from(value).unwrap(), u8::from(count > 0))
+                    }
+                    other => panic!("{other:?}"),
+                },
+            )
+            .unzip();
+        Self::of_values(values, present)
+    }
+
+    fn of_values(values: Vec<i64>, present: Vec<u8>) -> Self {
+        Self {
+            quarters: values.iter().map(|&v| v as f64 / 4.0).collect(),
+            refs: (0..values.len() as u32).collect(),
+            values,
+            present,
+        }
+    }
+
+    fn inputs(&self) -> [(Input<'_>, i8); 3] {
+        let (values, quarters, present) = (&self.values, &self.quarters, &self.present);
+        [
+            (Input::Rows, 0),
+            (Input::Int { values, present }, 0),
+            (
+                Input::Float {
+                    values: quarters,
+                    present,
+                },
+                0,
+            ),
+        ]
+    }
+}
+
+/// `input`'s rows as a scan forwards them: each row its own key, its values from `raw`.
+fn forwarded<'a>(input: &'a Groups, raw: &'a Raw, inputs: &'a [(Input<'a>, i8)]) -> Forwarded<'a> {
+    Forwarded {
+        key_offsets: &input.offsets,
+        keys: &input.keys,
+        refs: &raw.refs,
+        inputs,
+    }
+}
+
+/// Forward `kept` of `rows`, taking each sort's frames before the rest: as a scan resumes.
+fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sent) {
+    let mut at = 0;
+    while at < kept.len() {
+        let stopped = c.forward(rows, kept[at..].iter().copied()).unwrap();
+        take_frames(c, Some(rows), sent);
+        at = match stopped {
+            Some(row) => at + kept[at..].iter().position(|&r| r == row).unwrap(),
+            None => kept.len(),
+        };
+    }
 }
 
 /// Feed `input` in slices of `slice` rows, flushing whenever the table fills, and at the end.
+/// Once the combiner forwards, the rest of each slice is forwarded from its raw values.
 fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
     let mut sent = Vec::new();
+    let mut raw = None;
     let mut at = 0;
     while at < input.len() {
         let end = (at + slice).min(input.len());
         c.pass((end - at) as u64);
         while at < end {
+            if c.forwarding() {
+                let raw = raw.get_or_insert_with(|| Raw::of(input));
+                let inputs = raw.inputs();
+                let rows = forwarded(input, raw, &inputs);
+                let kept: Vec<u32> = (at as u32..end as u32).collect();
+                forward_rows(c, &rows, &kept, &mut sent);
+                at = end;
+                continue;
+            }
             let took = c.add(input.batch(at..end)).unwrap();
             at += took;
             if at < end {
                 if c.next_partition().is_none() {
                     c.flush();
                 }
-                take_frames(c, &mut sent);
+                take_frames(c, None, &mut sent);
             }
         }
     }
@@ -384,7 +467,7 @@ fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     c.flush();
     assert_eq!(c.add(input.all()), Err(CombineError::Flushing));
     while c.next_partition().is_some() {
-        c.next_frame().unwrap();
+        c.next_frame(None).unwrap();
     }
     // Rows go in straight after the last frame.
     assert_eq!(c.add(input.all()), Ok(10));
@@ -393,10 +476,10 @@ fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     empty.pass(3);
     empty.flush();
     assert_eq!(empty.next_partition(), None);
-    assert_eq!(empty.next_frame(), Ok(None));
+    assert_eq!(empty.next_frame(None), Ok(None));
     assert_eq!(empty.add(input.all()), Ok(10));
     empty.flush();
-    let (_, frame) = empty.next_frame().unwrap().unwrap();
+    let (_, frame) = empty.next_frame(None).unwrap().unwrap();
     assert_eq!(
         open(&frame[HEADER_BYTES..], &schema()).unwrap().passed_rows,
         0
@@ -466,8 +549,6 @@ fn capped_frames_fit_their_cap_and_merge_to_the_same_groups() {
         }
         let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
         assert_eq!(got, expect, "cap {cap}");
-        // Local frames are encoded from the table: nothing is staged on the way.
-        assert_eq!(c.stats().bytes_staged, 0, "cap {cap}");
         frames.push(sent.len());
     }
     // A smaller cap sends the same groups in more frames.
@@ -498,13 +579,13 @@ fn a_lent_buffer_gets_the_same_frames_as_the_combiners_own() {
     assert_eq!(took[0], took[1]);
     let mut out = vec![0xAA; config.frame_bytes];
     let mut frames = 0;
-    while let Some((p, frame)) = own.next_frame().unwrap() {
+    while let Some((p, frame)) = own.next_frame(None).unwrap() {
         let frame = frame.to_vec();
-        let (q, len) = lent.next_frame_into(&mut out).unwrap().unwrap();
+        let (q, len) = lent.next_frame_into(&mut out, None).unwrap().unwrap();
         assert_eq!((q, &out[..len]), (p, &frame[..]));
         frames += 1;
     }
-    assert_eq!(lent.next_frame_into(&mut out), Ok(None));
+    assert_eq!(lent.next_frame_into(&mut out, None), Ok(None));
     assert!(frames > 3, "{frames}");
 }
 
@@ -559,7 +640,7 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
     assert_eq!(c.add(one_group.all()), Ok(one_group.len()));
     let mut sent = Vec::new();
     c.flush();
-    while let Some((p, frame)) = c.next_frame().unwrap() {
+    while let Some((p, frame)) = c.next_frame(None).unwrap() {
         assert!(frame.len() <= smallest);
         sent.push((p, frame[HEADER_BYTES..].to_vec()));
     }
@@ -803,66 +884,124 @@ fn sketches_keep_adaptive_on_the_local_path() {
     );
 }
 
-/// Raw values forwarded in partition-major order merge to the same groups as local add.
+/// Rows forwarded in any order, more than one sort holds, go out once each and merge to the
+/// same groups as local add.
 #[test]
-fn write_forwards_raw_rows_that_merge_to_the_same_groups() {
+fn forwarded_rows_resume_when_the_order_fills_and_merge_like_local() {
     let s = numbers();
     let mut rng = Rng::new(11);
     let picked: Vec<(i64, i64)> = (0..800)
         .map(|_| (rng.below(80) as i64, rng.below(1000) as i64 - 500))
         .collect();
     let input = number_rows_of(picked.iter().map(|&(k, v)| (k, WORDS[k as usize % 3], v)));
-    let values: Vec<i64> = picked.iter().map(|&(_, v)| v).collect();
-    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
-    let present = vec![1u8; values.len()];
+    let raw = Raw::of_values(picked.iter().map(|&(_, v)| v).collect(), vec![1; 800]);
     let expect = merged(&s, [input.all()]);
-    let mut c = Combiner::new(CombinerConfig {
-        mode: CombineMode::PartitionForward,
-        ..number_config(64, 5)
-    })
-    .unwrap();
-    assert!(c.forwarding());
-    let keys = input.all();
-    let refs: Vec<u32> = (0..input.len() as u32).collect();
-    let mut part_of = vec![0u32; input.len()];
-    for i in 0..input.len() {
-        let key = &keys.keys[keys.key_offsets[i] as usize..keys.key_offsets[i + 1] as usize];
-        part_of[i] = c.partition(key);
-    }
-    let mut order: Vec<u32> = refs.clone();
-    order.sort_by_key(|&i| part_of[i as usize]);
-    let mut sent = Vec::new();
-    let mut at = 0;
-    c.pass(input.len() as u64);
-    while at < order.len() {
-        let inputs = [
-            (Input::Rows, 0i8),
-            (
-                Input::Int {
-                    values: &values,
-                    present: &present,
-                },
-                0,
-            ),
-            (
-                Input::Float {
-                    values: &quarters,
-                    present: &present,
-                },
-                0,
-            ),
-        ];
-        let took = c
-            .write(keys.key_offsets, keys.keys, &refs, &inputs, &order[at..])
-            .unwrap();
-        at += took;
-        if at < order.len() {
-            take_frames(&mut c, &mut sent);
+    for kept in [
+        (0..800).collect::<Vec<u32>>(),
+        (0..800).rev().collect(),
+        (0..800).filter(|r| r % 3 != 1).collect(),
+    ] {
+        let mut c = Combiner::new(CombinerConfig {
+            mode: CombineMode::PartitionForward,
+            ..number_config(64, 5)
+        })
+        .unwrap();
+        let inputs = raw.inputs();
+        let rows = forwarded(&input, &raw, &inputs);
+        let mut sent = Vec::new();
+        c.pass(kept.len() as u64);
+        forward_rows(&mut c, &rows, &kept, &mut sent);
+        drain(&mut c, &mut sent);
+        let frames = decoded(&s, &sent);
+        let frame_rows: usize = frames.iter().map(|(_, g, _)| g.len()).sum();
+        assert_eq!(frame_rows, kept.len(), "each kept row once");
+        assert_eq!(c.stats().frame_rows, kept.len() as u64);
+        assert_eq!(
+            frames.iter().map(|(_, _, passed)| passed).sum::<u64>(),
+            kept.len() as u64
+        );
+        let only: Vec<Groups> = vec![{
+            let mut g = Groups::new(s.row_words());
+            for &r in &kept {
+                g.push(input.key(r as usize), input.row(r as usize));
+            }
+            g
+        }];
+        let want = merged(&s, only.iter().map(Groups::all));
+        assert_eq!(merged(&s, frames.iter().map(|(_, g, _)| g.all())), want);
+        if kept.len() == 800 {
+            assert_eq!(want, expect);
         }
     }
-    drain(&mut c, &mut sent);
-    let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
-    assert_eq!(got, expect);
+}
+
+/// A forwarded drain under backpressure: a short buffer takes nothing and moves nothing on,
+/// and a lent buffer gets the bytes the combiner's own does.
+#[test]
+fn forwarded_frames_go_out_once_under_backpressure() {
+    let s = numbers();
+    let input = number_rows(13, 3000, 2000);
+    let raw = Raw::of(&input);
+    let inputs = raw.inputs();
+    let rows = forwarded(&input, &raw, &inputs);
+    let config = CombinerConfig {
+        mode: CombineMode::PartitionForward,
+        frame_bytes: 4 << 10,
+        ..number_config(1024, 7)
+    };
+    let (mut own, mut lent) = (
+        Combiner::new(config.clone()).unwrap(),
+        Combiner::new(config.clone()).unwrap(),
+    );
+    let mut out = vec![0; config.frame_bytes];
+    let mut sent = Vec::new();
+    let mut at = 0u32;
+    while (at as usize) < input.len() {
+        own.pass(1);
+        lent.pass(1);
+        let stopped = own.forward(&rows, at..input.len() as u32).unwrap();
+        assert_eq!(
+            lent.forward(&rows, at..input.len() as u32).unwrap(),
+            stopped
+        );
+        while let Some(p) = own.next_partition() {
+            assert_eq!(lent.next_partition(), Some(p));
+            let short = config.frame_bytes - 1;
+            assert_eq!(
+                lent.next_frame_into(&mut out[..short], Some(&rows)),
+                Ok(None)
+            );
+            assert_eq!(lent.next_partition(), Some(p));
+            assert!(lent.needs_rows());
+            let (q, len) = lent
+                .next_frame_into(&mut out, Some(&rows))
+                .unwrap()
+                .unwrap();
+            let (r, frame) = own.next_frame(Some(&rows)).unwrap().unwrap();
+            assert_eq!((q, &out[..len]), (r, frame));
+            assert!(len <= config.frame_bytes);
+            sent.push((p, out[HEADER_BYTES..len].to_vec()));
+        }
+        assert!(!lent.needs_rows() && lent.is_empty());
+        at = stopped.unwrap_or(input.len() as u32);
+    }
+    let frames = decoded(&s, &sent);
+    assert_eq!(
+        frames.iter().map(|(_, g, _)| g.len()).sum::<usize>(),
+        input.len()
+    );
+    assert_eq!(
+        merged(&s, frames.iter().map(|(_, g, _)| g.all())),
+        merged(&s, [input.all()])
+    );
+    // A forwarded drain needs its rows, and taking more rows waits for it.
+    lent.forward(&rows, 0..10).unwrap();
+    assert!(matches!(
+        lent.next_frame(None),
+        Err(CombineError::Internal(_))
+    ));
+    assert_eq!(lent.forward(&rows, 10..20), Err(CombineError::Flushing));
+    assert_eq!(lent.add(input.all()), Err(CombineError::Flushing));
 }
 
 #[test]
@@ -887,44 +1026,31 @@ fn mixed_local_and_forward_frames_merge_to_local() {
         ..number_config(64, 4)
     })
     .unwrap();
+    assert!(
+        forward.add(input.all()).is_err(),
+        "add is for local combining"
+    );
+    let raw = Raw::of(&input);
+    let inputs = raw.inputs();
     forward.pass(300);
-    let mut at = 300;
-    while at < 600 {
-        let took = forward.add(input.batch(at..600)).unwrap();
-        at += took;
-        if at < 600 {
-            take_frames(&mut forward, &mut sent);
-        }
-    }
+    let kept: Vec<u32> = (300..600).collect();
+    forward_rows(
+        &mut forward,
+        &forwarded(&input, &raw, &inputs),
+        &kept,
+        &mut sent,
+    );
     drain(&mut forward, &mut sent);
     let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
     assert_eq!(got, expect);
 }
 
 #[test]
-fn write_nulls_match_local_update() {
+fn forwarded_nulls_match_local_update() {
     let s = numbers();
     let input = number_rows_of([(1, &b"a"[..], 10), (1, &b"a"[..], 20), (2, &b"b"[..], 3)]);
-    let values = [10i64, 20, 3];
-    let quarters = [2.5, 5.0, 0.75];
-    let present = [1u8, 0, 1];
-    let raw = [
-        (Input::Rows, 0i8),
-        (
-            Input::Int {
-                values: &values,
-                present: &present,
-            },
-            0,
-        ),
-        (
-            Input::Float {
-                values: &quarters,
-                present: &present,
-            },
-            0,
-        ),
-    ];
+    let values = Raw::of_values(vec![10, 20, 3], vec![1, 0, 1]);
+    let raw = values.inputs();
     let keys = input.all();
     let mut ids = [0u32; 3];
     let mut local = Combiner::new(number_config(8, 3)).unwrap();
@@ -942,18 +1068,9 @@ fn write_nulls_match_local_update() {
     })
     .unwrap();
     forward.pass(3);
-    let order = [0u32, 1, 2];
     let mut forward_sent = Vec::new();
-    let mut at = 0;
-    while at < 3 {
-        let took = forward
-            .write(keys.key_offsets, keys.keys, &[0, 1, 2], &raw, &order[at..])
-            .unwrap();
-        at += took;
-        if at < 3 {
-            take_frames(&mut forward, &mut forward_sent);
-        }
-    }
+    let rows = forwarded(&input, &values, &raw);
+    forward_rows(&mut forward, &rows, &[0, 1, 2], &mut forward_sent);
     drain(&mut forward, &mut forward_sent);
     assert_eq!(
         merged(
@@ -998,59 +1115,7 @@ fn clustered_runs_stay_local_under_adaptive() {
     );
 }
 
-/// Rows appended in arrival order, not partition-major, merge to the same groups.
-#[test]
-fn append_in_arrival_order_merges_like_local() {
-    let s = numbers();
-    let mut rng = Rng::new(19);
-    let picked: Vec<(i64, i64)> = (0..1200)
-        .map(|_| (rng.below(90) as i64, rng.below(1000) as i64 - 400))
-        .collect();
-    let input = number_rows_of(picked.iter().map(|&(k, v)| (k, WORDS[k as usize % 3], v)));
-    let values: Vec<i64> = picked.iter().map(|&(_, v)| v).collect();
-    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
-    let present = vec![1u8; values.len()];
-    let expect = merged(&s, [input.all()]);
-    let mut c = Combiner::new(CombinerConfig {
-        mode: CombineMode::PartitionForward,
-        ..number_config(32, 8)
-    })
-    .unwrap();
-    let keys = input.all();
-    let raw = [
-        (Input::Rows, 0i8),
-        (
-            Input::Int {
-                values: &values,
-                present: &present,
-            },
-            0,
-        ),
-        (
-            Input::Float {
-                values: &quarters,
-                present: &present,
-            },
-            0,
-        ),
-    ];
-    let mut sent = Vec::new();
-    c.pass(input.len() as u64);
-    let mut at = 0;
-    while at < input.len() {
-        let key = &keys.keys[keys.key_offsets[at] as usize..keys.key_offsets[at + 1] as usize];
-        if !c.append(key, &raw, at).unwrap() {
-            take_frames(&mut c, &mut sent);
-            continue;
-        }
-        at += 1;
-    }
-    drain(&mut c, &mut sent);
-    let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
-    assert_eq!(got, expect);
-}
-
-/// Forwarding does not allocate the group table or its partition-sort arrays.
+/// Forwarding does not allocate the group table.
 #[test]
 fn forward_skips_the_group_table() {
     let local = number_config(1 << 16, 8);

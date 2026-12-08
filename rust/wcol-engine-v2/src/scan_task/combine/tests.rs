@@ -853,11 +853,11 @@ fn run(
 ) -> (Vec<(u32, Vec<u8>)>, usize) {
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
-    let mut drain = |output: &mut CombineOutput| {
+    let mut drain = |output: &mut CombineOutput, lent: Option<&WcolBatch<'_>>| {
         while let Some(port) = output.combiner.next_partition() {
             assert_eq!(output.pending_port(), Some(port));
-            assert_eq!(output.write(port, &mut slot[..SLOT - 1]), Ok(0));
-            let n = output.write(port, &mut slot).unwrap();
+            assert_eq!(output.write(port, &mut slot[..SLOT - 1], lent), Ok(0));
+            let n = output.write(port, &mut slot, lent).unwrap();
             assert!((1..=SLOT).contains(&n));
             frames.push((port, slot[HEADER_BYTES..n].to_vec()));
         }
@@ -866,21 +866,24 @@ fn run(
     for _ in 0..times {
         output.take(batch, Some(selection)).unwrap();
         takes += 1;
-        drain(output);
+        drain(output, Some(batch));
         while output.resuming() {
             assert!(output.take(batch, Some(selection)).is_err());
             output.resume(batch).unwrap();
             takes += 1;
-            drain(output);
+            drain(output, Some(batch));
         }
     }
     output.end();
-    drain(output);
+    drain(output, None);
     // Then each port's End frame, in port order.
     let mut ended = Vec::new();
     while let Some(port) = output.pending_port() {
-        assert_eq!(output.write(port, &mut slot[..HEADER_BYTES - 1]), Ok(0));
-        assert_eq!(output.write(port, &mut slot), Ok(HEADER_BYTES));
+        assert_eq!(
+            output.write(port, &mut slot[..HEADER_BYTES - 1], None),
+            Ok(0)
+        );
+        assert_eq!(output.write(port, &mut slot, None), Ok(HEADER_BYTES));
         assert_eq!(slot[5], 5, "an End frame");
         ended.push(port);
     }
@@ -1451,7 +1454,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
     while let Some(port) = output.combiner.next_partition() {
-        let n = output.write(port, &mut slot).unwrap();
+        let n = output.write(port, &mut slot, None).unwrap();
         frames.push((port, slot[HEADER_BYTES..n].to_vec()));
     }
     let merged = merge_frames(&schema, &frames);
@@ -1478,10 +1481,13 @@ fn run_tiny(
 ) -> (Vec<u8>, usize) {
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
-    let mut drain = |output: &mut CombineOutput| {
+    let mut drain = |output: &mut CombineOutput, lent: Option<&WcolBatch<'_>>| {
         while let Some(port) = output.pending_port() {
-            assert_eq!(output.write(port, &mut slot[..HEADER_BYTES - 1]), Ok(0));
-            let n = output.write(port, &mut slot).unwrap();
+            assert_eq!(
+                output.write(port, &mut slot[..HEADER_BYTES - 1], lent),
+                Ok(0)
+            );
+            let n = output.write(port, &mut slot, lent).unwrap();
             assert!(n >= HEADER_BYTES);
             if n > HEADER_BYTES {
                 frames.extend_from_slice(&slot[..n]);
@@ -1492,15 +1498,15 @@ fn run_tiny(
     for _ in 0..times {
         output.take(batch, Some(selection)).unwrap();
         takes += 1;
-        drain(output);
+        drain(output, Some(batch));
         while output.resuming() {
             output.resume(batch).unwrap();
             takes += 1;
-            drain(output);
+            drain(output, Some(batch));
         }
     }
     output.end();
-    drain(output);
+    drain(output, None);
     (frames, takes)
 }
 

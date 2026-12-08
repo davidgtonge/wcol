@@ -107,6 +107,13 @@ Checked in `wcol-phase6`:
      frame's partition before it is staged. Then the task asks for a frame only when that port
      has room.
    - Today `next_frame` moves on at once, so a frame for a full port would need copying.
+   - **Forwarded rows are written from the lent batch (2026-12-08).** Local aggregation goes
+     Batch → Group table → Partition order → Frame; forwarding goes Batch → Partition order →
+     Frame, through the same sort and drain. A forwarded drain reads each row's key and values
+     where they lie, so the batch, and the keyed segment the drain sorted, stay lent until
+     its last frame is taken: the task lends the batch again for each write. A frame holds at
+     most one batch's rows for its partition, so frames shrink once a batch's rows per
+     partition are fewer than a frame holds.
    - **Frames are capped at the slot's size (changed 2026-12-06, the user's choice (b)).**
      - The task passes its output slot size to the combiner as a frame cap. On Workers that is
        `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `edge_bytes`.

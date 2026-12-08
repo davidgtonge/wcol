@@ -32,7 +32,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use wcol_reducer_v2::agg::{Agg, Input, NO_GROUP};
-use wcol_reducer_v2::combine::{CombineError, CombineMode, Combiner, CombinerConfig, Route};
+use wcol_reducer_v2::combine::{
+    CombineError, CombineMode, Combiner, CombinerConfig, Forwarded, Route,
+};
 use wcol_reducer_v2::schema::{put_key, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
@@ -167,8 +169,6 @@ pub(super) struct CombineOutput {
     fold: Option<int_plan::FoldPlan>,
     /// One schema-shaped partial, filled by the fold then merged once per batch.
     fold_row: Box<[u64]>,
-    /// Scratch for one canonical key while forwarding a row.
-    key_scratch: Box<[u8]>,
 }
 
 /// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
@@ -663,7 +663,6 @@ impl CombineOutput {
             keys: Vec::with_capacity(inputs.keys.len()),
             aggs: Vec::with_capacity(inputs.aggs.len()),
         };
-        let key_scratch = vec![0; keyed.longest].into_boxed_slice();
         Ok(Self {
             combiner: Combiner::new(config).map_err(Unsupported::Config)?,
             places,
@@ -683,7 +682,6 @@ impl CombineOutput {
             resume_ns: 0,
             fold,
             fold_row,
-            key_scratch,
         })
     }
 
@@ -788,7 +786,6 @@ impl CombineOutput {
             resume_ns,
             fold,
             fold_row,
-            key_scratch,
             ..
         } = self;
         place(places, inputs, batch)?;
@@ -798,17 +795,8 @@ impl CombineOutput {
         };
         let rows = batch.row_count;
         if combiner.forwarding() {
-            return forward_append(
-                combiner,
-                schema,
-                inputs,
-                aggs,
-                columns,
-                segment,
-                key_scratch,
-                row,
-                rows,
-                resume,
+            return forward(
+                combiner, schema, inputs, aggs, columns, segment, row, rows, resume, key_ns,
                 lookup_ns,
             );
         }
@@ -862,9 +850,20 @@ impl CombineOutput {
         self.ending = Some(0);
     }
 
+    /// Whether the next frame is read from the lent batch: forwarded rows wait for it.
+    pub(super) fn needs_rows(&self) -> bool {
+        self.combiner.needs_rows()
+    }
+
     /// Write the next frame, for `port`, into `out`: whole, or not at all when `out` has less
     /// room than a frame may need, so frames go straight from the combiner into the slot.
-    pub(super) fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
+    /// `batch` is the lent batch, which forwarded rows are read from.
+    pub(super) fn write(
+        &mut self,
+        port: u32,
+        out: &mut [u8],
+        batch: Option<&WcolBatch<'_>>,
+    ) -> Result<usize, String> {
         let local = port.checked_sub(self.port_base).ok_or_else(|| {
             format!(
                 "port {port} is below this computation's base {}",
@@ -882,7 +881,23 @@ impl CombineOutput {
         if out.len() < self.frame_bytes {
             return Ok(0);
         }
-        match self.combiner.next_frame_into(out) {
+        let values;
+        let forwarded;
+        let rows = match batch.filter(|_| self.combiner.needs_rows()) {
+            Some(batch) => {
+                place(&mut self.places, &self.inputs, batch)?;
+                let columns = Columns {
+                    batch: batch.columns,
+                    places: &self.places,
+                };
+                values = inputs(&self.aggs, columns, 0..batch.row_count)
+                    .map_err(|e| e.describe(&self.inputs))?;
+                forwarded = self.keyed.forwarded(&values);
+                Some(&forwarded)
+            }
+            None => None,
+        };
+        match self.combiner.next_frame_into(out, rows) {
             Ok(Some((partition, len))) if partition == local => Ok(len),
             Ok(Some((partition, _))) => Err(format!(
                 "the combiner's next frame is for port {}, not {port}",
@@ -894,60 +909,40 @@ impl CombineOutput {
     }
 }
 
-/// Encode each kept row, hash it once, and append into its partition buffer. `Ok` after the
-/// batch, or after a full buffer: [`CombineOutput::resume`] retries the same row.
-fn forward_append(
+/// Key `batch`'s rows from `row` a segment at a time, and forward each segment's kept rows:
+/// their frames are read from the batch, still lent, so the segment's keys stay until they
+/// are taken. `resume` is where the next segment starts.
+#[allow(clippy::too_many_arguments)]
+fn forward(
     combiner: &mut Combiner,
     schema: &Schema,
     scan_inputs: &Inputs,
     aggs: &[(Agg, i8)],
     columns: Columns<'_, '_>,
-    keyed: &Keyed,
-    key_scratch: &mut [u8],
-    from: usize,
+    keyed: &mut Keyed,
+    mut row: usize,
     rows: usize,
     resume: &mut Option<usize>,
+    key_ns: &mut u64,
     lookup_ns: &mut u64,
 ) -> Result<(), String> {
-    let started = tick();
     let values = inputs(aggs, columns, 0..rows).map_err(|e| e.describe(scan_inputs))?;
-    let n_parts = scan_inputs.keys.len();
-    let mut kept = KeptRows::new(&keyed.kept, from..rows);
-    while let Some(row) = kept.next(&keyed.kept) {
-        let len = encode_row_key(schema, scan_inputs, columns, n_parts, row, key_scratch)?;
-        let staged = combiner
-            .append(&key_scratch[..len], &values, row)
+    while row < rows {
+        let started = tick();
+        let end = keyed.key(schema, scan_inputs, columns, row..rows)?;
+        *key_ns += since(started);
+        let started = tick();
+        let stopped = combiner
+            .forward(&keyed.forwarded(&values), keyed.kept_rows(row..end))
             .map_err(|e| combine_error(e, scan_inputs))?;
-        if !staged {
-            *resume = Some(row);
-            *lookup_ns += since(started);
+        *lookup_ns += since(started);
+        row = stopped.map_or(end, |at| at as usize);
+        if combiner.needs_rows() {
+            *resume = (row < rows).then_some(row);
             return Ok(());
         }
     }
-    *lookup_ns += since(started);
     Ok(())
-}
-
-/// Canonical key of one row into `dest`.
-fn encode_row_key(
-    schema: &Schema,
-    inputs: &Inputs,
-    columns: Columns<'_, '_>,
-    n_parts: usize,
-    row: usize,
-    dest: &mut [u8],
-) -> Result<usize, String> {
-    let mut parts = [Part::Null; MAX_PARTS];
-    for (k, part_of) in parts[..n_parts].iter_mut().enumerate() {
-        *part_of = part(value(columns.key(k), row), inputs.hashed);
-    }
-    let need = key_bytes(schema, &parts[..n_parts]);
-    if need > dest.len() {
-        return Err(format!(
-            "a group key of {need} bytes, longer than a frame holds"
-        ));
-    }
-    put_key(schema, &parts[..n_parts], dest).map_err(|e| format!("a key v2 cannot hold: {e:?}"))
 }
 
 /// Where each of `inputs` is in `batch`.
@@ -1017,6 +1012,22 @@ impl Keyed {
             Some(kept) => dest.copy_from_slice(&kept[..dest.len()]),
             None => dest.fill(u32::MAX),
         }
+    }
+
+    /// The segment's keys, and `inputs`, to forward.
+    fn forwarded<'a>(&'a self, inputs: &'a [(Input<'a>, i8)]) -> Forwarded<'a> {
+        Forwarded {
+            key_offsets: &self.key_offsets[..=self.n_keys],
+            keys: &self.keys,
+            refs: &self.refs,
+            inputs,
+        }
+    }
+
+    /// The kept rows of `rows`, in order.
+    fn kept_rows(&self, rows: Range<usize>) -> impl Iterator<Item = u32> + Clone + '_ {
+        let mut at = KeptRows::new(&self.kept, rows);
+        core::iter::from_fn(move || at.next(&self.kept).map(|row| row as u32))
     }
 
     /// The combiner flushed: the groups it gave are gone.
@@ -1289,6 +1300,7 @@ impl Keyed {
 /// The kept rows of a range, in order, by their selection bits: a pass over them costs what
 /// the kept rows do, not every row. Each word is read when reached, so the bits need not stay
 /// borrowed between rows.
+#[derive(Clone)]
 struct KeptRows {
     word: usize,
     bits: u32,

@@ -422,7 +422,6 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "materialized_bytes": pipeline.copy.materialized_bytes,
                 "key_bytes_constructed": pipeline.copy.key_bytes_constructed,
                 "key_bytes_retained": pipeline.copy.key_bytes_retained,
-                "frame_bytes_staged": pipeline.copy.frame_bytes_staged,
                 "frame_bytes_emitted": pipeline.copy.frame_bytes_emitted,
                 "batches": pipeline.batches,
                 "batch_rows": pipeline.batch_rows,

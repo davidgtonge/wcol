@@ -2287,7 +2287,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     let (before, mut frames, mut at) = (allocs(), 0, 0);
     let mut send = |c: &mut Combiner| {
         c.flush();
-        while c.next_frame().unwrap().is_some() {
+        while c.next_frame(None).unwrap().is_some() {
             frames += 1;
         }
     };

@@ -42,9 +42,6 @@ fn run_file(name: &str, sql: &str, batch_rows: usize) -> PartialSnapshot {
     )
     .unwrap();
     let state = match dispatch {
-        QueryDispatch::Partial(partial) => {
-            wcol::stream::partial_wcs::partial_state_from_wire_payload(&partial).unwrap()
-        }
         QueryDispatch::Nodes(programs) => {
             let mut partials = Vec::new();
             for node in &programs {
@@ -52,7 +49,9 @@ fn run_file(name: &str, sql: &str, batch_rows: usize) -> PartialSnapshot {
             }
             coordinator_reduce_partials(partials).unwrap()
         }
-        QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => panic!("{sql} is a row query"),
+        QueryDispatch::Footer(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
+            panic!("{sql} is an aggregate the nodes compute")
+        }
     };
     partial_snapshot_from_state(&state).unwrap()
 }

@@ -269,10 +269,11 @@ fn query(file: &[u8], sql: &str, nodes: u32) -> String {
 fn json_answer(file: &[u8], plan: JobPlan) -> String {
     match plan {
         JobPlan::Json {
-            exec: ExecutionPlan::MetadataPartial(partial),
+            exec: ExecutionPlan::Footer(rows),
             columns,
+            row_cap,
             ..
-        } => wcol::plan::result::partial_json(&columns, &partial).unwrap(),
+        } => rows_json(&columns, &rows, row_cap).unwrap(),
         JobPlan::Json {
             exec,
             columns,
@@ -451,9 +452,7 @@ fn scan_export_writes_one_part_per_node() {
             panic!("json")
         };
         let json = match exec {
-            ExecutionPlan::MetadataPartial(partial) => {
-                wcol::plan::result::partial_json(&columns, &partial).unwrap()
-            }
+            ExecutionPlan::Footer(rows) => rows_json(&columns, &rows, 0).unwrap(),
             exec => rows_json(&columns, &run_graph(bytes, &exec).1[0], 0).unwrap(),
         };
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1164,7 +1163,7 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
         matches!(
             job(&body(sql), &[&file], 4),
             JobPlan::Json {
-                exec: ExecutionPlan::MetadataPartial(_),
+                exec: ExecutionPlan::Footer(_),
                 ..
             }
         )
@@ -1711,9 +1710,7 @@ fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
         panic!("expected a json plan");
     };
     match exec {
-        ExecutionPlan::MetadataPartial(partial) => {
-            wcol::plan::result::partial_json(columns, partial).unwrap()
-        }
+        ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
         exec => rows_json(columns, &native(file, exec, order)[0], *row_cap).unwrap(),
     }
 }

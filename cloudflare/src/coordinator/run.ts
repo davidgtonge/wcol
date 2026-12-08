@@ -108,10 +108,10 @@ async function runAttempt(
     return await report.timeline.span("iterativeModel", {}, run);
   }
   if (!prepared.graph) {
-    if (prepared.plan.kind !== "json" || prepared.plan.graph.kind !== "metadata_partial") {
+    if (prepared.plan.kind !== "json" || prepared.plan.graph.kind !== "footer") {
       throw new Error("job has no graph");
     }
-    const text = resultJson(wasm, prepared.plan.graph, { partial: prepared.plan.graph.partial }, prepared.plan.rowCap);
+    const text = resultJson(wasm, prepared.plan.graph, { rows: prepared.plan.graph.rows }, prepared.plan.rowCap);
     assertJsonSize(text, prepared.descriptor.byteCap);
     return { jsonText: text, outputs: [] };
   }

@@ -42,7 +42,7 @@ fn programs(dispatch: &QueryDispatch) -> Vec<Vec<u8>> {
     let programs: &[NodeProgram] = match dispatch {
         QueryDispatch::Nodes(programs) | QueryDispatch::Parquet(programs) => programs,
         QueryDispatch::Rows { nodes, .. } => nodes,
-        QueryDispatch::Partial(_) => &[],
+        QueryDispatch::Footer(_) => &[],
     };
     programs.iter().map(|p| p.program.clone()).collect()
 }

@@ -121,7 +121,7 @@ pub fn plan_job(
                 batch_rows,
                 &config,
             )?;
-            if matches!(dispatch, QueryDispatch::Partial(_)) {
+            if matches!(dispatch, QueryDispatch::Footer(_)) {
                 return Err("CREATE MODEL query must produce rows".into());
             }
             if plan.operators.iter().any(|op| {
@@ -253,8 +253,8 @@ pub fn plan_job(
                     &footer.plan,
                     *target_row_group_rows,
                 )?),
-                QueryDispatch::Partial(_) => {
-                    return Err("a footer-only count has no Parquet export".into());
+                QueryDispatch::Footer(_) => {
+                    return Err("a footer-only answer has no Parquet export".into());
                 }
                 _ => None,
             };

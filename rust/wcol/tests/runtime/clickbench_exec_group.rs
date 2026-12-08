@@ -7,6 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use wcol::ops::query::{finalize_groups, PartialKeyPart, PartialSnapshot};
+use wcol::plan::result::i64_column_values;
 use wcol::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
 use wcol::stream::core::{Action, WCS_HEADER_BYTES, WCS_MAGIC};
 use wcol::stream::partials::partial_snapshot_from_wire;
@@ -87,13 +88,14 @@ fn sample_partial(sql: &str) -> PartialSnapshot {
     )
     .unwrap();
     let wire = match dispatch {
-        QueryDispatch::Partial(partial) => partial,
         QueryDispatch::Nodes(programs) => {
             assert_eq!(programs.len(), 1, "{sql}");
             let wire = run_execution_group(&path, &programs[0].program);
             last_partial_payload(&wire).expect("WCS partial")
         }
-        QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => panic!("{sql} is a row query"),
+        QueryDispatch::Footer(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
+            panic!("{sql} is an aggregate the nodes compute")
+        }
     };
     partial_snapshot_from_wire(&wire).unwrap()
 }
@@ -129,5 +131,11 @@ fn clickbench_q3_matches_oracle() {
 
 #[test]
 fn clickbench_q1_metadata_count() {
-    assert_eq!(sample_partial(Q1).groups[0].stats[0].count, 500_000);
+    let (_file, plan) = open_plan(&sample_path()).unwrap();
+    let config = PhysicalPlannerConfig::default();
+    let (dispatch, _) = plan_query_dispatch(Q1, "hits", &plan, 1, 32_768, &config).unwrap();
+    let QueryDispatch::Footer(rows) = dispatch else {
+        panic!("COUNT(*) is answered from the footer");
+    };
+    assert_eq!(i64_column_values(&rows, 0).unwrap(), [500_000]);
 }

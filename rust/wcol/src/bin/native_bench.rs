@@ -23,7 +23,7 @@ use wcol::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
 use wcol::plan::late_rows::LateRead;
-use wcol::plan::result::{i64_column_values, partial_json, rows_by_id_json, rows_json};
+use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order};
 use wcol::program::stream_program::{
     OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2,
@@ -230,11 +230,12 @@ struct Ran {
 fn run(file: &[u8], request: &PlanRequest<'_>, job: &JobPlan) -> Result<Ran, String> {
     match job {
         JobPlan::Json {
-            exec: ExecutionPlan::MetadataPartial(partial),
+            exec: ExecutionPlan::Footer(rows),
             columns,
+            row_cap,
             ..
         } => Ok(Ran {
-            json: partial_json(columns, partial)?,
+            json: rows_json(columns, rows, *row_cap)?,
             graphs: Vec::new(),
         }),
         JobPlan::Json {

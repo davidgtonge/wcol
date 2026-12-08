@@ -15,7 +15,7 @@ fn node_program(sql: &str, plan: &Plan) -> Vec<u8> {
             assert_eq!(programs.len(), 1);
             programs.into_iter().next().unwrap().program
         }
-        QueryDispatch::Partial(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
+        QueryDispatch::Footer(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
             panic!("{sql} should scan")
         }
     }

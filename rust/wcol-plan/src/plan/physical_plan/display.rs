@@ -174,8 +174,8 @@ pub(super) fn fmt_kind(kind: &OpKind) -> String {
         } => format!(
             "sink parquet row_group_rows={target_row_group_rows} partition={partition_columns:?}"
         ),
-        OpKind::MetadataAggregate { rows, bounds, .. } => {
-            format!("metadata_aggregate rows={rows} bounds={bounds:?}")
+        OpKind::MetadataAggregate { values, .. } => {
+            format!("metadata_aggregate values={values:?}")
         }
         OpKind::TopK { keys, n } => {
             let body = keys

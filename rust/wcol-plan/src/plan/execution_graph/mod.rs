@@ -123,8 +123,8 @@ pub enum RootOutputKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionPlan {
-    /// Footer-only answer; no tasks.
-    MetadataPartial(Vec<u8>),
+    /// The footer answers the query, with no tasks: its one row, as row frames.
+    Footer(Vec<u8>),
     Graph {
         tasks: Vec<ExecutionTask>,
         edges: Vec<ExecutionEdge>,
@@ -166,7 +166,7 @@ pub fn attach_output_plan(
         ..
     } = exec
     else {
-        return Err("metadata partial has no output plan".into());
+        return Err("a footer answer has no output plan".into());
     };
     Ok(ExecutionPlan::Graph {
         tasks,
@@ -207,7 +207,7 @@ pub fn execution_plan_for(
     finalize: Option<Vec<crate::program::CoordinatorStep>>,
 ) -> Result<ExecutionPlan, String> {
     match dispatch {
-        QueryDispatch::Partial(partial) => Ok(ExecutionPlan::MetadataPartial(partial.clone())),
+        QueryDispatch::Footer(rows) => Ok(ExecutionPlan::Footer(rows.clone())),
         QueryDispatch::Nodes(programs) => {
             if let Some((keys, partitions)) = plan_range_exchange(plan) {
                 let steps = finalize.ok_or("range-sort parquet export needs export steps")?;

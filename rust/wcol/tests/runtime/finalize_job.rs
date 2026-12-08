@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use wcol::formats::parquet::open_plan;
 use wcol::open_wcol_plan;
 use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead, LateRowsConfig};
-use wcol::plan::result::{i64_column_values, partial_json, rows_by_id_json, rows_json};
+use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{
     execution_plan_from_dispatch, plan_query_job, ExecutionPlan, PhysicalPlannerConfig,
     QueryDispatch, RootOutputKind,
@@ -113,8 +113,8 @@ fn job_json(sql: &str, nodes: u32) -> String {
     };
     let (dispatch, plan, columns) =
         plan_query_job(sql, &[("t", &footer)], nodes, 1024, &config).unwrap();
-    if let QueryDispatch::Partial(partial) = &dispatch {
-        return partial_json(&columns, partial).unwrap();
+    if let QueryDispatch::Footer(rows) = &dispatch {
+        return rows_json(&columns, rows, 0).unwrap();
     }
     let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
     let ExecutionPlan::Graph {

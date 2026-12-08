@@ -290,7 +290,7 @@ fn metadata_count_star_without_columns_is_footer_only() {
     assert_eq!(plan.operators.len(), 1);
     assert!(matches!(
         &plan.operators[0].kind,
-        OpKind::MetadataAggregate { rows: 20, bounds, .. } if bounds == &[None]
+        OpKind::MetadataAggregate { values, .. } if values == &[20]
     ));
     assert!(plan.fetches.is_empty());
 }
@@ -337,8 +337,7 @@ fn min_max_need_bounds_on_every_chunk() {
     let both = plan_with([Some((5, 9)), Some((-3, 7))]);
     assert!(matches!(
         &both.operators[0].kind,
-        OpKind::MetadataAggregate { rows: 20, bounds, .. }
-            if bounds == &[Some((-3, 9)), Some((-3, 9))]
+        OpKind::MetadataAggregate { values, .. } if values == &[-3, 9]
     ));
     assert!(both.fetches.is_empty());
     // One chunk without bounds may hold anything: read the column.

@@ -111,8 +111,8 @@ export async function runPlannedQuery(
     batchRows: options.batchRows,
     maxRowGroups: options.maxRowGroups,
   });
-  if (dispatch.kind === "metadata_partial") {
-    return { partial: dispatch.partial, plannedRequests: 0, plannedBytes: 0 };
+  if (dispatch.kind === "footer") {
+    return { partial: new Uint8Array(), rows: dispatch.rows, plannedRequests: 0, plannedBytes: 0 };
   }
   const scanTasks = dispatch.tasks.filter((task) => edgesInto(task.id, dispatch.edges).length === 0);
   const plannedRequests = scanTasks.reduce((n, task) => n + task.requestCount, 0);

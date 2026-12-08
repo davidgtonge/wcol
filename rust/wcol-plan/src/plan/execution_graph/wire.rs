@@ -8,16 +8,16 @@ pub const WIRE_TAG_EXECUTION_GRAPH_V1: u8 = 4;
 pub const WIRE_TAG_EXECUTION_GRAPH_V2: u8 = 5;
 /// V2 body plus output plan and finaliser trailer.
 pub const WIRE_TAG_EXECUTION_GRAPH_V3: u8 = 6;
-/// Host wire tag: metadata partial only (same body as legacy tag 2).
-pub const WIRE_TAG_METADATA_PARTIAL: u8 = 0;
+/// Host wire tag: a footer-only answer, its row frames.
+pub const WIRE_TAG_FOOTER_ROWS: u8 = 0;
 
 pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
     match plan {
-        ExecutionPlan::MetadataPartial(partial) => {
-            let mut out = Vec::with_capacity(5 + partial.len());
-            out.push(WIRE_TAG_METADATA_PARTIAL);
-            out.extend_from_slice(&(partial.len() as u32).to_le_bytes());
-            out.extend_from_slice(partial);
+        ExecutionPlan::Footer(rows) => {
+            let mut out = Vec::with_capacity(5 + rows.len());
+            out.push(WIRE_TAG_FOOTER_ROWS);
+            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            out.extend_from_slice(rows);
             out
         }
         ExecutionPlan::Graph {

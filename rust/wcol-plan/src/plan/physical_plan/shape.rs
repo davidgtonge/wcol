@@ -60,11 +60,10 @@ pub(super) fn analyze(op: &LogicalOp) -> Result<Shape, PlanError> {
     Ok(shape)
 }
 
-/// What a footer-only plan answers: the table's rows and each aggregate's bounds.
+/// What a footer-only plan answers: each aggregate's value.
 pub(super) struct MetadataAnswer {
-    rows: u64,
     aggregates: Vec<AggExpr>,
-    bounds: Vec<Option<(i64, i64)>>,
+    values: Vec<i64>,
 }
 
 /// An ungrouped, unfiltered aggregate the footer answers alone: `COUNT(*)` from row counts,
@@ -97,22 +96,6 @@ pub(super) fn metadata_answer(
         return Ok(None);
     }
     let table = find_table(metadata, &linear.table)?;
-    let mut bounds = Vec::with_capacity(agg.aggregates.len());
-    for aggregate in &agg.aggregates {
-        let bound = match (aggregate.kind, aggregate.column, aggregate.offset) {
-            (AggKind::CountStar, None, _) => None,
-            (AggKind::Min | AggKind::Max, Some(column), 0)
-                if matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
-            {
-                match table_int_range(table, column) {
-                    Some(range) => Some(range),
-                    None => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
-        bounds.push(bound);
-    }
     let mut rows = 0u64;
     for object in &table.objects {
         let mut seen = BTreeMap::<u32, u64>::new();
@@ -123,10 +106,27 @@ pub(super) fn metadata_answer(
             rows = rows.checked_add(*count).ok_or(PlanError::Overflow)?;
         }
     }
+    let rows = i64::try_from(rows).map_err(|_| PlanError::Overflow)?;
+    let mut values = Vec::with_capacity(agg.aggregates.len());
+    for aggregate in &agg.aggregates {
+        let value = match (aggregate.kind, aggregate.column, aggregate.offset) {
+            (AggKind::CountStar, None, _) => rows,
+            (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
+                if matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
+            {
+                match (kind, table_int_range(table, column)) {
+                    (_, None) => return Ok(None),
+                    (AggKind::Min, Some((min, _))) => min,
+                    (_, Some((_, max))) => max,
+                }
+            }
+            _ => return Ok(None),
+        };
+        values.push(value);
+    }
     Ok(Some(MetadataAnswer {
-        rows,
         aggregates: agg.aggregates.clone(),
-        bounds,
+        values,
     }))
 }
 
@@ -151,9 +151,8 @@ pub(super) fn build_metadata_plan(answer: MetadataAnswer) -> Result<WcolPhysical
             id: 0,
             node: None,
             kind: OpKind::MetadataAggregate {
-                rows: answer.rows,
                 aggregates: answer.aggregates,
-                bounds: answer.bounds,
+                values: answer.values,
             },
             inputs: Vec::new(),
         }],

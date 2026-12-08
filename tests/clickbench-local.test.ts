@@ -206,7 +206,7 @@ async function runSuite(options: {
     try {
       const graph = planned.graph;
       let bytes: Uint8Array;
-      if (graph.kind === "metadata_partial") bytes = graph.partial;
+      if (graph.kind === "footer") bytes = graph.rows;
       else if (graph.edges.some((edge) => edge.partition !== undefined)) {
         const parts = graph.edges.filter((edge) => edge.partition !== undefined);
         const scans = new Set(parts.map((edge) => edge.from)).size;
@@ -218,7 +218,7 @@ async function runSuite(options: {
         bytes = (await runLocalHashGraph({ node, coordinator }, graph, readAt)).bytes;
       } else bytes = await runGatherGraph({ node, coordinator }, graph, readAt);
       const data =
-        graph.kind === "metadata_partial" || (graph.kind === "graph" && graph.rootOutput === "partial")
+        graph.kind === "graph" && graph.rootOutput === "partial"
           ? { partial: bytes }
           : { rows: bytes };
       const parsed = JSON.parse(resultJson(coordinator, graph, data, planned.rowCap)) as { rows?: unknown[] };

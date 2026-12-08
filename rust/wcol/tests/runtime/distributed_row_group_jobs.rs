@@ -92,7 +92,6 @@ fn distributed_workers_match_monolithic_partial_on_flat() {
     )
     .unwrap();
     let mono_partial = match mono {
-        QueryDispatch::Partial(bytes) => bytes,
         QueryDispatch::Nodes(programs) => {
             assert_eq!(programs.len(), 1);
             let wire = run_wire_program(&path, &programs[0].program);
@@ -100,7 +99,9 @@ fn distributed_workers_match_monolithic_partial_on_flat() {
                 .expect("one-node partial")
                 .to_vec()
         }
-        QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => panic!("SUM(a) is an aggregate"),
+        QueryDispatch::Footer(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
+            panic!("SUM(a) is an aggregate the nodes compute")
+        }
     };
 
     // Two node slots: the physical planner decides which row groups each one reads.

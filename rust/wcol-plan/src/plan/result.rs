@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use crate::exec::operators::{owned_batch_from_projection_body_with_dicts, WcsIngress};
+use crate::exec::operators::{
+    owned_batch_from_projection_body_with_dicts, RowBatchWcsEgress, WcsIngress,
+};
 use crate::formats::parquet::stream_wcs::apply_dictionary_payload;
 use crate::ops::finalize::finalized_groups_batch;
 use crate::plan::coordinator_fragment::CoordinatorStep;
@@ -302,6 +304,19 @@ pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<S
         out.push_str(",\"truncated\":true");
     }
     out.push('}');
+    Ok(out)
+}
+
+/// `batch` as the WCS1 row frames a root task sends, ended: what [`rows_json`] reads.
+pub fn row_frames(batch: OwnedWcolBatch) -> Result<Vec<u8>, String> {
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(batch).map_err(|err| err.to_string())?;
+    egress.push_end().map_err(|err| err.to_string())?;
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; 4096]);
+    while egress.has_pending_output() {
+        let n = egress.poll_write(&mut buf).map_err(|err| err.to_string())?;
+        out.extend_from_slice(&buf[..n]);
+    }
     Ok(out)
 }
 
@@ -628,19 +643,9 @@ fn write_json_string(out: &mut String, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::operators::RowBatchWcsEgress;
 
     fn frames(batch: &OwnedWcolBatch) -> Vec<u8> {
-        let mut egress = RowBatchWcsEgress::new();
-        egress.push_batch(batch.clone()).unwrap();
-        egress.push_end().unwrap();
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 4096];
-        while egress.has_pending_output() {
-            let n = egress.poll_write(&mut buf).unwrap();
-            out.extend_from_slice(&buf[..n]);
-        }
-        out
+        row_frames(batch.clone()).unwrap()
     }
 
     #[test]

@@ -207,7 +207,7 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
 }
 
 function storedPlan(descriptor: JobDescriptor, graph: GraphPlan | null, graphWire: Uint8Array): JobPlan {
-  const executable = (graph ?? { kind: "metadata_partial", partial: new Uint8Array(), resultColumns: new Uint8Array() }) as ExecutionPlan;
+  const executable = (graph ?? { kind: "footer", rows: new Uint8Array(), resultColumns: new Uint8Array() }) as ExecutionPlan;
   if (descriptor.kind === "parquet") {
     return { kind: "parquet", bucket: descriptor.bucket ?? "", prefix: descriptor.prefix ?? "", graph: executable, graphWire };
   }

@@ -2,7 +2,8 @@
 
 import type { TaskWork } from "./unit-claims.ts";
 
-export const WIRE_TAG_METADATA_PARTIAL = 0;
+/** A footer-only answer: its one row, as the row frames a root task sends. */
+export const WIRE_TAG_FOOTER_ROWS = 0;
 export const WIRE_TAG_EXECUTION_GRAPH_V1 = 4;
 /** Tag 4 plus a partition id on every edge. `0xffffffff` is the whole stream. */
 export const WIRE_TAG_EXECUTION_GRAPH_V2 = 5;
@@ -93,7 +94,7 @@ export type OutputFinalizer =
  * column that holds it. Empty when the planner wrote none. Only `wcol_result_json` reads it.
  */
 export type ExecutionPlan =
-  | { kind: "metadata_partial"; partial: Uint8Array; resultColumns: Uint8Array }
+  | { kind: "footer"; rows: Uint8Array; resultColumns: Uint8Array }
   | {
       kind: "graph";
       tasks: ExecutionTask[];
@@ -148,12 +149,12 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   if (out.length === 0) throw new Error("empty plan wire");
   const tag = out[0]!;
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  if (tag === WIRE_TAG_METADATA_PARTIAL) {
+  if (tag === WIRE_TAG_FOOTER_ROWS) {
     const len = view.getUint32(1, true);
     const at = 5;
     return {
-      kind: "metadata_partial",
-      partial: out.subarray(at, at + len),
+      kind: "footer",
+      rows: out.subarray(at, at + len),
       resultColumns: resultColumnsAt(out, view, at + len),
     };
   }

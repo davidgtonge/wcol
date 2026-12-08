@@ -9,19 +9,19 @@ import {
   WHOLE_STREAM,
   WIRE_TAG_EXECUTION_GRAPH_V1,
   WIRE_TAG_EXECUTION_GRAPH_V2,
-  WIRE_TAG_METADATA_PARTIAL,
+  WIRE_TAG_FOOTER_ROWS,
 } from "../src/runtime/coordinator/execution-graph.ts";
 
 describe("execution graph wire", () => {
-  it("decodes metadata partial tag 0", () => {
-    const partial = new Uint8Array([1, 2, 3]);
-    const wire = new Uint8Array(5 + partial.byteLength);
-    wire[0] = WIRE_TAG_METADATA_PARTIAL;
-    new DataView(wire.buffer).setUint32(1, partial.byteLength, true);
-    wire.set(partial, 5);
+  it("decodes footer rows tag 0", () => {
+    const rows = new Uint8Array([1, 2, 3]);
+    const wire = new Uint8Array(5 + rows.byteLength);
+    wire[0] = WIRE_TAG_FOOTER_ROWS;
+    new DataView(wire.buffer).setUint32(1, rows.byteLength, true);
+    wire.set(rows, 5);
     const plan = decodeExecutionPlanWire(wire);
-    assert.ok(plan.kind === "metadata_partial", plan.kind);
-    assert.deepEqual(plan.partial, partial);
+    assert.ok(plan.kind === "footer", plan.kind);
+    assert.deepEqual(plan.rows, rows);
   });
 
   it("decodes minimal graph tag 4", () => {

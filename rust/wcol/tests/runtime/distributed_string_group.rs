@@ -147,7 +147,6 @@ fn distributed_string_group_by_matches_monolithic_on_hits_slice() {
     )
     .unwrap();
     let mono_partial = match mono {
-        QueryDispatch::Partial(bytes) => bytes,
         QueryDispatch::Nodes(programs) => wcol::partial_state_to_wcs_bytes(&node_partial(
             &path,
             &programs[0].program,
@@ -157,8 +156,8 @@ fn distributed_string_group_by_matches_monolithic_on_hits_slice() {
                 .map_or(&[][..], |work| &work.own_units),
         ))
         .expect("encode one-node partial"),
-        QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
-            panic!("a GROUP BY is an aggregate")
+        QueryDispatch::Footer(_) | QueryDispatch::Rows { .. } | QueryDispatch::Parquet(_) => {
+            panic!("a GROUP BY is an aggregate the nodes compute")
         }
     };
     let (dispatch, _plan) = plan_query_dispatch(

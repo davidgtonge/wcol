@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
-use crate::ops::AggregateOp;
+use crate::stream::OwnedWcolBatch;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::host::{Host, V2Refusal};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
@@ -16,11 +16,12 @@ use crate::plan::physical_plan::{
     lower_to_physical, LogicalOp, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
 };
-use crate::plan::result::{encode_result_columns, export_steps, result_columns, ResultColumn};
+use crate::plan::result::{
+    encode_result_columns, export_steps, result_columns, row_frames, ResultColumn,
+};
 use crate::program::{
     fragment_footer, size_scan, ParquetScanner, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
-use crate::stream::partial_wcs::partial_state_to_wcs_payload;
 
 /// One worker slot's program and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +38,9 @@ pub enum QueryDispatch {
     /// Run every program, then merge their partials with `ReduceOp` (the plan's exchange and
     /// final aggregate).
     Nodes(Vec<NodeProgram>),
-    /// The footer answers the query: this is the merged partial, no node work.
-    Partial(Vec<u8>),
+    /// The footer answers the query, with no node work: its one row, as the row frames a root
+    /// task sends.
+    Footer(Vec<u8>),
     /// Row query: run every node program, then the coordinator program over their row frames
     /// concatenated in node order. The coordinator writes row frames, or one Parquet file when
     /// the plan's sink is Parquet.
@@ -225,23 +227,12 @@ pub(crate) fn dispatch_prepared(
     let plan =
         lower_to_physical(logical, &metadata, &nodes, config).map_err(|err| err.to_string())?;
 
-    if let Some((rows, aggregates, bounds)) = plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::MetadataAggregate {
-            rows,
-            aggregates,
-            bounds,
-        } => Some((*rows, aggregates, bounds)),
+    if let Some(values) = plan.operators.iter().find_map(|op| match &op.kind {
+        OpKind::MetadataAggregate { values, .. } => Some(values),
         _ => None,
     }) {
-        let aggregates = wcol_engine::program::to_ir::aggregates(aggregates)?;
-        let mut answer = AggregateOp::from_aggregate(&[], &aggregates, None, 0, false, &catalog)?;
-        answer.apply_metadata(rows, bounds)?;
-        let partial = partial_state_to_wcs_payload(
-            &answer
-                .finish_partial_state()?
-                .expect_ready("a metadata aggregate does not spill"),
-        )?;
-        return Ok((QueryDispatch::Partial(partial), plan));
+        let frames = row_frames(footer_row(values)?)?;
+        return Ok((QueryDispatch::Footer(frames), plan));
     }
 
     let mut fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
@@ -349,6 +340,17 @@ pub(crate) fn dispatch_prepared(
         ));
     }
     Ok((QueryDispatch::Nodes(programs), plan))
+}
+
+/// The footer's answer as one row: aggregate `i`'s value is column `i`, as in a finaliser's
+/// result row.
+fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
+    let mut row = OwnedWcolBatch::empty();
+    for (column, &value) in values.iter().enumerate() {
+        row.push_i64_column(column as u32, vec![value], vec![1]);
+    }
+    row.set_row_count(1).map_err(|err| err.to_string())?;
+    Ok(row)
 }
 
 fn scan_table_name(op: &LogicalOp) -> &str {

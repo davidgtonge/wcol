@@ -45,12 +45,11 @@ pub enum OpKind {
         skip: u64,
         fetch: Option<u64>,
     },
-    /// An aggregate answered from footer metadata alone (no column reads): the table's row
-    /// count, and each aggregate's footer bounds (`None` for `COUNT(*)`).
+    /// An aggregate answered from footer metadata alone (no column reads): each aggregate's
+    /// value, in order.
     MetadataAggregate {
-        rows: u64,
         aggregates: Vec<AggExpr>,
-        bounds: Vec<Option<(i64, i64)>>,
+        values: Vec<i64>,
     },
     /// Per-node bounded sort before exchange (row queries only).
     TopK {

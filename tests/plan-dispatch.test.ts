@@ -79,7 +79,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       const sum = (pick: (task: (typeof workers)[number]) => number) => workers.reduce((total, task) => total + pick(task), 0);
       assert.deepEqual(reader.stats(), { calls: sum((task) => task.requestCount), bytes: sum((task) => task.fetchedBytes) });
       const count = planQueryDispatch(coordinator, { sql: QUERIES[0]!, objectId: "hits", footer, nodeCount: 2 });
-      assert.equal(count.kind, "metadata_partial", "COUNT(*) comes from the footer");
+      assert.equal(count.kind, "footer", "COUNT(*) comes from the footer");
     } finally {
       reader.close();
     }

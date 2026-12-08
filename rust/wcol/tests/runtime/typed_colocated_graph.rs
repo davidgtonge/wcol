@@ -7,7 +7,7 @@ use wcol::plan::catalog_from_footer;
 use wcol::columns_for_sql;
 use wcol::formats::parquet::open_plan;
 use wcol::ingest_groups_from_plan;
-use wcol::ops::query::{partial_passed_rows, CatalogColumn};
+use wcol::ops::query::CatalogColumn;
 use wcol::ops::{ParquetSourceOp, ReduceOp};
 use wcol::plan::IngestMemoryProfile;
 use wcol::stream::partials::partial_state_first_sum_i;
@@ -114,8 +114,9 @@ fn typed_graph_metadata_count() {
         &wcol::plan::PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    let wcol::plan::QueryDispatch::Partial(pwcl) = dispatch else {
+    let wcol::plan::QueryDispatch::Footer(rows) = dispatch else {
         panic!("COUNT(*) is answered from the footer");
     };
-    assert_eq!(partial_passed_rows(&pwcl).unwrap(), plan.rows as u64);
+    let count = wcol::plan::result::i64_column_values(&rows, 0).unwrap();
+    assert_eq!(count, [plan.rows]);
 }

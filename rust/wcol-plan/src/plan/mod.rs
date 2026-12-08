@@ -40,7 +40,7 @@ pub use execution_graph::{
     attach_output_plan, edge_transport, encode_execution_plan_wire, execution_plan_from_dispatch,
     worker_slot, EdgeTransport, ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind,
     SlotId, COORDINATOR_SLOT, WIRE_TAG_EXECUTION_GRAPH_V1, WIRE_TAG_EXECUTION_GRAPH_V3,
-    WIRE_TAG_METADATA_PARTIAL,
+    WIRE_TAG_FOOTER_ROWS,
 };
 pub use hash_group::{run_hash_aggregate, HashAggregateStats};
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};

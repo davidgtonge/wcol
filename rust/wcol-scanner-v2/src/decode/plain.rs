@@ -61,31 +61,6 @@ pub fn i32_required(
     })
 }
 
-/// Emit `n` PLAIN INT32 values in blocks of `block` (last block may be shorter).
-pub fn i32_blocks(
-    input: &[u8],
-    at: &mut usize,
-    end: usize,
-    n: usize,
-    block: usize,
-    mut emit: impl FnMut(&[i32]),
-) -> Result<(), Malformed> {
-    let mut remaining = n;
-    let mut buf = [0i32; 256];
-    let block = block.clamp(1, 256);
-    while remaining > 0 {
-        let take_n = remaining.min(block);
-        let mut i = 0;
-        i32(input, at, end, take_n, |v| {
-            buf[i] = v;
-            i += 1;
-        })?;
-        emit(&buf[..take_n]);
-        remaining -= take_n;
-    }
-    Ok(())
-}
-
 /// Borrowed PLAIN INT32 bytes, 4 per value, in blocks of at most 32 values (128 bytes).
 /// The last block may be shorter. No intermediate `i32` buffer.
 pub fn i32_plain_blocks(

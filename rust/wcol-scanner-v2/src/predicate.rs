@@ -16,16 +16,6 @@ pub fn retain_gt(mask: &mut Selection, row: usize, value: Option<i32>, target: i
 }
 
 #[inline]
-pub fn retain_eq_dense(mask: &mut Selection, row: usize, value: i32, target: i64) {
-    mask.retain(row, i64::from(value) == target);
-}
-
-#[inline]
-pub fn retain_gt_dense(mask: &mut Selection, row: usize, value: i32, target: i64) {
-    mask.retain(row, i64::from(value) > target);
-}
-
-#[inline]
 pub fn retain_eq_i64(mask: &mut Selection, row: usize, value: Option<i64>, target: i64) {
     mask.retain(row, value.is_some_and(|v| v == target));
 }
@@ -33,42 +23,6 @@ pub fn retain_eq_i64(mask: &mut Selection, row: usize, value: Option<i64>, targe
 #[inline]
 pub fn retain_gt_i64(mask: &mut Selection, row: usize, value: Option<i64>, target: i64) {
     mask.retain(row, value.is_some_and(|v| v > target));
-}
-
-#[inline]
-pub fn retain_eq_i64_dense(mask: &mut Selection, row: usize, value: i64, target: i64) {
-    mask.retain(row, value == target);
-}
-
-#[inline]
-pub fn retain_gt_i64_dense(mask: &mut Selection, row: usize, value: i64, target: i64) {
-    mask.retain(row, value > target);
-}
-
-#[inline]
-pub fn and_eq_i32(mask: &mut Selection, start: usize, values: &[i32], target: i64) {
-    match i32::try_from(target) {
-        Ok(t) => mask::and_bits(
-            &mut mask.words,
-            start,
-            simd::i32_eq_block(values, t),
-            values.len() as u32,
-        ),
-        Err(_) => mask::and_values(&mut mask.words, start, values, |v| i64::from(v) == target),
-    }
-}
-
-#[inline]
-pub fn and_gt_i32(mask: &mut Selection, start: usize, values: &[i32], target: i64) {
-    match i32::try_from(target) {
-        Ok(t) => mask::and_bits(
-            &mut mask.words,
-            start,
-            simd::i32_gt_block(values, t),
-            values.len() as u32,
-        ),
-        Err(_) => mask::and_values(&mut mask.words, start, values, |v| i64::from(v) > target),
-    }
 }
 
 /// PLAIN INT32 little-endian bytes, at most 32 values, no typed scratch.

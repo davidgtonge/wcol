@@ -38,7 +38,6 @@ type Pipeline = {
     keys_built: number;
     keys_hashed: number;
     dict_hits: number;
-    group_probes: number;
     cache_bytes: number;
     rows: number;
   };
@@ -225,7 +224,7 @@ for (const outcome of outcomes) {
     if (p.keying) {
       const kib = (p.keying.cache_bytes / 1024).toFixed(1);
       console.log(
-        `      keying  rows ${p.keying.rows} built ${p.keying.keys_built} hashed ${p.keying.keys_hashed} dictHits ${p.keying.dict_hits} probes ${p.keying.group_probes} cache ${kib}KiB`,
+        `      keying  rows ${p.keying.rows} built ${p.keying.keys_built} hashed ${p.keying.keys_hashed} dictHits ${p.keying.dict_hits} cache ${kib}KiB`,
       );
     }
     if (p.scan) {

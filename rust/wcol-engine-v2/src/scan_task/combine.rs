@@ -38,7 +38,7 @@ use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::to_ir;
-use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, text_hash, SelectionMask};
+use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, text_hash};
 use wcol_engine::for_v2::stream::{
     utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
 };
@@ -73,12 +73,10 @@ const NO_ENTRY: u32 = u32::MAX;
 pub struct KeyingStats {
     /// Canonical keys written with `put_key`.
     pub keys_built: u64,
-    /// Keys hashed by [`Combiner::group_ids`].
+    /// Keys hashed and probed by [`Combiner::group_ids`].
     pub keys_hashed: u64,
     /// Rows that took a dictionary-tuple cache hit (same-segment key or live group).
     pub dict_hits: u64,
-    /// Group-table probes: the keys passed to [`Combiner::group_ids`].
-    pub group_probes: u64,
     /// Bytes the dictionary-id cache holds, peak across absorbed tasks.
     pub cache_bytes: u64,
     /// Kept rows keyed.
@@ -92,7 +90,6 @@ impl KeyingStats {
         self.keys_built += other.keys_built;
         self.keys_hashed += other.keys_hashed;
         self.dict_hits += other.dict_hits;
-        self.group_probes += other.group_probes;
         self.rows += other.rows;
         self.cache_bytes = self.cache_bytes.max(other.cache_bytes);
         self.key_bytes_constructed += other.key_bytes_constructed;
@@ -716,20 +713,8 @@ impl CombineOutput {
         self.resume.is_some()
     }
 
-    /// Take `batch`'s rows that `selection` keeps. A full combiner starts a flush, and the
-    /// rest waits for it: [`Self::resume`].
-    pub(super) fn take(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        selection: Option<&SelectionMask>,
-    ) -> Result<(), String> {
-        self.take_words(
-            batch,
-            selection.and_then(SelectionMask::words),
-            selection.map_or(batch.row_count as u64, SelectionMask::selected_count),
-        )
-    }
-
+    /// Take `batch`'s rows that `words` keep (all when `None`), `passed` of them. A full
+    /// combiner starts a flush, and the rest waits for it: [`Self::resume`].
     pub(super) fn take_words(
         &mut self,
         batch: &WcolBatch<'_>,
@@ -983,11 +968,6 @@ impl Keyed {
         }
     }
 
-    #[cfg(test)]
-    fn keep(&mut self, selection: Option<&SelectionMask>, rows: usize) {
-        self.keep_words(selection.and_then(SelectionMask::words), rows);
-    }
-
     fn keep_words(&mut self, words: Option<&[u32]>, rows: usize) {
         let dest = &mut self.kept[..rows.div_ceil(32)];
         match words {
@@ -1184,7 +1164,6 @@ impl Keyed {
     fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
         let n = self.n_keys;
         self.stats.keys_hashed += n as u64;
-        self.stats.group_probes += n as u64;
         self.given = combiner.group_ids(&self.key_offsets[..=n], &self.keys, &mut self.ids[..n])?;
         for (&entry, &id) in self.key_entries[..self.given]
             .iter()
@@ -1475,50 +1454,6 @@ fn key_bytes(schema: &Schema, parts: &[Part<'_>]) -> usize {
         })
         .sum::<usize>();
     schema.key_fixed() + strings
-}
-
-/// Drive [`CombineOutput::take`] for `n_aggs` keyless integer `SUM(x + k)` over `values`.
-/// The `keyless_fold` criterion bench uses this so adding aggregates stays O(rows), not
-/// O(rows × aggregates).
-pub fn take_keyless_offset_sums(n_aggs: usize, values: &[i64]) -> Result<(), String> {
-    use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
-    use wcol_engine::for_v2::program::{AggExpr, AggKind};
-
-    let catalog = [CatalogColumn {
-        name: "x".into(),
-        kind: ColumnKind::Number,
-        physical: 2,
-        type_length: 0,
-        max_def: 1,
-        max_rep: 0,
-    }];
-    let aggregates = (0..n_aggs)
-        .map(|i| AggExpr {
-            kind: AggKind::Sum,
-            column: Some(0),
-            offset: (i % 90) as i8,
-        })
-        .collect();
-    let combine = Combine {
-        group_by: Vec::new(),
-        aggregates,
-        partitions: 1,
-        table_bytes: 4 << 20,
-    };
-    let mut output = CombineOutput::open(&combine, &catalog, 32 << 10, values.len())
-        .map_err(|e| format!("{e:?}"))?;
-    let present = vec![1u8; values.len()];
-    let column = WcolColumn::I64 {
-        column: 0,
-        values,
-        nulls: &present,
-    };
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &[column],
-    };
-    output.take(&batch, None)
 }
 
 #[cfg(test)]

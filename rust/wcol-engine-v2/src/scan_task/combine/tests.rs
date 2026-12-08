@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use wcol_engine::for_v2::query::SelectionMask;
 
 use wcol_engine::for_v2::ir::ColumnKind;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
@@ -410,13 +411,13 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
     let mut rows = Rows::new(40);
     rows.ints = (0..40).map(|r| r / 2).collect();
     let columns = rows.columns();
-    keyed.keep(None, 40);
+    keyed.keep_words(None, 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
     keyed.look_up(&mut combiner).unwrap();
     assert_eq!(keyed.groups_of(0..40), 40);
     assert!(keyed.groups[..40].iter().all(|&g| g != NO_GROUP));
     let selection = every_third_dropped(40);
-    keyed.keep(Some(&selection), 40);
+    keyed.keep_words(selection.words(), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
     keyed.look_up(&mut combiner).unwrap();
     assert_eq!(keyed.groups_of(0..40), 40);
@@ -452,7 +453,7 @@ fn a_float_keys_by_its_value_and_a_nan_starts_a_key() {
         values: &[0.0, -0.0, f64::NAN, f64::NAN, 1.0, 1.0],
         nulls: &[1; 6],
     }];
-    keyed.keep(None, 6);
+    keyed.keep_words(None, 6);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..6), Ok(6));
     assert_eq!(keyed.refs[..6], [0, 0, 1, 2, 3, 3]);
     assert_eq!(keyed.n_keys, 4);
@@ -478,7 +479,7 @@ fn a_dictionary_entry_is_keyed_once_a_segment() {
         nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
         dictionary: &entries,
     }];
-    keyed.keep(None, 8);
+    keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..8), Ok(8));
     // 10, 20, 10, NULL, 20, 10, 10, 30.
     assert_eq!(keyed.refs[..8], [0, 1, 0, 2, 1, 0, 0, 3]);
@@ -515,7 +516,7 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
         nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
         dictionary: &entries,
     }];
-    keyed.keep(None, 8);
+    keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
     keyed.look_up(&mut combiner).unwrap();
     assert_eq!(keyed.given, 2);
@@ -528,7 +529,7 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 3..8), Ok(8));
     assert_eq!(keyed.refs[3..8], [0, 1, 2, 2, 3]);
     keyed.look_up(&mut combiner).unwrap();
-    keyed.keep(None, 8);
+    keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 4..8), Ok(8));
     assert_eq!(keyed.refs[4..8], [GIVEN; 4], "the next batch");
     // The next row group's dictionary, of the same entries.
@@ -598,7 +599,7 @@ fn dictionary_id_tuples_map_to_groups_until_a_flush() {
             dictionary: &refresh,
         },
     ];
-    keyed.keep(None, 8);
+    keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
     // (1,10,0), (2,20,1), (1,10,0), (1,10,0) via ua entry 2, (2,20,1), ...
     assert_eq!(keyed.n_keys, 3);
@@ -692,7 +693,7 @@ fn a_large_dictionary_product_hashes_id_tuples() {
             dictionary: &right,
         },
     ];
-    keyed.keep(None, 6);
+    keyed.keep_words(None, 6);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..6), Ok(6));
     assert_eq!(keyed.n_keys, 3);
     assert!(
@@ -745,7 +746,7 @@ fn tuples_keep_their_groups_when_the_id_hash_grows() {
             dictionary: &right,
         },
     ];
-    keyed.keep(None, rows);
+    keyed.keep_words(None, rows);
     assert_eq!(
         key(&mut keyed, &schema, &inputs, &columns, 0..rows),
         Ok(rows)
@@ -803,7 +804,7 @@ fn mixed_encodings_keep_the_canonical_key_path() {
             nulls: &present,
         },
     ];
-    keyed.keep(None, 4);
+    keyed.keep_words(None, 4);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..4), Ok(4));
     assert_eq!(keyed.n_keys, 3);
     keyed.look_up(&mut combiner).unwrap();
@@ -828,7 +829,7 @@ fn a_keyless_batch_takes_its_one_group_from_the_selection() {
     let rows = Rows::new(40);
     let columns = rows.columns();
     let selection = every_third_dropped(40);
-    keyed.keep(Some(&selection), 40);
+    keyed.keep_words(selection.words(), 40);
     keyed.groups[..40].fill(7);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 5..40), Ok(40));
     assert_eq!(keyed.n_keys, 1);
@@ -846,7 +847,7 @@ fn a_keyless_batch_takes_its_one_group_from_the_selection() {
     }
     assert_eq!(keyed.groups[..5], [7; 5], "rows before the range");
     // No row kept: no key, and no group.
-    keyed.keep(Some(&SelectionMask::with_rows(40)), 40);
+    keyed.keep_words(SelectionMask::with_rows(40).words(), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
     assert_eq!(keyed.n_keys, 0);
     keyed.look_up(&mut combiner).unwrap();
@@ -855,7 +856,7 @@ fn a_keyless_batch_takes_its_one_group_from_the_selection() {
     // The first kept row is 3; the combiner gives no group.
     let mut late = SelectionMask::with_rows(40);
     (3..40).for_each(|r| late.set_selected(r, true));
-    keyed.keep(Some(&late), 40);
+    keyed.keep_words(late.words(), 40);
     keyed.groups[..40].fill(7);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
     assert_eq!(keyed.groups_of(0..40), 3);
@@ -877,7 +878,7 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
         bytes: &words,
         nulls: &[1; 16],
     }];
-    keyed.keep(None, n);
+    keyed.keep_words(None, n);
     let fit = keyed.keys.len() / (schema.key_fixed() + long);
     assert!(fit < n, "{fit} keys fit");
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..n), Ok(fit));
@@ -902,7 +903,7 @@ fn a_key_longer_than_a_frame_holds_is_an_error() {
         bytes: &[b"a".as_slice(), &long].concat(),
         nulls: &[1, 1],
     }];
-    keyed.keep(None, 2);
+    keyed.keep_words(None, 2);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
     let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
     assert!(err.contains("longer than a frame holds"), "{err}");
@@ -929,11 +930,15 @@ fn run(
     };
     let mut takes = 0;
     for _ in 0..times {
-        output.take(batch, Some(selection)).unwrap();
+        output
+            .take_words(batch, selection.words(), selection.selected_count())
+            .unwrap();
         takes += 1;
         drain(output, Some(batch));
         while output.resuming() {
-            assert!(output.take(batch, Some(selection)).is_err());
+            assert!(output
+                .take_words(batch, selection.words(), selection.selected_count())
+                .is_err());
             output.resume(batch).unwrap();
             takes += 1;
             drain(output, Some(batch));
@@ -1491,13 +1496,14 @@ fn two_keyless_partials_merge_to_the_full_fold() {
         nulls: &nulls,
     }];
     output
-        .take(
+        .take_words(
             &WcolBatch {
                 row_count: 2,
                 dict_scope: 0,
                 columns: &left_cols,
             },
-            Some(&SelectionMask::all(2)),
+            None,
+            2,
         )
         .unwrap();
     let right_cols = [WcolColumn::I64 {
@@ -1506,13 +1512,14 @@ fn two_keyless_partials_merge_to_the_full_fold() {
         nulls: &nulls,
     }];
     output
-        .take(
+        .take_words(
             &WcolBatch {
                 row_count: 2,
                 dict_scope: 0,
                 columns: &right_cols,
             },
-            Some(&SelectionMask::all(2)),
+            None,
+            2,
         )
         .unwrap();
     output.end();
@@ -1561,7 +1568,9 @@ fn run_tiny(
     };
     let mut takes = 0;
     for _ in 0..times {
-        output.take(batch, Some(selection)).unwrap();
+        output
+            .take_words(batch, selection.words(), selection.selected_count())
+            .unwrap();
         takes += 1;
         drain(output, Some(batch));
         while output.resuming() {

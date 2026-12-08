@@ -1,7 +1,5 @@
 //! Compose a [`PageKernel`] with a decode consumer. Match happens once per resume block.
 
-use std::sync::OnceLock;
-
 use crate::page::DataPage;
 use crate::predicate;
 use crate::selection::Selection;
@@ -24,7 +22,7 @@ pub fn consume_plain_i32(
         PageKernel::PlainInt32Eq {
             target, optional, ..
         } => {
-            if optional || !word_level_masks() {
+            if optional {
                 page.consume_plain_i32(bytes, present, |row, value| {
                     if let Some(mask) = mask.as_mut() {
                         predicate::retain_eq(mask, row_base + row, value, target);
@@ -55,7 +53,7 @@ pub fn consume_plain_i32(
         PageKernel::PlainInt32Gt {
             target, optional, ..
         } => {
-            if optional || !word_level_masks() {
+            if optional {
                 page.consume_plain_i32(bytes, present, |row, value| {
                     if let Some(mask) = mask.as_mut() {
                         predicate::retain_gt(mask, row_base + row, value, target);
@@ -83,11 +81,6 @@ pub fn consume_plain_i32(
                 Ok(n)
             }
         }
-        PageKernel::Materialize => page.consume_plain_i32(bytes, present, |row, value| {
-            if let Some(out) = values.as_mut() {
-                out[row] = value.map(i64::from).unwrap_or(0);
-            }
-        }),
         _ => panic!("PLAIN INT32 consume on {kernel:?}"),
     }
 }
@@ -107,7 +100,7 @@ pub fn consume_plain_i64(
         PageKernel::PlainInt64Eq {
             target, optional, ..
         } => {
-            if optional || !word_level_masks() {
+            if optional {
                 page.consume_plain_i64(bytes, present, |row, value| {
                     if let Some(mask) = mask.as_mut() {
                         predicate::retain_eq_i64(mask, row_base + row, value, target);
@@ -130,7 +123,7 @@ pub fn consume_plain_i64(
         PageKernel::PlainInt64Gt {
             target, optional, ..
         } => {
-            if optional || !word_level_masks() {
+            if optional {
                 page.consume_plain_i64(bytes, present, |row, value| {
                     if let Some(mask) = mask.as_mut() {
                         predicate::retain_gt_i64(mask, row_base + row, value, target);
@@ -150,11 +143,6 @@ pub fn consume_plain_i64(
                 })
             }
         }
-        PageKernel::Materialize => page.consume_plain_i64(bytes, present, |row, value| {
-            if let Some(out) = values.as_mut() {
-                out[row] = value.unwrap_or(0);
-            }
-        }),
         _ => panic!("PLAIN INT64 consume on {kernel:?}"),
     }
 }
@@ -260,15 +248,6 @@ pub fn consume_plain_bytes(
             }
         }),
     }
-}
-
-/// `WCOL_SCAN_FUSION_WORDS=0` keeps per-row bitmap updates for the fusion-off / per-row / word-level comparison.
-fn word_level_masks() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("WCOL_SCAN_FUSION_WORDS") {
-        Ok(value) => !matches!(value.as_str(), "0" | "off" | "false" | "no"),
-        Err(_) => true,
-    })
 }
 
 #[cfg(test)]

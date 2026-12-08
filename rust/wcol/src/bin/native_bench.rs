@@ -371,7 +371,6 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "keys_built": pipeline.keying.keys_built,
                 "keys_hashed": pipeline.keying.keys_hashed,
                 "dict_hits": pipeline.keying.dict_hits,
-                "group_probes": pipeline.keying.group_probes,
                 "cache_bytes": pipeline.keying.cache_bytes,
                 "rows": pipeline.keying.rows,
             },

@@ -53,7 +53,7 @@ fn fused_gt_matches_known_values() {
     let mut at = 0;
     let mut mask = Selection::all(values.len());
     plain::i32_required(&bytes, &mut at, bytes.len(), values.len(), |row, v| {
-        predicate::retain_gt_dense(&mut mask, row, v, target);
+        predicate::retain_gt(&mut mask, row, Some(v), target);
     })
     .unwrap();
     let mut got = Vec::new();
@@ -136,7 +136,7 @@ fn batch_sizes_32_128_4096_eq() {
         let mut at = 0;
         let mut mask = Selection::all(n);
         plain::i32_required(&bytes, &mut at, bytes.len(), n, |row, v| {
-            predicate::retain_eq_dense(&mut mask, row, v, 16);
+            predicate::retain_eq(&mut mask, row, Some(v), 16);
         })
         .unwrap();
         let mut got = Vec::new();
@@ -186,28 +186,12 @@ fn fused_int64_gt_matches_known_values() {
     let mut at = 0;
     let mut mask = Selection::all(values.len());
     plain::i64_required(&bytes, &mut at, bytes.len(), values.len(), |row, v| {
-        predicate::retain_gt_i64_dense(&mut mask, row, v, target);
+        predicate::retain_gt_i64(&mut mask, row, Some(v), target);
     })
     .unwrap();
     let mut got = Vec::new();
     for_each_set(&mask.words, |row| got.push(row));
     assert_eq!(got, expected);
-}
-
-#[test]
-fn i32_blocks_cover_all_values() {
-    let values: Vec<i32> = (0..70).collect();
-    let bytes = plain_bytes(&values);
-    let mut got = Vec::new();
-    for block in [32usize, 64, 128, 256] {
-        let mut at = 0;
-        got.clear();
-        plain::i32_blocks(&bytes, &mut at, bytes.len(), values.len(), block, |chunk| {
-            got.extend_from_slice(chunk);
-        })
-        .unwrap();
-        assert_eq!(got, values, "block {block}");
-    }
 }
 
 #[test]
@@ -219,7 +203,7 @@ fn resume_plain_i32_across_partial_pages() {
     let mut row_base = 0;
     for slice in [32usize, 16, 52] {
         plain::i32_required(&bytes, &mut at, bytes.len(), slice, |row, v| {
-            predicate::retain_eq_dense(&mut mask, row_base + row, v, 40);
+            predicate::retain_eq(&mut mask, row_base + row, Some(v), 40);
         })
         .unwrap();
         row_base += slice;
@@ -237,9 +221,9 @@ fn generic_consumer_matches_manual_fuse() {
     let mut composed = Selection::all(values.len());
     let mut at = 0;
     let mut row = 0usize;
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), values.len(), 32, |chunk| {
-        predicate::and_gt_i32(&mut composed, row, chunk, target);
-        row += chunk.len();
+    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), values.len(), |chunk| {
+        predicate::and_gt_i32_plain(&mut composed, row, chunk, target);
+        row += chunk.len() / 4;
     })
     .unwrap();
     let mut manual = wcol_predicate::mask::full_mask(values.len());
@@ -289,9 +273,9 @@ fn fallback_covers_rows_of_an_unfused_page() {
     let mut row = 0usize;
     let bytes = plain_bytes(&values[..32]);
     let mut at = 0;
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), 32, 32, |chunk| {
-        predicate::and_gt_i32(&mut mask, row, chunk, target);
-        row += chunk.len();
+    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 32, |chunk| {
+        predicate::and_gt_i32_plain(&mut mask, row, chunk, target);
+        row += chunk.len() / 4;
     })
     .unwrap();
     assert_eq!(row, 32);
@@ -326,9 +310,9 @@ fn page_local_eval_does_not_need_fused_rows() {
     let mut row = 0usize;
     let bytes = plain_bytes(&values[..32]);
     let mut at = 0;
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), 32, 32, |chunk| {
-        predicate::and_gt_i32(&mut mask, row, chunk, target);
-        row += chunk.len();
+    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 32, |chunk| {
+        predicate::and_gt_i32_plain(&mut mask, row, chunk, target);
+        row += chunk.len() / 4;
     })
     .unwrap();
     let rest: Vec<i64> = values[32..].iter().map(|v| i64::from(*v)).collect();
@@ -370,12 +354,12 @@ fn page_local_resumes_across_a_batch_cut() {
     let bytes = plain_bytes(&values);
     let mut at = 0;
     // First fill: 20 fused rows, then resume the same page for 12 more, then 8 unfused.
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), 20, 32, |chunk| {
-        predicate::and_gt_i32(&mut mask, 0, chunk, target);
+    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 20, |chunk| {
+        predicate::and_gt_i32_plain(&mut mask, 0, chunk, target);
     })
     .unwrap();
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), 12, 32, |chunk| {
-        predicate::and_gt_i32(&mut mask, 20, chunk, target);
+    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 12, |chunk| {
+        predicate::and_gt_i32_plain(&mut mask, 20, chunk, target);
     })
     .unwrap();
     let rest: Vec<i64> = values[32..].iter().map(|v| i64::from(*v)).collect();
@@ -490,15 +474,9 @@ fn borrowed_plain_bytes_eq_matches_known_values() {
 }
 
 #[test]
-fn i32_plain_blocks_match_typed_blocks() {
+fn i32_plain_blocks_cover_all_values() {
     let values: Vec<i32> = (0..70).collect();
     let bytes = plain_bytes(&values);
-    let mut typed = Vec::new();
-    let mut at = 0;
-    plain::i32_blocks(&bytes, &mut at, bytes.len(), values.len(), 32, |chunk| {
-        typed.extend_from_slice(chunk);
-    })
-    .unwrap();
     let mut from_bytes = Vec::new();
     let mut at = 0;
     plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), values.len(), |chunk| {
@@ -509,7 +487,6 @@ fn i32_plain_blocks_match_typed_blocks() {
         }
     })
     .unwrap();
-    assert_eq!(typed, values);
     assert_eq!(from_bytes, values);
 }
 

@@ -14,11 +14,6 @@ wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 
 [dev-dependencies]
 wcol-engine = { path = "../wcol-engine", default-features = false, features = ["test-fixtures"] }
-criterion = { version = "0.5", default-features = false, features = ["html_reports", "cargo_bench_support"] }
-
-[[bench]]
-name = "keyless_fold"
-harness = false
 
 [features]
 default = ["wcol-engine/default"]

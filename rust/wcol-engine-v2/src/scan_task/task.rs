@@ -6,7 +6,7 @@ use std::fmt;
 
 use wcol_engine::for_v2::ir::{CatalogColumn, Predicate as IrPredicate};
 use wcol_engine::for_v2::predicate::to_spec;
-use wcol_engine::for_v2::program::{to_ir, Predicate, SortTarget};
+use wcol_engine::for_v2::program::{to_ir, SortTarget};
 use wcol_engine::for_v2::query::{BatchFilter, SelectionMask};
 use wcol_engine::for_v2::rows::{ProjectOp, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
@@ -132,7 +132,7 @@ impl ScanTask {
             .map_err(ScanTaskError::Open)?;
         let filter = if program.filter.is_empty() {
             None
-        } else if fusion_enabled() {
+        } else {
             let split =
                 split_fusion(program, source.planned_columns()).map_err(ScanTaskError::Open)?;
             if !split.fused.specs.is_empty() {
@@ -153,8 +153,6 @@ impl ScanTask {
                         })?,
                 )
             }
-        } else {
-            filter(&program.filter, catalog).map_err(ScanTaskError::Open)?
         };
         Ok(Self {
             source,
@@ -547,26 +545,6 @@ impl Combines {
             }
             self.active += 1;
         }
-    }
-}
-
-/// The program's filter, or none: an empty filter passes every row, so it is not run.
-fn filter(
-    predicates: &[Predicate],
-    catalog: &[CatalogColumn],
-) -> Result<Option<BatchFilter>, String> {
-    if predicates.is_empty() {
-        return Ok(None);
-    }
-    BatchFilter::from_predicates(&to_ir::predicates(predicates)?, catalog)?
-        .ok_or_else(|| "the filter is not supported by the batch kernel".to_string())
-        .map(Some)
-}
-
-fn fusion_enabled() -> bool {
-    match std::env::var("WCOL_SCAN_FUSION") {
-        Ok(value) => !matches!(value.as_str(), "0" | "off" | "false" | "no"),
-        Err(_) => true,
     }
 }
 

@@ -642,7 +642,6 @@ dependencies = [
 name = "wcol-engine-v2"
 version = "0.1.0"
 dependencies = [
- "criterion",
  "wcol-engine",
  "wcol-reducer-v2",
  "wcol-scanner-v2",
@@ -701,7 +700,6 @@ version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
  "crc32fast",
- "criterion",
  "flate2",
  "miniz_oxide",
  "wcol-engine",

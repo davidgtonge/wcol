@@ -1857,10 +1857,10 @@ fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
-/// Fusion on vs off: fused INT compares (Q19 Eq, Q1 Ne, Q7 Ne) and fused LIKE (Q20).
-/// (Q7 Ne on an INT32 — remaining today). Answers must match.
+/// Filters the scanner evaluates, INT compares (Q19 Eq, Q1 and Q7 Ne) and LIKE (Q20), give the
+/// engine host's answers.
 #[test]
-fn clickbench_fusion_on_off_answers_match() {
+fn clickbench_fused_filters_give_the_engine_hosts_answers() {
     let file = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
     )
@@ -1887,33 +1887,22 @@ fn clickbench_fusion_on_off_answers_match() {
             true,
         ),
     ];
-    let plan = |sql: &str| {
+    let plan = |sql: &str, hints: &str| {
         let body = format!(
-            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{V2}}}"#
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
         let (request, _) = job_sources(&body).unwrap();
         plan_job(&request, &[footer(&file)], 1, 1024, None, None, &body)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
     };
-    let mut timed = Vec::new();
     for (label, sql, order) in queries {
-        std::env::remove_var("WCOL_SCAN_FUSION");
-        let on_plan = plan(sql).unwrap_or_else(|err| panic!("{label} on: {err}"));
-        let started = std::time::Instant::now();
-        let on = native_answer(&file, &on_plan, Order::Tiers);
-        let on_ms = started.elapsed();
-        std::env::set_var("WCOL_SCAN_FUSION", "0");
-        let off_plan = plan(sql).unwrap_or_else(|err| panic!("{label} off: {err}"));
-        let started = std::time::Instant::now();
-        let off = native_answer(&file, &off_plan, Order::Tiers);
-        let off_ms = started.elapsed();
-        std::env::remove_var("WCOL_SCAN_FUSION");
+        let v2 = native_answer(&file, &plan(sql, V2), Order::Tiers);
+        let engine = native_answer(&file, &plan(sql, ""), Order::Tiers);
         assert!(
-            same_answer(&on, &off, order),
-            "{label} fusion on/off differ\n  on:  {on:.400}\n  off: {off:.400}"
+            same_answer(&v2, &engine, order),
+            "{label} differs\n  v2:     {v2:.400}\n  engine: {engine:.400}"
         );
-        timed.push(format!("{label}: fusion on {:?}, off {:?}", on_ms, off_ms));
     }
-    println!("{}", timed.join("; "));
 }
 
 /// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,

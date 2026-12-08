@@ -235,11 +235,6 @@ impl ParquetScanV2 {
         Ok(())
     }
 
-    /// Packed selection of the current batch when fusion is enabled.
-    pub fn selection(&self) -> Option<&[u32]> {
-        self.scanner.selection()
-    }
-
     /// Encoding-level kernel coverage for this scan so far.
     pub fn counters(&self) -> wcol_scanner_v2::Counters {
         let mut counters = self.scanner.counters();
@@ -454,11 +449,6 @@ impl ParquetScanV2 {
             .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))?;
         self.ready.extend(unit);
         Ok(())
-    }
-
-    /// Whether host reads or a claim are owed to the scan.
-    pub fn host_reads_pending(&self) -> bool {
-        !self.reads.is_empty() || more(self.claims.as_ref()) == More::Claiming
     }
 }
 

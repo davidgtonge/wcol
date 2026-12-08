@@ -18,9 +18,8 @@
 
 use crate::agg::{merge_row, update, update_sketches, Agg, AggError, Input};
 use crate::encode::encode_one;
-use crate::frame::{self, Label, Staged};
+use crate::frame::{self, Label, Rows};
 use crate::schema::Schema;
-use crate::sketch::Arena;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, group, upsert, Batch, Consumed, Group, GroupTable};
 use crate::{filled, ConfigError, Invalid};
@@ -96,7 +95,8 @@ pub struct CombineStats {
     pub rows: u64,
     pub inserted: u64,
     pub updated: u64,
-    /// Keys and row words copied into partition/table staging before encode.
+    /// Keys and row words copied into forwarded partitions' staging before encode: local
+    /// aggregation encodes from its table and stages nothing.
     pub bytes_staged: u64,
     pub bytes_emitted: u64,
     pub flushes: u64,
@@ -162,11 +162,7 @@ pub struct Combiner {
     starts: Box<[u32]>,
     /// Frames waiting to be taken; `None` while filling.
     drain: Drain,
-    /// The frame being filled, and the frame written.
-    key_offsets: Box<[u32]>,
-    keys: Box<[u8]>,
-    rows: Box<[u64]>,
-    sink: Arena,
+    /// The frame written when the caller lends no buffer.
     frame: Box<[u8]>,
     /// Per-partition forwarded rows: keyed queries without sketches allocate these at open.
     parts: Box<[PartBuf]>,
@@ -241,15 +237,8 @@ impl Drain {
     }
 }
 
-/// The sizes [`Combiner::new`] allocates, after its checks.
-struct Sizes {
-    payload: usize,
-    frame_rows: usize,
-    frame_keys: usize,
-    frame_sketches: usize,
-}
-
-fn sizes(c: &CombinerConfig) -> Result<Sizes, ConfigError> {
+/// A frame's payload bytes, after the config's checks.
+fn payload(c: &CombinerConfig) -> Result<usize, ConfigError> {
     let s = &c.schema;
     let invalid = |what| Err(ConfigError::Invalid(what));
     if c.partitions == 0 {
@@ -266,16 +255,7 @@ fn sizes(c: &CombinerConfig) -> Result<Sizes, ConfigError> {
     if c.sketch_bytes < s.max_sketch_bytes() {
         return invalid(Invalid::SketchBytes);
     }
-    let frame_rows = frame::max_rows(s, payload);
-    // A frame's string values and its sketches are within its payload.
-    let strings = if s.string_parts() > 0 { payload } else { 0 };
-    let sketches = if s.max_sketch_bytes() > 0 { payload } else { 0 };
-    Ok(Sizes {
-        payload,
-        frame_rows,
-        frame_keys: frame_rows * s.key_fixed() + strings,
-        frame_sketches: sketches,
-    })
+    Ok(payload)
 }
 
 fn part_payload(c: &CombinerConfig) -> usize {
@@ -321,10 +301,59 @@ fn parts_bytes(c: &CombinerConfig) -> Result<usize, ConfigError> {
         .ok_or(ConfigError::TooLarge)
 }
 
+/// A flush's groups, in its partition order, read in place for [`frame::encode`].
+struct TableRows<'a> {
+    table: &'a GroupTable,
+    ids: &'a [u32],
+}
+
+impl Rows for TableRows<'_> {
+    fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        self.table.key(self.ids[i] as usize)
+    }
+
+    fn row(&self, i: usize, _words: usize) -> &[u64] {
+        self.table.row(self.ids[i] as usize)
+    }
+
+    fn sketches(&self) -> &[u8] {
+        self.table.sketches()
+    }
+}
+
+/// How many of `ids`, from the first and all in its partition, one frame of `payload` bytes
+/// holds: the layout a frame is then written to, decided before any byte is.
+fn frame_len(
+    schema: &Schema,
+    payload: usize,
+    table: &GroupTable,
+    ids: &[u32],
+    partition: &[u32],
+) -> usize {
+    let Some(&first) = ids.first() else {
+        return 0;
+    };
+    let p = partition[first as usize];
+    let (mut keys, mut sketches) = (0, 0);
+    for (n, &id) in ids.iter().enumerate() {
+        let id = id as usize;
+        keys += table.key(id).len();
+        sketches += frame::row_sketch_bytes(schema, table.row(id), table.sketches());
+        if partition[id] != p || !frame::fits(schema, payload, n + 1, keys, sketches) {
+            return n;
+        }
+    }
+    ids.len()
+}
+
 impl Combiner {
     /// The bytes [`Combiner::new`] allocates for `config`, or why it would fail.
     pub fn bytes_for(config: &CombinerConfig) -> Result<usize, ConfigError> {
-        let z = sizes(config)?;
+        let payload = payload(config)?;
         let rw = config.schema.row_words();
         let forwarding = starts_forward(config);
         let table = if forwarding {
@@ -342,20 +371,7 @@ impl Combiner {
                     .checked_add(config.partitions as usize + 1)?
                     .checked_mul(4)?
             };
-            let staging = if forwarding {
-                0
-            } else {
-                let offsets = z.frame_rows.checked_add(1)?.checked_mul(4)?;
-                let rows = z.frame_rows.checked_mul(rw)?.checked_mul(8)?;
-                offsets
-                    .checked_add(z.frame_keys)?
-                    .checked_add(rows)?
-                    .checked_add(z.frame_sketches)?
-            };
-            table
-                .checked_add(ids)?
-                .checked_add(staging)?
-                .checked_add(z.payload + HEADER_BYTES)
+            table.checked_add(ids)?.checked_add(payload + HEADER_BYTES)
         };
         let extra = parts_bytes(config)?;
         words()
@@ -365,19 +381,9 @@ impl Combiner {
 
     pub fn new(config: CombinerConfig) -> Result<Self, ConfigError> {
         Self::bytes_for(&config)?;
-        let z = sizes(&config)?;
+        let payload = payload(&config)?;
         let rw = config.schema.row_words();
         let forwarding = starts_forward(&config);
-        let (key_offsets, keys, rows, sink) = if forwarding {
-            (filled(0, 0)?, filled(0, 0)?, filled(0, 0)?, Arena::new(0)?)
-        } else {
-            (
-                filled(z.frame_rows + 1, 0)?,
-                filled(z.frame_keys, 0)?,
-                filled(z.frame_rows * rw, 0)?,
-                Arena::new(z.frame_sketches)?,
-            )
-        };
         let (table, partition, order, starts) = if forwarding {
             (None, filled(0, 0)?, filled(0, 0)?, filled(0, 0)?)
         } else {
@@ -409,11 +415,7 @@ impl Combiner {
             order,
             starts,
             drain: Drain::None,
-            key_offsets,
-            keys,
-            rows,
-            sink,
-            frame: filled(z.payload + HEADER_BYTES, 0)?,
+            frame: filled(payload + HEADER_BYTES, 0)?,
             parts,
             sealing_all: false,
             forwarding,
@@ -783,53 +785,38 @@ impl Combiner {
 
     fn next_table_frame(
         &mut self,
-        mut next: usize,
+        next: usize,
         passed: u64,
         flush_passed: u64,
         groups: usize,
         out: &mut [u8],
     ) -> Result<Option<(u32, usize)>, CombineError> {
+        let table = self.table.as_ref().expect("local combining");
         let payload = self.config.frame_bytes - HEADER_BYTES;
-        let (mut n, mut partition) = (0, None);
-        let mut staged_bytes = 0u64;
-        {
-            let schema = &self.config.schema;
-            let mut staged = Staged {
-                key_offsets: &mut self.key_offsets,
-                keys: &mut self.keys,
-                rows: &mut self.rows,
-                sketches: &mut self.sink,
-            };
-            staged.sketches.clear();
-            let table = self.table.as_ref().expect("local combining");
-            while next < table.len() {
-                let id = self.order[next] as usize;
-                let p = self.partition[id];
-                if partition.is_some_and(|q| q != p) {
-                    break;
-                }
-                let (key, row) = (table.key(id), table.row(id));
-                let fits =
-                    frame::stage(schema, payload, &mut staged, n, key, row, table.sketches())
-                        .map_err(|_| {
-                            CombineError::Internal("a frame's sketches do not fit its sink")
-                        })?;
-                if !fits {
-                    break;
-                }
-                staged_bytes += (key.len() + row.len() * 8) as u64;
-                (n, partition, next) = (n + 1, Some(p), next + 1);
-            }
-        }
-        self.staged += staged_bytes;
-        let Some(p) = partition else {
+        let ids = &self.order[next..table.len()];
+        let n = frame_len(&self.config.schema, payload, table, ids, &self.partition);
+        let Some(&first) = ids.first().filter(|_| n > 0) else {
             return Err(CombineError::Internal(
                 "a group does not fit an empty frame",
             ));
         };
-        let ended = next >= self.table.as_ref().expect("local combining").len();
-        if ended {
-            clear(self.table.as_mut().expect("local combining"));
+        let partition = self.partition[first as usize];
+        let dest = if out.len() >= self.config.frame_bytes {
+            out
+        } else {
+            &mut self.frame
+        };
+        // The table stays whole until its groups are written.
+        let rows = TableRows {
+            table,
+            ids: &ids[..n],
+        };
+        let len = frame::encode(dest, &self.config.schema, Label::NONE, passed, rows);
+        self.note_frame(len, n);
+        let next = next + n;
+        let table = self.table.as_mut().expect("local combining");
+        if next >= table.len() {
+            clear(table);
             self.drain = Drain::None;
             self.maybe_adapt(flush_passed, groups);
         } else {
@@ -840,21 +827,7 @@ impl Combiner {
                 groups,
             };
         }
-        let dest = if out.len() >= self.config.frame_bytes {
-            out
-        } else {
-            &mut self.frame
-        };
-        let rw = self.config.schema.row_words();
-        let batch = Batch {
-            key_offsets: &self.key_offsets[..=n],
-            keys: &self.keys,
-            rows: &self.rows[..n * rw],
-            sketches: self.sink.bytes(),
-        };
-        let len = frame::encode(dest, &self.config.schema, Label::NONE, passed, batch);
-        self.note_frame(len, n);
-        Ok(Some((p, len)))
+        Ok(Some((partition, len)))
     }
 
     /// Write each of `order`'s rows as a one-row partial of `refs[row]`'s key to that key's

@@ -167,17 +167,53 @@ pub fn stage(
     Ok(true)
 }
 
-/// Write `batch`, rows of `schema` that [`fits`] one frame, as a Partial frame at the start of
+/// The groups a frame is written from, in frame order: a [`Batch`], or a sender's own store
+/// of them read in place, so a frame is encoded straight from where its groups live.
+pub trait Rows {
+    /// How many groups.
+    fn count(&self) -> usize;
+    fn key(&self, i: usize) -> &[u8];
+    /// Group `i`'s states, `words` of them.
+    fn row(&self, i: usize, words: usize) -> &[u64];
+    /// The bytes the rows' sketch slots point into.
+    fn sketches(&self) -> &[u8];
+}
+
+impl Rows for Batch<'_> {
+    fn count(&self) -> usize {
+        Batch::len(self)
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        Batch::key(self, i)
+    }
+
+    fn row(&self, i: usize, words: usize) -> &[u64] {
+        &self.rows[i * words..][..words]
+    }
+
+    fn sketches(&self) -> &[u8] {
+        self.sketches
+    }
+}
+
+/// Write `rows`, groups of `schema` that [`fits`] one frame, as a Partial frame at the start of
 /// `out`, and return its length.
-pub fn encode(out: &mut [u8], schema: &Schema, label: Label, passed: u64, batch: Batch) -> usize {
-    let (n, rw) = (batch.len(), schema.row_words());
-    let first = batch.key_offsets[0];
-    let keys = &batch.keys[first as usize..batch.key_offsets[n] as usize];
-    let rows = || batch.rows.chunks_exact(rw.max(1)).take(n);
-    let sketch_bytes = rows()
-        .map(|row| row_sketch_bytes(schema, row, batch.sketches))
-        .sum();
-    let len = bytes(schema, n, keys.len(), sketch_bytes);
+pub fn encode(
+    out: &mut [u8],
+    schema: &Schema,
+    label: Label,
+    passed: u64,
+    rows: impl Rows,
+) -> usize {
+    let (n, rw) = (rows.count(), schema.row_words());
+    let sketches = rows.sketches();
+    let (mut key_len, mut sketch_bytes) = (0, 0);
+    for i in 0..n {
+        key_len += rows.key(i).len();
+        sketch_bytes += row_sketch_bytes(schema, rows.row(i, rw), sketches);
+    }
+    let len = bytes(schema, n, key_len, sketch_bytes);
     debug_assert!(len <= MAX_PAYLOAD);
     let p = &mut out[HEADER_BYTES..][..len];
     p[..4].copy_from_slice(MAGIC);
@@ -188,21 +224,27 @@ pub fn encode(out: &mut [u8], schema: &Schema, label: Label, passed: u64, batch:
     p[16..20].copy_from_slice(&label.limit.to_le_bytes());
     p[20..24].copy_from_slice(&label.offset.to_le_bytes());
     p[24..32].copy_from_slice(&passed.to_le_bytes());
-    for (at, value) in [(32, n), (36, keys.len()), (40, sketch_bytes)] {
+    for (at, value) in [(32, n), (36, key_len), (40, sketch_bytes)] {
         // Within a payload, so each fits a `u32`.
         p[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
     }
     p[44..48].fill(0);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
     let (offset_bytes, rest) = rest.split_at_mut(4 * (n + 1));
-    let (key_bytes, sketch_out) = rest.split_at_mut(keys.len());
-    key_bytes.copy_from_slice(keys);
-    for (o, &offset) in offset_bytes.chunks_exact_mut(4).zip(batch.key_offsets) {
-        o.copy_from_slice(&(offset - first).to_le_bytes());
+    let (key_bytes, sketch_out) = rest.split_at_mut(key_len);
+    let mut end = 0;
+    offset_bytes[..4].fill(0);
+    for (i, o) in offset_bytes[4..].chunks_exact_mut(4).enumerate() {
+        let key = rows.key(i);
+        key_bytes[end..end + key.len()].copy_from_slice(key);
+        end += key.len();
+        // Within a payload.
+        o.copy_from_slice(&(end as u32).to_le_bytes());
     }
     let mut at = 0;
     let mut words = row_bytes.chunks_exact_mut(8);
-    for row in rows() {
+    for i in 0..n {
+        let row = rows.row(i, rw);
         for (g, span) in agg::spans(schema.aggs()) {
             let w = &row[span];
             let sketch_words;
@@ -210,7 +252,7 @@ pub fn encode(out: &mut [u8], schema: &Schema, label: Label, passed: u64, batch:
                 (Agg::Sketch, 0) => &[0, 0][..],
                 // Its count, then its slot in this frame, after the sketches before it.
                 (Agg::Sketch, count) => {
-                    let sketch = agg::sketch_in(w, batch.sketches);
+                    let sketch = agg::sketch_in(w, sketches);
                     let slot = Slot::of(at..at + sketch.len());
                     sketch_out[slot.range()].copy_from_slice(sketch);
                     at += sketch.len();

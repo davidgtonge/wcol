@@ -466,10 +466,46 @@ fn capped_frames_fit_their_cap_and_merge_to_the_same_groups() {
         }
         let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
         assert_eq!(got, expect, "cap {cap}");
+        // Local frames are encoded from the table: nothing is staged on the way.
+        assert_eq!(c.stats().bytes_staged, 0, "cap {cap}");
         frames.push(sent.len());
     }
     // A smaller cap sends the same groups in more frames.
     assert!(frames.is_sorted() && frames[0] < frames[3], "{frames:?}");
+}
+
+#[test]
+fn a_lent_buffer_gets_the_same_frames_as_the_combiners_own() {
+    let input = rows(7, 4000, 2500);
+    let config = CombinerConfig {
+        frame_bytes: 24 << 10,
+        ..config(4096, 3)
+    };
+    let (mut own, mut lent) = (
+        Combiner::new(config.clone()).unwrap(),
+        Combiner::new(config.clone()).unwrap(),
+    );
+    // Both take the same leading rows, however many fit.
+    let took: Vec<usize> = [&mut own, &mut lent]
+        .into_iter()
+        .map(|c| {
+            c.pass(input.len() as u64);
+            let took = c.add(input.all()).unwrap();
+            c.flush();
+            took
+        })
+        .collect();
+    assert_eq!(took[0], took[1]);
+    let mut out = vec![0xAA; config.frame_bytes];
+    let mut frames = 0;
+    while let Some((p, frame)) = own.next_frame().unwrap() {
+        let frame = frame.to_vec();
+        let (q, len) = lent.next_frame_into(&mut out).unwrap().unwrap();
+        assert_eq!((q, &out[..len]), (p, &frame[..]));
+        frames += 1;
+    }
+    assert_eq!(lent.next_frame_into(&mut out), Ok(None));
+    assert!(frames > 3, "{frames}");
 }
 
 #[test]

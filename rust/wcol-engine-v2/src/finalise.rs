@@ -1,6 +1,6 @@
 //! The v2 host's finaliser program, `OP_FINALISE_V2` (`wcol-reducer-v2/docs/v2-host.md`, stage
-//! 1 decision 4): v2 frames in, from the reducers or, in a gather, from the scans; the row tail
-//! out. Its task (stage 4) is in [`task`], its groups' values in [`values`], and its row tail in
+//! 1 decision 4): v2 frames in, from the reducers or, in a gather, from the scans, or a row
+//! query's row frames; the row tail out. Its task (stage 4) is in [`task`], its groups' values in [`values`], and its row tail in
 //! [`tail`].
 //!
 //! The schema inputs are what its frames hold: the reducers' output (see
@@ -10,8 +10,9 @@ mod tail;
 mod task;
 mod values;
 
+pub(crate) use tail::Tail;
 pub use task::{config, task_bytes, FinaliseError};
-pub(crate) use task::{keep_partials, FinaliseV2, Input, Streamed};
+pub(crate) use task::{keep_partials, FinaliseV2, Input, Rows, Streamed};
 pub use values::{final_values, ValuesError};
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
@@ -46,10 +47,14 @@ pub enum FinaliseInput {
     /// One reducer's output, every group once and final: each frame's rows go to the tail as
     /// it lands, with no table. A shard export.
     Stream,
+    /// Each producer's row frames, with no groups: a row query's scans, a late read's, or one
+    /// range's of a range sort. Each slot's rows go to the tail as they land.
+    Rows,
 }
 
 const MERGE: u8 = 0;
 const STREAM: u8 = 1;
+const ROWS: u8 = 2;
 
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     let mut out = plan_header(OP_FINALISE_V2);
@@ -88,9 +93,14 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
                 "a streaming v2 finaliser reads one producer",
             ))
         }
+        ROWS => FinaliseInput::Rows,
         tag => return Err(WcolError::msg(format!("v2 finaliser input {tag}"))),
     };
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
+    let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
+    if input == FinaliseInput::Rows && grouped {
+        return Err(WcolError::from("a v2 row finaliser has no groups"));
+    }
     let steps_bytes = cur.u32()? as usize;
     let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)
         .map_err(|err| WcolError::msg(format!("v2 finaliser steps: {err:?}")))?;
@@ -118,6 +128,7 @@ pub(crate) fn encode_input(out: &mut Vec<u8>, input: FinaliseInput) {
             out.extend_from_slice(&partition.to_le_bytes());
         }
         FinaliseInput::Stream => out.push(STREAM),
+        FinaliseInput::Rows => out.push(ROWS),
     }
 }
 

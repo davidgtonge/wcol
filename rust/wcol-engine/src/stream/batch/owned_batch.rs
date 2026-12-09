@@ -160,6 +160,17 @@ impl OwnedWcolBatch {
         self.dict_scope = scope;
     }
 
+    /// Move this batch and its dictionaries to `scope`. A task that reads several producers'
+    /// streams keeps their scopes apart: each numbers its own from its row groups.
+    pub fn rescope(&mut self, scope: u32) {
+        self.dict_scope = scope;
+        for col in &mut self.columns {
+            if let OwnedColumn::DictId { dict, .. } = col {
+                dict.scope = scope;
+            }
+        }
+    }
+
     pub fn push_i64_column(&mut self, column: u32, values: Vec<i64>, nulls: Vec<u8>) {
         self.columns.push(OwnedColumn::I64 {
             column,

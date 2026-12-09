@@ -256,7 +256,7 @@ Decisions:
    | scan | `encode_node_fragment_program` | the fork's `scan_program` (`ScanOutput`) |
    | hash reducer | `OP_HASH_REDUCER` | `OP_HASH_REDUCER_V2` (as today) |
    | aggregate root, hash shard export | `encode_finalize_program`, `encode_shard_export_program` | `OP_FINALISE_V2` |
-   | row coordinator, range worker | coordinator program | the same: it is the row tail |
+   | row coordinator, range worker | coordinator program | `OP_FINALISE_V2` (`Rows`, 2026-12-09) |
 
 2. **`enum Host { Engine, V2 }`, chosen once in `dispatch_prepared` from the job's `"host"`
    hint, before any program is encoded** (amends decision 2's automatic choice). The default
@@ -532,13 +532,15 @@ aggregate job reaches the finaliser through `run_native` once the scan task send
   plan order: `ProjectOp::project`, `sort_rows` and a row range for the limit, then writes
   through `RowSink` (`row_sink.rs`), moved out of the scan task so that rows and Parquet are
   written in one place: row frames on port 0, or one Parquet file of the step's columns
-  (`export_sink_columns`, which the engine's coordinator graph now uses too). A merge pushes
-  every group as one batch, so its sort and limit see them all; a stream pushes a frame at a
-  time and refuses a sort or limit (`StreamSortsOrLimits`), as the engine's shard export
-  does. The planner streams only a Parquet export with neither. The engine's sort budget
+  (`export_sink_columns`, which the engine's coordinator graph now uses too). Batches go
+  through the steps as they are pushed: a limit counts its rows across them, and a sort holds
+  every batch until the end, as the engine's `LimitOp` and `SortOp` do (amended 2026-12-09
+  for rows, which arrive a slot at a time). A merge pushes every group as one batch. A stream
+  holds no more than a frame, so it refuses a sort or limit (`StreamSortsOrLimits`), as the
+  engine's shard export does. The planner streams only a Parquet export with neither. The engine's sort budget
   (`SORT_TOO_LARGE`, 64 MiB) is not applied: the merge's output is already in memory.
-- **Two input kinds**, carried in the program (`FinaliseInput`), as the planner knows where the
-  frames come from:
+- **Three input kinds**, carried in the program (`FinaliseInput`), as the planner knows where
+  the frames come from:
   - **`Merge { partition }`**: partials that may share groups, a gather's scans (a scan flushes
     when its table fills, so even one scan can send a group twice) or a hash root's reducers.
     A v2 `Reducer` of the program's schema (`finalise::config`) merges them, with no LIMIT or
@@ -559,6 +561,16 @@ aggregate job reaches the finaliser through `run_native` once the scan task send
     export). No table: each frame's final values go to the tail as the frame lands, so the
     input has no bound. COUNT(DISTINCT) pairs are refused (`StreamOfPairs`); only a merge
     folds them. The program refuses `Stream` with more than one producer.
+  - **`Rows`** (2026-12-09): each producer's row frames, with no groups (the program refuses
+    a schema): a row query's scans, a late read's, or one range's of a range sort, which ran
+    the engine's coordinator program on `GraphHost` before. Each port has its own
+    `RowBatchWcsIngress`, so its dictionaries stay its own, and a slot's rows go to the tail
+    as it lands. Producers number dictionary scopes from their own row groups, so two objects'
+    scans can send one scope with different dictionaries: each (port, scope) gets its own
+    output scope (`OwnedWcolBatch::rescope`), as the engine's coordinator remaps them. A port
+    that sends nothing has ended, as a range no row reaches does; one cut off before its end
+    frame fails the task. A limit with no sort before it keeps reading after its last row,
+    dropping the rest, where the engine's operator finishes early.
 - **Final values** (`finalise::final_values`): the reducer's output frames to one
   `OwnedWcolBatch`, as the engine's `finalized_groups_batch` builds it. Rows are in the
   engine's key order. Counts are `i64`. Integer SUM, MIN and MAX use the engine's
@@ -570,7 +582,8 @@ aggregate job reaches the finaliser through `run_native` once the scan task send
   through `RowBatchWcsEgress`. No groups send only End, as the engine's finaliser does. It is
   checked `Send` at compile time, reports `STEP_PROGRESS` when a step did work, and gives its
   floor as one sum, `finalise::task_bytes`: a merge's as a reducer's
-  (`reducer_v2::task_bytes`), or a stream's one frame plus its slots.
+  (`reducer_v2::task_bytes`), a stream's one frame plus its slots, or rows' frame and slot a
+  producer.
 - **Tests** (`finalise/task/tests.rs`) run both finalisers through the stream pool on the
   same scans and compare their row frames byte for byte:
   - grouped and ungrouped queries, a float key, COUNT(DISTINCT) pairs (grouped and not), and

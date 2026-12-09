@@ -73,6 +73,11 @@ describe("parquet shard graph helpers", () => {
     };
     assert.deepEqual(partitionParquetWriterTasks(plan), [2, 3]);
     assert.ok(rangeSortParquetExport(plan));
+    // The v2 host's range workers are v2 finalisers.
+    const v2Worker = worker.slice();
+    v2Worker[5] = 20;
+    const v2Tasks = plan.tasks.map((task) => (task.id >= 2 ? { ...task, program: v2Worker } : task));
+    assert.deepEqual(partitionParquetWriterTasks({ ...plan, tasks: v2Tasks }), [2, 3]);
     // A worker that sends on is not a writer, and rows are not a Parquet export.
     const sendsOn = { ...plan, edges: [...plan.edges, { from: 3, to: 9, transport: "colocated" as const }] };
     assert.deepEqual(partitionParquetWriterTasks(sendsOn), []);

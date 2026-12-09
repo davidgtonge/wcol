@@ -397,7 +397,8 @@ pub fn plan_late_read(
         last_plan = Some(plan);
     }
     let plan = last_plan.ok_or("a late read-back has no columns")?;
-    let coordinator = crate::plan::encode_coordinator_program(nodes.len() as u32, &[]);
+    let coordinator =
+        crate::plan::execution_graph::row_root_program(config.host, nodes.len() as u32, Vec::new());
     let exec = execution_plan_for(
         &QueryDispatch::Rows { nodes, coordinator },
         &plan,

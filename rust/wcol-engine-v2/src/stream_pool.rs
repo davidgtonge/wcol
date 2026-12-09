@@ -2,7 +2,7 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::finalise::{
-    decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Streamed,
+    decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Rows, Streamed, Tail,
 };
 use crate::page_copy::PageCopy;
 use crate::reducer_v2::ReducerV2;
@@ -1026,6 +1026,7 @@ impl StreamPoolSession {
                         Ok(Streamed::NeedBytes) => Self::feed_stream(inputs, &mut s.stream),
                         Err(e) => Err(e),
                     },
+                    Input::Rows(r) => Self::feed_rows(inputs, r, &mut f.tail, &mut f.ended),
                 }
                 .map_err(WcolError::from)
             };
@@ -1074,6 +1075,32 @@ impl StreamPoolSession {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// A row finaliser's next port's bytes, or end, decoded into `tail`: whether there were
+    /// any. Its rows go to port 0 before the next, so it holds a slot's rows at most, unless a
+    /// sort holds them. `ended` once every port has.
+    fn feed_rows(
+        inputs: &mut [InPort],
+        rows: &mut Rows,
+        tail: &mut Tail,
+        ended: &mut bool,
+    ) -> Result<bool, FinaliseError> {
+        if let Some(port) = inputs.iter().position(|input| input.full) {
+            let input = &inputs[port];
+            rows.feed(port, &input.buf.data[..input.buf.len], tail)?;
+            Self::release_input_slot(inputs, port);
+            return Ok(true);
+        }
+        let Some(port) = inputs
+            .iter()
+            .position(|input| input.ended && !input.end_notified)
+        else {
+            return Ok(false);
+        };
+        inputs[port].end_notified = true;
+        *ended = rows.end(port, tail)?;
+        Ok(true)
     }
 
     /// v2 asks only once every open stream waits, so any port's bytes, or end, will do. An
@@ -1335,7 +1362,7 @@ impl StreamPoolSession {
             Driver::ReducerV2(v2) => Some(v2),
             Driver::FinaliseV2(f) => match &f.input {
                 Input::Merge(m) => Some(&m.v2),
-                Input::Stream(_) => None,
+                Input::Stream(_) | Input::Rows(_) => None,
             },
             Driver::Echo { .. }
             | Driver::Graph { .. }
@@ -1349,7 +1376,7 @@ impl StreamPoolSession {
             Driver::ReducerV2(v2) => Some(v2),
             Driver::FinaliseV2(f) => match &mut f.input {
                 Input::Merge(m) => Some(&mut m.v2),
-                Input::Stream(_) => None,
+                Input::Stream(_) | Input::Rows(_) => None,
             },
             Driver::Echo { .. }
             | Driver::Graph { .. }

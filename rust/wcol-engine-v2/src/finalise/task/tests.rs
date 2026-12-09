@@ -14,13 +14,17 @@ use crate::testutil::{
     agg, catalog, reframe, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS,
     INPUTS, PRICE, REGION, URL, USER,
 };
+use std::sync::Arc;
+
 use wcol_engine::for_v2::program::{
-    encode_finalize_program, encode_shard_export_program, AggExpr, AggKind, CoordinatorStep,
-    ExportColumn, SortKey, SortTarget,
+    encode_coordinator_program, encode_finalize_program, encode_shard_export_program, AggExpr,
+    AggKind, CoordinatorStep, ExportColumn, SortKey, SortTarget,
 };
-use wcol_engine::for_v2::rows::RowBatchWcsIngress;
+use wcol_engine::for_v2::rows::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
-use wcol_engine::for_v2::stream::{encode_frame, OwnedWcolBatch, FRAME_END};
+use wcol_engine::for_v2::stream::{
+    encode_frame, DictEntries, DictionaryValues, OwnedWcolBatch, FRAME_END,
+};
 
 /// The planner's group target, a reducer's and a merging finaliser's.
 const TARGET: u64 = 16 << 20;
@@ -383,13 +387,14 @@ fn stream_program(query: Query) -> FinaliseProgram {
     }
 }
 
-/// Each row of `bytes`, row frames of integer columns, sorted: rows as a multiset.
-fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
+/// Each row of `bytes`, row frames of integer columns, their dictionaries expanded, in order.
+fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
     let mut ingress = RowBatchWcsIngress::new();
     assert_eq!(ingress.feed(bytes).unwrap(), bytes.len());
     ingress.finish_feed().unwrap();
     let mut rows = Vec::new();
-    for batch in ingress.take_batches() {
+    for mut batch in ingress.take_batches() {
+        batch.expand_dicts(&[REGION, USER]).unwrap();
         let columns = batch.export_i64_columns().unwrap();
         for r in 0..batch.row_count() {
             let cell = |(_, values, nulls): &(u32, Vec<i64>, Vec<u8>)| {
@@ -398,6 +403,12 @@ fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
             rows.push(columns.iter().map(cell).collect());
         }
     }
+    rows
+}
+
+/// [`rows_in_order`], sorted: rows as a multiset.
+fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
+    let mut rows = rows_in_order(bytes);
     rows.sort_unstable();
     rows
 }
@@ -467,4 +478,160 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let floor = task_bytes(&stream_program(q), 1, slots).unwrap();
         assert_eq!(floor, MAX_FRAME + slots.input + slots.output);
     }
+}
+
+/// `batches` as a scan's row output sends them.
+fn row_stream(batches: impl IntoIterator<Item = OwnedWcolBatch>) -> Vec<u8> {
+    let mut egress = RowBatchWcsEgress::new();
+    for batch in batches {
+        egress.push_batch(batch).unwrap();
+    }
+    egress.push_end().unwrap();
+    egress.drain_to_vec().unwrap()
+}
+
+/// Three batches of 300 rows, USER `user(batch, row)`.
+fn row_batches(user: fn(usize, usize) -> i64) -> Vec<u8> {
+    row_stream((0..3).map(move |b| batch(300, move |r| Some(user(b, r)))))
+}
+
+/// A row finaliser of `producers` streams.
+fn rows_program(producers: usize, steps: Vec<CoordinatorStep>) -> FinaliseProgram {
+    FinaliseProgram {
+        producer_count: producers as u32,
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        steps,
+    }
+}
+
+/// The v2 row finaliser's output over `inputs`, then `steps`, and the engine coordinator's.
+fn row_tails(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    let engine = encode_coordinator_program(inputs.len() as u32, &steps);
+    let (expected, _) = run_pool(&engine, inputs, no_spill).unwrap();
+    let v2 = encode_finalise_program(&rows_program(inputs.len(), steps));
+    let (rows, _) = run_pool(&v2, inputs, no_spill).unwrap();
+    (rows, expected)
+}
+
+#[test]
+fn rows_sort_limit_and_project_across_producers_as_the_engines() {
+    // Each producer's USERs are its own, so the sort is total.
+    let inputs: Vec<_> = (0..INPUTS as i64)
+        .map(|p| {
+            row_stream((0..3).map(move |b| batch(300, move |r| Some((b * 300 + r) as i64 * 4 + p))))
+        })
+        .collect();
+    let limits = [(3, Some(10)), (0, None), (0, Some(0)), (1 << 40, Some(5))];
+    for (skip, fetch) in limits {
+        let steps = vec![
+            CoordinatorStep::Sort(vec![sort(USER, true)]),
+            CoordinatorStep::Limit { skip, fetch },
+            CoordinatorStep::Project(vec![REGION, USER]),
+        ];
+        let (rows, expected) = row_tails(steps, &inputs);
+        assert_eq!(rows_in_order(&rows), rows_in_order(&expected));
+    }
+    let steps = vec![CoordinatorStep::Sort(vec![sort(USER, true)])];
+    let steps = [steps, vec![CoordinatorStep::Project(vec![REGION, USER])]].concat();
+    let (rows, _) = row_tails(steps, &inputs);
+    let users: Vec<_> = rows_in_order(&rows).iter().map(|row| row[1]).collect();
+    let all = 3 * 300 * INPUTS as i64;
+    assert_eq!(users, (0..all).rev().map(Some).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_limit_counts_its_rows_across_batches_as_the_engines() {
+    let input = vec![row_batches(|b, r| (b * 300 + r) as i64)];
+    for (skip, fetch) in [
+        (250, Some(400)),
+        (0, Some(0)),
+        (299, None),
+        (1 << 40, Some(5)),
+    ] {
+        let steps = vec![
+            CoordinatorStep::Limit { skip, fetch },
+            CoordinatorStep::Project(vec![REGION, USER]),
+        ];
+        let (rows, expected) = row_tails(steps, &input);
+        assert_eq!(rows_in_order(&rows), rows_in_order(&expected));
+        if (skip, fetch) == (250, Some(400)) {
+            let users: Vec<_> = rows_in_order(&rows).iter().map(|row| row[1]).collect();
+            assert_eq!(users, (250..650).map(Some).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// A batch of `rows` whose USER is an integer dictionary column of `entries` in scope 0.
+fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
+    let mut batch = OwnedWcolBatch::empty();
+    let n = entries.len() as u32;
+    let dictionary = DictionaryValues {
+        scope: 0,
+        column: USER,
+        entries: DictEntries::Int(Arc::new(entries)),
+    };
+    let ids = (0..rows as u32).map(|r| r % n).collect();
+    batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);
+    batch.set_row_count(rows).unwrap();
+    batch
+}
+
+#[test]
+fn each_producers_dictionaries_stay_its_own() {
+    // Both producers send scope 0's dictionary, with different entries.
+    let inputs = vec![
+        row_stream([dictionary_batch(300, vec![1, 2, 3])]),
+        row_stream([dictionary_batch(300, vec![10, 20, 30])]),
+    ];
+    let mut want: Vec<_> = (0..300)
+        .flat_map(|r| [[1, 2, 3][r % 3], [10, 20, 30][r % 3]])
+        .map(|user| vec![Some(user)])
+        .collect();
+    want.sort_unstable();
+    let (rows, expected) = row_tails(Vec::new(), &inputs);
+    assert_eq!(sorted_rows(&rows), want);
+    assert_eq!(sorted_rows(&expected), want);
+}
+
+#[test]
+fn row_parquet_bytes_equal_the_engines() {
+    let input = vec![row_batches(|b, r| (b * 300 + r) as i64)];
+    let column = |name: &str| ExportColumn {
+        name: name.into(),
+        optional: true,
+        physical: 2,
+        type_length: 0,
+    };
+    let parquet = CoordinatorStep::Parquet {
+        target_row_group_rows: 128,
+        columns: vec![column("RegionID"), column("UserID")],
+    };
+    let steps = vec![CoordinatorStep::Project(vec![REGION, USER]), parquet];
+    let (rows, expected) = row_tails(steps, &input);
+    assert_eq!(&rows[..4], b"PAR1");
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
+    let whole = row_batches(|b, r| (b * 300 + r) as i64);
+    let project = vec![CoordinatorStep::Project(vec![REGION, USER])];
+    let (rows, expected) = row_tails(project, &[whole.clone(), Vec::new()]);
+    assert_eq!(sorted_rows(&rows).len(), 900);
+    assert_eq!(sorted_rows(&rows), sorted_rows(&expected));
+    // Without its end frame, a header alone.
+    let cut = whole[..whole.len() - 32].to_vec();
+    let v2 = encode_finalise_program(&rows_program(1, Vec::new()));
+    let error = run_pool(&v2, &[cut], no_spill).unwrap_err();
+    assert!(error.contains("without their end"), "{error}");
+}
+
+#[test]
+fn a_row_finalisers_floor_is_a_frame_and_a_slot_a_producer() {
+    let slots = Slots::for_ports(INPUTS, 1);
+    let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
+    assert_eq!(floor, INPUTS * (MAX_FRAME + slots.input) + slots.output);
 }

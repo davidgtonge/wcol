@@ -17,7 +17,8 @@ use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind, Wait};
 use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
 use wcol::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_SCAN_V2, PLAN_V2,
+    OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_SCAN_V2,
+    PLAN_V2,
 };
 use wcol::stream::core::Action;
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
@@ -200,6 +201,56 @@ fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<V
     }
 }
 
+/// Run a v2 finaliser in a stream pool, one input port per wire, as Workers and `run_native`
+/// do: each wire fed a slot at a time, then ended, or absent when it is empty, and the output
+/// slot drained until it finishes.
+fn run_finaliser(program: &[u8], wires: &[Vec<u8>]) -> Vec<u8> {
+    const SLOT: usize = 64 << 10;
+    let ports = wires.len() as u32;
+    let mut pool =
+        StreamPoolSession::open_graph(program, RING, ports, 1, SLOT as u32, SLOT as u32, 1)
+            .unwrap();
+    let (mut fed, mut ended) = (vec![0; wires.len()], vec![false; wires.len()]);
+    let mut out = Vec::new();
+    loop {
+        for (port, wire) in wires.iter().enumerate() {
+            let at = port as u32;
+            if ended[port] || pool.input_free(at) == 0 {
+                continue;
+            }
+            if fed[port] == wire.len() {
+                match wire.is_empty() {
+                    true => pool.input_absent(at).unwrap(),
+                    false => pool.input_end(at).unwrap(),
+                }
+                ended[port] = true;
+                continue;
+            }
+            let take = SLOT.min(wire.len() - fed[port]);
+            // SAFETY: a free slot has `SLOT` writable bytes until `input_commit`.
+            let slot = unsafe { std::slice::from_raw_parts_mut(pool.input_ptr(at), take) };
+            slot.copy_from_slice(&wire[fed[port]..fed[port] + take]);
+            pool.input_commit(at, take as u32).unwrap();
+            fed[port] += take;
+        }
+        let status = pool.step(100);
+        assert_eq!(status & STEP_FAILED, 0, "{:?}", pool.error());
+        let bytes = pool.output(0);
+        if !bytes.is_empty() {
+            out.extend_from_slice(bytes);
+            pool.output_release(0).unwrap();
+        } else if status & STEP_FINISHED != 0 {
+            return out;
+        } else {
+            let waiting = ended.iter().any(|ended| !ended);
+            assert!(
+                waiting || status & STEP_PROGRESS != 0,
+                "the finaliser is stuck"
+            );
+        }
+    }
+}
+
 fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
     let (request, sources) = job_sources(body).unwrap();
     assert_eq!(sources.len(), files.len());
@@ -246,10 +297,11 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
         });
     }
     let root = tasks.iter().find(|t| t.id == *root_task_id).unwrap();
-    (
-        *root_output,
-        vec![run_task(&[file], &root.program, &[], &wires)],
-    )
+    let output = match root.program[5] {
+        OP_FINALISE_V2 => run_finaliser(&root.program, &wires),
+        _ => run_task(&[file], &root.program, &[], &wires),
+    };
+    (*root_output, vec![output])
 }
 
 /// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).

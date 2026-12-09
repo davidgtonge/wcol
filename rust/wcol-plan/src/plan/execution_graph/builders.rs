@@ -182,6 +182,29 @@ fn final_aggregate(
         .ok_or_else(|| "aggregate graph has no final aggregate".into())
 }
 
+/// The task at the root of `producer_count` streams of row frames, a row query's, a late
+/// read's or a range's, running `steps` over them: the engine's coordinator, or v2's row
+/// finaliser.
+pub(crate) fn row_root_program(
+    host: Host,
+    producer_count: u32,
+    steps: Vec<crate::program::CoordinatorStep>,
+) -> Vec<u8> {
+    match host {
+        Host::Engine => crate::program::encode_coordinator_program(producer_count, &steps),
+        Host::V2 => wcol_engine_v2::finalise::encode_finalise_program(
+            &wcol_engine_v2::finalise::FinaliseProgram {
+                producer_count,
+                input: FinaliseInput::Rows,
+                catalog: Vec::new(),
+                group_by: Vec::new(),
+                aggregates: Vec::new(),
+                steps,
+            },
+        ),
+    }
+}
+
 /// The v2 finaliser reading `producer_count` streams of partials of `group_by` and
 /// `aggregates`, then running `steps`; refused when v2 cannot derive their schema.
 pub(super) fn v2_finaliser_program(
@@ -604,7 +627,7 @@ pub fn build_range_sort_graph(
             id: worker_base + partition,
             slot: SlotId(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            program: crate::program::encode_coordinator_program(scan_count, &steps),
+            program: row_root_program(config.host, scan_count, steps.clone()),
             request_count: 0,
             fetched_bytes: 0,
             work: None,

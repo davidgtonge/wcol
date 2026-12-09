@@ -84,6 +84,25 @@ fn a_finaliser_program_round_trips() {
 }
 
 #[test]
+fn a_row_finaliser_round_trips_and_has_no_groups() {
+    let rows = FinaliseProgram {
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        ..program()
+    };
+    let decoded = decode_finalise_program(&encode_finalise_program(&rows)).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{rows:?}"));
+    let grouped = FinaliseProgram {
+        input: FinaliseInput::Rows,
+        ..program()
+    };
+    let err = decode_finalise_program(&encode_finalise_program(&grouped)).unwrap_err();
+    assert!(err.to_string().contains("no groups"), "{err}");
+}
+
+#[test]
 fn a_streaming_finaliser_reads_one_producer() {
     let stream = FinaliseProgram {
         input: FinaliseInput::Stream,

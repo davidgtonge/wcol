@@ -9,12 +9,17 @@
 //!   serve spill refuses the first operation, which fails the task.
 //! - **Stream**: one reducer's final groups, each frame's values sent as it lands. No table, so
 //!   no bound on the input.
+//! - **Rows**: each producer's row frames, decoded with that producer's dictionaries, each
+//!   slot's rows sent as it lands. A sort holds them all, as the engine's coordinator does.
+
+use std::collections::HashMap;
 
 use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::{self, StreamState, HEADER_BYTES, MAX_FRAME};
 use wcol_reducer_v2::{Config, ConfigError, Limit};
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_engine::for_v2::rows::RowBatchWcsIngress;
 
 use super::tail::Tail;
 use super::values::{final_values, ValuesError};
@@ -66,9 +71,9 @@ pub fn config(
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's
-/// ([`reducer_v2::task_bytes`]), or a stream's one frame buffer. The final values and the row
-/// tail allocate as the engine's tail does: a merge's bounded by its output, a stream's by a
-/// frame.
+/// ([`reducer_v2::task_bytes`]), a stream's one frame buffer, or rows' part of a frame a port.
+/// The final values and the row tail allocate as the engine's tail does: a merge's bounded by
+/// its output, a stream's by a frame, rows' by a slot unless a sort holds them all.
 pub fn task_bytes(
     program: &FinaliseProgram,
     budget_share: u32,
@@ -83,6 +88,11 @@ pub fn task_bytes(
         }
         FinaliseInput::Stream => MAX_FRAME
             .checked_add(slots.input)
+            .and_then(|bytes| bytes.checked_add(slots.output))
+            .ok_or(too_large),
+        FinaliseInput::Rows => MAX_FRAME
+            .checked_add(slots.input)
+            .and_then(|port| port.checked_mul(program.producer_count as usize))
             .and_then(|bytes| bytes.checked_add(slots.output))
             .ok_or(too_large),
     }
@@ -102,10 +112,29 @@ pub(crate) struct Stream {
     pub(crate) stream: StreamState,
 }
 
+/// A row finaliser: each producer's stream, and the scope its rows leave in for each
+/// (port, scope) they arrive in. Producers number their scopes from their own row groups, so
+/// two can send the same scope with different dictionaries; one output stream keeps them
+/// apart, as the engine's coordinator does.
+pub(crate) struct Rows {
+    ports: Vec<RowPort>,
+    scopes: HashMap<(usize, u32), u32>,
+}
+
+enum RowPort {
+    /// Nothing has arrived.
+    Waiting,
+    /// Its decoder, with the producer's dictionaries.
+    Reading(RowBatchWcsIngress),
+    /// Its dictionaries are gone.
+    Ended,
+}
+
 pub(crate) enum Input {
     /// Boxed: a reducer is many times a stream's state.
     Merge(Box<Merge>),
     Stream(Stream),
+    Rows(Rows),
 }
 
 pub(crate) struct FinaliseV2 {
@@ -163,6 +192,10 @@ impl FinaliseV2 {
                     stream: StreamState::new(vec![0; MAX_FRAME].into_boxed_slice()),
                 })
             }
+            FinaliseInput::Rows => Input::Rows(Rows {
+                ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
+                scopes: HashMap::new(),
+            }),
         };
         Ok(Self {
             input,
@@ -239,6 +272,58 @@ impl Stream {
             stream::StreamStatus::Ended => tail.end().map(|()| Streamed::Ended),
             stream::StreamStatus::Invalid(e) => Err(FinaliseError::Stream(format!("{e:?}"))),
         }
+    }
+}
+
+impl Rows {
+    /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`.
+    pub(crate) fn feed(
+        &mut self,
+        port: usize,
+        bytes: &[u8],
+        tail: &mut Tail,
+    ) -> Result<(), FinaliseError> {
+        let Self { ports, scopes } = self;
+        let state = &mut ports[port];
+        if matches!(state, RowPort::Waiting) {
+            *state = RowPort::Reading(RowBatchWcsIngress::new());
+        }
+        let RowPort::Reading(ingress) = state else {
+            return Err(FinaliseError::Stream("row frames after their end".into()));
+        };
+        let fed = ingress
+            .feed(bytes)
+            .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
+        if fed != bytes.len() {
+            return Err(FinaliseError::Stream("row frames after their end".into()));
+        }
+        for mut rows in ingress.take_batches() {
+            let next = u32::try_from(scopes.len())
+                .map_err(|_| FinaliseError::Stream("more scopes than a u32 holds".into()))?;
+            rows.rescope(*scopes.entry((port, rows.dict_scope())).or_insert(next));
+            tail.push(rows)?;
+        }
+        Ok(())
+    }
+
+    /// `port`'s stream has ended: after its end frame, or with nothing at all, as a range no
+    /// row reaches sends. Once every stream has, so has the tail: whether it has.
+    pub(crate) fn end(&mut self, port: usize, tail: &mut Tail) -> Result<bool, FinaliseError> {
+        let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
+        match state {
+            RowPort::Waiting => {}
+            RowPort::Reading(ingress) if ingress.stream_complete() => {}
+            RowPort::Reading(_) | RowPort::Ended => {
+                return Err(FinaliseError::Stream(
+                    "row frames ended without their end".into(),
+                ));
+            }
+        }
+        if self.ports.iter().all(|port| matches!(port, RowPort::Ended)) {
+            tail.end()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

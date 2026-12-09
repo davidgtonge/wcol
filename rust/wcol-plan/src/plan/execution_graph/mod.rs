@@ -5,7 +5,9 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{NodeProgram, QueryDispatch};
-use crate::program::stream_program::{OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, PLAN_V2};
+use crate::program::stream_program::{
+    OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, PLAN_V2,
+};
 use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
@@ -237,7 +239,7 @@ pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32
     })
 }
 
-/// The producer count a coordinator or finaliser program declares.
+/// The producer count a coordinator or finaliser program declares: each puts it first.
 #[cfg(test)]
 fn program_producer_count(program: &[u8]) -> Option<u32> {
     if program.first().copied()? != PLAN_V2 {
@@ -247,7 +249,7 @@ fn program_producer_count(program: &[u8]) -> Option<u32> {
     let opcode = *program.get(at)?;
     at += 1;
     match opcode {
-        OP_FINALIZE_FRAGMENT | OP_COORDINATOR_FRAGMENT => {
+        OP_FINALIZE_FRAGMENT | OP_COORDINATOR_FRAGMENT | OP_FINALISE_V2 => {
             let bytes = program.get(at..at + 4)?;
             Some(u32::from_le_bytes(bytes.try_into().ok()?))
         }
@@ -270,6 +272,11 @@ fn decode_finalize_steps(program: &[u8]) -> Result<Vec<crate::program::Coordinat
         return Err("not plan v2".into());
     }
     let opcode = program.get(5).copied().ok_or("missing opcode")?;
+    if opcode == OP_FINALISE_V2 {
+        return wcol_engine_v2::finalise::decode_finalise_program(program)
+            .map(|finaliser| finaliser.steps)
+            .map_err(|err| err.to_string());
+    }
     if opcode != OP_FINALIZE_FRAGMENT && opcode != OP_COORDINATOR_FRAGMENT {
         return Err("not coordinator/finalize fragment".into());
     }

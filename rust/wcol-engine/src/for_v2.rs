@@ -30,8 +30,8 @@ pub mod program {
     pub use crate::ops::iterative::KMeansConfig;
     pub use crate::program::codec;
     pub use crate::program::coordinator::{
-        encode_coordinator_steps, encode_finalize_program, encode_shard_export_program,
-        ExportColumn,
+        encode_coordinator_program, encode_coordinator_steps, encode_finalize_program,
+        encode_shard_export_program, ExportColumn,
     };
     pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
     pub use crate::program::stream_program::{

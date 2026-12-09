@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
-use crate::stream::OwnedWcolBatch;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::host::{Host, V2Refusal};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
@@ -22,6 +21,7 @@ use crate::plan::result::{
 use crate::program::{
     fragment_footer, size_scan, ParquetScanner, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
+use crate::stream::OwnedWcolBatch;
 
 /// One worker slot's program and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,7 +330,11 @@ pub(crate) fn dispatch_prepared(
                 columns: export_columns(&plan, &catalog)?,
             });
         }
-        let coordinator = crate::plan::encode_coordinator_program(programs.len() as u32, &steps);
+        let coordinator = crate::plan::execution_graph::row_root_program(
+            config.host,
+            programs.len() as u32,
+            steps,
+        );
         return Ok((
             QueryDispatch::Rows {
                 nodes: programs,

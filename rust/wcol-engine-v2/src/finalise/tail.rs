@@ -4,8 +4,10 @@
 //! in plan order and writes through the scan task's sink ([`RowSink`]), so its bytes are the
 //! engine's.
 //!
-//! A merge pushes every group in one batch, so a sort or limit sees them all. A stream pushes
-//! a frame's groups at a time, so it may only project, as the engine's shard export.
+//! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
+//! sort holds them all until the end, as the engine's operators do. A merge pushes every group
+//! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
+//! tail may only project, as the engine's shard export.
 
 use wcol_engine::for_v2::ir::SortKey;
 use wcol_engine::for_v2::program::{to_ir, CoordinatorStep};
@@ -22,13 +24,21 @@ pub(crate) struct Tail {
 
 enum Step {
     Project(ProjectOp),
-    Sort(Vec<SortKey>),
-    Limit { skip: u64, fetch: Option<u64> },
+    /// The rows pushed so far, held until the end.
+    Sort {
+        keys: Vec<SortKey>,
+        held: Vec<OwnedWcolBatch>,
+    },
+    /// The rows still to skip, and at most how many more to send.
+    Limit {
+        skip: u64,
+        fetch: Option<u64>,
+    },
 }
 
 impl Tail {
-    /// The tail of `steps`. A `streamed` tail sees a frame's groups at a time, so it refuses a
-    /// sort or limit.
+    /// The tail of `steps`. A `streamed` tail refuses a sort, which would hold its whole input,
+    /// and a limit, which a shard export never takes.
     pub(crate) fn open(steps: &[CoordinatorStep], streamed: bool) -> Result<Self, FinaliseError> {
         let failed = FinaliseError::Tail;
         let mut tail = Self {
@@ -43,12 +53,14 @@ impl Tail {
                 CoordinatorStep::Sort(_) | CoordinatorStep::Limit { .. } if streamed => {
                     return Err(FinaliseError::StreamSortsOrLimits);
                 }
-                CoordinatorStep::Sort(keys) => tail.steps.push(Step::Sort(
-                    keys.iter()
+                CoordinatorStep::Sort(keys) => tail.steps.push(Step::Sort {
+                    keys: keys
+                        .iter()
                         .map(to_ir::sort_key)
                         .collect::<Result<_, _>>()
                         .map_err(failed)?,
-                )),
+                    held: Vec::new(),
+                }),
                 CoordinatorStep::Limit { skip, fetch } => tail.steps.push(Step::Limit {
                     skip: *skip,
                     fetch: *fetch,
@@ -66,47 +78,81 @@ impl Tail {
         Ok(tail)
     }
 
-    /// Run `batch` through the steps into the sink. No rows reach the sink as nothing, as the
-    /// engine's operators pass on no empty batch.
+    /// Run `batch` through the steps into the sink.
     pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
-        let batch = self
-            .steps
-            .iter()
-            .try_fold(batch, |batch, step| match batch.row_count() {
-                0 => Ok(batch),
-                _ => run(step, batch),
-            })
-            .map_err(FinaliseError::Tail)?;
-        match batch.row_count() {
-            0 => Ok(()),
-            _ => self.sink.push(batch).map_err(FinaliseError::Tail),
-        }
+        self.push_from(0, batch)
     }
 
-    /// The rows have all been pushed: end the sink's output.
+    /// Run `batch` through the steps from `first` into the sink, until a sort holds it. No rows
+    /// reach a step or the sink as nothing, as the engine's operators pass on no empty batch.
+    fn push_from(&mut self, first: usize, mut batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
+        for step in &mut self.steps[first..] {
+            if batch.row_count() == 0 {
+                return Ok(());
+            }
+            match step.take(batch).map_err(FinaliseError::Tail)? {
+                Some(rows) => batch = rows,
+                None => return Ok(()),
+            }
+        }
+        if batch.row_count() == 0 {
+            return Ok(());
+        }
+        self.sink.push(batch).map_err(FinaliseError::Tail)
+    }
+
+    /// The rows have all been pushed: each sort, in plan order, sends what it holds on through
+    /// the steps after it, then the sink's output ends.
     pub(crate) fn end(&mut self) -> Result<(), FinaliseError> {
+        for at in 0..self.steps.len() {
+            if let Step::Sort { keys, held } = &mut self.steps[at] {
+                if held.is_empty() {
+                    continue;
+                }
+                let sorted = sort_rows(held, keys).map_err(FinaliseError::Tail)?;
+                *held = Vec::new();
+                self.push_from(at + 1, sorted)?;
+            }
+        }
         self.sink.end().map_err(FinaliseError::Tail)
     }
 }
 
-fn run(step: &Step, batch: OwnedWcolBatch) -> Result<OwnedWcolBatch, String> {
-    match step {
-        Step::Project(project) => {
-            let mut columns = Vec::new();
-            project.project(&batch.view_with(&mut columns), None)
+impl Step {
+    /// The rows `batch` passes on, or none while a sort holds them.
+    fn take(&mut self, batch: OwnedWcolBatch) -> Result<Option<OwnedWcolBatch>, String> {
+        match self {
+            Step::Project(project) => {
+                let mut columns = Vec::new();
+                project
+                    .project(&batch.view_with(&mut columns), None)
+                    .map(Some)
+            }
+            Step::Sort { held, .. } => {
+                held.push(batch);
+                Ok(None)
+            }
+            Step::Limit { skip, fetch } => limit(batch, skip, fetch).map(Some),
         }
-        Step::Sort(keys) => sort_rows(std::slice::from_ref(&batch), keys),
-        Step::Limit { skip, fetch } => limit(batch, *skip, *fetch),
     }
 }
 
-/// The rows of `batch` after the first `skip`, at most `fetch` of them.
-fn limit(batch: OwnedWcolBatch, skip: u64, fetch: Option<u64>) -> Result<OwnedWcolBatch, String> {
+/// The rows of `batch` after the first `skip`, at most `fetch` of them, with both counted down
+/// by the rows this batch skipped and sent.
+fn limit(
+    batch: OwnedWcolBatch,
+    skip: &mut u64,
+    fetch: &mut Option<u64>,
+) -> Result<OwnedWcolBatch, String> {
     let n = batch.row_count();
-    let start = usize::try_from(skip).unwrap_or(n).min(n);
+    let start = usize::try_from(*skip).unwrap_or(n).min(n);
     let end = fetch
         .and_then(|fetch| usize::try_from(fetch).ok())
         .map_or(n, |fetch| start.saturating_add(fetch).min(n));
+    *skip -= start as u64;
+    if let Some(fetch) = fetch {
+        *fetch -= (end - start) as u64;
+    }
     if (start, end) == (0, n) {
         return Ok(batch);
     }

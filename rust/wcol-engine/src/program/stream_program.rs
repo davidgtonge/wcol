@@ -6,14 +6,9 @@ use crate::ir::CatalogColumn;
 pub const PLAN_V2: u8 = 0xFF;
 /// Physical page-copy compaction into one Parquet object (ReadAt + WritePort).
 pub const OP_PAGE_COMPACT: u8 = 11;
-/// One node's [`crate::program::NodeFragment`] from the physical planner: plan fetches, decode,
-/// operators built from plan structures. No SQL. WCS1 partial on the host edge.
-pub const OP_NODE_FRAGMENT: u8 = 12;
-/// Coordinator row fragment: concatenated node row frames in, sort/limit/project, typed frames out.
-pub const OP_COORDINATOR_FRAGMENT: u8 = 13;
-/// One hash-partition reducer: row batches in, a final partial for that key range out.
-pub const OP_HASH_REDUCER: u8 = 16;
-/// [`OP_HASH_REDUCER`]'s program run by reducer v2 (`wcol_engine_v2::reducer_v2`): partials only.
+/// One hash partition's reducer, reducer v2 (`wcol_engine_v2::reducer_v2`): partials in, its
+/// key range's groups out. Opcodes 12, 13 and 16 were the engine host's node, coordinator and
+/// reducer programs.
 pub const OP_HASH_REDUCER_V2: u8 = 18;
 /// The v2 host's finaliser (`wcol_engine_v2::finalise`): reducers' or scans' v2 frames in, the
 /// row tail out. 19 is the v2 host's scan task.

@@ -480,7 +480,8 @@ approved, with the changes below folded in.
 - **Thread-local counters are an issue too.** `dict_traffic` and `mem_growth` keep counters in
   `thread_local!` cells. The WCS egress (`wcs_row_stream`), which the scan task's `Rows` output
   uses, writes to them. A task that moves between threads would scatter its counts. They must be
-  kept per task before the threaded executor reports them.
+  kept per task before the threaded executor reports them. (Since deleted with the engine
+  host's telemetry, 2026-12-09: no thread-local counters remain.)
 - **What to do** (decision 9):
   - **Stage 1 adds compile-time `assert_send` checks** for each v2 driver as it lands
     (`ReducerV2` now, then the finaliser and the scan task). They stay `Send` from the start,

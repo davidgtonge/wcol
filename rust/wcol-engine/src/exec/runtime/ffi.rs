@@ -345,71 +345,6 @@ pub unsafe extern "C" fn wcs_last_error_len() -> u32 {
         .unwrap_or(0)
 }
 
-/// Groups in the hash table at the last aggregate finish. Zero when the program did not group.
-#[no_mangle]
-pub extern "C" fn wcs_last_resident_groups() -> u64 {
-    crate::ops::query::batch::last_resident_groups()
-}
-
-/// Group-table bytes at the last aggregate finish. Zero when the program did not group.
-#[no_mangle]
-pub extern "C" fn wcs_last_resident_group_bytes() -> u64 {
-    crate::ops::query::batch::last_resident_group_bytes()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_last_spill_runs() -> u64 {
-    crate::ops::query::batch::last_spill_runs()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_last_spill_groups_flushed() -> u64 {
-    crate::ops::query::batch::last_spill_groups_flushed()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_last_spill_peak_live_bytes() -> u64 {
-    crate::ops::query::batch::last_spill_peak_live_bytes()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_dict_traffic_len() -> u32 {
-    crate::exec::dict_traffic::PUBLISHED_BYTES
-}
-
-/// Growth samples: 11 little-endian u64s per row.
-#[no_mangle]
-pub extern "C" fn wcs_mem_growth_len() -> u32 {
-    crate::exec::mem_growth::published_len()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_mem_growth_ptr() -> *const u8 {
-    crate::exec::mem_growth::published_words()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_dict_traffic_ptr() -> *const u8 {
-    crate::exec::dict_traffic::published_words()
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_last_spill_peak_interner_bytes() -> u64 {
-    crate::ops::query::batch::last_spill_peak_interner_bytes()
-}
-
-/// Little-endian records of 27 u32s, one per completed spill run. The pointer is
-/// valid until the next spill boundary or stream-pool open.
-#[no_mangle]
-pub extern "C" fn wcs_spill_boundary_len() -> u32 {
-    crate::ops::query::batch::spill_boundary_wire().1
-}
-
-#[no_mangle]
-pub extern "C" fn wcs_spill_boundary_ptr() -> *const u8 {
-    crate::ops::query::batch::spill_boundary_wire().0
-}
-
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
 /// The pointer is intentionally unread; the relocation is the point.
 #[allow(dead_code)]
@@ -425,28 +360,16 @@ impl FfiSymbol {
 unsafe impl Sync for FfiSymbol {}
 unsafe impl Send for FfiSymbol {}
 
-/// Node and coordinator cdylib exports: diagnostics. The stream pool's are
+/// Node and coordinator cdylib exports: allocation and the last error. The stream pool's are
 /// `wcol_engine_v2::ffi::STREAM_POOL_FFI`.
 /// Length of [`NODE_EXPORTED_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const NODE_EXPORTED_FFI_LEN: usize = 16;
+pub const NODE_EXPORTED_FFI_LEN: usize = 4;
 
 pub static NODE_EXPORTED_FFI: [FfiSymbol; NODE_EXPORTED_FFI_LEN] = [
     FfiSymbol(wcs_alloc as *const ()),
     FfiSymbol(wcs_dealloc as *const ()),
     FfiSymbol(wcs_last_error_ptr as *const ()),
     FfiSymbol(wcs_last_error_len as *const ()),
-    FfiSymbol(wcs_last_resident_groups as *const ()),
-    FfiSymbol(wcs_last_resident_group_bytes as *const ()),
-    FfiSymbol(wcs_last_spill_runs as *const ()),
-    FfiSymbol(wcs_last_spill_groups_flushed as *const ()),
-    FfiSymbol(wcs_last_spill_peak_live_bytes as *const ()),
-    FfiSymbol(wcs_last_spill_peak_interner_bytes as *const ()),
-    FfiSymbol(wcs_dict_traffic_len as *const ()),
-    FfiSymbol(wcs_dict_traffic_ptr as *const ()),
-    FfiSymbol(wcs_mem_growth_len as *const ()),
-    FfiSymbol(wcs_mem_growth_ptr as *const ()),
-    FfiSymbol(wcs_spill_boundary_len as *const ()),
-    FfiSymbol(wcs_spill_boundary_ptr as *const ()),
 ];
 
 /// Coordinator-only K-means kernel operations. Resident compute remains in the node bundle.

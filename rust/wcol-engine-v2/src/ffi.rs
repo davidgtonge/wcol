@@ -85,7 +85,6 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
     match opened {
         Ok(session) => {
             clear_last_error();
-            wcol_engine::for_v2::query::clear_spill_boundaries();
             Box::into_raw(Box::new(StreamPoolHandle(session)))
         }
         Err(err) => {

@@ -44,11 +44,8 @@ enum Held {
 pub struct Report {
     pub spill_written: u64,
     pub spill_read: u64,
-    /// The engine's own spill stats: runs written, groups in them, and the largest live
-    /// table it measured (its estimate, which the finish decision compares with the budget).
+    /// Runs committed, as the Wasm host counts them.
     pub spill_runs: u64,
-    pub spill_groups: u64,
-    pub peak_live_bytes: u64,
 }
 
 /// Run `program` until its output has all been sent. `wake` is signalled whenever an edge
@@ -61,15 +58,9 @@ pub fn run(
     mut spill: LocalSpill,
 ) -> Result<Report, String> {
     let inputs = u32::try_from(edges.len()).map_err(|_| "too many inputs")?;
-    let mut session = StreamPoolSession::open_graph(
-        program,
-        inputs,
-        1,
-        INPUT_SLOT_BYTES,
-        OUTPUT_SLOT_BYTES,
-        1,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut session =
+        StreamPoolSession::open_graph(program, inputs, 1, INPUT_SLOT_BYTES, OUTPUT_SLOT_BYTES, 1)
+            .map_err(|e| e.to_string())?;
     let mut ports: Vec<Port> = edges
         .into_iter()
         .map(|edge| Port {
@@ -95,13 +86,10 @@ pub fn run(
         }
         let sent = drain(&mut session, output)?;
         if status & STEP_FINISHED != 0 && session.output_len(0) == 0 {
-            use wcol_engine::ops::query::batch as stats;
             return Ok(Report {
                 spill_written: spill.bytes_written,
                 spill_read: spill.bytes_read,
-                spill_runs: stats::last_spill_runs(),
-                spill_groups: stats::last_spill_groups_flushed(),
-                peak_live_bytes: stats::last_spill_peak_live_bytes(),
+                spill_runs: spill.runs_committed,
             });
         }
         if !fed && !sent && status & STEP_PROGRESS == 0 {

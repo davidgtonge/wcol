@@ -46,7 +46,7 @@ async function spillStatsOf(
   mf: Miniflare,
   jobId: string,
 ): Promise<{ spillRuns: number; peakWasmMiB: number; peakTask?: Record<string, unknown> }> {
-  type Progress = { spillRuns?: number; wasmMemoryBytes?: number; spillBoundaries?: unknown[] };
+  type Progress = { spillRuns?: number; wasmMemoryBytes?: number };
   const bucket = await mf.getR2Bucket("OUTPUT");
   let spillRuns = 0;
   let peak: Progress = {};
@@ -62,12 +62,10 @@ async function spillStatsOf(
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
-  const { spillBoundaries, ...peakTask } = peak;
   return {
     spillRuns,
     peakWasmMiB: Math.round((peak.wasmMemoryBytes ?? 0) / 2 ** 20),
-    // The last boundary is the state the peak task flushed from; earlier ones repeat it.
-    ...(peak.wasmMemoryBytes ? { peakTask: { ...peakTask, lastSpill: spillBoundaries?.at(-1) } } : {}),
+    ...(peak.wasmMemoryBytes ? { peakTask: peak } : {}),
   };
 }
 

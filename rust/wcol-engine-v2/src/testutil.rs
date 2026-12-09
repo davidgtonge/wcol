@@ -221,8 +221,8 @@ pub(crate) struct SpillHost {
     /// Each put's (key, part, last, bytes).
     pub(crate) puts: Vec<(String, u32, bool, usize)>,
     pub(crate) reads: usize,
-    /// The spill runs the session reported after each operation, as progress records read them.
-    pub(crate) reported: Vec<u64>,
+    /// Runs committed: what the host reports as the task's spill runs.
+    pub(crate) commits: usize,
     /// Fail the put with this index.
     pub(crate) fail_put: Option<usize>,
     /// Flip a byte in the read with this index.
@@ -252,7 +252,7 @@ impl SpillHost {
                 self.puts
                     .push((plan.object_key, plan.part, plan.last, body.len()));
             }
-            SPILL_OP_RUN_COMMIT => {}
+            SPILL_OP_RUN_COMMIT => self.commits += 1,
             SPILL_OP_RUN_READ => {
                 let plan = decode_run_read_open(s.spill_append_bytes()).unwrap();
                 let run = &self.runs[&plan.object_key];
@@ -270,8 +270,6 @@ impl SpillHost {
             op => panic!("unsupported spill op {op}"),
         }
         s.complete_spill(true).unwrap();
-        self.reported
-            .push(wcol_engine::for_v2::query::last_spill_runs());
     }
 }
 

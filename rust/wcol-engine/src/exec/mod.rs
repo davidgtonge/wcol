@@ -1,7 +1,5 @@
 //! Operator I/O, row and projection streams, and this crate's Wasm exports.
 
-pub(crate) mod dict_traffic;
-pub(crate) mod mem_growth;
 pub mod operator;
 pub mod operators;
 pub mod runtime;

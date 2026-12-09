@@ -25,9 +25,7 @@ use wcol::plan::job_plan::{
 use wcol::plan::late_rows::LateRead;
 use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
 use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order};
-use wcol::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2,
-};
+use wcol::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -304,7 +302,6 @@ fn kind(op: u8) -> String {
         OP_SCAN_V2 => "scan".into(),
         OP_HASH_REDUCER_V2 => "reducer".into(),
         OP_FINALISE_V2 => "finaliser".into(),
-        OP_COORDINATOR_FRAGMENT => "coordinator".into(),
         other => format!("op {other}"),
     }
 }

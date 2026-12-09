@@ -17,31 +17,6 @@ use crate::stream::wcs::MAX_WCS_PAYLOAD;
 use crate::stream::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
 use crate::stream::{DictionaryValues, OwnedWcolBatch, WcolColumn};
 
-fn note_referenced_ids(view: &crate::stream::WcolBatch<'_>, partition: u32) {
-    for col in view.columns {
-        let WcolColumn::DictId {
-            column,
-            ids,
-            nulls,
-            dictionary,
-        } = col
-        else {
-            continue;
-        };
-        for row in 0..ids.len() {
-            if nulls.get(row).copied().unwrap_or(0) == 0 {
-                continue;
-            }
-            crate::exec::dict_traffic::note_referenced(
-                partition,
-                dictionary,
-                *column,
-                ids[row] as usize,
-            );
-        }
-    }
-}
-
 /// Work that has not been encoded yet. At most one frame is materialized.
 enum Staged {
     Dictionary {
@@ -144,7 +119,6 @@ impl RowBatchWcsEgress {
                 self.enqueue_dictionary(view.dict_scope, dictionary, *column, partition)?;
             }
         }
-        note_referenced_ids(&view, partition);
         self.staged.push_back(Staged::Rows {
             batch,
             next_row: 0,
@@ -238,10 +212,6 @@ impl RowBatchWcsEgress {
             }
             if !added.is_empty() {
                 let chunk = dict.subset(&added).map_err(WcolError::msg)?;
-                crate::exec::dict_traffic::note_sent(
-                    added.len() as u64,
-                    crate::exec::dict_traffic::payload_bytes(&chunk),
-                );
                 chunks.push((chunk, base));
             }
             Ok(())
@@ -285,10 +255,6 @@ impl RowBatchWcsEgress {
         if sent >= dictionary.entry_count() {
             return Ok(());
         }
-        crate::exec::dict_traffic::note_sent(
-            (dictionary.entry_count() - sent) as u64,
-            crate::exec::dict_traffic::payload_bytes_from(dictionary, sent),
-        );
         // Fail before queueing if the next entry cannot fit in one frame.
         encode_one_dictionary_frame(dictionary, sent, MAX_WCS_PAYLOAD)?;
         self.staged.push_back(Staged::Dictionary {

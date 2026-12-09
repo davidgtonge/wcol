@@ -205,9 +205,8 @@ fn a_spilling_v2_reducer_sends_every_group() {
         runs.len()
     );
     assert!(host.reads > runs.len());
-    // Reported while the merge still reads them, not only once v2 finishes.
-    assert!(host.reported.windows(2).all(|w| w[0] <= w[1]));
-    assert_eq!(host.reported.last(), Some(&(runs.len() as u64)));
+    // Each run is committed once, so the host's count of commits is the task's runs.
+    assert_eq!(host.commits, runs.len());
     assert!(runs
         .iter()
         .all(|key| key.starts_with("wcol-spill/0000000000000003/")));

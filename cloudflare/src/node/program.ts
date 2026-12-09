@@ -1,9 +1,8 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
-import { readMemGrowth, runWcolEngine } from "../../../src/runtime/host/run-wcol-engine.ts";
+import { runWcolEngine } from "../../../src/runtime/host/run-wcol-engine.ts";
 import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
-import { readDictTraffic } from "../../../src/runtime/host/host-types.ts";
 import { isolateId } from "../colo.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";
@@ -150,7 +149,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
   let progressInFlight = false;
   let lastProgress: IsolateProgress | undefined;
   let yieldCount = 0;
-  const spillBoundaries: NonNullable<IsolateProgress["spillBoundaries"]> = [];
   const publishProgress = (partial: Omit<IsolateProgress, "at" | "wallMs">) => {
     onActivity?.();
     lastProgress = {
@@ -197,11 +195,8 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       inputBytes: lastProgress?.inputBytes ?? 0,
       outputBytes: lastProgress?.outputBytes ?? 0,
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
-      spillBoundaries,
       yieldCount,
       spillRuns: lastProgress?.spillRuns,
-      spillPeakLiveBytes: lastProgress?.spillPeakLiveBytes,
-      spillPeakInternerBytes: lastProgress?.spillPeakInternerBytes,
     });
     await eventLoopYield();
   };
@@ -224,17 +219,13 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       readAt: (source, offset, length) => readSource(source, Number(offset), length),
       yieldToEventLoop: heartbeat,
       onProgress: (info) => {
-        spillBoundaries.push(...(info.spillBoundaries ?? []).slice(spillBoundaries.length));
         publishProgress({
           pollIterations: info.pollIterations,
           inputBytes: info.inputBytes,
           outputBytes: info.outputBytes,
           wasmMemoryBytes: info.wasmMemoryBytes,
-          spillBoundaries,
           yieldCount,
           spillRuns: info.spillRuns,
-          spillPeakLiveBytes: info.spillPeakLiveBytes,
-          spillPeakInternerBytes: info.spillPeakInternerBytes,
         });
       },
       host: {
@@ -259,12 +250,9 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       },
     });
     spillDiag = stats.spillDiag;
+    // Progress writes are throttled: the last record may not have been written yet.
     if (lastProgress) {
-      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, {
-        ...lastProgress,
-        memGrowth: readMemGrowth(wasm),
-        dictTraffic: readDictTraffic(wasm),
-      });
+      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, lastProgress);
     }
     outcome = "ok";
     const profile = pool?.stats().profile;
@@ -277,21 +265,13 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       inputBytes: stats.inputBytes,
       outputBytes: stats.outputBytes,
       wasmMemoryBytes: stats.maxWasmMemoryBytes,
-      residentGroups: stats.residentGroups ?? 0,
-      residentGroupBytes: stats.residentGroupBytes ?? 0,
-      spillRuns: stats.spillRuns ?? 0,
-      spillGroupsFlushed: stats.spillGroupsFlushed ?? 0,
-      spillPeakLiveBytes: stats.spillPeakLiveBytes ?? 0,
-      spillPeakInternerBytes: stats.spillPeakInternerBytes ?? 0,
+      spillRuns: stats.spillRuns,
       spillDiag: stats.spillDiag,
     };
   } catch (error) {
     if (lastProgress) {
-      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, {
-        ...lastProgress,
-        memGrowth: readMemGrowth(wasm),
-        dictTraffic: readDictTraffic(wasm),
-      }).catch(() => undefined);
+      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, lastProgress)
+        .catch(() => undefined);
     }
     await recordTaskError(env, params.jobId, params.executionAttempt, params.taskId, params.slot, "runProgram", error);
     throw error;

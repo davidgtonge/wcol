@@ -913,8 +913,8 @@ the v2 host the model's scans keep their rows instead of sending them:
 
 - **`RowSend::Resident(KMeansConfig)`**, wire tag 3, is set by the planner (`job_plan.rs`'s
   `resident_program`) on each scan of a row query with no top-k that sent to the coordinator.
-  The engine's resident step (`FragmentStep::Resident`) is still refused by `scan_program`:
-  it is the old host's way of saying the same thing.
+  The engine's resident step (`FragmentStep::Resident`), the old host's way of saying the
+  same thing, has since been deleted.
 - **`RowSink::Resident`** holds the engine's `ResidentExec` (`ops/iterative/resident.rs`),
   which loads each batch's features and computes the moments when the rows end, exactly as
   `GraphHost` drives it. The sink writes no port: `ports()` is 0.
@@ -958,8 +958,9 @@ the v2 host the model's scans keep their rows instead of sending them:
 - **The task stays `Send`.** No `Rc`, no `RefCell` shared between owners, no `Box<dyn …>`
   without `+ Send`, and never `unsafe impl Send`. The driver step adds a compile-time
   `assert_send`. `ParquetScanV2` and `ScanProgram` were checked as `Send` on 2026-12-06.
-- **No new thread-local state.** The `Rows` output's WCS egress already writes the
-  thread-local counters in `dict_traffic.rs` and `mem_growth.rs`; nothing adds more.
+- **No thread-local state.** The counters the `Rows` output's WCS egress wrote
+  (`dict_traffic.rs`, `mem_growth.rs`) were deleted with the engine host's telemetry; nothing
+  adds more.
 - **Reads are offered, not assumed taken.**
   - A `Read` stays offered across steps until the host takes it.
   - Completions arrive between steps.

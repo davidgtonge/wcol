@@ -174,9 +174,6 @@ pub enum ScanProgramError {
     /// Its scan was not sized for scanner v2.
     NotSized,
     Fragment(FragmentError),
-    /// The engine's resident step: a v2 model's scans keep their rows by their destination,
-    /// `RowSend::Resident`, which the planner sets on the scan program.
-    Resident,
     /// Raw rows hashed to reducers: every v2 scan combines instead.
     HashedRows,
     /// Partials partitioned with no aggregate to make them.
@@ -196,7 +193,6 @@ impl fmt::Display for ScanProgramError {
         let reason = match self {
             Self::NotSized => "its scan was not sized for scanner v2",
             Self::Fragment(err) => return write!(f, "v2 scan: {err}"),
-            Self::Resident => "the engine's resident step; v2 sets the scan's destination",
             Self::HashedRows => "raw rows hashed to reducers; v2 scans combine",
             Self::PartitionWithoutAggregate => "partials partitioned without an aggregate",
             Self::AggregateWithRowStep => "a partial aggregate with a row step",
@@ -324,7 +320,6 @@ impl<'f> Steps<'f> {
         let mut out = Self::default();
         for step in steps {
             match step {
-                FragmentStep::Resident(_) => return Err(ScanProgramError::Resident),
                 FragmentStep::Filter(predicates) => out.filter.extend(predicates.iter().cloned()),
                 FragmentStep::Project(columns) => once(&mut out.project, columns)?,
                 FragmentStep::PartialAggregate {

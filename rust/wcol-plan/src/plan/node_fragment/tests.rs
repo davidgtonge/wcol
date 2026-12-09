@@ -171,7 +171,7 @@ fn one_fragment_is_the_final_count_rank() {
 }
 
 #[test]
-fn fragments_round_trip_through_their_wire_format() {
+fn fragments_carry_their_fetch_depth_tail_and_steps() {
     let plan = grouped_plan(&[NodeId(0), NodeId(1)]);
     let fragments = node_fragments(&plan, 3).unwrap();
     assert_eq!(fragments.len(), 2);
@@ -192,38 +192,6 @@ fn fragments_round_trip_through_their_wire_format() {
             fragment.steps[1],
             FragmentStep::PartialAggregate { .. }
         ));
-        let bytes = encode_node_fragment(fragment);
-        assert_eq!(&decode_node_fragment(&bytes).unwrap(), fragment);
-        assert!(decode_node_fragment(&bytes[..bytes.len() - 1]).is_err());
-        let mut extra = bytes.clone();
-        extra.push(0);
-        assert!(decode_node_fragment(&extra).is_err());
-        let v2 = NodeFragment {
-            scan: Scan::V2(crate::program::ScanV2 {
-                page_bytes: 1 << 20,
-                dictionary_bytes: 3,
-                string_bytes: 4 << 20,
-                window: 8,
-                read_bytes: 2 << 20,
-                gap_bytes: 0,
-            }),
-            logical_reads: fragment
-                .logical_reads
-                .iter()
-                .map(|read| crate::program::types::LogicalRead {
-                    uncompressed: 3 * read.length,
-                    encodings: Some(0b101),
-                    dictionary_bytes: Some(7),
-                    ..read.clone()
-                })
-                .collect(),
-            ..fragment.clone()
-        };
-        assert!(!v2.logical_reads.is_empty());
-        assert_eq!(
-            decode_node_fragment(&encode_node_fragment(&v2)).unwrap(),
-            v2
-        );
     }
 }
 
@@ -244,55 +212,6 @@ fn ingest_groups_come_from_the_fragment_alone() {
             assert_eq!(chunk.dict_encoded, chunk.column == 1);
         }
     }
-}
-
-#[test]
-fn a_partial_program_splits_per_row_group() {
-    use crate::ops::query::CatalogColumn;
-    use crate::plan::sql_parser::ColumnKind;
-
-    let plan = grouped_plan(&[NodeId(0), NodeId(1)]);
-    let fragments = node_fragments(&plan, 3).unwrap();
-    let mut fragment = fragments.values().next().unwrap().clone();
-    let mut second = fragment.decode[0].clone();
-    second.row_group = second.row_group.wrapping_add(7);
-    fragment.decode.push(second);
-    let catalog = vec![CatalogColumn {
-        name: "a".into(),
-        kind: ColumnKind::Number,
-        physical: 1,
-        type_length: 0,
-        max_def: 1,
-        max_rep: 0,
-    }];
-    fragment.scan = Scan::V2(crate::program::ScanV2 {
-        page_bytes: 1 << 20,
-        dictionary_bytes: 3,
-        string_bytes: 0,
-        window: 8,
-        read_bytes: 2 << 20,
-        gap_bytes: 128 << 10,
-    });
-    let program = encode_node_fragment_program(32, &catalog, &fragment);
-    let parts = split_node_program_per_row_group(&program).unwrap();
-    assert_eq!(parts.len(), 2);
-    let row_groups: Vec<u32> = parts
-        .iter()
-        .map(|part| {
-            let again = split_node_program_per_row_group(part).unwrap();
-            assert_eq!(again.len(), 1, "one row group does not split again");
-            let part = decode_program_fragment(part);
-            // A row group's scan needs no more than its fragment's, so it keeps its sizing.
-            assert_eq!(part.scan, fragment.scan);
-            part.decode[0].row_group
-        })
-        .collect();
-    assert_eq!(row_groups.len(), 2);
-    assert_ne!(row_groups[0], row_groups[1]);
-}
-
-fn decode_program_fragment(program: &[u8]) -> NodeFragment {
-    decode_node_fragment_program(program).unwrap().2
 }
 
 #[test]
@@ -429,15 +348,4 @@ fn hash_scans_of_one_object_share_a_unit_catalog_and_name_their_own() {
     // Each scan can decode every unit it may claim.
     assert_eq!(fragments[&NodeId(0)].decode.len(), 6);
     assert_eq!(fragments[&NodeId(1)].fetches.len(), 5);
-    // Scan 1 lists scan 0's units after its own: ids step backwards on the wire. (Reads
-    // copied from scan 0 still name node 0; the wire gives every read its fragment's node.)
-    for fragment in fragments.values() {
-        let bytes = encode_node_fragment(fragment);
-        let decoded = decode_node_fragment(&bytes).unwrap();
-        assert_eq!(encode_node_fragment(&decoded), bytes);
-        assert_eq!(
-            (&decoded.claim_units, &decoded.own_units),
-            (&fragment.claim_units, &fragment.own_units)
-        );
-    }
 }

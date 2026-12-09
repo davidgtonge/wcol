@@ -41,8 +41,6 @@ pub(crate) struct ReducerV2 {
     /// Bytes of the pending `Output` or `Write` already moved.
     pub(crate) moved: usize,
     pub(crate) finished: bool,
-    /// What [`Reducer::new`] allocated.
-    pub(crate) bytes: usize,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
     pub(crate) wait_polls: u64,
     /// Nanoseconds of those empty polls.
@@ -76,7 +74,6 @@ impl ReducerV2 {
     /// The host has run the spill's operation: answer the v2 operation waiting on it.
     pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
         let next = self.spill.complete(ok)?;
-        self.publish();
         let op = || {
             self.waiting
                 .ok_or_else(|| WcolError::from("spill complete with no v2 operation waiting"))
@@ -88,12 +85,6 @@ impl ReducerV2 {
             Next::Host => return Ok(()),
         };
         Ok(())
-    }
-
-    /// Report the runs sealed so far and v2's memory where the host reads the engine's spill
-    /// counts (`wcs_last_spill_runs`, …): its progress records copy them while spills run.
-    pub(crate) fn publish(&self) {
-        wcol_engine::for_v2::query::publish_reducer_v2_spill(self.spill.runs_sealed(), self.bytes);
     }
 
     /// Open the hash reducer program whose body `cur` is at, one input port per scan.
@@ -131,7 +122,6 @@ impl ReducerV2 {
     /// A v2 reducer of `config` whose spill runs are `partition`'s session's.
     pub(crate) fn new(config: Config, partition: u32) -> WcolResult<Self> {
         let failed = |e| WcolError::msg(format!("reducer v2 did not open: {e:?}"));
-        let bytes = Reducer::bytes_for(&config).map_err(failed)?;
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition)),
@@ -139,7 +129,6 @@ impl ReducerV2 {
             waiting: None,
             moved: 0,
             finished: false,
-            bytes,
             wait_polls: 0,
             wait_ns: 0,
             input_ns: 0,

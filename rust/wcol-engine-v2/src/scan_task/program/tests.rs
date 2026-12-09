@@ -240,19 +240,12 @@ fn top_k_and_ranges_carry_over() {
 
 #[test]
 fn fragments_the_v2_host_does_not_run_are_refused() {
-    let resident = FragmentStep::Resident(KMeansConfig {
-        clusters: 2,
-        dimensions: 2,
-        max_iterations: 1,
-        tolerance: 0.0,
-    });
     let hashed = FragmentStep::HashPartition {
         input: PartitionInput::Rows { keys: vec![0] },
         partitions: 2,
         hash_version: 1,
     };
     let cases = [
-        (vec![resident], ScanProgramError::Resident),
         (vec![hashed], ScanProgramError::HashedRows),
         (
             vec![partials(2)],

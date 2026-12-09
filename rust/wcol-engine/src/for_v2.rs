@@ -35,10 +35,9 @@ pub mod program {
     };
     pub use crate::program::{
         decode_coordinator_steps, decode_hash_reducer_program, decode_page_copy,
-        decode_schema_inputs, encode_hash_reducer_body, encode_hash_reducer_program,
-        encode_schema_inputs, CoordinatorStep, CopiedChunk, CopiedRowGroup, FragmentError,
-        FragmentStep, HashReducerProgram, IngestGroup, IngestGroupChunk, NodeFragment,
-        PageCopyProgram, PartitionInput,
+        decode_schema_inputs, encode_hash_reducer_body, encode_schema_inputs, CoordinatorStep,
+        CopiedChunk, CopiedRowGroup, FragmentError, FragmentStep, HashReducerProgram, IngestGroup,
+        IngestGroupChunk, NodeFragment, PageCopyProgram, PartitionInput,
     };
 }
 
@@ -48,9 +47,7 @@ pub mod predicate {
 
 pub mod query {
     pub use crate::ops::query::batch::text_hash;
-    pub use crate::ops::query::batch::{
-        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter,
-    };
+    pub use crate::ops::query::batch::BatchFilter;
     pub use crate::ops::query::float_key::{float_key, key_to_f64};
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;

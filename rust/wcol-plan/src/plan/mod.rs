@@ -36,10 +36,7 @@ pub use execution_graph::{
 };
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 pub use logical_from_parser::{lower_query_plan, lower_sql_v0_to_logical};
-pub use node_fragment::{
-    decode_node_fragment, encode_node_fragment, encode_node_fragment_program, node_fragments,
-    FragmentError, FragmentStep, FragmentTail, NodeFragment,
-};
+pub use node_fragment::{node_fragments, FragmentError, FragmentStep, FragmentTail, NodeFragment};
 pub use output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job,
     dispatch_is_unordered_parquet_parts, parse_layout_from_job, plan_has_global_sort_or_limit,

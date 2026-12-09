@@ -1,6 +1,6 @@
 use super::*;
 use wcol_engine::for_v2::ir::ColumnKind;
-use wcol_engine::for_v2::program::{encode_hash_reducer_program, AggKind, HashReducerProgram};
+use wcol_engine::for_v2::program::{AggKind, HashReducerProgram};
 
 fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
     CatalogColumn {
@@ -133,7 +133,7 @@ fn a_damaged_finaliser_program_is_refused() {
 
 #[test]
 fn another_program_is_not_a_finaliser() {
-    let reducer = encode_hash_reducer_program(&HashReducerProgram {
+    let reducer = crate::reducer_v2::encode_program(&HashReducerProgram {
         producer_count: 4,
         catalog: program().catalog,
         group_by: vec![0],

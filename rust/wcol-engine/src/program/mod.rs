@@ -13,10 +13,9 @@ pub mod types;
 
 pub use coordinator::{decode_coordinator_steps, CoordinatorStep, ExportColumn};
 pub use fragment::{
-    decode_hash_reducer_program, decode_node_fragment, decode_node_fragment_program,
-    decode_schema_inputs, encode_hash_reducer_body, encode_hash_reducer_program,
-    encode_node_fragment, encode_node_fragment_program, encode_schema_inputs, FragmentError,
-    FragmentStep, FragmentTail, HashReducerProgram, NodeFragment, PartitionInput,
+    decode_hash_reducer_program, decode_schema_inputs, encode_hash_reducer_body,
+    encode_schema_inputs, FragmentError, FragmentStep, FragmentTail, HashReducerProgram,
+    NodeFragment, PartitionInput,
 };
 pub use ingest::{IngestGroup, IngestGroupChunk};
 pub use page_copy::{

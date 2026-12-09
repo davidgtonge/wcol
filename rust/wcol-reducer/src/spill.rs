@@ -18,6 +18,7 @@ pub struct LocalSpill {
     open: HashMap<String, File>,
     pub bytes_written: u64,
     pub bytes_read: u64,
+    pub runs_committed: u64,
 }
 
 impl LocalSpill {
@@ -28,6 +29,7 @@ impl LocalSpill {
             open: HashMap::new(),
             bytes_written: 0,
             bytes_read: 0,
+            runs_committed: 0,
         })
     }
 
@@ -35,7 +37,10 @@ impl LocalSpill {
     pub fn serve(&mut self, session: &mut StreamPoolSession) -> Result<(), String> {
         let result = match session.spill_op() {
             SPILL_OP_RUN_PUT => self.put(session),
-            SPILL_OP_RUN_COMMIT => Ok(()),
+            SPILL_OP_RUN_COMMIT => {
+                self.runs_committed += 1;
+                Ok(())
+            }
             SPILL_OP_RUN_READ => self.read(session),
             op => Err(format!("unsupported spill op {op}")),
         };

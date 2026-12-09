@@ -3,13 +3,6 @@
 
 mod filter;
 pub use filter::{to_meta, to_spec};
-mod profile;
-pub use profile::{
-    clear_spill_boundaries, last_resident_group_bytes, last_resident_groups,
-    last_spill_groups_flushed, last_spill_peak_interner_bytes, last_spill_peak_live_bytes,
-    last_spill_runs, publish_reducer_v2_spill, spill_boundary_wire, SpillBoundary,
-};
-use profile::{phase, PHASE_FILTER_NS};
 
 mod mask;
 
@@ -214,7 +207,6 @@ impl BatchFilter {
         if self.filters.is_empty() {
             return Ok(SelectionMask::all(rows));
         }
-        let _phase = phase(&PHASE_FILTER_NS);
         let cols = cols_of(batch, self.width)?;
         let mut mask = mask::full_mask(rows);
         filter::evaluate_conjunction(
@@ -246,7 +238,6 @@ impl BatchFilter {
         if self.filters.is_empty() {
             return Ok(SelectionMask::from_words(rows, words));
         }
-        let _phase = phase(&PHASE_FILTER_NS);
         let cols = cols_of(batch, self.width)?;
         words.resize(mask::words_for(rows), 0);
         mask::clear_tail(&mut words, rows);

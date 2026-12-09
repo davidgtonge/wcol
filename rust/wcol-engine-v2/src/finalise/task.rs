@@ -174,7 +174,6 @@ impl FinaliseV2 {
                 let config = config(program, spill_target, budget_share)?;
                 let output = config.schema.output().clone();
                 let v2 = ReducerV2::new(config, partition)?;
-                v2.publish();
                 Input::Merge(Box::new(Merge {
                     v2,
                     output,

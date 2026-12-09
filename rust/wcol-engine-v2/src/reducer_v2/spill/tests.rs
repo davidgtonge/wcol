@@ -79,7 +79,6 @@ fn parts_are_equal_and_full_but_the_last_which_is_never_empty() {
             puts.into_iter().flat_map(|p| p.body).collect::<Vec<_>>(),
             data
         );
-        assert_eq!(spill.runs_sealed(), 1);
     }
 }
 
@@ -115,7 +114,6 @@ fn a_read_names_the_sealed_runs_length_until_it_is_discarded() {
     spill.discard(4);
     assert!(spill.read(4, 0, 1).is_err());
     spill.read(5, 0, 10).unwrap();
-    assert_eq!(spill.runs_sealed(), 2);
 }
 
 #[test]

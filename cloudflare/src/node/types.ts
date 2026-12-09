@@ -2,7 +2,6 @@ import type { ContainerInstance } from "./containers.ts";
 import type { ReducerRuntime } from "./session.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import type { ReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
-import type { DictTraffic, MemGrowthSample, SpillBoundary } from "../../../src/runtime/host/host-types.ts";
 import type { StreamRunStats } from "../../../src/runtime/host/wasm-stream.ts";
 import type { R2Env } from "../r2.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
@@ -263,21 +262,11 @@ export type IsolateProgress = {
   wasmMemoryBytes: number;
   leftoverBytes?: number;
   outstandingReads?: number;
-  residentGroups?: number;
-  residentGroupBytes?: number;
   spillRuns?: number;
-  spillGroupsFlushed?: number;
-  spillPeakLiveBytes?: number;
-  spillPeakInternerBytes?: number;
-  spillBoundaries?: SpillBoundary[];
   egressPendingBytes?: number;
   egressPeakPendingBytes?: number;
   yieldCount?: number;
   maxPollsBetweenYields?: number;
-  /** Final record only: one sample per 8 MB of Wasm growth, with the phase that grew it. */
-  memGrowth?: MemGrowthSample[];
-  /** Final record only: dictionary bytes sent or installed on this task's hash edges. */
-  dictTraffic?: DictTraffic;
 };
 
 /** `t{task}-slots.json`: written by every node program when it ends. Epoch ms. */
@@ -309,12 +298,7 @@ export type TaskTiming = {
   inputBytes: number;
   outputBytes: number;
   wasmMemoryBytes: number;
-  residentGroups: number;
-  residentGroupBytes: number;
   spillRuns: number;
-  spillGroupsFlushed: number;
-  spillPeakLiveBytes: number;
-  spillPeakInternerBytes: number;
   spillDiag?: NonNullable<StreamRunStats["spillDiag"]>;
 };
 

@@ -196,12 +196,10 @@ fn open_job(state: &Arc<State>, inputs: usize, body: &mut dyn Read) -> Result<()
         // Dropping the sender ends `GET /output` only after the status is final.
         *state.status.lock().expect("status") = match result {
             Ok(report) => Status::Done(format!(
-                "spillWritten={} spillRead={} spillRuns={} spillGroups={} peakLiveBytes={} peakRssKiB={}",
+                "spillWritten={} spillRead={} spillRuns={} peakRssKiB={}",
                 report.spill_written,
                 report.spill_read,
                 report.spill_runs,
-                report.spill_groups,
-                report.peak_live_bytes,
                 peak_rss_kib().map_or_else(|| "unknown".into(), |kib| kib.to_string()),
             )),
             Err(e) => Status::Failed(e),

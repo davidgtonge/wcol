@@ -217,7 +217,6 @@ impl StreamPoolSession {
                 return Err(WcolError::from("reducer v2 needs an output port"));
             }
             let reducer = ReducerV2::open(&mut body, input_ports, budget_share)?;
-            reducer.publish();
             return Self::open(
                 input_ports,
                 output_ports,
@@ -274,7 +273,9 @@ impl StreamPoolSession {
                 Driver::PageCopy(Reading::new(copy)),
             );
         }
-        Err(WcolError::msg(format!("the stream pool runs no opcode {op}")))
+        Err(WcolError::msg(format!(
+            "the stream pool runs no opcode {op}"
+        )))
     }
 
     fn open(

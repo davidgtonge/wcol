@@ -1,4 +1,4 @@
-//! Build node fragments from a physical plan. Encoding lives in [`crate::program::fragment`].
+//! Build node fragments from a physical plan. Their type lives in [`crate::program::fragment`].
 
 pub use crate::program::fragment::*;
 

@@ -10,14 +10,7 @@ import {
   type HashScanDestination,
   type RunnableTask,
 } from "../../src/runtime/coordinator/run-hash-job.ts";
-import {
-  readDictTraffic,
-  readMemGrowth,
-  runWcolEngine,
-  type DictTraffic,
-  type MemGrowthSample,
-  type SpillBoundary,
-} from "../../src/runtime/host/run-wcol-engine.ts";
+import { runWcolEngine } from "../../src/runtime/host/run-wcol-engine.ts";
 import type { R2OutputBucket } from "../../src/runtime/host/ports/r2-bucket.ts";
 import { createSharedBytePool } from "../../src/runtime/host/shared-byte-pool.ts";
 import { concatBytes } from "../../src/runtime/host/bytes.ts";
@@ -69,19 +62,12 @@ export type LocalHashGraphHooks = {
     egressPendingBytes?: number;
     egressPeakPendingBytes?: number;
     outstandingReads?: number;
-    dictTraffic?: DictTraffic;
-    memGrowth?: MemGrowthSample[];
   }) => void;
   onReducerProgress?: (info: {
     taskId: number;
     wasmMemoryBytes: number;
     wasmInstanceId: number;
     spillRuns?: number;
-    spillPeakLiveBytes?: number;
-    spillPeakInternerBytes?: number;
-    spillBoundaries?: SpillBoundary[];
-    dictTraffic?: DictTraffic;
-    memGrowth?: MemGrowthSample[];
   }) => void;
   /**
    * One node Wasm instance per reducer and per scan (matches one DO isolate each).
@@ -262,8 +248,6 @@ export async function runLocalHashGraph(
               wasmMemoryBytes: info.wasmMemoryBytes,
               wasmInstanceId: wasmInstanceId(reducerWasm),
               spillRuns: info.spillRuns,
-              spillPeakInternerBytes: info.spillPeakInternerBytes,
-              spillBoundaries: info.spillBoundaries,
             });
           },
           host: {
@@ -291,11 +275,6 @@ export async function runLocalHashGraph(
               wasmMemoryBytes: Math.max(stats.maxWasmMemoryBytes, reducerWasm.memory.buffer.byteLength),
               wasmInstanceId: wasmInstanceId(reducerWasm),
               spillRuns: stats.spillRuns,
-              spillPeakLiveBytes: stats.spillPeakLiveBytes,
-              spillPeakInternerBytes: stats.spillPeakInternerBytes,
-              spillBoundaries: stats.spillBoundaries,
-              dictTraffic: stats.dictTraffic,
-              memGrowth: stats.memGrowth,
             });
             if (writer) await writer.close();
             if (onSpillHostTelemetry && stats.spillDiag) {
@@ -422,8 +401,6 @@ export async function runLocalHashGraph(
             wasmMemoryBytes: Math.max(wasmAtScanStart, wasmAtScanEnd),
             wasmInstanceId: wasmInstanceId(scanWasm),
             egressPeakPendingBytes: 0,
-            dictTraffic: readDictTraffic(scanWasm),
-            memGrowth: readMemGrowth(scanWasm),
           });
         }
         return { openedPartitions, bytes, invokedSlots: [task.slot] };

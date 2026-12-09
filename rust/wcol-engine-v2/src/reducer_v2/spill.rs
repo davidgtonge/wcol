@@ -22,7 +22,6 @@ pub(crate) struct Spill {
     sealed: Vec<(u64, u64)>,
     /// The host operation the host runs next.
     exposed: Option<Exposed>,
-    runs_sealed: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,7 +72,6 @@ impl Spill {
             writing: None,
             sealed: Vec::new(),
             exposed: None,
-            runs_sealed: 0,
         }
     }
 
@@ -93,10 +91,6 @@ impl Spill {
             SPILL_OP_RUN_PUT => &self.part,
             _ => &[],
         }
-    }
-
-    pub(crate) fn runs_sealed(&self) -> u64 {
-        self.runs_sealed
     }
 
     /// Take what fits the part of `bytes`, the rest of a v2 write to `run`, and say how much
@@ -197,7 +191,6 @@ impl Spill {
                 let w = self.writing()?;
                 self.writing = None;
                 self.sealed.push((w.run, w.bytes));
-                self.runs_sealed += 1;
                 Ok(Next::Done)
             }
             Then::Filled => Ok(Next::Done),

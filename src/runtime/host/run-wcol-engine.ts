@@ -1,14 +1,8 @@
-import type { PoolWasm, StreamRunStats } from "./wasm-stream.ts";
+import type { StreamRunStats } from "./wasm-stream.ts";
 import { INPUT_RINGS, OUTPUT_SLOTS, portKiB } from "./port-budget.ts";
 import { createStreamPool, type StreamPool } from "./stream-pool.ts";
 import { readResidentMemory } from "./resident-graph.ts";
-import {
-  readDictTraffic,
-  readMemGrowth,
-  readSpillBoundaries,
-  type RunWcolEngineOptions,
-  type WcolHost,
-} from "./host-types.ts";
+import type { RunWcolEngineOptions, WcolHost } from "./host-types.ts";
 import {
   createPoolSpillDriver,
   deleteSpillRuns,
@@ -16,25 +10,7 @@ import {
   type PoolSpillDriver,
 } from "./spill-r2-pool-driver.ts";
 
-export type {
-  DictTraffic,
-  MemGrowthSample,
-  RunWcolEngineOptions,
-  SpillBoundary,
-  WcolHost,
-} from "./host-types.ts";
-export { readDictTraffic, readMemGrowth } from "./host-types.ts";
-
-function readSpillProgress(wasm: PoolWasm) {
-  return {
-    spillGroupsFlushed: Number(wasm.wcs_last_spill_groups_flushed()),
-    spillPeakLiveBytes: Number(wasm.wcs_last_spill_peak_live_bytes()),
-    spillPeakInternerBytes: Number(wasm.wcs_last_spill_peak_interner_bytes()),
-    spillBoundaries: readSpillBoundaries(wasm),
-    residentGroups: Number(wasm.wcs_last_resident_groups()),
-    residentGroupBytes: Number(wasm.wcs_last_resident_group_bytes()),
-  };
-}
+export type { RunWcolEngineOptions, WcolHost } from "./host-types.ts";
 
 function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Promise<void>[] {
   return Array.from({ length: outputs }, async (_, port) => {
@@ -89,7 +65,6 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
             inputBytes: profile.inputBytes,
             outputBytes: profile.outputBytes,
             wasmMemoryBytes: wasm.memory.buffer.byteLength,
-            ...readSpillProgress(wasm),
             spillRuns: spillStats?.spillExecByOp.commit ?? 0,
           });
         }
@@ -121,12 +96,9 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
       inputBytes: profile.inputBytes,
       outputBytes: profile.outputBytes,
       maxWasmMemoryBytes: wasm.memory.buffer.byteLength,
-      ...readSpillProgress(wasm),
-      // The host counts the runs it commits: the task's own counters are the engine's.
+      // The host counts the runs it commits.
       spillRuns: spillStats?.spillExecByOp.commit ?? 0,
       spillDiag: spillStats && { pollIterations, ...spillStats },
-      dictTraffic: readDictTraffic(wasm),
-      memGrowth: readMemGrowth(wasm),
     };
   } finally {
     if (!retained) await pool.close();

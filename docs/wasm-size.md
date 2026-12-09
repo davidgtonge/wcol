@@ -237,7 +237,7 @@ overlap with everything below them.
 | 7 | Decoders without `collect::<Result<…>>` | est. −20 to −30 K | | Plain loops in the program, catalog and footer decoders, which are cold. Low priority: #2 shrinks the same code. |
 | 8 | `panic_immediate_abort` | est. −15 to −25 K | | Nightly `-Zbuild-std`. The toolchain is pinned to stable, so this is not worth doing on its own. |
 | 9 | `wasm-opt -Oz` instead of `-O3` | measured −6,006 / −1,041 | | Not worth it: `wasm-opt` is not the lever, rustc's inlining is. |
-| 10 | Diagnostics exports (`wcs_last_*`, `dict_traffic`, `mem_growth`, `spill_boundary`) | ~2 K | | Negligible. |
+| 10 | Diagnostics exports (`wcs_last_*`, `dict_traffic`, `mem_growth`, `spill_boundary`) | ~2 K | | Negligible. Deleted with the engine host's telemetry, 2026-12-09. |
 
 What is **not** there: the dependency tree for `wasm32-unknown-unknown` is `wcol-engine`,
 `wcol-engine-v2`, `wcol-scanner-v2`, `wcol-reducer-v2`, `wcol-predicate`, `compact-parquet-thrift`,

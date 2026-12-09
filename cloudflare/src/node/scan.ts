@@ -1,5 +1,4 @@
 /** Hash scans: read sources, partition rows, and push each partition to its reducer. */
-import { readMemGrowth } from "../../../src/runtime/host/run-wcol-engine.ts";
 import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce, isolateId } from "../colo.ts";
 import { sha256Hex } from "../digest.ts";
@@ -215,8 +214,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       // Edge bytes buffered in this scan's pipes: its host bytes outside Wasm.
       pipePeakBytes: pipePool.peakUsed,
       isolatePeak: isolatePeak.peak(),
-      // A sample per 8 MiB of growth: what was live when the scan's memory grew.
-      memGrowth: readMemGrowth(wasm),
     };
     // Off the critical path: the colo lookup is one fetch per isolate.
     void coloOnce().then((colo) => console.log(JSON.stringify({ ...fields, colo, isolate: isolateId() })));

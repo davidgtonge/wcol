@@ -3,10 +3,9 @@
  * WCS1 frame, so transports carry arbitrary chunks.
  */
 
-import type { DictTraffic, MemGrowthSample, SpillBoundary } from "./host-types.ts";
 import type { SpillIo } from "./spill-r2-pool-driver.ts";
 
-/** Exports of every WCOL module: memory, allocator, last error, the stream pool and its diagnostics. */
+/** Exports of every WCOL module: memory, allocator, last error and the stream pool. */
 export interface PoolWasm {
   memory: WebAssembly.Memory;
   wcs_alloc(length: number): number;
@@ -14,24 +13,6 @@ export interface PoolWasm {
   /** Last error from a stateless FFI call (plan, reduce, stream-pool open). */
   wcs_last_error_ptr(): number;
   wcs_last_error_len(): number;
-  /** Groups in the hash table after the last aggregate finish (a Rust `u64`). */
-  wcs_last_resident_groups(): bigint;
-  /** Group-table bytes after the last aggregate finish. */
-  wcs_last_resident_group_bytes(): bigint;
-  /** Sorted runs flushed by the current reducer. */
-  wcs_last_spill_runs(): bigint;
-  wcs_last_spill_groups_flushed(): bigint;
-  wcs_last_spill_peak_live_bytes(): bigint;
-  wcs_last_spill_peak_interner_bytes(): bigint;
-  /** Little-endian u64 counters; see `readDictTraffic`. */
-  wcs_dict_traffic_len(): number;
-  wcs_dict_traffic_ptr(): number;
-  /** Eleven little-endian u64s per Wasm-growth sample. */
-  wcs_mem_growth_len(): number;
-  wcs_mem_growth_ptr(): number;
-  /** Byte length of the spill-boundary table: little-endian u32 words per run. */
-  wcs_spill_boundary_len(): number;
-  wcs_spill_boundary_ptr(): number;
   wcs_sp_open_echo(inputPorts: number, outputPorts: number, inputKib: number, outputKib: number): number;
   wcs_sp_open_graph(
     programPtr: number,
@@ -151,10 +132,6 @@ export type WcolStreamWasm = PoolWasm & Partial<PlannerExports> & {
 
 const POOL_EXPORTS = [
   "wcs_alloc", "wcs_dealloc", "wcs_last_error_ptr", "wcs_last_error_len",
-  "wcs_last_resident_groups", "wcs_last_resident_group_bytes", "wcs_last_spill_runs",
-  "wcs_last_spill_groups_flushed", "wcs_last_spill_peak_live_bytes", "wcs_last_spill_peak_interner_bytes",
-  "wcs_dict_traffic_len", "wcs_dict_traffic_ptr", "wcs_mem_growth_len", "wcs_mem_growth_ptr",
-  "wcs_spill_boundary_len", "wcs_spill_boundary_ptr",
   "wcs_sp_open_echo", "wcs_sp_open_graph", "wcs_sp_close", "wcs_sp_step",
   "wcs_sp_in_ptr", "wcs_sp_in_free", "wcs_sp_in_commit", "wcs_sp_in_end", "wcs_sp_in_absent",
   "wcs_sp_out_len", "wcs_sp_out_ptr", "wcs_sp_out_release", "wcs_sp_out_done",
@@ -214,17 +191,8 @@ export type StreamRunStats = {
   inputBytes: number;
   outputBytes: number;
   maxWasmMemoryBytes: number;
-  /** Groups in the hash table after the last aggregate finish. */
-  residentGroups: number;
-  /** Group-table bytes after the last aggregate finish. */
-  residentGroupBytes: number;
+  /** Spill runs the host committed. */
   spillRuns: number;
-  spillGroupsFlushed: number;
-  spillPeakLiveBytes: number;
-  spillPeakInternerBytes: number;
-  spillBoundaries: SpillBoundary[];
-  dictTraffic?: DictTraffic;
-  memGrowth: MemGrowthSample[];
   /** Spill driver totals; absent when the host has no spill bucket. */
   spillDiag?: {
     pollIterations: number;

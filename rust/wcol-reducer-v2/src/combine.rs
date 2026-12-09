@@ -1,4 +1,4 @@
-//! A scan's combiner (`docs/v2-host.md`): rows' one-row states merged into a table of groups,
+//! A scan's combiner (`docs/v2-host.md`): rows' raw values folded into a table of groups,
 //! and the table sent on, when full and at the end, as frames to the reducer each group
 //! belongs to.
 //!
@@ -546,16 +546,18 @@ impl Combiner {
         self.check_keys(key_offsets)?;
         let n = key_offsets.len().saturating_sub(1);
         let rw = self.config.schema.row_words();
+        let Some(table) = self.table.as_mut() else {
+            return Err(CombineError::Internal("group ids are for local combining"));
+        };
         for (i, id) in ids[..n].iter_mut().enumerate() {
             let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-            *id = match group(self.table.as_mut().expect("local combining"), key) {
+            *id = match group(table, key) {
                 Ok(Group::Old(id)) => {
                     self.updated += 1;
                     id as u32
                 }
                 Ok(Group::New(id)) => {
-                    self.table.as_mut().expect("local combining").states_mut().0[id * rw..][..rw]
-                        .fill(0);
+                    table.states_mut().0[id * rw..][..rw].fill(0);
                     self.inserted += 1;
                     id as u32
                 }
@@ -565,12 +567,12 @@ impl Combiner {
         Ok(n)
     }
 
-    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none) with row `i`'s values of
-    /// `inputs`: each aggregate's, in the schema's order, and the constant added to its values
-    /// (as [`crate::agg::update`]). Returns how many leading rows were applied, each wholly:
-    /// fewer than all when the sketches' arena is full, the rest untouched; the caller then
-    /// flushes, and asks for the rest's ids again. An error is terminal: rows before the failing
-    /// one were applied.
+    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
+    /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
+    /// constant added to its values ([`crate::agg::update`]). Returns how many leading rows were
+    /// applied, each wholly: fewer than all when the sketches' arena is full, the rest
+    /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
+    /// terminal: the batch's earlier rows were applied.
     pub fn update(
         &mut self,
         groups: &[u32],
@@ -584,19 +586,18 @@ impl Combiner {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
         let rw = self.config.schema.row_words();
-        let (rows, arena) = self.table.as_mut().expect("local combining").states_mut();
+        let (rows, arena) = self
+            .table
+            .as_mut()
+            .ok_or(CombineError::Internal("updates are for local combining"))?
+            .states_mut();
         // Sketches first: they may not fit, and then the other aggregates take the same rows.
-        let mut n = groups.len();
-        if aggs.contains(&Agg::Sketch) {
-            n = update_sketches(aggs, rows, rw, arena, groups, inputs)
-                .map_err(CombineError::Agg)?;
-        }
-        for ((agg, span), &(input, offset)) in crate::agg::spans(aggs).zip(inputs) {
-            if agg != Agg::Sketch {
-                update(agg, span, rows, rw, &groups[..n], input, offset)
-                    .map_err(CombineError::Agg)?;
-            }
-        }
+        let n = match aggs.contains(&Agg::Sketch) {
+            true => update_sketches(aggs, rows, rw, arena, groups, inputs),
+            false => Ok(groups.len()),
+        };
+        let n = n.map_err(CombineError::Agg)?;
+        update(aggs, rows, rw, &groups[..n], inputs).map_err(CombineError::Agg)?;
         self.consumed += groups[..n]
             .iter()
             .filter(|&&g| g != crate::agg::NO_GROUP)
@@ -615,7 +616,11 @@ impl Combiner {
             return Err(CombineError::Internal("a full row"));
         }
         let aggs = self.config.schema.aggs();
-        let (rows, arena) = self.table.as_mut().expect("local combining").states_mut();
+        let (rows, arena) = self
+            .table
+            .as_mut()
+            .ok_or(CombineError::Internal("updates are for local combining"))?
+            .states_mut();
         let dst = &mut rows[(group as usize) * rw..][..rw];
         merge_row(aggs, dst, arena, src, &[]).map_err(CombineError::Agg)
     }

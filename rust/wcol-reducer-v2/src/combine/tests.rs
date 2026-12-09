@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use super::*;
 use crate::agg::{self, Agg, Input, State};
@@ -177,30 +178,6 @@ fn number_rows(seed: u64, n: usize, distinct: u64) -> Groups {
 /// What a combiner sent: each frame's partition and payload.
 type Sent = Vec<(u32, Vec<u8>)>;
 
-/// Merge `batch`'s rows, one-row partials of the config's schema, into their groups: the
-/// tests' reference way in, beside the scan's ids and updates. Returns how many leading rows
-/// it took: fewer than all when the table is full.
-fn add(c: &mut Combiner, batch: Batch) -> Result<usize, CombineError> {
-    if c.drain.busy() {
-        return Err(CombineError::Flushing);
-    }
-    c.check_keys(batch.key_offsets)?;
-    let Some(table) = c.table.as_mut() else {
-        return Err(CombineError::Internal("add is for local combining"));
-    };
-    let before = table.len();
-    let took = match upsert(table, c.config.schema.aggs(), batch) {
-        Ok(Consumed::All) => batch.len(),
-        Ok(Consumed::Full(n, _)) => n,
-        Err(e) => return Err(CombineError::Agg(e)),
-    };
-    let new = (table.len() - before) as u64;
-    c.inserted += new;
-    c.updated += took as u64 - new;
-    c.consumed += took as u64;
-    Ok(took)
-}
-
 /// The next frame, in a slot of `frame_bytes` as a host lends one.
 fn next_frame(
     c: &mut Combiner,
@@ -304,8 +281,48 @@ fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sen
     }
 }
 
-/// Feed `input` in slices of `slice` rows, flushing whenever the table fills, and at the end.
-/// Once the combiner forwards, the rest of each slice is forwarded from its raw values.
+/// Give `rows` of `input`, one-row partials, to `c` as the scan does: their keys' ids, then
+/// their raw values, each its SUM's (0 without one), which `rows_of` took. Returns how many
+/// leading rows were applied: fewer than all when the table or its sketch arena is full.
+fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, CombineError> {
+    let s = c.config.schema.clone();
+    let sum = agg::spans(s.aggs()).find(|(g, _)| *g == Agg::SumInt);
+    let values: Vec<i64> = rows
+        .clone()
+        .map(|i| match &sum {
+            Some((_, span)) => match agg::read(Agg::SumInt, &input.row(i)[span.clone()]) {
+                State::Int { value, .. } => value as i64,
+                state => panic!("{state:?}"),
+            },
+            None => 0,
+        })
+        .collect();
+    let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
+    let present = vec![1; values.len()];
+    let batch = input.batch(rows.clone());
+    let mut ids = vec![0; rows.len()];
+    let n = c.group_ids(batch.key_offsets, batch.keys, &mut ids)?;
+    let inputs: Vec<(Input, i8)> = s
+        .aggs()
+        .iter()
+        .map(|agg| match agg {
+            Agg::Count => (Input::Rows, 0),
+            Agg::MinFloat => {
+                let (values, present) = (&quarters[..n], &present[..n]);
+                (Input::Float { values, present }, 0)
+            }
+            _ => {
+                let (values, present) = (&values[..n], &present[..n]);
+                (Input::Int { values, present }, 0)
+            }
+        })
+        .collect();
+    c.update(&ids[..n], &inputs)
+}
+
+/// Feed `input` in slices of `slice` rows, flushing whenever the table or its sketch arena
+/// fills, and at the end. Once the combiner forwards, the rest of each slice is forwarded from
+/// its raw values.
 fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
     let mut sent = Vec::new();
     let mut raw = None;
@@ -323,8 +340,7 @@ fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
                 at = end;
                 continue;
             }
-            let took = add(c, input.batch(at..end)).unwrap();
-            at += took;
+            at += add(c, input, at..end).unwrap();
             if at < end {
                 if c.next_partition().is_none() {
                     c.flush();
@@ -361,12 +377,20 @@ fn frames_merge_to_the_rows_whatever_the_flushes() {
     let s = schema();
     let input = rows(1, 3000, 400);
     let expect = merged(&s, [input.all()]);
-    for (groups, slice) in [(4096, 3000), (50, 7), (1, 1), (17, 1000)] {
-        let mut c = Combiner::new(config(groups, 5)).unwrap();
+    // Ids run out part-way through slices (few groups), and so does the sketch arena (a small
+    // one): either way the scan flushes and carries on, and the groups sent are the same.
+    for (groups, sketch_bytes, slice) in
+        [(4096, 1 << 20, 3000), (50, 0, 7), (1, 0, 1), (17, 0, 1000)]
+    {
+        let mut config = config(groups, 5);
+        config.sketch_bytes += sketch_bytes;
+        let mut c = Combiner::new(config).unwrap();
         let sent = combine(&mut c, &input, slice);
         let frames = decoded(&s, &sent);
         let got = merged(&s, frames.iter().map(|(_, g, _)| g.all()));
         assert_eq!(got, expect, "{groups} groups, slices of {slice}");
+        let passed: u64 = frames.iter().map(|(_, _, passed)| passed).sum();
+        assert_eq!(passed, 3000);
         // Every group goes to one partition, whichever flush sent it.
         let mut owner = BTreeMap::new();
         for (p, g, _) in &frames {
@@ -500,21 +524,21 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
 fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     let input = rows(5, 10, 10);
     let mut c = Combiner::new(config(16, 2)).unwrap();
-    assert_eq!(add(&mut c, input.all()), Ok(10));
+    assert_eq!(add(&mut c, &input, 0..10), Ok(10));
     c.flush();
-    assert_eq!(add(&mut c, input.all()), Err(CombineError::Flushing));
+    assert_eq!(add(&mut c, &input, 0..10), Err(CombineError::Flushing));
     while c.next_partition().is_some() {
         next_frame(&mut c, None).unwrap();
     }
     // Rows go in straight after the last frame.
-    assert_eq!(add(&mut c, input.all()), Ok(10));
+    assert_eq!(add(&mut c, &input, 0..10), Ok(10));
     // An empty table flushes nothing, and drops its passed rows.
     let mut empty = Combiner::new(config(16, 2)).unwrap();
     empty.pass(3);
     empty.flush();
     assert_eq!(empty.next_partition(), None);
     assert_eq!(next_frame(&mut empty, None), Ok(None));
-    assert_eq!(add(&mut empty, input.all()), Ok(10));
+    assert_eq!(add(&mut empty, &input, 0..10), Ok(10));
     empty.flush();
     let (_, frame) = next_frame(&mut empty, None).unwrap().unwrap();
     assert_eq!(
@@ -640,7 +664,10 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
         ..config(4, 1)
     })
     .unwrap();
-    assert_eq!(add(&mut c, one_group.all()), Ok(one_group.len()));
+    assert_eq!(
+        add(&mut c, &one_group, 0..one_group.len()),
+        Ok(one_group.len())
+    );
     let mut sent = Vec::new();
     c.flush();
     while let Some((p, frame)) = next_frame(&mut c, None).unwrap() {
@@ -670,11 +697,11 @@ fn a_key_longer_than_the_cap_holds_is_refused_and_nothing_of_its_batch_applied()
     .unwrap();
     let short = rows_of([(1, &b"alpha"[..], 3)]);
     let long = rows_of([(2, &b"alpha"[..], 3), (3, &b"eleven char"[..], 4)]);
-    assert_eq!(add(&mut c, long.all()), Err(CombineError::KeyTooLong));
+    assert_eq!(add(&mut c, &long, 0..2), Err(CombineError::KeyTooLong));
     assert!(c.is_empty());
-    assert_eq!(add(&mut c, short.all()), Ok(1));
+    assert_eq!(add(&mut c, &short, 0..1), Ok(1));
     let at_limit = rows_of([(4, &b"ten chars!"[..], 5)]);
-    assert_eq!(add(&mut c, at_limit.all()), Ok(1));
+    assert_eq!(add(&mut c, &at_limit, 0..1), Ok(1));
 }
 
 /// Feed the keys of `input` and their raw values, `v` for each row as `rows_of` takes it, in
@@ -1004,7 +1031,10 @@ fn forwarded_frames_go_out_once_under_backpressure() {
         Err(CombineError::Internal(_))
     ));
     assert_eq!(lent.forward(&rows, 10..20), Err(CombineError::Flushing));
-    assert_eq!(add(&mut lent, input.all()), Err(CombineError::Flushing));
+    assert_eq!(
+        add(&mut lent, &input, 0..input.len()),
+        Err(CombineError::Flushing)
+    );
 }
 
 #[test]
@@ -1017,8 +1047,7 @@ fn mixed_local_and_forward_frames_merge_to_local() {
     let mut sent = Vec::new();
     let mut at = 0;
     while at < 300 {
-        let took = add(&mut local, input.batch(at..300)).unwrap();
-        at += took;
+        at += add(&mut local, &input, at..300).unwrap();
         if at < 300 {
             drain(&mut local, &mut sent);
         }
@@ -1030,7 +1059,7 @@ fn mixed_local_and_forward_frames_merge_to_local() {
     })
     .unwrap();
     assert!(
-        add(&mut forward, input.all()).is_err(),
+        add(&mut forward, &input, 0..input.len()).is_err(),
         "add is for local combining"
     );
     let raw = Raw::of(&input);

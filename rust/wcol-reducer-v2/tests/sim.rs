@@ -2251,7 +2251,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
         },
     ];
     let s = Schema::new(2, 0, 0b10, aggs).unwrap();
-    // 3000 rows over 500 groups with string keys, each a value for the sketch.
+    // 3000 rows over 500 groups with string keys, and a value each to sketch.
     let (mut offsets, mut keys, mut values) = (vec![0u32], Vec::new(), Vec::new());
     let mut key = vec![0; s.max_key_bytes()];
     let mut rng = Rng(9);

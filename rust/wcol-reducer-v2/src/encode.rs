@@ -115,9 +115,7 @@ mod tests {
         }
         let mut updated = vec![0u64; rw];
         let groups = vec![0u32; n];
-        for ((agg, span), &(input, offset)) in agg::spans(aggs).zip(inputs) {
-            agg::update(agg, span, &mut updated, rw, &groups, input, offset).unwrap();
-        }
+        agg::update(aggs, &mut updated, rw, &groups, inputs).unwrap();
         assert_eq!(encoded_table, updated, "{aggs:?}");
     }
 

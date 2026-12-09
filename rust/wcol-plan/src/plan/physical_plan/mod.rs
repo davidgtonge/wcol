@@ -12,8 +12,6 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_engine::ir::Scalar;
-
 pub use crate::program::types::{
     AggExpr, AggKind, ByteSpan, CmpOp, Compare, DecodeGroup, FetchPiece, FetchRequest, Literal,
     LogicalRead, NodeId, Predicate, SortKey, SortTarget,

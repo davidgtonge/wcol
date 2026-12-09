@@ -1,6 +1,6 @@
 # `wcol-engine` source layout
 
-The columnar execution engine. SQL parsing and planning live in `wcol-plan`; this crate runs owned IR, the wire programs the planner emits (node and coordinator fragments, WCS1 byte streams) and host I/O. The public modules are declared in [`lib.rs`](lib.rs).
+The columnar execution engine. SQL parsing and planning live in `wcol-plan`; this crate holds the plan values (`program/types.rs`), the wire programs the planner emits (node and coordinator fragments, WCS1 byte streams) and host I/O. The public modules are declared in [`lib.rs`](lib.rs).
 
 ## How the pieces connect
 
@@ -8,7 +8,7 @@ The columnar execution engine. SQL parsing and planning live in `wcol-plan`; thi
 wcol-plan (outside this crate)
     │  physical plan + fragments
     ▼
-program/          fragment wire formats, ingest groups; to_ir.rs → ir/
+program/          plan values, fragment wire formats, ingest groups
     ▼
 exec/             operator I/O, row and projection streams, Wasm FFI
     ▼
@@ -22,18 +22,17 @@ formats/parquet/  Parquet footer plans and sinks; scanner v2 decodes pages (no q
 spill.rs          the reducer's spill run wire (runs of groups in R2)
 ```
 
-In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which runs one task's v2 operator: a scan task, a reducer, a finaliser or the Parquet concat's page copy. This crate supplies their parts, which `wcol-engine-v2` reaches only through [`for_v2.rs`](for_v2.rs): program wire formats and IR, the scanner's footer and claims, row streams and Parquet sinks, batches, and the spill run wire.
+In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which runs one task's v2 operator: a scan task, a reducer, a finaliser or the Parquet concat's page copy. This crate supplies their parts, which `wcol-engine-v2` reaches only through [`for_v2.rs`](for_v2.rs): program wire formats and plan values, the column catalog, the scanner's footer and claims, row streams and Parquet sinks, batches, and the spill run wire.
 
 ## Where to look
 
 | For | Look in |
 |---|---|
 | Errors and the FFI last-error slot | [`error.rs`](error.rs) |
-| Engine IR (columns, predicates, aggregates, sort keys) | [`ir/mod.rs`](ir/mod.rs) |
+| Plan values (predicates, literals, aggregates, sort keys) and the column catalog | [`program/types.rs`](program/types.rs), [`ir/mod.rs`](ir/mod.rs) |
 | Node and coordinator fragment wire formats | [`program/fragment.rs`](program/fragment.rs), [`program/coordinator.rs`](program/coordinator.rs), [`program/codec.rs`](program/codec.rs) |
 | Byte-stream operator programs, ingest groups | [`program/stream_program.rs`](program/stream_program.rs), [`program/ingest.rs`](program/ingest.rs) |
 | Row ids for late reads | [`program/row_id.rs`](program/row_id.rs) |
-| Fragment → IR | [`program/to_ir.rs`](program/to_ir.rs) |
 | Stream-pool ports and its Wasm exports (crate `wcol-engine-v2`) | [`stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), [`ffi.rs`](../../wcol-engine-v2/src/ffi.rs) |
 | What `wcol-engine-v2` may use of this crate | [`for_v2.rs`](for_v2.rs) |
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |

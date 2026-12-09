@@ -2,10 +2,8 @@
 
 use std::cmp::Ordering;
 
-use crate::ir::Scalar;
-use crate::ops::query::float_key::float_key;
 use crate::ops::sort::cmp_sort_presence;
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{Literal, SortKey, SortTarget};
 use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
 
 /// Range shuffle parameters: composite sort keys and interior split points.
@@ -14,14 +12,14 @@ pub struct RangePartitionPlan {
     pub keys: Vec<SortKey>,
     pub partitions: u32,
     /// One component per sort key. `None` is a NULL boundary.
-    pub splits: Vec<Vec<Option<Scalar>>>,
+    pub splits: Vec<Vec<Option<Literal>>>,
 }
 
 impl RangePartitionPlan {
     pub fn new(
         keys: Vec<SortKey>,
         partitions: u32,
-        splits: Vec<Vec<Option<Scalar>>>,
+        splits: Vec<Vec<Option<Literal>>>,
     ) -> Result<Self, String> {
         if keys.is_empty() {
             return Err("range partition requires sort keys".to_string());
@@ -109,7 +107,7 @@ fn row_composite(
     batch: &OwnedWcolBatch,
     row: usize,
     keys: &[SortKey],
-) -> Result<Vec<Option<Scalar>>, String> {
+) -> Result<Vec<Option<Literal>>, String> {
     let mut buf = Vec::new();
     let view = batch.view_with(&mut buf);
     let mut out = Vec::with_capacity(keys.len());
@@ -139,7 +137,7 @@ fn column_id(col: &WcolColumn<'_>) -> u32 {
     }
 }
 
-fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, String> {
+fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Literal>, String> {
     let present = match col {
         WcolColumn::I64 { nulls, .. }
         | WcolColumn::F64 { nulls, .. }
@@ -150,14 +148,14 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
         return Ok(None);
     }
     Ok(Some(match col {
-        WcolColumn::I64 { values, .. } => Scalar::Int(values[row]),
-        WcolColumn::F64 { values, .. } => Scalar::Number(values[row]),
+        WcolColumn::I64 { values, .. } => Literal::Int(values[row]),
+        WcolColumn::F64 { values, .. } => Literal::float(values[row]),
         WcolColumn::Utf8 {
             offsets,
             lengths,
             bytes,
             ..
-        } => Scalar::Text(
+        } => Literal::Text(
             String::from_utf8_lossy(utf8_span(offsets, *lengths, bytes, row)).into_owned(),
         ),
         WcolColumn::DictId {
@@ -166,10 +164,10 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
             let id = ids[row] as usize;
             match &dictionary.entries {
                 DictEntries::Int(entries) => {
-                    Scalar::Int(*entries.get(id).ok_or("dictionary index out of range")?)
+                    Literal::Int(*entries.get(id).ok_or("dictionary index out of range")?)
                 }
                 DictEntries::Float(entries) => {
-                    Scalar::Number(*entries.get(id).ok_or("dictionary index out of range")?)
+                    Literal::float(*entries.get(id).ok_or("dictionary index out of range")?)
                 }
                 DictEntries::Bytes { offsets, bytes } => {
                     if id + 1 >= offsets.len() {
@@ -177,7 +175,7 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
                     }
                     let start = offsets[id] as usize;
                     let end = offsets[id + 1] as usize;
-                    Scalar::Text(String::from_utf8_lossy(&bytes[start..end]).into_owned())
+                    Literal::Text(String::from_utf8_lossy(&bytes[start..end]).into_owned())
                 }
             }
         }
@@ -186,8 +184,8 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
 
 fn compare_composite(
     keys: &[SortKey],
-    left: &[Option<Scalar>],
-    right: &[Option<Scalar>],
+    left: &[Option<Literal>],
+    right: &[Option<Literal>],
 ) -> Ordering {
     for (index, key) in keys.iter().enumerate() {
         let ordering = cmp_sort_presence(
@@ -196,10 +194,10 @@ fn compare_composite(
             key.nulls_first,
             key.descending,
             || {
-                scalar_cmp(
-                    left[index].as_ref().expect("present"),
-                    right[index].as_ref().expect("present"),
-                )
+                left[index]
+                    .as_ref()
+                    .expect("present")
+                    .cmp_value(right[index].as_ref().expect("present"))
             },
         );
         if ordering != Ordering::Equal {
@@ -246,7 +244,7 @@ mod tests {
     #[test]
     fn descending_nulls_last_does_not_pull_nulls_forward() {
         let plan =
-            RangePartitionPlan::new(vec![key(true, false)], 2, vec![vec![Some(Scalar::Int(5))]])
+            RangePartitionPlan::new(vec![key(true, false)], 2, vec![vec![Some(Literal::Int(5))]])
                 .unwrap();
         let batch = i64_batch(&[Some(10), Some(1), None]);
         let parts = split_owned_batch(&plan, &batch).unwrap();
@@ -265,14 +263,14 @@ mod tests {
         let err = RangePartitionPlan::new(
             vec![key(false, false), key(false, false)],
             2,
-            vec![vec![Some(Scalar::Int(1))]],
+            vec![vec![Some(Literal::Int(1))]],
         )
         .unwrap_err();
         assert!(err.contains("components"));
         let err = RangePartitionPlan::new(
             vec![key(false, false)],
             3,
-            vec![vec![Some(Scalar::Int(5))], vec![Some(Scalar::Int(5))]],
+            vec![vec![Some(Literal::Int(5))], vec![Some(Literal::Int(5))]],
         )
         .unwrap_err();
         assert!(err.contains("strictly increasing"));
@@ -282,12 +280,3 @@ mod tests {
 #[cfg(test)]
 #[path = "range_sort_order.rs"]
 mod range_sort_order;
-
-fn scalar_cmp(left: &Scalar, right: &Scalar) -> Ordering {
-    match (left, right) {
-        (Scalar::Int(a), Scalar::Int(b)) => a.cmp(b),
-        (Scalar::Number(a), Scalar::Number(b)) => float_key(*a).cmp(&float_key(*b)),
-        (Scalar::Text(a), Scalar::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
-        _ => Ordering::Equal,
-    }
-}

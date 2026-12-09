@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Typed predicates, packed selection masks, and batch filter evaluation.
 //!
-//! No engine IR or `WcolBatch` types. Callers adapt their catalog and predicates into
+//! No plan or `WcolBatch` types. Callers adapt their catalog and predicates into
 //! [`PredicateSpec`] / [`ColumnMeta`].
 
 pub mod batch;

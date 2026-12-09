@@ -1,12 +1,9 @@
 //! Lower a hand-parsed [`QueryPlan`] into a storage-free [`WcolLogicalPlan`].
 
 use crate::plan::physical_plan::{
-    AggExpr, AggKind as LogicalAggKind, CmpOp as LogicalCmpOp, Compare, Literal, LogicalOp,
-    Predicate, SortKey, SortTarget, WcolLogicalPlan,
+    AggExpr, Compare, Literal, LogicalOp, Predicate, SortKey, SortTarget, WcolLogicalPlan,
 };
-use crate::plan::sql_parser::{
-    AggKind, Aggregate, Filter, GroupSortTarget, PlanError, QueryPlan, Scalar,
-};
+use crate::plan::sql_parser::{Aggregate, Filter, GroupSortTarget, PlanError, QueryPlan, Scalar};
 
 /// Build a logical plan from `table` (the `FROM` name) and a compiled hand-parser plan.
 pub fn lower_query_plan(table: &str, plan: &QueryPlan<'_>) -> Result<WcolLogicalPlan, PlanError> {
@@ -175,7 +172,7 @@ fn filter_to_predicate(filter: &Filter<'_>) -> Result<Predicate, PlanError> {
     Ok(match filter {
         Filter::Compare { column, op, value } => Predicate::Compare(Compare {
             column: *column,
-            op: cmp_to_logical(*op),
+            op: *op,
             value: scalar_to_literal(*value),
         }),
         Filter::In {
@@ -199,38 +196,17 @@ fn filter_to_predicate(filter: &Filter<'_>) -> Result<Predicate, PlanError> {
     })
 }
 
-fn cmp_to_logical(op: crate::plan::sql_parser::CmpOp) -> LogicalCmpOp {
-    use crate::plan::sql_parser::CmpOp;
-    match op {
-        CmpOp::Eq => LogicalCmpOp::Eq,
-        CmpOp::Ne => LogicalCmpOp::NotEq,
-        CmpOp::Lt => LogicalCmpOp::Lt,
-        CmpOp::Le => LogicalCmpOp::LtEq,
-        CmpOp::Gt => LogicalCmpOp::Gt,
-        CmpOp::Ge => LogicalCmpOp::GtEq,
-    }
-}
-
 fn scalar_to_literal(value: Scalar<'_>) -> Literal {
     match value {
         Scalar::Int(v) => Literal::Int(v),
-        Scalar::Number(v) => Literal::Float(v.to_bits()),
+        Scalar::Number(v) => Literal::float(v),
         Scalar::Text(v) => Literal::Text(v.to_string()),
     }
 }
 
 fn aggregate_to_logical(aggregate: &Aggregate) -> AggExpr {
     AggExpr {
-        kind: match aggregate.kind {
-            AggKind::CountStar => LogicalAggKind::CountStar,
-            AggKind::Count => LogicalAggKind::Count,
-            AggKind::Sum => LogicalAggKind::Sum,
-            AggKind::Avg => LogicalAggKind::Avg,
-            AggKind::Min => LogicalAggKind::Min,
-            AggKind::Max => LogicalAggKind::Max,
-            AggKind::ApproxDistinct => LogicalAggKind::ApproxDistinct,
-            AggKind::CountDistinct => LogicalAggKind::CountDistinct,
-        },
+        kind: aggregate.kind,
         column: aggregate.column,
         offset: aggregate.offset,
     }
@@ -272,9 +248,9 @@ mod tests {
             "{text}"
         );
 
-        // Physical aggregates lower to the engine IR with the same offsets.
-        let ir = crate::plan::to_ir::aggregates(aggregates).unwrap();
-        let offsets: Vec<i8> = ir.iter().map(|agg| agg.offset).collect();
+        // The tasks take the physical aggregates with the same offsets.
+        crate::program::types::check_aggregates(aggregates).unwrap();
+        let offsets: Vec<i8> = aggregates.iter().map(|agg| agg.offset).collect();
         assert_eq!(offsets, vec![0, 1, 2]);
     }
 

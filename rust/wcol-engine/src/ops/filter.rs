@@ -2,8 +2,9 @@
 //! compaction).
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-use crate::ir::{CatalogColumn, Predicate};
+use crate::ir::CatalogColumn;
 use crate::ops::query::batch::BatchFilter;
+use crate::program::types::Predicate;
 
 pub struct FilterOp {
     filter: BatchFilter,
@@ -67,7 +68,8 @@ impl Operator for FilterOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{CmpOp, ColumnKind, Predicate, Scalar};
+    use crate::ir::ColumnKind;
+    use crate::program::types::{CmpOp, Compare, Literal};
     use crate::stream::{OwnedWcolBatch, WcolColumn};
 
     fn filtered(filter: &mut FilterOp, batch: OwnedWcolBatch) -> OwnedWcolBatch {
@@ -90,11 +92,11 @@ mod tests {
     #[test]
     fn filter_attaches_mask_without_shrinking_columns() {
         let mut filter = FilterOp::from_predicates(
-            &[Predicate::Compare {
+            &[Predicate::Compare(Compare {
                 column: 0,
                 op: CmpOp::Gt,
-                value: Scalar::Int(5),
-            }],
+                value: Literal::Int(5),
+            })],
             &catalog(),
         )
         .unwrap();
@@ -112,11 +114,11 @@ mod tests {
     #[test]
     fn bigint_literals_above_2_pow_53_stay_distinct() {
         let mut filter = FilterOp::from_predicates(
-            &[Predicate::Compare {
+            &[Predicate::Compare(Compare {
                 column: 0,
                 op: CmpOp::Eq,
-                value: Scalar::Int(9_007_199_254_740_993),
-            }],
+                value: Literal::Int(9_007_199_254_740_993),
+            })],
             &catalog(),
         )
         .unwrap();

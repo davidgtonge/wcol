@@ -8,7 +8,6 @@ pub mod page_copy;
 pub mod row_id;
 pub mod scan_v2;
 pub mod stream_program;
-pub mod to_ir;
 pub mod types;
 
 pub use coordinator::{decode_coordinator_steps, CoordinatorStep, ExportColumn};

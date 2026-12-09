@@ -38,7 +38,7 @@ pub enum Filter<'a> {
     },
 }
 
-pub use crate::ir::AggKind;
+pub use crate::program::types::AggKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aggregate {
@@ -614,9 +614,9 @@ fn collect_filters_impl<'a>(
 fn mirror(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
+        CmpOp::LtEq => CmpOp::GtEq,
         CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
+        CmpOp::GtEq => CmpOp::LtEq,
         other => other,
     }
 }
@@ -715,7 +715,7 @@ mod tests {
             plan.filters[0],
             Filter::Compare {
                 column: 0,
-                op: CmpOp::Ge,
+                op: CmpOp::GtEq,
                 value: Scalar::Int(15_887)
             }
         );

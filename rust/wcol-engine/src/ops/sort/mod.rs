@@ -6,8 +6,8 @@
 //! as their resolved values, so ids from different scopes are not mixed.
 
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-use crate::ir::SortKey;
 use crate::ops::query::float_key::float_key;
+use crate::program::types::{SortKey, SortTarget};
 use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A full sort that exceeds this fails with [`SORT_TOO_LARGE`]. Spilling is out of scope.
@@ -15,8 +15,27 @@ pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub const SORT_TOO_LARGE: &str = "SORT_TOO_LARGE";
 
-/// Row sort key. Same value as [`SortKey`].
-pub type RowSortKey = SortKey;
+/// A sort key on a row column: a plan [`SortKey`] whose target is a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSortKey {
+    pub column: u32,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+impl RowSortKey {
+    /// `key` on rows. An aggregate ordinal is not a row column.
+    pub fn of(key: &SortKey) -> Result<Self, String> {
+        let SortTarget::Column(column) = key.target else {
+            return Err("row sort key is not a column".to_string());
+        };
+        Ok(Self {
+            column,
+            descending: key.descending,
+            nulls_first: key.nulls_first,
+        })
+    }
+}
 
 pub struct SortOp {
     keys: Vec<RowSortKey>,
@@ -112,7 +131,7 @@ struct PlainCol {
 /// Order every row of `batches` by `keys`.
 pub fn sort_row_batches(
     batches: &[OwnedWcolBatch],
-    keys: &[SortKey],
+    keys: &[RowSortKey],
 ) -> Result<OwnedWcolBatch, String> {
     sort_rows(batches, keys)
 }

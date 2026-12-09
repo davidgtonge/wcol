@@ -9,8 +9,8 @@
 //! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
 //! tail may only project, as the engine's shard export.
 
-use wcol_engine::for_v2::ir::SortKey;
-use wcol_engine::for_v2::program::{to_ir, CoordinatorStep};
+use wcol_engine::for_v2::program::CoordinatorStep;
+use wcol_engine::for_v2::query::RowSortKey;
 use wcol_engine::for_v2::rows::{export_sink_columns, sort_rows, ProjectOp};
 use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
@@ -26,7 +26,7 @@ enum Step {
     Project(ProjectOp),
     /// The rows pushed so far, held until the end.
     Sort {
-        keys: Vec<SortKey>,
+        keys: Vec<RowSortKey>,
         held: Vec<OwnedWcolBatch>,
     },
     /// The rows still to skip, and at most how many more to send.
@@ -56,7 +56,7 @@ impl Tail {
                 CoordinatorStep::Sort(keys) => tail.steps.push(Step::Sort {
                     keys: keys
                         .iter()
-                        .map(to_ir::sort_key)
+                        .map(RowSortKey::of)
                         .collect::<Result<_, _>>()
                         .map_err(failed)?,
                     held: Vec::new(),

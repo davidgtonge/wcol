@@ -61,7 +61,7 @@ fn ranges(partitions: u32, splits: usize) -> FragmentStep {
     FragmentStep::RangePartition {
         keys: vec![key(0)],
         partitions,
-        splits: (0..splits).map(|i| vec![Scalar::Int(i as i64)]).collect(),
+        splits: (0..splits).map(|i| vec![Literal::Int(i as i64)]).collect(),
     }
 }
 
@@ -233,7 +233,7 @@ fn top_k_and_ranges_carry_over() {
         ranged.send,
         RowSend::Ranges {
             keys: vec![key(0)],
-            splits: vec![vec![Scalar::Int(0)], vec![Scalar::Int(1)]],
+            splits: vec![vec![Literal::Int(0)], vec![Literal::Int(1)]],
         }
     );
 }

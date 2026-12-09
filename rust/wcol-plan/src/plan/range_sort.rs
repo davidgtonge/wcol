@@ -1,14 +1,13 @@
 //! Distributed global sort planning: sampled boundaries and in-memory capacity limits.
 
-use crate::program::types::SortKey;
-use wcol_engine::ir::Scalar;
+use crate::program::types::{Literal, SortKey};
 use wcol_engine::ops::sort::DEFAULT_SORT_BYTE_BUDGET;
 
 #[derive(Clone, Debug)]
 pub struct SampledSortBoundaries {
     pub keys: Vec<SortKey>,
     /// `partitions - 1` interior split keys in sort order.
-    pub splits: Vec<Vec<Scalar>>,
+    pub splits: Vec<Vec<Literal>>,
 }
 
 /// Refuse plans whose estimated sort working set exceeds aggregate partition memory.

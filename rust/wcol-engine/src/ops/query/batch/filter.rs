@@ -1,9 +1,10 @@
-//! Column-at-a-time filter kernels: adapter from engine IR to [`wcol_predicate`].
+//! Column-at-a-time filter kernels: adapter from plan predicates to [`wcol_predicate`].
 
 use std::sync::Arc;
 
 use super::{ColRef, Cols};
-use crate::ir::{CatalogColumn, CmpOp, Predicate, Scalar};
+use crate::ir::CatalogColumn;
+use crate::program::types::{CmpOp, Compare, Literal, Predicate};
 use wcol_predicate::batch::{ColView, DictScratch, Filter};
 use wcol_predicate::spec::{
     CmpOp as SpecOp, ColumnKind as SpecKind, ColumnMeta, PredicateSpec, ScalarSpec,
@@ -11,11 +12,17 @@ use wcol_predicate::spec::{
 
 pub(crate) use wcol_predicate::batch::Filter as PredColumnFilter;
 
-/// Compile plan filters. `None` means a filter shape this engine does not run.
-pub(crate) fn compile(predicates: &[Predicate], catalog: &[CatalogColumn]) -> Option<Vec<Filter>> {
-    let specs: Vec<PredicateSpec> = predicates.iter().map(to_spec).collect();
+/// Compile plan filters. `Ok(None)` means a filter shape this engine does not run.
+pub(crate) fn compile(
+    predicates: &[Predicate],
+    catalog: &[CatalogColumn],
+) -> Result<Option<Vec<Filter>>, String> {
+    let specs = predicates
+        .iter()
+        .map(to_spec)
+        .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<ColumnMeta> = catalog.iter().map(to_meta).collect();
-    wcol_predicate::compile(&specs, &columns)
+    Ok(wcol_predicate::compile(&specs, &columns))
 }
 
 /// The dictionary a filter's scratch table was computed from. The scratch knows a dictionary
@@ -69,9 +76,9 @@ pub(crate) fn evaluate_conjunction(
     wcol_predicate::evaluate_conjunction(filters, scratch, &views, mask)
 }
 
-pub fn to_spec(predicate: &Predicate) -> PredicateSpec {
-    match predicate {
-        Predicate::Compare { column, op, value } => PredicateSpec::Compare {
+pub fn to_spec(predicate: &Predicate) -> Result<PredicateSpec, String> {
+    Ok(match predicate {
+        Predicate::Compare(Compare { column, op, value }) => PredicateSpec::Compare {
             column: *column,
             op: to_op(*op),
             value: to_scalar(value),
@@ -94,7 +101,10 @@ pub fn to_spec(predicate: &Predicate) -> PredicateSpec {
             pattern: pattern.clone(),
             negated: *negated,
         },
-    }
+        Predicate::IsNull { .. } | Predicate::IsNotNull { .. } => {
+            return Err("null predicates are not supported by the batch filter".to_string());
+        }
+    })
 }
 
 pub fn to_meta(column: &CatalogColumn) -> ColumnMeta {
@@ -110,19 +120,19 @@ pub fn to_meta(column: &CatalogColumn) -> ColumnMeta {
 fn to_op(op: CmpOp) -> SpecOp {
     match op {
         CmpOp::Eq => SpecOp::Eq,
-        CmpOp::Ne => SpecOp::Ne,
+        CmpOp::NotEq => SpecOp::Ne,
         CmpOp::Lt => SpecOp::Lt,
-        CmpOp::Le => SpecOp::Le,
+        CmpOp::LtEq => SpecOp::Le,
         CmpOp::Gt => SpecOp::Gt,
-        CmpOp::Ge => SpecOp::Ge,
+        CmpOp::GtEq => SpecOp::Ge,
     }
 }
 
-fn to_scalar(value: &Scalar) -> ScalarSpec {
+fn to_scalar(value: &Literal) -> ScalarSpec {
     match value {
-        Scalar::Int(v) => ScalarSpec::Int(*v),
-        Scalar::Number(v) => ScalarSpec::Number(*v),
-        Scalar::Text(t) => ScalarSpec::Text(t.clone()),
+        Literal::Int(v) => ScalarSpec::Int(*v),
+        Literal::Float(bits) => ScalarSpec::Number(f64::from_bits(*bits)),
+        Literal::Text(t) => ScalarSpec::Text(t.clone()),
     }
 }
 

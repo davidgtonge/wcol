@@ -10,7 +10,7 @@ pub(super) fn is_exchange(kind: &OpKind) -> bool {
 }
 
 /// `(sort keys, partitions, split points)` of a range exchange.
-pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Scalar>>);
+pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Literal>>);
 
 pub(super) fn range_exchange_for(
     shape: &Shape,

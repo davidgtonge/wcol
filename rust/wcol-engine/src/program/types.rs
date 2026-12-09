@@ -1,6 +1,7 @@
-//! Execution-facing plan values. The planner fills these in; the engine runs them.
-//!
-//! These are the wire types. They are not SQL, and they are not the batch-kernel IR.
+//! Plan values: the planner fills these in, programs carry them on the wire, and the tasks'
+//! kernels run them. They are not SQL.
+
+use crate::ops::query::float_key::float_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
@@ -28,13 +29,32 @@ impl CmpOp {
     }
 }
 
-/// Owned literal. Floats are IEEE-754 bits so the plan stays ordered and comparable.
+/// A value: a predicate's literal, or a range split's bound. Floats are IEEE-754 bits so the
+/// plan stays comparable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Literal {
     Int(i64),
     Float(u64),
-    Bool(bool),
     Text(String),
+}
+
+impl Literal {
+    pub fn float(value: f64) -> Self {
+        Self::Float(value.to_bits())
+    }
+
+    /// Values of one kind in sort order: floats in [`float_key`] order, text by bytes. Values
+    /// of different kinds compare equal.
+    pub fn cmp_value(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => {
+                float_key(f64::from_bits(*a)).cmp(&float_key(f64::from_bits(*b)))
+            }
+            (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +85,18 @@ pub enum Predicate {
     },
 }
 
+impl Predicate {
+    pub fn column(&self) -> u32 {
+        match self {
+            Self::Compare(Compare { column, .. })
+            | Self::IsNull { column }
+            | Self::IsNotNull { column }
+            | Self::Like { column, .. }
+            | Self::In { column, .. } => *column,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
     CountStar,
@@ -77,12 +109,25 @@ pub enum AggKind {
     ApproxDistinct,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggExpr {
     pub kind: AggKind,
+    /// `None` only for `COUNT(*)`, which alone has none (see [`check_aggregates`]).
     pub column: Option<u32>,
     /// Constant added to the column before aggregating, as in `SUM(col + 3)`. Zero otherwise.
     pub offset: i8,
+}
+
+/// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
+pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
+    match aggregates
+        .iter()
+        .find(|agg| (agg.kind == AggKind::CountStar) != agg.column.is_none())
+    {
+        Some(agg) if agg.column.is_none() => Err(format!("{:?} needs a column", agg.kind)),
+        Some(agg) => Err(format!("{:?} takes no column", agg.kind)),
+        None => Ok(()),
+    }
 }
 
 /// What a sort key refers to. An aggregate ordinal is an output of the child

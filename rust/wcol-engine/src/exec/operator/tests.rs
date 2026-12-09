@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use super::*;
 use crate::exec::runtime::wcol_stream::drive_operator;
-use crate::ir::{CatalogColumn, CmpOp, ColumnKind, Predicate, Scalar, SortKey};
+use crate::ir::{CatalogColumn, ColumnKind};
+use crate::ops::sort::RowSortKey;
 use crate::ops::{FilterOp, LimitOp, ProjectOp, SortOp, TopKOp};
+use crate::program::types::{CmpOp, Compare, Literal, Predicate};
 use crate::stream::{DictEntries, DictionaryValues};
 
 fn dictionary() -> DictionaryValues {
@@ -122,16 +124,16 @@ fn filter() -> Box<dyn Operator> {
         max_def: 0,
         max_rep: 0,
     }];
-    let predicate = Predicate::Compare {
+    let predicate = Predicate::Compare(Compare {
         column: 0,
         op: CmpOp::Gt,
-        value: Scalar::Int(2),
-    };
+        value: Literal::Int(2),
+    });
     Box::new(FilterOp::from_predicates(&[predicate], &catalog).unwrap())
 }
 
-fn by_first(descending: bool) -> Vec<SortKey> {
-    vec![SortKey {
+fn by_first(descending: bool) -> Vec<RowSortKey> {
+    vec![RowSortKey {
         column: 0,
         descending,
         nulls_first: false,

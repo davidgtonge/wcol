@@ -2,8 +2,7 @@
 
 use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::range_sort::SampledSortBoundaries;
-use crate::program::types::{SortKey, SortTarget};
-use wcol_engine::ir::Scalar;
+use crate::program::types::{Literal, SortKey, SortTarget};
 
 /// Reservoir sample size per scan fragment.
 pub const DEFAULT_SAMPLE_SIZE: usize = 8192;
@@ -14,7 +13,7 @@ pub fn boundaries_for_range_exchange(
     keys: &[SortKey],
     partitions: u32,
     metadata: &ParquetMetadataCatalog,
-    node_samples: Option<Vec<Vec<Vec<Scalar>>>>,
+    node_samples: Option<Vec<Vec<Vec<Literal>>>>,
 ) -> Result<SampledSortBoundaries, String> {
     let mut batches = vec![footer_composite_samples(
         keys,
@@ -40,12 +39,12 @@ pub fn boundaries_from_catalog(
 pub fn boundaries_from_samples(
     keys: Vec<SortKey>,
     partitions: u32,
-    node_samples: Vec<Vec<Vec<Scalar>>>,
+    node_samples: Vec<Vec<Vec<Literal>>>,
 ) -> Result<SampledSortBoundaries, String> {
     if partitions < 2 {
         return Err("range sort requires at least two partitions".into());
     }
-    let mut merged: Vec<Vec<Scalar>> = node_samples.into_iter().flatten().collect();
+    let mut merged: Vec<Vec<Literal>> = node_samples.into_iter().flatten().collect();
     if merged.is_empty() {
         return Err("sort-key sample is empty".into());
     }
@@ -65,7 +64,7 @@ fn footer_composite_samples(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
-) -> Result<Vec<Vec<Scalar>>, String> {
+) -> Result<Vec<Vec<Literal>>, String> {
     if sample_size == 0 {
         return Err("sort-key sample size must be > 0".into());
     }
@@ -85,7 +84,7 @@ fn scalar_at_quantile(
     key: &SortKey,
     t: f64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Scalar, String> {
+) -> Result<Literal, String> {
     let SortTarget::Column(column) = key.target else {
         return Err("range sort keys must be scan columns".into());
     };
@@ -99,7 +98,7 @@ fn scalar_at_quantile(
         if max >= min {
             let span = max - min;
             let value = min.saturating_add((span as f64 * t).floor() as i64);
-            return Ok(Scalar::Int(value));
+            return Ok(Literal::Int(value));
         }
     }
 
@@ -111,7 +110,7 @@ fn scalar_at_quantile(
             let min_f = decode_float(physical, min_b)?;
             let max_f = decode_float(physical, max_b)?;
             if max_f >= min_f {
-                return Ok(Scalar::Number(min_f + (max_f - min_f) * t));
+                return Ok(Literal::float(min_f + (max_f - min_f) * t));
             }
         }
     }
@@ -121,9 +120,9 @@ fn scalar_at_quantile(
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
         ) {
-            return Ok(Scalar::Text(interpolate_bytes(min_b, max_b, t)));
+            return Ok(Literal::Text(interpolate_bytes(min_b, max_b, t)));
         }
-        return Ok(Scalar::Text(text_quantile_from_ndv(column, t, metadata)));
+        return Ok(Literal::Text(text_quantile_from_ndv(column, t, metadata)));
     }
 
     Err(format!(
@@ -170,7 +169,7 @@ fn text_quantile_from_ndv(column: usize, t: f64, metadata: &ParquetMetadataCatal
     format!("wcol/q/{rank:016x}")
 }
 
-fn compare_composite(keys: &[SortKey], left: &[Scalar], right: &[Scalar]) -> std::cmp::Ordering {
+fn compare_composite(keys: &[SortKey], left: &[Literal], right: &[Literal]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     for (index, key) in keys.iter().enumerate() {
         let ordering = scalar_key_cmp(key, left.get(index), right.get(index));
@@ -187,8 +186,8 @@ fn compare_composite(keys: &[SortKey], left: &[Scalar], right: &[Scalar]) -> std
 
 fn scalar_key_cmp(
     key: &SortKey,
-    left: Option<&Scalar>,
-    right: Option<&Scalar>,
+    left: Option<&Literal>,
+    right: Option<&Literal>,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
@@ -207,18 +206,7 @@ fn scalar_key_cmp(
                 Ordering::Less
             }
         }
-        (Some(left), Some(right)) => scalar_cmp(left, right),
-    }
-}
-
-fn scalar_cmp(left: &Scalar, right: &Scalar) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    use std::cmp::PartialOrd;
-    match (left, right) {
-        (Scalar::Int(a), Scalar::Int(b)) => a.cmp(b),
-        (Scalar::Number(a), Scalar::Number(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (Scalar::Text(a), Scalar::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
-        _ => Ordering::Equal,
+        (Some(left), Some(right)) => left.cmp_value(right),
     }
 }
 
@@ -248,13 +236,13 @@ mod tests {
             nulls_first: false,
         }];
         let samples = vec![vec![
-            vec![Scalar::Int(10)],
-            vec![Scalar::Int(30)],
-            vec![Scalar::Int(20)],
+            vec![Literal::Int(10)],
+            vec![Literal::Int(30)],
+            vec![Literal::Int(20)],
         ]];
         let boundaries = boundaries_from_samples(keys, 2, samples).unwrap();
         assert_eq!(boundaries.splits.len(), 1);
-        assert_eq!(boundaries.splits[0][0], Scalar::Int(20));
+        assert_eq!(boundaries.splits[0][0], Literal::Int(20));
     }
 
     #[test]
@@ -266,8 +254,8 @@ mod tests {
         }];
         let boundaries = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
         assert_eq!(boundaries.splits.len(), 2);
-        assert_eq!(boundaries.splits[0][0], Scalar::Int(33));
-        assert_eq!(boundaries.splits[1][0], Scalar::Int(66));
+        assert_eq!(boundaries.splits[0][0], Literal::Int(33));
+        assert_eq!(boundaries.splits[1][0], Literal::Int(66));
     }
 
     #[test]
@@ -290,7 +278,7 @@ mod tests {
         let samples = footer_composite_samples(&keys, &metadata, 3).unwrap();
         assert_eq!(samples.len(), 3);
         assert!(match (&samples[0][0], &samples[2][0]) {
-            (Scalar::Text(a), Scalar::Text(b)) => a.as_bytes() < b.as_bytes(),
+            (Literal::Text(a), Literal::Text(b)) => a.as_bytes() < b.as_bytes(),
             _ => false,
         });
         let boundaries = boundaries_from_samples(keys, 2, vec![samples]).unwrap();

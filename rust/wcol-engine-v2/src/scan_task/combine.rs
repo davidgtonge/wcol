@@ -37,7 +37,7 @@ use wcol_reducer_v2::schema::{put_key, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
 use wcol_engine::for_v2::ir::CatalogColumn;
-use wcol_engine::for_v2::program::to_ir;
+use wcol_engine::for_v2::program::check_aggregates;
 use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, text_hash};
 use wcol_engine::for_v2::stream::{
     utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
@@ -599,12 +599,13 @@ pub fn config(
 impl Inputs {
     /// The key parts are the schema's: the GROUP BY, then a COUNT(DISTINCT)'s column.
     fn of(combine: &Combine, catalog: &[CatalogColumn]) -> Result<Self, Unsupported> {
-        let ir = to_ir::aggregates(&combine.aggregates).map_err(Unsupported::Invalid)?;
-        let distinct = distinct_column(&ir).map_err(Unsupported::Invalid)?;
+        check_aggregates(&combine.aggregates).map_err(Unsupported::Invalid)?;
+        let distinct = distinct_column(&combine.aggregates).map_err(Unsupported::Invalid)?;
         Ok(Self {
             keys: combine.group_by.iter().copied().chain(distinct).collect(),
-            hashed: hashes_text_distinct(&combine.group_by, &ir, distinct, catalog),
-            aggs: ir
+            hashed: hashes_text_distinct(&combine.group_by, &combine.aggregates, distinct, catalog),
+            aggs: combine
+                .aggregates
                 .iter()
                 .map(|agg| AggInput {
                     column: agg.column,

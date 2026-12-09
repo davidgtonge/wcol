@@ -1,6 +1,6 @@
 //! Query checks and kernels the v2 tasks share: predicate and aggregate validation, the
 //! aggregate kind tags, `WHERE` masks, DuckDB's float order and HLL sketches. SQL is planned
-//! outside this crate and arrives here as [`crate::ir`] values.
+//! outside this crate and arrives here as [`crate::program::types`] values.
 
 pub mod batch;
 pub mod float_key;
@@ -8,7 +8,8 @@ pub mod hll;
 pub mod physical_type;
 
 pub use crate::ir::CatalogColumn;
-use crate::ir::{AggExpr, AggKind, ColumnKind, Predicate};
+use crate::ir::ColumnKind;
+use crate::program::types::{AggExpr, AggKind, Predicate};
 pub use crate::stream::SelectionMask;
 
 /// `LIKE` compares strings; on a numeric column it is an error when the filter is built.

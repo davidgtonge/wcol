@@ -9,7 +9,7 @@ mod mask;
 use std::sync::Arc;
 
 use super::{reject_unsupported_predicates, CatalogColumn};
-use crate::ir::Predicate;
+use crate::program::types::Predicate;
 use crate::stream::{SelectionMask, WcolBatch, WcolColumn};
 use filter::PredColumnFilter as ColumnFilter;
 
@@ -187,7 +187,7 @@ impl BatchFilter {
         catalog: &[CatalogColumn],
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
-        Ok(filter::compile(predicates, catalog).map(|filters| {
+        Ok(filter::compile(predicates, catalog)?.map(|filters| {
             let scratch = wcol_predicate::scratch_for(&filters);
             Self {
                 held: vec![filter::Held::default(); filters.len()],

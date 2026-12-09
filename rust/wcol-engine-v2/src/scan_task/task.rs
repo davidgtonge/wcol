@@ -4,10 +4,10 @@
 
 use std::fmt;
 
-use wcol_engine::for_v2::ir::{CatalogColumn, Predicate as IrPredicate};
+use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::predicate::to_spec;
-use wcol_engine::for_v2::program::{to_ir, SortTarget};
-use wcol_engine::for_v2::query::{BatchFilter, SelectionMask};
+use wcol_engine::for_v2::program::{Predicate, SortTarget};
+use wcol_engine::for_v2::query::{BatchFilter, RowSortKey, SelectionMask};
 use wcol_engine::for_v2::rows::{ProjectOp, ResidentExec, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
@@ -567,7 +567,7 @@ impl Combines {
 
 struct FusionSplit {
     fused: wcol_scanner_v2::Fusion,
-    remaining: Vec<IrPredicate>,
+    remaining: Vec<Predicate>,
 }
 
 /// The scanner accepts the predicates it can evaluate; the rest stay on [`BatchFilter`].
@@ -577,13 +577,12 @@ struct FusionSplit {
 /// after decode and never appear in the Parquet footer. Those stay on [`BatchFilter`], which
 /// runs once the lent batch includes them.
 fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, String> {
-    let ir = to_ir::predicates(&program.filter)?;
     let needed = needed_catalog_ids(&program.output);
-    let mut specs = Vec::with_capacity(ir.len());
-    let mut spec_from_ir = Vec::with_capacity(ir.len());
+    let mut specs = Vec::with_capacity(program.filter.len());
+    let mut spec_from_filter = Vec::with_capacity(program.filter.len());
     let mut remaining = Vec::new();
-    for (i, predicate) in ir.iter().enumerate() {
-        let mut spec = to_spec(predicate);
+    for (i, predicate) in program.filter.iter().enumerate() {
+        let mut spec = to_spec(predicate)?;
         let catalog_id = spec.column();
         if program.catalog.get(catalog_id as usize).is_none() {
             return Err(format!("filter column {catalog_id} is not in the catalog"));
@@ -594,7 +593,7 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
         };
         spec.set_column(planned_idx as u32);
         specs.push(spec);
-        spec_from_ir.push(i);
+        spec_from_filter.push(i);
     }
     let meta: Vec<wcol_scanner_v2::ColumnMeta> = planned
         .iter()
@@ -613,7 +612,7 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
     let mut fused_slots = vec![false; planned.len()];
     let mut residual_slots = vec![false; planned.len()];
     for &i in &plan.residual {
-        remaining.push(ir[spec_from_ir[i]].clone());
+        remaining.push(program.filter[spec_from_filter[i]].clone());
         residual_slots[specs[i].column() as usize] = true;
     }
     for spec in &plan.accepted {
@@ -684,7 +683,7 @@ impl RowOutput {
                 let keys = top
                     .keys
                     .iter()
-                    .map(to_ir::sort_key)
+                    .map(RowSortKey::of)
                     .collect::<Result<Vec<_>, _>>()?;
                 let n =
                     usize::try_from(top.n).map_err(|_| format!("top-k {} does not fit", top.n))?;

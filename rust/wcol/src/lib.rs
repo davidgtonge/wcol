@@ -36,6 +36,5 @@ pub use formats::parquet::open_plan;
 pub use formats::parquet::{Leaf, ParquetEncode, ParquetEncodeConfig, Plan};
 pub use ir::CatalogColumn;
 pub use ops::query::SelectionMask;
-pub use plan::columns_for_sql;
 pub use stream::OwnedWcolBatch;
 pub use wcol_engine::spill;

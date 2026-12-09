@@ -36,7 +36,7 @@ pub enum OpKind {
     RangeExchange {
         keys: Vec<SortKey>,
         partitions: u32,
-        splits: Vec<Vec<Scalar>>,
+        splits: Vec<Vec<Literal>>,
     },
     Sort {
         keys: Vec<SortKey>,

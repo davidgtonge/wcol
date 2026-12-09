@@ -8,7 +8,6 @@
 
 use crate::error::{WcolError, WcolResult};
 use crate::ir::CatalogColumn;
-use crate::ir::Scalar;
 use crate::program::codec::{
     decode_agg, encode_agg, push_u32, push_u64, push_var, read_list, read_var, read_var_u32,
     LogicalWireError,
@@ -17,7 +16,7 @@ use crate::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::program::scan_v2::{Scan, ScanV2};
 use crate::program::stream_program::{encode_catalog, PlanCursor};
 use crate::program::types::{
-    AggExpr, ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, Predicate, SortKey,
+    AggExpr, ClaimUnit, DecodeGroup, FetchRequest, Literal, LogicalRead, NodeId, Predicate, SortKey,
 };
 
 /// What one worker slot runs: reads, fetches, and operator steps in plan order.
@@ -103,7 +102,7 @@ pub enum FragmentStep {
         keys: Vec<SortKey>,
         partitions: u32,
         /// `partitions - 1` interior split keys in global sort order.
-        splits: Vec<Vec<Scalar>>,
+        splits: Vec<Vec<Literal>>,
     },
 }
 

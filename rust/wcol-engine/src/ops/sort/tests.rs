@@ -1,6 +1,6 @@
+use super::RowSortKey;
 use super::*;
 use crate::exec::operator::{Operator, OperatorIo, WcolStreamItem};
-use crate::ir::SortKey;
 use crate::ops::query::float_key::float_key;
 use crate::ops::topk::TopKOp;
 use std::sync::Arc;
@@ -213,7 +213,7 @@ fn float_nan_and_signed_zero_follow_float_key() {
     batch.set_row_count(4).unwrap();
     let sorted = sort_row_batches(
         &[batch],
-        &[SortKey {
+        &[RowSortKey {
             column: 1,
             descending: false,
             nulls_first: false,
@@ -294,7 +294,7 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
         utf8_batch(&[2, 3, 4], &[Some(&past), None, Some(&negative)]),
         i64_batch(&[5], &[Some(10)]),
     ];
-    let key = SortKey {
+    let key = RowSortKey {
         column: 1,
         descending: false,
         nulls_first: false,

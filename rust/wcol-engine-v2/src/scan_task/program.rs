@@ -5,16 +5,16 @@
 use std::fmt;
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::ir::{CatalogColumn, Scalar};
+use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::codec::{
-    decode_agg, decode_predicate, decode_scalar_list, decode_sort_key, encode_agg,
-    encode_predicate, encode_scalar_list, encode_sort_key, push_u32, push_u64, push_var,
+    decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
+    encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_signed,
     read_var_u32, LogicalWireError,
 };
 use wcol_engine::for_v2::program::{
     decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, AggKind,
-    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, KMeansConfig,
+    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, KMeansConfig, Literal,
     NodeFragment, PartitionInput, PlanCursor, Predicate, SortKey, OP_SCAN_V2,
 };
 use wcol_engine::for_v2::scan::{
@@ -156,7 +156,7 @@ pub enum RowSend {
     /// it sorts before, else to the last. `splits` holds one fewer than the ranges.
     Ranges {
         keys: Vec<SortKey>,
-        splits: Vec<Vec<Scalar>>,
+        splits: Vec<Vec<Literal>>,
     },
     /// Parquet written here, on port 0. Non-empty `partition_columns` writes a file per value.
     Parquet {
@@ -306,7 +306,7 @@ struct Steps<'f> {
     parquet: Option<(u32, &'f Vec<u32>)>,
     /// The partitions of the aggregate's partials.
     partitions: Option<u32>,
-    ranges: Option<(&'f Vec<SortKey>, &'f Vec<Vec<Scalar>>)>,
+    ranges: Option<(&'f Vec<SortKey>, &'f Vec<Vec<Literal>>)>,
 }
 
 impl<'f> Steps<'f> {
@@ -533,7 +533,7 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_sort_keys(out, keys);
                     push_u32(out, splits.len() as u32);
                     for split in splits {
-                        encode_scalar_list(split, out);
+                        encode_literal_list(split, out);
                     }
                 }
                 RowSend::Parquet {
@@ -584,7 +584,7 @@ fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
                 0 => RowSend::Coordinator,
                 1 => RowSend::Ranges {
                     keys: read_list(cur, decode_sort_key)?,
-                    splits: read_list(cur, decode_scalar_list)?,
+                    splits: read_list(cur, decode_literal_list)?,
                 },
                 2 => RowSend::Parquet {
                     row_group_rows: read_u32(cur)?,

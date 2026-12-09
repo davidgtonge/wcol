@@ -366,11 +366,11 @@ impl<'a> Parser<'a> {
         // Comparisons
         let op = match self.cur.kind {
             TokKind::Eq => CmpOp::Eq,
-            TokKind::Ne => CmpOp::Ne,
+            TokKind::Ne => CmpOp::NotEq,
             TokKind::Lt => CmpOp::Lt,
-            TokKind::Le => CmpOp::Le,
+            TokKind::Le => CmpOp::LtEq,
             TokKind::Gt => CmpOp::Gt,
-            TokKind::Ge => CmpOp::Ge,
+            TokKind::Ge => CmpOp::GtEq,
             _ => {
                 return Err(ParseError {
                     msg: "expected comparison operator",

@@ -1,5 +1,6 @@
 use super::*;
-use crate::ir::{CmpOp, ColumnKind, Predicate, Scalar};
+use crate::ir::ColumnKind;
+use crate::program::types::{CmpOp, Compare, Literal, Predicate};
 use crate::stream::OwnedWcolBatch;
 
 fn selected_rows(mask: &SelectionMask) -> Vec<usize> {
@@ -44,11 +45,11 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
                 pattern: "%.google.%".into(),
                 negated: true,
             },
-            Predicate::Compare {
+            Predicate::Compare(Compare {
                 column: 2,
-                op: CmpOp::Ne,
-                value: Scalar::Text(String::new()),
-            },
+                op: CmpOp::NotEq,
+                value: Literal::Text(String::new()),
+            }),
         ],
         &catalog,
     )
@@ -87,11 +88,11 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
 fn and_words_keeps_already_cleared_bits() {
     let catalog = vec![text_col("Title")];
     let mut filter = BatchFilter::from_predicates(
-        &[Predicate::Compare {
+        &[Predicate::Compare(Compare {
             column: 0,
             op: CmpOp::Eq,
-            value: Scalar::Text("Google".into()),
-        }],
+            value: Literal::Text("Google".into()),
+        })],
         &catalog,
     )
     .unwrap()
@@ -123,11 +124,11 @@ fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
         max_rep: 0,
     };
     let mut filter = BatchFilter::from_predicates(
-        &[Predicate::Compare {
+        &[Predicate::Compare(Compare {
             column: 0,
             op: CmpOp::Lt,
-            value: Scalar::Int(3),
-        }],
+            value: Literal::Int(3),
+        })],
         &[number],
     )
     .unwrap()

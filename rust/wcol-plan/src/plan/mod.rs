@@ -1,6 +1,5 @@
 //! Query planning and placement (Rust-owned).
 
-pub mod bind;
 pub mod coordinator_fragment;
 pub mod distributed;
 pub mod execution_graph;
@@ -21,10 +20,8 @@ pub mod range_sort;
 pub mod result;
 pub mod run_native;
 pub mod sql_parser;
-pub mod to_ir;
 
 pub use crate::program::stream_program;
-pub use bind::columns_for_sql;
 pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
 };

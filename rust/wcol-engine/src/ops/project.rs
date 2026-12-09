@@ -99,7 +99,8 @@ impl Operator for ProjectOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{CatalogColumn, CmpOp, ColumnKind, Predicate, Scalar};
+    use crate::ir::{CatalogColumn, ColumnKind};
+    use crate::program::types::{CmpOp, Compare, Literal, Predicate};
 
     fn catalog() -> Vec<CatalogColumn> {
         vec![
@@ -141,11 +142,11 @@ mod tests {
     #[test]
     fn project_drops_filter_column_and_keeps_mask() {
         let mut filter = crate::ops::FilterOp::from_predicates(
-            &[Predicate::Compare {
+            &[Predicate::Compare(Compare {
                 column: 0,
-                op: CmpOp::Ne,
-                value: Scalar::Int(0),
-            }],
+                op: CmpOp::NotEq,
+                value: Literal::Int(0),
+            })],
             &catalog(),
         )
         .unwrap();

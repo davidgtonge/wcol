@@ -11,7 +11,7 @@ pub mod ffi {
 }
 
 pub mod ir {
-    pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Predicate, Scalar, SortKey};
+    pub use crate::ir::{CatalogColumn, ColumnKind};
 }
 
 /// The scan task's test fragment and catalog.
@@ -29,9 +29,9 @@ pub mod program {
         encode_catalog, plan_header, plan_operator, PlanCursor, OP_FINALISE_V2, OP_HASH_REDUCER_V2,
         OP_PAGE_COMPACT, OP_SCAN_V2,
     };
-    pub use crate::program::to_ir;
     pub use crate::program::types::{
-        AggExpr, AggKind, ClaimUnit, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
+        check_aggregates, AggExpr, AggKind, ClaimUnit, CmpOp, Compare, Literal, Predicate, SortKey,
+        SortTarget,
     };
     pub use crate::program::{
         decode_coordinator_steps, decode_hash_reducer_program, decode_page_copy,
@@ -54,7 +54,7 @@ pub mod query {
     pub use crate::ops::query::{
         distinct_column, hashes_text_distinct, kind_tag, SelectionMask, KIND_APPROX_DISTINCT,
     };
-    pub use crate::ops::sort::push_wide_integer_column;
+    pub use crate::ops::sort::{push_wide_integer_column, RowSortKey};
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and

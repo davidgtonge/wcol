@@ -57,7 +57,6 @@ pub(super) fn fmt_literal(lit: &Literal) -> String {
     match lit {
         Literal::Int(value) => format!("i64:{value}"),
         Literal::Float(bits) => format!("f64:{bits:#x}"),
-        Literal::Bool(value) => format!("bool:{value}"),
         Literal::Text(value) => format!("text:{value:?}"),
     }
 }

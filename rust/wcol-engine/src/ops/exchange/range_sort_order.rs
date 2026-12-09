@@ -10,9 +10,9 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use super::{compare_composite, row_composite, split_owned_batch, RangePartitionPlan};
 use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::formats::parquet::{ParquetEncode, ParquetEncodeConfig};
-use crate::ir::{Scalar, SortKey as RowSortKey};
 use crate::ops::sort::sort_rows;
-use crate::program::types::{SortKey, SortTarget};
+use crate::ops::sort::RowSortKey;
+use crate::program::types::{Literal, SortKey, SortTarget};
 use crate::stream::{OwnedWcolBatch, WcolColumn};
 
 type Cell = Option<i64>;
@@ -256,7 +256,7 @@ fn quantile_splits(
     sorted: &OwnedWcolBatch,
     keys: &[SortKey],
     partitions: u32,
-) -> Vec<Vec<Option<Scalar>>> {
+) -> Vec<Vec<Option<Literal>>> {
     let rows = sorted.row_count();
     let mut splits = Vec::new();
     for index in 1..partitions {
@@ -281,13 +281,13 @@ fn quantile_splits(
 }
 
 fn compare_rows(keys: &[SortKey], left: &Row, right: &Row) -> Ordering {
-    let left_opts: Vec<Option<Scalar>> = left.iter().copied().map(cell_scalar).collect();
-    let right_opts: Vec<Option<Scalar>> = right.iter().copied().map(cell_scalar).collect();
+    let left_opts: Vec<Option<Literal>> = left.iter().copied().map(cell_scalar).collect();
+    let right_opts: Vec<Option<Literal>> = right.iter().copied().map(cell_scalar).collect();
     compare_composite(keys, &left_opts, &right_opts)
 }
 
-fn cell_scalar(cell: Cell) -> Option<Scalar> {
-    cell.map(Scalar::Int)
+fn cell_scalar(cell: Cell) -> Option<Literal> {
+    cell.map(Literal::Int)
 }
 
 struct DecodedShard {

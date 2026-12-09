@@ -4,7 +4,6 @@
 //! predicate has one encoding.
 
 use super::types::{AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget};
-use crate::ir::Scalar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalWireError {
@@ -122,12 +121,8 @@ pub fn encode_literal(literal: &Literal, out: &mut Vec<u8>) {
             out.push(2);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        Literal::Bool(v) => {
-            out.push(3);
-            out.push(u8::from(*v));
-        }
         Literal::Text(v) => {
-            out.push(4);
+            out.push(3);
             push_str(out, v);
         }
     }
@@ -153,12 +148,7 @@ pub fn decode_literal(cur: &mut &[u8]) -> Result<Literal, LogicalWireError> {
             *cur = &cur[8..];
             Literal::Float(value)
         }
-        3 => {
-            let value = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-            *cur = &cur[1..];
-            Literal::Bool(value != 0)
-        }
-        4 => Literal::Text(read_str(cur)?),
+        3 => Literal::Text(read_str(cur)?),
         _ => return Err(LogicalWireError::UnknownTag),
     })
 }
@@ -361,47 +351,15 @@ pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, LogicalWireError> {
     })
 }
 
-pub fn encode_scalar(scalar: &Scalar, out: &mut Vec<u8>) {
-    match scalar {
-        Scalar::Int(value) => {
-            out.push(1);
-            push_u64(out, *value as u64);
-        }
-        Scalar::Number(value) => {
-            out.push(2);
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        Scalar::Text(text) => {
-            out.push(3);
-            push_str(out, text);
-        }
-    }
-}
-
-pub fn decode_scalar(cur: &mut &[u8]) -> Result<Scalar, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
-    Ok(match tag {
-        1 => Scalar::Int(read_u64(cur)? as i64),
-        2 => {
-            let bytes = cur.get(..8).ok_or(LogicalWireError::UnexpectedEnd)?;
-            *cur = &cur[8..];
-            Scalar::Number(f64::from_le_bytes(bytes.try_into().unwrap()))
-        }
-        3 => Scalar::Text(read_str(cur)?),
-        _ => return Err(LogicalWireError::UnknownTag),
-    })
-}
-
-pub fn encode_scalar_list(values: &[Scalar], out: &mut Vec<u8>) {
+pub fn encode_literal_list(values: &[Literal], out: &mut Vec<u8>) {
     push_u32(out, values.len() as u32);
     for value in values {
-        encode_scalar(value, out);
+        encode_literal(value, out);
     }
 }
 
-pub fn decode_scalar_list(cur: &mut &[u8]) -> Result<Vec<Scalar>, LogicalWireError> {
-    read_list(cur, decode_scalar)
+pub fn decode_literal_list(cur: &mut &[u8]) -> Result<Vec<Literal>, LogicalWireError> {
+    read_list(cur, decode_literal)
 }
 
 #[cfg(test)]

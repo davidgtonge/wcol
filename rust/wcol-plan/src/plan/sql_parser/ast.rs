@@ -122,7 +122,7 @@ pub enum BinOp {
     Sub,
 }
 
-pub use crate::ir::CmpOp;
+pub use crate::program::types::CmpOp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {

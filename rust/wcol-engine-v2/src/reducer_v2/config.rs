@@ -10,9 +10,9 @@ use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
 
 use crate::port_budget::Slots;
-use wcol_engine::for_v2::ir::{AggKind, CatalogColumn, ColumnKind};
+use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::AggExpr;
-use wcol_engine::for_v2::program::{to_ir, HashReducerProgram};
+use wcol_engine::for_v2::program::{check_aggregates, AggKind, HashReducerProgram};
 use wcol_engine::for_v2::query::is_float;
 use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, kind_tag};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
@@ -169,9 +169,9 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
         .map(|agg| match agg.kind {
             Kind::CountDistinct => AggExpr {
                 kind: Kind::Count,
-                ..agg.clone()
+                ..*agg
             },
-            _ => agg.clone(),
+            _ => *agg,
         })
         .collect()
 }
@@ -193,9 +193,9 @@ pub fn schema(
             .get(id as usize)
             .ok_or(Unsupported::NoSuchColumn(id))
     };
-    let ir = to_ir::aggregates(aggregates).map_err(Unsupported::Invalid)?;
-    let distinct = distinct_column(&ir).map_err(Unsupported::Invalid)?;
-    let hashed = hashes_text_distinct(group_by, &ir, distinct, catalog);
+    check_aggregates(aggregates).map_err(Unsupported::Invalid)?;
+    let distinct = distinct_column(aggregates).map_err(Unsupported::Invalid)?;
+    let hashed = hashes_text_distinct(group_by, aggregates, distinct, catalog);
     let keys = group_by
         .iter()
         .chain(&distinct)
@@ -213,19 +213,19 @@ pub fn schema(
     // A hashed value, the only key part, is an integer, as the scans key it.
     let string_keys = mask(&|c| c.kind == ColumnKind::Text && !hashed);
     let float_keys = mask(&|c| c.kind == ColumnKind::Number && is_float(c.physical));
-    let specs = ir
+    let specs = aggregates
         .iter()
-        .map(|ir| {
+        .map(|agg| {
             let numeric = |int: Agg, float: Agg| {
-                // `to_ir` gives every aggregate but COUNT(*) a column.
-                let id = ir.column.ok_or(Unsupported::Invalid("no column".into()))?;
+                // Checked: every aggregate but COUNT(*) names a column.
+                let id = agg.column.ok_or(Unsupported::Invalid("no column".into()))?;
                 match column(id)? {
                     c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id)),
                     c if is_float(c.physical) => Ok(float),
                     _ => Ok(int),
                 }
             };
-            let agg = match ir.kind {
+            let kind = match agg.kind {
                 AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => Ok(Agg::Count),
                 AggKind::Sum | AggKind::Avg => numeric(Agg::SumInt, Agg::SumFloat),
                 AggKind::Min => numeric(Agg::MinInt, Agg::MinFloat),
@@ -233,9 +233,9 @@ pub fn schema(
                 AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
             }?;
             Ok(AggSpec {
-                kind: kind_tag(ir.kind),
-                column: ir.column.unwrap_or(u32::MAX),
-                agg,
+                kind: kind_tag(agg.kind),
+                column: agg.column.unwrap_or(u32::MAX),
+                agg: kind,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

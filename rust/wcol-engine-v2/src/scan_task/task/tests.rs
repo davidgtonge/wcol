@@ -3,7 +3,7 @@ use crate::reducer_v2::Unsupported;
 use crate::scan_task::program::{scan_program, Combine, RowSend, ScanProgram};
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
-use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind, Scalar};
+use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::{
     AggExpr, AggKind, CmpOp, Compare, FragmentStep, Literal, NodeFragment, PartitionInput,
     Predicate, SortKey, SortTarget,
@@ -75,7 +75,7 @@ fn row_outputs_write_their_ports() {
             nulls_first: false,
         }],
         partitions: 3,
-        splits: vec![vec![Scalar::Int(10)], vec![Scalar::Int(20)]],
+        splits: vec![vec![Literal::Int(10)], vec![Literal::Int(20)]],
     };
     for (steps, ports) in [
         (Vec::new(), 1),

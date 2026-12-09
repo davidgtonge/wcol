@@ -14,14 +14,14 @@ use crate::scan_task::combine::testing::scan_stream;
 use crate::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
-use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
 use wcol_engine::for_v2::query::Hll;
 use wcol_engine::for_v2::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
 };
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 pub(crate) const URL: u32 = 0;
 pub(crate) const REGION: u32 = 1;

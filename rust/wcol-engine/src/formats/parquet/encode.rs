@@ -5,8 +5,8 @@ use compact_parquet_thrift::encode::{
     EncodeError, RowGroupFooter, UNCOMPRESSED,
 };
 
-use crate::stream::OwnedWcolBatch;
-use crate::stream::{utf8_span, WcolColumn};
+use wcol_data::OwnedWcolBatch;
+use wcol_data::{utf8_span, WcolColumn};
 
 const FOOTER_BUDGET: usize = 64 * 1024;
 
@@ -1174,24 +1174,24 @@ fn dict_matches(accum: &TypedAccum, col: &WcolColumn<'_>) -> bool {
         return true;
     };
     match (accum, &dictionary.entries) {
-        (TypedAccum::DictI32 { dict, .. }, crate::stream::DictEntries::Int(entries)) => {
+        (TypedAccum::DictI32 { dict, .. }, wcol_data::DictEntries::Int(entries)) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
                     .zip(entries.iter())
                     .all(|(stored, src)| i64::from(*stored) == *src)
         }
-        (TypedAccum::DictI64 { dict, .. }, crate::stream::DictEntries::Int(entries)) => {
+        (TypedAccum::DictI64 { dict, .. }, wcol_data::DictEntries::Int(entries)) => {
             dict.as_slice() == entries.as_ref()
         }
-        (TypedAccum::DictF32 { dict, .. }, crate::stream::DictEntries::Float(entries)) => {
+        (TypedAccum::DictF32 { dict, .. }, wcol_data::DictEntries::Float(entries)) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
                     .zip(entries.iter())
                     .all(|(stored, src)| stored.to_bits() == (*src as f32).to_bits())
         }
-        (TypedAccum::DictF64 { dict, .. }, crate::stream::DictEntries::Float(entries)) => {
+        (TypedAccum::DictF64 { dict, .. }, wcol_data::DictEntries::Float(entries)) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
@@ -1200,7 +1200,7 @@ fn dict_matches(accum: &TypedAccum, col: &WcolColumn<'_>) -> bool {
         }
         (
             TypedAccum::DictBytes { dict, .. } | TypedAccum::DictFixed { dict, .. },
-            crate::stream::DictEntries::Bytes { offsets, bytes },
+            wcol_data::DictEntries::Bytes { offsets, bytes },
         ) => split_bytes(offsets, bytes).ok().as_deref() == Some(dict.as_slice()),
         _ => false,
     }
@@ -1255,7 +1255,7 @@ fn init_accum(schema: &SchemaCol, col: &WcolColumn<'_>) -> Result<TypedAccum, St
             )),
         },
         WcolColumn::DictId { dictionary, .. } => match (&dictionary.entries, schema.physical) {
-            (crate::stream::DictEntries::Int(entries), 1) => {
+            (wcol_data::DictEntries::Int(entries), 1) => {
                 let mut dict = Vec::with_capacity(entries.len());
                 for value in entries.iter() {
                     dict.push(
@@ -1269,29 +1269,27 @@ fn init_accum(schema: &SchemaCol, col: &WcolColumn<'_>) -> Result<TypedAccum, St
                     nulls: Vec::new(),
                 })
             }
-            (crate::stream::DictEntries::Int(entries), 2) => Ok(TypedAccum::DictI64 {
+            (wcol_data::DictEntries::Int(entries), 2) => Ok(TypedAccum::DictI64 {
                 dict: entries.to_vec(),
                 ids: Vec::new(),
                 nulls: Vec::new(),
             }),
-            (crate::stream::DictEntries::Float(entries), 4) => Ok(TypedAccum::DictF32 {
+            (wcol_data::DictEntries::Float(entries), 4) => Ok(TypedAccum::DictF32 {
                 dict: entries.iter().map(|value| *value as f32).collect(),
                 ids: Vec::new(),
                 nulls: Vec::new(),
             }),
-            (crate::stream::DictEntries::Float(entries), 5) => Ok(TypedAccum::DictF64 {
+            (wcol_data::DictEntries::Float(entries), 5) => Ok(TypedAccum::DictF64 {
                 dict: entries.to_vec(),
                 ids: Vec::new(),
                 nulls: Vec::new(),
             }),
-            (crate::stream::DictEntries::Bytes { offsets, bytes }, 6) => {
-                Ok(TypedAccum::DictBytes {
-                    dict: split_bytes(offsets, bytes)?,
-                    ids: Vec::new(),
-                    nulls: Vec::new(),
-                })
-            }
-            (crate::stream::DictEntries::Bytes { offsets, bytes }, 7) => {
+            (wcol_data::DictEntries::Bytes { offsets, bytes }, 6) => Ok(TypedAccum::DictBytes {
+                dict: split_bytes(offsets, bytes)?,
+                ids: Vec::new(),
+                nulls: Vec::new(),
+            }),
+            (wcol_data::DictEntries::Bytes { offsets, bytes }, 7) => {
                 let dict = split_bytes(offsets, bytes)?;
                 let width = schema.type_length as usize;
                 if dict.iter().any(|value| value.len() != width) {
@@ -1543,7 +1541,7 @@ pub fn export_sink_columns(
 
 /// The sink columns for catalog columns `ids`, in order.
 pub fn sink_columns(
-    catalog: &[crate::ir::CatalogColumn],
+    catalog: &[wcol_data::catalog::CatalogColumn],
     ids: &[u32],
 ) -> Result<Vec<ParquetSinkColumn>, String> {
     if ids.is_empty() {

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::error::{WcolError, WcolResult};
-use crate::stream::{DictEntries, DictionaryValues};
+use crate::{DictEntries, DictionaryValues};
 
 /// Type tag at byte 12. Tags 0 and 1 were whole-dictionary payloads nothing sends any more.
 const DICT_TAG_AT: usize = 12;
@@ -438,15 +438,14 @@ mod dictionary_frame_tests {
         let strings: Vec<String> = (0..100_000).map(|index| format!("k{index:06}")).collect();
         let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
         let dict = byte_dict(&refs);
-        let frames =
-            encode_dictionary_frames(&dict, 0, crate::stream::wcs::MAX_WCS_PAYLOAD).unwrap();
+        let frames = encode_dictionary_frames(&dict, 0, crate::wcs::MAX_WCS_PAYLOAD).unwrap();
         assert!(
             frames.len() > 1,
             "expected multiple frames, got {}",
             frames.len()
         );
         for payload in &frames {
-            assert!(payload.len() <= crate::stream::wcs::MAX_WCS_PAYLOAD);
+            assert!(payload.len() <= crate::wcs::MAX_WCS_PAYLOAD);
         }
         let mut dicts = std::collections::HashMap::new();
         for payload in frames {
@@ -495,10 +494,9 @@ mod dictionary_frame_tests {
 
     #[test]
     fn oversized_dictionary_entry_is_explicit() {
-        let huge = vec![b'x'; crate::stream::wcs::MAX_WCS_PAYLOAD];
+        let huge = vec![b'x'; crate::wcs::MAX_WCS_PAYLOAD];
         let dict = byte_dict(&[std::str::from_utf8(&huge).unwrap()]);
-        let err =
-            encode_dictionary_frames(&dict, 0, crate::stream::wcs::MAX_WCS_PAYLOAD).unwrap_err();
+        let err = encode_dictionary_frames(&dict, 0, crate::wcs::MAX_WCS_PAYLOAD).unwrap_err();
         assert!(
             err.as_str().contains("dictionary_entry_too_large"),
             "{}",

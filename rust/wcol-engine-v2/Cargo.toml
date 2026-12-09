@@ -6,6 +6,7 @@ description = "WCOL's v2 host: the stream pool and the v2 tasks it runs"
 license = "MIT"
 
 [dependencies]
+wcol-data = { path = "../wcol-data" }
 # The Parquet concat's footer.
 compact-parquet-thrift = "0.4.0"
 # Reached only through `wcol_engine::for_v2`.

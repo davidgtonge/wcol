@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use crate::ops::ProjectOp;
-use crate::stream::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use super::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 

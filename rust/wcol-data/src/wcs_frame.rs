@@ -1,7 +1,7 @@
 //! Incremental WCS1 frame parse + encode helpers for query stage operators.
 use crate::error::{WcolError, WcolResult};
 
-use crate::stream::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
+use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 
 pub struct CompleteFrame {
     pub frame_type: u8,
@@ -153,8 +153,8 @@ impl WcsIngress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-    use crate::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
+    use crate::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
+    use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 
     #[test]
     fn incomplete_is_false_on_a_complete_frame_and_true_mid_header() {

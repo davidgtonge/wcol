@@ -1,11 +1,11 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use wcol_engine::for_v2::query::SelectionMask;
+use wcol_data::SelectionMask;
 
-use wcol_engine::for_v2::ir::ColumnKind;
+use wcol_data::catalog::ColumnKind;
+use wcol_data::DictionaryValues;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
-use wcol_engine::for_v2::stream::DictionaryValues;
 use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
 use crate::reducer_v2::frames::decode;

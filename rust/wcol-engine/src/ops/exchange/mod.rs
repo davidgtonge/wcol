@@ -2,6 +2,6 @@
 
 mod range_partition;
 
-pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
-pub use crate::stream::OwnedWcolBatch;
 pub use range_partition::{split_owned_batch, RangePartitionPlan};
+pub use wcol_data::OwnedWcolBatch;
+pub use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};

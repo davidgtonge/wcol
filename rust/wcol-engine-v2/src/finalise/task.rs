@@ -19,8 +19,8 @@ use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::{self, StreamState, HEADER_BYTES, MAX_FRAME};
 use wcol_reducer_v2::{Config, ConfigError, Limit};
 
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::rows::RowBatchWcsIngress;
+use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::RowBatchWcsIngress;
 
 use super::tail::Tail;
 use super::values::{final_values, ValuesError};

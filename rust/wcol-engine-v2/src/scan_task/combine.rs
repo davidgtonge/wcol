@@ -36,12 +36,10 @@ use wcol_reducer_v2::combine::{CombineError, Combiner, CombinerConfig, Forwarded
 use wcol_reducer_v2::schema::{key_len, put_key, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::{utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 use wcol_engine::for_v2::program::check_aggregates;
 use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, text_hash};
-use wcol_engine::for_v2::stream::{
-    utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
-};
 
 use super::program::Combine;
 use super::timings::{since, tick};

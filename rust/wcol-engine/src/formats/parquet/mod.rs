@@ -2,7 +2,6 @@
 //! a task's rows. Scanner v2 decodes pages. No query logic.
 
 pub mod schema;
-pub mod stream_wcs;
 
 pub mod alloc_track;
 mod encode;
@@ -45,6 +44,12 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<Error> for wcol_data::error::WcolError {
+    fn from(value: Error) -> Self {
+        Self::Dynamic(value.to_string())
+    }
+}
+
 impl From<compact_parquet_thrift::Error> for Error {
     fn from(err: compact_parquet_thrift::Error) -> Self {
         Error::Thrift(err)
@@ -69,10 +74,10 @@ impl From<std::io::Error> for Error {
     }
 }
 
-impl From<crate::error::WcolError> for Error {
-    fn from(err: crate::error::WcolError) -> Self {
+impl From<wcol_data::error::WcolError> for Error {
+    fn from(err: wcol_data::error::WcolError) -> Self {
         match err {
-            crate::error::WcolError::Static(s) => Error::Message(s),
+            wcol_data::error::WcolError::Static(s) => Error::Message(s),
             // Any other kind keeps its full message (and so any mark the host matches on).
             other => Error::Detail(other.to_string()),
         }

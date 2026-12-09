@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{ColRef, Cols};
-use crate::ir::CatalogColumn;
 use crate::program::types::{CmpOp, Compare, Literal, Predicate};
+use wcol_data::catalog::CatalogColumn;
 use wcol_predicate::batch::{ColView, DictScratch, Filter};
 use wcol_predicate::spec::{
     CmpOp as SpecOp, ColumnKind as SpecKind, ColumnMeta, PredicateSpec, ScalarSpec,
@@ -110,8 +110,8 @@ pub fn to_spec(predicate: &Predicate) -> Result<PredicateSpec, String> {
 pub fn to_meta(column: &CatalogColumn) -> ColumnMeta {
     ColumnMeta {
         kind: match column.kind {
-            crate::ir::ColumnKind::Number => SpecKind::Number,
-            crate::ir::ColumnKind::Text => SpecKind::Text,
+            wcol_data::catalog::ColumnKind::Number => SpecKind::Number,
+            wcol_data::catalog::ColumnKind::Text => SpecKind::Text,
         },
         physical: column.physical,
     }

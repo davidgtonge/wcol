@@ -21,8 +21,8 @@ use partials::{
     snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
     INT_FLAGS,
 };
+use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 use wcol_engine::ops::query::hll::Hll;
-use wcol_engine::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 use wcol_reducer_v2::agg::{Agg, AggError};
 use wcol_reducer_v2::frame::{self, DecodeError};
 use wcol_reducer_v2::schema::{self, AggSpec, Schema};

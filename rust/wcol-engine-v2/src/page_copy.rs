@@ -11,7 +11,7 @@ use compact_parquet_thrift::encode::{
     write_footer, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError, RowGroupFooter,
     MAGIC_LEN, UNCOMPRESSED,
 };
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
 use wcol_engine::for_v2::program::PageCopyProgram;
 
 use crate::scan_task::task::Action;
@@ -260,7 +260,7 @@ fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_engine::for_v2::ir::ColumnKind;
+    use wcol_data::catalog::ColumnKind;
     use wcol_engine::for_v2::program::{CopiedChunk, CopiedRowGroup};
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.

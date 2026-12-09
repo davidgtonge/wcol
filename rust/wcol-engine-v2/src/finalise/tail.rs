@@ -10,10 +10,10 @@
 //! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
 //! tail may only project, as the engine's shard export.
 
+use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::program::CoordinatorStep;
 use wcol_engine::for_v2::query::RowSortKey;
 use wcol_engine::for_v2::rows::{export_sink_columns, rows_by_id, sort_rows, ProjectOp};
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 use super::task::FinaliseError;
 use crate::row_sink::RowSink;

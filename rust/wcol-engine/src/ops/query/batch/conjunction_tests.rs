@@ -1,7 +1,7 @@
 use super::*;
-use crate::ir::ColumnKind;
 use crate::program::types::{CmpOp, Compare, Literal, Predicate};
-use crate::stream::OwnedWcolBatch;
+use wcol_data::catalog::ColumnKind;
+use wcol_data::OwnedWcolBatch;
 
 fn selected_rows(mask: &SelectionMask) -> Vec<usize> {
     (0..mask.rows())
@@ -114,7 +114,7 @@ fn and_words_keeps_already_cleared_bits() {
 /// at the same address.
 #[test]
 fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
-    use crate::stream::{DictEntries, DictionaryValues};
+    use wcol_data::{DictEntries, DictionaryValues};
     let number = CatalogColumn {
         name: "d".into(),
         kind: ColumnKind::Number,

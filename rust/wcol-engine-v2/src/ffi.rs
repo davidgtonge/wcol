@@ -13,7 +13,8 @@
 use std::ptr;
 use std::slice;
 
-use wcol_engine::for_v2::error::{clear_last_error, set_last_error, WcolError};
+use wcol_data::error::WcolError;
+use wcol_engine::for_v2::error::{clear_last_error, set_last_error};
 use wcol_engine::for_v2::ffi::FfiSymbol;
 
 use crate::stream_pool::StreamPoolSession;
@@ -21,10 +22,7 @@ use crate::stream_pool::StreamPoolSession;
 pub struct StreamPoolHandle(pub StreamPoolSession);
 
 /// Input and output slot sizes in bytes, from the host's KiB counts.
-fn slot_bytes(
-    input_kib: u32,
-    output_kib: u32,
-) -> wcol_engine::for_v2::error::WcolResult<(u32, u32)> {
+fn slot_bytes(input_kib: u32, output_kib: u32) -> wcol_data::error::WcolResult<(u32, u32)> {
     let bytes = |kib: u32| {
         kib.checked_mul(1024)
             .ok_or_else(|| WcolError::msg(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))

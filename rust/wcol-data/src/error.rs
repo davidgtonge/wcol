@@ -1,10 +1,6 @@
-//! Unified errors for the Wasm stream executor and C FFI surface.
-
-use std::sync::Mutex;
+//! The error tasks and codecs return. Exposed to the host as UTF-8 bytes.
 
 pub type WcolResult<T> = Result<T, WcolError>;
-
-const MAX_ERROR_LEN: usize = 4096;
 
 /// Leads the message of a fatal [`WcolError`]. The TS host matches it
 /// (`src/runtime/coordinator/task-errors.ts`) to abort a task instead of retrying it.
@@ -62,63 +58,15 @@ impl From<String> for WcolError {
     }
 }
 
-impl From<crate::formats::parquet::Error> for WcolError {
-    fn from(value: crate::formats::parquet::Error) -> Self {
-        Self::Dynamic(value.to_string())
-    }
-}
-
 impl From<WcolError> for String {
     fn from(value: WcolError) -> Self {
         value.to_string()
     }
 }
 
-static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-
-fn truncate_message(mut msg: String) -> String {
-    if msg.len() > MAX_ERROR_LEN {
-        let mut end = MAX_ERROR_LEN;
-        while !msg.is_char_boundary(end) {
-            end -= 1;
-        }
-        msg.truncate(end);
-        msg.push('…');
-    }
-    msg
-}
-
-/// Record the most recent error from a stateless FFI call or a failed open.
-pub fn set_last_error(err: WcolError) {
-    let msg = truncate_message(err.to_string());
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = Some(msg);
-    }
-}
-
-pub fn clear_last_error() {
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = None;
-    }
-}
-
-/// Pointer and length into the last-error buffer (valid until the next `set_last_error` / successful open).
-pub fn last_error_bytes() -> Option<(*const u8, u32)> {
-    let guard = LAST_ERROR.lock().ok()?;
-    guard.as_ref().map(|s| (s.as_ptr(), s.len() as u32))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn truncation_stops_on_a_char_boundary() {
-        let msg = format!("a{}", "é".repeat(MAX_ERROR_LEN));
-        let out = truncate_message(msg);
-        assert!(out.len() <= MAX_ERROR_LEN + '…'.len_utf8());
-        assert!(out.ends_with('…'));
-    }
 
     #[test]
     fn fatal_errors_carry_the_host_mark_once() {

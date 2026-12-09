@@ -6,16 +6,17 @@ use crate::error::{WcolError, WcolResult};
 
 use super::wcs_frame::{CompleteFrame, WcsIngress};
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
-use crate::formats::parquet::stream_wcs::{
+use crate::dictionary_frame::{
     apply_dictionary_payload, encode_one_dictionary_frame, rebase_dictionary_frame,
 };
-use crate::stream::projection::{
+use crate::projection::{
     encode_projection_columns, max_rows_for_body_budget, projection_body_byte_len,
     projection_columns_for_range,
 };
-use crate::stream::wcs::MAX_WCS_PAYLOAD;
-use crate::stream::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
-use crate::stream::{DictionaryValues, OwnedWcolBatch, WcolColumn};
+use crate::wcs;
+use crate::wcs::MAX_WCS_PAYLOAD;
+use crate::wcs::{FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
+use crate::{DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 /// Work that has not been encoded yet. At most one frame is materialized.
 enum Staged {
@@ -387,7 +388,7 @@ impl RowBatchWcsEgress {
         partition: u32,
         payload: &[u8],
     ) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload.len()];
+        let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload.len()];
         let n = wcs::encode_frame(frame_type, self.next_sequence, payload, &mut scratch)
             .ok_or("WCS frame too large")?;
         self.next_sequence = self.next_sequence.wrapping_add(1);
@@ -397,7 +398,7 @@ impl RowBatchWcsEgress {
     }
 
     fn encode_end_frame(&mut self, partition: u32) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES];
+        let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES];
         let n = wcs::encode_frame(FRAME_END, self.next_sequence, &[], &mut scratch)
             .ok_or("end frame encode failed")?;
         self.next_sequence = self.next_sequence.wrapping_add(1);
@@ -458,7 +459,7 @@ fn encode_empty_row_frame(
             MAX_WCS_PAYLOAD
         )));
     }
-    let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload_len];
+    let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload_len];
     let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
         .ok_or("data batch frame too large")?;
     scratch.truncate(n);
@@ -491,7 +492,7 @@ fn encode_row_frame(
             MAX_WCS_PAYLOAD
         )));
     }
-    let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload_len];
+    let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload_len];
     let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
         .ok_or("data batch frame too large")?;
     scratch.truncate(n);
@@ -499,7 +500,7 @@ fn encode_row_frame(
     Ok((scratch, end))
 }
 
-fn row_span(view: crate::stream::WcolBatch<'_>, start: usize) -> WcolResult<usize> {
+fn row_span(view: crate::WcolBatch<'_>, start: usize) -> WcolResult<usize> {
     let budget = MAX_WCS_PAYLOAD - 13;
     match max_rows_for_body_budget(view, start, budget) {
         Ok(rows) if rows > 0 => Ok(rows),
@@ -516,7 +517,7 @@ fn row_span(view: crate::stream::WcolBatch<'_>, start: usize) -> WcolResult<usiz
     }
 }
 
-fn single_row_body_len(view: crate::stream::WcolBatch<'_>, row: usize) -> WcolResult<usize> {
+fn single_row_body_len(view: crate::WcolBatch<'_>, row: usize) -> WcolResult<usize> {
     projection_body_byte_len(&projection_columns_for_range(view, row, row + 1)?)
 }
 

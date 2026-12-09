@@ -1,5 +1,5 @@
 use super::*;
-use wcol_engine::for_v2::ir::ColumnKind;
+use wcol_data::catalog::ColumnKind;
 use wcol_engine::for_v2::program::{AggKind, HashReducerProgram};
 
 fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {

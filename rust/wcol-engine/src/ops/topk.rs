@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 
 use crate::ops::query::float_key::float_key;
 use crate::ops::sort::{sort_rows, RowSortKey};
-use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct TopKOp {
     keys: Vec<RowSortKey>,

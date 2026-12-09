@@ -4,12 +4,13 @@
 
 use std::fmt;
 
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::SelectionMask;
+use wcol_data::{OwnedWcolBatch, WcolBatch};
 use wcol_engine::for_v2::predicate::to_spec;
 use wcol_engine::for_v2::program::{Predicate, SortTarget};
-use wcol_engine::for_v2::query::{BatchFilter, RowSortKey, SelectionMask};
+use wcol_engine::for_v2::query::{BatchFilter, RowSortKey};
 use wcol_engine::for_v2::rows::{ProjectOp, ResidentExec, TopKOp};
-use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
 use super::combine::{self, CombineOutput};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram};

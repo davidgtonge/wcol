@@ -2,9 +2,9 @@
 //! from which input, in output order. The planner encodes it; `wcol-engine-v2`'s page copy
 //! decodes and runs it.
 
-use crate::error::{WcolError, WcolResult};
-use crate::ir::CatalogColumn;
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_PAGE_COMPACT};
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 
 /// The most inputs one copy reads: the host opens a reader for each.
 pub const MAX_COPY_INPUTS: usize = 256;
@@ -118,8 +118,8 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ColumnKind;
     use crate::program::stream_program::PLAN_V2;
+    use wcol_data::catalog::ColumnKind;
 
     fn program(inputs: usize, input: u16) -> PageCopyProgram {
         PageCopyProgram {

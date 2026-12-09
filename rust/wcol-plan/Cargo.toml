@@ -6,6 +6,7 @@ description = "WCOL coordinator planner (SQL parser, logical and physical planni
 license = "MIT"
 
 [dependencies]
+wcol-data = { path = "../wcol-data" }
 wcol-engine = { path = "../wcol-engine" }
 wcol-engine-v2 = { path = "../wcol-engine-v2" }
 # Field-level thrift for rewriting a source footer in a row-group split.

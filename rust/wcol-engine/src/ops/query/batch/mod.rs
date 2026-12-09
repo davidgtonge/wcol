@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use super::{reject_unsupported_predicates, CatalogColumn};
 use crate::program::types::Predicate;
-use crate::stream::{SelectionMask, WcolBatch, WcolColumn};
 use filter::PredColumnFilter as ColumnFilter;
+use wcol_data::{SelectionMask, WcolBatch, WcolColumn};
 
 /// One input column of a batch, by catalog id.
 #[derive(Clone, Copy)]

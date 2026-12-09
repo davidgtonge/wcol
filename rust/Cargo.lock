@@ -466,6 +466,7 @@ dependencies = [
  "compact-parquet-thrift",
  "serde",
  "serde_json",
+ "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
  "wcol-plan",
@@ -482,12 +483,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-data"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "wcol-engine"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
  "dlmalloc",
  "thiserror",
+ "wcol-data",
  "wcol-predicate",
  "wcol-scanner-v2",
  "xxhash-rust",
@@ -498,6 +507,7 @@ name = "wcol-engine-v2"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
+ "wcol-data",
  "wcol-engine",
  "wcol-reducer-v2",
  "wcol-scanner-v2",
@@ -518,6 +528,7 @@ dependencies = [
  "compact-parquet-thrift",
  "serde_json",
  "thiserror",
+ "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
 ]
@@ -545,6 +556,7 @@ dependencies = [
 name = "wcol-reducer-v2"
 version = "0.1.0"
 dependencies = [
+ "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
  "xxhash-rust",

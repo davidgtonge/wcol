@@ -1,7 +1,7 @@
 //! Resident sink of a planned graph. Typed batches stay in the graph's Wasm instance.
 
 use super::{wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident};
-use crate::stream::{OwnedWcolBatch, WcolColumn};
+use wcol_data::{OwnedWcolBatch, WcolColumn};
 
 enum Data {
     Loading(Vec<f64>),
@@ -271,7 +271,7 @@ impl ResidentExec {
 
 fn check_memory_limit(bytes: usize, limit: usize) -> Result<(), String> {
     if bytes > limit {
-        return Err(crate::error::WcolError::fatal(format!(
+        return Err(wcol_data::error::WcolError::fatal(format!(
             "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
         ))
         .into());
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(plan_feature_capacity(0, 100, 1200).unwrap(), (100, 800));
         assert!(plan_feature_capacity(0, 100, 1199)
             .unwrap_err()
-            .starts_with(crate::error::FATAL_MARK));
+            .starts_with(wcol_data::error::FATAL_MARK));
         // Doubling is affordable, including old and new buffers during realloc.
         assert_eq!(plan_feature_capacity(100, 101, 2400).unwrap(), (200, 2400));
         // Under a tighter cap, reserve exactly the requested space.

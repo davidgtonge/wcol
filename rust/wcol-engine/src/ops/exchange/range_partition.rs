@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::ops::sort::cmp_sort_presence;
 use crate::program::types::{Literal, SortKey, SortTarget};
-use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
 
 /// Range shuffle parameters: composite sort keys and interior split points.
 #[derive(Clone, Debug, PartialEq)]

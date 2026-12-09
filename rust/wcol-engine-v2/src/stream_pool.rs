@@ -11,7 +11,7 @@ use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as TaskAction, ScanTask};
 use crate::scan_task::timings::{since, tick, Timings};
 use crate::scan_task::KeyingStats;
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{
     decode_page_copy, plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT,
     OP_SCAN_V2,

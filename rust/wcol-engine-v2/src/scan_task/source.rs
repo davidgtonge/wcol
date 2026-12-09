@@ -16,12 +16,12 @@ use wcol_scanner_v2::{reservation, Action, Batch, Column, Error, Event, Scanner}
 
 use super::scan_memory::ScanMemory;
 
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 use wcol_engine::for_v2::program::ClaimUnit;
 use wcol_engine::for_v2::scan::{
     dictionary_copy_bytes, row_id, scan_config, RowPosition, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT,
 };
-use wcol_engine::for_v2::stream::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 
 use super::program::ScanSource;
 

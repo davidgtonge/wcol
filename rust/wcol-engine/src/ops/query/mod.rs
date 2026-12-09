@@ -7,10 +7,10 @@ pub mod float_key;
 pub mod hll;
 pub mod physical_type;
 
-pub use crate::ir::CatalogColumn;
-use crate::ir::ColumnKind;
 use crate::program::types::{AggExpr, AggKind, Predicate};
-pub use crate::stream::SelectionMask;
+pub use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::ColumnKind;
+pub use wcol_data::SelectionMask;
 
 /// `LIKE` compares strings; on a numeric column it is an error when the filter is built.
 pub fn reject_unsupported_predicates(

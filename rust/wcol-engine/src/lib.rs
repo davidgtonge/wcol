@@ -5,16 +5,9 @@
 
 #![deny(unused, dead_code)]
 
-pub mod error;
 pub mod exec;
 pub mod for_v2;
 pub mod formats;
-pub mod ir;
 pub mod ops;
 pub mod program;
 pub mod spill;
-pub mod stream;
-
-pub use error::{WcolError, WcolResult};
-pub use ir::CatalogColumn;
-pub use stream::OwnedWcolBatch;

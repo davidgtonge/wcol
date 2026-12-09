@@ -13,5 +13,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The differential oracle, for tests only. The engine depends on this crate;
 # Cargo allows the cycle because this side is a dev-dependency.
 [dev-dependencies]
+wcol-data = { path = "../wcol-data" }
 wcol-engine = { path = "../wcol-engine", default-features = false }
 wcol-engine-v2 = { path = "../wcol-engine-v2", default-features = false }

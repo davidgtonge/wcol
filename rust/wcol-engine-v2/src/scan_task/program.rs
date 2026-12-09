@@ -1,8 +1,8 @@
 //! The v2 host's scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
     encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,

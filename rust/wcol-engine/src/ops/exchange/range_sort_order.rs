@@ -12,7 +12,7 @@ use crate::formats::parquet::{ParquetEncode, ParquetEncodeConfig};
 use crate::ops::sort::sort_rows;
 use crate::ops::sort::RowSortKey;
 use crate::program::types::{Literal, SortKey, SortTarget};
-use crate::stream::{OwnedWcolBatch, WcolColumn};
+use wcol_data::{OwnedWcolBatch, WcolColumn};
 
 type Cell = Option<i64>;
 type Row = Vec<Cell>;

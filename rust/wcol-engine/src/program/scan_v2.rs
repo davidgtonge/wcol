@@ -8,9 +8,9 @@ use wcol_scanner_v2::encoding::{Encoding, Physical};
 use wcol_scanner_v2::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_scanner_v2::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
-use crate::ir::CatalogColumn;
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::program::IngestGroup;
+use wcol_data::catalog::CatalogColumn;
 
 /// The most memory a scanner v2 scan may hold ([`scan_bytes`]): what a node can give a scan
 /// (decision 1 in `docs/scanner-v2-integration.md`).

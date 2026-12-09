@@ -14,14 +14,15 @@ use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 #[cfg(feature = "coordinator-iterative-ffi")]
 use std::cell::RefCell;
 use std::ptr;
+use std::sync::Mutex;
 
 #[cfg(feature = "coordinator-iterative-ffi")]
 use std::slice;
 
 #[cfg(feature = "coordinator-iterative-ffi")]
-use crate::error::{clear_last_error, set_last_error, WcolError};
-#[cfg(feature = "coordinator-iterative-ffi")]
 use crate::ops::iterative::{IterativeKernel, KMeansConfig, KMeansKernel};
+#[cfg(feature = "coordinator-iterative-ffi")]
+use wcol_data::error::WcolError;
 
 #[cfg(feature = "coordinator-iterative-ffi")]
 fn ffi_fail(msg: &'static str) -> u32 {
@@ -333,16 +334,51 @@ pub unsafe extern "C" fn wcs_dealloc(p: *mut u8, len: u32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn wcs_last_error_ptr() -> *const u8 {
-    crate::error::last_error_bytes()
+    last_error_bytes()
         .map(|(ptr, _)| ptr)
         .unwrap_or(ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wcs_last_error_len() -> u32 {
-    crate::error::last_error_bytes()
-        .map(|(_, len)| len)
-        .unwrap_or(0)
+    last_error_bytes().map(|(_, len)| len).unwrap_or(0)
+}
+
+// The last error a stateless call or a failed open left, for `wcs_last_error_ptr`/`_len`.
+const MAX_ERROR_LEN: usize = 4096;
+
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn truncate_message(mut msg: String) -> String {
+    if msg.len() > MAX_ERROR_LEN {
+        let mut end = MAX_ERROR_LEN;
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg.truncate(end);
+        msg.push('…');
+    }
+    msg
+}
+
+/// Record the most recent error from a stateless FFI call or a failed open.
+pub fn set_last_error(err: wcol_data::error::WcolError) {
+    let msg = truncate_message(err.to_string());
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = Some(msg);
+    }
+}
+
+pub fn clear_last_error() {
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = None;
+    }
+}
+
+/// Pointer and length into the last-error buffer (valid until the next `set_last_error` / successful open).
+pub fn last_error_bytes() -> Option<(*const u8, u32)> {
+    let guard = LAST_ERROR.lock().ok()?;
+    guard.as_ref().map(|s| (s.as_ptr(), s.len() as u32))
 }
 
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
@@ -382,3 +418,16 @@ pub static ITERATIVE_COORDINATOR_FFI: [FfiSymbol; 6] = [
     FfiSymbol(wcol_iterative_kmeans_update as *const ()),
     FfiSymbol(wcol_iterative_kmeans_centroids_json as *const ()),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_stops_on_a_char_boundary() {
+        let msg = format!("a{}", "é".repeat(MAX_ERROR_LEN));
+        let out = truncate_message(msg);
+        assert!(out.len() <= MAX_ERROR_LEN + '…'.len_utf8());
+        assert!(out.ends_with('…'));
+    }
+}

@@ -1,6 +1,5 @@
 //! Operator I/O, row and projection streams, and this crate's Wasm exports.
 
-pub mod operators;
 pub mod runtime;
 
 pub use runtime::{

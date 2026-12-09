@@ -1,8 +1,8 @@
 //! A small scan and catalog for tests of scanner v2's sizing and of the v2 scan task: three
 //! columns, two row groups read in the order 5, 3.
 
-use crate::ir::{CatalogColumn, ColumnKind};
 use crate::program::{IngestGroup, IngestGroupChunk};
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
 const SNAPPY: i32 = 1;
 

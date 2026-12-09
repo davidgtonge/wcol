@@ -163,10 +163,10 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         1,
         vec![0, 1],
         vec![1, 1],
-        crate::stream::DictionaryValues {
+        wcol_data::DictionaryValues {
             scope: 1,
             column: 1,
-            entries: crate::stream::DictEntries::Bytes {
+            entries: wcol_data::DictEntries::Bytes {
                 offsets: Arc::from(vec![0, 1, 2]),
                 bytes: Arc::from(b"ba".to_vec()),
             },
@@ -180,10 +180,10 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         1,
         vec![0],
         vec![1],
-        crate::stream::DictionaryValues {
+        wcol_data::DictionaryValues {
             scope: 2,
             column: 1,
-            entries: crate::stream::DictEntries::Bytes {
+            entries: wcol_data::DictEntries::Bytes {
                 offsets: Arc::from(vec![0, 1]),
                 bytes: Arc::from(b"a".to_vec()),
             },
@@ -330,10 +330,10 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         2,
         vec![0, 1, 0, 1],
         vec![1; 4],
-        crate::stream::DictionaryValues {
+        wcol_data::DictionaryValues {
             scope: 0,
             column: 2,
-            entries: crate::stream::DictEntries::Bytes {
+            entries: wcol_data::DictEntries::Bytes {
                 offsets: Arc::from(vec![0, 1, 2]),
                 bytes: Arc::from(b"xy".to_vec()),
             },

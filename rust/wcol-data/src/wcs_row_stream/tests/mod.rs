@@ -1,5 +1,5 @@
 use super::*;
-use crate::stream::{utf8_span, DictEntries, DictionaryValues, WcolColumn};
+use crate::{utf8_span, DictEntries, DictionaryValues, WcolColumn};
 use std::sync::Arc;
 
 mod codec;

@@ -13,13 +13,13 @@
 
 use std::path::Path;
 
-use wcol::exec::operators::RowBatchWcsEgress;
 use wcol::formats::parquet::{open_plan, plan_footer, Plan};
 use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 use wcol::program::row_id::{row_id, RowPosition};
 use wcol::program::{scan_bytes, size_scan, Reads, ScanV2, SCAN_BYTES_LIMIT};
-use wcol::OwnedWcolBatch;
+use wcol_data::OwnedWcolBatch;
+use wcol_data::RowBatchWcsEgress;
 use wcol_engine_v2::scan_task::program::ScanProgram;
 
 /// The coordinator's batch rows (`plan-dispatch.ts`).

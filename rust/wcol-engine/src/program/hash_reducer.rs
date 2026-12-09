@@ -1,11 +1,11 @@
 //! The hash reducer program's wire, and the partials' schema inputs it shares with the v2
 //! host's programs.
 
-use crate::error::{WcolError, WcolResult};
-use crate::ir::CatalogColumn;
 use crate::program::codec::{decode_agg, encode_agg, push_u32, push_u64, read_list};
 use crate::program::stream_program::{encode_catalog, PlanCursor};
 use crate::program::types::AggExpr;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 
 /// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.

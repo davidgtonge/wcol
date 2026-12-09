@@ -7,8 +7,8 @@ use compact_parquet_thrift::pages::{
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
 use wcol::formats::parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
-use wcol::stream::{DictionaryValues, SelectionMask};
-use wcol::OwnedWcolBatch;
+use wcol_data::OwnedWcolBatch;
+use wcol_data::{DictionaryValues, SelectionMask};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -170,7 +170,7 @@ fn parquet_encode_honours_selection_mask_and_dict_ids() {
         DictionaryValues {
             scope: 0,
             column: 0,
-            entries: wcol::stream::DictEntries::Int(std::sync::Arc::new(vec![10_i64, 20])),
+            entries: wcol_data::DictEntries::Int(std::sync::Arc::new(vec![10_i64, 20])),
         },
     );
     dict_batch.set_row_count(2).unwrap();

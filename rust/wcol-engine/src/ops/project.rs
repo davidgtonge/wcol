@@ -1,6 +1,6 @@
 //! Project: keep `SELECT` columns in list order. Rows stay dense; the selection mask is copied.
 
-use crate::stream::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct ProjectOp {
     output_ids: Vec<u32>,

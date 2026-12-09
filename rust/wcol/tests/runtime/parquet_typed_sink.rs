@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
-use wcol::stream::{DictEntries, DictionaryValues, OwnedWcolBatch};
+use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();

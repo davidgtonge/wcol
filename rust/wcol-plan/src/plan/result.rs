@@ -7,16 +7,14 @@
 
 use std::collections::HashMap;
 
-use crate::exec::operators::{
-    owned_batch_from_projection_body_with_dicts, RowBatchWcsEgress, WcsIngress,
-};
-use crate::formats::parquet::stream_wcs::apply_dictionary_payload;
 use crate::plan::coordinator_fragment::CoordinatorStep;
 use crate::plan::physical_plan::{AggExpr, AggKind, OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use crate::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireError};
 use crate::program::types::{SortKey, SortTarget};
-use crate::stream::{
+use wcol_data::dictionary_frame::apply_dictionary_payload;
+use wcol_data::{owned_batch_from_projection_body_with_dicts, RowBatchWcsEgress, WcsIngress};
+use wcol_data::{
     utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_DATA_BATCH,
     FRAME_DICTIONARY,
 };
@@ -197,7 +195,7 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
 pub fn export_steps(
     plan: &WcolPhysicalPlan,
     columns: &[ResultColumn],
-    catalog: &[crate::ir::CatalogColumn],
+    catalog: &[wcol_data::catalog::CatalogColumn],
     target_row_group_rows: u32,
 ) -> Result<Vec<CoordinatorStep>, String> {
     let (group_by, aggregates) = plan_aggregate(plan).ok_or("export plan has no aggregate")?;

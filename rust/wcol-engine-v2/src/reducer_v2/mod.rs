@@ -14,7 +14,7 @@ pub(crate) use spill::{Next, Spill};
 use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::{Config, Event, Op, Reducer};
 
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, plan_header, HashReducerProgram,
     PlanCursor, OP_HASH_REDUCER_V2,

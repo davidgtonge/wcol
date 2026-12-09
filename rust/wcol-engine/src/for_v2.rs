@@ -3,7 +3,8 @@
 //! read in one place; cut-over removes what only the old host needed.
 
 pub mod error {
-    pub use crate::error::{clear_last_error, set_last_error, WcolError, WcolResult};
+    pub use crate::exec::runtime::ffi::{clear_last_error, set_last_error};
+    pub use wcol_data::error::{WcolError, WcolResult};
 }
 
 pub mod ffi {
@@ -11,7 +12,7 @@ pub mod ffi {
 }
 
 pub mod ir {
-    pub use crate::ir::{CatalogColumn, ColumnKind};
+    pub use wcol_data::catalog::{CatalogColumn, ColumnKind};
 }
 
 /// The scan task's test fragment and catalog.
@@ -52,15 +53,15 @@ pub mod query {
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;
     pub use crate::ops::query::{
-        distinct_column, hashes_text_distinct, kind_tag, SelectionMask, KIND_APPROX_DISTINCT,
+        distinct_column, hashes_text_distinct, kind_tag, KIND_APPROX_DISTINCT,
     };
     pub use crate::ops::sort::{push_wide_integer_column, RowSortKey};
+    pub use wcol_data::SelectionMask;
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and
 /// ingress, the range split, the Parquet encoders, and the resident k-means.
 pub mod rows {
-    pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
     pub use crate::formats::parquet::{
         export_sink_columns, sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
         PartitionedParquetEncode,
@@ -68,6 +69,7 @@ pub mod rows {
     pub use crate::ops::iterative::resident::ResidentExec;
     pub use crate::ops::sort::{rows_by_id, sort_rows};
     pub use crate::ops::{split_owned_batch, ProjectOp, RangePartitionPlan, TopKOp};
+    pub use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 }
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.
@@ -89,8 +91,8 @@ pub mod spill {
 }
 
 pub mod stream {
-    pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
-    pub use crate::stream::{
+    pub use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
+    pub use wcol_data::{
         utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn,
     };
 }

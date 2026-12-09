@@ -15,8 +15,8 @@ pub use task::{config, task_bytes, FinaliseError};
 pub(crate) use task::{keep_partials, FinaliseV2, Input, Rows, Streamed};
 pub use values::{final_values, ValuesError};
 
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::program::{
     decode_coordinator_steps, decode_schema_inputs, encode_coordinator_steps, encode_schema_inputs,

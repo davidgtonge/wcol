@@ -3,8 +3,6 @@
 //! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
 
 use crate::formats::parquet::{plan_footer, Plan};
-use crate::ir::CatalogColumn;
-use crate::ir::ColumnKind;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
@@ -26,7 +24,9 @@ use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use crate::program::{
     groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
-use crate::stream::OwnedWcolBatch;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::ColumnKind;
+use wcol_data::OwnedWcolBatch;
 use wcol_engine_v2::scan_task::program::{ScanProgram, ScanSource};
 
 /// One worker slot's scan and the reads the plan expects it to make.

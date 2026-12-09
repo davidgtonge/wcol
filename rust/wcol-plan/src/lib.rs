@@ -2,12 +2,9 @@
 
 #![deny(unused, dead_code)]
 
-pub use wcol_engine::error;
 pub use wcol_engine::exec;
 pub use wcol_engine::formats;
-pub use wcol_engine::ir;
 pub use wcol_engine::ops;
 pub use wcol_engine::program;
-pub use wcol_engine::stream;
 
 pub mod plan;

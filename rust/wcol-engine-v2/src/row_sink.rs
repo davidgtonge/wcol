@@ -2,12 +2,13 @@
 //! bytes, or a resident k-means. The scan task's row output and the finaliser's row tail both
 //! write through it, so each writes the bytes the engine's host writes for the same rows.
 
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::OwnedWcolBatch;
+use wcol_data::RowBatchWcsEgress;
 use wcol_engine::for_v2::rows::{
     sink_columns, split_owned_batch, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
-    PartitionedParquetEncode, RangePartitionPlan, ResidentExec, RowBatchWcsEgress,
+    PartitionedParquetEncode, RangePartitionPlan, ResidentExec,
 };
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 use crate::scan_task::program::RowSend;
 

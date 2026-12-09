@@ -2,9 +2,9 @@
 //! row groups, in shard order, into one file without decoding a page.
 
 use crate::formats::parquet::schema::{Leaf, Plan};
-use crate::ops::query::CatalogColumn;
 use crate::plan::sql_parser::ColumnKind;
 use crate::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
+use wcol_data::catalog::CatalogColumn;
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
 /// `footers[i]`, and each source row group becomes one output row group.

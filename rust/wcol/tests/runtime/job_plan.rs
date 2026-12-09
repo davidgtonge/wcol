@@ -637,10 +637,10 @@ fn scans_are_sized_at_dispatch_or_refused() {
 /// read back in small batches.
 #[test]
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
-    use wcol::exec::operators::RowBatchWcsEgress;
     use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS};
     use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
     use wcol::program::row_id::{row_id, RowPosition};
+    use wcol_data::RowBatchWcsEgress;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
@@ -667,7 +667,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
             .unwrap()
         })
         .collect();
-    let mut batch = wcol::OwnedWcolBatch::empty();
+    let mut batch = wcol_data::OwnedWcolBatch::empty();
     let rows = ids.len();
     batch.push_i64_column(pick[0].column, ids, vec![1; rows]);
     batch.set_row_count(rows).unwrap();
@@ -755,12 +755,12 @@ fn full_hits_distinct_exchange_keys() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
-    use wcol::exec::operators::RowBatchWcsEgress;
     use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
     use wcol::plan::physical_plan::OpKind;
     use wcol::plan::PhysicalPlannerConfig;
     use wcol::program::row_id::{row_id, RowPosition};
-    use wcol::stream::OwnedWcolBatch;
+    use wcol_data::OwnedWcolBatch;
+    use wcol_data::RowBatchWcsEgress;
     let footer = full_hits_footer();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);

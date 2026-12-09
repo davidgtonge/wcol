@@ -160,7 +160,7 @@ pub(crate) fn row_root_program(
 pub(super) fn v2_finaliser_program(
     producer_count: u32,
     input: FinaliseInput,
-    catalog: Vec<crate::ir::CatalogColumn>,
+    catalog: Vec<wcol_data::catalog::CatalogColumn>,
     group_by: Vec<u32>,
     aggregates: Vec<AggExpr>,
     steps: Vec<CoordinatorStep>,

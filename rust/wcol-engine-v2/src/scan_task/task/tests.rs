@@ -2,14 +2,14 @@ use super::*;
 use crate::reducer_v2::Unsupported;
 use crate::scan_task::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::SelectionMask;
+use wcol_data::{WcolBatch, WcolColumn};
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
-use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::{
     AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
-use wcol_engine::for_v2::query::SelectionMask;
 use wcol_engine::for_v2::scan::ScanV2;
-use wcol_engine::for_v2::stream::{WcolBatch, WcolColumn};
 use wcol_reducer_v2::stream::HEADER_BYTES;
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
@@ -205,7 +205,7 @@ fn rows_to_the_coordinator_open_and_first_ask_for_a_read() {
 /// batch's bytes, not the file's: one file and partitioned files alike.
 #[test]
 fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
-    use wcol_engine::for_v2::stream::OwnedWcolBatch;
+    use wcol_data::OwnedWcolBatch;
     let rows = |values: Vec<i64>| {
         let mut batch = OwnedWcolBatch::empty();
         let n = values.len();

@@ -1,7 +1,7 @@
 //! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
 
+use crate::batch::{I64Column, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
-use crate::stream::batch::{I64Column, WcolBatch, WcolColumn};
 
 /// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
@@ -831,7 +831,7 @@ impl ScratchFrameOut {
     }
 }
 
-use crate::stream::wcs::{WCS_HEADER_BYTES, WCS_MAGIC};
+use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC};
 
 const DATA_BATCH_PREFIX: usize = 13;
 
@@ -844,7 +844,7 @@ pub fn write_data_batch_frame_header(
     proj_len: usize,
 ) -> WcolResult<usize> {
     let payload_len = DATA_BATCH_PREFIX + proj_len;
-    if payload_len > crate::stream::wcs::MAX_WCS_PAYLOAD {
+    if payload_len > crate::wcs::MAX_WCS_PAYLOAD {
         return Err(WcolError::from("WCS frame exceeds maximum size"));
     }
     let frame_len = WCS_HEADER_BYTES + payload_len;
@@ -853,7 +853,7 @@ pub fn write_data_batch_frame_header(
     }
     scratch[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
     scratch[4] = 1;
-    scratch[5] = crate::stream::wcs::FRAME_DATA_BATCH;
+    scratch[5] = crate::wcs::FRAME_DATA_BATCH;
     scratch[6..8].copy_from_slice(&0u16.to_le_bytes());
     scratch[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
     scratch[12..32].fill(0);

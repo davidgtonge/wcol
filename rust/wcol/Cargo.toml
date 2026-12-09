@@ -9,6 +9,7 @@ license = "MIT"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+wcol-data = { path = "../wcol-data" }
 wcol-engine = { path = "../wcol-engine", features = ["coordinator-iterative-ffi"] }
 wcol-plan = { path = "../wcol-plan" }
 wcol-engine-v2 = { path = "../wcol-engine-v2" }

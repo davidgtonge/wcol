@@ -90,7 +90,7 @@ fn direct_feed_includes_end() {
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
-    assert!(wire.len() >= crate::stream::wcs::WCS_HEADER_BYTES * 2);
+    assert!(wire.len() >= crate::wcs::WCS_HEADER_BYTES * 2);
 
     let mut ingress = RowBatchWcsIngress::new();
     let mut off = 0usize;

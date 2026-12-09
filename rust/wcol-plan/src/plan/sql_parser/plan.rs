@@ -7,7 +7,7 @@ use crate::program::types::{
     AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
 
-pub use crate::ir::ColumnKind;
+pub use wcol_data::catalog::ColumnKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -33,7 +33,7 @@ pub enum OutputSource {
     Column(u32),
 }
 
-pub use crate::ir::MAX_GROUP_KEYS;
+pub use wcol_data::catalog::MAX_GROUP_KEYS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {

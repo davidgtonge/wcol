@@ -1,10 +1,10 @@
 //! Scans' streams for tests: batches through the combiner, as a scan task sends them to one
 //! reducer.
 
-use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::SelectionMask;
+use wcol_data::{OwnedWcolBatch, WcolBatch};
 use wcol_engine::for_v2::program::AggExpr;
-use wcol_engine::for_v2::query::SelectionMask;
-use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::MAX_FRAME;
 

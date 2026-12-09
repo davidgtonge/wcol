@@ -1,0 +1,9 @@
+[package]
+name = "wcol-data"
+version = "0.1.0"
+edition = "2021"
+description = "WCOL's canonical data: batches, column views, dictionaries, the catalog and the WCS1 wire"
+license = "MIT"
+
+[dependencies]
+thiserror = "2"

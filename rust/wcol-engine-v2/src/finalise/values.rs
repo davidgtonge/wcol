@@ -22,8 +22,8 @@ use wcol_reducer_v2::agg::{self, Agg, State};
 use wcol_reducer_v2::frame::DecodeError;
 use wcol_reducer_v2::schema::{read_key, Part, Schema};
 
+use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::query::{push_wide_integer_column, Hll};
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 use crate::reducer_v2::frames;
 

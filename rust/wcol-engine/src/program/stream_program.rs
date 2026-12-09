@@ -1,7 +1,7 @@
 //! V2 byte-stream operator program: opcodes, cursor, catalog encoding.
 
-use crate::error::{WcolError, WcolResult};
-use crate::ir::CatalogColumn;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 
 pub const PLAN_V2: u8 = 0xFF;
 /// Physical page-copy compaction into one Parquet object (ReadAt + WritePort).
@@ -109,7 +109,7 @@ impl<'a> PlanCursor<'a> {
     }
 
     pub fn catalog(&mut self) -> WcolResult<Vec<CatalogColumn>> {
-        use crate::ir::ColumnKind;
+        use wcol_data::catalog::ColumnKind;
         self.list(|cur| {
             let kind = match cur.u8()? {
                 0 => ColumnKind::Number,
@@ -141,8 +141,8 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     out.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
     for column in catalog {
         let kind = match column.kind {
-            crate::ir::ColumnKind::Number => 0u8,
-            crate::ir::ColumnKind::Text => 1u8,
+            wcol_data::catalog::ColumnKind::Number => 0u8,
+            wcol_data::catalog::ColumnKind::Text => 1u8,
         };
         out.push(kind);
         out.extend_from_slice(&column.physical.to_le_bytes());

@@ -10,7 +10,7 @@ use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
 
 use crate::port_budget::Slots;
-use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::AggExpr;
 use wcol_engine::for_v2::program::{check_aggregates, AggKind, HashReducerProgram};
 use wcol_engine::for_v2::query::is_float;

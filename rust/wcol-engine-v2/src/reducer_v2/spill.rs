@@ -7,7 +7,7 @@
 //! length, which only the writes know. Runs are never deleted here: the host sweeps the task's
 //! runs when it ends (hosting decision 3).
 
-use wcol_engine::for_v2::error::{WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::spill::{
     encode_run_put_open, encode_run_read_open, run_object_key, RunPutPlan, RunReadPlan,
     RUN_PART_BYTES, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,

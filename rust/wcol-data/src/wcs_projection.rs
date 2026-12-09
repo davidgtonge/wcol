@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::error::{WcolError, WcolResult};
-use crate::stream::projection::{decode_projection_columns, DecodedProjectionColumn};
-use crate::stream::{DictionaryValues, OwnedWcolBatch};
+use crate::projection::{decode_projection_columns, DecodedProjectionColumn};
+use crate::{DictionaryValues, OwnedWcolBatch};
 
 pub fn owned_batch_from_projection_body_with_dicts(
     body: &[u8],

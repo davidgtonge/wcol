@@ -19,7 +19,7 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
     let wire = egress.drain_to_vec().unwrap();
     let mut off = 0;
     let mut data_frames = 0usize;
-    while off + crate::stream::wcs::WCS_HEADER_BYTES <= wire.len() {
+    while off + crate::wcs::WCS_HEADER_BYTES <= wire.len() {
         let payload = u32::from_le_bytes(wire[off + 8..off + 12].try_into().unwrap()) as usize;
         assert!(
             payload <= MAX_WCS_PAYLOAD,
@@ -28,7 +28,7 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
         if wire[off + 5] == FRAME_DATA_BATCH {
             data_frames += 1;
         }
-        off += crate::stream::wcs::WCS_HEADER_BYTES + payload;
+        off += crate::wcs::WCS_HEADER_BYTES + payload;
     }
     assert_eq!(off, wire.len());
     assert!(
@@ -108,7 +108,7 @@ fn dictionary_egress_holds_one_frame() {
     batch.set_row_count(20_000).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
-    let header = crate::stream::wcs::WCS_HEADER_BYTES;
+    let header = crate::wcs::WCS_HEADER_BYTES;
     assert!(egress.pending_bytes() > 0);
     assert!(
         egress.pending_bytes() <= header + MAX_WCS_PAYLOAD,
@@ -161,7 +161,7 @@ fn later_oversized_dictionary_entry_keeps_failing() {
 fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     const STREAMS: usize = 100;
     const ENTRIES: usize = 2_500;
-    let header = crate::stream::wcs::WCS_HEADER_BYTES;
+    let header = crate::wcs::WCS_HEADER_BYTES;
     let frame_cap = header + MAX_WCS_PAYLOAD;
     let mut egresses = Vec::with_capacity(STREAMS);
     let mut peak_one = 0usize;
@@ -208,34 +208,12 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     drop(egresses);
     let per_stream: Vec<usize> = ingresses.iter().map(retained_dictionary_bytes).collect();
     let total: usize = per_stream.iter().sum();
-    let snap = crate::formats::parquet::alloc_track::snapshot();
     eprintln!(
-        "dict_streams={STREAMS} entries={ENTRIES} dict_bytes_per_stream={} dict_bytes_total={total} peak_frame_bytes={peak_one} frame_cap={frame_cap} simultaneous_frames_after_push={simultaneous} rust_live_bytes={} rust_peak_bytes={} wasm_linear_bytes={}",
+        "dict_streams={STREAMS} entries={ENTRIES} dict_bytes_per_stream={} dict_bytes_total={total} peak_frame_bytes={peak_one} frame_cap={frame_cap} simultaneous_frames_after_push={simultaneous}",
         per_stream[0],
-        snap.live_bytes,
-        snap.peak_bytes,
-        snap.wasm_linear_bytes
     );
     assert!(per_stream.iter().all(|bytes| *bytes > 80_000));
     assert_eq!(per_stream.iter().min(), per_stream.iter().max());
     assert!(peak_one <= frame_cap);
     assert!(host_held <= frame_cap);
-    if snap.live_bytes > 0 {
-        assert!(
-            snap.live_bytes >= total / 2,
-            "live {} is below retained dictionaries {total}",
-            snap.live_bytes
-        );
-        assert!(
-            snap.live_bytes < total.saturating_mul(4).saturating_add(32 * 1024 * 1024),
-            "live {} is far above retained dictionaries {total}",
-            snap.live_bytes
-        );
-        assert!(
-            snap.peak_bytes < 128 * 1024 * 1024,
-            "peak rust {} exceeds 128 MiB for {} dictionary bytes",
-            snap.peak_bytes,
-            total
-        );
-    }
 }

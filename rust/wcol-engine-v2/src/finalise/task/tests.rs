@@ -16,14 +16,13 @@ use crate::testutil::{
 };
 use std::sync::Arc;
 
+use wcol_data::wcs::{encode_frame, FRAME_END};
+use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_engine::for_v2::program::{
     AggExpr, AggKind, CoordinatorStep, ExportColumn, SortKey, SortTarget,
 };
-use wcol_engine::for_v2::rows::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
-use wcol_engine::for_v2::stream::{
-    encode_frame, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_END,
-};
 
 /// The planner's group target, a reducer's and a merging finaliser's.
 const TARGET: u64 = 16 << 20;

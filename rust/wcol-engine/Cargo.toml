@@ -6,6 +6,7 @@ description = "WCOL execution engine (no SQL parser)"
 license = "MIT"
 
 [dependencies]
+wcol-data = { path = "../wcol-data" }
 thiserror = "2"
 compact-parquet-thrift = "0.4.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -5,8 +5,8 @@ use wcol_reducer_v2::Invalid;
 use super::*;
 use crate::scan_task::combine::testing::scan_stream;
 use crate::testutil::{groups_of, wcs_frames};
+use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::program::{AggExpr, AggKind as Kind};
-use wcol_engine::for_v2::stream::OwnedWcolBatch;
 use wcol_reducer_v2::stream::FrameKind;
 
 const URL: u32 = 0;

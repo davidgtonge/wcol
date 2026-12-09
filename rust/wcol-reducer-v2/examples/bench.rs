@@ -23,8 +23,8 @@ use partials::{
     frames_of, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
     PartialStat, INT_FLAGS,
 };
+use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 use wcol_engine::ops::query::hll::Hll;
-use wcol_engine::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 use wcol_reducer_v2::agg::Agg;
 use wcol_reducer_v2::schema::{AggSpec, Schema};
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME};

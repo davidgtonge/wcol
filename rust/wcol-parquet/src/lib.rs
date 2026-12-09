@@ -789,9 +789,9 @@ impl Scanner {
                 wcol_predicate::ColumnMeta {
                     kind: match physical {
                         Physical::ByteArray | Physical::FixedLenByteArray(_) => {
-                            wcol_predicate::ColumnKind::Text
+                            wcol_data::catalog::ColumnKind::Text
                         }
-                        _ => wcol_predicate::ColumnKind::Number,
+                        _ => wcol_data::catalog::ColumnKind::Number,
                     },
                     physical: physical_tag(physical),
                 }

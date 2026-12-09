@@ -22,5 +22,5 @@ pub use batch::{
 pub use compile::compile;
 pub use float::FloatPred;
 pub use integer::IntPred;
-pub use spec::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
+pub use spec::{CmpOp, ColumnMeta, Literal, Predicate};
 pub use text::TextPred;

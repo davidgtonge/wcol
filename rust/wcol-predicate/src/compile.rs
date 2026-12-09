@@ -4,8 +4,9 @@ use crate::batch::{CompiledPredicate, Filter};
 use crate::float as float_pred;
 use crate::integer as int_pred;
 use crate::integer::IntPred;
-use crate::spec::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
+use crate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
+use wcol_data::catalog::ColumnKind;
 
 /// Compile plan filters. `None` means a filter shape these kernels do not run.
 pub fn compile(predicates: &[Predicate], columns: &[ColumnMeta]) -> Option<Vec<Filter>> {

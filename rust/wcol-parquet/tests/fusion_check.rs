@@ -1,5 +1,6 @@
 //! Independent INT32 fusion oracle: known values, not fused-vs-materialize on one decoder.
 
+use wcol_data::catalog::ColumnKind;
 use wcol_parquet::decode::plain;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
@@ -7,7 +8,7 @@ use wcol_parquet::selection::Selection;
 use wcol_parquet::state::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::mask::{count, for_each_set, retain};
-use wcol_predicate::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
+use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 /// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
 fn plan(physical: i32, materialize: bool, specs: &[Predicate]) -> ColumnPlan {

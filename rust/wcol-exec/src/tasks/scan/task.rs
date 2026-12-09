@@ -590,16 +590,7 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
     }
     let meta: Vec<wcol_predicate::ColumnMeta> = planned
         .iter()
-        .map(|&catalog_id| {
-            let col = &program.catalog[catalog_id as usize];
-            wcol_predicate::ColumnMeta {
-                kind: match col.physical {
-                    6 | 7 => wcol_predicate::ColumnKind::Text,
-                    _ => wcol_predicate::ColumnKind::Number,
-                },
-                physical: col.physical,
-            }
-        })
+        .map(|&catalog_id| wcol_predicate::ColumnMeta::of(&program.catalog[catalog_id as usize]))
         .collect();
     let plan = wcol_parquet::plan_fusion(&specs, &meta);
     let mut fused_slots = vec![false; planned.len()];

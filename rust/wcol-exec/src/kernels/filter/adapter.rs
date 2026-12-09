@@ -1,19 +1,19 @@
-//! What [`wcol_predicate`] needs of the engine's columns: their kinds, and views of a batch's
-//! columns. Both go once there is one column view and one `ColumnKind`.
+//! Views of a batch's columns as [`wcol_predicate`] reads them. They go once there is one
+//! column view.
 
 use std::sync::Arc;
 
 use super::{ColRef, Cols};
 use wcol_data::catalog::CatalogColumn;
 use wcol_predicate::batch::{ColView, DictScratch, Filter};
-use wcol_predicate::spec::{ColumnKind as SpecKind, ColumnMeta};
+use wcol_predicate::ColumnMeta;
 use wcol_predicate::Predicate;
 
 pub(crate) use wcol_predicate::batch::Filter as PredColumnFilter;
 
 /// Compile plan filters. `None` means a filter shape this engine does not run.
 pub(crate) fn compile(predicates: &[Predicate], catalog: &[CatalogColumn]) -> Option<Vec<Filter>> {
-    let columns: Vec<ColumnMeta> = catalog.iter().map(to_meta).collect();
+    let columns: Vec<ColumnMeta> = catalog.iter().map(ColumnMeta::of).collect();
     wcol_predicate::compile(predicates, &columns)
 }
 
@@ -66,16 +66,6 @@ pub(crate) fn evaluate_conjunction(
     }
     let views = cols_to_views(cols);
     wcol_predicate::evaluate_conjunction(filters, scratch, &views, mask)
-}
-
-fn to_meta(column: &CatalogColumn) -> ColumnMeta {
-    ColumnMeta {
-        kind: match column.kind {
-            wcol_data::catalog::ColumnKind::Number => SpecKind::Number,
-            wcol_data::catalog::ColumnKind::Text => SpecKind::Text,
-        },
-        physical: column.physical,
-    }
 }
 
 fn cols_to_views<'a>(cols: &Cols<'a>) -> Vec<Option<ColView<'a>>> {

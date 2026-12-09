@@ -2,14 +2,9 @@
 //! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter); and
 //! what compiling needs to know of a column.
 
-use crate::float_key::float_key;
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
-/// What a scan column is, for filters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColumnKind {
-    Number,
-    Text,
-}
+use crate::float_key::float_key;
 
 /// Minimal column metadata for compile. `physical` is the Parquet physical type tag
 /// (`4` FLOAT, `5` DOUBLE).
@@ -20,6 +15,13 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
+    pub fn of(column: &CatalogColumn) -> Self {
+        Self {
+            kind: column.kind,
+            physical: column.physical,
+        }
+    }
+
     pub fn is_float(self) -> bool {
         matches!(self.physical, 4 | 5)
     }

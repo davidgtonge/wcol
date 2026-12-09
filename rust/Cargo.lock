@@ -551,6 +551,7 @@ dependencies = [
  "criterion",
  "memchr",
  "rustc-hash",
+ "wcol-data",
 ]
 
 [[package]]

@@ -242,14 +242,9 @@ impl ParquetScanV2 {
         counters
     }
 
-    /// What this scan reserved, by part, and the most of each it has held.
+    /// What this scan reserved, by part, and the most of the dictionary copy it has held.
     pub fn memory(&self) -> ScanMemory {
-        let counters = self.scanner.counters();
         ScanMemory {
-            page_peak: counters.page_arena_peak,
-            dictionary_peak: counters.dictionary_peak,
-            string_peak: counters.string_peak,
-            read_peak: counters.read_peak,
             dictionary_copy_peak: self.lending.dict_held_peak,
             ..self.reserved
         }

@@ -327,7 +327,8 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     }
     let ns = |n: u64| n as f64 / 1e6;
     let avg = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
-    let batch_avg = avg(pipeline.batch_rows, pipeline.batches);
+    let scanner = &pipeline.scanner;
+    let batch_avg = avg(scanner.batch_rows, scanner.batches);
     let mut out = json!({
         "ms": ms(wall),
         "peak_bytes": peak_bytes,
@@ -397,17 +398,15 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "port_output_ms": ns(pipeline.reduce_output_ns),
             },
             "copy": {
-                "decompressed_bytes": pipeline.copy.decompressed_bytes,
-                "materialized_bytes": pipeline.copy.materialized_bytes,
-                "key_bytes_constructed": pipeline.copy.key_bytes_constructed,
-                "key_bytes_retained": pipeline.copy.key_bytes_retained,
-                "frame_bytes_emitted": pipeline.copy.frame_bytes_emitted,
-                "batches": pipeline.batches,
-                "batch_rows": pipeline.batch_rows,
+                "decompressed_bytes": scanner.decompressed_bytes,
+                "materialized_bytes": scanner.materialized_bytes,
+                "key_bytes_constructed": pipeline.keying.key_bytes_constructed,
+                "frame_bytes_emitted": pipeline.combine.bytes_emitted,
+                "batches": scanner.batches,
+                "batch_rows": scanner.batch_rows,
                 "batch_rows_avg": batch_avg,
-                "page_arena_peak": pipeline.page_arena_peak,
             },
-            "scan_memory": scan_memory(&pipeline.scan_memory),
+            "scan_memory": scan_memory(&pipeline.scan_memory, scanner),
         },
     });
     out["task_kind"] = json!(task_kind);
@@ -419,16 +418,19 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
 
 /// Each scan memory part's reservation beside the most of it a scan held (`null` where use
 /// is not measured: those parts are used whole).
-fn scan_memory(m: &wcol_engine_v2::scan_task::ScanMemory) -> Value {
+fn scan_memory(
+    m: &wcol_engine_v2::scan_task::ScanMemory,
+    scanner: &wcol_engine_v2::scan_task::Counters,
+) -> Value {
     let r = m.reserved;
     let part = |reserved: usize, peak: Option<u64>| json!({ "reserved": reserved, "peak": peak });
     json!({
-        "pages": part(r.pages, Some(m.page_peak)),
-        "dictionaries": part(r.dictionaries, Some(m.dictionary_peak)),
+        "pages": part(r.pages, Some(scanner.page_arena_peak)),
+        "dictionaries": part(r.dictionaries, Some(scanner.dictionary_peak)),
         "dictionary_copy": part(m.dictionary_copy_reserved, Some(m.dictionary_copy_peak)),
-        "strings": part(r.strings, Some(m.string_peak)),
+        "strings": part(r.strings, Some(scanner.string_peak)),
         "outputs": part(r.outputs, None),
-        "reads": part(r.reads, Some(m.read_peak)),
+        "reads": part(r.reads, Some(scanner.read_peak)),
         "header": part(r.header, None),
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),

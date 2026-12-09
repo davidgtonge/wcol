@@ -10,7 +10,7 @@ use crate::row_sink::RowSink;
 use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as TaskAction, ScanTask};
 use crate::scan_task::timings::{since, tick, Timings};
-use crate::scan_task::{CopyStats, KeyingStats};
+use crate::scan_task::KeyingStats;
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{
     decode_page_copy, plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT,
@@ -37,15 +37,9 @@ pub struct PipelineStats {
     pub reduce_input_ns: u64,
     /// Nanoseconds copying reducer output into the slot.
     pub reduce_output_ns: u64,
-    /// Logical copy-boundary bytes the scan observed.
-    pub copy: CopyStats,
-    /// Batches the scanner lent.
-    pub batches: u64,
-    /// Rows in those batches.
-    pub batch_rows: u64,
-    /// Peak live page-arena bytes across scans.
-    pub page_arena_peak: u64,
-    /// Scan memory reserved and held, each part's largest across scans.
+    /// The scanner's own counters, summed across scans, and each peak the largest.
+    pub scanner: wcol_scanner_v2::Counters,
+    /// Scan memory reserved, each part's largest across scans.
     pub scan_memory: crate::scan_task::ScanMemory,
 }
 
@@ -59,10 +53,7 @@ impl PipelineStats {
         self.reduce_wait_ns += other.reduce_wait_ns;
         self.reduce_input_ns += other.reduce_input_ns;
         self.reduce_output_ns += other.reduce_output_ns;
-        self.copy.absorb(other.copy);
-        self.batches += other.batches;
-        self.batch_rows += other.batch_rows;
-        self.page_arena_peak = self.page_arena_peak.max(other.page_arena_peak);
+        self.scanner += other.scanner;
         self.scan_memory = self.scan_memory.larger(other.scan_memory);
     }
 }
@@ -363,20 +354,14 @@ impl StreamPoolSession {
     /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
     pub fn pipeline_stats(&self) -> PipelineStats {
         match &self.driver {
-            Driver::ScanV2(scan) => {
-                let counters = scan.task.counters();
-                PipelineStats {
-                    combine: scan.task.combine_stats(),
-                    keying: scan.task.keying_stats(),
-                    scan: scan.task.timings(),
-                    copy: scan.task.copy_stats(),
-                    batches: counters.batches,
-                    batch_rows: counters.batch_rows,
-                    page_arena_peak: counters.page_arena_peak,
-                    scan_memory: scan.task.memory(),
-                    ..PipelineStats::default()
-                }
-            }
+            Driver::ScanV2(scan) => PipelineStats {
+                combine: scan.task.combine_stats(),
+                keying: scan.task.keying_stats(),
+                scan: scan.task.timings(),
+                scanner: scan.task.counters(),
+                scan_memory: scan.task.memory(),
+                ..PipelineStats::default()
+            },
             Driver::ReducerV2(v2) => PipelineStats {
                 reduce: v2.reducer.stats(),
                 reduce_wait_polls: v2.wait_polls,

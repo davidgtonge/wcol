@@ -2,7 +2,6 @@
 //! the task that runs them.
 
 pub mod combine;
-pub mod copy_stats;
 pub mod program;
 pub mod scan_memory;
 pub mod source;
@@ -12,6 +11,5 @@ pub mod task;
 pub mod timings;
 
 pub use combine::KeyingStats;
-pub use copy_stats::CopyStats;
 pub use scan_memory::ScanMemory;
 pub use wcol_scanner_v2::Counters;

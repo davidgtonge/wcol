@@ -9,7 +9,7 @@
 
 pub mod arena;
 mod bytes;
-mod clock;
+pub mod clock;
 pub mod codec;
 pub mod column;
 pub mod counters;

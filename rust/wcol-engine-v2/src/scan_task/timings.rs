@@ -2,8 +2,7 @@
 //! there the counters stay 0. Each count is one clock read either side of a batch's work, not
 //! a row's.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
+pub(crate) use wcol_scanner_v2::clock::{since, tick};
 
 /// Nanoseconds of a scan task's steps, by what they did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,28 +44,5 @@ impl Timings {
         self.flush += other.flush;
         self.write += other.write;
         self.resume += other.resume;
-    }
-}
-
-/// A clock reading: none on Wasm, where `Instant::now` panics. The pool's drivers time
-/// themselves with it too.
-#[derive(Clone, Copy)]
-pub(crate) struct Tick(#[cfg(not(target_arch = "wasm32"))] Instant);
-
-pub(crate) fn tick() -> Tick {
-    Tick(
-        #[cfg(not(target_arch = "wasm32"))]
-        Instant::now(),
-    )
-}
-
-/// Nanoseconds since `tick`.
-pub(crate) fn since(tick: Tick) -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    return u64::try_from(tick.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = tick;
-        0
     }
 }

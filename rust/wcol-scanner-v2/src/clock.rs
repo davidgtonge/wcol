@@ -1,4 +1,5 @@
-//! Native batch clocks for source split. Wasm has no clock here, so the counters stay 0.
+//! Native batch clocks for source split, and for the engine's tasks. Wasm has no clock here,
+//! where `Instant::now` panics, so the counters stay 0.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -19,17 +20,19 @@ impl SourceNs {
     }
 }
 
+/// A clock reading: none on Wasm.
 #[derive(Clone, Copy)]
-pub(crate) struct Tick(#[cfg(not(target_arch = "wasm32"))] Instant);
+pub struct Tick(#[cfg(not(target_arch = "wasm32"))] Instant);
 
-pub(crate) fn tick() -> Tick {
+pub fn tick() -> Tick {
     Tick(
         #[cfg(not(target_arch = "wasm32"))]
         Instant::now(),
     )
 }
 
-pub(crate) fn since(tick: Tick) -> u64 {
+/// Nanoseconds since `tick`.
+pub fn since(tick: Tick) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     return u64::try_from(tick.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
     #[cfg(target_arch = "wasm32")]

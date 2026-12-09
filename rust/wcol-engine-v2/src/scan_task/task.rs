@@ -277,7 +277,8 @@ impl ScanTask {
         counters
     }
 
-    /// What the scan reserved, by part, and the most of each it has held.
+    /// What the scan reserved, by part, and the most of the dictionary copy it has held: the
+    /// scanner's parts' peaks are its [`Self::counters`].
     pub fn memory(&self) -> super::ScanMemory {
         self.source.memory()
     }
@@ -295,20 +296,6 @@ impl ScanTask {
         match &self.output {
             Output::Rows(_) => super::KeyingStats::default(),
             Output::Combine(combines) => combines.keying_stats(),
-        }
-    }
-
-    /// Logical bytes written at copy boundaries. Allocation policy is unchanged.
-    pub fn copy_stats(&self) -> super::CopyStats {
-        let counters = self.counters();
-        let keying = self.keying_stats();
-        let combine = self.combine_stats();
-        super::CopyStats {
-            decompressed_bytes: counters.decompressed_bytes,
-            materialized_bytes: counters.materialized_bytes,
-            key_bytes_constructed: keying.key_bytes_constructed,
-            key_bytes_retained: None,
-            frame_bytes_emitted: combine.bytes_emitted,
         }
     }
 

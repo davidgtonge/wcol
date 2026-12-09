@@ -793,7 +793,9 @@ fn set_int(w: &mut [u64], value: i128) {
 }
 
 /// DuckDB's DOUBLE total order as `u64`: `-0.0` and `0.0` share a key, and every NaN shares
-/// the greatest key, so MIN skips NaN unless it is the only value and MAX returns it.
+/// the greatest key, so MIN skips NaN unless it is the only value and MAX returns it. The
+/// kernels' copy is `wcol_predicate::float_key`; this crate depends on nothing, so it keeps its
+/// own, and a test holds the two equal.
 fn float_key(v: f64) -> u64 {
     let bits = canonical(v).to_bits();
     if bits >> 63 == 1 {
@@ -835,6 +837,30 @@ mod tests {
     use super::*;
     use crate::testutil::hll::Hll;
     use crate::testutil::Rng;
+
+    #[test]
+    fn float_keys_equal_the_kernels() {
+        let values = [
+            f64::NEG_INFINITY,
+            -1.5,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            2.5,
+            f64::INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ];
+        for v in values {
+            let key = float_key(v);
+            assert_eq!(key, wcol_predicate::float_key::float_key(v), "{v}");
+            assert_eq!(
+                key_to_f64(key).to_bits(),
+                wcol_predicate::float_key::key_to_f64(key).to_bits(),
+                "{v}"
+            );
+        }
+    }
 
     #[test]
     fn a_new_row_holds_what_merging_into_an_empty_row_does() {

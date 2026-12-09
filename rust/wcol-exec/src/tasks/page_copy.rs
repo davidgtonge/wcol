@@ -5,9 +5,11 @@
 //! Its output is the leading magic, every chunk's bytes in plan order, then the footer. The
 //! footer is built at open, since where each chunk lands follows from the plan alone.
 
+pub mod program;
+
 use std::collections::VecDeque;
 
-use crate::program::PageCopyProgram;
+use crate::tasks::page_copy::program::PageCopyProgram;
 use compact_parquet_thrift::encode::{
     write_footer, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError, RowGroupFooter,
     MAGIC_LEN, UNCOMPRESSED,
@@ -260,7 +262,7 @@ fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{CopiedChunk, CopiedRowGroup};
+    use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
     use wcol_data::catalog::ColumnKind;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.

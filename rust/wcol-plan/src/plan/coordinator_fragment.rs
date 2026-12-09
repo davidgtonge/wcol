@@ -1,6 +1,6 @@
-//! Coordinator steps taken off a physical plan. The wire format lives in [`wcol_exec::program::coordinator`].
+//! Coordinator steps taken off a physical plan. The wire format lives in [`wcol_exec::tasks::finalise::coordinator`].
 
-use wcol_exec::program::coordinator::*;
+use wcol_exec::tasks::finalise::coordinator::*;
 
 use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
 

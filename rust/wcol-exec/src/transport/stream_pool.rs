@@ -1,7 +1,6 @@
 //! Fixed input mailboxes and logical output ports (up to 128 each, see below)
 //! backed by one bounded egress buffer per logical output port.
 
-use crate::program::decode_page_copy;
 use crate::program::stream_program::{
     plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
 };
@@ -9,6 +8,7 @@ use crate::tasks::finalise::{
     decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Rows, Streamed, Tail,
 };
 use crate::tasks::iterative::ResidentExec;
+use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReducerV2;
 use crate::tasks::row_sink::RowSink;

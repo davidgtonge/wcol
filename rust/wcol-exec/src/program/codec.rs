@@ -1,9 +1,13 @@
-//! Binary codecs for predicates, aggregates, sort keys, and the byte helpers they share.
+//! Binary codecs for predicates, aggregates, sort keys and a partials' schema inputs, and the
+//! byte helpers they share.
 //!
 //! Logical-plan framing stays in the planner. Fragment codecs call these functions so a
 //! predicate has one encoding.
 
+use super::stream_program::{encode_catalog, PlanCursor};
 use super::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,8 +400,6 @@ mod varint_tests {
 #[cfg(test)]
 mod list_tests {
     use super::*;
-    use crate::program::coordinator::decode_coordinator_steps;
-    use crate::program::stream_program::PlanCursor;
 
     #[test]
     fn a_list_count_beyond_the_input_is_rejected_before_allocating() {
@@ -409,10 +411,6 @@ mod list_tests {
         );
         assert!(PlanCursor::new(&wire).list(PlanCursor::u32).is_err());
         assert!(PlanCursor::new(&wire).catalog().is_err());
-        // Coordinator steps: version 1, then a huge step count.
-        let mut steps = vec![1];
-        steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_coordinator_steps(&steps).is_err());
     }
 
     #[test]
@@ -423,4 +421,42 @@ mod list_tests {
         push_u32(&mut wire, 9);
         assert_eq!(read_list(&mut &wire[..], read_u32), Ok(vec![7, 9]));
     }
+}
+
+/// What a partials' schema is derived from: the catalog, the group by and the aggregates. Hash
+/// reducer programs and the v2 host's programs carry them the same way.
+pub fn encode_schema_inputs(
+    out: &mut Vec<u8>,
+    catalog: &[CatalogColumn],
+    group_by: &[u32],
+    aggregates: &[AggExpr],
+) {
+    encode_catalog(out, catalog);
+    push_u32(out, group_by.len() as u32);
+    for column in group_by {
+        push_u32(out, *column);
+    }
+    let mut encoded_aggs = Vec::new();
+    push_u32(&mut encoded_aggs, aggregates.len() as u32);
+    for agg in aggregates {
+        encode_agg(agg, &mut encoded_aggs);
+    }
+    push_u32(out, encoded_aggs.len() as u32);
+    out.extend_from_slice(&encoded_aggs);
+}
+
+/// The schema inputs [`encode_schema_inputs`] wrote.
+pub fn decode_schema_inputs(
+    cur: &mut PlanCursor<'_>,
+) -> WcolResult<(Vec<CatalogColumn>, Vec<u32>, Vec<AggExpr>)> {
+    let catalog = cur.catalog()?;
+    let group_by = cur.list(PlanCursor::u32)?;
+    let agg_bytes = cur.u32()? as usize;
+    let mut agg_cur = cur.bytes(agg_bytes)?;
+    let aggregates = read_list(&mut agg_cur, decode_agg)
+        .map_err(|err| WcolError::msg(format!("aggregate: {err:?}")))?;
+    if !agg_cur.is_empty() {
+        return Err(WcolError::from("trailing bytes in aggregates"));
+    }
+    Ok((catalog, group_by, aggregates))
 }

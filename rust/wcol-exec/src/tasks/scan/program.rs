@@ -1,6 +1,9 @@
 //! The v2 host's scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
+pub mod ingest;
+pub mod scanner;
+
 use crate::kernels::kmeans::KMeansConfig;
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
@@ -8,11 +11,13 @@ use crate::program::codec::{
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
     read_var_signed, read_var_u32, LogicalWireError,
 };
-use crate::program::scan::{chunk_columns, groups_footer, ScanFooter, ScanV2, ScanV2Error};
-use crate::program::scan::{decode_scan_v2, encode_scan_v2};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN_V2};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
-use crate::program::{IngestGroup, IngestGroupChunk};
+use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
+use crate::tasks::scan::program::scanner::{
+    chunk_columns, groups_footer, ScanFooter, ScanV2, ScanV2Error,
+};
+use crate::tasks::scan::program::scanner::{decode_scan_v2, encode_scan_v2};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};

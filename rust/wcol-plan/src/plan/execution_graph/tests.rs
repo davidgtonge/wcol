@@ -4,8 +4,8 @@ use crate::plan::{plan_query_graph, PhysicalPlannerConfig};
 use std::path::PathBuf;
 use wcol_exec::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
 use wcol_exec::program::types::NodeId;
-use wcol_exec::program::HashReducerProgram;
 use wcol_exec::tasks::finalise::FinaliseInput;
+use wcol_exec::tasks::reduce::program::HashReducerProgram;
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, Plan};
 
@@ -329,9 +329,10 @@ fn each_partitions_reducer_spills_to_its_own_session() {
     let reducer = count_by_a(Some((1 << 20, 0)));
     let program = hash_reducer_program(&reducer, 3).encode();
     assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, OP_HASH_REDUCER_V2]);
-    let decoded =
-        wcol_exec::program::decode_hash_reducer_program(&mut PlanCursor::new(&program[6..]))
-            .unwrap();
+    let decoded = wcol_exec::tasks::reduce::program::decode_hash_reducer_program(
+        &mut PlanCursor::new(&program[6..]),
+    )
+    .unwrap();
     assert_eq!(decoded.spill, Some((1 << 20, 3)));
     assert_eq!(decoded.group_by, reducer.group_by);
     assert_eq!(decoded.rank, reducer.rank);
@@ -418,7 +419,7 @@ fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 #[test]
 fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
-    use wcol_exec::program::ScanV2;
+    use wcol_exec::tasks::scan::program::scanner::ScanV2;
     use wcol_exec::tasks::scan::program::{decode_scan_program, RowSend, Rows, ScanSource};
     let catalog = crate::plan::catalog_from_footer(&flat_footer());
     let program = ScanProgram {
@@ -457,7 +458,10 @@ fn built(
     sql: &str,
     reducers: u32,
     export_rows: Option<u32>,
-) -> (ExecutionPlan, Vec<wcol_exec::program::CoordinatorStep>) {
+) -> (
+    ExecutionPlan,
+    Vec<wcol_exec::tasks::finalise::coordinator::CoordinatorStep>,
+) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
     config.parquet_row_group_rows = export_rows;
@@ -523,7 +527,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
-    use wcol_exec::program::CoordinatorStep;
+    use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, _) = built(sql, 2, Some(4096));
     assert_eq!(

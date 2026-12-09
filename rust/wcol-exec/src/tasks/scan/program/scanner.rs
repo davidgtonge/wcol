@@ -9,7 +9,7 @@ use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
-use crate::program::IngestGroup;
+use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
 
 /// The most memory a scanner v2 scan may hold ([`scan_bytes`]): what a node can give a scan

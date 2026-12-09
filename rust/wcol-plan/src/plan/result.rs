@@ -16,9 +16,9 @@ use wcol_data::{
     FRAME_DICTIONARY,
 };
 use wcol_exec::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireError};
-use wcol_exec::program::coordinator::CoordinatorStep;
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 
 /// One result column: its name and the row-frame column id that holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,7 +242,7 @@ pub fn export_steps(
                 }
             }
         };
-        export.push(wcol_exec::program::ExportColumn {
+        export.push(wcol_exec::tasks::finalise::coordinator::ExportColumn {
             name: result.name.clone(),
             optional,
             physical,

@@ -22,10 +22,11 @@ use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
-use wcol_exec::program::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::program::types::NodeId;
-use wcol_exec::program::{
-    groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::tasks::scan::program::ingest::IngestGroup;
+use wcol_exec::tasks::scan::program::scanner::{
+    groups_footer, size_scan, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
 use wcol_parquet::{plan_footer, Plan};

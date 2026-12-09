@@ -13,7 +13,7 @@ use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
 use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
 };
-use wcol_exec::program::{IngestGroup, IngestGroupChunk};
+use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
 /// What one node's scan reads, before the job sizes it.

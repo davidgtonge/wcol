@@ -1,8 +1,8 @@
 use super::*;
 use crate::kernels::kmeans::KMeansConfig;
-use crate::program::scan::fixtures::{catalog, two_row_groups};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::{AggKind, SortTarget};
+use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_predicate::{CmpOp, Literal};
 
 const SIZED: ScanV2 = ScanV2 {

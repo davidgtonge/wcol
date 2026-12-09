@@ -3,7 +3,9 @@
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
+use wcol_exec::tasks::page_copy::program::{
+    encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
+};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
@@ -110,7 +112,8 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use wcol_exec::program::{decode_page_copy, PlanCursor};
+    use wcol_exec::program::PlanCursor;
+    use wcol_exec::tasks::page_copy::program::decode_page_copy;
     use wcol_parquet::open_plan;
 
     /// The fixture's footer as one of our own shards: page copy only takes the

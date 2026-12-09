@@ -16,7 +16,9 @@ use std::path::Path;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_exec::program::row_id::{row_id, RowPosition};
-use wcol_exec::program::{scan_bytes, size_scan, Reads, ScanV2, SCAN_BYTES_LIMIT};
+use wcol_exec::tasks::scan::program::scanner::{
+    scan_bytes, size_scan, Reads, ScanV2, SCAN_BYTES_LIMIT,
+};
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};

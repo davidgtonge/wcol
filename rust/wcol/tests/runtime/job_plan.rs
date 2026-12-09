@@ -17,7 +17,7 @@ use jobs::{
     native, native_answer, native_orders, query, same_answer,
 };
 use wcol::run_native::{run_native, NativeError, Order};
-use wcol_exec::program::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,

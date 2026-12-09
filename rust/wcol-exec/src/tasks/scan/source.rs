@@ -17,9 +17,9 @@ use wcol_parquet::{reservation, Action, Batch, Column, Error, Event, Scanner};
 use super::scan_memory::ScanMemory;
 
 use crate::program::row_id::{row_id, RowPosition};
-use crate::program::scan::{dictionary_copy_bytes, scan_config};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+use crate::tasks::scan::program::scanner::{dictionary_copy_bytes, scan_config};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 

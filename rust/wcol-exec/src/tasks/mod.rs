@@ -3,7 +3,7 @@
 
 pub mod finalise;
 pub mod iterative;
-pub(crate) mod page_copy;
+pub mod page_copy;
 pub mod reduce;
 pub(crate) mod row_sink;
 pub mod scan;

@@ -1,8 +1,10 @@
-//! The hash reducer program's wire, and the partials' schema inputs it shares with the v2
-//! host's programs.
+//! The hash reducer program's wire.
 
-use crate::program::codec::{decode_agg, encode_agg, push_u32, push_u64, read_list};
-use crate::program::stream_program::{encode_catalog, PlanCursor};
+use crate::program::codec::{
+    decode_agg, decode_schema_inputs, encode_agg, encode_schema_inputs, push_u32, push_u64,
+    read_list,
+};
+use crate::program::stream_program::PlanCursor;
 use crate::program::types::AggExpr;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -52,44 +54,6 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         push_u32(out, encoded.len() as u32);
         out.extend_from_slice(&encoded);
     }
-}
-
-/// What a partials' schema is derived from: the catalog, the group by and the aggregates. Hash
-/// reducer programs and the v2 host's programs carry them the same way.
-pub fn encode_schema_inputs(
-    out: &mut Vec<u8>,
-    catalog: &[CatalogColumn],
-    group_by: &[u32],
-    aggregates: &[AggExpr],
-) {
-    encode_catalog(out, catalog);
-    push_u32(out, group_by.len() as u32);
-    for column in group_by {
-        push_u32(out, *column);
-    }
-    let mut encoded_aggs = Vec::new();
-    push_u32(&mut encoded_aggs, aggregates.len() as u32);
-    for agg in aggregates {
-        encode_agg(agg, &mut encoded_aggs);
-    }
-    push_u32(out, encoded_aggs.len() as u32);
-    out.extend_from_slice(&encoded_aggs);
-}
-
-/// The schema inputs [`encode_schema_inputs`] wrote.
-pub fn decode_schema_inputs(
-    cur: &mut PlanCursor<'_>,
-) -> WcolResult<(Vec<CatalogColumn>, Vec<u32>, Vec<AggExpr>)> {
-    let catalog = cur.catalog()?;
-    let group_by = cur.list(PlanCursor::u32)?;
-    let agg_bytes = cur.u32()? as usize;
-    let mut agg_cur = cur.bytes(agg_bytes)?;
-    let aggregates = read_list(&mut agg_cur, decode_agg)
-        .map_err(|err| WcolError::msg(format!("aggregate: {err:?}")))?;
-    if !agg_cur.is_empty() {
-        return Err(WcolError::from("trailing bytes in aggregates"));
-    }
-    Ok((catalog, group_by, aggregates))
 }
 
 /// A hash reducer's settings, as [`encode_hash_reducer_body`] writes them.

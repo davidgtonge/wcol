@@ -5,7 +5,7 @@ use crate::plan::physical_plan::{
     TableMeta,
 };
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
-use wcol_exec::program::ScanV2;
+use wcol_exec::tasks::scan::program::scanner::ScanV2;
 use wcol_predicate::CmpOp;
 
 fn sample_meta() -> ParquetMetadataCatalog {

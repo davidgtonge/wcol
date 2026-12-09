@@ -13,8 +13,8 @@
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::sort::{rows_by_id, sort_rows};
-use crate::program::coordinator::export_sink_columns;
-use crate::program::CoordinatorStep;
+use crate::tasks::finalise::coordinator::export_sink_columns;
+use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
 use super::task::FinaliseError;

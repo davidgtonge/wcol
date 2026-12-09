@@ -16,9 +16,9 @@ use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
 use std::sync::Arc;
 
-use crate::program::coordinator::ExportColumn;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
-use crate::program::CoordinatorStep;
+use crate::tasks::finalise::coordinator::CoordinatorStep;
+use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::transport::spill::RUN_PART_BYTES;
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};

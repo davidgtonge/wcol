@@ -6,6 +6,7 @@
 //! The schema inputs are what its frames hold: the reducers' output (see
 //! [`crate::tasks::reduce::folded`]) or the scans' partials.
 
+pub mod coordinator;
 mod tail;
 mod task;
 mod values;
@@ -15,13 +16,10 @@ pub use task::{config, task_bytes, FinaliseError};
 pub(crate) use task::{keep_partials, FinaliseV2, Input, Rows, Streamed};
 pub use values::{final_values, ValuesError};
 
-use crate::program::coordinator::encode_coordinator_steps;
-use crate::program::stream_program::plan_operator;
-use crate::program::stream_program::{plan_header, OP_FINALISE_V2};
+use crate::program::codec::{decode_schema_inputs, encode_schema_inputs};
+use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE_V2};
 use crate::program::types::AggExpr;
-use crate::program::{
-    decode_coordinator_steps, decode_schema_inputs, encode_schema_inputs, CoordinatorStep,
-};
+use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 

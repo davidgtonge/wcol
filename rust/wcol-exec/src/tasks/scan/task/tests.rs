@@ -1,8 +1,8 @@
 use super::*;
-use crate::program::scan::fixtures::{catalog, two_row_groups};
-use crate::program::scan::ScanV2;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::reduce::Unsupported;
+use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
+use crate::tasks::scan::program::scanner::ScanV2;
 use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use wcol_aggregate::stream::HEADER_BYTES;

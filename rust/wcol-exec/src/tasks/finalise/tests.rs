@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::types::AggKind;
-use crate::program::HashReducerProgram;
+use crate::tasks::reduce::program::HashReducerProgram;
 use wcol_data::catalog::ColumnKind;
 
 fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
@@ -24,8 +24,8 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 
 /// A finaliser with every kind of step.
 fn program() -> FinaliseProgram {
-    use crate::program::coordinator::ExportColumn;
     use crate::program::types::{SortKey, SortTarget};
+    use crate::tasks::finalise::coordinator::ExportColumn;
     FinaliseProgram {
         producer_count: 4,
         input: FinaliseInput::Merge {

@@ -9,7 +9,7 @@ use wcol_aggregate::agg::Agg;
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
-use crate::program::{decode_hash_reducer_program, HashReducerProgram};
+use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,

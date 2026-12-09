@@ -12,7 +12,7 @@ use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
 use crate::program::types::{check_aggregates, AggKind};
-use crate::program::HashReducerProgram;
+use crate::tasks::reduce::program::HashReducerProgram;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::RUN_PART_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};

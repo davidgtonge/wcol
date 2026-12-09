@@ -22,10 +22,10 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
-use wcol_exec::program::coordinator::CoordinatorStep;
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 

@@ -5,6 +5,7 @@
 
 mod config;
 pub mod frames;
+pub mod program;
 mod spill;
 
 pub(crate) use config::sized_config;
@@ -15,7 +16,9 @@ use wcol_aggregate::schema::Schema;
 use wcol_aggregate::{Config, Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER_V2};
-use crate::program::{decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram};
+use crate::tasks::reduce::program::{
+    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram,
+};
 use crate::transport::spill::reducer_spill_session;
 use wcol_data::error::{WcolError, WcolResult};
 

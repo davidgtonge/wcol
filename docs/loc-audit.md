@@ -28,8 +28,9 @@ reclassified by hand (see "Counting").
 
 ## Progress
 
-Production Rust is **61,662** lines after steps 1 and 2 (2026-12-08), down from 64,243. The
-count uses the same script and reclassifications as "Counting" below.
+Production Rust is **61,751** lines after step 3 (2026-12-09): 61,662 after steps 1 and 2
+(2026-12-08), down from 64,243. The count uses the same script and reclassifications as
+"Counting" below.
 
 **Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
 
@@ -60,8 +61,35 @@ Kept from the "Dead today" list, and why:
   instrumentation de-duplication.
 - **The concat wire's per-file sizes.** TypeScript still sends them and Rust now skips them. The
   wire change belongs with step 5.
-- **The engine's `FOOTER_VERBATIM` decode branch,** which has no producer left. It goes with
-  footer-only answers in step 3.
+
+**Step 3** (`1f10617`…`6ba7ad2`, +89) ported the four features that still needed the engine
+host, so a `"host":"v2"` job no longer reaches `GraphHost`. A port adds v2 code, and the engine
+code it replaces goes in step 4. The exception is concat, whose engine-side compaction had no
+other user and went in the same commit.
+
+| Commit | What | Lines |
+|---|---|---:|
+| `1f10617` | Parquet concat as a stream-pool page copy (`Driver::PageCopy`), copying column chunks whole without decoding them. The engine's `page_compact.rs`, its scheduler arm and the `FOOTER_VERBATIM` decode branch went with it. | −221 |
+| `f78988b` | Footer-only aggregates answered as one row of row frames (`QueryDispatch::Footer`), not as an engine partial | +10 |
+| `c112d7e` | Row-query roots, late reads and range-sort workers on the v2 finaliser's new `Rows` input. Its row tail's sort and limit now hold state across batches. | +176 |
+| `6ba7ad2` | CREATE MODEL: a v2 model's scans keep their rows in a `RowSend::Resident` sink. The sink holds the engine's `ResidentExec`, which the pool's existing resident hooks drive. | +124 |
+
+Each port's tests compare the v2 host with the engine host byte for byte: the row tails and their
+Parquet bytes, and the resident's moments and round partials. At `6ba7ad2`, all of these pass:
+- the Rust suite (1,085 tests);
+- the TypeScript suite, apart from the full-hits footer test, which needs `HITS_URL`;
+- clippy on the changed files, with only warnings that predate step 3;
+- `RUNS=3 npm run bench:native`: 33 of 33 matched.
+
+Left for step 4:
+
+- **Validate the v2 host on Workers** (Miniflare), then flip `Host`'s default.
+- **The node Wasm is over its budget:** 1,798,997 bytes against 1,380,000, and 654,640 gzipped
+  against 501,000. It was already over before step 3, at 1,797,778 bytes. Deleting the engine
+  host is what brings it down.
+- **Delete the engine-only resident path:** `FragmentStep::Resident`, `resident_node_program`
+  and `graph_host/resident.rs` go with the engine host. `ResidentExec` and the k-means kernel
+  stay.
 
 ## A wrong-result bug found by this audit
 

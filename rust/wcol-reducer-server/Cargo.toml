@@ -1,5 +1,5 @@
 [package]
-name = "wcol-reducer"
+name = "wcol-reducer-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"

@@ -551,7 +551,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wcol-reducer"
+name = "wcol-reducer-server"
 version = "0.1.0"
 dependencies = [
  "dlmalloc",

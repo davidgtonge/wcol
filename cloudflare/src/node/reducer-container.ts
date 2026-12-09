@@ -1,5 +1,5 @@
 /**
- * A hash reducer in a Cloudflare Container: the native reducer (`rust/wcol-reducer`) with
+ * A hash reducer in a Cloudflare Container: the native reducer (`rust/wcol-reducer-server`) with
  * dedicated memory and local-disk spill, behind the same RPC methods a node reducer answers.
  *
  * The container app uses the `durable_object` scheduling policy, so nothing is provisioned

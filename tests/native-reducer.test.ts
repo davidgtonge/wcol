@@ -1,7 +1,7 @@
 /**
- * Hash reducers as native processes (`rust/wcol-reducer`), the way container reducers run:
+ * Hash reducers as native processes (`rust/wcol-reducer-server`), the way container reducers run:
  * scans stay in this process and stream each partition to its reducer over HTTP; reducers
- * spill to local disk. The answer must match DuckDB. Needs `cargo build -p wcol-reducer`.
+ * spill to local disk. The answer must match DuckDB. Needs `cargo build -p wcol-reducer-server`.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const reducerBin = path.join(root, "rust/target/debug/wcol-reducer");
+const reducerBin = path.join(root, "rust/target/debug/wcol-reducer-server");
 const parquet = path.join(root, "data/hits_subset_500k.parquet");
 const SQL = "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC, UserID LIMIT 10";
 
@@ -65,7 +65,7 @@ function checkedOutput(base: string): ReadableStream<Uint8Array> {
   );
 }
 
-describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build wcol-reducer first") || (!fs.existsSync(parquet) && "hits subset missing") }, () => {
+describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build wcol-reducer-server first") || (!fs.existsSync(parquet) && "hits subset missing") }, () => {
   it("answer a spilling GROUP BY like the Wasm reducers do", { timeout: 120_000 }, async () => {
     const fd = fs.openSync(parquet, "r");
     const readAt = async (offset: number, length: number) => {

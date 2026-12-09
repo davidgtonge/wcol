@@ -6,7 +6,7 @@ members = [
   "wcol-plan",
   "wcol-node-wasm",
   "wcol-coordinator-wasm",
-  "wcol-reducer",
+  "wcol-reducer-server",
   "wcol-aggregate",
   "wcol-parquet",
   "wcol-predicate",

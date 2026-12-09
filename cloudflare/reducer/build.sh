@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the native reducer (`rust/wcol-reducer`) for Cloudflare Containers, which run
+# Build the native reducer (`rust/wcol-reducer-server`) for Cloudflare Containers, which run
 # linux/amd64. It cross-compiles in a native arm64 Rust image, so nothing runs under
 # emulation. The binary is static (musl, linked by Rust's bundled lld), so the image needs
 # no base OS: the Dockerfile copies it into `scratch`.
@@ -16,7 +16,7 @@ docker run --rm \
   rust:1.94.0-slim-bookworm \
   bash -c "rustup target add $target >/dev/null &&
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-      cargo build --release -p wcol-reducer --target $target --target-dir target-linux"
+      cargo build --release -p wcol-reducer-server --target $target --target-dir target-linux"
 mkdir -p "$here/bin"
-cp "$repo/rust/target-linux/$target/release/wcol-reducer" "$here/bin/"
-echo "built $here/bin/wcol-reducer"
+cp "$repo/rust/target-linux/$target/release/wcol-reducer-server" "$here/bin/"
+echo "built $here/bin/wcol-reducer-server"

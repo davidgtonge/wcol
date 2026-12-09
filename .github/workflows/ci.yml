@@ -37,7 +37,7 @@ jobs:
         run: npm run test:rust
       # tests/native-reducer.test.ts runs this binary as its hash reducers.
       - name: Native reducer
-        run: cd rust && cargo build -p wcol-reducer
+        run: cd rust && cargo build -p wcol-reducer-server
 
       - name: Build Wasm and Workers
         run: |

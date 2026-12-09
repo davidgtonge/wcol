@@ -9,7 +9,7 @@ use crate::reducer_v2::ReducerV2;
 use crate::row_sink::RowSink;
 use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as TaskAction, ScanTask};
-use crate::scan_task::timings::Timings;
+use crate::scan_task::timings::{since, tick, Timings};
 use crate::scan_task::{CopyStats, KeyingStats};
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
@@ -934,24 +934,22 @@ impl StreamPoolSession {
             };
             let result = match step(&mut v2.reducer, event) {
                 V2::NeedInput => {
-                    let started = std::time::Instant::now();
+                    let started = tick();
                     Self::next_reducer_v2_input(inputs, &mut v2.reducer).map(|event| match event {
                         Some(event) => {
-                            v2.input_ns +=
-                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            v2.input_ns += since(started);
                             v2.next = event;
                             true
                         }
                         None => {
                             v2.wait_polls += 1;
-                            v2.wait_ns +=
-                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            v2.wait_ns += since(started);
                             false
                         }
                     })
                 }
                 V2::Output { op, bytes } => (|| {
-                    let started = std::time::Instant::now();
+                    let started = tick();
                     if v2.emit.is_some() && v2.moved == 0 {
                         let pad = v2.emit.as_ref().unwrap();
                         v2.emitted = Some(
@@ -968,7 +966,7 @@ impl StreamPoolSession {
                         let bytes = v2.emitted.as_deref().unwrap_or(bytes);
                         output(&bytes[v2.moved..])?
                     };
-                    v2.output_ns += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    v2.output_ns += since(started);
                     Ok(took
                         .inspect(|&n| {
                             if let Some(event) = done(&mut v2.moved, n, bytes_len, op) {

@@ -48,11 +48,12 @@ impl Timings {
     }
 }
 
-/// A clock reading.
+/// A clock reading: none on Wasm, where `Instant::now` panics. The pool's drivers time
+/// themselves with it too.
 #[derive(Clone, Copy)]
-pub(super) struct Tick(#[cfg(not(target_arch = "wasm32"))] Instant);
+pub(crate) struct Tick(#[cfg(not(target_arch = "wasm32"))] Instant);
 
-pub(super) fn tick() -> Tick {
+pub(crate) fn tick() -> Tick {
     Tick(
         #[cfg(not(target_arch = "wasm32"))]
         Instant::now(),
@@ -60,7 +61,7 @@ pub(super) fn tick() -> Tick {
 }
 
 /// Nanoseconds since `tick`.
-pub(super) fn since(tick: Tick) -> u64 {
+pub(crate) fn since(tick: Tick) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     return u64::try_from(tick.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
     #[cfg(target_arch = "wasm32")]

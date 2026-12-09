@@ -30,7 +30,6 @@ pub enum OpKind {
     HashExchange {
         keys: Vec<u32>,
         partitions: u32,
-        hash_version: u32,
     },
     /// Rows are range-partitioned for distributed global sort.
     RangeExchange {

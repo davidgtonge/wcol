@@ -108,7 +108,6 @@ pub(super) fn build_ops(
             OpKind::HashExchange {
                 keys: keys.clone(),
                 partitions: *partitions,
-                hash_version: crate::ops::WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
             },
             producers,
         )

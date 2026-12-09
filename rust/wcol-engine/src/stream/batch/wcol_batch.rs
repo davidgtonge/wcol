@@ -186,20 +186,4 @@ pub struct WcolBatch<'a> {
     pub columns: &'a [WcolColumn<'a>],
 }
 
-impl<'a> WcolBatch<'a> {
-    pub fn slot_i64(&self, column: u32) -> Option<(&'a [i64], &'a [u8])> {
-        for col in self.columns {
-            if let WcolColumn::I64 {
-                column: id,
-                values,
-                nulls,
-            } = col
-            {
-                if *id == column {
-                    return Some((values, nulls));
-                }
-            }
-        }
-        None
-    }
-}
+impl<'a> WcolBatch<'a> {}

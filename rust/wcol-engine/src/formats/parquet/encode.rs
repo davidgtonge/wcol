@@ -5,7 +5,6 @@ use compact_parquet_thrift::encode::{
     EncodeError, RowGroupFooter, UNCOMPRESSED,
 };
 
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress};
 use crate::stream::OwnedWcolBatch;
 use crate::stream::{utf8_span, WcolColumn};
 
@@ -88,7 +87,6 @@ pub struct ParquetEncode {
     footer_buf: Vec<u8>,
     pending: Vec<u8>,
     copy: CopyState,
-    input_eof: bool,
     schema_checked: bool,
     /// `open` widens every numeric column to INT64. `open_typed` keeps source types.
     widen_i64: bool,
@@ -239,7 +237,6 @@ impl ParquetEncode {
             footer_buf: vec![0; FOOTER_BUDGET],
             pending: Vec::new(),
             copy: CopyState::None,
-            input_eof: false,
             schema_checked: false,
             widen_i64: true,
             typed: Vec::new(),
@@ -295,38 +292,6 @@ impl ParquetEncode {
 
     fn encode_err(err: EncodeError) -> String {
         format!("parquet encode: {err:?}")
-    }
-
-    fn flush_pending_port(
-        &mut self,
-        io: &mut OperatorIo<'_, '_, '_>,
-    ) -> Result<StreamProgress, String> {
-        *io.bytes_written = 0;
-        if self.pending.is_empty() {
-            return Ok(StreamProgress::NeedInput);
-        }
-        let Some(port) = io.output_port.as_mut() else {
-            return Ok(StreamProgress::Blocked);
-        };
-        if port.is_empty() {
-            return Ok(StreamProgress::Blocked);
-        }
-        let cursor = match self.copy {
-            CopyState::Active { cursor } => cursor,
-            CopyState::None => 0,
-        };
-        let rest = &self.pending[cursor..];
-        let n = rest.len().min(port.len());
-        port[..n].copy_from_slice(&rest[..n]);
-        *io.bytes_written = n;
-        let next = cursor + n;
-        if next >= self.pending.len() {
-            self.pending.clear();
-            self.copy = CopyState::None;
-        } else {
-            self.copy = CopyState::Active { cursor: next };
-        }
-        Ok(StreamProgress::HaveOutput)
     }
 
     fn queue_bytes(&mut self, bytes: &[u8]) {
@@ -1650,69 +1615,6 @@ impl ParquetEncode {
             .value_bytes
             .saturating_add(self.group.dict_bytes)
             .saturating_add(self.group.rows.saturating_mul(self.schema.len() * 9))
-    }
-}
-
-impl Operator for ParquetEncode {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
-        if matches!(self.phase, Phase::Done) {
-            if !self.pending.is_empty() {
-                return self.flush_pending_port(io);
-            }
-            return Ok(StreamProgress::Finished);
-        }
-
-        if !self.pending.is_empty() {
-            let progress = self.flush_pending_port(io)?;
-            if progress != StreamProgress::NeedInput {
-                return Ok(progress);
-            }
-        }
-
-        if matches!(self.phase, Phase::NeedMagic) {
-            self.write_magic_once()?;
-            return self.flush_pending_port(io);
-        }
-
-        if let Some(item) = io.input_slot.as_mut().and_then(|s| s.take()) {
-            let batch = item.into_owned()?;
-            self.validate_batch(&batch)?;
-            self.schema_checked = true;
-            self.append_batch(&batch)?;
-        } else if let Some(item) = io.input {
-            let batch = item.owned()?;
-            self.validate_batch(batch)?;
-            self.schema_checked = true;
-            self.append_batch(batch)?;
-        }
-
-        if !self.pending.is_empty() {
-            return self.flush_pending_port(io);
-        }
-
-        if io.input_eof {
-            self.input_eof = true;
-            if !self.schema_checked && self.group.rows == 0 {
-                return Err("parquet encode received no row batches".to_string());
-            }
-            if !matches!(self.phase, Phase::Done) {
-                self.write_footer_once()?;
-            }
-            if !self.pending.is_empty() {
-                return self.flush_pending_port(io);
-            }
-            return Ok(StreamProgress::Finished);
-        }
-
-        Ok(StreamProgress::NeedInput)
     }
 }
 

@@ -342,7 +342,6 @@ fn hash(partitions: u32) -> Operator {
         OpKind::HashExchange {
             keys: vec![1],
             partitions,
-            hash_version: 1,
         },
     )
 }

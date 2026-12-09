@@ -5,7 +5,6 @@
 //! Strings compare as bytes, which is DuckDB's default binary collation. Dictionary ids compare
 //! as their resolved values, so ids from different scopes are not mixed.
 
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ops::query::float_key::float_key;
 use crate::program::types::{SortKey, SortTarget};
 use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
@@ -34,80 +33,6 @@ impl RowSortKey {
             descending: key.descending,
             nulls_first: key.nulls_first,
         })
-    }
-}
-
-pub struct SortOp {
-    keys: Vec<RowSortKey>,
-    budget: usize,
-    buffered_bytes: usize,
-    buffered: Vec<OwnedWcolBatch>,
-    done: bool,
-}
-
-impl SortOp {
-    pub fn with_keys(keys: Vec<RowSortKey>) -> Self {
-        Self::with_budget(keys, DEFAULT_SORT_BYTE_BUDGET)
-    }
-
-    pub fn with_budget(keys: Vec<RowSortKey>, budget: usize) -> Self {
-        Self {
-            keys,
-            budget,
-            buffered_bytes: 0,
-            buffered: Vec::new(),
-            done: false,
-        }
-    }
-}
-
-impl Operator for SortOp {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
-        if self.done {
-            return Ok(StreamProgress::Finished);
-        }
-        if let Some(slot) = io.input_slot.as_mut() {
-            if let Some(item) = slot.take() {
-                let batch = item.into_owned()?;
-                let next = self
-                    .buffered_bytes
-                    .saturating_add(batch_payload_bytes(&batch));
-                if next > self.budget {
-                    return Err(format!(
-                        "{SORT_TOO_LARGE}: buffered {next} bytes exceeds the {} byte sort budget",
-                        self.budget
-                    ));
-                }
-                self.buffered_bytes = next;
-                self.buffered.push(batch);
-                return Ok(StreamProgress::NeedInput);
-            }
-        } else if io.input_item().is_some() {
-            return Err("sort requires OperatorIo::input_slot (zero-copy batch move)".to_string());
-        }
-        if !io.input_eof {
-            return Ok(StreamProgress::NeedInput);
-        }
-        if self.buffered.is_empty() {
-            self.done = true;
-            return Ok(StreamProgress::Finished);
-        }
-        if !io.output_slot_free() {
-            return Ok(StreamProgress::Blocked);
-        }
-        let sorted = sort_rows(&self.buffered, &self.keys)?;
-        self.buffered.clear();
-        self.done = true;
-        *io.output = Some(WcolStreamItem::from_row_batch(sorted));
-        Ok(StreamProgress::HaveOutput)
     }
 }
 
@@ -249,39 +174,6 @@ fn plain_rows<'a>(
         }
     }
     Ok((columns, selected, scope))
-}
-
-pub fn batch_payload_bytes(batch: &OwnedWcolBatch) -> usize {
-    let mut buf = Vec::new();
-    let view = batch.view_with(&mut buf);
-    let mut total = 0usize;
-    for col in view.columns {
-        total = total.saturating_add(match col {
-            WcolColumn::I64 { values, nulls, .. } => values.len().saturating_mul(8) + nulls.len(),
-            WcolColumn::F64 { values, nulls, .. } => values.len().saturating_mul(8) + nulls.len(),
-            WcolColumn::DictId {
-                ids,
-                nulls,
-                dictionary,
-                ..
-            } => ids.len().saturating_mul(4) + nulls.len() + dict_bytes(dictionary),
-            WcolColumn::Utf8 {
-                offsets,
-                bytes,
-                nulls,
-                ..
-            } => offsets.len().saturating_mul(4) + bytes.len() + nulls.len(),
-        });
-    }
-    total
-}
-
-fn dict_bytes(dict: &crate::stream::DictionaryValues) -> usize {
-    match &dict.entries {
-        DictEntries::Int(values) => values.len().saturating_mul(8),
-        DictEntries::Float(values) => values.len().saturating_mul(8),
-        DictEntries::Bytes { offsets, bytes } => offsets.len().saturating_mul(4) + bytes.len(),
-    }
 }
 
 fn batch_scope(batch: &OwnedWcolBatch) -> u32 {

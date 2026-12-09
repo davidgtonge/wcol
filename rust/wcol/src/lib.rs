@@ -30,7 +30,7 @@ static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
 
 pub use error::{WcolError, WcolResult};
 
-pub use exec::runtime::{encode_frame, Operator, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END};
+pub use exec::runtime::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
 #[cfg(not(target_arch = "wasm32"))]
 pub use formats::parquet::open_plan;
 pub use formats::parquet::{Leaf, ParquetEncode, ParquetEncodeConfig, Plan};

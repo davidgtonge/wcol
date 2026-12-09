@@ -126,11 +126,9 @@ pub(super) fn fmt_kind(kind: &OpKind) -> String {
             )
         }
         OpKind::Exchange => "exchange".into(),
-        OpKind::HashExchange {
-            keys,
-            partitions,
-            hash_version,
-        } => format!("hash_exchange keys={keys:?} partitions={partitions} hash_v={hash_version}"),
+        OpKind::HashExchange { keys, partitions } => {
+            format!("hash_exchange keys={keys:?} partitions={partitions}")
+        }
         OpKind::RangeExchange {
             keys,
             partitions,

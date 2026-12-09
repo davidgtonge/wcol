@@ -63,61 +63,6 @@ pub fn hashes_text_distinct(
             .is_some_and(|column| column.kind == ColumnKind::Text)
 }
 
-/// Reject an aggregate the batch kernels cannot run. Row projection is a planner concern.
-pub fn validate_aggregate(
-    group_by: &[u32],
-    aggregates: &[AggExpr],
-    catalog: &[CatalogColumn],
-) -> Result<(), String> {
-    if aggregates.is_empty() {
-        return Err("query has no aggregates".to_string());
-    }
-    distinct_column(aggregates)?;
-    for aggregate in aggregates {
-        if let Some(column) = aggregate.column {
-            // Counting needs only validity, so it works on any column; the rest need numbers.
-            if !matches!(aggregate.kind, AggKind::Count | AggKind::CountDistinct) {
-                require_number(catalog, column, agg_name(aggregate.kind))?;
-            }
-        }
-    }
-    for column in group_by {
-        require_groupable(catalog, *column, "group by")?;
-    }
-    Ok(())
-}
-
-fn agg_name(kind: AggKind) -> &'static str {
-    match kind {
-        AggKind::CountStar | AggKind::Count => "COUNT",
-        AggKind::Sum => "SUM",
-        AggKind::Avg => "AVG",
-        AggKind::Min => "MIN",
-        AggKind::Max => "MAX",
-        AggKind::ApproxDistinct => "approx_count_distinct",
-        AggKind::CountDistinct => "COUNT(DISTINCT)",
-    }
-}
-
-fn require_groupable(catalog: &[CatalogColumn], column: u32, what: &str) -> Result<(), String> {
-    catalog
-        .get(column as usize)
-        .map(|column| column.kind)
-        .ok_or_else(|| format!("{what} column is missing"))?;
-    Ok(())
-}
-
-fn require_number(catalog: &[CatalogColumn], column: u32, what: &str) -> Result<(), String> {
-    let kind = catalog
-        .get(column as usize)
-        .map(|column| column.kind)
-        .ok_or_else(|| format!("{what} column is missing"))?;
-    if kind != ColumnKind::Number {
-        return Err(format!("{what} on text is not supported"));
-    }
-    Ok(())
-}
-
 const KIND_COUNT_STAR: u8 = 0;
 const KIND_COUNT: u8 = 1;
 const KIND_SUM: u8 = 2;

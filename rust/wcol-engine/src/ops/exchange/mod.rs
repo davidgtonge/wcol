@@ -1,25 +1,7 @@
-//! Shuffle / partition exchange operators and physical partitioning metadata.
+//! Range exchange: split row batches by sampled global sort boundaries.
 
-mod hash_partition;
-mod partitioning;
 mod range_partition;
-mod typed_hash;
 
 pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
 pub use crate::stream::OwnedWcolBatch;
-pub use partitioning::{BatchPartitionPlan, HashPartitionPlan};
-pub use range_partition::RangePartitionPlan;
-pub use typed_hash::{
-    hash_row_keys_at, partition_for_row, partition_index, WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
-};
-
-/// Split one batch across partition outputs (hash or range plan).
-pub fn split_owned_batch(
-    plan: &BatchPartitionPlan,
-    batch: &OwnedWcolBatch,
-) -> Result<Vec<OwnedWcolBatch>, String> {
-    match plan {
-        BatchPartitionPlan::Hash(hash) => hash_partition::split_owned_batch(hash, batch),
-        BatchPartitionPlan::Range(range) => range_partition::split_owned_batch(range, batch),
-    }
-}
+pub use range_partition::{split_owned_batch, RangePartitionPlan};

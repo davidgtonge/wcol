@@ -5,7 +5,6 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::ops::query::float_key::float_key;
 use crate::ops::sort::{sort_rows, RowSortKey};
 use crate::stream::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
@@ -19,7 +18,6 @@ pub struct TopKOp {
     empty: Option<OwnedWcolBatch>,
     heap: BinaryHeap<HeapItem>,
     seq: u64,
-    done: bool,
 }
 
 impl TopKOp {
@@ -31,7 +29,6 @@ impl TopKOp {
             empty: None,
             heap: BinaryHeap::new(),
             seq: 0,
-            done: false,
         }
     }
 
@@ -49,45 +46,6 @@ impl TopKOp {
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".to_string())
-    }
-}
-
-impl Operator for TopKOp {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
-        if self.done {
-            return Ok(StreamProgress::Finished);
-        }
-        if let Some(slot) = io.input_slot.as_mut() {
-            if let Some(item) = slot.take() {
-                let mut col_view = Vec::new();
-                self.push_batch(&item.view(&mut col_view), item.selection())?;
-                return Ok(StreamProgress::NeedInput);
-            }
-        } else if io.input_item().is_some() {
-            return Err("topk requires OperatorIo::input_slot (zero-copy batch move)".to_string());
-        }
-        if !io.input_eof {
-            return Ok(StreamProgress::NeedInput);
-        }
-        if !io.output_slot_free() {
-            return Ok(StreamProgress::Blocked);
-        }
-        self.done = true;
-        Ok(match self.finish()? {
-            Some(batch) => {
-                *io.output = Some(WcolStreamItem::from_row_batch(batch));
-                StreamProgress::HaveOutput
-            }
-            None => StreamProgress::Finished,
-        })
     }
 }
 

@@ -193,6 +193,16 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
 8. **Remove migration terminology, compatibility facades and obsolete documentation**, including
    `docs/architecture.md` and `AGENTS.md`.
 
+## Progress
+
+- **Steps 1 and 2, 2026-12-09.** The 12 tests now call the encoder as the tasks do (the two
+  port tests moved to `row_sink`, whose port write the tasks use); then the old operator
+  contract, `FilterOp`, `LimitOp`, `SortOp`, the row hash exchange, the planner's
+  `hash_version` and the unreferenced public items went. Production lines 39,919 → 38,849 as
+  `loc.py` counts them (−1,070). Rust tests 804 → 778, all passing: the 26 removed tested only
+  deleted code. Node Wasm 983,615 → 968,608 bytes, coordinator 1,650,934 → 1,636,044.
+- **Step 3 waits** for the reducer work in the main checkout to be committed.
+
 ## Definition of done
 
 - Neither `wcol-engine` nor the old `wcol-reducer` exists.

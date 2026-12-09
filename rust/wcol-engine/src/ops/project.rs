@@ -1,6 +1,5 @@
 //! Project: keep `SELECT` columns in list order. Rows stay dense; the selection mask is copied.
 
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::stream::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct ProjectOp {
@@ -51,11 +50,6 @@ impl ProjectOp {
         }
         Ok(out)
     }
-
-    fn project_item(&self, item: &WcolStreamItem<'_>) -> Result<OwnedWcolBatch, String> {
-        let mut col_view = Vec::new();
-        self.project(&item.view(&mut col_view), item.selection())
-    }
 }
 
 fn column_id(col: &WcolColumn<'_>) -> u32 {
@@ -64,35 +58,6 @@ fn column_id(col: &WcolColumn<'_>) -> u32 {
         | WcolColumn::F64 { column, .. }
         | WcolColumn::DictId { column, .. }
         | WcolColumn::Utf8 { column, .. } => *column,
-    }
-}
-
-impl Operator for ProjectOp {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
-        if !io.output_slot_free() {
-            return Ok(StreamProgress::Blocked);
-        }
-        if let Some(slot) = io.input_slot.as_mut() {
-            if let Some(item) = slot.take() {
-                *io.output = Some(WcolStreamItem::from_row_batch(self.project_item(&item)?));
-                return Ok(StreamProgress::HaveOutput);
-            }
-        } else if let Some(item) = io.input {
-            *io.output = Some(WcolStreamItem::from_row_batch(self.project_item(item)?));
-            return Ok(StreamProgress::HaveOutput);
-        }
-        if io.input_eof {
-            return Ok(StreamProgress::Finished);
-        }
-        Ok(StreamProgress::NeedInput)
     }
 }
 

@@ -4,9 +4,8 @@
 
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::rows::{
-    sink_columns, split_owned_batch, BatchPartitionPlan, ParquetEncode, ParquetEncodeConfig,
-    ParquetSinkColumn, PartitionedParquetEncode, RangePartitionPlan, ResidentExec,
-    RowBatchWcsEgress,
+    sink_columns, split_owned_batch, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
+    PartitionedParquetEncode, RangePartitionPlan, ResidentExec, RowBatchWcsEgress,
 };
 use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
@@ -21,7 +20,7 @@ pub(crate) enum RowSink {
     /// Row frames tagged with their range, one port per range. A range no row reaches sends
     /// nothing, not even its end: its port just finishes.
     Ranges {
-        plan: BatchPartitionPlan,
+        plan: RangePartitionPlan,
         ports: Vec<RangePort>,
     },
     /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
@@ -115,7 +114,7 @@ impl RowSink {
                     .collect();
                 let plan = RangePartitionPlan::new(keys.clone(), partitions, splits)?;
                 Self::Ranges {
-                    plan: BatchPartitionPlan::Range(plan),
+                    plan,
                     ports: (0..partitions)
                         .map(|_| RangePort {
                             egress: RowBatchWcsEgress::new(),

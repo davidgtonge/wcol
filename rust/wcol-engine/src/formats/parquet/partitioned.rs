@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress};
 use crate::ops::ProjectOp;
 use crate::stream::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
 
@@ -337,25 +336,6 @@ impl PartitionedParquetEncode {
         self.frames.extend_from_slice(bytes);
         Ok(())
     }
-
-    fn send(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> StreamProgress {
-        let Some(port) = io.output_port.as_mut() else {
-            return StreamProgress::Blocked;
-        };
-        if port.is_empty() {
-            return StreamProgress::Blocked;
-        }
-        let rest = &self.frames[self.sent..];
-        let n = rest.len().min(port.len());
-        port[..n].copy_from_slice(&rest[..n]);
-        *io.bytes_written = n;
-        self.sent += n;
-        if self.sent == self.frames.len() {
-            self.frames.clear();
-            self.sent = 0;
-        }
-        StreamProgress::HaveOutput
-    }
 }
 
 fn column_id(col: &WcolColumn<'_>) -> u32 {
@@ -418,43 +398,6 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
         WcolColumn::F64 { .. } => {
             Err("partitionBy on a floating-point column is not supported".to_string())
         }
-    }
-}
-
-impl Operator for PartitionedParquetEncode {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn poll(&mut self, io: &mut OperatorIo<'_, '_, '_>) -> Result<StreamProgress, String> {
-        *io.bytes_written = 0;
-        if self.sent < self.frames.len() {
-            return Ok(self.send(io));
-        }
-        if self.finished {
-            return Ok(StreamProgress::Finished);
-        }
-        if let Some(item) = io.input_slot.as_mut().and_then(|slot| slot.take()) {
-            self.push_rows(&item.into_owned()?)?;
-        } else if let Some(item) = io.input {
-            self.push_rows(item.owned()?)?;
-        } else if io.input_eof {
-            self.finish()?;
-        } else {
-            return Ok(StreamProgress::NeedInput);
-        }
-        if self.sent < self.frames.len() {
-            return Ok(self.send(io));
-        }
-        Ok(if self.finished {
-            StreamProgress::Finished
-        } else {
-            StreamProgress::NeedInput
-        })
     }
 }
 

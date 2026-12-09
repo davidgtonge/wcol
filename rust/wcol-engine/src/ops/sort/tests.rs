@@ -1,6 +1,5 @@
 use super::RowSortKey;
 use super::*;
-use crate::exec::operator::{Operator, OperatorIo, WcolStreamItem};
 use crate::ops::query::float_key::float_key;
 use crate::ops::topk::TopKOp;
 use std::sync::Arc;
@@ -224,34 +223,6 @@ fn float_nan_and_signed_zero_follow_float_key() {
     assert_eq!(float_key(-0.0), float_key(0.0));
     assert_eq!(&got[..2], &[0, 3]);
     assert_eq!(got[3], 1);
-}
-
-#[test]
-fn sort_budget_trips_before_the_rows_are_kept() {
-    let batch = i64_batch(&[1, 2, 3, 4], &[Some(1), Some(2), Some(3), Some(4)]);
-    let mut op = SortOp::with_budget(
-        vec![RowSortKey {
-            column: 1,
-            descending: false,
-            nulls_first: false,
-        }],
-        8,
-    );
-    let mut slot = Some(WcolStreamItem::from_row_batch(batch));
-    let mut output = None;
-    let mut written = 0usize;
-    let err = op
-        .poll(&mut OperatorIo {
-            input: None,
-            input_slot: Some(&mut slot),
-            input_eof: false,
-            output: &mut output,
-            host_bytes: None,
-            output_port: None,
-            bytes_written: &mut written,
-        })
-        .unwrap_err();
-    assert!(err.contains(SORT_TOO_LARGE), "{err}");
 }
 
 #[test]

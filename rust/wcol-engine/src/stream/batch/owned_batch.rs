@@ -81,10 +81,6 @@ impl OwnedWcolBatch {
             .unwrap_or_else(|| SelectionMask::all(self.row_count))
     }
 
-    pub fn copy_stream_meta_from(&mut self, other: &OwnedWcolBatch) {
-        self.selection = other.selection.clone();
-    }
-
     pub fn row_count(&self) -> usize {
         self.row_count
     }

@@ -33,7 +33,8 @@ Checked in `wcol-phase6`:
 - **The source:** `ParquetScanV2` (step 4): claims, reads completed in parts, row-group
   dictionaries, row ids, and batches lent as `WcolBatch` views. Its decisions are pure
   functions (`answer`, `read_ticket`, `column_view`, `fill_row_ids`).
-- **The filter:** `FilterOp::apply` sets a lent item's selection. No copy.
+- **The filter:** the scanner evaluates the predicates it can fuse; `BatchFilter` evaluates the
+  rest into the lent batch's selection. No copy.
 - **Rows:**
   - `ProjectOp::project` is "the one copy of a lent batch's rows".
   - `TopKOp` keeps a bounded heap. Its `push_batch` and `finish` are private and become

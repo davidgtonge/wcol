@@ -67,9 +67,7 @@ pub mod rows {
     };
     pub use crate::ops::iterative::resident::ResidentExec;
     pub use crate::ops::sort::{rows_by_id, sort_rows};
-    pub use crate::ops::{
-        split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,
-    };
+    pub use crate::ops::{split_owned_batch, ProjectOp, RangePartitionPlan, TopKOp};
 }
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.

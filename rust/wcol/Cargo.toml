@@ -47,12 +47,6 @@ path = "tests/runtime/duckdb_fixture.rs"
 name = "legacy_paths_removed"
 path = "tests/runtime/legacy_paths_removed.rs"
 [[test]]
-name = "hash_partition_wcs_exchange"
-path = "tests/runtime/hash_partition_wcs_exchange.rs"
-[[test]]
-name = "hash_partition"
-path = "tests/runtime/hash_partition.rs"
-[[test]]
 name = "page_compact"
 path = "tests/runtime/page_compact.rs"
 

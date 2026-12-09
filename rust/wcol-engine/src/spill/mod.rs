@@ -40,8 +40,8 @@ pub use r2::{
 };
 pub use sorted_run::{
     decode_run, encode_record, encode_run, planned_run_bytes, RunRecord, RunStreamDecoder,
-    SpillRunDescriptor, RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION,
+    RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION,
 };
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use store::FileAppendSpillStore;
-pub use store::{KeyPayload, KeyedRow, SpillScanBatch, SpillScanResume, SpillStore};
+pub use store::{KeyedRow, SpillScanBatch, SpillScanResume, SpillStore};

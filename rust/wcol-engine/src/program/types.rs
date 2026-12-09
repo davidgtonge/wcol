@@ -161,6 +161,13 @@ pub struct ClaimUnit {
     pub row_groups: Vec<u32>,
 }
 
+/// The host read source that hands out units of scan work: each read returns the next
+/// unit's id (`u32`, little endian) for this scan, or [`NO_UNIT`] when none is left.
+pub const CLAIM_SOURCE: u16 = u16::MAX;
+pub const NO_UNIT: u32 = u32::MAX;
+/// A scan's claim tickets, apart from its read tickets.
+pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeGroup {
     pub object_id: String,

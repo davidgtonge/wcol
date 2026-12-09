@@ -75,10 +75,6 @@ impl OwnedWcolBatch {
         self.selection = None;
     }
 
-    pub fn clear_selection_mask(&mut self) {
-        self.selection = None;
-    }
-
     pub fn set_selection_mask(&mut self, mask: SelectionMask) {
         debug_assert_eq!(mask.rows(), self.row_count);
         if mask.all_selected() {
@@ -521,7 +517,8 @@ impl OwnedWcolBatch {
                     let dest = self
                         .column_mut_utf8(*column)
                         .ok_or("gather column id mismatch")?;
-                    dest.2.extend_from_slice(utf8_span(offsets, *lengths, bytes, row));
+                    dest.2
+                        .extend_from_slice(utf8_span(offsets, *lengths, bytes, row));
                     dest.1.push(
                         u32::try_from(dest.2.len())
                             .map_err(|_| "utf8 gather overflow".to_string())?,

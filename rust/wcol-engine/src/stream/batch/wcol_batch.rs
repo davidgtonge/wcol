@@ -99,14 +99,6 @@ impl DictionaryValues {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WcolValueKind {
-    I64,
-    F64,
-    DictId,
-    Utf8,
-}
-
 /// Borrowed column in a batch. No expansion: dict ids reference `dictionaries`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WcolColumn<'a> {

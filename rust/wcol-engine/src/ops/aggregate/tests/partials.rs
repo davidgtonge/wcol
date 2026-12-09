@@ -113,15 +113,7 @@ fn merged_partials_equal_the_rows_they_summarise_for_every_key_shape() {
         ("grouped int distinct", vec![0], distinct(2)),
         ("grouped text distinct", vec![1], distinct(3)),
     ];
-    let spill_config = crate::spill::SpillConfig {
-        combined_budget_bytes: 384 * 3 + 128,
-        scratch_reserve_bytes: 128,
-        max_batch_rows: 2,
-        max_batch_bytes: 64 * 1024,
-        scan_page_rows: 2,
-        finalize_batch_rows: 2,
-    };
-    for (index, (label, group_by, aggs)) in shapes.into_iter().enumerate() {
+    for (label, group_by, aggs) in shapes {
         let is_distinct = aggs.iter().any(|a| a.kind == CountDistinct);
         let new_agg = |final_aggregate: bool| {
             let mut op =
@@ -142,55 +134,19 @@ fn merged_partials_equal_the_rows_they_summarise_for_every_key_shape() {
                 finish_state(&mut scan)
             })
             .collect();
-        let bridge = std::rc::Rc::new(std::cell::RefCell::new(crate::spill::HostSpillBridge::new(
-            index as u64 + 1,
-        )));
-        let mut spilled = new_agg(is_distinct);
-        spilled
-            .enable_group_spill(
-                spill_config,
-                Box::new(crate::spill::HostR2SortedRunStore::new(bridge.clone())),
-            )
-            .unwrap();
-        let mut bodies = std::collections::HashMap::new();
-        let mut serve = |agg: &mut AggregateOp| serve_r2(agg, &bridge, &mut bodies);
         let mut merged = new_agg(is_distinct);
         for partial in &partials {
             spill_ready(merged.consume_partial(partial).unwrap());
-            let mut done = false;
-            for _ in 0..100_000 {
-                match spilled.consume_partial(partial).unwrap() {
-                    SpillProgress::Ready(()) => {
-                        done = true;
-                        break;
-                    }
-                    SpillProgress::AwaitHost => serve(&mut spilled),
-                }
-            }
-            assert!(done, "{label}: partial never finished merging");
         }
         assert_eq!(
             merged.passed_rows(),
             direct.passed_rows(),
             "{label}: passed rows"
         );
-        assert_eq!(
-            spilled.passed_rows(),
-            direct.passed_rows(),
-            "{label}: spilled passed rows"
-        );
-        if !group_by.is_empty() {
-            assert!(spilled.spill_runs_flushed() >= 2, "{label}: did not spill");
-        }
         let mut no_host = |_: &mut AggregateOp| {};
         if is_distinct {
             let expected = reducer_counts(&mut direct);
             assert_eq!(reducer_counts(&mut merged), expected, "{label}");
-            assert_eq!(
-                reducer_counts_served(&mut spilled, &mut serve),
-                expected,
-                "{label}: spilled"
-            );
         } else {
             let expected = finished_groups_served(&mut direct, &mut no_host);
             assert!(!expected.is_empty(), "{label}: no groups");
@@ -198,11 +154,6 @@ fn merged_partials_equal_the_rows_they_summarise_for_every_key_shape() {
                 &finished_groups_served(&mut merged, &mut no_host),
                 &expected,
                 label,
-            );
-            assert_same_groups(
-                &finished_groups_served(&mut spilled, &mut serve),
-                &expected,
-                &format!("{label}: spilled"),
             );
         }
     }

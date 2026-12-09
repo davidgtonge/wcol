@@ -177,12 +177,6 @@ impl PartialSnapshotMerger {
     }
 }
 
-/// Keep the `keep` groups with the highest `stats[agg].count`, then the smaller key.
-/// This is the same order as a final count top-k. Groups already inside the window stay.
-pub fn keep_top_count_groups(snap: &mut PartialSnapshot, agg: usize, keep: usize) {
-    keep_top_counts(&mut snap.groups, agg, keep);
-}
-
 /// The `keep` groups with the largest `agg` count, ties by ascending key. A total order, so
 /// trimming disjoint group sets separately and then together keeps the same groups.
 fn keep_top_counts(groups: &mut Vec<PartialGroup>, agg: usize, keep: usize) {

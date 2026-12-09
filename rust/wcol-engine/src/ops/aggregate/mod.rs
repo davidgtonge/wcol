@@ -67,10 +67,6 @@ impl AggregateOp {
         self.query.resident_groups()
     }
 
-    pub(crate) fn publish_growth_gauges(&self) {
-        self.query.publish_growth_gauges();
-    }
-
     pub fn resident_state_bytes(&self) -> u64 {
         self.query.resident_state_bytes()
     }
@@ -143,12 +139,6 @@ impl AggregateOp {
         self.combiner.as_mut()?.outbox.pop_front()
     }
 
-    pub fn has_routed_payload(&self) -> bool {
-        self.combiner
-            .as_ref()
-            .is_some_and(|combiner| !combiner.outbox.is_empty())
-    }
-
     /// Route every group to its reducer's outbox and empty the table. The emptied table keeps
     /// half the budget: kept above it, it would flush after every batch.
     fn flush_combiner(&mut self) -> Result<(), String> {
@@ -182,16 +172,6 @@ impl AggregateOp {
     /// [`Self::apply_metadata`] for a query that reads no columns (only `COUNT(*)`).
     pub fn apply_metadata_rows(&mut self, rows: u64) -> Result<(), String> {
         self.query.add_metadata_rows(rows)
-    }
-
-    /// Answer from footer metadata: `rows` for `COUNT(*)`, `bounds` (one per aggregate) for
-    /// `MIN`/`MAX`. See [`BatchQuery::add_metadata`].
-    pub fn apply_metadata(
-        &mut self,
-        rows: u64,
-        bounds: &[Option<(i64, i64)>],
-    ) -> Result<(), String> {
-        self.query.add_metadata(rows, bounds)
     }
 
     /// Rows that passed the filter so far.
@@ -273,13 +253,6 @@ impl AggregateOp {
         self.query.spill_flush_stats().map(|s| s.runs).unwrap_or(0)
     }
 
-    pub fn spill_groups_flushed(&self) -> u64 {
-        self.query
-            .spill_flush_stats()
-            .map(|s| s.groups)
-            .unwrap_or(0)
-    }
-
     pub fn peak_live_groups(&self) -> u64 {
         self.query
             .spill_flush_stats()
@@ -337,13 +310,6 @@ impl AggregateOp {
         finish.next_chunk(&mut self.query)
     }
 
-    pub fn finish_finalize_resident_rows(&self) -> usize {
-        self.finish
-            .as_ref()
-            .map(|f| f.finalize_pending_rows())
-            .unwrap_or(0)
-    }
-
     pub fn finish_chunks_done(&mut self) -> Result<SpillProgress<()>, String> {
         self.finish = None;
         self.query.close_spill()
@@ -353,28 +319,8 @@ impl AggregateOp {
         self.query.has_group_spill()
     }
 
-    pub(crate) fn spill_host_op_pending(&self) -> bool {
-        self.query.spill_host_op_pending()
-    }
-
-    pub(crate) fn ingest_spill_host_read(&mut self) -> Result<(), String> {
-        self.query.ingest_spill_host_read()
-    }
-
-    pub(crate) fn on_spill_run_put_handoff(&mut self) -> Result<(), String> {
-        self.query.on_spill_run_put_handoff()
-    }
-
-    pub(crate) fn on_spill_run_commit_host_complete(&mut self) -> Result<(), String> {
-        self.query.on_spill_run_commit_host_complete()
-    }
-
     pub fn needs_spill_chunk_finish(&self) -> bool {
         self.query.spill_finalization_needed()
-    }
-
-    pub fn finish_stream_active(&self) -> bool {
-        self.finish.is_some()
     }
 
     pub fn close_spill(&mut self) -> Result<SpillProgress<()>, String> {

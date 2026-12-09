@@ -29,7 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use wcol_engine::formats::parquet::alloc_track;
-use wcol_engine::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
+use wcol_engine::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_engine::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
@@ -45,8 +45,6 @@ use run::{finish, park, start, wake, Enqueue};
 pub use run::{BadTransition, Run};
 use wiring::{wire, TaskPorts, Wire};
 
-/// Workers' scratch for every task (`cloudflare/src/node`).
-const SCRATCH_BYTES: usize = 1024 * 1024;
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
 /// The most steps a seeded run delays a read or spill op.
@@ -229,7 +227,6 @@ impl<'a> Executor<'a> {
             let live = alloc_track::snapshot().live_bytes;
             let session = StreamPoolSession::open_graph(
                 &task.program,
-                SCRATCH_BYTES,
                 ports.inputs,
                 ports.outputs,
                 slots.input as u32,

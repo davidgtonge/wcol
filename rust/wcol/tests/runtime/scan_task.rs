@@ -11,7 +11,7 @@ use std::path::Path;
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
 use wcol::formats::parquet::open_plan;
-use wcol::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
+use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol::plan::result::{rows_json, ResultColumn};
 use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
 use wcol::program::row_id::{row_id, RowPosition};

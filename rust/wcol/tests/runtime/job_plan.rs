@@ -25,8 +25,6 @@ use wcol::program::coordinator::CoordinatorStep;
 use wcol::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
-const RING: usize = 256 * 1024;
-
 const NULLS: &str = "duckdb_nulls.parquet";
 
 fn fixture() -> Vec<u8> {
@@ -80,7 +78,7 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
     let mut pool =
-        StreamPoolSession::open_graph(program, RING, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
+        StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
     let mut out = vec![Vec::new(); ports as usize];
     loop {
         let status = pool.step(100);
@@ -427,7 +425,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].program[5], OP_SCAN_V2);
     let mut pool =
-        StreamPoolSession::open_graph(&tasks[0].program, RING, 0, 1, 64 * 1024, 128 * 1024, 1)
+        StreamPoolSession::open_graph(&tasks[0].program, 0, 1, 64 * 1024, 128 * 1024, 1)
             .unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
@@ -1257,7 +1255,6 @@ fn range_scans_send_each_row_to_one_range() {
             sent.extend(ranges.into_iter().flatten());
             let short = StreamPoolSession::open_graph(
                 &task.program,
-                RING,
                 0,
                 ports - 1,
                 64 << 10,

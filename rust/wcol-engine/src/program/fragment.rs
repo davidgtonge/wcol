@@ -265,26 +265,6 @@ pub fn decode_node_fragment_program(
     Ok((batch_rows, catalog, fragment))
 }
 
-/// Mark a node program as resident; the existing graph host owns its terminal sink.
-pub fn resident_node_program(
-    program: &[u8],
-    config: crate::ops::iterative::KMeansConfig,
-) -> Result<Vec<u8>, String> {
-    let (batch_rows, catalog, mut fragment) = decode_node_fragment_program(program)
-        .map_err(|err| format!("resident execution requires a node fragment: {err}"))?;
-    if fragment
-        .steps
-        .iter()
-        .any(|step| !matches!(step, FragmentStep::Filter(_) | FragmentStep::Project(_)))
-    {
-        return Err("resident input must be a row projection".into());
-    }
-    fragment.steps.push(FragmentStep::Resident(config));
-    Ok(encode_node_fragment_program(
-        batch_rows, &catalog, &fragment,
-    ))
-}
-
 /// The engine's hash reducer program, `OP_HASH_REDUCER`.
 pub fn encode_hash_reducer_program(program: &HashReducerProgram) -> Vec<u8> {
     let mut out = plan_header(OP_HASH_REDUCER);

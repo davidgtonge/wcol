@@ -3,23 +3,6 @@
 //! TypeScript (or any host) only runs `N` worker programs and a coordinator merge graph;
 //! it does not implement SQL merge logic or ad-hoc sharding.
 
-use crate::ops::ReduceOp;
-use crate::stream::partials::PartialStateWcol;
-
-/// Merge worker aggregate partials with [`ReduceOp`].
-pub fn coordinator_reduce_partials(
-    worker_partials: Vec<PartialStateWcol>,
-) -> Result<PartialStateWcol, String> {
-    if worker_partials.is_empty() {
-        return Err("coordinator reduce: no worker partials".into());
-    }
-    let mut reduce = ReduceOp::new();
-    for partial in worker_partials {
-        reduce.push(partial)?;
-    }
-    reduce.finish_state()
-}
-
 /// How a row-export worker sizes its Parquet output. File rotation at a row-group
 /// boundary belongs in the writer; this local plan still writes one file per worker.
 #[derive(Clone, Debug, PartialEq, Eq)]

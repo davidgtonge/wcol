@@ -1,7 +1,6 @@
 //! WCS1 `DATA_BATCH` egress / ingress for hash-partitioned row exchange.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{WcolError, WcolResult};
 
@@ -17,9 +16,6 @@ use crate::stream::projection::{
 use crate::stream::wcs::MAX_WCS_PAYLOAD;
 use crate::stream::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
 use crate::stream::{DictionaryValues, OwnedWcolBatch, WcolColumn};
-
-static EGRESS_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
-static EGRESS_PEAK_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn note_referenced_ids(view: &crate::stream::WcolBatch<'_>, partition: u32) {
     for col in view.columns {
@@ -44,21 +40,6 @@ fn note_referenced_ids(view: &crate::stream::WcolBatch<'_>, partition: u32) {
             );
         }
     }
-}
-
-/// Frame bytes still waiting to be copied into the host output buffer.
-pub fn egress_pending_bytes() -> u64 {
-    EGRESS_PENDING_BYTES.load(Ordering::Relaxed)
-}
-
-/// Largest `egress_pending_bytes` seen in this process.
-pub fn egress_peak_pending_bytes() -> u64 {
-    EGRESS_PEAK_PENDING_BYTES.load(Ordering::Relaxed)
-}
-
-pub fn note_egress_pending(bytes: u64) {
-    EGRESS_PENDING_BYTES.store(bytes, Ordering::Relaxed);
-    EGRESS_PEAK_PENDING_BYTES.fetch_max(bytes, Ordering::Relaxed);
 }
 
 /// Work that has not been encoded yet. At most one frame is materialized.
@@ -611,37 +592,6 @@ fn row_span(view: crate::stream::WcolBatch<'_>, start: usize) -> WcolResult<usiz
 
 fn single_row_body_len(view: crate::stream::WcolBatch<'_>, row: usize) -> WcolResult<usize> {
     projection_body_byte_len(&projection_columns_for_range(view, row, row + 1)?)
-}
-
-/// Split a mixed producer byte stream into one WCS stream per partition.
-/// Header bytes 12..16 are the partition. Each output keeps that producer's frame order.
-pub fn demux_partition_stream(bytes: &[u8], partitions: u32) -> Result<Vec<Vec<u8>>, String> {
-    use crate::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC};
-    let mut out = vec![Vec::new(); partitions as usize];
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes.len() - at < WCS_HEADER_BYTES {
-            return Err("truncated WCS header in a hash exchange".into());
-        }
-        let header = &bytes[at..at + WCS_HEADER_BYTES];
-        if u32::from_le_bytes(header[..4].try_into().unwrap()) != WCS_MAGIC {
-            return Err("hash exchange frame has a bad WCS magic".into());
-        }
-        let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        let partition = u32::from_le_bytes(header[12..16].try_into().unwrap());
-        let end = at + WCS_HEADER_BYTES + len;
-        if end > bytes.len() {
-            return Err("truncated WCS payload in a hash exchange".into());
-        }
-        if partition >= partitions {
-            return Err(format!(
-                "hash exchange partition {partition} is outside 0..{partitions}"
-            ));
-        }
-        out[partition as usize].extend_from_slice(&bytes[at..end]);
-        at = end;
-    }
-    Ok(out)
 }
 
 /// Decode one WCS1 row-batch stream.

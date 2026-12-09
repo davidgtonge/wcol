@@ -67,16 +67,6 @@ impl EdgeTransport {
             Self::Colocated => 3,
         }
     }
-
-    pub fn from_wire(byte: u8) -> Result<Self, String> {
-        match byte {
-            0 => Ok(Self::InProcess),
-            1 => Ok(Self::DoRpcWcs),
-            2 => Ok(Self::DoFetchWcs),
-            3 => Ok(Self::Colocated),
-            _ => Err(format!("unknown edge transport {byte}")),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -402,11 +402,7 @@ fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(),
             bytes,
             nulls,
             ..
-        } => push_bytes(
-            col,
-            utf8_span(offsets, *lengths, bytes, row),
-            nulls[row],
-        )?,
+        } => push_bytes(col, utf8_span(offsets, *lengths, bytes, row), nulls[row])?,
         WcolColumn::DictId {
             ids,
             nulls,

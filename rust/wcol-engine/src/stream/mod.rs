@@ -15,10 +15,9 @@ pub use wcs::{
 
 pub use batch::{
     utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
-    WcolValueKind,
 };
 pub use partial_wcs::{
     partial_first_sum_from_wire, partial_state_from_wire_payload, partial_state_to_wcs_payload,
     PWCL_MAGIC,
 };
-pub use partials::{partial_snapshot_from_batch, partial_snapshot_from_wire};
+pub use partials::partial_snapshot_from_wire;

@@ -13,7 +13,6 @@ use crate::spill::LocalSpill;
 
 /// Same per-step work budget as the Wasm host.
 const STEP_WORK: u32 = 100;
-const SCRATCH_BYTES: usize = 1024 * 1024;
 const INPUT_SLOT_BYTES: u32 = 256 * 1024;
 const OUTPUT_SLOT_BYTES: u32 = 256 * 1024;
 /// How long an idle loop waits for an edge before stepping again.
@@ -64,7 +63,6 @@ pub fn run(
     let inputs = u32::try_from(edges.len()).map_err(|_| "too many inputs")?;
     let mut session = StreamPoolSession::open_graph(
         program,
-        SCRATCH_BYTES,
         inputs,
         1,
         INPUT_SLOT_BYTES,

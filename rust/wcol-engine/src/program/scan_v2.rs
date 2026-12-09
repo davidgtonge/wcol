@@ -17,14 +17,6 @@ use crate::program::{FragmentError, IngestGroup, NodeFragment};
 /// (decision 1 in `docs/scanner-v2-integration.md`).
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
 
-/// Which scanner a planner asks its fragments to scan with. The choice exists only to compare
-/// the two while scanner v2 is brought up, and goes with the engine's scanner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParquetScanner {
-    Engine,
-    V2,
-}
-
 /// A fragment's scan: the engine's, or scanner v2's with the settings its planner sized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {

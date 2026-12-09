@@ -234,7 +234,6 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, Vec<u8>, us
 // --- The engine's hash reducer, driven like wcol-reducer -------------------------------------
 
 const STEP_WORK: u32 = 100;
-const SCRATCH_BYTES: usize = 1024 * 1024;
 const SLOT_BYTES: usize = 256 * 1024;
 /// Parquet physical types.
 const INT64: i32 = 2;
@@ -346,7 +345,6 @@ fn run_hash(program: &[u8], inputs: &[Vec<u8>]) -> (Vec<u8>, usize) {
     let n = inputs.len() as u32;
     let mut s = StreamPoolSession::open_graph(
         program,
-        SCRATCH_BYTES,
         n,
         1,
         SLOT_BYTES as u32,

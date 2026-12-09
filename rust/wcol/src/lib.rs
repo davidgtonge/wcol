@@ -30,15 +30,12 @@ static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
 
 pub use error::{WcolError, WcolResult};
 
-// Pipeline: decode → WCOL stream → ops → encode (see docs/architecture.md).
 pub use exec::runtime::{
-    drive_operator, encode_data_batch_projection, encode_frame, open_wcol_plan,
-    partial_state_from_wcs_bytes, partial_state_to_wcs_bytes, AggregateOp, FilterOp, FinalizeOp,
-    Operator, ReduceOp, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END,
+    encode_data_batch_projection, encode_frame, partial_state_to_wcs_bytes, AggregateOp, FilterOp,
+    FinalizeOp, Operator, ReduceOp, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END,
 };
 pub use exec::{
-    decode_groups_from_ingest, dict_columns_from_ingest_groups, ingest_groups_from_plan, GraphHost,
-    GraphPump, IngestGroup, IngestGroupChunk, LinearColocatedGraph, PollSinkOutcome, SinkPoll,
+    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use formats::parquet::{aggregate_column, open_plan};
@@ -48,7 +45,7 @@ pub use formats::parquet::{ParquetDecode, ParquetEncode, ParquetEncodeConfig};
 pub use ir::CatalogColumn;
 pub use ops::query::{encoded_partials_equivalent, partial_first_sum_i, SelectionMask};
 pub use plan::columns_for_sql;
-pub use plan::{coordinator_reduce_partials, IngestMemoryProfile};
+pub use plan::IngestMemoryProfile;
 pub use stream::OwnedWcolBatch;
 pub use wcol_engine::spill;
 pub use wcol_engine::stream::native_poll;

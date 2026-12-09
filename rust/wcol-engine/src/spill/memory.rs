@@ -40,10 +40,6 @@ impl SpillConfig {
         self.combined_budget_bytes
             .saturating_sub(self.scratch_reserve_bytes)
     }
-
-    pub fn scratch_budget_bytes(&self) -> u64 {
-        self.scratch_reserve_bytes
-    }
 }
 
 impl Default for SpillConfig {
@@ -74,17 +70,6 @@ impl SpillMemoryLedger {
     pub fn set_main(&mut self, table_bytes: usize, interner_bytes: usize) {
         self.main_table_bytes = table_bytes;
         self.main_interner_bytes = interner_bytes;
-    }
-
-    pub fn combined_resident(
-        &self,
-        main_table_bytes: usize,
-        main_interner_bytes: usize,
-        overflow_bytes: usize,
-    ) -> u64 {
-        main_table_bytes
-            .saturating_add(main_interner_bytes)
-            .saturating_add(overflow_bytes) as u64
     }
 
     pub fn main_table_bytes(&self) -> usize {

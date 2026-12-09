@@ -1,6 +1,7 @@
-//! The v2 finaliser in the stream pool, driven as the TypeScript host drives it, against the
-//! engine's finaliser over the same scans: the same rows, and for a merge the same row frames,
-//! byte for byte.
+//! The v2 finaliser in the stream pool, driven as the TypeScript host drives it. A merge's row
+//! frames and every Parquet file are checked against recorded outputs, which were the engine
+//! finaliser's, byte for byte (`testutil::assert_golden`); row inputs against rows worked out
+//! here.
 
 use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::Reducer;
@@ -11,14 +12,13 @@ use crate::port_budget::Slots;
 use crate::reducer_v2::schema;
 use crate::stream_pool::StreamPoolSession;
 use crate::testutil::{
-    agg, catalog, reframe, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS,
-    INPUTS, PRICE, REGION, URL, USER,
+    agg, assert_golden, catalog, reframe, run_pool, scan, scans, stream_of, Query, SpillHost,
+    BATCH_ROWS, GROUPS, INPUTS, PRICE, REGION, URL, USER,
 };
 use std::sync::Arc;
 
 use wcol_engine::for_v2::program::{
-    encode_coordinator_program, encode_finalize_program, encode_shard_export_program, AggExpr,
-    AggKind, CoordinatorStep, ExportColumn, SortKey, SortTarget,
+    AggExpr, AggKind, CoordinatorStep, ExportColumn, SortKey, SortTarget,
 };
 use wcol_engine::for_v2::rows::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
@@ -65,17 +65,11 @@ fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     v2_rows_of(&program(query), inputs, no_spill)
 }
 
-/// The engine finaliser's rows over `inputs`.
-fn engine_rows(inputs: &[Vec<u8>]) -> Vec<u8> {
-    let engine = encode_finalize_program(inputs.len() as u32, &[]);
-    let (rows, _) = run_pool(&engine, inputs, no_spill).unwrap();
+/// A merging finaliser's rows for `query` over `inputs` are those recorded as `name`.
+fn assert_rows(name: &str, query: Query, inputs: &[Vec<u8>]) {
+    let rows = v2_rows(query, inputs).unwrap();
     assert!(!rows.is_empty());
-    rows
-}
-
-/// Both finalisers give the same rows for `query` over `inputs`.
-fn assert_same_rows(query: Query, inputs: &[Vec<u8>]) {
-    assert_eq!(v2_rows(query, inputs).unwrap(), engine_rows(inputs));
+    assert_golden(name, &rows);
 }
 
 fn query(group_by: &'static [u32], aggregates: fn() -> Vec<AggExpr>) -> Query {
@@ -87,19 +81,19 @@ fn query(group_by: &'static [u32], aggregates: fn() -> Vec<AggExpr>) -> Query {
 
 #[test]
 fn grouped_rows_equal_the_engines() {
-    assert_same_rows(GROUPS, &scans(GROUPS, 3, 5000));
+    assert_rows("finalise_grouped", GROUPS, &scans(GROUPS, 3, 5000));
 }
 
 #[test]
 fn rows_without_group_by_equal_the_engines() {
     let q = query(&[], crate::testutil::aggregates);
-    assert_same_rows(q, &scans(q, 2, 5000));
+    assert_rows("finalise_ungrouped", q, &scans(q, 2, 5000));
 }
 
 #[test]
 fn a_float_key_orders_as_the_engines() {
     let q = query(&[PRICE], || vec![agg(AggKind::CountStar, None)]);
-    assert_same_rows(q, &scans(q, 2, 5000));
+    assert_rows("finalise_float_key", q, &scans(q, 2, 5000));
 }
 
 #[test]
@@ -111,8 +105,8 @@ fn count_distinct_pairs_fold_as_the_engines() {
         ]
     });
     let ungrouped = query(&[], || vec![agg(AggKind::CountDistinct, Some(USER))]);
-    for q in [grouped, ungrouped] {
-        assert_same_rows(q, &scans(q, 2, 5000));
+    for (name, q) in [("grouped", grouped), ("ungrouped", ungrouped)] {
+        assert_rows(&format!("finalise_distinct_{name}"), q, &scans(q, 2, 5000));
     }
 }
 
@@ -124,16 +118,17 @@ fn approx_distinct_estimates_as_the_engines() {
             agg(AggKind::Count, Some(PRICE)),
         ]
     });
-    assert_same_rows(q, &scans(q, 3, 5000));
+    assert_rows("finalise_approx_distinct", q, &scans(q, 3, 5000));
 }
 
 #[test]
 fn no_rows_are_one_row_without_group_by_and_none_with_it() {
-    for q in [query(&[], crate::testutil::aggregates), GROUPS] {
+    let ungrouped = query(&[], crate::testutil::aggregates);
+    for (name, q) in [("ungrouped", ungrouped), ("grouped", GROUPS)] {
         let mut empty = OwnedWcolBatch::empty();
         empty.set_row_count(0).unwrap();
         let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
-        assert_same_rows(q, &passed_none);
+        assert_rows(&format!("finalise_no_rows_{name}"), q, &passed_none);
         // The engine refuses producers that sent no partial at all; v2 gives the same rows.
         let mut frame = vec![0; 64];
         let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
@@ -188,16 +183,18 @@ fn edge_query(group_by: &'static [u32]) -> Query {
 fn a_sum_past_i64_is_text_and_an_all_null_float_column_an_integer_one_as_the_engines() {
     // About 100 rows of 1e17 a group in each input: sums past i64 in every group.
     let q = edge_query(&[REGION]);
-    assert_same_rows(q, &batches_of(q, |_| Some(100_000_000_000_000_000)));
+    let past_i64 = batches_of(q, |_| Some(100_000_000_000_000_000));
+    assert_rows("finalise_sum_past_i64", q, &past_i64);
     // Some groups' USER all NULL: those groups' SUM and MAX are NULL.
-    assert_same_rows(q, &batches_of(q, |r| (r % 3 != 1).then_some(r as i64)));
+    let null_users = batches_of(q, |r| (r % 3 != 1).then_some(r as i64));
+    assert_rows("finalise_null_users", q, &null_users);
 }
 
 #[test]
 fn a_key_column_of_only_nulls_is_an_integer_one_as_the_engines() {
     // URL, a text key, is NULL in every row.
     let q = edge_query(&[URL, REGION]);
-    assert_same_rows(q, &batches_of(q, |r| Some(r as i64)));
+    assert_rows("finalise_null_key", q, &batches_of(q, |r| Some(r as i64)));
 }
 
 #[test]
@@ -214,16 +211,21 @@ fn a_finaliser_on_the_wrong_ports_is_refused() {
     assert!(error.unwrap_err().contains("input ports"));
 }
 
-/// Both finalisers' output for `query` over `inputs`, then `steps`: the same bytes.
-fn assert_same_tail(query: Query, steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
-    let engine = encode_finalize_program(inputs.len() as u32, &steps);
-    let (expected, _) = run_pool(&engine, inputs, no_spill).unwrap();
+/// A merging finaliser's output for `query` over `inputs`, then `steps`: the bytes recorded as
+/// `name`.
+fn assert_tail(
+    name: &str,
+    query: Query,
+    steps: Vec<CoordinatorStep>,
+    inputs: &[Vec<u8>],
+) -> Vec<u8> {
     let p = FinaliseProgram {
         steps,
         ..program(query)
     };
-    assert_eq!(v2_rows_of(&p, inputs, no_spill).unwrap(), expected);
-    expected
+    let bytes = v2_rows_of(&p, inputs, no_spill).unwrap();
+    assert_golden(name, &bytes);
+    bytes
 }
 
 fn sort(column: u32, descending: bool) -> SortKey {
@@ -239,13 +241,13 @@ fn a_projection_sort_and_limit_equal_the_engines() {
     // GROUP BY URL, REGION: keys at 0 and 1, COUNT(*) at 2, MAX(PRICE) at 5.
     let inputs = scans(GROUPS, 3, 5000);
     let limits = [(3, Some(10)), (0, None), (0, Some(0)), (1 << 40, Some(5))];
-    for (skip, fetch) in limits {
+    for (i, (skip, fetch)) in limits.into_iter().enumerate() {
         let steps = vec![
             CoordinatorStep::Project(vec![1, 0, 2, 5]),
             CoordinatorStep::Sort(vec![sort(2, true), sort(0, false)]),
             CoordinatorStep::Limit { skip, fetch },
         ];
-        assert_same_tail(GROUPS, steps, &inputs);
+        assert_tail(&format!("finalise_tail_{i}"), GROUPS, steps, &inputs);
     }
 }
 
@@ -281,12 +283,12 @@ fn parquet_bytes_equal_the_engines_with_rows_and_without() {
         },
         parquet,
     ];
-    let bytes = assert_same_tail(q, steps.clone(), &scans(q, 2, 5000));
+    let bytes = assert_tail("finalise_parquet", q, steps.clone(), &scans(q, 2, 5000));
     assert_eq!(&bytes[..4], b"PAR1");
     let mut empty = OwnedWcolBatch::empty();
     empty.set_row_count(0).unwrap();
     let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
-    assert_same_tail(q, steps, &passed_none);
+    assert_tail("finalise_parquet_no_rows", q, steps, &passed_none);
 }
 
 #[test]
@@ -311,12 +313,13 @@ fn a_streamed_shard_export_equals_the_engines() {
     let batches = (0..3).map(|b| batch(300, move |r| Some((b * 300 + r) as i64)));
     let input = vec![stream_of(q, batches)];
     let steps = vec![CoordinatorStep::Project(vec![0, 1, 2]), parquet];
-    let (expected, _) = run_pool(&encode_shard_export_program(&steps), &input, no_spill).unwrap();
     let p = FinaliseProgram {
         steps,
         ..stream_program(q)
     };
-    assert_eq!(v2_rows_of(&p, &input, no_spill).unwrap(), expected);
+    let bytes = v2_rows_of(&p, &input, no_spill).unwrap();
+    assert_eq!(&bytes[..4], b"PAR1");
+    assert_golden("finalise_shard_export", &bytes);
 }
 
 #[test]
@@ -366,7 +369,8 @@ fn a_merge_past_its_table_spills_natively_and_matches_the_engine() {
         host.runs.keys().all(|k| k.starts_with(&session)),
         "its partition's runs"
     );
-    assert_eq!(rows, engine_rows(&inputs));
+    // The engine's rows, merged in one table.
+    assert_golden("finalise_past_table", &rows);
 }
 
 #[test]
@@ -414,7 +418,7 @@ fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
 }
 
 #[test]
-fn a_stream_far_larger_than_any_table_matches_the_engine() {
+fn a_stream_far_larger_than_any_table_keeps_every_group() {
     let q = query(&[USER], || {
         vec![
             agg(AggKind::CountStar, None),
@@ -435,9 +439,16 @@ fn a_stream_far_larger_than_any_table_matches_the_engine() {
     let bytes = reframe(&schema, &input)[0].len();
     assert!(bytes > TARGET as usize, "{bytes} bytes");
     let rows = v2_rows_of(&p, &input, no_spill).unwrap();
-    let expected = engine_rows(&input);
-    assert_eq!(sorted_rows(&rows).len(), STREAM_BATCHES * BATCH_ROWS);
-    assert_eq!(sorted_rows(&rows), sorted_rows(&expected));
+    // USER, COUNT(*), MIN(USER) and SUM(REGION) of each group.
+    let mut expected: Vec<_> = (0..STREAM_BATCHES * BATCH_ROWS)
+        .map(|i| {
+            let user = (i * 7) as i64 - 1_000_000;
+            let region = (i % BATCH_ROWS % 3) as i64;
+            vec![Some(user), Some(1), Some(user), Some(region)]
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(sorted_rows(&rows), expected);
 }
 
 const STREAM_BATCHES: usize = 400;
@@ -449,7 +460,7 @@ fn a_stream_of_no_groups_is_the_end_alone() {
     let passed_none = vec![stream_of(GROUPS, std::iter::once(empty))];
     let p = stream_program(GROUPS);
     let rows = v2_rows_of(&p, &passed_none, no_spill).unwrap();
-    assert_eq!(rows, engine_rows(&passed_none));
+    assert_golden("finalise_stream_no_groups", &rows);
     assert_eq!(v2_rows_of(&p, &[Vec::new()], no_spill).unwrap(), rows);
 }
 
@@ -507,60 +518,66 @@ fn rows_program(producers: usize, steps: Vec<CoordinatorStep>) -> FinaliseProgra
     }
 }
 
-/// The v2 row finaliser's output over `inputs`, then `steps`, and the engine coordinator's.
-fn row_tails(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
-    let engine = encode_coordinator_program(inputs.len() as u32, &steps);
-    let (expected, _) = run_pool(&engine, inputs, no_spill).unwrap();
+/// The v2 row finaliser's output over `inputs`, then `steps`.
+fn row_tail(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
     let v2 = encode_finalise_program(&rows_program(inputs.len(), steps));
-    let (rows, _) = run_pool(&v2, inputs, no_spill).unwrap();
-    (rows, expected)
+    run_pool(&v2, inputs, no_spill).unwrap().0
+}
+
+/// `users` in order, after `skip` and `fetch`, each as the row (REGION, USER) with its REGION
+/// `region(user)`.
+fn limited(
+    users: impl Iterator<Item = i64>,
+    (skip, fetch): (u64, Option<u64>),
+    region: fn(i64) -> i64,
+) -> Vec<Vec<Option<i64>>> {
+    let users = users.skip(usize::try_from(skip).unwrap_or(usize::MAX));
+    let users = users.take(fetch.map_or(usize::MAX, |f| f as usize));
+    users
+        .map(|user| vec![Some(region(user)), Some(user)])
+        .collect()
 }
 
 #[test]
-fn rows_sort_limit_and_project_across_producers_as_the_engines() {
-    // Each producer's USERs are its own, so the sort is total.
+fn rows_sort_limit_and_project_across_producers() {
+    // Each producer's USERs are its own, so the sort is total: user (b * 300 + r) * 4 + p, of
+    // REGION r % 3.
     let inputs: Vec<_> = (0..INPUTS as i64)
         .map(|p| {
             row_stream((0..3).map(move |b| batch(300, move |r| Some((b * 300 + r) as i64 * 4 + p))))
         })
         .collect();
+    let all = 3 * 300 * INPUTS as i64;
     let limits = [(3, Some(10)), (0, None), (0, Some(0)), (1 << 40, Some(5))];
-    for (skip, fetch) in limits {
+    for limit in limits {
+        let (skip, fetch) = limit;
         let steps = vec![
             CoordinatorStep::Sort(vec![sort(USER, true)]),
             CoordinatorStep::Limit { skip, fetch },
             CoordinatorStep::Project(vec![REGION, USER]),
         ];
-        let (rows, expected) = row_tails(steps, &inputs);
-        assert_eq!(rows_in_order(&rows), rows_in_order(&expected));
+        let rows = rows_in_order(&row_tail(steps, &inputs));
+        assert_eq!(rows, limited((0..all).rev(), limit, |user| user / 4 % 3));
     }
-    let steps = vec![CoordinatorStep::Sort(vec![sort(USER, true)])];
-    let steps = [steps, vec![CoordinatorStep::Project(vec![REGION, USER])]].concat();
-    let (rows, _) = row_tails(steps, &inputs);
-    let users: Vec<_> = rows_in_order(&rows).iter().map(|row| row[1]).collect();
-    let all = 3 * 300 * INPUTS as i64;
-    assert_eq!(users, (0..all).rev().map(Some).collect::<Vec<_>>());
 }
 
 #[test]
-fn a_limit_counts_its_rows_across_batches_as_the_engines() {
+fn a_limit_counts_its_rows_across_batches() {
+    // One producer: user b * 300 + r, of REGION r % 3, in order.
     let input = vec![row_batches(|b, r| (b * 300 + r) as i64)];
-    for (skip, fetch) in [
+    for limit in [
         (250, Some(400)),
         (0, Some(0)),
         (299, None),
         (1 << 40, Some(5)),
     ] {
+        let (skip, fetch) = limit;
         let steps = vec![
             CoordinatorStep::Limit { skip, fetch },
             CoordinatorStep::Project(vec![REGION, USER]),
         ];
-        let (rows, expected) = row_tails(steps, &input);
-        assert_eq!(rows_in_order(&rows), rows_in_order(&expected));
-        if (skip, fetch) == (250, Some(400)) {
-            let users: Vec<_> = rows_in_order(&rows).iter().map(|row| row[1]).collect();
-            assert_eq!(users, (250..650).map(Some).collect::<Vec<_>>());
-        }
+        let rows = rows_in_order(&row_tail(steps, &input));
+        assert_eq!(rows, limited(0..900, limit, |user| user % 3));
     }
 }
 
@@ -591,9 +608,7 @@ fn each_producers_dictionaries_stay_its_own() {
         .map(|user| vec![Some(user)])
         .collect();
     want.sort_unstable();
-    let (rows, expected) = row_tails(Vec::new(), &inputs);
-    assert_eq!(sorted_rows(&rows), want);
-    assert_eq!(sorted_rows(&expected), want);
+    assert_eq!(sorted_rows(&row_tail(Vec::new(), &inputs)), want);
 }
 
 #[test]
@@ -610,18 +625,19 @@ fn row_parquet_bytes_equal_the_engines() {
         columns: vec![column("RegionID"), column("UserID")],
     };
     let steps = vec![CoordinatorStep::Project(vec![REGION, USER]), parquet];
-    let (rows, expected) = row_tails(steps, &input);
-    assert_eq!(&rows[..4], b"PAR1");
-    assert_eq!(rows, expected);
+    let bytes = row_tail(steps, &input);
+    assert_eq!(&bytes[..4], b"PAR1");
+    assert_golden("finalise_row_parquet", &bytes);
 }
 
 #[test]
 fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
     let whole = row_batches(|b, r| (b * 300 + r) as i64);
     let project = vec![CoordinatorStep::Project(vec![REGION, USER])];
-    let (rows, expected) = row_tails(project, &[whole.clone(), Vec::new()]);
-    assert_eq!(sorted_rows(&rows).len(), 900);
-    assert_eq!(sorted_rows(&rows), sorted_rows(&expected));
+    let rows = row_tail(project, &[whole.clone(), Vec::new()]);
+    let mut want = limited(0..900, (0, None), |user| user % 3);
+    want.sort_unstable();
+    assert_eq!(sorted_rows(&rows), want);
     // Without its end frame, a header alone.
     let cut = whole[..whole.len() - 32].to_vec();
     let v2 = encode_finalise_program(&rows_program(1, Vec::new()));

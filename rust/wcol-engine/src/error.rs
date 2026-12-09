@@ -22,10 +22,6 @@ pub enum WcolError {
 }
 
 impl WcolError {
-    pub fn static_msg(message: &'static str) -> Self {
-        Self::Static(message)
-    }
-
     pub fn msg(message: impl Into<String>) -> Self {
         Self::Dynamic(message.into())
     }

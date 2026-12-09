@@ -25,30 +25,6 @@ impl BatchQuery {
             .map(group_spill::GroupSpill::combined_budget_bytes)
     }
 
-    pub(crate) fn ingest_spill_host_read(&mut self) -> Result<(), String> {
-        if let Some(spill) = self.spill.as_mut() {
-            spill.ingest_host_read_completion()
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn on_spill_run_put_handoff(&mut self) -> Result<(), String> {
-        if let Some(spill) = self.spill.as_mut() {
-            spill.on_spill_run_put_handoff()
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn on_spill_run_commit_host_complete(&mut self) -> Result<(), String> {
-        if let Some(spill) = self.spill.as_mut() {
-            spill.on_spill_run_commit_host_complete()?;
-            publish_spill_stats(spill.stats());
-        }
-        Ok(())
-    }
-
     pub(crate) fn spill_host_op_pending(&self) -> bool {
         self.spill
             .as_ref()

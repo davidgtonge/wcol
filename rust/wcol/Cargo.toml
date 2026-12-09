@@ -26,41 +26,19 @@ default = []
 alloc-track-native = ["wcol-engine/alloc-track-native"]
 gzip = ["wcol-engine/gzip", "wcol-engine/scanner-v2-gzip"]
 zstd = ["wcol-engine/zstd"]
-memory-plateau = ["alloc-track-native", "wcol-engine/memory-plateau"]
 native = []
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-engine/simd", "wcol-engine-v2/simd"]
 
 [[test]]
-name = "pipeline_json"
-path = "tests/runtime/pipeline_json.rs"
-[[test]]
-name = "wcol_operator_chain"
-path = "tests/runtime/wcol_operator_chain.rs"
-[[test]]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
-[[test]]
-name = "typed_colocated_graph"
-path = "tests/runtime/typed_colocated_graph.rs"
-[[test]]
-name = "serialization_boundaries"
-path = "tests/runtime/serialization_boundaries.rs"
 [[test]]
 name = "formats_no_query"
 path = "tests/runtime/formats_no_query.rs"
 [[test]]
 name = "dependency_boundaries"
 path = "tests/runtime/dependency_boundaries.rs"
-[[test]]
-name = "incremental_streaming"
-path = "tests/runtime/incremental_streaming.rs"
-[[test]]
-name = "spill_groups"
-path = "tests/runtime/spill_groups.rs"
-[[test]]
-name = "spill_groups_stress"
-path = "tests/runtime/spill_groups_stress.rs"
 [[test]]
 name = "bounded_memory"
 path = "tests/runtime/bounded_memory.rs"
@@ -83,15 +61,8 @@ path = "tests/runtime/batch_decode_mixed_dict.rs"
 name = "legacy_paths_removed"
 path = "tests/runtime/legacy_paths_removed.rs"
 [[test]]
-name = "i15_single_impl"
-path = "tests/runtime/i15_single_impl.rs"
-[[test]]
 name = "dod_acceptance"
 path = "tests/runtime/dod_acceptance.rs"
-[[test]]
-name = "memory_plateau"
-path = "tests/runtime/memory_plateau.rs"
-required-features = ["memory-plateau"]
 [[test]]
 name = "hash_partition_wcs_exchange"
 path = "tests/runtime/hash_partition_wcs_exchange.rs"
@@ -136,25 +107,13 @@ path = "tests/parquet/legacy_encodings.rs"
 name = "hits_adv_engine_id_parity"
 path = "tests/parquet/hits_adv_engine_id_parity.rs"
 
-[[test]]
-name = "fetch_stage_plan_reads"
-path = "tests/runtime/fetch_stage_plan_reads.rs"
-required-features = ["native"]
 
-[[test]]
-name = "plan_execution_equivalence"
-path = "tests/runtime/plan_execution_equivalence.rs"
-required-features = ["native"]
 
 [[test]]
 name = "scan_task"
 path = "tests/runtime/scan_task.rs"
 required-features = ["native"]
 
-[[test]]
-name = "wcs_partial_reduce"
-path = "tests/runtime/wcs_partial_reduce.rs"
-required-features = ["native"]
 
 [[test]]
 name = "clickbench_rows"

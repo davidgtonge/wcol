@@ -107,8 +107,9 @@ pub(super) fn cells(batch: &OwnedWcolBatch) -> Vec<(u32, Vec<Option<Vec<u8>>>)> 
                         bytes,
                         nulls,
                         ..
-                    } => (nulls[row] != 0)
-                        .then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()),
+                    } => {
+                        (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec())
+                    }
                     WcolColumn::DictId {
                         ids,
                         nulls,

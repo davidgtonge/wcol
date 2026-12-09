@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use crate::error::{WcolError, WcolResult};
 use crate::formats::parquet::schema::Plan;
-use crate::formats::parquet::RowGroupSpec;
 
 /// Decode memory caps (Wasm-safe; no env).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -63,23 +62,6 @@ pub fn dict_columns_from_ingest_groups(groups: &[IngestGroup]) -> HashSet<u32> {
         }
     }
     out
-}
-
-pub fn decode_groups_from_ingest(groups: &[IngestGroup]) -> Vec<RowGroupSpec> {
-    groups
-        .iter()
-        .map(|group| {
-            (
-                group.row_group,
-                group.rows,
-                group
-                    .chunks
-                    .iter()
-                    .map(|chunk| (chunk.column, chunk.offset, chunk.codec, chunk.length))
-                    .collect(),
-            )
-        })
-        .collect()
 }
 
 pub fn ingest_groups_from_plan(plan: &Plan, column_ids: &[u32]) -> Vec<IngestGroup> {

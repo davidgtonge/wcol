@@ -13,7 +13,7 @@ pub use profile::{
     clear_spill_boundaries, last_resident_group_bytes, last_resident_groups,
     last_spill_groups_flushed, last_spill_peak_interner_bytes, last_spill_peak_live_bytes,
     last_spill_runs, note_spill_merge_scan_begin, note_spill_merge_step, note_spill_serialize,
-    phase_timers, publish_reducer_v2_spill, reset_phase_timers, spill_boundary_wire, SpillBoundary,
+    publish_reducer_v2_spill, spill_boundary_wire, SpillBoundary,
 };
 use profile::{
     note_spill_boundary, phase, phase_on, publish_spill_stats, reset_flush_probe,
@@ -27,8 +27,6 @@ pub(crate) mod finish_stream;
 mod group_spill;
 mod mask;
 mod pair_groups;
-#[cfg(test)]
-mod retain_capacity;
 mod string_filter;
 mod string_intern;
 

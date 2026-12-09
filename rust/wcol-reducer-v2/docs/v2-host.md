@@ -7,6 +7,11 @@ exports run on the v2 host too, so cut-over deletes the engine's scan side and s
 [Who builds what](#who-builds-what). The v2 host's engine code lives in its own crate,
 `wcol-engine-v2` (2026-12-06, signed off; see [Crate layout](#crate-layout)).
 
+Cut-over, under way on 2026-12-09: every job runs on the v2 host, and `GraphHost`, its graph,
+fetch stage and stream session are deleted, with the stream pool's `Graph` driver. The engine's
+aggregate path (`BatchQuery`, PWCL), its Parquet decoder and the node fragment wire go next.
+Below, references to `GraphHost` and its files describe the code before cut-over.
+
 ## Why
 
 Stage 2 of native frames tried to make one host carry both PWCL and v2 frames, and every awkward

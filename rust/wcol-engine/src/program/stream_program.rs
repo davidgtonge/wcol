@@ -11,11 +11,6 @@ pub const OP_PAGE_COMPACT: u8 = 11;
 pub const OP_NODE_FRAGMENT: u8 = 12;
 /// Coordinator row fragment: concatenated node row frames in, sort/limit/project, typed frames out.
 pub const OP_COORDINATOR_FRAGMENT: u8 = 13;
-/// WCS1 `FRAME_PARTIAL` streams from N producers → merged PWCL on the output edge.
-pub const OP_WCS_PARTIAL_REDUCE: u8 = 14;
-/// Finalizer: merge node partials, then finalized groups as rows through the coordinator steps
-/// (sort, limit, project), out as row frames or one Parquet file.
-pub const OP_FINALIZE_FRAGMENT: u8 = 15;
 /// One hash-partition reducer: row batches in, a final partial for that key range out.
 pub const OP_HASH_REDUCER: u8 = 16;
 /// [`OP_HASH_REDUCER`]'s program run by reducer v2 (`wcol_engine_v2::reducer_v2`): partials only.
@@ -23,9 +18,6 @@ pub const OP_HASH_REDUCER_V2: u8 = 18;
 /// The v2 host's finaliser (`wcol_engine_v2::finalise`): reducers' or scans' v2 frames in, the
 /// row tail out. 19 is the v2 host's scan task.
 pub const OP_FINALISE_V2: u8 = 20;
-/// One reducer's Parquet shard: its final partial in (every group complete and once), rows
-/// through the coordinator steps (no sort or limit) and out as Parquet as each frame arrives.
-pub const OP_SHARD_EXPORT: u8 = 17;
 /// One scan of the v2 host (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
 pub const OP_SCAN_V2: u8 = 19;
 
@@ -168,6 +160,19 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     }
 }
 
+/// A `PLAN_V2` program's one operator: its opcode, and a cursor at its body.
+pub fn plan_operator(program: &[u8]) -> WcolResult<(u8, PlanCursor<'_>)> {
+    if program.first() != Some(&PLAN_V2) {
+        return Err(WcolError::from("a program must start with PLAN_V2"));
+    }
+    let mut cur = PlanCursor::new(&program[1..]);
+    if cur.u32()? != 1 {
+        return Err(WcolError::from("a program has exactly one operator"));
+    }
+    let op = cur.u8()?;
+    Ok((op, cur))
+}
+
 /// The header of a single-operator v2 program, as `plan_operator` reads it; the operator's body
 /// follows.
 pub fn plan_header(op: u8) -> Vec<u8> {
@@ -175,15 +180,5 @@ pub fn plan_header(op: u8) -> Vec<u8> {
     out.push(PLAN_V2);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.push(op);
-    out
-}
-
-/// Single-operator v2 program: merge worker PWCL partials from WCS ingress.
-pub fn encode_wcs_partial_reduce_program(producer_count: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_WCS_PARTIAL_REDUCE);
-    out.extend_from_slice(&producer_count.to_le_bytes());
     out
 }

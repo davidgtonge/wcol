@@ -8,9 +8,6 @@ use crate::program::codec::{
     decode_sort_key, encode_sort_key, push_str, push_u32, push_u64, read_list, read_str, read_u32,
     read_u64, read_u8, LogicalWireError,
 };
-use crate::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_SHARD_EXPORT, PLAN_V2,
-};
 use crate::program::types::SortKey;
 
 const COORDINATOR_WIRE_VERSION: u8 = 1;
@@ -36,44 +33,6 @@ pub enum CoordinatorStep {
         target_row_group_rows: u32,
         columns: Vec<ExportColumn>,
     },
-}
-
-pub fn encode_coordinator_program(node_count: u32, steps: &[CoordinatorStep]) -> Vec<u8> {
-    let body = encode_coordinator_steps(steps);
-    let mut out = Vec::with_capacity(body.len() + 32);
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_COORDINATOR_FRAGMENT);
-    out.extend_from_slice(&node_count.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-/// Finalizer program: `producer_count` partial streams in. The steps see one row per group,
-/// keys at columns `0..k` and aggregate values at `k + i`.
-pub fn encode_finalize_program(producer_count: u32, steps: &[CoordinatorStep]) -> Vec<u8> {
-    let body = encode_coordinator_steps(steps);
-    let mut out = Vec::with_capacity(body.len() + 32);
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_FINALIZE_FRAGMENT);
-    out.extend_from_slice(&producer_count.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-/// Shard export program ([`OP_SHARD_EXPORT`]): one reducer's final partial in, `steps` out.
-pub fn encode_shard_export_program(steps: &[CoordinatorStep]) -> Vec<u8> {
-    let body = encode_coordinator_steps(steps);
-    let mut out = Vec::with_capacity(body.len() + 32);
-    out.push(PLAN_V2);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(OP_SHARD_EXPORT);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
 }
 
 pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {

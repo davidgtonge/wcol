@@ -484,3 +484,14 @@ fn folded_aggregates_give_the_schema_of_a_reducers_output() {
         );
     }
 }
+
+#[test]
+fn a_shared_isolate_divides_the_spill_budget() {
+    assert_eq!(shared_spill_budget(16 << 20, 1), 16 << 20);
+    assert_eq!(shared_spill_budget(16 << 20, 2), 8 << 20);
+    assert_eq!(
+        shared_spill_budget(16 << 20, 0),
+        16 << 20,
+        "no share is the whole isolate"
+    );
+}

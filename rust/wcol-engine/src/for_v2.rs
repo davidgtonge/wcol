@@ -10,12 +10,6 @@ pub mod ffi {
     pub use crate::exec::runtime::ffi::FfiSymbol;
 }
 
-/// The old host, which the stream pool runs as one of its drivers until cut-over.
-pub mod graph {
-    pub use crate::exec::graph_host::shared_spill_budget;
-    pub use crate::exec::wcol_session::{open_wcol_plan_shared, plan_operator, WcolSession};
-}
-
 pub mod ir {
     pub use crate::ir::{AggKind, CatalogColumn, ColumnKind, Predicate, Scalar, SortKey};
 }
@@ -29,14 +23,11 @@ pub mod fixtures {
 pub mod program {
     pub use crate::ops::iterative::KMeansConfig;
     pub use crate::program::codec;
-    pub use crate::program::coordinator::{
-        encode_coordinator_program, encode_coordinator_steps, encode_finalize_program,
-        encode_shard_export_program, ExportColumn,
-    };
+    pub use crate::program::coordinator::{encode_coordinator_steps, ExportColumn};
     pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
     pub use crate::program::stream_program::{
-        encode_catalog, encode_wcs_partial_reduce_program, plan_header, PlanCursor, OP_FINALISE_V2,
-        OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
+        encode_catalog, plan_header, plan_operator, PlanCursor, OP_FINALISE_V2, OP_HASH_REDUCER_V2,
+        OP_PAGE_COMPACT, OP_SCAN_V2,
     };
     pub use crate::program::to_ir;
     pub use crate::program::types::{
@@ -87,12 +78,12 @@ pub mod rows {
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.
 pub mod scan {
-    pub use crate::ops::parquet_source::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
     pub use crate::program::row_id::{row_id, RowPosition};
     pub use crate::program::scan_v2::{
         chunk_columns, dictionary_copy_bytes, fragment_footer, groups_footer, scan_config,
         FragmentFooter, Scan, ScanV2, ScanV2Error,
     };
+    pub use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 }
 
 pub mod spill {

@@ -275,9 +275,6 @@ impl BatchQueryFinish {
         )))
     }
 
-    pub(crate) fn finalize_pending_rows(&self) -> usize {
-        self.pending_groups.len().min(self.chunk_rows)
-    }
 }
 
 fn finalize_rank_plan(query: &BatchQuery) -> Option<FinalizeRank> {

@@ -303,7 +303,13 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     assert_eq!(ids_of(&sorted), vec![4, 1, 0, 5, 2, 3]);
     let mut buf = Vec::new();
     let view = sorted.view_with(&mut buf);
-    let WcolColumn::Utf8 { lengths: None, offsets, bytes, .. } = view.columns[1] else {
+    let WcolColumn::Utf8 {
+        lengths: None,
+        offsets,
+        bytes,
+        ..
+    } = view.columns[1]
+    else {
         panic!("a sum past i64 stays exact text");
     };
     assert_eq!(&bytes[offsets[3] as usize..offsets[4] as usize], b"10");

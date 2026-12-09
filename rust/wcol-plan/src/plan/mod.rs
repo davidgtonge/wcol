@@ -26,15 +26,13 @@ pub mod to_ir;
 pub use crate::program::ingest as physical;
 pub use crate::program::stream_program;
 pub use crate::program::{
-    decode_groups_from_ingest, dict_columns_from_ingest_groups, ingest_groups_from_plan,
-    IngestGroup, IngestGroupChunk, IngestMemoryProfile,
+    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
+    IngestMemoryProfile,
 };
 pub use bind::{columns_for_sql, output_columns_for_rows, row_order_columns};
 pub use coordinator_fragment::{
-    coordinator_steps, decode_coordinator_steps, encode_coordinator_program, CoordinatorStep,
-    ExportColumn,
+    coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
 };
-pub use distributed::coordinator_reduce_partials;
 pub use execution_graph::{
     attach_output_plan, edge_transport, encode_execution_plan_wire, execution_plan_from_dispatch,
     worker_slot, EdgeTransport, ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind,
@@ -49,9 +47,8 @@ pub use node_fragment::{
 };
 pub use output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job,
-    default_parquet_export_layout, dispatch_is_unordered_parquet_parts, parse_layout_from_job,
-    plan_has_global_sort_or_limit, OutputDestination, OutputFinalizer, OutputFormat, OutputLayout,
-    OutputPlan,
+    dispatch_is_unordered_parquet_parts, parse_layout_from_job, plan_has_global_sort_or_limit,
+    OutputDestination, OutputFinalizer, OutputFormat, OutputLayout, OutputPlan,
 };
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{

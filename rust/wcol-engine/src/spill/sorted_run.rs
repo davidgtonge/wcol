@@ -6,15 +6,6 @@ pub const RUN_MAGIC: &[u8; 8] = b"WCOLrun1";
 pub const RUN_VERSION: u8 = 1;
 pub const RUN_HEADER_LEN: usize = 8 + 1 + 1 + 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpillRunDescriptor {
-    pub object_key: String,
-    pub run_sequence: u32,
-    pub byte_length: u64,
-    pub record_count: u64,
-    pub format_version: u8,
-}
-
 pub fn record_wire_bytes(key: &[u8], payload: &[u8]) -> usize {
     8usize
         .saturating_add(key.len())

@@ -1,7 +1,5 @@
 //! Host + Rust memory samples for Parquet ingest plateau tests (I-05 acceptance).
 
-use super::alloc_track;
-
 /// Byte caps for one ingest pipeline instance (peak simultaneous, not steady-state only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanMemoryBudget {
@@ -46,14 +44,6 @@ impl ScanMemoryBudget {
     pub fn q3_acceptance_restrictive() -> Self {
         Self::ingest_do_example()
     }
-
-    pub fn total_cap(&self) -> usize {
-        self.compressed_bytes
-            .saturating_add(self.codec_scratch_bytes)
-            .saturating_add(self.dictionary_bytes)
-            .saturating_add(self.batch_bytes)
-            .saturating_add(self.output_bytes)
-    }
 }
 
 /// One observation point (typically after finishing a row group's column chunks).
@@ -69,21 +59,7 @@ pub struct IngestMemorySample {
     pub http_reserved_bytes: usize,
 }
 
-impl IngestMemorySample {
-    pub fn capture(row_group: u32, driver: &DriverMemoryCounters) -> Self {
-        let snap = alloc_track::snapshot();
-        Self {
-            row_group,
-            rust_live_bytes: snap.live_bytes,
-            rust_peak_bytes: snap.peak_bytes,
-            wasm_linear_bytes: snap.wasm_linear_bytes,
-            driver_chunk_in_flight: driver.chunk_in_flight,
-            driver_max_chunk_seen: driver.max_chunk_seen,
-            outstanding_http_requests: driver.outstanding_http_requests,
-            http_reserved_bytes: driver.http_reserved_bytes,
-        }
-    }
-}
+impl IngestMemorySample {}
 
 /// Host-side bytes the plateau harness tracks (ReadAt ring + prefetch credits).
 #[derive(Debug, Clone, Copy, Default)]
@@ -94,22 +70,7 @@ pub struct DriverMemoryCounters {
     pub http_reserved_bytes: usize,
 }
 
-impl DriverMemoryCounters {
-    pub fn begin_chunk_fetch(&mut self, reserved_capacity: usize) {
-        self.outstanding_http_requests = self.outstanding_http_requests.saturating_add(1);
-        self.http_reserved_bytes = self.http_reserved_bytes.saturating_add(reserved_capacity);
-        self.chunk_in_flight = reserved_capacity;
-        self.max_chunk_seen = self.max_chunk_seen.max(reserved_capacity);
-    }
-
-    pub fn finish_chunk_fetch(&mut self) {
-        self.outstanding_http_requests = self.outstanding_http_requests.saturating_sub(1);
-        self.http_reserved_bytes = self
-            .http_reserved_bytes
-            .saturating_sub(self.chunk_in_flight);
-        self.chunk_in_flight = 0;
-    }
-}
+impl DriverMemoryCounters {}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IngestMemoryHighWater {
@@ -132,42 +93,4 @@ impl IngestMemoryHighWater {
         self.driver_max_chunk_seen = self.driver_max_chunk_seen.max(sample.driver_max_chunk_seen);
         self.http_reserved_bytes = self.http_reserved_bytes.max(sample.http_reserved_bytes);
     }
-}
-
-/// Compare late-row-group samples to an early baseline (after `warmup_groups`).
-#[derive(Debug)]
-pub struct PlateauReport {
-    pub baseline_row_group: u32,
-    pub baseline_wasm_linear: usize,
-    pub max_late_wasm_linear: usize,
-    pub baseline_rust_peak: usize,
-    pub max_late_rust_peak: usize,
-    pub wasm_plateau_ok: bool,
-    pub rust_peak_plateau_ok: bool,
-}
-
-pub fn plateau_report(
-    samples: &[IngestMemorySample],
-    warmup_groups: usize,
-    slack_bytes: usize,
-) -> Option<PlateauReport> {
-    if samples.len() <= warmup_groups {
-        return None;
-    }
-    let baseline = &samples[warmup_groups];
-    let mut max_late_wasm = baseline.wasm_linear_bytes;
-    let mut max_late_peak = baseline.rust_peak_bytes;
-    for sample in samples.iter().skip(warmup_groups + 1) {
-        max_late_wasm = max_late_wasm.max(sample.wasm_linear_bytes);
-        max_late_peak = max_late_peak.max(sample.rust_peak_bytes);
-    }
-    Some(PlateauReport {
-        baseline_row_group: baseline.row_group,
-        baseline_wasm_linear: baseline.wasm_linear_bytes,
-        max_late_wasm_linear: max_late_wasm,
-        baseline_rust_peak: baseline.rust_peak_bytes,
-        max_late_rust_peak: max_late_peak,
-        wasm_plateau_ok: max_late_wasm <= baseline.wasm_linear_bytes.saturating_add(slack_bytes),
-        rust_peak_plateau_ok: max_late_peak <= baseline.rust_peak_bytes.saturating_add(slack_bytes),
-    })
 }

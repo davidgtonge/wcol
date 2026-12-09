@@ -22,9 +22,6 @@ pub struct SpillScanResume {
 /// `(seq, key, payload)` of one spilled row.
 pub type KeyedRow = (i64, Vec<u8>, Vec<u8>);
 
-/// `(key, payload)` of one row in an append batch.
-pub type KeyPayload = (Vec<u8>, Vec<u8>);
-
 #[derive(Clone, Debug)]
 pub struct SpillScanBatch {
     pub rows: Vec<KeyedRow>,

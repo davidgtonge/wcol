@@ -63,11 +63,6 @@ impl OutputPlan {
     }
 }
 
-/// Default layout for an unordered multi-task parquet export.
-pub fn default_parquet_export_layout() -> OutputLayout {
-    OutputLayout::Partitioned
-}
-
 /// Whether the physical plan has a global sort or limit after exchange.
 pub fn plan_has_global_sort_or_limit(plan: &WcolPhysicalPlan) -> bool {
     plan.operators.iter().any(|op| {
@@ -110,16 +105,6 @@ pub fn concat_finalizer_for_graph_tasks(task_ids: &[u32]) -> OutputFinalizer {
             partition_order: task_ids.to_vec(),
         }
     }
-}
-
-/// Task ids that produce Parquet shard objects (all tasks except optional finalizer-only root).
-pub fn parquet_shard_task_ids(tasks: &[(u32, bool)], // (id, writes_parquet_shard)
-) -> Vec<u32> {
-    tasks
-        .iter()
-        .filter(|(_, writes)| *writes)
-        .map(|(id, _)| *id)
-        .collect()
 }
 
 pub fn parse_layout_from_job(body: &str) -> Option<OutputLayout> {

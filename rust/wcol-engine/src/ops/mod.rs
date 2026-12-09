@@ -15,7 +15,6 @@ pub mod filter;
 pub mod finalize;
 pub mod iterative;
 pub mod limit;
-pub mod parquet_source;
 pub mod project;
 pub mod query;
 pub mod reduce;
@@ -23,7 +22,6 @@ pub mod sort;
 pub mod topk;
 
 pub use exchange::{
-    demux_partition_stream, split_owned_batch, BatchPartitionPlan, HashPartitionPlan,
-    RangePartitionPlan, RowBatchWcsEgress, RowBatchWcsIngress, WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
+    split_owned_batch, BatchPartitionPlan, HashPartitionPlan, RangePartitionPlan,
+    RowBatchWcsEgress, RowBatchWcsIngress, WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
 };
-pub use parquet_source::ParquetSourceOp;

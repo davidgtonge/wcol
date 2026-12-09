@@ -9,12 +9,6 @@ use std::cell::{Cell, RefCell};
 
 use crate::formats::parquet::alloc_track;
 
-/// Parquet scan and hash-exchange encode.
-pub const PHASE_SCAN: u8 = 1;
-/// Reducer WCS decode, before rows enter the hash table.
-pub const PHASE_WCS_INGRESS: u8 = 2;
-/// Hash aggregation, including string interning.
-pub const PHASE_HASH_AGGREGATE: u8 = 3;
 /// Sorting and encoding a live table into a spill run.
 pub const PHASE_SPILL_WRITE: u8 = 4;
 /// Reading committed runs back and merging them.
@@ -56,13 +50,6 @@ thread_local! {
     static WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn reset_baseline() {
-    PHASE.set(0);
-    GAUGES.set(Gauges::default());
-    LAST_WASM.set(alloc_track::snapshot().wasm_linear_bytes);
-    SAMPLES.with(|cell| cell.borrow_mut().clear());
-}
-
 pub fn set_phase(phase: u8) {
     PHASE.set(phase);
 }
@@ -91,16 +78,6 @@ pub fn set_spill(runs: u64, pending_write_bytes: u64, merge_buffer_bytes: u64) {
         gauges.spill_runs_committed = runs;
         gauges.spill_pending_write_bytes = pending_write_bytes;
         gauges.spill_merge_buffer_bytes = merge_buffer_bytes;
-        cell.set(gauges);
-    });
-}
-
-pub fn set_ingress(wcs_pending_bytes: u64, active_input_streams: u64, host_spill_bytes: u64) {
-    GAUGES.with(|cell| {
-        let mut gauges = cell.get();
-        gauges.wcs_pending_bytes = wcs_pending_bytes;
-        gauges.active_input_streams = active_input_streams;
-        gauges.host_spill_bytes = host_spill_bytes;
         cell.set(gauges);
     });
 }

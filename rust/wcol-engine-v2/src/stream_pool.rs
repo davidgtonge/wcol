@@ -12,12 +12,11 @@ use crate::scan_task::task::{Action as TaskAction, ScanTask};
 use crate::scan_task::timings::{since, tick, Timings};
 use crate::scan_task::{CopyStats, KeyingStats};
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSession};
 use wcol_engine::for_v2::program::{
-    decode_page_copy, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
+    decode_page_copy, plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT,
+    OP_SCAN_V2,
 };
 use wcol_engine::for_v2::rows::ResidentExec;
-use wcol_engine::for_v2::stream::Action;
 use wcol_reducer_v2::stream::{self, StreamState};
 use wcol_reducer_v2::{CombineStats, ReduceStats};
 
@@ -103,7 +102,6 @@ struct InPort {
     absent: bool,
     writer_free: bool,
     end_notified: bool,
-    absent_notified: bool,
 }
 
 struct OutPort {
@@ -115,12 +113,6 @@ struct OutPort {
 enum Driver {
     Echo {
         cursor: usize,
-    },
-    Graph {
-        host: Box<WcolSession>,
-        finished: bool,
-        /// Exposed ReadAt `(ticket, source, offset, len)`; all zero when none is pending.
-        read_at: (u32, u16, u64, u32),
     },
     /// A hash reducer program run by reducer v2: its partials leave on output port 0.
     ReducerV2(Box<ReducerV2>),
@@ -212,7 +204,6 @@ impl StreamPoolSession {
 
     pub fn open_graph(
         program: &[u8],
-        scratch_capacity: usize,
         input_ports: u32,
         output_ports: u32,
         input_bytes: u32,
@@ -283,25 +274,7 @@ impl StreamPoolSession {
                 Driver::PageCopy(Reading::new(copy)),
             );
         }
-        let mut host = open_wcol_plan_shared(program, scratch_capacity, budget_share)?;
-        if host.hash_partition_count() > output_ports {
-            return Err(WcolError::msg(format!(
-                "program writes {} hash partitions but the pool has {output_ports} output ports",
-                host.hash_partition_count()
-            )));
-        }
-        host.enable_direct_port_egress();
-        Self::open(
-            input_ports,
-            output_ports,
-            input_bytes,
-            output_bytes,
-            Driver::Graph {
-                host: Box::new(host),
-                finished: false,
-                read_at: (0, 0, 0, 0),
-            },
-        )
+        Err(WcolError::msg(format!("the stream pool runs no opcode {op}")))
     }
 
     fn open(
@@ -327,7 +300,6 @@ impl StreamPoolSession {
                     absent: false,
                     writer_free: true,
                     end_notified: false,
-                    absent_notified: false,
                 })
                 .collect(),
             outputs: (0..output_ports as usize)
@@ -520,31 +492,6 @@ impl StreamPoolSession {
             return 0;
         }
         match &self.driver {
-            Driver::Graph { finished, host, .. } => {
-                if host.resident_ready() {
-                    return 1;
-                }
-                if !*finished {
-                    return 0;
-                }
-                if host.hash_partition_count() > 0 {
-                    let part = port as usize;
-                    if part >= host.hash_partition_count() as usize {
-                        return 1;
-                    }
-                    if out.full {
-                        return 0;
-                    }
-                    if host.hash_opened(part) && host.hash_partition_has_pending_output(part) {
-                        return 0;
-                    }
-                    return 1;
-                }
-                if port == 0 && !host.output().is_empty() {
-                    return 0;
-                }
-                1
-            }
             Driver::Echo { .. } => {
                 if self.inputs.is_empty() {
                     return 0;
@@ -573,19 +520,6 @@ impl StreamPoolSession {
                     cursor,
                 ),
                 false,
-            ),
-            Driver::Graph {
-                host,
-                finished,
-                read_at,
-            } => Self::step_graph_ports(
-                &mut self.inputs,
-                &mut self.outputs,
-                &mut self.error,
-                host,
-                finished,
-                read_at,
-                max_work as usize,
             ),
             Driver::ReducerV2(v2) => Self::step_reducer_v2_ports(
                 &mut self.inputs,
@@ -631,7 +565,7 @@ impl StreamPoolSession {
     }
 
     pub fn is_resident(&self) -> bool {
-        self.scan_resident().is_some() || self.graph_host().is_some_and(|host| host.is_resident())
+        self.scan_resident().is_some()
     }
 
     /// Loaded, with no command waiting. A scan's resident is loaded once the scan has finished.
@@ -640,33 +574,26 @@ impl StreamPoolSession {
             Driver::ScanV2(scan) => {
                 scan.finished && scan.task.resident().is_some_and(ResidentExec::ready)
             }
-            _ => self.graph_host().is_some_and(|host| host.resident_ready()),
+            _ => false,
         }
     }
 
     pub fn resident_response(&self) -> &[u8] {
-        match self.scan_resident() {
-            Some(resident) => resident.response(),
-            None => self
-                .graph_host()
-                .map_or(&[], |host| host.resident_response()),
-        }
+        self.scan_resident().map_or(&[], ResidentExec::response)
     }
 
     pub fn resident_command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
         if self.error.is_some() {
             return Err(WcolError::from("resident graph failed"));
         }
-        if let Driver::ScanV2(scan) = &mut self.driver {
-            let resident = scan
-                .task
-                .resident_mut()
-                .ok_or_else(|| WcolError::from("the scan keeps no rows"))?;
-            return resident.command(kind, bytes).map_err(WcolError::msg);
-        }
-        self.graph_host_mut()
-            .ok_or_else(|| WcolError::from("not a graph session"))?
-            .resident_command(kind, bytes)
+        let Driver::ScanV2(scan) = &mut self.driver else {
+            return Err(WcolError::from("not a scan session"));
+        };
+        scan.task
+            .resident_mut()
+            .ok_or_else(|| WcolError::from("the scan keeps no rows"))?
+            .command(kind, bytes)
+            .map_err(WcolError::msg)
     }
 
     fn scan_resident(&self) -> Option<&ResidentExec> {
@@ -700,7 +627,6 @@ impl StreamPoolSession {
                 self.inputs.iter().all(|p| (p.ended || p.absent) && !p.full)
                     && self.outputs.iter().all(|p| !p.full)
             }
-            Driver::Graph { finished, .. } => *finished,
             Driver::ReducerV2(v2) => v2.finished,
             Driver::FinaliseV2(f) => f.finished(),
             Driver::ScanV2(scan) => scan.finished,
@@ -769,117 +695,6 @@ impl StreamPoolSession {
         processed as u32
     }
 
-    fn step_graph_ports(
-        inputs: &mut [InPort],
-        outputs: &mut [OutPort],
-        error: &mut Option<WcolError>,
-        host: &mut WcolSession,
-        finished: &mut bool,
-        read_at: &mut (u32, u16, u64, u32),
-        max_work: usize,
-    ) -> (u32, bool) {
-        let mut work: u32 = 0;
-        for port in 0..inputs.len() {
-            if work >= max_work as u32 {
-                break;
-            }
-            let full = inputs.get(port).is_some_and(|p| p.full);
-            if !full {
-                continue;
-            }
-            let len = inputs[port].buf.len;
-            let n = {
-                let bytes = &inputs[port].buf.data[..len];
-                match host.try_feed_input_port(port as u32, bytes) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        *error = Some(WcolError::msg(e.to_string()));
-                        return (work, false);
-                    }
-                }
-            };
-            if n == 0 {
-                continue;
-            }
-            if n > len {
-                *error = Some(WcolError::from("ingress consumed past the mailbox"));
-                return (work, false);
-            }
-            if n == len {
-                Self::release_input_slot(inputs, port);
-            } else {
-                let buf = &mut inputs[port].buf;
-                buf.data.copy_within(n..len, 0);
-                buf.len = len - n;
-            }
-            work += 1;
-        }
-        for port in 0..inputs.len() {
-            let Some(input) = inputs.get_mut(port) else {
-                continue;
-            };
-            if input.absent && !input.full && !input.absent_notified {
-                if let Err(e) = host.mark_input_absent(port as u32) {
-                    *error = Some(WcolError::msg(e.to_string()));
-                    return (work, false);
-                }
-                input.absent_notified = true;
-            } else if input.ended && !input.full && !input.end_notified {
-                if let Err(e) = host.end_input_port(port as u32) {
-                    *error = Some(WcolError::msg(e.to_string()));
-                    return (work, false);
-                }
-                input.end_notified = true;
-            }
-        }
-        for _ in 0..max_work.saturating_sub(work as usize) {
-            let action = host.poll();
-            host.note_memory_growth(matches!(action, Action::Finished));
-            match action {
-                Action::NeedInput => {
-                    // Ingress mailboxes still holding bytes means the graph is
-                    // blocked on draining pending frames, not on new host input.
-                    // Parking here leaves attachInput blocked on a full port.
-                    if inputs.iter().any(|port| port.full) {
-                        work = work.saturating_add(1);
-                        continue;
-                    }
-                    break;
-                }
-                // Return to the host on Yield so Durable Objects can run RPCs
-                // and the stream pool keeps STEP_PROGRESS (idle Yield loops
-                // previously returned work=0 and stopped the advance loop).
-                Action::Yield => {
-                    work = work.saturating_add(1);
-                    break;
-                }
-                Action::ReadAt => {
-                    *read_at = host.read_at();
-                    break;
-                }
-                Action::SpillExec => return (work, true),
-                Action::Failed => {
-                    let msg = host.error().unwrap_or("graph host failed");
-                    *error = Some(WcolError::msg(msg.to_string()));
-                    break;
-                }
-                Action::HaveOutput => {
-                    if !Self::drain_host_output(outputs, error, host) {
-                        break;
-                    }
-                    work += 1;
-                }
-                Action::Finished => {
-                    *finished = true;
-                    break;
-                }
-            }
-        }
-        (work, false)
-    }
-
-    /// Reducer v2's partials go to output port 0, a frame that does not fit what is left of
-    /// the slot waiting for an empty one.
     fn step_reducer_v2_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
@@ -1262,75 +1077,8 @@ impl StreamPoolSession {
         work
     }
 
-    fn drain_host_output(
-        outputs: &mut [OutPort],
-        error: &mut Option<WcolError>,
-        host: &mut WcolSession,
-    ) -> bool {
-        if host.hash_partition_count() > 0 {
-            let parts = host.hash_partition_count() as usize;
-            for part in 0..parts {
-                // `open_graph` checked the partition count against the output ports.
-                let Some(out) = outputs.get_mut(part) else {
-                    *error = Some(WcolError::from("hash partition has no output port"));
-                    return false;
-                };
-                if out.buf.data.is_empty() {
-                    return false;
-                }
-                if out.full || !host.hash_opened(part) {
-                    continue;
-                }
-                let cap = out.buf.data.len();
-                let n = match host.hash_write_partition(part, &mut out.buf.data[..cap]) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        *error = Some(WcolError::msg(e.to_string()));
-                        return false;
-                    }
-                };
-                if n == 0 {
-                    continue;
-                }
-                if n > cap {
-                    *error = Some(WcolError::from(
-                        "hash partition write exceeded slot capacity",
-                    ));
-                    return false;
-                }
-                out.buf.len = n;
-                out.len = n;
-                out.full = true;
-                return true;
-            }
-            return false;
-        }
-        if outputs.is_empty() || outputs[0].full || outputs[0].buf.data.is_empty() {
-            return false;
-        }
-        let pending = host.output();
-        if pending.is_empty() {
-            return false;
-        }
-        // The graph ring can hold a full scratch buffer. Publish one slot and
-        // leave the rest until the host drains this one.
-        let n = pending.len().min(outputs[0].buf.data.len());
-        if n == 0 {
-            return false;
-        }
-        if !Self::publish_output(outputs, 0, &pending[..n], error) {
-            return false;
-        }
-        if let Err(err) = host.consume_output(n) {
-            *error = Some(err);
-            return false;
-        }
-        true
-    }
-
     pub fn read_at(&self) -> (u32, u16, u64, u32) {
         match &self.driver {
-            Driver::Graph { read_at, .. } => *read_at,
             Driver::ScanV2(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
             Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => (0, 0, 0, 0),
@@ -1352,49 +1100,16 @@ impl StreamPoolSession {
             }
             return Ok(());
         }
-        let Driver::Graph { host, .. } = &mut self.driver else {
-            return Err(WcolError::from("read_at on a session without a graph"));
-        };
-        if bytes.is_empty() {
-            return Err(WcolError::from("read completion missing bytes"));
-        }
-        if let Err(err) = host.complete_read_bytes(ticket, bytes) {
-            self.error = Some(WcolError::msg(err.to_string()));
-            return Err(err);
-        }
-        Ok(())
+        Err(WcolError::from("read_at on a session that reads nothing"))
     }
 
     /// The host has taken the exposed ReadAt; clear the slot so stepping can expose the
     /// next one while earlier reads are still in flight (bounded by the plan's fetch depth).
     pub fn take_read_at(&mut self) {
         match &mut self.driver {
-            Driver::Graph { read_at, .. } => *read_at = (0, 0, 0, 0),
             Driver::ScanV2(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
             Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => {}
-        }
-    }
-
-    fn graph_host_mut(&mut self) -> Option<&mut WcolSession> {
-        match &mut self.driver {
-            Driver::Graph { host, .. } => Some(host),
-            Driver::Echo { .. }
-            | Driver::ReducerV2(_)
-            | Driver::FinaliseV2(_)
-            | Driver::ScanV2(_)
-            | Driver::PageCopy(_) => None,
-        }
-    }
-
-    fn graph_host(&self) -> Option<&WcolSession> {
-        match &self.driver {
-            Driver::Graph { host, .. } => Some(host),
-            Driver::Echo { .. }
-            | Driver::ReducerV2(_)
-            | Driver::FinaliseV2(_)
-            | Driver::ScanV2(_)
-            | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1406,10 +1121,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&m.v2),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. }
-            | Driver::Graph { .. }
-            | Driver::ScanV2(_)
-            | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::ScanV2(_) | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1420,77 +1132,49 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&mut m.v2),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. }
-            | Driver::Graph { .. }
-            | Driver::ScanV2(_)
-            | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::ScanV2(_) | Driver::PageCopy(_) => None,
         }
     }
 
     pub fn spill_op(&self) -> u8 {
-        match self.v2_reducer() {
-            Some(v2) => v2.spill.op_code(),
-            None => self.graph_host().map(WcolSession::spill_op).unwrap_or(0),
-        }
+        self.v2_reducer().map_or(0, |v2| v2.spill.op_code())
     }
 
     pub fn spill_append_bytes(&self) -> &[u8] {
-        match self.v2_reducer() {
-            Some(v2) => v2.spill.plan(),
-            None => self
-                .graph_host()
-                .map_or(&[], WcolSession::spill_append_bytes),
-        }
+        self.v2_reducer().map_or(&[], |v2| v2.spill.plan())
     }
 
     pub fn spill_run_upload_body(&self) -> &[u8] {
-        match self.v2_reducer() {
-            Some(v2) => v2.spill.part(),
-            None => self
-                .graph_host()
-                .map_or(&[], WcolSession::spill_run_upload_body),
-        }
+        self.v2_reducer().map_or(&[], |v2| v2.spill.part())
     }
 
     /// Where the host writes the pending run read. For reducer v2 that is v2's own merge
     /// block, which its pending read action names again when polled.
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
-        match self.v2_reducer_mut() {
-            Some(v2) => {
-                if v2.spill.op_code() != wcol_engine::for_v2::spill::SPILL_OP_RUN_READ {
-                    return Err(WcolError::from("run read slot with no pending run read"));
-                }
-                match wcol_reducer_v2::step(&mut v2.reducer, wcol_reducer_v2::Event::Poll) {
-                    wcol_reducer_v2::Action::Read { buf, .. } if buf.len() == len => {
-                        Ok(buf.as_mut_ptr())
-                    }
-                    _ => Err(WcolError::from(
-                        "run read slot does not match the pending read",
-                    )),
-                }
-            }
-            None => self
-                .graph_host_mut()
-                .ok_or_else(|| WcolError::from("spill on echo session"))?
-                .spill_run_read_slot(len),
+        let v2 = self
+            .v2_reducer_mut()
+            .ok_or_else(|| WcolError::from("spill on a session that does not spill"))?;
+        if v2.spill.op_code() != wcol_engine::for_v2::spill::SPILL_OP_RUN_READ {
+            return Err(WcolError::from("run read slot with no pending run read"));
+        }
+        match wcol_reducer_v2::step(&mut v2.reducer, wcol_reducer_v2::Event::Poll) {
+            wcol_reducer_v2::Action::Read { buf, .. } if buf.len() == len => Ok(buf.as_mut_ptr()),
+            _ => Err(WcolError::from(
+                "run read slot does not match the pending read",
+            )),
         }
     }
 
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        if let Some(v2) = self.v2_reducer_mut() {
-            return v2.complete_spill(ok);
-        }
-        let Some(host) = self.graph_host_mut() else {
-            return Err(WcolError::from("spill on echo session"));
-        };
-        host.complete_spill(ok)
+        self.v2_reducer_mut()
+            .ok_or_else(|| WcolError::from("spill on a session that does not spill"))?
+            .complete_spill(ok)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_engine::for_v2::program::encode_wcs_partial_reduce_program;
 
     #[test]
     fn output_slot_pool_matches_logical_ports() {
@@ -1503,20 +1187,6 @@ mod tests {
         assert!(StreamPoolSession::open_echo(1, 129, 64, 128).is_err());
         let none = StreamPoolSession::open_echo(1, 0, 64, 128).unwrap();
         assert!(none.outputs.is_empty());
-    }
-
-    #[test]
-    fn partial_reduce_absent_port_notifies_host_once() {
-        let program = encode_wcs_partial_reduce_program(2);
-        let mut pool =
-            StreamPoolSession::open_graph(&program, 256 * 1024, 2, 1, 64 * 1024, 128 * 1024, 1)
-                .unwrap();
-        pool.input_absent(0).unwrap();
-        for _ in 0..32 {
-            let status = pool.step(8);
-            assert_eq!(status & STEP_FAILED, 0, "pool error: {:?}", pool.error());
-        }
-        assert!(pool.inputs[0].absent_notified);
     }
 
     #[test]

@@ -181,41 +181,16 @@ fn count_distinct_spills_for_every_key_shape() {
                 Box::new(crate::spill::FileAppendSpillStore::open(path.clone()).unwrap()),
             )
             .unwrap();
-        // The R2 store writes pages as flushed, without re-sorting: it fails on any
-        // flush that is not in canonical key order, and it waits on every run's commit.
-        let bridge = std::rc::Rc::new(std::cell::RefCell::new(crate::spill::HostSpillBridge::new(
-            index as u64 + 1,
-        )));
-        let mut r2 =
-            AggregateOp::from_aggregate(group_by, &aggs, None, 0, false, &catalog).unwrap();
-        r2.set_final_aggregate(true);
-        r2.enable_group_spill(
-            config,
-            Box::new(crate::spill::HostR2SortedRunStore::new(bridge.clone())),
-        )
-        .unwrap();
-        let mut bodies = std::collections::HashMap::new();
-        let mut serve = |agg: &mut AggregateOp| serve_r2(agg, &bridge, &mut bodies);
         let mut no_host = |_: &mut AggregateOp| {};
         feed(&mut memory, &mut no_host);
         feed(&mut spilled, &mut no_host);
-        feed(&mut r2, &mut serve);
         assert!(
             spilled.spill_runs_flushed() >= 2,
             "{label}: did not spill ({} runs)",
             spilled.spill_runs_flushed()
         );
-        assert!(
-            r2.spill_runs_flushed() >= 2,
-            "{label}: R2 store did not spill"
-        );
         let expected = reducer_counts(&mut memory);
         assert_eq!(reducer_counts(&mut spilled), expected, "{label}");
-        assert_eq!(
-            reducer_counts_served(&mut r2, &mut serve),
-            expected,
-            "{label}: R2 runs"
-        );
         let _ = std::fs::remove_file(&path);
     }
 }

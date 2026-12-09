@@ -58,7 +58,9 @@ pub unsafe extern "C" fn wcs_sp_open_echo(
 pub unsafe extern "C" fn wcs_sp_open_graph(
     program: *const u8,
     program_len: u32,
-    scratch_capacity: u32,
+    // The TypeScript host still sends a scratch size, which nothing reads since the engine
+    // host went; it leaves the ABI with the host's own engine paths.
+    _scratch_bytes: u32,
     input_ports: u32,
     output_ports: u32,
     input_kib: u32,
@@ -73,7 +75,6 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
     let opened = slot_bytes(input_kib, output_kib).and_then(|(input, output)| {
         StreamPoolSession::open_graph(
             bytes,
-            scratch_capacity as usize,
             input_ports,
             output_ports,
             input,

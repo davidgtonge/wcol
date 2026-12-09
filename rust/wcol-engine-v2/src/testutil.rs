@@ -5,7 +5,8 @@
 use wcol_reducer_v2::schema::Schema;
 use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use crate::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
@@ -198,7 +199,6 @@ pub(crate) fn run_pool(
 ) -> Result<(Vec<u8>, Vec<usize>), String> {
     let mut s = StreamPoolSession::open_graph(
         program,
-        1 << 20,
         inputs.len() as u32,
         1,
         SLOT_BYTES,
@@ -317,4 +317,45 @@ impl SpillHost {
         self.reported
             .push(wcol_engine::for_v2::query::last_spill_runs());
     }
+}
+
+/// Recorded outputs, a line each: name, length and FNV-1a digest.
+const GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/golden/engine_v2.txt"
+);
+/// Tests run on threads of one process, and `WCOL_UPDATE_GOLDEN` rewrites one file.
+static GOLDEN_FILE: Mutex<()> = Mutex::new(());
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `bytes` are the output recorded as `name`. The records are v2's outputs at 4344ed1, the last
+/// commit to run both engines, where v2 matched the engine's finaliser byte for byte and its
+/// hash reducer group for group on unranked runs. `WCOL_UPDATE_GOLDEN=1` records `bytes`
+/// instead.
+pub(crate) fn assert_golden(name: &str, bytes: &[u8]) {
+    let line = format!("{name} {} {:016x}", bytes.len(), fnv1a(bytes));
+    let _file = GOLDEN_FILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let text = std::fs::read_to_string(GOLDEN).unwrap_or_default();
+    let mut lines: BTreeMap<&str, &str> = text
+        .lines()
+        .filter_map(|l| Some((l.split(' ').next()?, l)))
+        .collect();
+    if std::env::var_os("WCOL_UPDATE_GOLDEN").is_some() {
+        lines.insert(name, &line);
+        let out: String = lines.values().map(|l| format!("{l}\n")).collect();
+        std::fs::write(GOLDEN, out).unwrap();
+        return;
+    }
+    assert_eq!(
+        lines.get(name).copied(),
+        Some(line.as_str()),
+        "{name}: regenerate with WCOL_UPDATE_GOLDEN=1"
+    );
 }

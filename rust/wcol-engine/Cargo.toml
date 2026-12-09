@@ -51,7 +51,6 @@ coordinator-iterative-ffi = []
 alloc-track-native = []
 # Scanner v2's test fragment and catalog (`program::scan_v2::fixtures`), for the v2 crate's tests.
 test-fixtures = []
-memory-plateau = ["alloc-track-native"]
 native = []
 # Portable SIMD in scanner v2 / wcol-predicate. Requires nightly-2026-05-01.
 simd = ["wcol-scanner-v2/simd"]

@@ -9,10 +9,10 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use wcol::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
 use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
 use wcol::plan::ExecutionPlan;
 use wcol::program::stream_program::OP_SCAN_V2;
+use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol::program::PlanCursor;
 use wcol_engine_v2::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};

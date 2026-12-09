@@ -10,7 +10,6 @@ use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
 
 use crate::port_budget::Slots;
-use wcol_engine::for_v2::graph::shared_spill_budget;
 use wcol_engine::for_v2::ir::{AggKind, CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::AggExpr;
 use wcol_engine::for_v2::program::{to_ir, HashReducerProgram};
@@ -37,6 +36,14 @@ const MIN_STRING_GROUPS: usize = 64;
 const SKETCH_BYTES: usize = 256;
 /// The least group target, as the engine's reducer's.
 const MIN_TARGET: u64 = 64 * 1024;
+
+/// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
+/// place several Durable Objects in one isolate; the planned budget assumes the isolate is the
+/// task's own. Only the flush target shrinks: the hard ceiling stays, so a grouping that fits
+/// alone is never rejected for sharing.
+pub(crate) fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
+    planned / u64::from(budget_share.max(1))
+}
 /// The most groups a reducer's table opens with, about 100–300 KiB of table. A query with few
 /// groups keeps a table this small, cheap to open and in cache; one with more doubles it up to
 /// the target before it spills.

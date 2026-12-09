@@ -361,10 +361,6 @@ pub fn partial_snapshot_from_wire(bytes: &[u8]) -> Result<PartialSnapshot, Strin
     partial_wcol_to_snapshot(&partial_state_from_wire_payload(bytes)?)
 }
 
-pub fn partial_snapshot_from_batch(batch: &OwnedWcolBatch) -> Result<PartialSnapshot, String> {
-    partial_wcol_to_snapshot(&partial_state_from_batch(batch)?)
-}
-
 /// Like [`partial_state_from_batch`] but moves the columns out instead of copying them.
 pub fn partial_state_from_owned_batch(batch: OwnedWcolBatch) -> Result<PartialStateWcol, String> {
     let (schema, passed_rows) = batch

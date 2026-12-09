@@ -151,7 +151,7 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
     const SLOT: usize = 64 << 10;
     let ports = streams.len() as u32;
     let mut pool =
-        StreamPoolSession::open_graph(program, 256 << 10, ports, 1, SLOT as u32, SLOT as u32, 1)
+        StreamPoolSession::open_graph(program, ports, 1, SLOT as u32, SLOT as u32, 1)
             .map_err(|err| err.to_string())?;
     let mut fed = vec![0; streams.len()];
     let mut ended = vec![false; streams.len()];

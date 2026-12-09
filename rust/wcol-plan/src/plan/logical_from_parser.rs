@@ -95,14 +95,6 @@ pub fn lower_query_plan(table: &str, plan: &QueryPlan<'_>) -> Result<WcolLogical
     Ok(WcolLogicalPlan { root })
 }
 
-/// Plan `sql` against one Parquet footer with the hand parser. This is the default frontend.
-pub fn logical_plan_from_footer(
-    sql: &str,
-    footer: &crate::formats::parquet::Plan,
-) -> Result<WcolLogicalPlan, String> {
-    logical_plan_and_output_from_footer(sql, footer).map(|(logical, _)| logical)
-}
-
 /// [`logical_plan_from_footer`] plus the `SELECT` list as result columns.
 pub fn logical_plan_and_output_from_footer(
     sql: &str,

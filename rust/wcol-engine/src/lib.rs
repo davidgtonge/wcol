@@ -17,8 +17,7 @@ pub mod stream;
 
 pub use error::{WcolError, WcolResult};
 pub use exec::{
-    decode_groups_from_ingest, dict_columns_from_ingest_groups, ingest_groups_from_plan, GraphHost,
-    GraphPump, IngestGroup, IngestGroupChunk, LinearColocatedGraph, PollSinkOutcome, SinkPoll,
+    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
 };
 pub use ir::CatalogColumn;
 pub use stream::OwnedWcolBatch;

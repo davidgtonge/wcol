@@ -32,8 +32,6 @@ struct State {
     traffic: DictTraffic,
     /// `(partition, scope, column)` bits of dictionary ids a shipped row used.
     referenced: HashMap<(u32, u32, u32), PortDict>,
-    /// `(port, scope, column)` payload bytes and allocation capacity currently installed.
-    installed: HashMap<(u32, u32, u32), (u64, u64)>,
 }
 
 impl State {
@@ -41,7 +39,6 @@ impl State {
         Self {
             traffic: DictTraffic::default(),
             referenced: HashMap::new(),
-            installed: HashMap::new(),
         }
     }
 }
@@ -49,10 +46,6 @@ impl State {
 thread_local! {
     static TRAFFIC: RefCell<State> = RefCell::new(State::new());
     static PUBLISHED: RefCell<[u64; 13]> = const { RefCell::new([0; 13]) };
-}
-
-pub fn reset() {
-    TRAFFIC.with(|cell| *cell.borrow_mut() = State::new());
 }
 
 pub fn payload_bytes(dictionary: &DictionaryValues) -> u64 {
@@ -120,78 +113,6 @@ pub fn note_referenced(partition: u32, dictionary: &DictionaryValues, column: u3
         *word |= mask;
         state.traffic.entries_referenced = state.traffic.entries_referenced.saturating_add(1);
         state.traffic.bytes_referenced = state.traffic.bytes_referenced.saturating_add(bytes);
-    });
-}
-
-pub fn allocation_bytes(dictionary: &DictionaryValues) -> u64 {
-    match &dictionary.entries {
-        crate::stream::DictEntries::Int(entries) => entries.capacity() as u64 * 8,
-        crate::stream::DictEntries::Float(entries) => entries.capacity() as u64 * 8,
-        crate::stream::DictEntries::Bytes { offsets, bytes } => {
-            offsets.capacity() as u64 * 4 + bytes.capacity() as u64
-        }
-    }
-}
-
-pub fn note_installed(port: u32, scope: u32, column: u32, bytes: u64, capacity: u64) {
-    TRAFFIC.with(|cell| {
-        let state = &mut *cell.borrow_mut();
-        let key = (port, scope, column);
-        let (previous_bytes, previous_capacity) = state
-            .installed
-            .insert(key, (bytes, capacity))
-            .unwrap_or((0, 0));
-        state.traffic.bytes_retained = state
-            .traffic
-            .bytes_retained
-            .saturating_sub(previous_bytes)
-            .saturating_add(bytes);
-        state.traffic.capacity_retained = state
-            .traffic
-            .capacity_retained
-            .saturating_sub(previous_capacity)
-            .saturating_add(capacity);
-        state.traffic.peak_retained = state
-            .traffic
-            .peak_retained
-            .max(state.traffic.bytes_retained);
-        state.traffic.peak_capacity = state
-            .traffic
-            .peak_capacity
-            .max(state.traffic.capacity_retained);
-        state.traffic.active_dicts = state.installed.len() as u64;
-        state.traffic.peak_active_dicts = state
-            .traffic
-            .peak_active_dicts
-            .max(state.traffic.active_dicts);
-        let port_bytes = state
-            .installed
-            .iter()
-            .filter(|(installed, _)| installed.0 == port)
-            .fold(0u64, |sum, (_, (bytes, _))| sum.saturating_add(*bytes));
-        state.traffic.max_stream_bytes = state.traffic.max_stream_bytes.max(port_bytes);
-    });
-}
-
-pub fn note_stream_released(port: u32, keys: &[(u32, u32)]) {
-    TRAFFIC.with(|cell| {
-        let state = &mut *cell.borrow_mut();
-        let mut stream_bytes = 0u64;
-        for (scope, column) in keys {
-            if let Some((bytes, capacity)) = state.installed.remove(&(port, *scope, *column)) {
-                stream_bytes = stream_bytes.saturating_add(bytes);
-                state.traffic.bytes_retained = state.traffic.bytes_retained.saturating_sub(bytes);
-                state.traffic.capacity_retained =
-                    state.traffic.capacity_retained.saturating_sub(capacity);
-            }
-        }
-        state.traffic.active_dicts = state.installed.len() as u64;
-        if stream_bytes == 0 && keys.is_empty() {
-            return;
-        }
-        state.traffic.bytes_released = state.traffic.bytes_released.saturating_add(stream_bytes);
-        state.traffic.streams_released = state.traffic.streams_released.saturating_add(1);
-        state.traffic.max_stream_bytes = state.traffic.max_stream_bytes.max(stream_bytes);
     });
 }
 

@@ -28,7 +28,7 @@ The node Wasm has no planner and the coordinator Wasm has no scan code, so each 
 
 ## Inside a task
 
-`GraphHost` (in `wcol-engine`) runs one task's fragment: a small operator graph such as decode → filter → partial aggregate → hash partition. The host feeds it bytes and streams, and the engine owns the poll loop, buffer sizes, end-of-input and errors.
+Every task is a `StreamPoolSession` (in `wcol-engine-v2`) running one operator: a scan task (decode → filter → combine → hash or range partition), a reducer, or the finaliser. The host feeds it bytes and streams, and the engine owns the step loop, buffer sizes, end-of-input and errors.
 
 - **Decode.** Parquet pages are decoded straight into WCOL batches. Dictionary-encoded strings stay as dictionary indexes for as long as possible. A top-k over wide rows reads its output-only columns in a second pass, for the winning rows only.
 - **Transport.** An edge between tasks is a stream of WCS frames, the engine's wire format for batches and partial aggregate states, carried over Durable Object RPC. Fan-in is pulled per edge, with at most one pending read and one ready chunk per port, so a slow consumer applies backpressure all the way to the R2 reads.
@@ -48,7 +48,8 @@ Nothing runs between jobs. The coordinator clears its alarm when a job ends, nod
 
 ```text
 rust/
-  wcol-engine/   formats/parquet, exec/graph_host, ops, spill, stream (WCS)
+  wcol-engine/   formats/parquet, ops, spill, stream (WCS): the parts v2 tasks use
+  wcol-engine-v2/  stream pool and its tasks: scan_task, reducer_v2, finalise
   wcol-plan/     plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol/          facade and tests (tests/runtime)
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs and their FFI exports

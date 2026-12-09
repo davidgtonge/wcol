@@ -388,7 +388,9 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
             if !present(nulls) {
                 return Ok(PartitionValue::Null);
             }
-            Ok(PartitionValue::Bytes(utf8_span(offsets, lengths, bytes, row)))
+            Ok(PartitionValue::Bytes(utf8_span(
+                offsets, lengths, bytes, row,
+            )))
         }
         WcolColumn::DictId {
             ids,

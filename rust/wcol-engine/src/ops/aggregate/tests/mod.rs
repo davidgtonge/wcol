@@ -79,43 +79,6 @@ pub(super) fn reducer_counts_served(
     rows
 }
 
-/// A fake R2 host: keeps uploaded run bodies and serves ranged reads from them.
-pub(super) fn serve_r2(
-    agg: &mut AggregateOp,
-    bridge: &std::rc::Rc<std::cell::RefCell<crate::spill::HostSpillBridge>>,
-    bodies: &mut std::collections::HashMap<String, Vec<u8>>,
-) {
-    let Some(req) = bridge.borrow().pending_request() else {
-        return;
-    };
-    match req.op {
-        crate::spill::SPILL_OP_RUN_PUT => {
-            let plan = crate::spill::decode_run_put_open(&req.append_bytes).unwrap();
-            let body = std::mem::take(&mut bridge.borrow_mut().run_upload);
-            assert_eq!(body.len() as u64, plan.byte_length);
-            bodies.entry(plan.object_key).or_default().extend(body);
-            bridge.borrow_mut().complete_run_put().unwrap();
-            agg.on_spill_run_put_handoff().unwrap();
-        }
-        crate::spill::SPILL_OP_RUN_COMMIT => {
-            bridge.borrow_mut().complete_run_commit().unwrap();
-            agg.on_spill_run_commit_host_complete().unwrap();
-        }
-        crate::spill::SPILL_OP_RUN_READ => {
-            let plan = crate::spill::decode_run_read_open(&req.append_bytes).unwrap();
-            let body = &bodies[&plan.object_key];
-            let start = plan.offset as usize;
-            let end = start.saturating_add(plan.length as usize).min(body.len());
-            bridge
-                .borrow_mut()
-                .fill_run_read(&body[start..end])
-                .unwrap();
-            agg.ingest_spill_host_read().unwrap();
-        }
-        op => panic!("unexpected spill op {op}"),
-    }
-}
-
 /// Every group of a finished table, partial chunk by chunk, merged and sorted by key.
 pub(super) fn finished_groups_served(
     agg: &mut AggregateOp,

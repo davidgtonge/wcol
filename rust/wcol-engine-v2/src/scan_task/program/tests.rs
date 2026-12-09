@@ -1,6 +1,6 @@
 use super::*;
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
-use wcol_engine::for_v2::graph::plan_operator;
+use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::program::{AggKind, CmpOp, Compare, KMeansConfig, Literal, SortTarget};
 use wcol_engine::for_v2::scan::fragment_footer;
 

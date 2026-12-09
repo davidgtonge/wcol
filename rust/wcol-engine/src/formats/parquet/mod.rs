@@ -21,8 +21,7 @@ pub use encode::{
     export_sink_columns, sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
 };
 pub use ingest_memory::{
-    plateau_report, DriverMemoryCounters, IngestMemoryHighWater, IngestMemorySample, PlateauReport,
-    ScanMemoryBudget,
+    DriverMemoryCounters, IngestMemoryHighWater, IngestMemorySample, ScanMemoryBudget,
 };
 pub use numeric_scan::{DictIdBatch, NumericBatch, NumericScan, ScanValueMode};
 pub use page_cursor::{inflate_page_body, owned_cursor_supports_page, Flow, PageCursor, PageStep};

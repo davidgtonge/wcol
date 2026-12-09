@@ -10,7 +10,7 @@ wcol-plan (outside this crate)
     ▼
 program/          fragment wire formats, ingest groups; to_ir.rs → ir/
     ▼
-exec/             GraphHost, LinearColocatedGraph, fetch stage, stream pool, Wasm FFI
+exec/             operator I/O, row and projection streams, Wasm FFI
     ▼
 ops/              filter, aggregate, reduce, exchange, sort, top-k, …
     │  batch kernels in ops/query/batch/
@@ -22,7 +22,7 @@ formats/parquet/  Parquet column chunks → WCOL batches, and Parquet sinks (no 
 spill/            sorted runs of partial groups, in memory or in R2
 ```
 
-In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which polls `GraphHost` ([`exec/graph_host/`](exec/graph_host/mod.rs)). `GraphHost` runs one task's `LinearColocatedGraph` of operators and answers each poll with an `Action` ([`stream/core.rs`](stream/core.rs)): need input, have output, read at, spill, finished or failed.
+In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which runs one task's v2 operator: a scan task, a reducer, a finaliser or the Parquet concat's page copy. This crate supplies their parts, which `wcol-engine-v2` reaches only through [`for_v2.rs`](for_v2.rs): program wire formats and IR, the scanner's footer and claims, row streams and Parquet sinks, batches, and the spill run wire.
 
 ## Where to look
 
@@ -34,10 +34,6 @@ In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../
 | Byte-stream operator programs, ingest groups | [`program/stream_program.rs`](program/stream_program.rs), [`program/ingest.rs`](program/ingest.rs) |
 | Row ids for late reads | [`program/row_id.rs`](program/row_id.rs) |
 | Fragment → IR | [`program/to_ir.rs`](program/to_ir.rs) |
-| The task driver and its host I/O | [`exec/graph_host/`](exec/graph_host/mod.rs) |
-| Fragment → operator graph | [`exec/colocated_plan.rs`](exec/colocated_plan.rs), [`exec/graph_scheduler.rs`](exec/graph_scheduler.rs) |
-| Range reads a plan asks for | [`exec/fetch_stage/`](exec/fetch_stage/mod.rs) |
-| Per-edge WCS decoding | [`exec/wcs_port.rs`](exec/wcs_port.rs) |
 | Stream-pool ports and its Wasm exports (crate `wcol-engine-v2`) | [`stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), [`ffi.rs`](../../wcol-engine-v2/src/ffi.rs) |
 | What `wcol-engine-v2` may use of this crate | [`for_v2.rs`](for_v2.rs) |
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |

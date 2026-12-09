@@ -4,7 +4,6 @@
 
 use crate::ir::{self, AggExpr, CatalogColumn, Predicate, SortKey};
 use crate::ops::query::batch::{BatchFilter, BatchQuery};
-use crate::ops::{AggregateOp, FilterOp};
 use crate::plan::sql_parser::{
     parse_sql_v0, plan_query, Aggregate, Column, Filter, OrderKey, QueryPlan, Scalar,
 };
@@ -79,16 +78,6 @@ pub fn open_batch_query(sql: &str, catalog: &[CatalogColumn]) -> Result<BatchQue
         bound.order_groups_by_count,
         catalog,
     )
-}
-
-pub fn open_filter_op(sql: &str, catalog: &[CatalogColumn]) -> Result<FilterOp, String> {
-    let filter = open_batch_filter(sql, catalog)?
-        .ok_or_else(|| "filter is not supported by the batch kernel".to_string())?;
-    Ok(FilterOp::from_batch(filter))
-}
-
-pub fn open_aggregate_op(sql: &str, catalog: &[CatalogColumn]) -> Result<AggregateOp, String> {
-    Ok(AggregateOp::from_batch(open_batch_query(sql, catalog)?))
 }
 
 fn bind(sql: &str, catalog: &[CatalogColumn]) -> Result<Bound, String> {

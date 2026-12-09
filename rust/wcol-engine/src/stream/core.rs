@@ -45,16 +45,6 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub fn with_read_at(ticket: u32, source: u16, offset: u64, len: u32) -> Self {
-        Self {
-            read_at_ticket: ticket,
-            read_at_source: source,
-            read_at_offset: offset,
-            read_at_len: len,
-            ..Default::default()
-        }
-    }
-
     pub fn read_at(&self) -> Option<(u32, u16, u64, u32)> {
         if self.read_at_len == 0 {
             None
@@ -79,7 +69,6 @@ pub struct EdgeBuffer {
     read: usize,
     write: usize,
     used: usize,
-    closed: bool,
 }
 
 impl EdgeBuffer {
@@ -89,7 +78,6 @@ impl EdgeBuffer {
             read: 0,
             write: 0,
             used: 0,
-            closed: false,
         }
     }
 
@@ -109,18 +97,6 @@ impl EdgeBuffer {
         &self.buf[self.read..end]
     }
 
-    pub fn writable(&mut self) -> &mut [u8] {
-        if self.closed || self.used == self.buf.len() {
-            return &mut self.buf[..0];
-        }
-        let end = if self.write < self.read {
-            self.read
-        } else {
-            self.buf.len()
-        };
-        &mut self.buf[self.write..end]
-    }
-
     /// Bytes committed by the producer (alias: `produce` in older notes).
     pub fn commit(&mut self, n: usize) {
         assert!(n <= self.buf.len() - self.used);
@@ -137,13 +113,5 @@ impl EdgeBuffer {
             self.read = 0;
             self.write = 0;
         }
-    }
-
-    pub(crate) fn mark_closed(&mut self) {
-        self.closed = true;
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed
     }
 }

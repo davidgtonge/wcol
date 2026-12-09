@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use wcol::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
+use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 
 pub struct Claims(VecDeque<u32>);
 

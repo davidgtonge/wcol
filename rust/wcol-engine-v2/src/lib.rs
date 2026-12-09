@@ -1,6 +1,6 @@
 //! The v2 host (`wcol-reducer-v2/docs/v2-host.md`): the stream pool, which every task of a job
-//! runs in, and the v2 tasks it hosts. Until cut-over the pool also runs the old host's
-//! `GraphHost` as one of its drivers.
+//! runs in, and the v2 tasks it hosts: scan tasks, reducers, finalisers and the Parquet concat's
+//! page copy.
 //!
 //! It reaches into `wcol-engine` only through `wcol_engine::for_v2`.
 

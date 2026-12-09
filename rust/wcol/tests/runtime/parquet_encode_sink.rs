@@ -1,22 +1,15 @@
 //! Streaming ParquetEncode sink acceptance (DoD Parquet output).
 
-use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
-
 use compact_parquet_thrift::encode::ChunkPlace;
 use compact_parquet_thrift::pages::{
     ColumnSpec, DecodeWorkspace, Identity, PageAssembler, PageEvent, Physical, Value,
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
-use wcol::columns_for_sql;
-use wcol::exec::graph_scheduler::{PollSinkOutcome, SinkPoll};
 use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-use wcol::formats::parquet::{open_plan, plan_footer, ParquetEncode, ParquetEncodeConfig};
-use wcol::ops::query::CatalogColumn;
-use wcol::plan::sql_parser::ColumnKind;
+use wcol::formats::parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
 use wcol::stream::{DictionaryValues, SelectionMask};
-use wcol::{LinearColocatedGraph, OwnedWcolBatch};
+use wcol::OwnedWcolBatch;
 
 fn drive_encode(
     enc: &mut ParquetEncode,
@@ -63,53 +56,6 @@ fn drive_encode(
         }
     }
     Err("encode driver exceeded iteration budget".to_string())
-}
-
-fn drive_encode_graph(
-    graph: &mut LinearColocatedGraph,
-    batches: Vec<OwnedWcolBatch>,
-    ring_size: usize,
-) -> Result<Vec<u8>, String> {
-    let mut file = Vec::new();
-    let mut ring = vec![0u8; ring_size.max(1)];
-    for batch in batches {
-        graph.feed_sink_row_batch(batch)?;
-        loop {
-            match graph.poll_sink(&mut ring)? {
-                PollSinkOutcome::ReadAt { .. } => {
-                    return Err("unexpected host read from encode sink".to_string());
-                }
-                PollSinkOutcome::Done(poll, n) => {
-                    if n > 0 {
-                        file.extend_from_slice(&ring[..n]);
-                    }
-                    match poll {
-                        SinkPoll::Blocked => break,
-                        SinkPoll::Progress if n == 0 => break,
-                        SinkPoll::Progress => continue,
-                        SinkPoll::Finished => return Ok(file),
-                    }
-                }
-            }
-        }
-    }
-    graph.mark_sink_eof();
-    for _ in 0..500_000 {
-        match graph.poll_sink(&mut ring)? {
-            PollSinkOutcome::ReadAt { .. } => {
-                return Err("unexpected host read from encode sink".to_string());
-            }
-            PollSinkOutcome::Done(poll, n) => {
-                if n > 0 {
-                    file.extend_from_slice(&ring[..n]);
-                }
-                if poll == SinkPoll::Finished {
-                    return Ok(file);
-                }
-            }
-        }
-    }
-    Err("graph sink driver exceeded iteration budget".to_string())
 }
 
 fn decode_i64_column(file: &[u8], place: &ChunkPlace) -> Vec<i64> {
@@ -421,97 +367,6 @@ fn parquet_encode_slow_sink_backpressure() {
     }
     assert!(blocked_while_pending);
     assert_eq!(sum_i64_values(&file), 9);
-}
-
-#[test]
-fn parquet_encode_graph_sink_matches_direct() {
-    let batches = vec![batch_i64(&[2, 3])];
-    let mut direct = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
-        ParquetEncodeConfig::default(),
-    )
-    .unwrap();
-    let direct_bytes = drive_encode(&mut direct, batches.clone(), 256).unwrap();
-
-    let mut graph = LinearColocatedGraph::open_custom(None, vec![], vec![]);
-    graph.attach_sink(Box::new(
-        ParquetEncode::open(
-            vec!["v".to_string()],
-            vec![false],
-            ParquetEncodeConfig::default(),
-        )
-        .unwrap(),
-    ));
-    let graph_bytes = drive_encode_graph(&mut graph, batches, 256).unwrap();
-    assert_eq!(direct_bytes, graph_bytes);
-}
-
-#[test]
-fn parquet_pipeline_sum_a_matches_json() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
-    if !path.exists() {
-        return;
-    }
-    let sql = "SELECT SUM(a) FROM flat";
-    let (mut file, plan) = open_plan(&path).unwrap();
-    let catalog: Vec<CatalogColumn> = plan
-        .leaves
-        .iter()
-        .map(|leaf| CatalogColumn {
-            name: leaf.name.clone(),
-            kind: ColumnKind::Number,
-            physical: leaf.physical,
-            type_length: leaf.type_length,
-            max_def: leaf.max_def,
-            max_rep: leaf.max_rep,
-        })
-        .collect();
-    let columns = columns_for_sql(sql, &catalog).unwrap().columns;
-    let groups = wcol::ingest_groups_from_plan(&plan, &columns);
-    let mut graph = LinearColocatedGraph::open_custom(
-        Some(Box::new(wcol::ops::ParquetSourceOp::new(
-            4,
-            catalog.clone(),
-            groups,
-            wcol::plan::IngestMemoryProfile::default(),
-        ))),
-        vec![
-            Box::new(wcol::plan::bind::open_filter_op(sql, &catalog).unwrap()),
-            Box::new(wcol::plan::bind::open_aggregate_op(sql, &catalog).unwrap()),
-        ],
-        vec![Box::new(wcol::ops::ReduceOp::new())],
-    );
-    loop {
-        match graph.pump().unwrap() {
-            wcol::GraphPump::ReadAt {
-                ticket,
-                source: _,
-                offset,
-                length,
-            } => {
-                let mut bytes = vec![0u8; length as usize];
-                file.seek(SeekFrom::Start(offset)).unwrap();
-                file.read_exact(&mut bytes).unwrap();
-                graph.complete_ingest_read(ticket, bytes).unwrap();
-            }
-            wcol::GraphPump::Progress => {}
-            wcol::GraphPump::AwaitHost => {
-                panic!("test harness must complete reads before AwaitHost");
-            }
-            wcol::GraphPump::RowsReady => panic!("aggregate graph queued rows"),
-            wcol::GraphPump::Done => break,
-        }
-    }
-    let result = graph.finish().unwrap().clone();
-    let mut enc = ParquetEncode::open(
-        vec!["sum_a".to_string()],
-        vec![false],
-        ParquetEncodeConfig::default(),
-    )
-    .unwrap();
-    let parquet = drive_encode(&mut enc, vec![result], 512).unwrap();
-    assert_eq!(sum_i64_values(&parquet), 20);
 }
 
 #[test]

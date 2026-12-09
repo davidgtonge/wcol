@@ -1,7 +1,7 @@
 //! Incremental WCS1 frame parse + encode helpers for query stage operators.
 use crate::error::{WcolError, WcolResult};
 
-use crate::stream::core::{Progress, WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
+use crate::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 
 pub struct CompleteFrame {
     pub frame_type: u8,
@@ -147,15 +147,6 @@ impl WcsIngress {
         self.payload_left = payload;
         self.payload.clear();
         Ok(())
-    }
-}
-
-pub fn progress_after_io(consumed: usize, produced: usize, finished: bool) -> Progress {
-    Progress {
-        consumed,
-        produced,
-        finished,
-        ..Default::default()
     }
 }
 

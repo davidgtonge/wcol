@@ -1,5 +1,7 @@
-//! The stream pool running reducer v2, driven as the TypeScript host drives it, against the
-//! engine's hash reducer on the same program.
+//! The stream pool running reducer v2, driven as the TypeScript host drives it. Each run is
+//! checked against every group of its scans, as an unranked resident reducer sends them; those
+//! summaries are recorded (`testutil::assert_golden`). Where a test runs its input unranked, the
+//! summary was the engine hash reducer's, group for group.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -7,30 +9,20 @@ use wcol_reducer_v2::agg::Agg;
 
 use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
 use crate::testutil::{
-    self, agg, catalog, reframe, scan, scans, wcs_frames, Query, SpillHost, GROUPS, INPUTS,
-    OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
+    self, agg, assert_golden, catalog, reframe, scan, scans, wcs_frames, Query, SpillHost, GROUPS,
+    INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
-use wcol_engine::for_v2::graph::plan_operator;
-use wcol_engine::for_v2::program::{
-    decode_hash_reducer_program, encode_hash_reducer_program, AggKind, HashReducerProgram,
-};
+use wcol_engine::for_v2::program::plan_operator;
+use wcol_engine::for_v2::program::{decode_hash_reducer_program, AggKind, HashReducerProgram};
 use wcol_engine::for_v2::query::PartialKeyPart;
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
-use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, FRAME_PARTIAL};
-
-/// Which reducer runs a program.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reducer {
-    Engine,
-    V2,
-}
+use wcol_engine::for_v2::stream::FRAME_PARTIAL;
 
 #[derive(Clone, Copy)]
 struct Run {
     query: Query,
-    reducer: Reducer,
-    /// The spill target; `None` is spill off (the engine only).
-    spill: Option<u64>,
+    /// The spill target.
+    spill: u64,
     fetch: Option<u64>,
     rank: Option<u32>,
 }
@@ -45,13 +37,10 @@ fn program(run: Run) -> Vec<u8> {
         fetch: run.fetch,
         rank: run.rank,
         group_budget: 0,
-        spill: run.spill.map(|target| (target, 2)),
+        spill: Some((run.spill, 2)),
         emit_aggregates: None,
     };
-    match run.reducer {
-        Reducer::Engine => encode_hash_reducer_program(&program),
-        Reducer::V2 => super::encode_program(&program),
-    }
+    super::encode_program(&program)
 }
 
 /// `inputs`, the scans' streams for `query`, as a v2 reducer reads them.
@@ -61,10 +50,7 @@ fn v2_inputs(query: Query, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
 
 /// The v2 config of `query`'s program.
 fn v2_config(query: Query) -> wcol_reducer_v2::Config {
-    let program = program(Run {
-        query,
-        ..V2_SPILLED
-    });
+    let program = program(Run { query, ..SPILLED });
     let (_, mut body) = plan_operator(&program).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
     super::config(&decoded, 1).unwrap()
@@ -89,16 +75,13 @@ enum Value {
     Sketch(Vec<u8>),
 }
 
-/// The groups of `bytes`, the output of `reducer` running `query`.
-fn summarize(query: Query, reducer: Reducer, bytes: &[u8]) -> Summary {
+/// The groups of `bytes`, a reducer's output for `query`.
+fn summarize(query: Query, bytes: &[u8]) -> Summary {
     let config = v2_config(query);
     let mut summary = Summary::new();
     for (kind, payload) in wcs_frames(bytes) {
         if kind == FRAME_PARTIAL {
-            let snapshot = match reducer {
-                Reducer::Engine => partial_snapshot_from_wire(payload).unwrap(),
-                Reducer::V2 => super::frames::snapshot_of(config.schema.output(), payload).unwrap(),
-            };
+            let snapshot = super::frames::snapshot_of(config.schema.output(), payload).unwrap();
             for g in snapshot.groups {
                 let stats = config.schema.output().aggs().iter().zip(&g.stats);
                 let stats = stats
@@ -129,69 +112,61 @@ fn summarize(query: Query, reducer: Reducer, bytes: &[u8]) -> Summary {
     summary
 }
 
-/// Under a rank each may keep different groups tied at the cutoff: the same number of groups
-/// of each count, the same groups above the lowest count kept, and the same states for every
-/// group both keep.
-fn agree(engine: &Summary, v2: &Summary, rank: Option<u32>) -> bool {
-    let Some(rank) = rank.map(|r| r as usize) else {
-        return engine == v2;
+/// Unranked, `got` is every group. Ranked, it is `fetch` of them (all if fewer), and no group
+/// left out has a higher count than one kept; groups tied at the cutoff may go either way.
+/// Every group kept has its states in `all`.
+fn keeps(all: &Summary, got: &Summary, run: Run) -> bool {
+    let Some(rank) = run.rank.map(|r| r as usize) else {
+        return got == all;
     };
-    let counts = |s: &Summary| {
-        let mut counts: Vec<u64> = s.values().map(|stats| stats[rank].0).collect();
-        counts.sort_unstable();
-        counts
-    };
-    let cutoff = counts(v2).first().copied().unwrap_or(0);
-    let above = |s: &Summary| {
-        s.iter()
-            .filter(|(_, stats)| stats[rank].0 > cutoff)
-            .map(|(key, stats)| (key.clone(), stats.clone()))
-            .collect::<Vec<_>>()
-    };
-    counts(engine) == counts(v2)
-        && above(engine) == above(v2)
-        && engine
+    let least = got.values().map(|stats| stats[rank].0).min().unwrap_or(0);
+    let fetch = run.fetch.map_or(all.len(), |f| (f as usize).min(all.len()));
+    got.len() == fetch
+        && got.iter().all(|(key, stats)| all.get(key) == Some(stats))
+        && all
             .iter()
-            .all(|(key, stats)| v2.get(key).is_none_or(|s| s == stats))
+            .all(|(key, stats)| got.contains_key(key) || stats[rank].0 <= least)
 }
 
-const ENGINE: Run = Run {
+const RESIDENT: Run = Run {
     query: GROUPS,
-    reducer: Reducer::Engine,
-    spill: None,
+    spill: 16 << 20,
     fetch: None,
     rank: None,
 };
-const V2_RESIDENT: Run = Run {
-    reducer: Reducer::V2,
-    spill: Some(16 << 20),
-    ..ENGINE
-};
 /// The smallest target: v2's table holds a few hundred groups.
-const V2_SPILLED: Run = Run {
-    spill: Some(1),
-    ..V2_RESIDENT
+const SPILLED: Run = Run {
+    spill: 1,
+    ..RESIDENT
 };
 
-/// v2's output and the engine's for `v2`'s program: the host v2 spilled to, and v2's output.
-fn compare(v2: Run, inputs: &[Vec<u8>]) -> (SpillHost, Summary) {
-    let engine = Run {
-        query: v2.query,
-        fetch: v2.fetch,
-        rank: v2.rank,
-        ..ENGINE
-    };
-    let engine_output = run_pool(&program(engine), inputs, &mut SpillHost::default()).unwrap();
-    let expected = summarize(v2.query, Reducer::Engine, &engine_output);
+/// Every group of `query` over `inputs`, as an unranked resident reducer sends them: the
+/// summary recorded as `name`.
+fn all_groups(name: &str, query: Query, inputs: &[Vec<u8>]) -> Summary {
+    let run = Run { query, ..RESIDENT };
+    let output = run_pool(
+        &program(run),
+        &v2_inputs(query, inputs),
+        &mut SpillHost::default(),
+    )
+    .unwrap();
+    let all = summarize(query, &output);
+    assert!(!all.is_empty());
+    assert_golden(name, format!("{all:?}").as_bytes());
+    all
+}
+
+/// `run` over `inputs`, against every group (recorded as `name`): the host it spilled to, and
+/// the groups it sent.
+fn compare(name: &str, run: Run, inputs: &[Vec<u8>]) -> (SpillHost, Summary) {
+    let all = all_groups(name, run.query, inputs);
     let mut host = SpillHost::default();
-    let v2_inputs = v2_inputs(v2.query, inputs);
-    let v2_output = run_pool(&program(v2), &v2_inputs, &mut host).unwrap();
-    let got = summarize(v2.query, Reducer::V2, &v2_output);
-    assert!(!got.is_empty());
+    let output = run_pool(&program(run), &v2_inputs(run.query, inputs), &mut host).unwrap();
+    let got = summarize(run.query, &output);
     assert!(
-        agree(&expected, &got, v2.rank),
-        "{} groups from the engine, {} from v2",
-        expected.len(),
+        keeps(&all, &got, run),
+        "{} groups in all, {} sent",
+        all.len(),
         got.len()
     );
     (host, got)
@@ -227,14 +202,14 @@ fn assert_parts_are_r2_shaped(host: &SpillHost) {
 }
 
 #[test]
-fn a_resident_v2_reducer_matches_the_engine() {
-    let (host, _) = compare(V2_RESIDENT, &scans(GROUPS, 3, 4000));
+fn a_resident_v2_reducer_sends_every_group() {
+    let (host, _) = compare("reducer_groups", RESIDENT, &scans(GROUPS, 3, 4000));
     assert!(host.puts.is_empty());
 }
 
 #[test]
-fn a_spilling_v2_reducer_matches_the_engine() {
-    let (host, _) = compare(V2_SPILLED, &scans(GROUPS, 4, 12_000));
+fn a_spilling_v2_reducer_sends_every_group() {
+    let (host, _) = compare("reducer_many_groups", SPILLED, &scans(GROUPS, 4, 12_000));
     let runs: std::collections::HashSet<_> = host.puts.iter().map(|p| &p.0).collect();
     assert!(
         runs.len() > 16,
@@ -252,10 +227,11 @@ fn a_spilling_v2_reducer_matches_the_engine() {
 }
 
 #[test]
-fn a_ranked_v2_reducer_keeps_the_engines_top_groups() {
+fn a_ranked_v2_reducer_keeps_the_top_groups() {
     let inputs = scans(GROUPS, 3, 6000);
-    for run in [V2_RESIDENT, V2_SPILLED] {
+    for run in [RESIDENT, SPILLED] {
         compare(
+            "reducer_ranked",
             Run {
                 fetch: Some(25),
                 rank: Some(0),
@@ -273,7 +249,7 @@ fn a_failed_spill_operation_fails_the_pool() {
         ..SpillHost::default()
     };
     let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
-    let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();
+    let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("Io("), "{error}");
 }
 
@@ -284,7 +260,7 @@ fn a_corrupt_run_fails_the_pool() {
         ..SpillHost::default()
     };
     let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
-    let error = run_pool(&program(V2_SPILLED), &inputs, &mut host).unwrap_err();
+    let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("CorruptRun"), "{error}");
 }
 
@@ -292,17 +268,16 @@ fn a_corrupt_run_fails_the_pool() {
 fn a_scan_that_sent_a_partition_nothing_is_an_absent_port() {
     let mut inputs = scans(GROUPS, 3, 4000);
     inputs[1].clear();
-    for run in [V2_RESIDENT, V2_SPILLED] {
-        compare(run, &inputs);
+    for run in [RESIDENT, SPILLED] {
+        compare("reducer_absent_port", run, &inputs);
     }
 }
 
 #[test]
 fn a_v2_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() {
-    let program = program(V2_SPILLED);
-    let open = |inputs| {
-        StreamPoolSession::open_graph(&program, 1 << 20, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1)
-    };
+    let program = program(SPILLED);
+    let open =
+        |inputs| StreamPoolSession::open_graph(&program, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1);
     assert!(open(INPUTS as u32 + 1).is_err());
     let mut s = open(INPUTS as u32).unwrap();
     let bytes = &scan(GROUPS, 0, 1, 10)[..100];
@@ -320,7 +295,7 @@ fn a_v2_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input
 }
 
 #[test]
-fn a_count_distinct_matches_the_engine_resident_spilled_and_ranked() {
+fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
     let users = || vec![agg(AggKind::CountDistinct, Some(USER))];
     let urls = || vec![agg(AggKind::CountDistinct, Some(URL))];
     let q9 = || {
@@ -343,23 +318,23 @@ fn a_count_distinct_matches_the_engine_resident_spilled_and_ranked() {
         (query(&[REGION], q9), None),
         (query(&[URL], users), Some(0)),
     ];
-    for (query, rank) in queries {
+    for (i, (query, rank)) in queries.into_iter().enumerate() {
         let inputs = scans(query, 3, 6000);
-        for run in [V2_RESIDENT, V2_SPILLED] {
+        for run in [RESIDENT, SPILLED] {
             let run = Run {
                 query,
                 fetch: rank.map(|_| 10),
                 rank,
                 ..run
             };
-            let (host, _) = compare(run, &inputs);
-            assert_eq!(host.puts.is_empty(), run.spill == V2_RESIDENT.spill);
+            let (host, _) = compare(&format!("reducer_distinct_{i}"), run, &inputs);
+            assert_eq!(host.puts.is_empty(), run.spill == RESIDENT.spill);
         }
     }
 }
 
 #[test]
-fn approx_distinct_matches_the_engine_resident_and_spilled() {
+fn approx_distinct_is_every_groups_resident_and_spilled() {
     let a2 = || vec![agg(AggKind::ApproxDistinct, Some(USER))];
     let a3 = || {
         vec![
@@ -388,12 +363,16 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
         (query(&[URL], a2), 600),
     ];
     let mut tags = HashSet::new();
-    for (query, distinct) in queries {
+    for (i, (query, distinct)) in queries.into_iter().enumerate() {
         let inputs = scans(query, 5, distinct);
-        for run in [V2_RESIDENT, V2_SPILLED] {
-            let (host, got) = compare(Run { query, ..run }, &inputs);
-            assert_eq!(host.puts.is_empty(), run.spill == V2_RESIDENT.spill);
-            if run.spill == V2_RESIDENT.spill {
+        for run in [RESIDENT, SPILLED] {
+            let (host, got) = compare(
+                &format!("reducer_approx_{i}"),
+                Run { query, ..run },
+                &inputs,
+            );
+            assert_eq!(host.puts.is_empty(), run.spill == RESIDENT.spill);
+            if run.spill == RESIDENT.spill {
                 assert_slots_are_packed(&host);
             }
             tags.extend(got.values().flatten().filter_map(|(_, value)| match value {

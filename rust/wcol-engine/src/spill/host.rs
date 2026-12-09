@@ -49,21 +49,8 @@ impl HostSpillBridge {
         }
     }
 
-    pub fn take_pending(&mut self) -> Option<HostSpillRequest> {
-        let req = self.pending.take()?;
-        self.host_inflight = true;
-        Some(req)
-    }
-
     pub fn has_pending(&self) -> bool {
         self.pending.is_some() || self.host_inflight
-    }
-
-    /// Drop a stranded `host_inflight` with no queued request (host already took the op).
-    pub fn clear_stranded_inflight(&mut self) {
-        if self.pending.is_none() && self.host_inflight {
-            self.host_inflight = false;
-        }
     }
 
     pub fn pending_request(&self) -> Option<HostSpillRequest> {

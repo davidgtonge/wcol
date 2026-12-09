@@ -25,15 +25,6 @@ pub(super) fn phase_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("WCOL_PHASE").is_some())
 }
 
-/// Clear the phase counters. Query bench reads them after one planned run when `WCOL_PHASE` is set.
-pub fn reset_phase_timers() {
-    PHASE_HASH_NS.store(0, Ordering::Relaxed);
-    PHASE_FINISH_NS.store(0, Ordering::Relaxed);
-    PHASE_FILTER_NS.store(0, Ordering::Relaxed);
-    PHASE_GROUPS_IN.store(0, Ordering::Relaxed);
-    PHASE_GROUPS_OUT.store(0, Ordering::Relaxed);
-}
-
 /// Groups in the hash table at the last finish. One reducer at a time.
 pub fn last_resident_groups() -> u64 {
     RESIDENT_GROUPS.with(|groups| groups.get())
@@ -279,17 +270,6 @@ pub(super) fn publish_spill_stats(stats: group_spill::FlushStats) {
     SPILL_GROUPS_FLUSHED.with(|cell| cell.set(stats.groups));
     SPILL_PEAK_LIVE_BYTES.with(|cell| cell.set(stats.peak_live_bytes));
     SPILL_PEAK_INTERNER_BYTES.with(|cell| cell.set(stats.peak_interner_bytes));
-}
-
-/// Hash, finish, filter, groups retained, groups emitted. Nanoseconds, then group counts.
-pub fn phase_timers() -> (u64, u64, u64, u64, u64) {
-    (
-        PHASE_HASH_NS.load(Ordering::Relaxed),
-        PHASE_FINISH_NS.load(Ordering::Relaxed),
-        PHASE_FILTER_NS.load(Ordering::Relaxed),
-        PHASE_GROUPS_IN.load(Ordering::Relaxed),
-        PHASE_GROUPS_OUT.load(Ordering::Relaxed),
-    )
 }
 
 pub(super) struct Phase {

@@ -5,7 +5,7 @@ mod partitioning;
 mod range_partition;
 mod typed_hash;
 
-pub use crate::exec::operators::{demux_partition_stream, RowBatchWcsEgress, RowBatchWcsIngress};
+pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
 pub use crate::stream::OwnedWcolBatch;
 pub use partitioning::{BatchPartitionPlan, HashPartitionPlan};
 pub use range_partition::RangePartitionPlan;

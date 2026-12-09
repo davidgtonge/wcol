@@ -51,7 +51,6 @@ struct ColumnScan {
 struct IssuedRead {
     ticket: u32,
     scan_index: usize,
-    offset: u64,
     length: usize,
     filled: usize,
     reserved: usize,
@@ -240,24 +239,8 @@ impl ParquetDecode {
         }
     }
 
-    /// Emit `column` with every batch [`fill_batch`](Self::fill_batch) fills: each row's id
-    /// as a row of `source`.
-    pub fn set_row_id(&mut self, column: u32, source: u16) {
-        self.row_id = Some(RowIdColumn { column, source });
-    }
-
     pub fn group_count(&self) -> usize {
         self.groups.len()
-    }
-
-    /// Append a row group to decode after the planned ones (a unit this scan just claimed).
-    pub fn push_ingest_group(&mut self, group: &crate::program::IngestGroup) {
-        self.groups.push(planned_group(group));
-    }
-
-    /// Row groups appended and not yet retired, including the one being decoded.
-    pub fn queued_groups(&self) -> usize {
-        self.groups.len().saturating_sub(self.group_at)
     }
 
     /// The [`Self::queued_groups`] by row group id.
@@ -268,57 +251,12 @@ impl ParquetDecode {
             .map(|group| group.row_group)
     }
 
-    pub fn batch_limit(&self) -> usize {
-        self.batch_rows
-    }
-
-    pub fn ensure_scans(&mut self) -> WcolResult<bool> {
-        if self.scans.is_empty() {
-            if self.group_at >= self.groups.len() {
-                return Ok(false);
-            }
-            self.begin_row_group()?;
-        }
-        Ok(!self.scans.is_empty())
-    }
-
     pub fn rows_at(&self, index: usize) -> u64 {
         self.groups.get(index).map(|g| g.rows).unwrap_or(0)
     }
 
     pub fn ingest_complete(&self) -> bool {
         self.group_at >= self.groups.len() && self.scans.is_empty()
-    }
-
-    pub fn outstanding_host_reads(&self) -> usize {
-        self.outstanding_reads.len()
-    }
-
-    /// Per-column scan state, for diagnosing a decode that can neither emit rows nor read.
-    pub fn stall_report(&self) -> String {
-        let scans: Vec<String> = self
-            .scans
-            .iter()
-            .map(|s| {
-                format!(
-                    "col {}: avail={} exhausted={} credit={} wants={} fed={} [{}]",
-                    s.column,
-                    s.scan.available_rows(),
-                    s.scan.decode_exhausted(),
-                    s.scan.read_credit(),
-                    s.scan.chunk_wants(),
-                    s.scan.total_fed_bytes(),
-                    s.scan.debug_state(),
-                )
-            })
-            .collect();
-        format!(
-            "row group {}/{}, outstanding reads {}; {}",
-            self.group_at,
-            self.groups.len(),
-            self.outstanding_reads.len(),
-            scans.join("; ")
-        )
     }
 
     pub fn resident_compressed_bytes(&self) -> usize {
@@ -360,7 +298,6 @@ impl ParquetDecode {
         self.outstanding_reads.push(IssuedRead {
             ticket,
             scan_index,
-            offset,
             length,
             filled: 0,
             reserved: length,
@@ -422,68 +359,6 @@ impl ParquetDecode {
         Ok(())
     }
 
-    /// Upcoming host reads for prefetch (read-only; does not advance decode).
-    pub fn host_read_hints(&self, max: usize) -> Vec<(u64, u32)> {
-        if max == 0 || self.ingest_complete() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for read in &self.outstanding_reads {
-            if out.len() >= max {
-                break;
-            }
-            let rem = read.length.saturating_sub(read.filled);
-            if rem == 0 {
-                continue;
-            }
-            let len = rem.min(HOST_READ_LIMIT);
-            let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
-            out.push((read.offset.saturating_add(read.filled as u64), len_u32));
-        }
-        if self.outstanding_reads.len() >= MAX_OUTSTANDING_READS {
-            return out;
-        }
-        if self.scans.is_empty() {
-            if let Some(group) = self.groups.get(self.group_at) {
-                for chunk in &group.chunks {
-                    if out.len() >= max {
-                        break;
-                    }
-                    let len = (chunk.length as usize).min(HOST_READ_LIMIT);
-                    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
-                    out.push((chunk.offset, len_u32));
-                }
-            }
-            return out;
-        }
-        let busy: HashSet<usize> = self
-            .outstanding_reads
-            .iter()
-            .map(|r| r.scan_index)
-            .collect();
-        for (scan_index, col_scan) in self.scans.iter().enumerate() {
-            if out.len() >= max {
-                break;
-            }
-            if busy.contains(&scan_index) {
-                continue;
-            }
-            let scan = &col_scan.scan;
-            if scan.decode_exhausted() || scan.available_rows() > 0 {
-                continue;
-            }
-            if scan.read_credit() == 0 || scan.chunk_wants() == 0 {
-                continue;
-            }
-            let credit = scan.read_credit().min(HOST_READ_LIMIT);
-            let chunk = &self.groups[self.group_at].chunks[scan_index];
-            let offset = chunk.offset.saturating_add(scan.total_fed_bytes() as u64);
-            let len_u32 = u32::try_from(credit).unwrap_or(u32::MAX);
-            out.push((offset, len_u32));
-        }
-        out
-    }
-
     pub fn push_input(&mut self, input: &[u8], consumed: &mut usize) -> WcolResult<()> {
         *consumed = input.len();
         if input.is_empty() {
@@ -496,17 +371,8 @@ impl ParquetDecode {
         self.complete_read(ticket, input)
     }
 
-    /// Streaming ingest (same semantics as legacy execution-group decode).
-    pub fn ingest_input(&mut self, input: &[u8], consumed: &mut usize) -> WcolResult<()> {
-        self.push_input(input, consumed)
-    }
-
     pub fn scans_active(&self) -> bool {
         !self.scans.is_empty()
-    }
-
-    pub fn any_column_chunk_incomplete(&self) -> bool {
-        self.scans.iter().any(|s| !s.scan.chunk_complete())
     }
 
     pub fn fill_batch(&mut self, out: &mut OwnedWcolBatch) -> WcolResult<bool> {

@@ -157,7 +157,9 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Scalar>, Strin
             lengths,
             bytes,
             ..
-        } => Scalar::Text(String::from_utf8_lossy(utf8_span(offsets, *lengths, bytes, row)).into_owned()),
+        } => Scalar::Text(
+            String::from_utf8_lossy(utf8_span(offsets, *lengths, bytes, row)).into_owned(),
+        ),
         WcolColumn::DictId {
             ids, dictionary, ..
         } => {

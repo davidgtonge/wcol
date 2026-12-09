@@ -1,11 +1,12 @@
-//! Where a task's rows go: row frames for the coordinator, row frames by range, or Parquet
-//! bytes. The scan task's row output and the finaliser's row tail both write through it, so
-//! each writes the bytes the engine's host writes for the same rows.
+//! Where a task's rows go: row frames for the coordinator, row frames by range, Parquet
+//! bytes, or a resident k-means. The scan task's row output and the finaliser's row tail both
+//! write through it, so each writes the bytes the engine's host writes for the same rows.
 
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::rows::{
     sink_columns, split_owned_batch, BatchPartitionPlan, ParquetEncode, ParquetEncodeConfig,
-    ParquetSinkColumn, PartitionedParquetEncode, RangePartitionPlan, RowBatchWcsEgress,
+    ParquetSinkColumn, PartitionedParquetEncode, RangePartitionPlan, ResidentExec,
+    RowBatchWcsEgress,
 };
 use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
@@ -29,6 +30,9 @@ pub(crate) enum RowSink {
         bytes: Vec<u8>,
         sent: usize,
     },
+    /// The engine's resident k-means, as its host loads it: the rows' features, then the
+    /// moments once they end. It writes no port; the host sends it commands instead.
+    Resident(Box<ResidentExec>),
 }
 
 pub(crate) struct RangePort {
@@ -140,6 +144,9 @@ impl RowSink {
                     sent: 0,
                 }
             }
+            RowSend::Resident(config) => {
+                Self::Resident(Box::new(ResidentExec::new(config.clone())?))
+            }
         })
     }
 
@@ -147,6 +154,22 @@ impl RowSink {
         match self {
             Self::Ranges { ports, .. } => ports.len() as u32,
             Self::Coordinator(_) | Self::Parquet { .. } => 1,
+            Self::Resident(_) => 0,
+        }
+    }
+
+    /// The resident k-means the rows load into, if they stay here.
+    pub(crate) fn resident(&self) -> Option<&ResidentExec> {
+        match self {
+            Self::Resident(resident) => Some(resident),
+            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+        }
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> Option<&mut ResidentExec> {
+        match self {
+            Self::Resident(resident) => Some(resident),
+            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
         }
     }
 
@@ -174,6 +197,7 @@ impl RowSink {
                 file.take_output(bytes);
                 Ok(())
             }
+            Self::Resident(resident) => resident.load_batch(&batch),
         }
     }
 
@@ -195,6 +219,7 @@ impl RowSink {
                 file.take_output(bytes);
                 Ok(())
             }
+            Self::Resident(resident) => resident.finish_load(),
         }
     }
 
@@ -207,6 +232,7 @@ impl RowSink {
                 .position(|port| port.egress.has_pending_output())
                 .map(|port| port as u32),
             Self::Parquet { bytes, sent, .. } => (*sent < bytes.len()).then_some(0),
+            Self::Resident(_) => None,
         }
     }
 

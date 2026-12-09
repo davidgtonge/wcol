@@ -14,8 +14,8 @@ use wcol_engine::for_v2::program::codec::{
 };
 use wcol_engine::for_v2::program::{
     decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, AggKind,
-    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, NodeFragment,
-    PartitionInput, PlanCursor, Predicate, SortKey, OP_SCAN_V2,
+    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, KMeansConfig,
+    NodeFragment, PartitionInput, PlanCursor, Predicate, SortKey, OP_SCAN_V2,
 };
 use wcol_engine::for_v2::scan::{
     chunk_columns, groups_footer, FragmentFooter, Scan, ScanV2, ScanV2Error,
@@ -163,6 +163,9 @@ pub enum RowSend {
         row_group_rows: u32,
         partition_columns: Vec<u32>,
     },
+    /// Kept here for a k-means model, sending nothing: the host then runs its rounds over them
+    /// by command.
+    Resident(KMeansConfig),
 }
 
 /// Why a node fragment is not a v2 scan.
@@ -171,7 +174,8 @@ pub enum ScanProgramError {
     /// Its scan was not sized for scanner v2.
     NotSized,
     Fragment(FragmentError),
-    /// The resident graph, which the v2 host does not run.
+    /// The engine's resident step: a v2 model's scans keep their rows by their destination,
+    /// `RowSend::Resident`, which the planner sets on the scan program.
     Resident,
     /// Raw rows hashed to reducers: every v2 scan combines instead.
     HashedRows,
@@ -192,7 +196,7 @@ impl fmt::Display for ScanProgramError {
         let reason = match self {
             Self::NotSized => "its scan was not sized for scanner v2",
             Self::Fragment(err) => return write!(f, "v2 scan: {err}"),
-            Self::Resident => "the v2 host does not run the resident graph",
+            Self::Resident => "the engine's resident step; v2 sets the scan's destination",
             Self::HashedRows => "raw rows hashed to reducers; v2 scans combine",
             Self::PartitionWithoutAggregate => "partials partitioned without an aggregate",
             Self::AggregateWithRowStep => "a partial aggregate with a row step",
@@ -545,6 +549,13 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_u32(out, *row_group_rows);
                     push_u32_list(out, partition_columns);
                 }
+                RowSend::Resident(config) => {
+                    out.push(3);
+                    push_u32(out, config.dimensions as u32);
+                    push_u32(out, config.clusters as u32);
+                    push_u32(out, config.max_iterations);
+                    push_u64(out, config.tolerance.to_bits());
+                }
             }
         }
     }
@@ -584,6 +595,12 @@ fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
                     row_group_rows: read_u32(cur)?,
                     partition_columns: read_list(cur, read_u32)?,
                 },
+                3 => RowSend::Resident(KMeansConfig {
+                    dimensions: read_u32(cur)? as usize,
+                    clusters: read_u32(cur)? as usize,
+                    max_iterations: read_u32(cur)?,
+                    tolerance: f64::from_bits(read_u64(cur)?),
+                }),
                 _ => return Err(LogicalWireError::UnknownTag),
             };
             ScanOutput::Rows(Rows {

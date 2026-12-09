@@ -16,6 +16,7 @@ use wcol_engine::for_v2::graph::{open_wcol_plan_shared, plan_operator, WcolSessi
 use wcol_engine::for_v2::program::{
     decode_page_copy, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
 };
+use wcol_engine::for_v2::rows::ResidentExec;
 use wcol_engine::for_v2::stream::Action;
 use wcol_reducer_v2::stream::{self, StreamState};
 use wcol_reducer_v2::{CombineStats, ReduceStats};
@@ -601,7 +602,8 @@ impl StreamPoolSession {
                 max_work as usize,
             ),
             Driver::ScanV2(scan) => (
-                Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work),
+                Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work)
+                    + Self::step_resident(&mut self.error, scan),
                 false,
             ),
             Driver::PageCopy(copy) => (
@@ -629,25 +631,67 @@ impl StreamPoolSession {
     }
 
     pub fn is_resident(&self) -> bool {
-        self.graph_host().is_some_and(|host| host.is_resident())
+        self.scan_resident().is_some() || self.graph_host().is_some_and(|host| host.is_resident())
     }
 
+    /// Loaded, with no command waiting. A scan's resident is loaded once the scan has finished.
     pub fn resident_ready(&self) -> bool {
-        self.graph_host().is_some_and(|host| host.resident_ready())
+        match &self.driver {
+            Driver::ScanV2(scan) => {
+                scan.finished && scan.task.resident().is_some_and(ResidentExec::ready)
+            }
+            _ => self.graph_host().is_some_and(|host| host.resident_ready()),
+        }
     }
 
     pub fn resident_response(&self) -> &[u8] {
-        self.graph_host()
-            .map_or(&[], |host| host.resident_response())
+        match self.scan_resident() {
+            Some(resident) => resident.response(),
+            None => self
+                .graph_host()
+                .map_or(&[], |host| host.resident_response()),
+        }
     }
 
     pub fn resident_command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
         if self.error.is_some() {
             return Err(WcolError::from("resident graph failed"));
         }
+        if let Driver::ScanV2(scan) = &mut self.driver {
+            let resident = scan
+                .task
+                .resident_mut()
+                .ok_or_else(|| WcolError::from("the scan keeps no rows"))?;
+            return resident.command(kind, bytes).map_err(WcolError::msg);
+        }
         self.graph_host_mut()
             .ok_or_else(|| WcolError::from("not a graph session"))?
             .resident_command(kind, bytes)
+    }
+
+    fn scan_resident(&self) -> Option<&ResidentExec> {
+        match &self.driver {
+            Driver::ScanV2(scan) => scan.task.resident(),
+            _ => None,
+        }
+    }
+
+    /// A finished scan's resident runs the command the host queued: one unit of work, so an
+    /// idle resident parks.
+    fn step_resident(error: &mut Option<WcolError>, scan: &mut Reading<ScanTask>) -> u32 {
+        if !scan.finished || error.is_some() {
+            return 0;
+        }
+        let Some(resident) = scan.task.resident_mut().filter(|r| r.has_command()) else {
+            return 0;
+        };
+        match resident.poll_command() {
+            Ok(()) => 1,
+            Err(err) => {
+                *error = Some(WcolError::msg(err));
+                0
+            }
+        }
     }
 
     fn is_finished(&self) -> bool {

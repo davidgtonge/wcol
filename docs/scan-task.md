@@ -23,7 +23,8 @@ ParquetScanV2 ─► filter ─┬─ Combine: keys, group ids, updates ─► C
 It covers what node fragments do today (`open_fragment_graph`): filter, partial aggregate,
 project, top-k, hash partition of partials, range partition of rows, and the Parquet sink.
 Hash partition of raw rows goes, because in a v2 job every scan combines. The resident
-k-means graph is not covered (see open questions).
+k-means graph is a row destination, `Resident` (see "The resident k-means as a row
+destination").
 
 ## What it is built from
 
@@ -73,7 +74,7 @@ Checked in `wcol-phase6`:
        Rows { project: Vec<u32>, top_k: Option<(Vec<SortKey>, u64)>, send: RowSend },
    }
    struct Combine { group_by, aggregates, partitions: u32, table_bytes: u64 }
-   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, partition_columns } }
+   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, partition_columns }, Resident(KMeansConfig) }
    ```
 
    A scan may combine more than one computation on the same decoded, filtered batch.
@@ -903,12 +904,27 @@ one-line fix. Line numbers are as of the review.
    - a failed scan is re-checked for only one later step;
    - a NULL row's id being 0 isn't asserted.
 
+## The resident k-means as a row destination, 2026-12-09
+
+`CREATE MODEL` loaded its rows through `GraphHost`'s scan side, which cut-over deletes. Under
+the v2 host the model's scans keep their rows instead of sending them:
+
+- **`RowSend::Resident(KMeansConfig)`**, wire tag 3, is set by the planner (`job_plan.rs`'s
+  `resident_program`) on each scan of a row query with no top-k that sent to the coordinator.
+  The engine's resident step (`FragmentStep::Resident`) is still refused by `scan_program`:
+  it is the old host's way of saying the same thing.
+- **`RowSink::Resident`** holds the engine's `ResidentExec` (`ops/iterative/resident.rs`),
+  which loads each batch's features and computes the moments when the rows end, exactly as
+  `GraphHost` drives it. The sink writes no port: `ports()` is 0.
+- **The pool's resident hooks** (`is_resident`, `resident_ready`, `resident_command`,
+  `resident_response`, and so the FFI and TypeScript) reach a scan's resident as they reach
+  `GraphHost`'s. The resident is ready once the scan has finished; each step after that runs
+  the command the host queued, one unit of work, so an idle resident parks.
+- **Checked:** `resident_graph_retains_rows_and_resumes_through_the_stream_pool` runs the
+  model on both hosts and requires the same moments, sample and round partials, byte for byte.
+
 ## Open questions
 
-- **The resident k-means graph** (`FragmentStep::Resident`) loads its rows through `GraphHost`'s
-  scan side. Cut-over deletes that side, so before cut-over it needs either the `Rows` output
-  feeding the resident graph, or a decision to keep it. That decision isn't needed for this
-  stage.
 - **Read cancellation:** the stream pool has no cancel export. A claim or read the host gives
   up on cannot reach the task, as is true for `Driver::Graph` today. `ReadFailed` is there for
   when it can.

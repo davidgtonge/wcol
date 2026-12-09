@@ -304,10 +304,26 @@ fn every_output_round_trips() {
         .unwrap(),
         translate(vec![filter(1, 3), ranges(3, 2)]).unwrap(),
         translate(vec![FragmentStep::Project(vec![2, 0]), parquet(vec![1])]).unwrap(),
+        resident(),
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
     }
+}
+
+/// A model's scan: its projected rows kept for the k-means, as the planner sets it.
+fn resident() -> ScanProgram {
+    let mut program = translate(vec![FragmentStep::Project(vec![2, 0])]).unwrap();
+    let ScanOutput::Rows(rows) = &mut program.output else {
+        panic!("not rows");
+    };
+    rows.send = RowSend::Resident(KMeansConfig {
+        clusters: 3,
+        dimensions: 2,
+        max_iterations: 7,
+        tolerance: 1e-5,
+    });
+    program
 }
 
 #[test]

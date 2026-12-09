@@ -50,6 +50,10 @@ impl ResidentExec {
     pub fn ready(&self) -> bool {
         !self.loading() && self.pending.is_none()
     }
+    /// A command waits for [`Self::poll_command`].
+    pub fn has_command(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn response(&self) -> &[u8] {
         &self.response
     }

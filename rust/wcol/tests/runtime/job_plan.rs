@@ -631,19 +631,33 @@ fn create_model_plans_its_select_as_a_row_graph() {
 
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
+    let engine = resident_run("");
+    assert_eq!(
+        resident_run(V2),
+        engine,
+        "the v2 scan's resident answers as the engine's graph"
+    );
+}
+
+/// A model's one task on `host`, loaded through the stream pool, then two rounds run on it:
+/// its moments and sample, then the rounds' partials.
+fn resident_run(host: &str) -> (Vec<u8>, Vec<u8>) {
     use wcol::ops::iterative::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
     use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
-    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"{host}}}"#
+    );
     let JobPlan::CreateModel {
         exec: ExecutionPlan::Graph { tasks, edges, .. },
         ..
-    } = job(body, &[&file], 1)
+    } = job(&body, &[&file], 1)
     else {
         panic!("expected resident graph");
     };
     assert!(edges.is_empty());
     assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].program[5] == OP_SCAN_V2, host == V2);
     let mut pool =
         StreamPoolSession::open_graph(&tasks[0].program, RING, 0, 1, 64 * 1024, 128 * 1024, 1)
             .unwrap();
@@ -679,7 +693,8 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert!(reads > 0);
     assert!(pool.resident_ready());
     assert_eq!(pool.output_done(0), 1);
-    let (moments, sample) = wire::decode_kmeans_moments(pool.resident_response(), 2).unwrap();
+    let loaded = pool.resident_response().to_vec();
+    let (moments, sample) = wire::decode_kmeans_moments(&loaded, 2).unwrap();
     let (means, scales) = wire::kmeans_normalization(&moments);
     let kernel = KMeansKernel {
         config: KMeansConfig {
@@ -722,6 +737,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         );
     }
     assert_eq!(pool.step(100) & 1, 0, "an idle resident graph must park");
+    (loaded, first)
 }
 
 /// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.

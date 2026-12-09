@@ -257,6 +257,7 @@ Decisions:
    | hash reducer | `OP_HASH_REDUCER` | `OP_HASH_REDUCER_V2` (as today) |
    | aggregate root, hash shard export | `encode_finalize_program`, `encode_shard_export_program` | `OP_FINALISE_V2` |
    | row coordinator, range worker | coordinator program | `OP_FINALISE_V2` (`Rows`, 2026-12-09) |
+   | model scan (`CREATE MODEL`) | `resident_node_program` | `scan_program`, sent to `RowSend::Resident` (2026-12-09) |
 
 2. **`enum Host { Engine, V2 }`, chosen once in `dispatch_prepared` from the job's `"host"`
    hint, before any program is encoded** (amends decision 2's automatic choice). The default

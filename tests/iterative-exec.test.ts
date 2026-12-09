@@ -95,6 +95,16 @@ test("iterative execution resumes from the last committed state and releases res
 });
 
 test("runWcolEngine retains the planned graph through rounds and releases it explicitly", async () => {
+  const engine = await residentRun(undefined);
+  assert.deepEqual(
+    await residentRun("v2"),
+    engine,
+    "the v2 scan's resident answers as the engine's graph",
+  );
+});
+
+/** A model's one task on `host`, loaded and run for two rounds: the first round's partials. */
+async function residentRun(host: "v2" | undefined): Promise<Uint8Array> {
   const { readFile } = await import("node:fs/promises");
   const { loadNodeWasm, loadCoordinatorWasm } = await import(
     "../src/runtime/host/wasm.ts"
@@ -121,6 +131,7 @@ test("runWcolEngine retains the planned graph through rounds and releases it exp
     body: JSON.stringify({
       sources: { t: { key: "http://example.invalid/t.parquet" } },
       sql: "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0",
+      ...(host === undefined ? {} : { host }),
     }),
     footers: [{ fileSize: file.byteLength, footer }],
     maxNodes: 1,
@@ -166,6 +177,7 @@ test("runWcolEngine retains the planned graph through rounds and releases it exp
   });
   assert.ok(graph);
   const resident = graph;
+  let first: Uint8Array;
   try {
     assert.ok(reads > 0);
     assert.equal(stats.outputBytes, 0);
@@ -190,7 +202,7 @@ test("runWcolEngine retains the planned graph through rounds and releases it exp
       loadedMemory.featureBytes + normalizedMemory.featureBytes,
     );
     assert.ok(normalizedMemory.wasmMemoryBytes >= loadedMemory.wasmMemoryBytes);
-    const first = await resident.request(2, prepared.state);
+    first = await resident.request(2, prepared.state);
     assert.ok(first.byteLength > 0);
     assert.deepEqual(await resident.request(2, prepared.state), first);
     assert.equal(
@@ -203,7 +215,8 @@ test("runWcolEngine retains the planned graph through rounds and releases it exp
   }
   await resident.release();
   await assert.rejects(resident.request(2, new Uint8Array()), /unavailable/);
-});
+  return first;
+}
 
 test("failed rounds drain before release and preserve the execution failure", async () => {
   const failure = new Error("resident node lost");

@@ -10,6 +10,7 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, execution_plan_for, ExecutionPlan,
     RootOutputKind,
 };
+use crate::plan::host::Host;
 use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
 use crate::plan::output_plan::{
@@ -23,7 +24,10 @@ use crate::plan::sql_parser::KMeansOptions;
 use crate::program::coordinator::{
     decode_coordinator_steps, encode_coordinator_program, encode_finalize_program, CoordinatorStep,
 };
-use crate::program::stream_program::{OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, PLAN_V2};
+use crate::program::stream_program::{
+    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_SCAN_V2, PLAN_V2,
+};
+use crate::program::PlanCursor;
 
 /// One footer the host read, in [`job_sources`] order.
 pub struct JobFooter {
@@ -150,7 +154,8 @@ pub fn plan_job(
                     .collect();
                 tasks.retain(|task| resident_ids.contains(&task.id));
                 for task in tasks.iter_mut() {
-                    task.program = wcol_engine::program::fragment::resident_node_program(
+                    task.program = resident_program(
+                        config.host,
                         &task.program,
                         wcol_engine::ops::iterative::KMeansConfig {
                             dimensions: columns.len(),
@@ -288,6 +293,37 @@ pub fn plan_job(
 }
 
 /// The planner config of a job on at most `max_nodes` scans.
+/// `program`, a scan of a model's rows, keeping them for its k-means instead of sending them.
+fn resident_program(
+    host: Host,
+    program: &[u8],
+    kmeans: wcol_engine::ops::iterative::KMeansConfig,
+) -> Result<Vec<u8>, String> {
+    use wcol_engine_v2::scan_task::program::{
+        decode_scan_program, encode_scan_program, RowSend, Rows, ScanOutput,
+    };
+    match host {
+        Host::Engine => wcol_engine::program::fragment::resident_node_program(program, kmeans),
+        Host::V2 => {
+            if program.get(5) != Some(&OP_SCAN_V2) {
+                return Err("a v2 model reads its rows with scan tasks".into());
+            }
+            let mut scan = decode_scan_program(&mut PlanCursor::new(&program[6..]))
+                .map_err(|err| err.to_string())?;
+            let ScanOutput::Rows(Rows {
+                top_k: None,
+                send: send @ RowSend::Coordinator,
+                ..
+            }) = &mut scan.output
+            else {
+                return Err("resident input must be a row projection".into());
+            };
+            *send = RowSend::Resident(kmeans);
+            Ok(encode_scan_program(&scan))
+        }
+    }
+}
+
 fn job_config(
     max_nodes: u32,
     min_bytes_per_node: Option<u64>,

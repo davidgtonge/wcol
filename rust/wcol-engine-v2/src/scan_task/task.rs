@@ -8,7 +8,7 @@ use wcol_engine::for_v2::ir::{CatalogColumn, Predicate as IrPredicate};
 use wcol_engine::for_v2::predicate::to_spec;
 use wcol_engine::for_v2::program::{to_ir, SortTarget};
 use wcol_engine::for_v2::query::{BatchFilter, SelectionMask};
-use wcol_engine::for_v2::rows::{ProjectOp, TopKOp};
+use wcol_engine::for_v2::rows::{ProjectOp, ResidentExec, TopKOp};
 use wcol_engine::for_v2::stream::{OwnedWcolBatch, WcolBatch};
 
 use super::combine::{self, CombineOutput};
@@ -334,11 +334,28 @@ impl ScanTask {
         }
     }
 
-    /// The output ports the task writes: one, one per range, or one per partition.
+    /// The output ports the task writes: one, one per range, or one per partition; none for
+    /// a resident k-means.
     pub fn ports(&self) -> u32 {
         match &self.output {
             Output::Rows(rows) => rows.sink.ports(),
             Output::Combine(combines) => combines.ports(),
+        }
+    }
+
+    /// The k-means its rows load into (`RowSend::Resident`), which the host drives by
+    /// command once the scan has finished.
+    pub fn resident(&self) -> Option<&ResidentExec> {
+        match &self.output {
+            Output::Rows(rows) => rows.sink.resident(),
+            Output::Combine(_) => None,
+        }
+    }
+
+    pub fn resident_mut(&mut self) -> Option<&mut ResidentExec> {
+        match &mut self.output {
+            Output::Rows(rows) => rows.sink.resident_mut(),
+            Output::Combine(_) => None,
         }
     }
 }
@@ -638,7 +655,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
                         }
                     }
                 }
-                RowSend::Coordinator => {}
+                RowSend::Coordinator | RowSend::Resident(_) => {}
             }
             ids
         }

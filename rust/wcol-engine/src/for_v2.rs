@@ -71,13 +71,14 @@ pub mod query {
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and
-/// ingress, the range split, and the Parquet encoders.
+/// ingress, the range split, the Parquet encoders, and the resident k-means.
 pub mod rows {
     pub use crate::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
     pub use crate::formats::parquet::{
         export_sink_columns, sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
         PartitionedParquetEncode,
     };
+    pub use crate::ops::iterative::resident::ResidentExec;
     pub use crate::ops::sort::sort_rows;
     pub use crate::ops::{
         split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,

@@ -395,35 +395,6 @@ fn char_len(text: &[u8], at: usize) -> usize {
     width.min(text.len() - at)
 }
 
-pub type ByteDictKey = (Arc<Vec<u32>>, Arc<Vec<u8>>);
-
-pub fn dict_entry_slice<'a>(offsets: &'a [u32], bytes: &'a [u8], id: usize) -> &'a [u8] {
-    let start = offsets[id] as usize;
-    let end = offsets[id + 1] as usize;
-    &bytes[start..end]
-}
-
-/// Packed offsets (`lengths` is `None`) or page-lent starts (`lengths` is `Some`).
-#[inline]
-pub fn utf8_span<'a>(
-    offsets: &'a [u32],
-    lengths: Option<&'a [u32]>,
-    bytes: &'a [u8],
-    row: usize,
-) -> &'a [u8] {
-    match lengths {
-        None => {
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            &bytes[start..end]
-        }
-        Some(len) => {
-            let start = offsets[row] as usize;
-            &bytes[start..start + len[row] as usize]
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

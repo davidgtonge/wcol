@@ -148,7 +148,7 @@ pub fn and_preds_bytes(
             present[i] != 0
                 && wcol_predicate::text::test_bytes(
                     pred,
-                    wcol_predicate::text::utf8_span(offsets, lengths, bytes, start + i),
+                    wcol_data::utf8_span(offsets, lengths, bytes, start + i),
                 )
         });
     }

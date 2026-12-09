@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
@@ -57,7 +59,7 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     .unwrap();
     assert!(matches!(
         filter.filters[0],
-        adapter::PredColumnFilter {
+        Filter {
             pred: wcol_predicate::CompiledPredicate::Text(wcol_predicate::TextPred::Empty(false)),
             ..
         }

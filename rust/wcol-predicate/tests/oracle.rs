@@ -2,7 +2,7 @@
 //! These do not share a decoder with a fused path.
 
 use wcol_data::catalog::ColumnKind;
-use wcol_predicate::batch::ColView;
+use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::mask::{count, for_each_set, full_mask};
@@ -17,9 +17,21 @@ fn int_meta() -> ColumnMeta {
     }
 }
 
-fn apply(filters: &[wcol_predicate::Filter], cols: &wcol_predicate::Cols<'_>, mask: &mut [u32]) {
+/// AND `filters` onto `mask` over `column`, catalog column 0.
+fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut [u32]) {
+    let nulls = match column {
+        WcolColumn::I64 { nulls, .. }
+        | WcolColumn::F64 { nulls, .. }
+        | WcolColumn::DictId { nulls, .. }
+        | WcolColumn::Utf8 { nulls, .. } => nulls,
+    };
+    let batch = WcolBatch {
+        row_count: nulls.len(),
+        dict_scope: 0,
+        columns: &[column],
+    };
     let mut scratch = scratch_for(filters);
-    evaluate_conjunction(filters, &mut scratch, cols, mask).unwrap();
+    evaluate_conjunction(filters, &mut scratch, &batch, mask).unwrap();
 }
 
 fn float_meta() -> ColumnMeta {
@@ -45,26 +57,26 @@ fn selected(mask: &[u32]) -> Vec<usize> {
 fn eval_int(spec: Predicate, values: &[i64]) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[int_meta()]).expect("compiles");
-    let view = ColView::I64 {
+    let view = WcolColumn::I64 {
+        column: 0,
         values,
         nulls: &present,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(values.len());
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     selected(&mask)
 }
 
 fn eval_float(spec: Predicate, values: &[f64]) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[float_meta()]).expect("compiles");
-    let view = ColView::F64 {
+    let view = WcolColumn::F64 {
+        column: 0,
         values,
         nulls: &present,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(values.len());
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     selected(&mask)
 }
 
@@ -77,15 +89,15 @@ fn eval_text(spec: Predicate, values: &[&str]) -> Vec<usize> {
         offsets.push(bytes.len() as u32);
     }
     let filters = compile(&[spec], &[text_meta()]).expect("compiles");
-    let view = ColView::Utf8 {
+    let view = WcolColumn::Utf8 {
+        column: 0,
         lengths: None,
         offsets: &offsets,
         bytes: &bytes,
         nulls: &present,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(values.len());
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     selected(&mask)
 }
 
@@ -140,13 +152,13 @@ fn int_nulls_are_dropped() {
         value: Literal::Int(0),
     };
     let filters = compile(&[spec], &[int_meta()]).unwrap();
-    let view = ColView::I64 {
+    let view = WcolColumn::I64 {
+        column: 0,
         values: &values,
         nulls: &present,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(3);
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     assert_eq!(selected(&mask), vec![0, 2]);
 }
 
@@ -288,13 +300,13 @@ fn conjunction_uses_keep_row_null_semantics() {
         },
     ];
     let filters = compile(&specs, &[int_meta()]).unwrap();
-    let view = ColView::I64 {
+    let view = WcolColumn::I64 {
+        column: 0,
         values: &values,
         nulls: &present,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(3);
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     assert_eq!(selected(&mask), vec![0]);
     assert_eq!(count(&mask), 1);
 }
@@ -345,16 +357,20 @@ fn numeric_dictionary_skips_null_ids() {
         value: Literal::Int(7),
     };
     let filters = compile(&[spec], &[int_meta()]).unwrap();
-    let entries = Arc::new(vec![7i64, 8]);
+    let dictionary = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::Int(Arc::new(vec![7i64, 8])),
+    };
     let ids = [0u32, 99, 1];
     let nulls = [1u8, 0, 1];
-    let view = ColView::Dict {
+    let view = WcolColumn::DictId {
+        column: 0,
         ids: &ids,
         nulls: &nulls,
-        entries: &entries,
+        dictionary: &dictionary,
     };
-    let cols = vec![Some(view)];
     let mut mask = full_mask(3);
-    apply(&filters, &cols, &mut mask);
+    apply(&filters, view, &mut mask);
     assert_eq!(selected(&mask), vec![0]);
 }

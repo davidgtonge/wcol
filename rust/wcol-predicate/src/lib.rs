@@ -16,8 +16,7 @@ pub mod spec;
 pub mod text;
 
 pub use batch::{
-    evaluate_conjunction, evaluate_dictionary, scratch_for, ColView, Cols, ColumnFilter,
-    CompiledPredicate, DictScratch, Filter,
+    evaluate_conjunction, evaluate_dictionary, scratch_for, CompiledPredicate, DictScratch, Filter,
 };
 pub use compile::compile;
 pub use float::FloatPred;

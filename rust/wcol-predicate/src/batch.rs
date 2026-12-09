@@ -1,48 +1,11 @@
-//! Evaluate compiled filters on materialized column views.
+//! Evaluate compiled filters on a batch's columns.
 
-use std::sync::Arc;
+use wcol_data::{utf8_span, DictEntries, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
 use crate::integer::IntPred;
 use crate::mask;
-use crate::text::{dict_entry_slice, retain_slices, test_bytes, utf8_span, TextPred};
-
-/// One input column of a batch, by catalog id.
-#[derive(Clone, Copy)]
-pub enum ColView<'a> {
-    I64 {
-        values: &'a [i64],
-        nulls: &'a [u8],
-    },
-    Dict {
-        ids: &'a [u32],
-        nulls: &'a [u8],
-        entries: &'a Arc<Vec<i64>>,
-    },
-    DictBytes {
-        ids: &'a [u32],
-        nulls: &'a [u8],
-        offsets: &'a Arc<Vec<u32>>,
-        bytes: &'a Arc<Vec<u8>>,
-    },
-    Utf8 {
-        offsets: &'a [u32],
-        lengths: Option<&'a [u32]>,
-        bytes: &'a [u8],
-        nulls: &'a [u8],
-    },
-    F64 {
-        values: &'a [f64],
-        nulls: &'a [u8],
-    },
-    DictF64 {
-        ids: &'a [u32],
-        nulls: &'a [u8],
-        entries: &'a Arc<Vec<f64>>,
-    },
-}
-
-pub type Cols<'a> = Vec<Option<ColView<'a>>>;
+use crate::text::{retain_slices, test_bytes, TextPred};
 
 /// Immutable compiled predicate on one column.
 #[derive(Clone, Debug)]
@@ -59,13 +22,12 @@ pub enum CompiledPredicate {
     Text(TextPred),
 }
 
-/// Caller-owned dictionary acceptance, known by its dictionary's buffer addresses. An address
-/// names a dictionary only while it is alive: the executor keeps a dictionary alive for as
-/// long as its scratch may be reused, or another one allocated at the same address would take
-/// its cached table.
+/// Caller-owned dictionary acceptance: whether each entry of the dictionary it holds passes.
+/// Holding the dictionary names it (by its buffers) and keeps those buffers alive, so another
+/// dictionary allocated at the same address cannot take its table.
 #[derive(Clone, Debug, Default)]
 pub struct DictScratch {
-    identity: [usize; 2],
+    dictionary: Option<DictEntries>,
     acceptance: Vec<u8>,
 }
 
@@ -74,44 +36,62 @@ impl Filter {
         self.column
     }
 
+    /// Clear the rows of `mask` whose value in `col`, this filter's column, fails.
     pub fn retain(
         &self,
         scratch: &mut DictScratch,
-        cols: &Cols<'_>,
+        col: &WcolColumn<'_>,
         mask: &mut [u32],
     ) -> Result<(), String> {
         match &self.pred {
             CompiledPredicate::Int { pred, negated } => {
-                retain_int(self.column, pred, *negated, scratch, cols, mask)
+                retain_int(pred, *negated, scratch, col, mask)
             }
             CompiledPredicate::Float { pred, negated } => {
-                retain_float(self.column, pred, *negated, scratch, cols, mask)
+                retain_float(pred, *negated, scratch, col, mask)
             }
-            CompiledPredicate::Text(pred) => retain_text(self.column, pred, scratch, cols, mask),
+            CompiledPredicate::Text(pred) => retain_text(pred, scratch, col, mask),
         }
     }
 }
 
 impl DictScratch {
+    /// Whether `dictionary` is the one held, by its buffers.
+    fn holds(&self, dictionary: &DictEntries) -> bool {
+        use std::sync::Arc;
+        match (&self.dictionary, dictionary) {
+            (Some(DictEntries::Int(a)), DictEntries::Int(b)) => Arc::ptr_eq(a, b),
+            (Some(DictEntries::Float(a)), DictEntries::Float(b)) => Arc::ptr_eq(a, b),
+            (
+                Some(DictEntries::Bytes { offsets, bytes }),
+                DictEntries::Bytes {
+                    offsets: o,
+                    bytes: b,
+                },
+            ) => Arc::ptr_eq(offsets, o) && Arc::ptr_eq(bytes, b),
+            _ => false,
+        }
+    }
+
     fn fill<T: Copy>(
         &mut self,
-        identity: [usize; 2],
+        dictionary: &DictEntries,
         entries: &[T],
         predicate: impl Fn(T) -> bool,
     ) -> &[u8] {
-        if self.identity != identity || self.acceptance.len() != entries.len() {
+        if !self.holds(dictionary) {
             self.acceptance.resize(entries.len(), 0);
             evaluate_dictionary(entries, &mut self.acceptance, predicate);
-            self.identity = identity;
+            self.dictionary = Some(dictionary.clone());
         }
         &self.acceptance
     }
 
-    fn lazy(&mut self, identity: [usize; 2], len: usize) -> &mut [u8] {
-        if self.identity != identity || self.acceptance.len() != len {
+    fn lazy(&mut self, dictionary: &DictEntries, len: usize) -> &mut [u8] {
+        if !self.holds(dictionary) {
             self.acceptance.clear();
             self.acceptance.resize(len, 0xFF);
-            self.identity = identity;
+            self.dictionary = Some(dictionary.clone());
         }
         &mut self.acceptance
     }
@@ -133,11 +113,12 @@ pub fn scratch_for(filters: &[Filter]) -> Vec<DictScratch> {
     vec![DictScratch::default(); filters.len()]
 }
 
-/// AND the predicates onto `mask`. Each one tests only rows that are still selected.
+/// AND the predicates onto `mask`, each on its column of `batch` (by catalog id). Each one
+/// tests only rows that are still selected.
 pub fn evaluate_conjunction(
     filters: &[Filter],
     scratch: &mut [DictScratch],
-    cols: &Cols<'_>,
+    batch: &WcolBatch<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
     if scratch.len() < filters.len() {
@@ -147,7 +128,12 @@ pub fn evaluate_conjunction(
         if mask::is_zero(mask) {
             break;
         }
-        filter.retain(scratch, cols, mask)?;
+        let col = batch
+            .columns
+            .iter()
+            .find(|col| col.column() == filter.column)
+            .ok_or("filter column was not decoded")?;
+        filter.retain(scratch, col, mask)?;
     }
     Ok(())
 }
@@ -156,35 +142,29 @@ fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
     valid && if negated { !pass } else { pass }
 }
 
-fn dict_id<T>(entries: &[T]) -> usize {
-    entries.as_ptr() as usize
-}
-
 fn retain_int(
-    column: u32,
     pred: &IntPred,
     negated: bool,
     scratch: &mut DictScratch,
-    cols: &Cols<'_>,
+    col: &WcolColumn<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
-    let col = cols
-        .get(column as usize)
-        .copied()
-        .flatten()
-        .ok_or("filter column was not decoded")?;
-    match col {
-        ColView::I64 { values, nulls } => {
+    match *col {
+        WcolColumn::I64 { values, nulls, .. } => {
             mask::retain(mask, |row| {
                 keep_row(pred.test(values[row]), negated, nulls[row] != 0)
             });
         }
-        ColView::Dict {
+        WcolColumn::DictId {
             ids,
             nulls,
-            entries,
+            dictionary,
+            ..
         } => {
-            let table = scratch.fill([dict_id(entries), 0], entries, |v| pred.test(v));
+            let DictEntries::Int(entries) = &dictionary.entries else {
+                return Err("integer filter on a non-integer column".to_string());
+            };
+            let table = scratch.fill(&dictionary.entries, entries, |v| pred.test(v));
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -192,41 +172,35 @@ fn retain_int(
                 keep_row(table[ids[row] as usize] != 0, negated, true)
             });
         }
-        ColView::F64 { .. } | ColView::DictF64 { .. } => {
-            return Err("integer filter on float column".to_string());
-        }
-        ColView::DictBytes { .. } | ColView::Utf8 { .. } => {
-            return Err("integer filter on string column".to_string());
-        }
+        WcolColumn::F64 { .. } => return Err("integer filter on float column".to_string()),
+        WcolColumn::Utf8 { .. } => return Err("integer filter on string column".to_string()),
     }
     Ok(())
 }
 
 fn retain_float(
-    column: u32,
     pred: &FloatPred,
     negated: bool,
     scratch: &mut DictScratch,
-    cols: &Cols<'_>,
+    col: &WcolColumn<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
-    let col = cols
-        .get(column as usize)
-        .copied()
-        .flatten()
-        .ok_or("filter column was not decoded")?;
-    match col {
-        ColView::F64 { values, nulls } => {
+    match *col {
+        WcolColumn::F64 { values, nulls, .. } => {
             mask::retain(mask, |row| {
                 keep_row(pred.test(values[row]), negated, nulls[row] != 0)
             });
         }
-        ColView::DictF64 {
+        WcolColumn::DictId {
             ids,
             nulls,
-            entries,
+            dictionary,
+            ..
         } => {
-            let table = scratch.fill([dict_id(entries), 0], entries, |v| pred.test(v));
+            let DictEntries::Float(entries) = &dictionary.entries else {
+                return Err("float filter on a non-float column".to_string());
+            };
+            let table = scratch.fill(&dictionary.entries, entries, |v| pred.test(v));
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -234,10 +208,7 @@ fn retain_float(
                 keep_row(table[ids[row] as usize] != 0, negated, true)
             });
         }
-        ColView::I64 { .. }
-        | ColView::Dict { .. }
-        | ColView::DictBytes { .. }
-        | ColView::Utf8 { .. } => {
+        WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => {
             return Err("float filter on a non-float column".to_string());
         }
     }
@@ -245,57 +216,47 @@ fn retain_float(
 }
 
 fn retain_text(
-    column: u32,
     pred: &TextPred,
     scratch: &mut DictScratch,
-    cols: &Cols<'_>,
+    col: &WcolColumn<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
-    let col = cols
-        .get(column as usize)
-        .copied()
-        .flatten()
-        .ok_or("filter column was not decoded")?;
-    match col {
-        ColView::Utf8 {
+    match *col {
+        WcolColumn::Utf8 {
             offsets,
             lengths,
             bytes,
             nulls,
+            ..
         } => {
             retain_slices(pred, mask, |row| {
                 (nulls[row] != 0).then(|| utf8_span(offsets, lengths, bytes, row))
             });
         }
-        ColView::DictBytes {
+        WcolColumn::DictId {
             ids,
             nulls,
-            offsets,
-            bytes,
+            dictionary,
+            ..
         } => {
-            let identity = [dict_id(offsets), dict_id(bytes)];
-            let entry_count = offsets.len().saturating_sub(1);
-            let table = scratch.lazy(identity, entry_count);
+            let DictEntries::Bytes { offsets, bytes } = &dictionary.entries else {
+                return Err("string filter on numeric column".to_string());
+            };
+            let table = scratch.lazy(&dictionary.entries, dictionary.entry_count());
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
                 }
                 let id = ids[row] as usize;
                 if table[id] == 0xFF {
-                    table[id] = u8::from(test_bytes(pred, dict_entry_slice(offsets, bytes, id)));
+                    table[id] = u8::from(test_bytes(pred, utf8_span(offsets, None, bytes, id)));
                 }
                 table[id] != 0
             });
         }
-        ColView::I64 { .. }
-        | ColView::Dict { .. }
-        | ColView::F64 { .. }
-        | ColView::DictF64 { .. } => {
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
             return Err("string filter on numeric column".to_string());
         }
     }
     Ok(())
 }
-
-/// Historical name for [`Filter`].
-pub type ColumnFilter = Filter;

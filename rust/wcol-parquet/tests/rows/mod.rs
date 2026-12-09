@@ -72,7 +72,7 @@ pub fn append(rows: &mut Rows, column: Column) {
             },
         ) => {
             for row in 0..present.len() {
-                let slice = wcol_predicate::text::utf8_span(offsets, lengths, bytes, row);
+                let slice = wcol_data::utf8_span(offsets, lengths, bytes, row);
                 b.extend_from_slice(slice);
                 o.push(b.len() as u32);
             }

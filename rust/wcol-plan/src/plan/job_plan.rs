@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{
     RootOutputKind,
 };
 use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
-use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
+use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
@@ -51,8 +51,8 @@ pub enum JobPlan {
     },
     /// Rows back to the caller, read in two graphs (see [`crate::plan::late_rows`]). `exec`
     /// picks the rows: its root prints their ids under the one column in `columns`. The host
-    /// then plans the read-back with [`plan_late_read_wire`].
-    LateRows {
+    /// then plans the read-back with [`plan_late_read_wire`], whose root prints the rows.
+    LateJson {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         row_cap: u32,
@@ -61,6 +61,16 @@ pub enum JobPlan {
     /// Parquet objects under `prefix`. With no edges every task writes one object; otherwise
     /// the root writes the only object.
     Parquet {
+        exec: ExecutionPlan,
+        columns: Vec<ResultColumn>,
+        bucket: String,
+        prefix: String,
+        group_bytes: u64,
+    },
+    /// A Parquet object under `prefix`, its rows read in two graphs as [`JobPlan::LateJson`]'s
+    /// are. `exec` picks the rows, and carries the output plan; the read-back's root writes
+    /// the only object.
+    LateParquet {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         bucket: String,
@@ -183,7 +193,7 @@ pub fn plan_job(
             {
                 let mut exec = execution_plan_for(&dispatch, &plan, &config, None)?;
                 tighten_root_row_cap(&mut exec, *row_cap)?;
-                return Ok(JobPlan::LateRows {
+                return Ok(JobPlan::LateJson {
                     exec,
                     columns,
                     row_cap: *row_cap,
@@ -215,11 +225,26 @@ pub fn plan_job(
         } => {
             let ids = object_ids(&source.table, footers)?;
             let footer = &footers[0];
-            // No SQL is the identity transform: every column, every row.
-            let sql = sql
-                .clone()
-                .unwrap_or_else(|| format!("SELECT * FROM {}", source.table));
+            let sql = export_sql(sql, &source.table);
             check_from(&sql, &source.table)?;
+            // A top-k a JSON answer reads late is exported from the same two graphs. A
+            // partitioned export of a top-k is refused below, as one pass refuses it.
+            if partition_by.is_empty() {
+                let objects = table_objects(&ids, footers);
+                if let Some((dispatch, plan, columns)) =
+                    plan_late_pick(&sql, &objects, batch_rows, &config)?
+                {
+                    let exec = execution_plan_for(&dispatch, &plan, &config, None)?;
+                    let output = late_output_plan(bucket, prefix, job_body);
+                    return Ok(JobPlan::LateParquet {
+                        exec: attach_output_plan(exec, output, OutputFinalizer::None)?,
+                        columns,
+                        bucket: bucket.clone(),
+                        prefix: prefix.clone(),
+                        group_bytes: plan.metrics.estimated_group_bytes,
+                    });
+                }
+            }
             let rows = footers
                 .iter()
                 .map(|footer| u64::try_from(footer.plan.rows.max(0)).unwrap_or(0))
@@ -284,6 +309,19 @@ pub fn plan_job(
             })
         }
     }
+}
+
+/// An export's SQL. No SQL is the identity transform: every column, every row.
+fn export_sql(sql: &Option<String>, table: &str) -> String {
+    sql.clone()
+        .unwrap_or_else(|| format!("SELECT * FROM {table}"))
+}
+
+/// Where a late export's one object goes: under `prefix`, laid out as the job asks, else as
+/// a single file, as an ordered export's is.
+fn late_output_plan(bucket: &str, prefix: &str, job_body: &str) -> OutputPlan {
+    let layout = parse_layout_from_job(job_body).unwrap_or(OutputLayout::SingleFile);
+    OutputPlan::parquet(bucket.to_string(), prefix.to_string(), layout)
 }
 
 /// `program`, a scan of a model's rows, keeping them for its k-means instead of sending them.
@@ -487,9 +525,10 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// - `0` json: `u32` row cap, bytes graph;
 /// - `1` parquet: str bucket, str prefix, bytes graph;
 /// - `3` model: str name, options, bytes graph;
-/// - `4` late rows: `u32` row cap, bytes graph (the pick).
+/// - `4` late json: `u32` row cap, bytes graph (the pick);
+/// - `5` late parquet: as `1`, its graph the pick.
 ///
-/// Kinds `0`, `1` and `4` end with `u64` estimated group-state bytes (see
+/// Kinds `0`, `1`, `4` and `5` end with `u64` estimated group-state bytes (see
 /// [`PlannerMetrics::estimated_group_bytes`]), which the host uses to pick where reducers run.
 pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
     let mut out = Vec::new();
@@ -505,7 +544,7 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
             out.extend_from_slice(&group_bytes.to_le_bytes());
         }
-        JobPlan::LateRows {
+        JobPlan::LateJson {
             exec,
             columns,
             row_cap,
@@ -522,8 +561,19 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             bucket,
             prefix,
             group_bytes,
+        }
+        | JobPlan::LateParquet {
+            exec,
+            columns,
+            bucket,
+            prefix,
+            group_bytes,
         } => {
-            out.push(1);
+            out.push(if matches!(plan, JobPlan::Parquet { .. }) {
+                1
+            } else {
+                5
+            });
             push_bytes(&mut out, bucket.as_bytes());
             push_bytes(&mut out, prefix.as_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
@@ -626,11 +676,29 @@ pub fn plan_job_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     )?))
 }
 
-/// The read-back graph of a [`JobPlan::LateRows`] job, planned as [`plan_job`] planned its
-/// pick graph: `picked` is the pick graph's root row frames.
-pub fn plan_job_late_read(request: &PlanRequest<'_>, picked: &[u8]) -> Result<LateRead, String> {
-    let (JobRequest::Json { source, sql, .. }, _) = job_sources(request.body)? else {
-        return Err("only a json job reads rows late".into());
+/// The read-back graph of a [`JobPlan::LateJson`] or [`JobPlan::LateParquet`] job, planned
+/// as [`plan_job`] planned its pick graph: `picked` is the pick graph's root row frames. Its
+/// root prints the rows, or writes the export's object.
+pub fn plan_job_late_read(
+    request: &PlanRequest<'_>,
+    picked: &[u8],
+) -> Result<(ExecutionPlan, Vec<ResultColumn>), String> {
+    let (job, _) = job_sources(request.body)?;
+    let (source, sql, output) = match &job {
+        JobRequest::Json { source, sql, .. } => (source, sql.clone(), LateOutput::Rows),
+        JobRequest::Parquet {
+            source,
+            sql,
+            target_row_group_rows,
+            ..
+        } => (
+            source,
+            export_sql(sql, &source.table),
+            LateOutput::Parquet {
+                target_row_group_rows: *target_row_group_rows,
+            },
+        ),
+        JobRequest::CreateModel { .. } => return Err("a model reads no rows late".into()),
     };
     let ids = object_ids(&source.table, &request.footers)?;
     let config = job_config(
@@ -639,33 +707,27 @@ pub fn plan_job_late_read(request: &PlanRequest<'_>, picked: &[u8]) -> Result<La
         request.hash_reducers,
         request.body,
     )?;
-    plan_late_read(
-        &sql,
-        &table_objects(&ids, &request.footers),
-        picked,
-        request.batch_rows,
-        &config,
-    )
+    let objects = table_objects(&ids, &request.footers);
+    let (exec, columns) =
+        plan_late_read(&sql, &objects, picked, request.batch_rows, &config, output)?;
+    let exec = match &job {
+        JobRequest::Parquet { bucket, prefix, .. } => {
+            let output = late_output_plan(bucket, prefix, request.body);
+            attach_output_plan(exec, output, OutputFinalizer::None)?
+        }
+        _ => exec,
+    };
+    Ok((exec, columns))
 }
 
-/// The read-back graph of a [`JobPlan::LateRows`] job. Input: bytes of the pick graph's root
-/// row frames, then the job's [`parse_plan_request`] input. Output: `u8` `0` and the result
-/// columns when nothing was picked, or `1` and the graph with its result columns.
+/// The read-back graph of a late job, with its result columns (as [`encode_graph_with_columns`]
+/// writes them). Input: bytes of the pick graph's root row frames, then the job's
+/// [`parse_plan_request`] input.
 pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut cur = input;
     let picked = take_bytes(&mut cur)?;
-    let mut out = Vec::new();
-    match plan_job_late_read(&parse_plan_request(cur)?, picked)? {
-        LateRead::Nothing(columns) => {
-            out.push(0);
-            out.extend_from_slice(&encode_result_columns(&columns));
-        }
-        LateRead::Graph(exec, columns) => {
-            out.push(1);
-            out.extend_from_slice(&encode_graph_with_columns(&exec, &columns));
-        }
-    }
-    Ok(out)
+    let (exec, columns) = plan_job_late_read(&parse_plan_request(cur)?, picked)?;
+    Ok(encode_graph_with_columns(&exec, &columns))
 }
 
 fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {

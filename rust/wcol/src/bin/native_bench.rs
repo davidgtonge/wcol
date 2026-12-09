@@ -22,8 +22,7 @@ use wcol::formats::parquet::{alloc_track, plan_footer};
 use wcol::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
-use wcol::plan::late_rows::LateRead;
-use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
+use wcol::plan::result::rows_json;
 use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order};
 use wcol::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
 
@@ -248,33 +247,19 @@ fn run(file: &[u8], request: &PlanRequest<'_>, job: &JobPlan) -> Result<Ran, Str
                 graphs: vec![graph],
             })
         }
-        JobPlan::LateRows {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } => {
+        JobPlan::LateJson { exec, row_cap, .. } => {
             let pick = run_graph(file, exec)?;
-            let picked = sink(&pick)?;
-            let row_id = columns.first().ok_or("a late read picks no column")?.column;
-            let order = i64_column_values(picked, row_id)?;
-            let (json, read) = match plan_job_late_read(request, picked)? {
-                LateRead::Nothing(columns) => (
-                    rows_by_id_json(&columns, row_id, &order, &[], *row_cap)?,
-                    None,
-                ),
-                LateRead::Graph(exec, columns) => {
-                    let read = run_graph(file, &exec)?;
-                    let json = rows_by_id_json(&columns, row_id, &order, sink(&read)?, *row_cap)?;
-                    (json, Some(read))
-                }
-            };
+            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
+            let read = run_graph(file, &exec)?;
+            let json = rows_json(&columns, sink(&read)?, *row_cap)?;
             Ok(Ran {
                 json,
-                graphs: std::iter::once(pick).chain(read).collect(),
+                graphs: vec![pick, read],
             })
         }
-        JobPlan::Parquet { .. } | JobPlan::CreateModel { .. } => Err("not a JSON job".into()),
+        JobPlan::Parquet { .. } | JobPlan::LateParquet { .. } | JobPlan::CreateModel { .. } => {
+            Err("not a JSON job".into())
+        }
     }
 }
 

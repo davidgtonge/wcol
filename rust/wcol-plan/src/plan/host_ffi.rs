@@ -147,52 +147,6 @@ pub unsafe extern "C" fn wcol_result_json(
     }
 }
 
-/// Result JSON of a late row job: `pick_columns` and `pick` are the pick graph's result
-/// columns and root row frames (the ids in result order), `columns` and `rows` the read-back
-/// graph's. Output and errors as [`wcol_result_json`].
-#[no_mangle]
-pub unsafe extern "C" fn wcol_rows_by_id_json(
-    pick_columns_ptr: *const u8,
-    pick_columns_len: u32,
-    pick_ptr: *const u8,
-    pick_len: u32,
-    columns_ptr: *const u8,
-    columns_len: u32,
-    rows_ptr: *const u8,
-    rows_len: u32,
-    row_cap: u32,
-) -> u32 {
-    let bytes = |ptr: *const u8, len: u32| -> &[u8] {
-        if ptr.is_null() || len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(ptr, len as usize)
-        }
-    };
-    let decode = |ptr, len| {
-        crate::plan::result::decode_result_columns(bytes(ptr, len))
-            .map_err(|err| format!("result columns: {err:?}"))
-    };
-    let json = decode(pick_columns_ptr, pick_columns_len).and_then(|pick_columns| {
-        let [row_id] = pick_columns.as_slice() else {
-            return Err("a pick prints one row-id column".to_string());
-        };
-        let order =
-            crate::plan::result::i64_column_values(bytes(pick_ptr, pick_len), row_id.column)?;
-        crate::plan::result::rows_by_id_json(
-            &decode(columns_ptr, columns_len)?,
-            row_id.column,
-            &order,
-            bytes(rows_ptr, rows_len),
-            row_cap,
-        )
-    });
-    match json {
-        Ok(json) => set_result_output(json),
-        Err(err) => ffi_fail_msg(format!("result json: {err}")),
-    }
-}
-
 fn set_result_output(json: String) -> u32 {
     match u32::try_from(json.len()) {
         Ok(n) => {
@@ -220,7 +174,7 @@ unsafe impl Send for FfiSymbol {}
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 9;
+pub const EXPORTED_FFI_LEN: usize = 8;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol(wcol_plan_query as *const ()),
@@ -231,7 +185,6 @@ pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol(wcol_plan_job as *const ()),
     FfiSymbol(wcol_concat_program as *const ()),
     FfiSymbol(wcol_plan_late_read as *const ()),
-    FfiSymbol(wcol_rows_by_id_json as *const ()),
 ];
 
 fn ffi_fail(msg: &'static str) -> u32 {

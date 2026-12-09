@@ -13,7 +13,7 @@ import { type GraphJobContext, type GraphJobRecord, type LiveAttempt } from "./r
 import { liveGraph } from "./live.ts";
 import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { readLateRows, runGatherPrepared, runParquetGatherPrepared } from "./gather.ts";
+import { planReadBack, runGatherPrepared, runParquetGatherPrepared } from "./gather.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createHashRemote } from "./hash-remote.ts";
 import { recordStall } from "./renewal.ts";
@@ -131,26 +131,32 @@ async function runAttempt(
   if (!prepared.graph.edges.some((edge) => edge.partition !== undefined)) {
     // Non-hash plans only: each task output is held in memory until the root runs.
     // Hash-partitioned jobs must use runHashJob (streaming scan → reducer → finalizer).
+    const gather = (graph: GraphPlan, failing: number | undefined) =>
+      runGatherPrepared(ctx, job, prepared, graph, wasm, attempt, failing, report.timeline, limits.maxActiveScans, report.facts);
+    /** A late job's read-back graph, planned once its pick graph has printed the rows. */
+    const readBack = async (pick: GraphPlan) => {
+      const graph = await planReadBack(ctx, prepared, wasm, await gather(pick, failTaskId));
+      // The read-back's scans balance their units too. The pick graph has finished, so its
+      // queues give way to these under the same attempt.
+      registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
+      return graph;
+    };
     if (prepared.plan.kind === "parquet") {
-      const outputs = await runParquetGatherPrepared(ctx, job, prepared, wasm, attempt, failTaskId, limits.maxActiveScans, report.facts);
+      const [graph, failing] = prepared.plan.late ? [await readBack(prepared.graph), undefined] : [prepared.graph, failTaskId];
+      const outputs = await runParquetGatherPrepared(ctx, job, prepared, graph, wasm, attempt, failing, limits.maxActiveScans, report.facts);
       await rememberGraphSlots(ctx, job.jobId, prepared.graph);
       return { outputs };
     }
-    const gather = (graph: GraphPlan, failing: number | undefined) =>
-      runGatherPrepared(ctx, job, prepared, graph, wasm, attempt, failing, report.timeline, limits.maxActiveScans, report.facts);
-    const bytes = await gather(prepared.graph, failTaskId);
-    await rememberGraphSlots(ctx, job.jobId, prepared.graph);
     if (prepared.plan.kind !== "json") throw new Error("non-hash parquet output is not published by this host");
     if (prepared.plan.late) {
-      const text = await readLateRows(ctx, prepared, wasm, bytes, (graph) => {
-        // The read-back's scans balance their units too. The pick graph has finished, so its
-        // queues give way to these under the same attempt.
-        registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
-        return gather(graph, undefined);
-      });
+      const graph = await readBack(prepared.graph);
+      await rememberGraphSlots(ctx, job.jobId, prepared.graph);
+      const text = resultJson(wasm, graph, await gather(graph, undefined), prepared.plan.rowCap);
       assertJsonSize(text, prepared.descriptor.byteCap);
       return { jsonText: text, outputs: [] };
     }
+    const bytes = await gather(prepared.graph, failTaskId);
+    await rememberGraphSlots(ctx, job.jobId, prepared.graph);
     if (bytes.byteLength > prepared.descriptor.byteCap) {
       throw new Error(`json result exceeds ${prepared.descriptor.byteCap} bytes`);
     }

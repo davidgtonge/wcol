@@ -47,6 +47,10 @@ fn program() -> FinaliseProgram {
                 fetch: Some(10),
             },
             CoordinatorStep::Project(vec![0, 2]),
+            CoordinatorStep::RowsById {
+                row_id: 3,
+                ids: vec![-1, 7, 1 << 40],
+            },
             CoordinatorStep::Parquet {
                 target_row_group_rows: 4096,
                 columns: vec![ExportColumn {

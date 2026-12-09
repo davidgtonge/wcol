@@ -16,8 +16,8 @@ pub(crate) use task::{keep_partials, FinaliseV2, Input, Rows, Streamed};
 pub use values::{final_values, ValuesError};
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
-use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::ir::CatalogColumn;
+use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::program::{
     decode_coordinator_steps, decode_schema_inputs, encode_coordinator_steps, encode_schema_inputs,
     plan_header, AggExpr, CoordinatorStep, OP_FINALISE_V2,
@@ -25,7 +25,8 @@ use wcol_engine::for_v2::program::{
 
 #[derive(Clone, Debug)]
 pub struct FinaliseProgram {
-    /// Streams of frames it reads, at least 1.
+    /// Streams of frames it reads: at least 1, but rows may come from none (a late read that
+    /// picked none), whose tail ends as it opens.
     pub producer_count: u32,
     pub input: FinaliseInput,
     pub catalog: Vec<CatalogColumn>,
@@ -79,9 +80,6 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         return Err(WcolError::from("not a v2 finaliser program"));
     }
     let producer_count = cur.u32()?;
-    if producer_count == 0 {
-        return Err(WcolError::from("v2 finaliser has no producers"));
-    }
     let input = match cur.u8()? {
         MERGE => FinaliseInput::Merge {
             spill_target: cur.u64()?,
@@ -96,6 +94,9 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         ROWS => FinaliseInput::Rows,
         tag => return Err(WcolError::msg(format!("v2 finaliser input {tag}"))),
     };
+    if producer_count == 0 && input != FinaliseInput::Rows {
+        return Err(WcolError::from("v2 finaliser has no producers"));
+    }
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
     let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
     if input == FinaliseInput::Rows && grouped {

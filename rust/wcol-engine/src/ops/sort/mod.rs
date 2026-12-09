@@ -124,7 +124,88 @@ pub fn sort_rows(
     if keys.is_empty() {
         return Err("sort needs a key".to_string());
     }
-    let mut columns: Vec<PlainCol> = column_kinds(batches)?
+    let (columns, selected, scope) = plain_rows(batches)?;
+    let key_at: Vec<(usize, RowSortKey)> = keys
+        .iter()
+        .map(|key| {
+            columns
+                .iter()
+                .position(|col| col.id == key.column)
+                .map(|slot| (slot, *key))
+                .ok_or_else(|| format!("sort column {} was not decoded", key.column))
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = selected.len();
+    let mut order: Vec<usize> = (0..rows).collect();
+    order.sort_by(|&a, &b| cmp_rows(&columns, &key_at, a, b));
+    emit_ordered(&columns, &order, &selected, scope)
+}
+
+/// The rows `ids` names, in that order, put back together: a late read's rows. Each batch
+/// holds the row-id column `row_id` and one column group's columns, and a group's rows may
+/// span several batches. Each id must be selected in every group exactly once; other rows
+/// are dropped. Dictionary ids resolve to their values, as a sort's do.
+pub fn rows_by_id(
+    batches: &[OwnedWcolBatch],
+    row_id: u32,
+    ids: &[i64],
+) -> Result<OwnedWcolBatch, String> {
+    let mut groups: Vec<(Vec<u32>, Vec<&OwnedWcolBatch>)> = Vec::new();
+    for batch in batches {
+        let mut view_buf = Vec::new();
+        let key: Vec<u32> = batch
+            .view_with(&mut view_buf)
+            .columns
+            .iter()
+            .map(column_id)
+            .collect();
+        match groups.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, group)) => group.push(batch),
+            None => groups.push((key, vec![batch])),
+        }
+    }
+    if groups.is_empty() && !ids.is_empty() {
+        return Err(format!("none of {} rows were read back", ids.len()));
+    }
+    let mut out = OwnedWcolBatch::empty();
+    for (index, (_, group)) in groups.iter().enumerate() {
+        let (columns, selected, _) = plain_rows(group.iter().copied())?;
+        let Some(ColData::I64(read)) = columns
+            .iter()
+            .find(|col| col.id == row_id)
+            .map(|col| &col.data)
+        else {
+            return Err(format!("read-back rows have no row id column {row_id}"));
+        };
+        let mut at = std::collections::HashMap::with_capacity(read.len());
+        for (row, &id) in read.iter().enumerate().filter(|&(row, _)| selected[row]) {
+            if at.insert(id, row).is_some() {
+                return Err(format!("row {id} was read back twice"));
+            }
+        }
+        let order = ids
+            .iter()
+            .map(|id| {
+                at.get(id)
+                    .copied()
+                    .ok_or(format!("row {id} was not read back"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Every group holds the row id: it goes once, with the first.
+        let kept = columns.iter().filter(|col| index == 0 || col.id != row_id);
+        push_ordered(&mut out, kept, &order)?;
+    }
+    out.set_row_count(ids.len())
+        .map_err(|err| err.to_string())?;
+    Ok(out)
+}
+
+/// Every row of `batches`, which share their columns, as plain columns with dictionary ids
+/// resolved; whether each row is selected; and the last batch's dictionary scope.
+fn plain_rows<'a>(
+    batches: impl IntoIterator<Item = &'a OwnedWcolBatch> + Clone,
+) -> Result<(Vec<PlainCol>, Vec<bool>, u32), String> {
+    let mut columns: Vec<PlainCol> = column_kinds(batches.clone())?
         .into_iter()
         .map(|(id, kind)| plain_col(id, kind))
         .collect();
@@ -148,20 +229,7 @@ pub fn sort_rows(
             }
         }
     }
-    let key_at: Vec<(usize, RowSortKey)> = keys
-        .iter()
-        .map(|key| {
-            columns
-                .iter()
-                .position(|col| col.id == key.column)
-                .map(|slot| (slot, *key))
-                .ok_or_else(|| format!("sort column {} was not decoded", key.column))
-        })
-        .collect::<Result<_, _>>()?;
-    let rows = selected.len();
-    let mut order: Vec<usize> = (0..rows).collect();
-    order.sort_by(|&a, &b| cmp_rows(&columns, &key_at, a, b));
-    emit_ordered(&columns, &order, &selected, scope)
+    Ok((columns, selected, scope))
 }
 
 pub fn batch_payload_bytes(batch: &OwnedWcolBatch) -> usize {
@@ -246,7 +314,9 @@ struct ColumnEvidence {
 /// in another's could not be sorted at all.
 ///
 /// [`push_wide_integer_column`]: crate::ops::finalize::push_wide_integer_column
-fn column_kinds(batches: &[OwnedWcolBatch]) -> Result<Vec<(u32, Resolved)>, String> {
+fn column_kinds<'a>(
+    batches: impl IntoIterator<Item = &'a OwnedWcolBatch>,
+) -> Result<Vec<(u32, Resolved)>, String> {
     let mut evidence: Vec<ColumnEvidence> = Vec::new();
     for batch in batches {
         let mut view_buf = Vec::new();
@@ -562,6 +632,19 @@ fn emit_ordered(
             mask.set_selected(at, true);
         }
     }
+    push_ordered(&mut out, columns, order)?;
+    out.set_row_count(rows).map_err(|err| err.to_string())?;
+    out.set_selection_mask(mask);
+    Ok(out)
+}
+
+/// `columns`' rows in `order`, each a column of `out`.
+fn push_ordered<'a>(
+    out: &mut OwnedWcolBatch,
+    columns: impl IntoIterator<Item = &'a PlainCol>,
+    order: &[usize],
+) -> Result<(), String> {
+    let rows = order.len();
     for col in columns {
         let nulls: Vec<u8> = order.iter().map(|&row| col.nulls[row]).collect();
         match &col.data {
@@ -575,7 +658,7 @@ fn emit_ordered(
             }
             ColData::Wide(values) => {
                 let values: Vec<i128> = order.iter().map(|&row| values[row]).collect();
-                push_wide_integer_column(&mut out, col.id, &values, nulls)?;
+                push_wide_integer_column(out, col.id, &values, nulls)?;
             }
             ColData::Bytes { offsets, bytes } => {
                 let mut out_offsets = Vec::with_capacity(rows + 1);
@@ -594,9 +677,7 @@ fn emit_ordered(
             }
         }
     }
-    out.set_row_count(rows).map_err(|err| err.to_string())?;
-    out.set_selection_mask(mask);
-    Ok(out)
+    Ok(())
 }
 
 fn column_id(col: &WcolColumn<'_>) -> u32 {

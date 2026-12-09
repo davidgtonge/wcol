@@ -66,7 +66,7 @@ pub mod rows {
         PartitionedParquetEncode,
     };
     pub use crate::ops::iterative::resident::ResidentExec;
-    pub use crate::ops::sort::sort_rows;
+    pub use crate::ops::sort::{rows_by_id, sort_rows};
     pub use crate::ops::{
         split_owned_batch, BatchPartitionPlan, ProjectOp, RangePartitionPlan, TopKOp,
     };

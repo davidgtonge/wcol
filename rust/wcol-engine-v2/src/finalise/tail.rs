@@ -5,13 +5,14 @@
 //! engine's.
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
-//! sort holds them all until the end, as the engine's operators do. A merge pushes every group
+//! sort holds them all until the end, as the engine's operators do. So does a late read's
+//! join, which puts its column groups' rows back together by row id. A merge pushes every group
 //! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
 //! tail may only project, as the engine's shard export.
 
 use wcol_engine::for_v2::ir::SortKey;
 use wcol_engine::for_v2::program::{to_ir, CoordinatorStep};
-use wcol_engine::for_v2::rows::{export_sink_columns, sort_rows, ProjectOp};
+use wcol_engine::for_v2::rows::{export_sink_columns, rows_by_id, sort_rows, ProjectOp};
 use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 use super::task::FinaliseError;
@@ -29,6 +30,12 @@ enum Step {
         keys: Vec<SortKey>,
         held: Vec<OwnedWcolBatch>,
     },
+    /// The rows pushed so far, held until the end, then the rows `ids` names in that order.
+    RowsById {
+        row_id: u32,
+        ids: Vec<i64>,
+        held: Vec<OwnedWcolBatch>,
+    },
     /// The rows still to skip, and at most how many more to send.
     Limit {
         skip: u64,
@@ -37,8 +44,8 @@ enum Step {
 }
 
 impl Tail {
-    /// The tail of `steps`. A `streamed` tail refuses a sort, which would hold its whole input,
-    /// and a limit, which a shard export never takes.
+    /// The tail of `steps`. A `streamed` tail refuses a sort or a join, which would hold its
+    /// whole input, and a limit, which a shard export never takes.
     pub(crate) fn open(steps: &[CoordinatorStep], streamed: bool) -> Result<Self, FinaliseError> {
         let failed = FinaliseError::Tail;
         let mut tail = Self {
@@ -50,7 +57,11 @@ impl Tail {
                 CoordinatorStep::Project(columns) => tail.steps.push(Step::Project(
                     ProjectOp::from_columns(columns.clone()).map_err(failed)?,
                 )),
-                CoordinatorStep::Sort(_) | CoordinatorStep::Limit { .. } if streamed => {
+                CoordinatorStep::Sort(_)
+                | CoordinatorStep::Limit { .. }
+                | CoordinatorStep::RowsById { .. }
+                    if streamed =>
+                {
                     return Err(FinaliseError::StreamSortsOrLimits);
                 }
                 CoordinatorStep::Sort(keys) => tail.steps.push(Step::Sort {
@@ -59,6 +70,11 @@ impl Tail {
                         .map(to_ir::sort_key)
                         .collect::<Result<_, _>>()
                         .map_err(failed)?,
+                    held: Vec::new(),
+                }),
+                CoordinatorStep::RowsById { row_id, ids } => tail.steps.push(Step::RowsById {
+                    row_id: *row_id,
+                    ids: ids.clone(),
                     held: Vec::new(),
                 }),
                 CoordinatorStep::Limit { skip, fetch } => tail.steps.push(Step::Limit {
@@ -101,18 +117,21 @@ impl Tail {
         self.sink.push(batch).map_err(FinaliseError::Tail)
     }
 
-    /// The rows have all been pushed: each sort, in plan order, sends what it holds on through
-    /// the steps after it, then the sink's output ends.
+    /// The rows have all been pushed: each sort and join, in plan order, sends what it holds
+    /// on through the steps after it, then the sink's output ends.
     pub(crate) fn end(&mut self) -> Result<(), FinaliseError> {
         for at in 0..self.steps.len() {
-            if let Step::Sort { keys, held } = &mut self.steps[at] {
-                if held.is_empty() {
-                    continue;
+            let rows = match &mut self.steps[at] {
+                Step::Sort { held, .. } if held.is_empty() => continue,
+                Step::Sort { keys, held } => sort_rows(&std::mem::take(held), keys),
+                // Even with nothing held: every row it names must have been read back.
+                Step::RowsById { row_id, ids, held } => {
+                    rows_by_id(&std::mem::take(held), *row_id, ids)
                 }
-                let sorted = sort_rows(held, keys).map_err(FinaliseError::Tail)?;
-                *held = Vec::new();
-                self.push_from(at + 1, sorted)?;
+                Step::Project(_) | Step::Limit { .. } => continue,
             }
+            .map_err(FinaliseError::Tail)?;
+            self.push_from(at + 1, rows)?;
         }
         self.sink.end().map_err(FinaliseError::Tail)
     }
@@ -128,7 +147,7 @@ impl Step {
                     .project(&batch.view_with(&mut columns), None)
                     .map(Some)
             }
-            Step::Sort { held, .. } => {
+            Step::Sort { held, .. } | Step::RowsById { held, .. } => {
                 held.push(batch);
                 Ok(None)
             }

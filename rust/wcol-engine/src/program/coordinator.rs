@@ -33,6 +33,12 @@ pub enum CoordinatorStep {
         target_row_group_rows: u32,
         columns: Vec<ExportColumn>,
     },
+    /// The rows `ids` names, in that order, put back together from a late read's column
+    /// groups by their `row_id` column (`ops::sort::rows_by_id`).
+    RowsById {
+        row_id: u32,
+        ids: Vec<i64>,
+    },
 }
 
 pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
@@ -78,6 +84,14 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     out.push(u8::from(column.optional));
                     out.extend_from_slice(&column.physical.to_le_bytes());
                     out.extend_from_slice(&column.type_length.to_le_bytes());
+                }
+            }
+            CoordinatorStep::RowsById { row_id, ids } => {
+                out.push(5);
+                push_u32(&mut out, *row_id);
+                push_u32(&mut out, ids.len() as u32);
+                for id in ids {
+                    push_u64(&mut out, *id as u64);
                 }
             }
         }
@@ -131,6 +145,10 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
                 columns,
             }
         }
+        5 => CoordinatorStep::RowsById {
+            row_id: read_u32(bytes)?,
+            ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
+        },
         _ => return Err(LogicalWireError::UnknownTag),
     })
 }

@@ -118,14 +118,15 @@ export type JobSources = {
 export type JobPlan =
   /**
    * `late`: the graph only picks the rows (it prints their ids); `planLateRead` plans the
-   * graph that reads them back, and `rowsByIdJson` prints the result.
+   * graph that reads them back and puts them in the pick's order. A late JSON job prints
+   * that graph's rows; a late Parquet job's read-back root writes the export.
    */
   /**
    * `groupBytes`: the planner's estimate of the aggregate's group state, which picks where
    * reducers run. Fresh planning sets it; a plan read back from storage has no use for it.
    */
   | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; late: boolean; groupBytes?: number }
-  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; groupBytes?: number }
+  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; late: boolean; groupBytes?: number }
   | {
       kind: "model";
       name: string;
@@ -228,11 +229,12 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest): JobPlan 
       const graphWire = readBytes().slice();
       return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, late: out[0] === 4, groupBytes: groupBytes() };
     }
-    case 1: {
+    case 1:
+    case 5: {
       const bucket = text();
       const prefix = text();
       const graphWire = readBytes().slice();
-      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, groupBytes: groupBytes() };
+      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, late: out[0] === 5, groupBytes: groupBytes() };
     }
     case 3: {
       const name = text();
@@ -256,57 +258,15 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest): JobPlan 
 
 /**
  * The read-back graph of a late row job (`plan.late`), from its pick graph's root row frames.
- * `graph` is `null` when nothing was picked; `resultColumns` names the job's result either way.
+ * Its root puts the rows back in the pick's order; with nothing picked it has no scans.
  */
-export function planLateRead(
-  wasm: WcolStreamWasm,
-  request: JobPlanRequest,
-  picked: Uint8Array,
-): { graph: ExecutionPlan | null; resultColumns: Uint8Array } {
+export function planLateRead(wasm: WcolStreamWasm, request: JobPlanRequest, picked: Uint8Array): ExecutionPlan {
   const job = encodeJobPlanRequest(request);
   const input = new Uint8Array(4 + picked.byteLength + job.byteLength);
   new DataView(input.buffer).setUint32(0, picked.byteLength, true);
   input.set(picked, 4);
   input.set(job, 4 + picked.byteLength);
-  const out = callPlanner(wasm, "wcol_plan_late_read", input);
-  if (out[0] === 0) return { graph: null, resultColumns: out.slice(1) };
-  const graph = decodeExecutionPlanWire(out.slice(1));
-  return { graph, resultColumns: graph.resultColumns };
-}
-
-/** Client JSON of a late row job: the read-back's rows in the pick's order. */
-export function rowsByIdJson(
-  module: WcolStreamWasm,
-  pick: { resultColumns: Uint8Array; rows: Uint8Array },
-  read: { resultColumns: Uint8Array; rows: Uint8Array },
-  rowCap: number,
-): string {
-  const wasm = plannerWasm(module, "wcol_rows_by_id_json");
-  const parts = [pick.resultColumns, pick.rows, read.resultColumns, read.rows];
-  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
-  const ptr = wasm.wcs_alloc(Math.max(total, 1));
-  if (!ptr) throw new Error(`wcs_alloc failed for ${total} bytes`);
-  try {
-    const mem = wasmMemoryU8(wasm, ptr, total);
-    const at: number[] = [];
-    let offset = 0;
-    for (const part of parts) {
-      mem.set(part, offset);
-      at.push(wasmMemoryOffset(ptr) + offset);
-      offset += part.byteLength;
-    }
-    const n = wasm.wcol_rows_by_id_json(
-      at[0]!, parts[0]!.byteLength,
-      at[1]!, parts[1]!.byteLength,
-      at[2]!, parts[2]!.byteLength,
-      at[3]!, parts[3]!.byteLength,
-      rowCap,
-    );
-    if (!n) throw new Error(readWasmLastError(wasm, "late row json failed"));
-    return new TextDecoder().decode(wasmMemoryU8(wasm, wasm.wcol_result_output_ptr(), n));
-  } finally {
-    wasm.wcs_dealloc(ptr, Math.max(total, 1));
-  }
+  return decodeExecutionPlanWire(callPlanner(wasm, "wcol_plan_late_read", input));
 }
 
 /** Build the opcode-11 concat program from shard footers (row groups are kept as written). */

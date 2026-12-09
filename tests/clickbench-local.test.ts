@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { planJob, planLateRead, readParquetFooter, resultJson, rowsByIdJson } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { planJob, planLateRead, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runGatherGraph } from "./helpers/run-local-graph.ts";
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
@@ -220,15 +220,11 @@ async function runSuite(options: {
       } else bytes = await runGatherGraph({ node, coordinator }, graph, readAt);
       let json: string;
       if (planned.late && graph.kind === "graph") {
-        // The graph picked the rows by id; a read-back graph reads them (as `gather.ts` does).
+        // The graph picked the rows by id; a read-back graph reads them in its order (as
+        // `run.ts` does).
         const read = planLateRead(coordinator, request, bytes);
-        const rows = read.graph?.kind === "graph" ? await runGatherGraph({ node, coordinator }, read.graph, readAt) : new Uint8Array();
-        json = rowsByIdJson(
-          coordinator,
-          { resultColumns: graph.resultColumns, rows: bytes },
-          { resultColumns: read.resultColumns, rows },
-          planned.rowCap,
-        );
+        if (read.kind !== "graph") throw new Error(`${label}: a late read plans no graph`);
+        json = resultJson(coordinator, read, await runGatherGraph({ node, coordinator }, read, readAt), planned.rowCap);
       } else json = resultJson(coordinator, graph, bytes, planned.rowCap);
       const parsed = JSON.parse(json) as { rows?: unknown[] };
       const ours = rowsOf(parsed.rows);

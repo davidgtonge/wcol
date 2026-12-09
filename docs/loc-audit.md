@@ -127,11 +127,14 @@ At the last commit, all of these pass:
 - `npm run clickbench:local` (Miniflare, `hits_subset_500k`): 52 queries ran, none failed, and 3
   are unsupported. S10's answer is over the script's JSON row cap, as it was at `4344ed1`.
 
-One v2 gap is left from step 4. Q23 exported to Parquet (`CLICKBENCH_OUTPUT=parquet npm run
-clickbench:local`) fails with `PageTooLarge`: the scan holds Title's and URL's whole-chunk pages
-(27.6 MB and 9.8 MB) at once. A JSON answer reads those wide columns late, for the kept rows
-only; a Parquet export decodes every column in one pass. The fix is a late read for Parquet
-exports.
+The v2 gap left from step 4 is closed (2026-12-09). Q23 exported to Parquet
+(`CLICKBENCH_OUTPUT=parquet npm run clickbench:local`) failed with `PageTooLarge`: one pass held
+Title's and URL's whole-chunk pages (27.6 MB and 9.8 MB) at once. A Parquet export now reads its
+rows late whenever a JSON answer would. Both use one join: the read-back's root puts the column
+groups' rows back together by row id in the pick's order (`CoordinatorStep::RowsById`), then
+prints them or writes the export's one file. The host's `rows_by_id_json` is gone. A pick of no
+rows still plans a read-back: its root runs alone and writes an empty answer. In Parquet mode only
+Q0 and Q6 still fail: a footer-only answer has no Parquet export.
 
 Left for step 5: `Scan::Engine` is now only the "not yet sized" state between `node_fragments`
 and `size_scans`, and `NodeFragment` has one consumer, the v2 scan task's `ScanProgram`.

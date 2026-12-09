@@ -10,7 +10,8 @@
 //! - **Stream**: one reducer's final groups, each frame's values sent as it lands. No table, so
 //!   no bound on the input.
 //! - **Rows**: each producer's row frames, decoded with that producer's dictionaries, each
-//!   slot's rows sent as it lands. A sort holds them all, as the engine's coordinator does.
+//!   slot's rows sent as it lands. A sort holds them all, as the engine's coordinator does,
+//!   and so does a late read's join. With no producers the tail ends as the task opens.
 
 use std::collections::HashMap;
 
@@ -36,7 +37,8 @@ pub enum FinaliseError {
     Unsupported(Unsupported),
     /// A streaming finaliser of COUNT(DISTINCT) pairs, which only a merge folds.
     StreamOfPairs,
-    /// A streaming finaliser that sorts or limits: it sees a frame's groups at a time.
+    /// A streaming finaliser that sorts, limits or joins rows by id: it sees a frame's groups
+    /// at a time.
     StreamSortsOrLimits,
     /// The reducer failed, a spill the host refused included, or wrote bytes that are not
     /// whole WCS1 frames.
@@ -165,7 +167,7 @@ impl FinaliseV2 {
             )));
         }
         let streamed = program.input == FinaliseInput::Stream;
-        let tail = Tail::open(&program.steps, streamed)?;
+        let mut tail = Tail::open(&program.steps, streamed)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,
@@ -196,11 +198,13 @@ impl FinaliseV2 {
                 scopes: HashMap::new(),
             }),
         };
-        Ok(Self {
-            input,
-            tail,
-            ended: false,
-        })
+        // Rows from no producers have all arrived: a late read that picked none still writes
+        // its empty answer.
+        let ended = matches!(input, Input::Rows(_)) && input_ports == 0;
+        if ended {
+            tail.end()?;
+        }
+        Ok(Self { input, tail, ended })
     }
 
     /// Every byte is in the output slots.

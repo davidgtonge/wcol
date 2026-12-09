@@ -15,6 +15,7 @@ import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 import type { GraphWasm } from "../host/wasm-stream.ts";
 import type { SourceReadAt } from "../host/stream-pool.ts";
+import type { R2OutputBucket } from "../host/ports/r2-bucket.ts";
 
 const DEFAULT_MAX_ACTIVE_INGRESS = 8;
 const DEFAULT_MAX_ACTIVE_SCANS = 16;
@@ -164,6 +165,8 @@ export type HashJobOptions = {
   uploadParquetRoot?: (bytes: Uint8Array, rootTaskId: number) => Promise<ObjectPart>;
   /** Stage spans for this attempt; the caller persists them. */
   timeline?: StageTimeline;
+  /** Where the coordinator finalizer spills: a v2 finaliser that merges groups spills as a reducer does. */
+  finalizerSpill?: { readonly bucket: R2OutputBucket; readonly keyPrefix: string };
 };
 
 type Reducer = { id: number; partition: number; program: Uint8Array; slot: number };
@@ -259,6 +262,8 @@ function startFinalizer(
         parts.push(chunk);
       },
       yield: options.yieldToEventLoop ?? (() => new Promise((resolve) => setTimeout(resolve, 0))),
+      spillR2Bucket: options.finalizerSpill?.bucket,
+      spillKeyPrefix: options.finalizerSpill?.keyPrefix,
     },
   }).then(() => concatBytes(parts));
   return { work, startedAt: performance.now() };

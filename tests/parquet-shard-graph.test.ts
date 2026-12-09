@@ -27,6 +27,14 @@ describe("parquet shard graph helpers", () => {
     // A single-producer finalizer merges its input: it is not a streaming shard export.
     const merging = { ...plan, tasks: [plan.tasks[0]!, { ...plan.tasks[1]!, program: new Uint8Array([0xff, 1, 0, 0, 0, 15, 1, 0, 0, 0]) }] };
     assert.equal(localExportProgram(merging, 0), undefined);
+    // The v2 host's shard export is a finaliser whose input streams; one that merges is not.
+    const v2 = (input: number) => ({
+      ...plan,
+      tasks: [plan.tasks[0]!, { ...plan.tasks[1]!, program: new Uint8Array([0xff, 1, 0, 0, 0, 20, 1, 0, 0, 0, input]) }],
+    });
+    assert.ok(localExportProgram(v2(1), 0));
+    assert.ok(hashShardedParquetExport(v2(1), [0]));
+    assert.equal(localExportProgram(v2(0), 0), undefined);
   });
 
   it("detects range-sort partition writers", () => {

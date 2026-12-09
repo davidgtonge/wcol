@@ -189,6 +189,10 @@ async function runAttempt(
           }
         : undefined,
     hashRemote: createHashRemote({ ctx, job, prepared, attempt, failTaskId, stalled, report }),
+    // As a node's tasks spill (`node/program.ts`): only with an output bucket bound.
+    finalizerSpill: ctx.env.OUTPUT
+      ? { bucket: ctx.env.OUTPUT, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${prepared.graph.rootTaskId}/` }
+      : undefined,
   });
   await rememberSlots(ctx, job.jobId, result.invokedSlots);
   report.schedule = result.timing;

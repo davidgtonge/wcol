@@ -6,12 +6,28 @@ const OP_FINALIZE = 15;
 const OP_FINALISE_V2 = 20;
 /** Rust `OP_SHARD_EXPORT`: one reducer's final groups written as Parquet frame by frame. */
 const OP_SHARD_EXPORT = 17;
+/** Byte of a v2 finaliser program after its header and producer count: its input's kind. */
+const FINALISE_INPUT_AT = 10;
+/** Rust `FinaliseInput::Stream`: one reducer's final groups, streamed. Only a shard export reads it. */
+const FINALISE_INPUT_STREAM = 1;
+
+/** Whether `program` writes one reducer's final groups as they come: a shard export. */
+function isShardExport(program: Uint8Array): boolean {
+  switch (program[5]) {
+    case OP_SHARD_EXPORT:
+      return true;
+    case OP_FINALISE_V2:
+      return program[FINALISE_INPUT_AT] === FINALISE_INPUT_STREAM;
+    default:
+      return false;
+  }
+}
 
 export function localExportProgram(plan: GraphPlan, reducerTaskId: number): Uint8Array | undefined {
   const edge = plan.edges.find((item) => item.from === reducerTaskId && item.partition === undefined);
   if (!edge) return undefined;
   const task = plan.tasks.find((item) => item.id === edge.to);
-  if (!task || task.program[5] !== OP_SHARD_EXPORT) return undefined;
+  if (!task || !isShardExport(task.program)) return undefined;
   return task.program;
 }
 

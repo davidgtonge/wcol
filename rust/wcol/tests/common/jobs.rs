@@ -7,10 +7,10 @@
 use std::path::PathBuf;
 
 use wcol::run_native::{run_native, Order};
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
-use wcol_plan::plan::result::rows_json;
 use wcol_plan::plan::ExecutionPlan;
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.

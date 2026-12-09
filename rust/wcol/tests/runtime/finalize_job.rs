@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use jobs::{native, run_finaliser};
 use wcol::run_native::Order;
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::open_plan;
-use wcol_plan::plan::result::rows_json;
 use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind};
 
 fn fixture() -> PathBuf {

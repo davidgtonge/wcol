@@ -10,7 +10,7 @@ wcol-aggregate = { path = "../wcol-aggregate" }
 wcol-predicate = { path = "../wcol-predicate" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
-wcol-exec = { path = "../wcol-exec" }
+wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
 # Field-level thrift for rewriting a source footer in a row-group split.
 compact-parquet-thrift = "0.4.0"
 thiserror = "2"

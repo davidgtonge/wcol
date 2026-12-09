@@ -18,5 +18,8 @@ static KEEP_ITERATIVE_FFI: [wcol_exec::ffi::memory::FfiSymbol; 6] =
     wcol_exec::ffi::kmeans::ITERATIVE_COORDINATOR_FFI;
 #[allow(dead_code)]
 #[used]
+static KEEP_JSON_FFI: [wcol_exec::ffi::memory::FfiSymbol; 2] = wcol_exec::ffi::json::JSON_FFI;
+#[allow(dead_code)]
+#[used]
 static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
     wcol_plan::plan::host_ffi::EXPORTED_FFI_LEN] = wcol_plan::plan::host_ffi::EXPORTED_FFI;

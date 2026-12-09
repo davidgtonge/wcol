@@ -16,9 +16,9 @@ use crate::plan::output_plan::{
 };
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::plan_query_job;
-use crate::plan::result::{encode_result_columns, ResultColumn};
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
 use wcol_parquet::Plan;
 

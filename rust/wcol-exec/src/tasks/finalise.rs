@@ -7,6 +7,8 @@
 //! [`crate::tasks::reduce::folded`]) or the scans' partials.
 
 pub mod coordinator;
+#[cfg(feature = "coordinator")]
+pub mod json;
 mod tail;
 mod task;
 mod values;

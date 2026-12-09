@@ -14,9 +14,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolPhysicalPlan,
 };
-use crate::plan::result::{
-    encode_result_columns, export_steps, finalize_steps, result_columns, row_frames, ResultColumn,
-};
+use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames};
 use crate::plan::scans::{node_groups, node_scans, scan_output};
 use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
@@ -24,6 +22,7 @@ use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
     groups_footer, size_scan, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,

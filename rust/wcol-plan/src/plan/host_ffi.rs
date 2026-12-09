@@ -17,7 +17,6 @@ use wcol_exec::ffi::memory::{clear_last_error, set_last_error};
 
 thread_local! {
     static PLAN_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Plan a query from SQL and a Parquet footer (see [`plan_query_dispatch_wire`](crate::plan::plan_query_dispatch_wire)).
@@ -114,57 +113,6 @@ pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
     PLAN_OUTPUT.with(|cell| cell.borrow().as_ptr())
 }
 
-/// Result JSON (`{"columns":[..],"rows":[[..],..]}`) at the client edge. `columns` is the
-/// result-column trailer of the [`wcol_plan_query`] output. `data` is the root task's WCS1 row
-/// frames. `row_cap` (`0`: none) bounds the rows printed; a capped body carries
-/// `"truncated":true`.
-/// Returns the byte length (read it at [`wcol_result_output_ptr`]), or `0` with the last error.
-#[no_mangle]
-pub unsafe extern "C" fn wcol_result_json(
-    columns_ptr: *const u8,
-    columns_len: u32,
-    data_ptr: *const u8,
-    data_len: u32,
-    row_cap: u32,
-) -> u32 {
-    if columns_ptr.is_null() || columns_len == 0 || (data_ptr.is_null() && data_len > 0) {
-        return ffi_fail("result json needs columns");
-    }
-    let columns = match crate::plan::result::decode_result_columns(slice::from_raw_parts(
-        columns_ptr,
-        columns_len as usize,
-    )) {
-        Ok(columns) => columns,
-        Err(err) => return ffi_fail_msg(format!("result columns: {err:?}")),
-    };
-    let data: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(data_ptr, data_len as usize)
-    };
-    match crate::plan::result::rows_json(&columns, data, row_cap) {
-        Ok(json) => set_result_output(json),
-        Err(err) => ffi_fail_msg(format!("result json: {err}")),
-    }
-}
-
-fn set_result_output(json: String) -> u32 {
-    match u32::try_from(json.len()) {
-        Ok(n) => {
-            RESULT_OUTPUT.with(|cell| *cell.borrow_mut() = json.into_bytes());
-            clear_last_error();
-            n
-        }
-        Err(_) => ffi_fail("result json exceeds 4 GiB"),
-    }
-}
-
-/// Bytes of the last [`wcol_result_json`] result; valid until the next call.
-#[no_mangle]
-pub extern "C" fn wcol_result_output_ptr() -> *const u8 {
-    RESULT_OUTPUT.with(|cell| cell.borrow().as_ptr())
-}
-
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
 /// The pointer is intentionally unread; the relocation is the point.
 #[allow(dead_code)]
@@ -175,13 +123,11 @@ unsafe impl Send for FfiSymbol {}
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 8;
+pub const EXPORTED_FFI_LEN: usize = 6;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol(wcol_plan_query as *const ()),
     FfiSymbol(wcol_plan_output_ptr as *const ()),
-    FfiSymbol(wcol_result_json as *const ()),
-    FfiSymbol(wcol_result_output_ptr as *const ()),
     FfiSymbol(wcol_job_sources as *const ()),
     FfiSymbol(wcol_plan_job as *const ()),
     FfiSymbol(wcol_concat_program as *const ()),

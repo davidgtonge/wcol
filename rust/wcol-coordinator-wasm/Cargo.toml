@@ -11,7 +11,7 @@ name = "wcol_coordinator"
 crate-type = ["cdylib"]
 
 [dependencies]
-wcol-exec = { path = "../wcol-exec", features = ["coordinator-iterative-ffi"] }
+wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
 wcol-plan = { path = "../wcol-plan" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

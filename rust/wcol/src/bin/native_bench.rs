@@ -20,11 +20,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::run_native::{run_native, NativeRun, Order};
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
-use wcol_plan::plan::result::rows_json;
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
 /// Workers' batch rows (`plan-dispatch.ts`).

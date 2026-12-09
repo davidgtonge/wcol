@@ -18,7 +18,8 @@ compact-parquet-thrift = "0.4.0"
 default = []
 # Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33).
 gzip = ["wcol-parquet/gzip"]
-# The coordinator's K-means exports. The node cdylib leaves this off.
-coordinator-iterative-ffi = []
+# The coordinator build's exports: K-means, and the client JSON writer with its export. The
+# node cdylib leaves this off.
+coordinator = []
 # Portable SIMD in wcol-parquet / wcol-predicate. Requires nightly-2026-05-01.
 simd = ["wcol-parquet/simd"]

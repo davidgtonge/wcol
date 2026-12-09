@@ -1,5 +1,5 @@
-//! Coordinator Wasm. Planning (`wcol_plan_query`), streaming reduce, and the
-//! engine session used for coordinator fragments.
+//! Coordinator Wasm. Planning (`wcol_plan_query`), streaming reduce, the coordinator's
+//! fragments, and client JSON.
 
 #![deny(unused, dead_code)]
 
@@ -24,6 +24,9 @@ static KEEP_STREAM_POOL_FFI: [wcol_exec::ffi::memory::FfiSymbol;
 static KEEP_ITERATIVE_FFI: [wcol_exec::ffi::memory::FfiSymbol; 6] =
     wcol_exec::ffi::kmeans::ITERATIVE_COORDINATOR_FFI;
 
+#[allow(dead_code)]
+#[used]
+static KEEP_JSON_FFI: [wcol_exec::ffi::memory::FfiSymbol; 2] = wcol_exec::ffi::json::JSON_FFI;
 #[allow(dead_code)]
 #[used]
 static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;

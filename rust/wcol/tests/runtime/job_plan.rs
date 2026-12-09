@@ -18,13 +18,13 @@ use jobs::{
 };
 use wcol::run_native::{run_native, NativeError, Order};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
-use wcol_plan::plan::result::rows_json;
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -1181,8 +1181,8 @@ fn exports_write_duckdbs_rows() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
+    use wcol_exec::tasks::finalise::json::ResultColumn;
     use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
-    use wcol_plan::plan::result::ResultColumn;
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
     let queries = [
@@ -1237,9 +1237,16 @@ fn range_scans_send_each_row_to_one_range() {
                 .as_ref()
                 .map_or(Vec::new(), |work| work.own_units.clone());
             let program = task.program.encode();
+            // A range no row reaches sends nothing, not even its end.
             let ranges: Vec<Vec<String>> = run_pool(&file, &program, &own_units, ports)
                 .iter()
-                .map(|port| json_rows(&rows_json(&columns, port, 0).unwrap(), false))
+                .map(|port| {
+                    if port.is_empty() {
+                        Vec::new()
+                    } else {
+                        json_rows(&rows_json(&columns, port, 0).unwrap(), false)
+                    }
+                })
                 .collect();
             let ranges_reached = ranges.iter().filter(|rows| !rows.is_empty()).count();
             assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);

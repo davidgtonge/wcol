@@ -200,24 +200,42 @@ impl Dictionaries {
 
     /// A dictionary's entries, for a column of `physical` type.
     fn entries(&self, dictionary: Dictionary, physical: Physical) -> Entries<'_> {
-        let fixed = |width| self.fixed(dictionary, width);
-        match physical {
-            Physical::Boolean => Entries::Bools(fixed(1)),
-            Physical::Int32 => Entries::Int32(fixed(4)),
-            Physical::Int64 => Entries::Int64(fixed(8)),
-            Physical::Float => Entries::Float(fixed(4)),
-            Physical::Double => Entries::Double(fixed(8)),
-            Physical::ByteArray | Physical::FixedLenByteArray(_) => {
-                let ends = &self.ends[dictionary.at / 4..][..dictionary.entries as usize];
-                let len = ends.last().map_or(0, |&end| end as usize);
-                Entries::Bytes(ends, &self.bytes[dictionary.at..][..len])
-            }
-        }
+        entries_in(&self.bytes, &self.ends, dictionary, physical)
     }
 
-    /// A numeric or boolean dictionary's entries, `width` bytes each, little-endian.
-    fn fixed(&self, dictionary: Dictionary, width: usize) -> &[u8] {
-        &self.bytes[dictionary.at..][..dictionary.entries as usize * width]
+    /// Whether each of `dictionary`'s entries passes every one of `preds`.
+    fn accept_entries(
+        &mut self,
+        dictionary: Dictionary,
+        physical: Physical,
+        preds: &[wcol_predicate::CompiledPredicate],
+    ) {
+        let entries = entries_in(&self.bytes, &self.ends, dictionary, physical);
+        let accept = &mut self.accept[dictionary.accept_at..][..dictionary.entries as usize];
+        fill_acceptance(accept, entries, preds);
+    }
+}
+
+/// `dictionary`'s entries in `bytes` (and, for byte arrays, their ends in `ends`).
+fn entries_in<'a>(
+    bytes: &'a [u8],
+    ends: &'a [u32],
+    dictionary: Dictionary,
+    physical: Physical,
+) -> Entries<'a> {
+    let n = dictionary.entries as usize;
+    let fixed = |width: usize| &bytes[dictionary.at..][..n * width];
+    match physical {
+        Physical::Boolean => Entries::Bools(fixed(1)),
+        Physical::Int32 => Entries::Int32(fixed(4)),
+        Physical::Int64 => Entries::Int64(fixed(8)),
+        Physical::Float => Entries::Float(fixed(4)),
+        Physical::Double => Entries::Double(fixed(8)),
+        Physical::ByteArray | Physical::FixedLenByteArray(_) => {
+            let ends = &ends[dictionary.at / 4..][..n];
+            let len = ends.last().map_or(0, |&end| end as usize);
+            Entries::Bytes(ends, &bytes[dictionary.at..][..len])
+        }
     }
 }
 
@@ -559,71 +577,6 @@ impl ChunkReader {
         }
     }
 
-    fn fill_dict_accept(&self, dictionaries: &mut Dictionaries, plan: &ColumnPlan) {
-        let Some(dict) = self.dictionary else {
-            return;
-        };
-        if plan.preds.is_empty() {
-            return;
-        }
-        let preds = &plan.preds;
-        let n = dict.entries as usize;
-        let at = dict.at;
-        let accept_at = dict.accept_at;
-        match self.column.physical {
-            Physical::Int32 => {
-                let src = &dictionaries.bytes[at..][..n * 4];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Int32(src),
-                    preds,
-                );
-            }
-            Physical::Int64 => {
-                let src = &dictionaries.bytes[at..][..n * 8];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Int64(src),
-                    preds,
-                );
-            }
-            Physical::Boolean => {
-                let src = &dictionaries.bytes[at..][..n];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Bools(src),
-                    preds,
-                );
-            }
-            Physical::Float => {
-                let src = &dictionaries.bytes[at..][..n * 4];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Float(src),
-                    preds,
-                );
-            }
-            Physical::Double => {
-                let src = &dictionaries.bytes[at..][..n * 8];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Double(src),
-                    preds,
-                );
-            }
-            Physical::ByteArray | Physical::FixedLenByteArray(_) => {
-                let ends = &dictionaries.ends[at / 4..][..n];
-                let len = ends.last().map_or(0, |&end| end as usize);
-                let data = &dictionaries.bytes[at..][..len];
-                fill_acceptance(
-                    &mut dictionaries.accept[accept_at..][..n],
-                    Entries::Bytes(ends, data),
-                    preds,
-                );
-            }
-        }
-    }
-
     /// How far into the file its chunk's bytes are taken.
     pub fn at(&self) -> u64 {
         self.chunk.start + self.next
@@ -793,8 +746,12 @@ impl ChunkReader {
             Kind::Dictionary { entries } => {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
-                self.dictionary = Some(added?);
-                self.fill_dict_accept(cx.dictionaries, cx.plan);
+                let added = added?;
+                self.dictionary = Some(added);
+                if !cx.plan.preds.is_empty() {
+                    cx.dictionaries
+                        .accept_entries(added, self.column.physical, &cx.plan.preds);
+                }
                 self.phase = Phase::Between;
             }
             Kind::Data(data) => {
@@ -1152,77 +1109,58 @@ fn value_bytes(values: &Values, filled: usize, read: usize) -> u64 {
     }
 }
 
+/// Each entry's acceptance, 1 when it passes every one of `preds`: one typed pass over the
+/// entries per predicate. A predicate of another type than the entries rejects them all.
 fn fill_acceptance(
     accept: &mut [u8],
     entries: Entries<'_>,
     preds: &[wcol_predicate::CompiledPredicate],
 ) {
-    for (i, slot) in accept.iter_mut().enumerate() {
-        *slot = u8::from(preds.iter().all(|pred| entry_pass(pred, entries, i)));
+    use wcol_predicate::CompiledPredicate::{Float, Int, Text};
+    accept.fill(1);
+    for pred in preds {
+        match (pred, entries) {
+            (Int { pred, negated }, Entries::Bools(e)) => {
+                and_each(accept, e.iter().map(|&b| i64::from(b)), |v| {
+                    pred.test(v) != *negated
+                })
+            }
+            (Int { pred, negated }, Entries::Int32(e)) => {
+                let values = e.as_chunks::<4>().0.iter();
+                let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
+                and_each(accept, values, |v| pred.test(v) != *negated)
+            }
+            (Int { pred, negated }, Entries::Int64(e)) => {
+                let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
+                and_each(accept, values, |v| pred.test(v) != *negated)
+            }
+            (Float { pred, negated }, Entries::Float(e)) => {
+                let values = e.as_chunks::<4>().0.iter();
+                let values = values.map(|&b| f64::from(f32::from_le_bytes(b)));
+                and_each(accept, values, |v| pred.test(v) != *negated)
+            }
+            (Float { pred, negated }, Entries::Double(e)) => {
+                let values = e.as_chunks::<8>().0.iter().map(|&b| f64::from_le_bytes(b));
+                and_each(accept, values, |v| pred.test(v) != *negated)
+            }
+            (Text(pred), Entries::Bytes(ends, data)) => {
+                let starts = std::iter::once(0).chain(ends.iter().copied());
+                let values = starts
+                    .zip(ends)
+                    .map(|(start, &end)| &data[start as usize..end as usize]);
+                and_each(accept, values, |v| {
+                    wcol_predicate::text::test_bytes(pred, v)
+                })
+            }
+            _ => accept.fill(0),
+        }
     }
 }
 
-fn entry_pass(pred: &wcol_predicate::CompiledPredicate, entries: Entries<'_>, i: usize) -> bool {
-    use wcol_predicate::CompiledPredicate::{Float, Int, Text};
-    match (pred, entries) {
-        (Int { pred, negated }, Entries::Int32(bytes)) => {
-            let at = i * 4;
-            let mut le = [0u8; 4];
-            le.copy_from_slice(&bytes[at..at + 4]);
-            let pass = pred.test(i64::from(i32::from_le_bytes(le)));
-            if *negated {
-                !pass
-            } else {
-                pass
-            }
-        }
-        (Int { pred, negated }, Entries::Int64(bytes)) => {
-            let at = i * 8;
-            let mut le = [0u8; 8];
-            le.copy_from_slice(&bytes[at..at + 8]);
-            let pass = pred.test(i64::from_le_bytes(le));
-            if *negated {
-                !pass
-            } else {
-                pass
-            }
-        }
-        (Int { pred, negated }, Entries::Bools(bytes)) => {
-            let pass = pred.test(i64::from(bytes[i]));
-            if *negated {
-                !pass
-            } else {
-                pass
-            }
-        }
-        (Text(pred), Entries::Bytes(ends, data)) => {
-            let start = if i == 0 { 0 } else { ends[i - 1] as usize };
-            let end = ends[i] as usize;
-            wcol_predicate::text::test_bytes(pred, &data[start..end])
-        }
-        (Float { pred, negated }, Entries::Float(bytes)) => {
-            let at = i * 4;
-            let mut le = [0u8; 4];
-            le.copy_from_slice(&bytes[at..at + 4]);
-            let pass = pred.test(f64::from(f32::from_le_bytes(le)));
-            if *negated {
-                !pass
-            } else {
-                pass
-            }
-        }
-        (Float { pred, negated }, Entries::Double(bytes)) => {
-            let at = i * 8;
-            let mut le = [0u8; 8];
-            le.copy_from_slice(&bytes[at..at + 8]);
-            let pass = pred.test(f64::from_le_bytes(le));
-            if *negated {
-                !pass
-            } else {
-                pass
-            }
-        }
-        _ => false,
+/// AND each entry's acceptance with whether its value passes.
+fn and_each<T>(accept: &mut [u8], values: impl Iterator<Item = T>, pass: impl Fn(T) -> bool) {
+    for (slot, value) in accept.iter_mut().zip(values) {
+        *slot &= u8::from(pass(value));
     }
 }
 

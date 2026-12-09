@@ -28,8 +28,8 @@ reclassified by hand (see "Counting").
 
 ## Progress
 
-Production Rust is **41,894** lines after step 4 (2026-12-09): 61,751 after step 3, and 61,662
-after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
+Production Rust is **40,386** lines after step 5 (2026-12-09): 41,894 after step 4, 61,751
+after step 3, and 61,662 after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
 reclassifications as "Counting" below.
 
 **Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
@@ -138,6 +138,51 @@ Q0 and Q6 still fail: a footer-only answer has no Parquet export.
 
 Left for step 5: `Scan::Engine` is now only the "not yet sized" state between `node_fragments`
 and `size_scans`, and `NodeFragment` has one consumer, the v2 scan task's `ScanProgram`.
+
+**Step 5** (`759d11d`…`548dfc9`, −1,508) collapsed the planner's representations. A query now
+goes from the SQL AST to one flat `WcolLogicalPlan`, then a `WcolPhysicalPlan`, then typed task
+programs (`ScanProgram`, `HashReducerProgram`, `FinaliseProgram`) in an `ExecutionPlan`, which
+is encoded once for the host. `QueryPlan`, `NodeFragment`, `QueryDispatch` and the translations
+between them are gone. Expressions are held once (`program::types`), and footers are read once,
+by scanner v2's reader.
+
+| Commit | What | Lines |
+|---|---|---:|
+| `759d11d` | The kernels take the plan's `Predicate`, `Literal`, `AggExpr` and `SortKey`. `ir` keeps only the catalog, and `to_ir` and the scalar codec go. Range splits compare floats in one order. | −265 |
+| `a14d5c0` | The planner's footer `Plan` is built from scanner v2's checked footer. The engine's schema walk and chunk reader go. | −198 |
+| `b3f8541`, `568be74` | The late read for Parquet exports, merged in (above) | +32 |
+| `933261d` | `plan_query` builds the flat logical plan itself. `QueryPlan`, the parser's own expression types, the `LogicalOp` tree and the shape re-flattening go. | −550 |
+| `e7d9229` | Scan programs built straight from the physical plan (`plan/scans.rs`). `NodeFragment` and its steps go, with engine-v2's `scan_program` translation. | −327 |
+| `548dfc9` | Task programs stay typed (`TaskProgram`) until the wire, so nothing decodes what it just encoded. `QueryDispatch` goes, and one function picks the graph's shape. | −200 |
+
+| Crate | Step 4 | Step 5 |
+|---|---:|---:|
+| wcol-engine | 11,846 | 11,370 |
+| wcol-plan | 9,594 | 8,734 |
+| wcol-engine-v2 | 6,702 | 6,536 |
+| wcol-scanner-v2 | 5,514 | 5,540 |
+| wcol-reducer-v2 | 5,043 | 5,043 |
+| wcol-predicate | 1,754 | 1,754 |
+| wcol-reducer | 798 | 798 |
+| wcol, Wasm crates | 643 | 611 |
+| **Total** | **41,894** | **40,386** |
+
+The node Wasm is 1,001,281 bytes, 371,415 gzipped (1,036,860 / 395,970 with gzip pages), still
+inside its ceilings. The coordinator Wasm is 1,667,940 bytes, 628,299 gzipped.
+
+`e7d9229` and `548dfc9` each kept every ClickBench job's encoded plan byte-identical: JSON
+and Parquet jobs at several node counts, late read-backs, and CREATE MODEL. Two refusals went
+with the code that held them:
+- a hash exchange key that is not grouped, since the scan discards keys;
+- a late read-back that is not a row query, which `read_back` never builds.
+
+At `548dfc9`, all of these pass:
+- the Rust suite (813 tests);
+- the TypeScript suite, apart from the full-hits footer test, which needs `HITS_URL`;
+- clippy, with only findings that predate step 5;
+- `RUNS=1 npm run bench:native`: 33 of 33 matched;
+- `npm run clickbench:local`: 52 queries ran, none failed, and 3 are unsupported;
+- in Parquet mode, 51 exported, and only Q0 and Q6 fail, as before.
 
 ## A wrong-result bug found by this audit
 
@@ -250,7 +295,7 @@ default, and delete. `docs/wasm-size.md` measured the Wasm effect: −846 KB (�
   - Combine eligibility is decided or recovered five times (`config.rs:278-285`,
     `exchange.rs:145-152`, engine-v2 `scan_program`, `builders.rs:137-170`, `builders.rs:219`).
   - Decode-what-was-just-encoded: `catalog_of` (`builders.rs:119`) and `cap_fragment_fetch`
-    (`job_plan.rs:423-448`).
+    (`job_plan.rs:423-448`). (Both gone in step 5: task programs stay typed until the wire.)
 - **Read coalescing exists twice:** `physical_plan/fetch.rs` (253, feeds only the engine's
   `FetchStage`) and scanner v2's `fit_reads`.
 - **Two sources of truth for the same number:** the port budget (`port-budget.ts` and

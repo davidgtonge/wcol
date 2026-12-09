@@ -1,5 +1,5 @@
 //! The row tail: a finaliser's coordinator steps over its final values, then the sink they
-//! name, as direct calls (`wcol-reducer-v2/docs/v2-host.md`, stage 4). The engine runs the
+//! name, as direct calls (`wcol-aggregate/docs/v2-host.md`, stage 4). The engine runs the
 //! same steps as an operator graph (`open_coordinator_graph`); the tail calls the same kernels
 //! in plan order and writes through the scan task's sink ([`RowSink`]), so its bytes are the
 //! engine's.

@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::{self, write_header, FrameKind, HEADER_BYTES};
-use wcol_reducer_v2::{input_spare, step, Action, Event, Limit, ReduceStats, Reducer};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::stream;
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
+use wcol_aggregate::{input_spare, step, Action, Event, Limit, ReduceStats, Reducer};
 
 use crate::reducer_v2;
 

@@ -1,13 +1,13 @@
-//! Hash reducer programs run by reducer v2 (`wcol-reducer-v2`): the program's v2 [`Config`].
+//! Hash reducer programs run by reducer v2 (`wcol-aggregate`): the program's v2 [`Config`].
 //!
 //! The planner gives a reducer `OP_HASH_REDUCER_V2` only when [`config`] accepts its program
-//! (`wcol-reducer-v2/docs/hosting.md`), so an error here when a program opens is a planning bug.
+//! (`wcol-aggregate/docs/hosting.md`), so an error here when a program opens is a planning bug.
 
-use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Route};
-use wcol_reducer_v2::schema::{AggSpec, Schema};
-use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::{table, Config, ConfigError, Limit, Reducer};
+use wcol_aggregate::agg::Agg;
+use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::stream::MAX_FRAME;
+use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer};
 
 use crate::port_budget::Slots;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
@@ -32,7 +32,7 @@ const MIN_STRING_GROUPS: usize = 64;
 /// sketch costs its encoding, up to 16 KiB, and up to about twice that while it grows. Larger
 /// sketches only fill the arena before the groups, near the target as the engine's reducer
 /// spills; a larger constant would leave the arena unused when sketches are small, holding
-/// fewer groups than the engine's reducer (`wcol-reducer-v2/docs/sparse-sketches.md`, stage 4).
+/// fewer groups than the engine's reducer (`wcol-aggregate/docs/sparse-sketches.md`, stage 4).
 const SKETCH_BYTES: usize = 256;
 /// The least group target, as the engine's reducer's.
 const MIN_TARGET: u64 = 64 * 1024;
@@ -149,7 +149,7 @@ pub fn combiner_config(
 /// Everything a v2 reducer task under `config` holds in Wasm memory, before it runs: v2's own
 /// buffers ([`Reducer::bytes_for`]), the spill part buffer, counted whether or not the task
 /// spills, and its stream pool's slots, one per input and one output
-/// (`wcol-reducer-v2/docs/task-memory.md`).
+/// (`wcol-aggregate/docs/task-memory.md`).
 pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
     let inputs = config.inputs.checked_mul(slots.input);
     Reducer::bytes_for(config)?

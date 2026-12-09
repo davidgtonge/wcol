@@ -11,14 +11,15 @@ use crate::scan_task::program::decode_scan_program;
 use crate::scan_task::task::{Action as TaskAction, ScanTask};
 use crate::scan_task::timings::{since, tick, Timings};
 use crate::scan_task::KeyingStats;
+use wcol_aggregate::stream;
+use wcol_aggregate::stream::StreamState;
+use wcol_aggregate::{CombineStats, ReduceStats};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{
     decode_page_copy, plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT,
     OP_SCAN_V2,
 };
 use wcol_engine::for_v2::rows::ResidentExec;
-use wcol_reducer_v2::stream::{self, StreamState};
-use wcol_reducer_v2::{CombineStats, ReduceStats};
 
 /// One task's combiner and reducer traffic, summed by the native host across a graph.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -722,7 +723,7 @@ impl StreamPoolSession {
         max_work: usize,
         mut output: impl FnMut(&[u8]) -> WcolResult<Option<usize>>,
     ) -> (u32, bool) {
-        use wcol_reducer_v2::{step, Action as V2, Event};
+        use wcol_aggregate::{step, Action as V2, Event};
         let mut work = 0;
         while work < max_work && !v2.finished && v2.spill.op_code() == 0 {
             let event = std::mem::replace(&mut v2.next, Event::Poll);
@@ -951,9 +952,9 @@ impl StreamPoolSession {
     /// `None` when every port is waiting on the host.
     fn next_reducer_v2_input(
         inputs: &mut [InPort],
-        reducer: &mut wcol_reducer_v2::Reducer,
-    ) -> WcolResult<Option<wcol_reducer_v2::Event>> {
-        use wcol_reducer_v2::{input_spare, Event};
+        reducer: &mut wcol_aggregate::Reducer,
+    ) -> WcolResult<Option<wcol_aggregate::Event>> {
+        use wcol_aggregate::{input_spare, Event};
         for port in 0..inputs.len() {
             if inputs[port].full {
                 let len = Self::take_input(inputs, port, input_spare(reducer, port))?;
@@ -1143,8 +1144,8 @@ impl StreamPoolSession {
         if v2.spill.op_code() != wcol_engine::for_v2::spill::SPILL_OP_RUN_READ {
             return Err(WcolError::from("run read slot with no pending run read"));
         }
-        match wcol_reducer_v2::step(&mut v2.reducer, wcol_reducer_v2::Event::Poll) {
-            wcol_reducer_v2::Action::Read { buf, .. } if buf.len() == len => Ok(buf.as_mut_ptr()),
+        match wcol_aggregate::step(&mut v2.reducer, wcol_aggregate::Event::Poll) {
+            wcol_aggregate::Action::Read { buf, .. } if buf.len() == len => Ok(buf.as_mut_ptr()),
             _ => Err(WcolError::from(
                 "run read slot does not match the pending read",
             )),

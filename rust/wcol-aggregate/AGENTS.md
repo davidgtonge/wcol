@@ -1,6 +1,6 @@
 # Reducer v2: agent guidelines
 
-These apply to `rust/wcol-reducer-v2` on top of the repository's `AGENTS.md`.
+These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 
 ## Rust coding principles
 

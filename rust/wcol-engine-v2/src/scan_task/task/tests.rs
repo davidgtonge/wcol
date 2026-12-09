@@ -2,6 +2,7 @@ use super::*;
 use crate::reducer_v2::Unsupported;
 use crate::scan_task::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
+use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::SelectionMask;
 use wcol_data::{WcolBatch, WcolColumn};
@@ -10,7 +11,6 @@ use wcol_engine::for_v2::program::{
     AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
 use wcol_engine::for_v2::scan::ScanV2;
-use wcol_reducer_v2::stream::HEADER_BYTES;
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
@@ -380,7 +380,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
     let dist_schema =
         crate::reducer_v2::schema(&[0], &[agg(AggKind::CountDistinct, Some(1))], &catalog).unwrap();
     let counts = |frames: &[Vec<u8>],
-                  schema: &wcol_reducer_v2::schema::Schema,
+                  schema: &wcol_aggregate::schema::Schema,
                   ports: std::ops::Range<usize>| {
         let mut streams: Vec<Vec<u8>> = frames[ports].to_vec();
         for stream in &mut streams {

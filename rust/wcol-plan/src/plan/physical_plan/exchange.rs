@@ -106,7 +106,7 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
         .iter()
         .filter(|agg| agg.kind == AggKind::ApproxDistinct)
         .count() as u64;
-    ESTIMATED_GROUP_BYTES + sketches * wcol_engine::ops::query::hll::HLL_DENSE_BYTES as u64
+    ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::hll::HLL_DENSE_BYTES as u64
 }
 
 pub(super) fn hash_exchange_for(

@@ -1,5 +1,5 @@
-//! Hash reducer programs with `OP_HASH_REDUCER_V2`, run by reducer v2 (`wcol-reducer-v2`) on
-//! the stream pool (`wcol-reducer-v2/docs/hosting.md`). [`config`] sizes v2 for a program;
+//! Hash reducer programs with `OP_HASH_REDUCER_V2`, run by reducer v2 (`wcol-aggregate`) on
+//! the stream pool (`wcol-aggregate/docs/hosting.md`). [`config`] sizes v2 for a program;
 //! [`Spill`] turns v2's run operations into the host's R2 spill operations. The stream pool
 //! moves bytes between its ports and v2.
 
@@ -11,8 +11,8 @@ pub(crate) use config::sized_config;
 pub use config::{combiner_config, config, folded, schema, task_bytes, Unsupported};
 pub(crate) use spill::{Next, Spill};
 
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::{Config, Event, Op, Reducer};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::{Config, Event, Op, Reducer};
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::program::{

@@ -1,6 +1,6 @@
 //! Replay combiner partial frames into reducer v2 with no scanner.
 //!
-//! `cargo run --release -p wcol-reducer-v2 --example replay`
+//! `cargo run --release -p wcol-aggregate --example replay`
 //!
 //! Builds one-row partials, packs them into V2PF frames, and drives [`Reducer::step`] the
 //! same way the stream pool does. Prints exclusive reducer buckets against wall time, and
@@ -16,12 +16,14 @@ mod host;
 use std::env;
 use std::time::Instant;
 
-use wcol_reducer_v2::agg::{self, write, Agg, State};
-use wcol_reducer_v2::frame::{self, Label};
-use wcol_reducer_v2::schema::{put_key, AggSpec, Part, Schema};
-use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
-use wcol_reducer_v2::table::Batch;
-use wcol_reducer_v2::{Limit, ReduceStats};
+use wcol_aggregate::agg;
+use wcol_aggregate::agg::{write, Agg, State};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::Label;
+use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::table::Batch;
+use wcol_aggregate::{Limit, ReduceStats};
 
 const RUNS: usize = 3;
 
@@ -295,7 +297,7 @@ fn main() {
     }
 }
 
-fn time_run(bytes: &[u8], config: wcol_reducer_v2::Config) -> (f64, ReduceStats) {
+fn time_run(bytes: &[u8], config: wcol_aggregate::Config) -> (f64, ReduceStats) {
     let mut best_wall = f64::MAX;
     let mut best_stats = ReduceStats::default();
     for _ in 0..RUNS {

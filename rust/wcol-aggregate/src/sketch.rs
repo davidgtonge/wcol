@@ -471,7 +471,7 @@ fn max_registers(d: &mut [u8], s: &[u8]) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use wcol_engine::ops::query::hll::Hll;
+    use crate::hll::Hll;
 
     use super::*;
     use crate::agg::MAX_RANK;

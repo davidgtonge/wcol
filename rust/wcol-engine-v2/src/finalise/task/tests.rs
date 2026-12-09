@@ -3,8 +3,8 @@
 //! finaliser's, byte for byte (`testutil::assert_golden`); row inputs against rows worked out
 //! here.
 
-use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::Reducer;
+use wcol_aggregate::stream::MAX_FRAME;
+use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes};
 use crate::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};

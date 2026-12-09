@@ -1,5 +1,5 @@
 //! The host that runs every job's tasks: v2 frames on every edge, the scan task, reducer v2
-//! and the v2 finaliser (`rust/wcol-reducer-v2/docs/v2-host.md`). What it cannot run fails
+//! and the v2 finaliser (`rust/wcol-aggregate/docs/v2-host.md`). What it cannot run fails
 //! planning.
 
 use wcol_engine_v2::reducer_v2::Unsupported;

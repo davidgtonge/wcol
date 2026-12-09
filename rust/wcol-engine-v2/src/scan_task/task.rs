@@ -282,9 +282,9 @@ impl ScanTask {
     }
 
     /// Combiner traffic: empty when the scan sends rows rather than frames.
-    pub fn combine_stats(&self) -> wcol_reducer_v2::CombineStats {
+    pub fn combine_stats(&self) -> wcol_aggregate::CombineStats {
         match &self.output {
-            Output::Rows(_) => wcol_reducer_v2::CombineStats::default(),
+            Output::Rows(_) => wcol_aggregate::CombineStats::default(),
             Output::Combine(combines) => combines.stats(),
         }
     }
@@ -490,8 +490,8 @@ impl Combines {
         }
     }
 
-    fn stats(&self) -> wcol_reducer_v2::CombineStats {
-        let mut stats = wcol_reducer_v2::CombineStats::default();
+    fn stats(&self) -> wcol_aggregate::CombineStats {
+        let mut stats = wcol_aggregate::CombineStats::default();
         for item in &self.items {
             stats.absorb(item.stats());
         }

@@ -474,6 +474,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-aggregate"
+version = "0.1.0"
+dependencies = [
+ "wcol-data",
+ "wcol-predicate",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "wcol-coordinator-wasm"
 version = "0.1.0"
 dependencies = [
@@ -507,10 +516,10 @@ name = "wcol-engine-v2"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
+ "wcol-aggregate",
  "wcol-data",
  "wcol-engine",
  "wcol-parquet",
- "wcol-reducer-v2",
 ]
 
 [[package]]
@@ -540,10 +549,12 @@ dependencies = [
  "compact-parquet-thrift",
  "serde_json",
  "thiserror",
+ "wcol-aggregate",
  "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
  "wcol-parquet",
+ "wcol-predicate",
 ]
 
 [[package]]
@@ -563,16 +574,6 @@ dependencies = [
  "httparse",
  "wcol-engine",
  "wcol-engine-v2",
-]
-
-[[package]]
-name = "wcol-reducer-v2"
-version = "0.1.0"
-dependencies = [
- "wcol-data",
- "wcol-engine",
- "wcol-engine-v2",
- "xxhash-rust",
 ]
 
 [[package]]

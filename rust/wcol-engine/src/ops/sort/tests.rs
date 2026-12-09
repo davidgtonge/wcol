@@ -1,8 +1,8 @@
 use super::RowSortKey;
 use super::*;
-use crate::ops::query::float_key::float_key;
 use crate::ops::topk::TopKOp;
 use std::sync::Arc;
+use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
     let mut batch = OwnedWcolBatch::empty();

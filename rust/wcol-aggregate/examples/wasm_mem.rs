@@ -22,12 +22,15 @@ mod host;
 
 use std::time::Instant;
 
-use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::frame::{self, Label};
-use wcol_reducer_v2::schema::{self, AggSpec, Part, Schema};
-use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::table::Batch;
-use wcol_reducer_v2::Reducer;
+use wcol_aggregate::agg;
+use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::Label;
+use wcol_aggregate::schema;
+use wcol_aggregate::schema::{AggSpec, Part, Schema};
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_aggregate::table::Batch;
+use wcol_aggregate::Reducer;
 
 use host::{mib, Rng};
 
@@ -296,7 +299,7 @@ fn clickbench_schemas() {
 }
 
 /// The spill and merge blocks, which a reducer allocates at its first spill.
-fn spill_blocks(config: &wcol_reducer_v2::Config) -> usize {
+fn spill_blocks(config: &wcol_aggregate::Config) -> usize {
     config.io_bytes * (config.fan_in + 1)
 }
 

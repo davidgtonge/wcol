@@ -1,11 +1,13 @@
-//! Reading reducer v2's frames (`wcol-reducer-v2/docs/native-frames.md`): a frame's groups
+//! Reading reducer v2's frames (`wcol-aggregate/docs/native-frames.md`): a frame's groups
 //! decoded, and frames projected onto another schema's aggregates.
 
-use wcol_reducer_v2::agg::spans;
-use wcol_reducer_v2::frame::{self, DecodeError, Header, Label};
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::{self, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::table::Batch;
+use wcol_aggregate::agg::spans;
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::{DecodeError, Header, Label};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::stream;
+use wcol_aggregate::stream::{FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_aggregate::table::Batch;
 
 /// A v2 frame, opened and its rows decoded: the one way a task reads a frame's groups.
 pub(crate) struct Decoded<'p> {

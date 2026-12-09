@@ -1,4 +1,4 @@
-//! The v2 host (`wcol-reducer-v2/docs/v2-host.md`): the stream pool, which every task of a job
+//! The v2 host (`wcol-aggregate/docs/v2-host.md`): the stream pool, which every task of a job
 //! runs in, and the v2 tasks it hosts: scan tasks, reducers, finalisers and the Parquet concat's
 //! page copy.
 //!
@@ -15,6 +15,6 @@ mod row_sink;
 pub mod scan_task;
 pub mod stream_pool;
 
-pub use wcol_reducer_v2::{CombineStats, ReduceStats};
+pub use wcol_aggregate::{CombineStats, ReduceStats};
 #[cfg(test)]
 mod testutil;

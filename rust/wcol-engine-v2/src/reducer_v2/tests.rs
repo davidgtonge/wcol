@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use wcol_reducer_v2::agg::Agg;
+use wcol_aggregate::agg::Agg;
 
 use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
 use crate::testutil::{
@@ -42,7 +42,7 @@ fn program(run: Run) -> Vec<u8> {
 }
 
 /// The v2 config of `query`'s program.
-fn v2_config(query: Query) -> wcol_reducer_v2::Config {
+fn v2_config(query: Query) -> wcol_aggregate::Config {
     let program = program(Run { query, ..SPILLED });
     let (_, mut body) = plan_operator(&program).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
@@ -73,7 +73,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
     let config = v2_config(query);
     let mut summary = Summary::new();
     for (kind, payload) in wcs_frames(bytes) {
-        if kind == wcol_reducer_v2::stream::FrameKind::Partial {
+        if kind == wcol_aggregate::stream::FrameKind::Partial {
             for g in groups_of(config.schema.output(), payload) {
                 let stats = config.schema.output().aggs().iter().zip(&g.stats);
                 let stats = stats

@@ -31,10 +31,10 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
 
-use wcol_reducer_v2::agg::{Agg, Input, NO_GROUP};
-use wcol_reducer_v2::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
-use wcol_reducer_v2::schema::{key_len, put_key, Part, Schema};
-use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::agg::{Agg, Input, NO_GROUP};
+use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
+use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn};
@@ -674,7 +674,7 @@ impl CombineOutput {
         }
     }
 
-    pub(super) fn stats(&self) -> wcol_reducer_v2::CombineStats {
+    pub(super) fn stats(&self) -> wcol_aggregate::CombineStats {
         self.combiner.stats()
     }
 

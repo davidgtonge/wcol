@@ -11,7 +11,7 @@ wcol-data = { path = "../wcol-data" }
 compact-parquet-thrift = "0.4.0"
 # Reached only through `wcol_engine::for_v2`.
 wcol-engine = { path = "../wcol-engine", default-features = false }
-wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
+wcol-aggregate = { path = "../wcol-aggregate" }
 # The scan task's source. Gzip pages come with the engine's `gzip` feature.
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 

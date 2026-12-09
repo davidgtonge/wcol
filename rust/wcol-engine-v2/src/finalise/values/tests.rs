@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use wcol_reducer_v2::schema::Part;
+use wcol_aggregate::schema::Part;
 
 use super::cmp_key;
 

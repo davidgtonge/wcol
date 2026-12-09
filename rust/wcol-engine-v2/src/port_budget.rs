@@ -4,7 +4,7 @@
 //! a floor and the size every port had before the split (still used up to 64 ports).
 //!
 //! The planner sizes each task's slots with these, so a task's memory is known before it runs
-//! (`wcol-reducer-v2/docs/task-memory.md`); the host opens its pool with what the plan says.
+//! (`wcol-aggregate/docs/task-memory.md`); the host opens its pool with what the plan says.
 
 const KIB: usize = 1024;
 

@@ -1,5 +1,5 @@
 //! Everything `wcol-engine-v2` uses from this crate, and the only way it reaches in
-//! (`wcol-reducer-v2/docs/v2-host.md`). One file, so the boundary between the two hosts can be
+//! (`wcol-aggregate/docs/v2-host.md`). One file, so the boundary between the two hosts can be
 //! read in one place; cut-over removes what only the old host needed.
 
 pub mod error {
@@ -49,14 +49,13 @@ pub mod predicate {
 pub mod query {
     pub use crate::ops::query::batch::text_hash;
     pub use crate::ops::query::batch::BatchFilter;
-    pub use crate::ops::query::float_key::{float_key, key_to_f64};
-    pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::{
         distinct_column, hashes_text_distinct, kind_tag, KIND_APPROX_DISTINCT,
     };
     pub use crate::ops::sort::{push_wide_integer_column, RowSortKey};
     pub use wcol_data::SelectionMask;
     pub use wcol_parquet::physical_type::is_float;
+    pub use wcol_predicate::float_key::{float_key, key_to_f64};
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and

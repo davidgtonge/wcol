@@ -21,16 +21,18 @@ use partials::{
     snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
     INT_FLAGS,
 };
-use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
-use wcol_engine::ops::query::hll::Hll;
-use wcol_reducer_v2::agg::{Agg, AggError};
-use wcol_reducer_v2::frame::{self, DecodeError};
-use wcol_reducer_v2::schema::{self, AggSpec, Schema};
-use wcol_reducer_v2::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::table::Batch;
-use wcol_reducer_v2::{
+use wcol_aggregate::agg::{Agg, AggError};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::DecodeError;
+use wcol_aggregate::hll::Hll;
+use wcol_aggregate::schema;
+use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_aggregate::table::Batch;
+use wcol_aggregate::{
     input_spare, step, Action, Config, ConfigError, Error, Event, Invalid, Limit, Op, Reducer,
 };
+use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
 struct Counting;
 
@@ -2235,9 +2237,9 @@ fn an_oversized_config_fails_before_allocating() {
 
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
-    use wcol_reducer_v2::agg::Input;
-    use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Route};
-    use wcol_reducer_v2::schema::{Part, APPROX_DISTINCT};
+    use wcol_aggregate::agg::Input;
+    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+    use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
     let aggs = vec![
         AggSpec {
             kind: 0,

@@ -4,9 +4,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::{input_spare, step, Action, Config, Event, Limit, ReduceStats, Reducer};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::stream::MAX_FRAME;
+use wcol_aggregate::{input_spare, step, Action, Config, Event, Limit, ReduceStats, Reducer};
 
 struct Tracking;
 

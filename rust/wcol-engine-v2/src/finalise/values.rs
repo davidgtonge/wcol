@@ -18,12 +18,14 @@
 
 use std::cmp::Ordering;
 
-use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::frame::DecodeError;
-use wcol_reducer_v2::schema::{read_key, Part, Schema};
+use wcol_aggregate::agg;
+use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame::DecodeError;
+use wcol_aggregate::schema::{read_key, Part, Schema};
 
+use wcol_aggregate::hll::Hll;
 use wcol_data::OwnedWcolBatch;
-use wcol_engine::for_v2::query::{push_wide_integer_column, Hll};
+use wcol_engine::for_v2::query::push_wide_integer_column;
 
 use crate::reducer_v2::frames;
 

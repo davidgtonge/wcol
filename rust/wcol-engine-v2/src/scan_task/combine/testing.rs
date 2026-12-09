@@ -1,12 +1,12 @@
 //! Scans' streams for tests: batches through the combiner, as a scan task sends them to one
 //! reducer.
 
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
 use wcol_data::{OwnedWcolBatch, WcolBatch};
 use wcol_engine::for_v2::program::AggExpr;
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::MAX_FRAME;
 
 use super::{config, CombineOutput};
 use crate::scan_task::program::Combine;

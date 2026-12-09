@@ -23,14 +23,14 @@ use partials::{
     frames_of, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
     PartialStat, INT_FLAGS,
 };
+use wcol_aggregate::agg::Agg;
+use wcol_aggregate::hll::Hll;
+use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
-use wcol_engine::ops::query::hll::Hll;
-use wcol_reducer_v2::agg::Agg;
-use wcol_reducer_v2::schema::{AggSpec, Schema};
-use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME};
 
 use host::{mib, run_v2, Rng};
-use wcol_reducer_v2::{Limit, Reducer};
+use wcol_aggregate::{Limit, Reducer};
 
 const RUNS: usize = 3;
 
@@ -403,7 +403,7 @@ fn main() {
             true => planned.sketch_bytes,
             false => groups.saturating_mul(schema.max_sketch_bytes()),
         };
-        let config = wcol_reducer_v2::Config {
+        let config = wcol_aggregate::Config {
             limit: shape.limit,
             sketch_bytes,
             ..planned
@@ -439,7 +439,7 @@ fn main() {
             output_groups(&schema, &out),
         );
         if shape.limit.rank.is_some() {
-            let uncut = wcol_reducer_v2::Config {
+            let uncut = wcol_aggregate::Config {
                 limit: Limit {
                     rank: None,
                     ..shape.limit

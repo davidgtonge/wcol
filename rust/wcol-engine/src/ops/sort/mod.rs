@@ -5,9 +5,9 @@
 //! Strings compare as bytes, which is DuckDB's default binary collation. Dictionary ids compare
 //! as their resolved values, so ids from different scopes are not mixed.
 
-use crate::ops::query::float_key::float_key;
 use crate::program::types::{SortKey, SortTarget};
 use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_predicate::float_key::float_key;
 
 /// A full sort that exceeds this fails with [`SORT_TOO_LARGE`]. Spilling is out of scope.
 pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;

@@ -1,9 +1,10 @@
 //! What the crate's tests share: a catalog and queries over it, scans' streams of v2 frames,
 //! their groups read back, and a stream pool driven as the TypeScript host drives it.
 
-use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::schema::{read_key, Part, Schema};
-use wcol_reducer_v2::stream::{FrameKind, HEADER_BYTES};
+use wcol_aggregate::agg;
+use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::schema::{read_key, Part, Schema};
+use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -14,10 +15,10 @@ use crate::scan_task::combine::testing::scan_stream;
 use crate::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use wcol_aggregate::hll::Hll;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
-use wcol_engine::for_v2::query::Hll;
 use wcol_engine::for_v2::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
@@ -130,7 +131,7 @@ pub(crate) fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8
 
 /// Each WCS frame of `bytes`: its kind and payload.
 pub(crate) fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (FrameKind, &[u8])> {
-    wcol_reducer_v2::stream::split(bytes).map(|frame| {
+    wcol_aggregate::stream::split(bytes).map(|frame| {
         let (frame, whole) = frame.unwrap();
         (frame.kind, &whole[HEADER_BYTES..])
     })

@@ -1,7 +1,7 @@
 //! Plan values: the planner fills these in, programs carry them on the wire, and the tasks'
 //! kernels run them. They are not SQL.
 
-use crate::ops::query::float_key::float_key;
+use wcol_predicate::float_key::float_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);

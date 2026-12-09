@@ -1,11 +1,11 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
 use super::{AggFn, BinOp, Expr, Ident, Query};
-use crate::ops::query::float_key::float_text_literal;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::program::types::{
     AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
+use wcol_predicate::float_key::float_text_literal;
 
 pub use wcol_data::catalog::ColumnKind;
 

@@ -1,13 +1,13 @@
-use wcol_reducer_v2::frame::open;
-use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::Invalid;
+use wcol_aggregate::frame::open;
+use wcol_aggregate::stream::MAX_FRAME;
+use wcol_aggregate::Invalid;
 
 use super::*;
 use crate::scan_task::combine::testing::scan_stream;
 use crate::testutil::{groups_of, wcs_frames};
+use wcol_aggregate::stream::FrameKind;
 use wcol_data::OwnedWcolBatch;
 use wcol_engine::for_v2::program::{AggExpr, AggKind as Kind};
-use wcol_reducer_v2::stream::FrameKind;
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -201,7 +201,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(text.output().max_key_bytes(), 12, "the region alone");
     assert_eq!(
         text.specs()[0].kind,
-        wcol_reducer_v2::schema::COUNT_DISTINCT,
+        wcol_aggregate::schema::COUNT_DISTINCT,
         "the engine's kind tag"
     );
 }

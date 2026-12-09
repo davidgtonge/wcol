@@ -8,7 +8,7 @@ members = [
   "wcol-node-wasm",
   "wcol-coordinator-wasm",
   "wcol-reducer",
-  "wcol-reducer-v2",
+  "wcol-aggregate",
   "wcol-parquet",
   "wcol-predicate",
 ]
@@ -38,7 +38,7 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.wcol-engine-v2]
 opt-level = 1
-[profile.dev.package.wcol-reducer-v2]
+[profile.dev.package.wcol-aggregate]
 opt-level = 1
 [profile.dev.package.wcol-plan]
 opt-level = 1

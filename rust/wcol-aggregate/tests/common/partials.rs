@@ -5,14 +5,17 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use wcol_engine::ops::query::float_key::{canonical_f64, float_key, key_to_f64};
-use wcol_engine::ops::query::hll::Hll;
-use wcol_reducer_v2::agg::{self, Agg, State};
-use wcol_reducer_v2::frame::{self, Label};
-use wcol_reducer_v2::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
-use wcol_reducer_v2::sketch::{self, Slot};
-use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_reducer_v2::table::Batch;
+use wcol_aggregate::agg;
+use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::Label;
+use wcol_aggregate::hll::Hll;
+use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
+use wcol_aggregate::sketch;
+use wcol_aggregate::sketch::Slot;
+use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
+use wcol_aggregate::table::Batch;
+use wcol_predicate::float_key::{canonical_f64, float_key, key_to_f64};
 
 const KIND_COUNT_STAR: u8 = 0;
 const KIND_COUNT: u8 = 1;
@@ -416,7 +419,7 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
             Ok(PartialGroup { key, stats })
         })
         .collect::<Result<_, String>>()?;
-    let spec = |s: &wcol_reducer_v2::schema::AggSpec| PartialAggSpec {
+    let spec = |s: &wcol_aggregate::schema::AggSpec| PartialAggSpec {
         kind: s.kind,
         column: s.column,
     };

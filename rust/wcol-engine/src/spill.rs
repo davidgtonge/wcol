@@ -1,5 +1,5 @@
 //! The reducer's spill wire: the op codes a task asks its host for, and the run-open payloads
-//! of a run's put and read. The runs themselves are reducer v2's (`wcol-reducer-v2/src/spill.rs`).
+//! of a run's put and read. The runs themselves are reducer v2's (`wcol-aggregate/src/spill.rs`).
 
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;

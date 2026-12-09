@@ -1,4 +1,4 @@
-//! The finaliser task (`Driver::FinaliseV2`, `wcol-reducer-v2/docs/v2-host.md`, stage 4): the
+//! The finaliser task (`Driver::FinaliseV2`, `wcol-aggregate/docs/v2-host.md`, stage 4): the
 //! groups of its producers' frames, their [final values](super::values), and the
 //! [row tail](super::tail), whose rows or Parquet bytes leave on output port 0. Its input
 //! ([`FinaliseInput`]) is one of two:
@@ -15,9 +15,10 @@
 
 use std::collections::HashMap;
 
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::{self, StreamState, HEADER_BYTES, MAX_FRAME};
-use wcol_reducer_v2::{Config, ConfigError, Limit};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::stream;
+use wcol_aggregate::stream::{StreamState, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;

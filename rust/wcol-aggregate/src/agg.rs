@@ -833,8 +833,8 @@ pub(crate) fn canonical(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hll::Hll;
     use crate::testutil::Rng;
-    use wcol_engine::ops::query::hll::Hll;
 
     #[test]
     fn a_new_row_holds_what_merging_into_an_empty_row_does() {
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn floats_are_sketched_by_the_engines_order_key() {
-        use wcol_engine::ops::query::float_key::float_key as engines;
+        use wcol_predicate::float_key::float_key as engines;
         let specials = [
             f64::NAN,
             -f64::NAN,

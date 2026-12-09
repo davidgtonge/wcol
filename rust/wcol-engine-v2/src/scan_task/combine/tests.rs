@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use wcol_data::SelectionMask;
 
+use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_data::catalog::ColumnKind;
 use wcol_data::DictionaryValues;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
-use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
 use crate::reducer_v2::frames::decode;
 use crate::reducer_v2::frames::project_frames;

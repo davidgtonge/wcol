@@ -1,6 +1,6 @@
 //! Local hash combining versus partition-and-forward, at different group cardinalities.
 //!
-//! `cargo run --release -p wcol-reducer-v2 --example cardinality`
+//! `cargo run --release -p wcol-aggregate --example cardinality`
 //!
 //! Q32's `GROUP BY WatchID, ClientIP` is 1.00 rows/group on both subsets: the combiner cannot
 //! reduce what it sends. This example times that case against lower cardinalities, using the
@@ -8,12 +8,13 @@
 
 use std::time::Instant;
 
-use wcol_reducer_v2::agg::{write, Agg, Input, State, NO_GROUP};
-use wcol_reducer_v2::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
-use wcol_reducer_v2::frame::{self, Label};
-use wcol_reducer_v2::schema::{put_key, AggSpec, Part, Schema};
-use wcol_reducer_v2::stream::MAX_FRAME;
-use wcol_reducer_v2::table::Batch;
+use wcol_aggregate::agg::{write, Agg, Input, State, NO_GROUP};
+use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::Label;
+use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
+use wcol_aggregate::stream::MAX_FRAME;
+use wcol_aggregate::table::Batch;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const ROWS: usize = 200_000;

@@ -1,0 +1,15 @@
+[package]
+name = "wcol-aggregate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Aggregation: the group table, aggregates and sketches, the combiner, partial frames, spill and merge"
+publish = false
+
+[dependencies]
+# The engine's sketch hash, so a sketch built here equals the engine's bit for bit.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+wcol-data = { path = "../wcol-data" }
+wcol-predicate = { path = "../wcol-predicate" }

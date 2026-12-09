@@ -3,8 +3,6 @@
 //! outside this crate and arrives here as [`crate::program::types`] values.
 
 pub mod batch;
-pub mod float_key;
-pub mod hll;
 
 use crate::program::types::{AggExpr, AggKind, Predicate};
 pub use wcol_data::catalog::CatalogColumn;

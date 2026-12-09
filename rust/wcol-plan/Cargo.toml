@@ -6,6 +6,8 @@ description = "WCOL coordinator planner (SQL parser, logical and physical planni
 license = "MIT"
 
 [dependencies]
+wcol-aggregate = { path = "../wcol-aggregate" }
+wcol-predicate = { path = "../wcol-predicate" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-engine = { path = "../wcol-engine" }

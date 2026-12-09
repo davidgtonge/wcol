@@ -455,6 +455,8 @@ below are the stage as first built.
   and sketches into the frame being filled, after a `frame::fits` check. That becomes
   `frame::stage`, over borrowed buffers, used by the reducer's output and by the combiner. The
   engine's `frames_of` stays as it is: it is a test oracle and goes at cut-over.
+  (2026-12-09: the combiner now fits whole frames with `frame::fitting`, which the pool's
+  `project_frames` shares; `frame::stage` is the reducer's output only.)
 - **`sketch::of_value`**: a one-row sketch from a value, the engine's way. The register is the top
   14 bits of xxh3 of the value's little-endian bytes, and the rank is 1 plus the leading zeros
   of the rest. It is a one-entry sparse sketch. Adding `xxhash-rust` (xxh3 only) is v2's first

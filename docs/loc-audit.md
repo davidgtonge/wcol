@@ -28,8 +28,8 @@ reclassified by hand (see "Counting").
 
 ## Progress
 
-Production Rust is **40,386** lines after step 5 (2026-12-09): 41,894 after step 4, 61,751
-after step 3, and 61,662 after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
+Production Rust is **40,258** lines after step 6 (2026-12-09): 40,386 after step 5, 41,894
+after step 4, 61,751 after step 3, and 61,662 after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
 reclassifications as "Counting" below.
 
 **Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
@@ -181,6 +181,63 @@ At `548dfc9`, all of these pass:
 - the TypeScript suite, apart from the full-hits footer test, which needs `HITS_URL`;
 - clippy, with only findings that predate step 5;
 - `RUNS=1 npm run bench:native`: 33 of 33 matched;
+- `npm run clickbench:local`: 52 queries ran, none failed, and 3 are unsupported;
+- in Parquet mode, 51 exported, and only Q0 and Q6 fail, as before.
+
+**Step 6** (`88aea50`…`075d77f`, −300, after +172 merged in) simplified the scanner and reducer
+pipelines. It first merged reducer-v2's committed work through `2a09890`, so that the combiner
+items would not be done twice.
+
+| Commit | What | Lines |
+|---|---|---:|
+| `88aea50` | reducer-v2 merged through `2a09890`: the combiner takes group ids and raw values from a scan, and folds each run of a group's rows in registers. | +172 |
+| `52ffa67` | A dictionary's entries are tested once per predicate, in one typed pass. `fill_dict_accept`, `entry_pass` and `fixed` go. | −66 |
+| `e0e1279` | Every page read begins and ends the same way (`levels`, `read_off`, `plain_values`), so the V2 page's NULL-count check is held once. | −45 |
+| `2e7d728` | Each scan measurement counted once. `CopyStats` goes; the pool's stats hold the scanner's `Counters`; `ScanMemory` holds only what the engine reserves; engine-v2 uses the scanner's clock. | −75 |
+| `c1d9709` | `Combines.holding` and the combiner's `forwarding` are read from the state they restated. | −4 |
+| `406e8b7` | One frame splitter (`stream::split`) for six hand-written WCS1 header walks, two of them in production. One fit loop (`frame::fitting`) for the combiner and `project_frames`, which also decodes with its file's `decode`. One `FrameStats` for the combiner's frames sent and the reducer's frames taken. | −60 |
+| `075d77f` | One find-or-insert, `table::group`, for the reducer's upsert and the combiner: it takes a new group's first row, so the reducer still copies a partial once. One `schema::key_len`. | −50 |
+
+| Crate | Step 5 | Step 6 |
+|---|---:|---:|
+| wcol-engine | 11,370 | 11,370 |
+| wcol-plan | 8,734 | 8,734 |
+| wcol-engine-v2 | 6,536 | 6,404 |
+| wcol-scanner-v2 | 5,540 | 5,429 |
+| wcol-reducer-v2 | 5,043 | 5,152 |
+| wcol-predicate | 1,754 | 1,754 |
+| wcol-reducer | 798 | 798 |
+| wcol, Wasm crates | 611 | 617 |
+| **Total** | **40,386** | **40,258** |
+
+The node Wasm is 999,099 bytes, 372,476 gzipped (1,036,214 / 397,700 with gzip pages). The
+coordinator Wasm is 1,665,754 bytes, 629,608 gzipped.
+
+Left as they were, and why:
+- **`int_plan` and `int_fold`** (about 680 lines with their tests). After `2a09890` they are no
+  faster overall: Q1, Q2, Q3 and Q7 on the 2M subset take 25.7 ms without them and 25.8 ms with
+  them, 10 runs each. But Q1, a filtered `COUNT(*)`, is 0.5 ms (12%) slower without them.
+  `agg::update` walks a selective filter's one-row runs, where the fold counts the selection's
+  set bits. They can go once `agg::update` counts kept rows from the selection.
+- **The reducer's drain onto the combiner's.** Encoding output takes at most 0.1 ms in any bench
+  query, and the reducer's finalize time is the rank cut: almost every query has a `LIMIT`. A
+  table drain would be a second output path beside the pass that pairs need, for no measurable
+  gain.
+- **The fused consumes' Eq and Gt arms in `dispatch.rs`.** One generic per integer width made the
+  file longer (284 to 319 lines), so only the page side was merged.
+- **`Combiner::partition`.** Only engine-v2's routing test uses it. Moving that test beside the
+  private `partition_of` means rewriting it in reducer-v2's tests, to save a 4-line accessor.
+- **`rows_left`, `Selection.rows` and `keys_hashed`.** The first two are read now
+  (`column.rs:588`, `selection.rs:51`). `keys_hashed`'s twin, `group_probes`, went in step 2.
+- **The page header copy** reduces copying rather than duplication.
+- **reducer-v2's `tests/sim.rs`** keeps its own two frame walks while that file has uncommitted
+  edits in the reducer-v2 checkout.
+
+At `075d77f`, all of these pass:
+- the Rust suite (815 tests, one fewer: `CopyStats`' own);
+- the TypeScript suite: 157 pass, 1 skipped;
+- clippy, with no new findings;
+- `RUNS=3 npm run bench:native`: 33 of 33 matched, 471 ms in all against 482 ms at the merge;
 - `npm run clickbench:local`: 52 queries ran, none failed, and 3 are unsupported;
 - in Parquet mode, 51 exported, and only Q0 and Q6 fail, as before.
 
@@ -363,6 +420,8 @@ default, and delete. `docs/wasm-size.md` measured the Wasm effect: −846 KB (�
   `clock.rs` beside `timings.rs`, and one of `keys_hashed`/`group_probes`.
 - A second decode path, `consume_plain_*`/`consume_dict` (`page.rs:398-631`) beside
   `read`/`decode` (~150 net if merged; this one is a merge, not a deletion).
+- (Step 6 merged the page side, held the counters once and derived the scan task's copies; see
+  "Progress".)
 
 ## Combiner and reducer
 
@@ -389,6 +448,10 @@ saves 150–250 lines:
 - the frame statistics code once (~20);
 - `group` and `apply_hashed` through one find-or-insert (~20);
 - three raw-value-to-state paths beside `agg::update`: `encode_one`, `int_fold`, `int_plan`.
+
+(Step 6 did all but the last: one frame splitter and fit loop, `schema::key_len`, one
+`FrameStats`, and `table::group` for both. `encode_one` is the forwarding path's encoder, and
+`int_fold`/`int_plan` still win on filtered `COUNT(*)`; see "Progress".)
 
 The structural win is the drain. A reducer that never spilled copies each group three times before
 the host copies it (`spill.rs:394-405`, `frame.rs:145-170`, `frame.rs:197`); the combiner copies

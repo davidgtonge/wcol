@@ -2,7 +2,7 @@
 //! there the counters stay 0. Each count is one clock read either side of a batch's work, not
 //! a row's.
 
-pub(crate) use wcol_scanner_v2::clock::{since, tick};
+pub(crate) use wcol_parquet::clock::{since, tick};
 
 /// Nanoseconds of a scan task's steps, by what they did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

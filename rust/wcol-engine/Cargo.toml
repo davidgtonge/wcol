@@ -12,7 +12,7 @@ compact-parquet-thrift = "0.4.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Every scan is sized and run with scanner v2. Its gzip pages come with `gzip`, so the default
 # Wasm stays Snappy only.
-wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-predicate = { path = "../wcol-predicate" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -22,7 +22,7 @@ dlmalloc = { version = "0.2", features = ["global"] }
 default = []
 # Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33). The default
 # build is Snappy only.
-gzip = ["wcol-scanner-v2/gzip"]
+gzip = ["wcol-parquet/gzip"]
 # The coordinator's K-means FFI. The node cdylib leaves this off.
 coordinator-iterative-ffi = []
 alloc-track-native = []
@@ -30,4 +30,4 @@ alloc-track-native = []
 test-fixtures = []
 native = []
 # Portable SIMD in scanner v2 / wcol-predicate. Requires nightly-2026-05-01.
-simd = ["wcol-scanner-v2/simd"]
+simd = ["wcol-parquet/simd"]

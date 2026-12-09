@@ -4,7 +4,6 @@
 //! [`plan_job`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node.
 
-use crate::formats::parquet::Plan;
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, ExecutionPlan, RootOutputKind, TaskProgram,
@@ -21,6 +20,7 @@ use crate::plan::result::{encode_result_columns, ResultColumn};
 use crate::plan::sql_parser::KMeansOptions;
 use crate::program::coordinator::CoordinatorStep;
 use wcol_engine_v2::scan_task::program::{RowSend, Rows, ScanOutput};
+use wcol_parquet::Plan;
 
 /// One footer the host read, in [`job_sources`] order.
 pub struct JobFooter {
@@ -591,7 +591,7 @@ fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
     for _ in 0..count {
         let file_size = take_u64(&mut cur)?;
         let footer = take_bytes(&mut cur)?;
-        let plan = crate::formats::parquet::plan_footer(footer, file_size)
+        let plan = wcol_parquet::plan_footer(footer, file_size)
             .map_err(|err| format!("parquet footer: {err:?}"))?;
         footers.push(JobFooter {
             file_size,
@@ -742,7 +742,7 @@ pub fn concat_program_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     for _ in 0..count {
         let file_size = take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
-        let plan = crate::formats::parquet::plan_footer(footer_bytes, file_size)
+        let plan = wcol_parquet::plan_footer(footer_bytes, file_size)
             .map_err(|err| format!("footer: {err}"))?;
         footers.push(plan);
     }

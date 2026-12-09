@@ -186,7 +186,7 @@ fn footer(file: &[u8]) -> JobFooter {
     let bytes = &file[n - 8 - len..n - 8];
     JobFooter {
         file_size: n as u64,
-        plan: wcol::formats::parquet::plan_footer(bytes, n as u64).unwrap(),
+        plan: wcol_parquet::plan_footer(bytes, n as u64).unwrap(),
         footer: bytes.to_vec(),
     }
 }

@@ -5,9 +5,9 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig};
 use wcol::plan::{plan_query_graph, OpKind, PhysicalPlannerConfig};
 use wcol_data::OwnedWcolBatch;
+use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();

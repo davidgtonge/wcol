@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
+use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -137,7 +137,7 @@ enum Cell {
 
 /// Every column of `path`, read back with scanner v2, the reader jobs use.
 fn read_back(path: &Path) -> Vec<Vec<Cell>> {
-    use wcol_scanner_v2::{footer, footer_budgets, Action, Config, Event, Scanner, HEADER_BYTES};
+    use wcol_parquet::{footer, footer_budgets, Action, Config, Event, Scanner, HEADER_BYTES};
     let bytes = fs::read(path).unwrap();
     let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
     let range = footer::metadata_range(bytes.len() as u64, tail).unwrap();
@@ -188,9 +188,9 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
 }
 
 /// Row `row` of a column scanner v2 gave, its dictionary ids resolved.
-fn cell(column: wcol_scanner_v2::Column<'_>, row: usize) -> Cell {
-    use wcol_scanner_v2::column::Entries;
-    use wcol_scanner_v2::Column;
+fn cell(column: wcol_parquet::Column<'_>, row: usize) -> Cell {
+    use wcol_parquet::column::Entries;
+    use wcol_parquet::Column;
     if column.present()[row] == 0 {
         return Cell::Null;
     }

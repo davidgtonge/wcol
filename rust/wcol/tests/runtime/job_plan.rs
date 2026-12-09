@@ -16,7 +16,6 @@ use jobs::{
     fixture_path, footer, footer_bytes, hits_subset_path, job, json_body, json_job, json_rows,
     native, native_answer, native_orders, query, same_answer,
 };
-use wcol::formats::parquet::plan_footer;
 use wcol::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol::plan::result::rows_json;
 use wcol::plan::{
@@ -25,6 +24,7 @@ use wcol::plan::{
 use wcol::program::coordinator::CoordinatorStep;
 use wcol_engine_v2::scan_task::program::ScanProgram;
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
+use wcol_parquet::plan_footer;
 
 const NULLS: &str = "duckdb_nulls.parquet";
 
@@ -523,7 +523,7 @@ const FULL_HITS_FOOTER: &str =
      the 500k sample plans these queries differently";
 
 /// The full hits footer: these planner decisions depend on its row groups and statistics.
-fn full_hits_footer() -> wcol::formats::parquet::Plan {
+fn full_hits_footer() -> wcol_parquet::Plan {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits.footer.bin");
     let bytes = std::fs::read(&path).expect(FULL_HITS_FOOTER);
     // The file's size is not in a cached footer: its chunks are taken to lie in the file.
@@ -535,7 +535,7 @@ fn hits_exchange_keys(sql: &str) -> Vec<u32> {
     use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
-    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(4);
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
@@ -568,7 +568,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
-    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let scans = |sql: &str| {
         let (exec, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, &config).unwrap();
@@ -643,7 +643,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     use wcol_data::RowBatchWcsEgress;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
-    let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
+    let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let late = |sql| plan_late_pick(sql, &objects, 32_768, &config).unwrap();

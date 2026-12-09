@@ -9,6 +9,7 @@ license = "MIT"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-engine = { path = "../wcol-engine", features = ["coordinator-iterative-ffi"] }
 wcol-plan = { path = "../wcol-plan" }
@@ -22,7 +23,6 @@ base64 = "0.22"
 [dev-dependencies]
 compact-parquet-thrift = "0.4.0"
 # Reads exported Parquet files back in tests, as jobs read them.
-wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 
 [features]
 default = []

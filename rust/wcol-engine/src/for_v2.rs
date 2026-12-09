@@ -51,25 +51,24 @@ pub mod query {
     pub use crate::ops::query::batch::BatchFilter;
     pub use crate::ops::query::float_key::{float_key, key_to_f64};
     pub use crate::ops::query::hll::Hll;
-    pub use crate::ops::query::physical_type::is_float;
     pub use crate::ops::query::{
         distinct_column, hashes_text_distinct, kind_tag, KIND_APPROX_DISTINCT,
     };
     pub use crate::ops::sort::{push_wide_integer_column, RowSortKey};
     pub use wcol_data::SelectionMask;
+    pub use wcol_parquet::physical_type::is_float;
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and
 /// ingress, the range split, the Parquet encoders, and the resident k-means.
 pub mod rows {
-    pub use crate::formats::parquet::{
-        export_sink_columns, sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
-        PartitionedParquetEncode,
-    };
+    pub use crate::formats::parquet::PartitionedParquetEncode;
     pub use crate::ops::iterative::resident::ResidentExec;
     pub use crate::ops::sort::{rows_by_id, sort_rows};
     pub use crate::ops::{split_owned_batch, ProjectOp, RangePartitionPlan, TopKOp};
+    pub use crate::program::coordinator::export_sink_columns;
     pub use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
+    pub use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 }
 
 /// What scanner v2 reads with: its sizing and footer, claims, and row ids.

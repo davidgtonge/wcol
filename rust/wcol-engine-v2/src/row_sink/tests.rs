@@ -1,5 +1,5 @@
 use super::*;
-use wcol_engine::for_v2::rows::ParquetSinkColumn;
+use wcol_parquet::ParquetSinkColumn;
 
 /// A sink holding one Parquet file of ten rows in row groups of four.
 fn ended_file() -> RowSink {

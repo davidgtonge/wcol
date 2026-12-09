@@ -10,9 +10,9 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
 
-use wcol_scanner_v2::column::{ColumnError, Entries};
-use wcol_scanner_v2::schedule::Op;
-use wcol_scanner_v2::{reservation, Action, Batch, Column, Error, Event, Scanner};
+use wcol_parquet::column::{ColumnError, Entries};
+use wcol_parquet::schedule::Op;
+use wcol_parquet::{reservation, Action, Batch, Column, Error, Event, Scanner};
 
 use super::scan_memory::ScanMemory;
 
@@ -89,7 +89,7 @@ struct Lending {
     rows_lent: u64,
     row_ids: Option<RowIds>,
     /// Planned-column roles. Empty: every column is lent.
-    roles: Vec<wcol_scanner_v2::ColumnRole>,
+    roles: Vec<wcol_parquet::ColumnRole>,
 }
 
 /// The row-id column, allocated for a whole batch at open.
@@ -222,7 +222,7 @@ impl ParquetScanV2 {
     }
 
     /// Compile fused filters. `specs` use planned column indexes (footer order).
-    pub fn set_fusion(&mut self, fusion: wcol_scanner_v2::Fusion) -> Result<(), String> {
+    pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> Result<(), String> {
         let roles = fusion.roles.clone();
         let fused = !fusion.specs.is_empty();
         self.scanner
@@ -236,7 +236,7 @@ impl ParquetScanV2 {
     }
 
     /// Encoding-level kernel coverage for this scan so far.
-    pub fn counters(&self) -> wcol_scanner_v2::Counters {
+    pub fn counters(&self) -> wcol_parquet::Counters {
         let mut counters = self.scanner.counters();
         counters.materialized_bytes += self.lending.dict_copied;
         counters
@@ -251,7 +251,7 @@ impl ParquetScanV2 {
     }
 
     /// Exclusive nanoseconds of page load versus value decode.
-    pub fn source_ns(&self) -> wcol_scanner_v2::SourceNs {
+    pub fn source_ns(&self) -> wcol_parquet::SourceNs {
         self.scanner.source_ns()
     }
 
@@ -609,11 +609,11 @@ fn fill_row_ids(
     Ok(())
 }
 
-fn lent_slot(roles: &[wcol_scanner_v2::ColumnRole], k: usize) -> bool {
+fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
     roles
         .get(k)
         .copied()
-        .unwrap_or(wcol_scanner_v2::ColumnRole::Materialize)
+        .unwrap_or(wcol_parquet::ColumnRole::Materialize)
         .materialize()
 }
 

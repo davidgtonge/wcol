@@ -469,8 +469,8 @@ dependencies = [
  "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
+ "wcol-parquet",
  "wcol-plan",
- "wcol-scanner-v2",
 ]
 
 [[package]]
@@ -497,8 +497,8 @@ dependencies = [
  "dlmalloc",
  "thiserror",
  "wcol-data",
+ "wcol-parquet",
  "wcol-predicate",
- "wcol-scanner-v2",
  "xxhash-rust",
 ]
 
@@ -509,8 +509,8 @@ dependencies = [
  "compact-parquet-thrift",
  "wcol-data",
  "wcol-engine",
+ "wcol-parquet",
  "wcol-reducer-v2",
- "wcol-scanner-v2",
 ]
 
 [[package]]
@@ -519,6 +519,18 @@ version = "0.1.0"
 dependencies = [
  "wcol-engine",
  "wcol-engine-v2",
+]
+
+[[package]]
+name = "wcol-parquet"
+version = "0.1.0"
+dependencies = [
+ "compact-parquet-thrift",
+ "crc32fast",
+ "flate2",
+ "miniz_oxide",
+ "wcol-data",
+ "wcol-predicate",
 ]
 
 [[package]]
@@ -531,6 +543,7 @@ dependencies = [
  "wcol-data",
  "wcol-engine",
  "wcol-engine-v2",
+ "wcol-parquet",
 ]
 
 [[package]]
@@ -560,18 +573,6 @@ dependencies = [
  "wcol-engine",
  "wcol-engine-v2",
  "xxhash-rust",
-]
-
-[[package]]
-name = "wcol-scanner-v2"
-version = "0.1.0"
-dependencies = [
- "compact-parquet-thrift",
- "crc32fast",
- "flate2",
- "miniz_oxide",
- "wcol-engine",
- "wcol-predicate",
 ]
 
 [[package]]

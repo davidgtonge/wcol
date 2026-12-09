@@ -6,9 +6,9 @@ use compact_parquet_thrift::pages::{
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
-use wcol::formats::parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
 use wcol_data::OwnedWcolBatch;
 use wcol_data::{DictionaryValues, SelectionMask};
+use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -288,7 +288,7 @@ fn parquet_encode_memory_budget_fixed_at_open() {
 
 #[test]
 fn no_batch_only_parquet_export_api() {
-    let src = include_str!("../../../wcol-engine/src/formats/parquet/encode.rs");
+    let src = include_str!("../../../wcol-parquet/src/writer.rs");
     assert!(
         !src.contains("write_batch"),
         "batch-only export API must not exist"

@@ -1,7 +1,7 @@
 //! What a scan reserves, by part, so reservations can be sized from use rather than from
 //! bounds alone: the most of each scanner part a scan held is in the scanner's own counters.
 
-use wcol_scanner_v2::Reservation;
+use wcol_parquet::Reservation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanMemory {

@@ -439,7 +439,7 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   `ParquetScanV2::lent`, which rebuilds the views over `Scanner::lent` without advancing row
   ids or dictionaries, re-runs the filter, and goes on from that row. Nothing is copied.
   Passed rows are counted once, on the batch's first take.
-  - **`Scanner::lent`** (`wcol-scanner-v2/src/lib.rs`, signed off again by the user
+  - **`Scanner::lent`** (`wcol-parquet/src/lib.rs`, signed off again by the user
     2026-12-06): the batch the last step lent, until the next step; `None` after a step that lent
     none, or a failed scan. `step` and `lent` build the `Batch` with one function. The sim's
     host takes half its batches through `lent`, after filling a read's buffer early, and

@@ -7,9 +7,9 @@ use compact_parquet_thrift::encode::{
     UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
-use wcol::formats::parquet::open_plan;
 use wcol::plan::concat_program_from_footers;
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
+use wcol_parquet::open_plan;
 
 fn write_three_row_group_fixture(path: &PathBuf) {
     write_fixture(
@@ -98,10 +98,10 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
     (output, reads)
 }
 
-fn footer_plan(output: &[u8]) -> wcol::formats::parquet::Plan {
+fn footer_plan(output: &[u8]) -> wcol_parquet::Plan {
     let tail: [u8; 8] = output[output.len() - 8..].try_into().unwrap();
     let range = footer_range(output.len() as u64, &tail).unwrap();
-    wcol::formats::parquet::plan_footer(
+    wcol_parquet::plan_footer(
         &output[range.start as usize..range.end as usize],
         output.len() as u64,
     )

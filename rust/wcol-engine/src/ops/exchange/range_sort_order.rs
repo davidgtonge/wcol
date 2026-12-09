@@ -8,11 +8,11 @@ use compact_parquet_thrift::pages::{
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 
 use super::{compare_composite, row_composite, split_owned_batch, RangePartitionPlan};
-use crate::formats::parquet::{ParquetEncode, ParquetEncodeConfig};
 use crate::ops::sort::sort_rows;
 use crate::ops::sort::RowSortKey;
 use crate::program::types::{Literal, SortKey, SortTarget};
 use wcol_data::{OwnedWcolBatch, WcolColumn};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig};
 
 type Cell = Option<i64>;
 type Row = Vec<Cell>;

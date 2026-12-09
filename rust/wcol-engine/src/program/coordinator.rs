@@ -21,6 +21,20 @@ pub struct ExportColumn {
     pub type_length: i32,
 }
 
+/// The sink columns a coordinator's Parquet step names, in order.
+pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::ParquetSinkColumn> {
+    columns
+        .iter()
+        .map(|column| wcol_parquet::ParquetSinkColumn {
+            name: column.name.clone(),
+            optional: column.optional,
+            physical: column.physical,
+            type_length: column.type_length,
+            date: false,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorStep {
     Project(Vec<u32>),

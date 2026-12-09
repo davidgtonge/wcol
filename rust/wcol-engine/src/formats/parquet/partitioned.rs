@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::ops::ProjectOp;
 use wcol_data::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
 
-use super::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 pub const FRAME_OPEN: u8 = 1;
 pub const FRAME_DATA: u8 = 2;

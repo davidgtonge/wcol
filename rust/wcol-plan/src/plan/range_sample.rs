@@ -102,7 +102,7 @@ fn scalar_at_quantile(
         }
     }
 
-    if crate::ops::query::physical_type::is_float(physical) {
+    if wcol_parquet::physical_type::is_float(physical) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
@@ -115,7 +115,7 @@ fn scalar_at_quantile(
         }
     }
 
-    if crate::ops::query::physical_type::is_bytes(physical) {
+    if wcol_parquet::physical_type::is_bytes(physical) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),

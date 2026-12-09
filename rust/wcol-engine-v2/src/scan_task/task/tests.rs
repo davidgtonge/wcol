@@ -121,7 +121,7 @@ fn a_compare_filter_opens_with_scanner_fusion() {
 #[test]
 fn fused_scan_starts_with_zero_counters() {
     let task = opened(vec![gt_zero()], rows(RowSend::Coordinator)).unwrap();
-    assert_eq!(task.counters(), wcol_scanner_v2::Counters::default());
+    assert_eq!(task.counters(), wcol_parquet::Counters::default());
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn fused_plus_residual_without_output_is_both() {
     ];
     let program = program(filter, count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2]).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_scanner_v2::ColumnRole::Both);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Both);
     assert_eq!(split.fused.specs.len(), 1);
     assert_eq!(split.remaining.len(), 1);
 }
@@ -145,10 +145,7 @@ fn fused_plus_residual_without_output_is_both() {
 fn fused_only_without_output_is_filter_mask() {
     let program = program(vec![gt_zero()], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2]).unwrap();
-    assert_eq!(
-        split.fused.roles[0],
-        wcol_scanner_v2::ColumnRole::FilterMask
-    );
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
     assert!(split.remaining.is_empty());
 }
 

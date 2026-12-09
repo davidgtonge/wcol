@@ -18,9 +18,9 @@ pub struct ChunkMeta {
     pub codec: i32,
     /// Its pages' bytes once decompressed, headers included.
     pub uncompressed: u64,
-    /// The encodings its data pages may use ([`crate::formats::parquet::Chunk::encodings`]).
+    /// The encodings its data pages may use ([`wcol_parquet::footer_plan::Chunk::encodings`]).
     pub encodings: Option<u64>,
-    /// Its dictionary page's bytes on disk ([`crate::formats::parquet::Chunk::dictionary_bytes`]).
+    /// Its dictionary page's bytes on disk ([`wcol_parquet::footer_plan::Chunk::dictionary_bytes`]).
     pub dictionary_bytes: Option<u64>,
     /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
     pub int_range: Option<(i64, i64)>,
@@ -79,11 +79,7 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 
 impl ParquetMetadataCatalog {
     /// One table backed by one Parquet object, from that object's cached footer.
-    pub fn from_footer(
-        table: &str,
-        object_id: &str,
-        footer: &crate::formats::parquet::Plan,
-    ) -> Self {
+    pub fn from_footer(table: &str, object_id: &str, footer: &wcol_parquet::Plan) -> Self {
         Self::from_footers(table, &[(object_id, footer)])
     }
 
@@ -93,9 +89,10 @@ impl ParquetMetadataCatalog {
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
-    pub fn from_footers(table: &str, objects: &[(&str, &crate::formats::parquet::Plan)]) -> Self {
-        use crate::formats::parquet::{
-            leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, Chunk,
+    pub fn from_footers(table: &str, objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
+        use wcol_parquet::footer_plan::Chunk;
+        use wcol_parquet::{
+            leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,
         };
         let leaves = objects
             .first()

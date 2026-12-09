@@ -1,5 +1,5 @@
 use super::*;
-use wcol_scanner_v2::column::Problem;
+use wcol_parquet::column::Problem;
 
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
@@ -48,7 +48,7 @@ fn reads_in_flight_have_tickets_apart_from_claims() {
 
 #[test]
 fn filter_mask_slots_are_not_lent() {
-    use wcol_scanner_v2::ColumnRole;
+    use wcol_parquet::ColumnRole;
     assert!(lent_slot(&[], 0));
     assert!(!lent_slot(&[ColumnRole::FilterMask], 0));
     assert!(lent_slot(&[ColumnRole::Both], 0));
@@ -106,9 +106,10 @@ fn dictionaries_are_widened_as_the_engine_holds_them() {
 /// types that do not grow are not charged twice over.
 #[test]
 fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
-    use wcol_scanner_v2::codec::Codec;
-    use wcol_scanner_v2::encoding::{Encoding, Physical};
-    use wcol_scanner_v2::footer::{self, Footer};
+    use wcol_parquet::codec::Codec;
+    use wcol_parquet::encoding::{Encoding, Physical};
+    use wcol_parquet::footer;
+    use wcol_parquet::footer::Footer;
     let footer_of = |physical| {
         let column = footer::Leaf::flat("c", physical, false);
         let chunk = footer::Chunk {

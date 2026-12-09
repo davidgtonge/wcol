@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use wcol::formats::parquet::{alloc_track, plan_footer};
+use wcol::formats::parquet::alloc_track;
 use wcol::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
 use wcol::plan::result::rows_json;
 use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order, TaskProgram};
+use wcol_parquet::plan_footer;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;

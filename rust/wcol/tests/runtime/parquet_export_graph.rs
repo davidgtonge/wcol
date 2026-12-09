@@ -1,7 +1,6 @@
 //! Execution graph shape for hash shard export and range-sort parquet.
 
 use std::path::PathBuf;
-use wcol::formats::parquet::{open_plan, plan_footer};
 use wcol::plan::execution_graph::{
     plan_range_exchange, ExecutionPlan, RootOutputKind, WHOLE_STREAM,
 };
@@ -9,6 +8,7 @@ use wcol::plan::job::{JobRequest, NamedObject, ObjectLocation};
 use wcol::plan::job_plan::{plan_job, JobFooter, JobPlan};
 use wcol::plan::{PhysicalPlannerConfig, TaskProgram};
 use wcol_engine_v2::finalise::FinaliseInput;
+use wcol_parquet::{open_plan, plan_footer};
 
 fn duckdb_footer() -> JobFooter {
     let path =

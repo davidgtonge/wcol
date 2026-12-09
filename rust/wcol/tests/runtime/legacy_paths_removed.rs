@@ -47,7 +47,7 @@ fn rust_src_has_no_retired_legacy_symbols() {
 #[test]
 fn engine_modules_have_no_sql_entry() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../wcol-engine/src");
-    let engine = ["formats", "stream", "ops", "exec", "ir", "program"];
+    let engine = ["formats", "ops", "exec", "program"];
     let mut hits = Vec::new();
     for dir_name in engine {
         let dir = src.join(dir_name);

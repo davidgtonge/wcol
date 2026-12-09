@@ -8,9 +8,9 @@ mod jobs;
 use std::path::PathBuf;
 
 use jobs::{native, run_finaliser};
-use wcol::formats::parquet::open_plan;
 use wcol::plan::result::rows_json;
 use wcol::plan::{plan_query_job, ExecutionPlan, Order, PhysicalPlannerConfig, RootOutputKind};
+use wcol_parquet::open_plan;
 
 fn fixture() -> PathBuf {
     fixture_named("duckdb_nulls.parquet")

@@ -6,11 +6,11 @@
 
 use std::path::PathBuf;
 
-use wcol::formats::parquet::plan_footer;
 use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
 use wcol::plan::result::rows_json;
 use wcol::plan::{run_native, ExecutionPlan, Order};
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
+use wcol_parquet::plan_footer;
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
 pub const BATCH_ROWS: u32 = 1024;

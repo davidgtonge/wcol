@@ -13,9 +13,9 @@ use crate::port_budget::Slots;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::AggExpr;
 use wcol_engine::for_v2::program::{check_aggregates, AggKind, HashReducerProgram};
-use wcol_engine::for_v2::query::is_float;
 use wcol_engine::for_v2::query::{distinct_column, hashes_text_distinct, kind_tag};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
+use wcol_parquet::physical_type::is_float;
 
 /// Bytes per spill write and per merge read: the engine's smallest run read.
 const IO_BYTES: usize = 256 * 1024;

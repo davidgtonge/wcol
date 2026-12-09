@@ -1,8 +1,8 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
-use wcol_scanner_v2::codec::Codec;
-use wcol_scanner_v2::encoding::Physical;
-use wcol_scanner_v2::footer::Unsupported;
+use wcol_parquet::codec::Codec;
+use wcol_parquet::encoding::Physical;
+use wcol_parquet::footer::Unsupported;
 
 const ZSTD: i32 = 6;
 

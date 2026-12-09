@@ -9,7 +9,7 @@ members = [
   "wcol-coordinator-wasm",
   "wcol-reducer",
   "wcol-reducer-v2",
-  "wcol-scanner-v2",
+  "wcol-parquet",
   "wcol-predicate",
 ]
 resolver = "2"
@@ -22,7 +22,7 @@ strip = true
 
 # Scanner v2's differential tests decode the hits subset with both scanners. At opt-level 1 they
 # finish in seconds rather than minutes, with overflow checks and debug assertions still on.
-[profile.dev.package.wcol-scanner-v2]
+[profile.dev.package.wcol-parquet]
 opt-level = 1
 [profile.dev.package.compact-parquet-thrift]
 opt-level = 1

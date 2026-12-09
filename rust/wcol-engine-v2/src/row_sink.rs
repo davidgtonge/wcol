@@ -6,9 +6,9 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_engine::for_v2::rows::{
-    sink_columns, split_owned_batch, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn,
-    PartitionedParquetEncode, RangePartitionPlan, ResidentExec,
+    split_owned_batch, PartitionedParquetEncode, RangePartitionPlan, ResidentExec,
 };
+use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::scan_task::program::RowSend;
 

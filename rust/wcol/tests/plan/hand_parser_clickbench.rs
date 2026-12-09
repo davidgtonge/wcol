@@ -19,7 +19,7 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
         return;
     }
     let tsv = root().join("scripts/clickbench-queries.tsv");
-    let (_file, footer) = wcol::open_plan(&schema).unwrap();
+    let (_file, footer) = wcol_parquet::open_plan(&schema).unwrap();
     let metadata = ParquetMetadataCatalog::from_footer("hits", "hits_subset_500k.parquet", &footer);
     let nodes = [NodeId(0), NodeId(1)];
     let config = PhysicalPlannerConfig::default();

@@ -26,8 +26,5 @@ static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
     wcol_plan::plan::host_ffi::EXPORTED_FFI_LEN] = wcol_plan::plan::host_ffi::EXPORTED_FFI;
 
 pub use exec::runtime::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
-#[cfg(not(target_arch = "wasm32"))]
-pub use formats::parquet::open_plan;
-pub use formats::parquet::{Leaf, ParquetEncode, ParquetEncodeConfig, Plan};
 pub use ops::query::SelectionMask;
 pub use wcol_engine::spill;

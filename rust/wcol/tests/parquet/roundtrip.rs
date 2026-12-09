@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use compact_parquet_thrift::encode::{
     scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY, UNCOMPRESSED,
 };
-use wcol::open_plan;
+use wcol_parquet::open_plan;
 
 fn fixture() -> Vec<u8> {
     let rows = 4i64;

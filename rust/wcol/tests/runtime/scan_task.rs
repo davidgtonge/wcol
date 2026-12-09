@@ -10,13 +10,13 @@ use std::path::Path;
 
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
-use wcol::formats::parquet::open_plan;
 use wcol::plan::result::{rows_json, ResultColumn};
 use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 use wcol::program::row_id::{row_id, RowPosition};
 use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_engine_v2::scan_task::program::{ScanOutput, ScanProgram};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
+use wcol_parquet::open_plan;
 
 const BATCH_ROWS: u32 = 1000;
 

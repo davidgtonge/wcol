@@ -4,9 +4,9 @@
 
 use std::fmt;
 
-use wcol_scanner_v2::encoding::{Encoding, Physical};
-use wcol_scanner_v2::footer::{Chunk, Footer, FooterError, Leaf};
-use wcol_scanner_v2::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
+use wcol_parquet::encoding::{Encoding, Physical};
+use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
+use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::program::IngestGroup;

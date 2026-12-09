@@ -5,7 +5,6 @@
 pub mod batch;
 pub mod float_key;
 pub mod hll;
-pub mod physical_type;
 
 use crate::program::types::{AggExpr, AggKind, Predicate};
 pub use wcol_data::catalog::CatalogColumn;

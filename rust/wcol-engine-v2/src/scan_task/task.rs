@@ -269,7 +269,7 @@ impl ScanTask {
     }
 
     /// Encoding-level kernel coverage, including residual batch-filter rows.
-    pub fn counters(&self) -> wcol_scanner_v2::Counters {
+    pub fn counters(&self) -> wcol_parquet::Counters {
         let mut counters = self.source.counters();
         counters.residual_rows += self.residual_rows;
         counters
@@ -556,7 +556,7 @@ impl Combines {
 }
 
 struct FusionSplit {
-    fused: wcol_scanner_v2::Fusion,
+    fused: wcol_parquet::Fusion,
     remaining: Vec<Predicate>,
 }
 
@@ -585,20 +585,20 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
         specs.push(spec);
         spec_from_filter.push(i);
     }
-    let meta: Vec<wcol_scanner_v2::ColumnMeta> = planned
+    let meta: Vec<wcol_parquet::ColumnMeta> = planned
         .iter()
         .map(|&catalog_id| {
             let col = &program.catalog[catalog_id as usize];
-            wcol_scanner_v2::ColumnMeta {
+            wcol_parquet::ColumnMeta {
                 kind: match col.physical {
-                    6 | 7 => wcol_scanner_v2::ColumnKind::Text,
-                    _ => wcol_scanner_v2::ColumnKind::Number,
+                    6 | 7 => wcol_parquet::ColumnKind::Text,
+                    _ => wcol_parquet::ColumnKind::Number,
                 },
                 physical: col.physical,
             }
         })
         .collect();
-    let plan = wcol_scanner_v2::plan_fusion(&specs, &meta);
+    let plan = wcol_parquet::plan_fusion(&specs, &meta);
     let mut fused_slots = vec![false; planned.len()];
     let mut residual_slots = vec![false; planned.len()];
     for &i in &plan.residual {
@@ -608,13 +608,13 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
     for spec in &plan.accepted {
         fused_slots[spec.column() as usize] = true;
     }
-    let mut roles = vec![wcol_scanner_v2::ColumnRole::Materialize; planned.len()];
+    let mut roles = vec![wcol_parquet::ColumnRole::Materialize; planned.len()];
     for (i, &catalog_id) in planned.iter().enumerate() {
         let materialize = needed.iter().any(|&id| id == catalog_id) || residual_slots[i];
-        roles[i] = wcol_scanner_v2::ColumnRole::from_usage(materialize, fused_slots[i]);
+        roles[i] = wcol_parquet::ColumnRole::from_usage(materialize, fused_slots[i]);
     }
     Ok(FusionSplit {
-        fused: wcol_scanner_v2::Fusion {
+        fused: wcol_parquet::Fusion {
             roles,
             specs: plan.accepted,
         },

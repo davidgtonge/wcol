@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 
-use crate::formats::parquet::Plan;
 use crate::plan::coordinator_fragment::CoordinatorStep;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
@@ -27,6 +26,7 @@ use crate::plan::sql_parser::OutputItem;
 use crate::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use crate::program::types::{Literal, Predicate, SortKey, SortTarget};
 use crate::program::NodeId;
+use wcol_parquet::Plan;
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;

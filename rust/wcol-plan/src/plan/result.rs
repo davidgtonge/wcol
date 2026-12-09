@@ -205,7 +205,8 @@ pub fn export_steps(
             .get(column as usize)
             .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
-    use crate::ops::query::physical_type::{self, DOUBLE, INT64};
+    use wcol_parquet::physical_type;
+    use wcol_parquet::physical_type::{DOUBLE, INT64};
     let float = physical_type::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {

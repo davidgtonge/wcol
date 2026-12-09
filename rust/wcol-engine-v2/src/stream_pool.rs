@@ -38,7 +38,7 @@ pub struct PipelineStats {
     /// Nanoseconds copying reducer output into the slot.
     pub reduce_output_ns: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
-    pub scanner: wcol_scanner_v2::Counters,
+    pub scanner: wcol_parquet::Counters,
     /// Scan memory reserved, each part's largest across scans.
     pub scan_memory: crate::scan_task::ScanMemory,
 }

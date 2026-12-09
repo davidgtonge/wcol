@@ -1,5 +1,4 @@
 use super::*;
-use crate::formats::parquet::{open_plan, Plan};
 use crate::plan::host::V2Refusal;
 use crate::plan::physical_plan::NodeId;
 use crate::plan::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
@@ -8,6 +7,7 @@ use crate::program::HashReducerProgram;
 use std::path::PathBuf;
 use wcol_engine_v2::finalise::FinaliseInput;
 use wcol_engine_v2::scan_task::program::ScanOutput;
+use wcol_parquet::{open_plan, Plan};
 
 fn graph_tasks(exec: &ExecutionPlan) -> &[ExecutionTask] {
     let ExecutionPlan::Graph { tasks, .. } = exec else {

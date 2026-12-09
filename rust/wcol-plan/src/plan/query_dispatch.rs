@@ -2,7 +2,6 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
 
-use crate::formats::parquet::{plan_footer, Plan};
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
@@ -28,6 +27,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
 use wcol_engine_v2::scan_task::program::{ScanProgram, ScanSource};
+use wcol_parquet::{plan_footer, Plan};
 
 /// One worker slot's scan and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,7 +46,7 @@ pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
         .iter()
         .map(|leaf| CatalogColumn {
             name: leaf.name.clone(),
-            kind: if crate::ops::query::physical_type::is_bytes(leaf.physical) {
+            kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
                 ColumnKind::Text
             } else {
                 ColumnKind::Number
@@ -64,7 +64,7 @@ fn row_id_catalog_column() -> CatalogColumn {
     CatalogColumn {
         name: "__row_id".to_string(),
         kind: ColumnKind::Number,
-        physical: crate::ops::query::physical_type::INT64,
+        physical: wcol_parquet::physical_type::INT64,
         type_length: 0,
         max_def: 0,
         max_rep: 0,
@@ -129,7 +129,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> Result<(WcolLogicalPlan, Vec<Output
         .iter()
         .map(|leaf| Column {
             name: leaf.name.as_str(),
-            kind: if crate::ops::query::physical_type::is_bytes(leaf.physical) {
+            kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
                 ColumnKind::Text
             } else {
                 ColumnKind::Number

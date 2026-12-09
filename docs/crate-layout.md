@@ -24,10 +24,9 @@ production lines, counted correctly.
   the planner after decoding the finaliser's row frames a second time.
 - **Every crate move is a move, not a rewrite.** The only code changes beyond deletions are the
   duplicate merges, and only those touch hot paths.
-- **`loc.py` counts test modules in their own files as production**: 985 lines at `534b7d5`
-  (`range_sort_order.rs`, three `testutil`/`testing` modules, the scan fixtures). Production Rust
-  is about 38,930 lines, not 39,919. The counter gets fixed before the final recount, and the
-  baseline is recounted with it.
+- **`loc.py` counts some test code as production**: 603 lines at `534b7d5`, such as
+  `range_sort_order.rs` and the scan fixtures. Production Rust there is 39,316 lines, not 39,919.
+  Step 5 replaced the counter with `npm run loc` and recounted ([baseline](baseline.md)).
 
 ## Target layout
 
@@ -247,6 +246,14 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
       footer-only answer has no Parquet export.
     - Production lines: 38,849 → 38,755 at `731bb12` → 38,598 now. The −157 is mostly the
       deleted re-export files.
+- **Step 5, 2026-12-09: a clean baseline**, at `ac48a34`, in [baseline.md](baseline.md) with
+  the command for each measure.
+  - `npm run loc` (`scripts/loc.ts`) replaces the scratchpad counter. It walks each crate's
+    module tree, so test files need no hand-kept list.
+  - Production lines are 39,316 at `534b7d5`, 38,182 at `731bb12` and 37,983 now. The old
+    counter said 39,919, 38,755 and 38,598.
+  - Correctness, bench, memory and Wasm are as recorded under step 4. Native peak memory is the
+    same byte for byte before and after the moves, on every query.
 
 ## Definition of done
 

@@ -69,9 +69,8 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());
             out.push(match root_output {
-                RootOutputKind::Partial => 0,
-                RootOutputKind::Rows => 1,
-                RootOutputKind::Parquet => 2,
+                RootOutputKind::Rows => 0,
+                RootOutputKind::Parquet => 1,
             });
             if use_v3 {
                 encode_output_trailer(&mut out, output.as_ref(), finalizer);

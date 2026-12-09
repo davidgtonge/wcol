@@ -134,9 +134,6 @@ impl PartitionedParquetEncode {
     /// Append the batch's selected rows to their partitions' files, opening and closing
     /// files as needed. Their frames wait for [`Self::take_output`].
     pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if !batch.is_row_batch() {
-            return Err("partitioned parquet sink expects row batches".to_string());
-        }
         let rows = batch.row_count();
         if rows == 0 {
             return Ok(());

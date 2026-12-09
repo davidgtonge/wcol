@@ -144,8 +144,8 @@ impl PhysicalPlannerConfig {
     }
 }
 
-/// Bytes charged per group when no measured size is available.
-pub const ESTIMATED_GROUP_BYTES: u64 = crate::ops::aggregate::ESTIMATED_GROUP_BYTES;
+/// Bytes charged per group when no measured size is available, hash-table overhead included.
+pub const ESTIMATED_GROUP_BYTES: u64 = 384;
 
 /// Power-of-two reducer count for `groups` distinct keys. `1` keeps the gather plan.
 pub fn hash_reducer_count(

@@ -118,7 +118,7 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
         runs = Math.max(runs, info.spillRuns ?? 0);
       },
     });
-    const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows }, planned.rowCap)) as {
+    const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as {
       rows?: unknown[];
     };
     assert.ok((parsed.rows?.length ?? 0) > 0, "spill stress returned no rows");

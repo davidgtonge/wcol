@@ -92,8 +92,7 @@ export type PlannedQueryOptions = {
 };
 
 export type PlannedQueryResult = {
-  partial: Uint8Array;
-  rows?: Uint8Array;
+  rows: Uint8Array;
   plannedRequests: number;
   plannedBytes: number;
 };
@@ -112,7 +111,7 @@ export async function runPlannedQuery(
     maxRowGroups: options.maxRowGroups,
   });
   if (dispatch.kind === "footer") {
-    return { partial: new Uint8Array(), rows: dispatch.rows, plannedRequests: 0, plannedBytes: 0 };
+    return { rows: dispatch.rows, plannedRequests: 0, plannedBytes: 0 };
   }
   const scanTasks = dispatch.tasks.filter((task) => edgesInto(task.id, dispatch.edges).length === 0);
   const plannedRequests = scanTasks.reduce((n, task) => n + task.requestCount, 0);
@@ -123,10 +122,7 @@ export async function runPlannedQuery(
   } else {
     bytes = await runGatherGraph(wasm, dispatch, options.readAt);
   }
-  if (dispatch.rootOutput === "rows") {
-    return { partial: new Uint8Array(), rows: bytes, plannedRequests, plannedBytes };
-  }
-  return { partial: bytes, plannedRequests, plannedBytes };
+  return { rows: bytes, plannedRequests, plannedBytes };
 }
 
 /** Run one node scan program against object-store reads (stream pool). */

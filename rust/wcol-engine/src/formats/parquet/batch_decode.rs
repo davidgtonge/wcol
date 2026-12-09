@@ -239,20 +239,12 @@ impl ParquetDecode {
         }
     }
 
-    pub fn group_count(&self) -> usize {
-        self.groups.len()
-    }
-
     /// The [`Self::queued_groups`] by row group id.
     pub fn queued_row_groups(&self) -> impl Iterator<Item = u32> + '_ {
         self.groups
             .iter()
             .skip(self.group_at)
             .map(|group| group.row_group)
-    }
-
-    pub fn rows_at(&self, index: usize) -> u64 {
-        self.groups.get(index).map(|g| g.rows).unwrap_or(0)
     }
 
     pub fn ingest_complete(&self) -> bool {

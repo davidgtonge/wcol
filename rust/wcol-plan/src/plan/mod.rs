@@ -29,7 +29,7 @@ pub use crate::program::{
     dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
     IngestMemoryProfile,
 };
-pub use bind::{columns_for_sql, output_columns_for_rows, row_order_columns};
+pub use bind::columns_for_sql;
 pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
 };

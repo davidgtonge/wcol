@@ -269,7 +269,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         rows.set(part, at);
         at += part.byteLength;
       }
-      const json = JSON.parse(resultJson(coordinator, plan, { rows }, planned.rowCap)) as { rows?: unknown[][] };
+      const json = JSON.parse(resultJson(coordinator, plan, rows, planned.rowCap)) as { rows?: unknown[][] };
       const ours = (json.rows ?? []).map((row) => row.map((value) => (value === null ? null : String(value))));
       assert.deepEqual(ours, [["1", String(totalRows)]]);
     } finally {

@@ -35,8 +35,8 @@ pub struct NodeProgram {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueryDispatch {
-    /// Run every program, then merge their partials with `ReduceOp` (the plan's exchange and
-    /// final aggregate).
+    /// Aggregate job: run every scan program. The graph's reducers and finaliser merge their
+    /// groups (the plan's exchange and final aggregate).
     Nodes(Vec<NodeProgram>),
     /// The footer answers the query, with no node work: its one row, as the row frames a root
     /// task sends.
@@ -196,6 +196,11 @@ pub(crate) fn scans_whole(
     }))
 }
 
+/// The bytes a scan's combiner holds before it sends its groups on. Linear memory never
+/// shrinks, so a flush's peak is the scan's: at 16 MiB, scans combining URLs ran out of memory
+/// beside their pipes.
+pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The scan task program for `fragment`, or why the task cannot run it yet. A job it cannot
 /// run fails here, before any program is encoded.
 fn v2_scan_program(
@@ -203,10 +208,8 @@ fn v2_scan_program(
     catalog: &[CatalogColumn],
     fragment: &NodeFragment,
 ) -> Result<Vec<u8>, V2Refusal> {
-    use wcol_engine::ops::aggregate::COMBINER_FLUSH_BYTES;
     use wcol_engine_v2::scan_task::program::{encode_scan_program, scan_program};
-    // A combiner holds what the engine's scan-side combiner does before it flushes.
-    let program = scan_program(batch_rows, catalog, fragment, COMBINER_FLUSH_BYTES)
+    let program = scan_program(batch_rows, catalog, fragment, COMBINER_BYTES)
         .map_err(V2Refusal::ScanProgram)?;
     wcol_engine_v2::scan_task::task::check(&program).map_err(V2Refusal::ScanTask)?;
     Ok(encode_scan_program(&program))

@@ -19,10 +19,6 @@ impl FilterOp {
         Ok(Self { filter })
     }
 
-    pub fn from_batch(filter: BatchFilter) -> Self {
-        Self { filter }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.filter.is_empty()
     }
@@ -72,7 +68,7 @@ impl Operator for FilterOp {
 mod tests {
     use super::*;
     use crate::ir::{CmpOp, ColumnKind, Predicate, Scalar};
-    use crate::stream::OwnedWcolBatch;
+    use crate::stream::{OwnedWcolBatch, WcolColumn};
 
     fn filtered(filter: &mut FilterOp, batch: OwnedWcolBatch) -> OwnedWcolBatch {
         let mut item = WcolStreamItem::from_row_batch(batch);
@@ -108,8 +104,9 @@ mod tests {
         let batch = filtered(&mut filter, batch);
         assert_eq!(batch.row_count(), 3);
         assert_eq!(batch.effective_selection_mask().selected_count(), 2);
-        let col = batch.export_i64_columns().unwrap();
-        assert_eq!(col[0].1.len(), 3);
+        let mut columns = Vec::new();
+        let view = batch.view_with(&mut columns);
+        assert!(matches!(view.columns[0], WcolColumn::I64 { values, .. } if values.len() == 3));
     }
 
     #[test]

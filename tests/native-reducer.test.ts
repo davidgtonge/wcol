@@ -166,8 +166,8 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
       // The coordinator's finaliser merges the reducers' groups, spilling as a reducer does.
       const finalizerSpill = { bucket: createMemoryR2SpillBucket(), keyPrefix: "_spill/finalizer/" };
       const result = await runHashJob({ wasm: { node, coordinator }, plan: graph, readAt, hashRemote, finalizerSpill });
-      const data = result.rows ? { rows: result.rows } : { partial: result.partial! };
-      const ours = (JSON.parse(resultJson(coordinator, graph, data, planned.rowCap)) as { rows: unknown[][] }).rows
+      if (!result.rows) throw new Error("the graph root produced no rows");
+      const ours = (JSON.parse(resultJson(coordinator, graph, result.rows, planned.rowCap)) as { rows: unknown[][] }).rows
         .map((row) => row.map(String));
       const duck = await (await DuckDBInstance.create(":memory:")).connect();
       const expected = (await duck.runAndReadAll(SQL.replace("FROM hits", `FROM '${parquet}'`))).getRows()

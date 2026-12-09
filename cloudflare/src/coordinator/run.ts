@@ -111,7 +111,7 @@ async function runAttempt(
     if (prepared.plan.kind !== "json" || prepared.plan.graph.kind !== "footer") {
       throw new Error("job has no graph");
     }
-    const text = resultJson(wasm, prepared.plan.graph, { rows: prepared.plan.graph.rows }, prepared.plan.rowCap);
+    const text = resultJson(wasm, prepared.plan.graph, prepared.plan.graph.rows, prepared.plan.rowCap);
     assertJsonSize(text, prepared.descriptor.byteCap);
     return { jsonText: text, outputs: [] };
   }
@@ -151,13 +151,10 @@ async function runAttempt(
       assertJsonSize(text, prepared.descriptor.byteCap);
       return { jsonText: text, outputs: [] };
     }
-    const graph = prepared.plan.graph;
-    const data =
-      graph.kind === "graph" && graph.rootOutput === "partial" ? { partial: bytes } : { rows: bytes };
     if (bytes.byteLength > prepared.descriptor.byteCap) {
       throw new Error(`json result exceeds ${prepared.descriptor.byteCap} bytes`);
     }
-    const text = resultJson(wasm, graph, data, prepared.plan.rowCap);
+    const text = resultJson(wasm, prepared.plan.graph, bytes, prepared.plan.rowCap);
     assertJsonSize(text, prepared.descriptor.byteCap);
     return { jsonText: text, outputs: [] };
   }
@@ -207,17 +204,12 @@ async function runAttempt(
     if (part.localBytes) await bucket.put(part.objectKey, part.localBytes);
   }
   if (prepared.plan.kind === "json") {
-    const payload = result.rows ?? result.partial;
-    if (!payload) throw new Error("graph root produced no rows");
-    if (payload.byteLength > prepared.descriptor.byteCap) {
+    const rows = result.rows;
+    if (!rows) throw new Error("graph root produced no rows");
+    if (rows.byteLength > prepared.descriptor.byteCap) {
       throw new Error(`json result exceeds ${prepared.descriptor.byteCap} bytes`);
     }
-    const text = resultJson(
-      wasm,
-      prepared.plan.graph,
-      result.rows ? { rows: result.rows } : { partial: result.partial! },
-      prepared.plan.rowCap,
-    );
+    const text = resultJson(wasm, prepared.plan.graph, rows, prepared.plan.rowCap);
     assertJsonSize(text, prepared.descriptor.byteCap);
     return { jsonText: text, outputs: [] };
   }

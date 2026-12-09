@@ -65,7 +65,7 @@ async function scanOnce(rowGroups: number): Promise<ScanRun> {
         scan.peakWasmBytes = Math.max(scan.peakWasmBytes, info.wasmMemoryBytes);
       },
     });
-    const json = JSON.parse(resultJson(coordinator, planned.graph, { rows: bytes }, planned.rowCap)) as {
+    const json = JSON.parse(resultJson(coordinator, planned.graph, bytes, planned.rowCap)) as {
       rows?: unknown[][];
     };
     const got = (json.rows ?? []).map((row) => row.map((value) => (value === null ? "null" : String(value))));

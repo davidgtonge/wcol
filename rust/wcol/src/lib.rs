@@ -30,10 +30,7 @@ static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
 
 pub use error::{WcolError, WcolResult};
 
-pub use exec::runtime::{
-    encode_data_batch_projection, encode_frame, partial_state_to_wcs_bytes, AggregateOp, FilterOp,
-    FinalizeOp, Operator, ReduceOp, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END,
-};
+pub use exec::runtime::{encode_frame, Operator, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END};
 pub use exec::{
     dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
 };
@@ -43,9 +40,8 @@ pub use formats::parquet::{Agg, Extreme, Sum};
 pub use formats::parquet::{Leaf, NumericScan, Plan, ScanLimits, ScanValueMode};
 pub use formats::parquet::{ParquetDecode, ParquetEncode, ParquetEncodeConfig};
 pub use ir::CatalogColumn;
-pub use ops::query::{encoded_partials_equivalent, partial_first_sum_i, SelectionMask};
+pub use ops::query::SelectionMask;
 pub use plan::columns_for_sql;
 pub use plan::IngestMemoryProfile;
 pub use stream::OwnedWcolBatch;
 pub use wcol_engine::spill;
-pub use wcol_engine::stream::native_poll;

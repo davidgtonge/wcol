@@ -218,10 +218,6 @@ async function runSuite(options: {
         } else multiplexed.push(`${label} ${scans}×${reducers}`);
         bytes = (await runLocalHashGraph({ node, coordinator }, graph, readAt)).bytes;
       } else bytes = await runGatherGraph({ node, coordinator }, graph, readAt);
-      const data =
-        graph.kind === "graph" && graph.rootOutput === "partial"
-          ? { partial: bytes }
-          : { rows: bytes };
       let json: string;
       if (planned.late && graph.kind === "graph") {
         // The graph picked the rows by id; a read-back graph reads them (as `gather.ts` does).
@@ -233,7 +229,7 @@ async function runSuite(options: {
           { resultColumns: read.resultColumns, rows },
           planned.rowCap,
         );
-      } else json = resultJson(coordinator, graph, data, planned.rowCap);
+      } else json = resultJson(coordinator, graph, bytes, planned.rowCap);
       const parsed = JSON.parse(json) as { rows?: unknown[] };
       const ours = rowsOf(parsed.rows);
       const duckRows = rowsOf((await duck.runAndReadAll(sql)).getRows());

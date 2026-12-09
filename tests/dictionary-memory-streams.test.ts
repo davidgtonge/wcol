@@ -56,7 +56,7 @@ describe("high-cardinality dictionary memory", { concurrency: 1 }, () => {
         onReducerProgress: (info) => samples.push(info.wasmMemoryBytes),
       });
       const json = JSON.parse(
-        resultJson(coordinator, planned.graph, { rows: result.bytes }, planned.rowCap),
+        resultJson(coordinator, planned.graph, result.bytes, planned.rowCap),
       ) as { rows?: unknown[][] };
       const peakWasm = samples.reduce((max, sample) => Math.max(max, sample), 0);
       const report = {

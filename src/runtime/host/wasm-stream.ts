@@ -94,12 +94,11 @@ export interface PlannerExports {
   wcol_plan_late_read(ptr: number, len: number): number;
   /**
    * Client JSON (`{"columns":[..],"rows":[[..],..]}`) from the plan's result columns and the
-   * root's row frames (`kind` 0) or a footer-only partial (`kind` 1).
+   * root's row frames.
    */
   wcol_result_json(
     columnsPtr: number,
     columnsLen: number,
-    kind: number,
     dataPtr: number,
     dataLen: number,
     rowCap: number,

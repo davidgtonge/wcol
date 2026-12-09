@@ -110,11 +110,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
             readAt: reader.read,
             nodeCount,
           });
-          const json = resultJson(
-            wasm.coordinator,
-            planned,
-            result.rows ? { rows: result.rows } : { partial: result.partial },
-          );
+          const json = resultJson(wasm.coordinator, planned, result.rows);
           if (!expected) expected = json;
           assert.equal(json, expected, `${sql} on ${nodeCount} nodes`);
           assert.equal(reader.stats().calls, result.plannedRequests, `${sql}: reads made`);

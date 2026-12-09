@@ -102,8 +102,6 @@ pub const WHOLE_STREAM: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootOutputKind {
-    /// Root task emits PWCL on its WCS egress (aggregate path).
-    Partial,
     /// Root task emits typed row frames.
     Rows,
     /// Root task emits a Parquet file (ordered export). Unordered export has no edges:

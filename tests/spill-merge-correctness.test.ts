@@ -20,7 +20,7 @@ function parseRows(
   planned: Extract<Awaited<ReturnType<typeof planJob>>, { kind: "json" }>,
   bytes: Uint8Array,
 ): (string | null)[][] {
-  const json = JSON.parse(resultJson(coordinator, planned.graph, { rows: bytes }, planned.rowCap)) as {
+  const json = JSON.parse(resultJson(coordinator, planned.graph, bytes, planned.rowCap)) as {
     rows?: unknown[][];
   };
   return (json.rows ?? []).map((row) => row.map((v) => (v === null ? null : String(v))));

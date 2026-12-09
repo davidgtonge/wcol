@@ -139,53 +139,6 @@ fn hash_row_keys_from_fingerprint(buf: &[u8], hash_version: u32) -> u64 {
     xxh3_64_with_seed(buf, exchange_hash_seed(hash_version))
 }
 
-/// Where a scan-side combiner sends each group: the exchange keys as `(position in the
-/// partial key, source column)`, the partition count and the hash version. The source
-/// column is hashed with the value, so a group routes where its raw rows would.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CombinerRoute {
-    pub keys: Vec<(usize, u32)>,
-    pub partitions: u32,
-    pub hash_version: u32,
-}
-
-impl CombinerRoute {
-    /// The partition of one group, given each exchange key's part. The fingerprint is the one
-    /// [`hash_row_keys_at`] builds from the same values: ints as themselves, floats through
-    /// `float_key`, text as length-prefixed bytes. A global text `COUNT(DISTINCT)` keys its
-    /// groups by 64-bit hashes of the text, so those route by the hash: consistently among
-    /// combiners, though not with raw rows, so a plan sends one or the other.
-    pub(crate) fn partition<'a>(
-        &self,
-        parts: impl IntoIterator<Item = (u32, crate::stream::partials::KeyPartRef<'a>)>,
-        buf: &mut Vec<u8>,
-    ) -> Result<u32, String> {
-        use crate::stream::partials::KeyPartRef;
-        buf.clear();
-        for (column, part) in parts {
-            buf.extend_from_slice(&column.to_le_bytes());
-            match part {
-                KeyPartRef::Null => buf.push(TAG_NULL),
-                KeyPartRef::Int(value) => {
-                    buf.push(TAG_I64);
-                    buf.extend_from_slice(&value.to_le_bytes());
-                }
-                KeyPartRef::Float(bits) => {
-                    let key = crate::ops::query::float_key::float_key(f64::from_bits(bits)) as i64;
-                    buf.push(TAG_I64);
-                    buf.extend_from_slice(&key.to_le_bytes());
-                }
-                KeyPartRef::Bytes(bytes) => push_bytes(buf, bytes)?,
-            }
-        }
-        buf.push(TAG_COMPOSITE_END);
-        Ok(partition_index(
-            hash_row_keys_from_fingerprint(buf, self.hash_version),
-            self.partitions,
-        ))
-    }
-}
-
 /// Canonical bytes of a row's key tuple: what [`hash_row_keys_at`] hashes.
 fn key_fingerprint_at(batch: &WcolBatch<'_>, keys: &[u32], row: usize) -> Result<Vec<u8>, String> {
     if row >= batch.row_count {
@@ -330,6 +283,3 @@ fn find_column<'a>(batch: &'a WcolBatch<'_>, column: u32) -> Option<&'a WcolColu
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod partial_split_tests;

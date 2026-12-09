@@ -47,18 +47,17 @@ pub mod predicate {
 }
 
 pub mod query {
-    pub use crate::ops::finalize::push_wide_integer_column;
     pub use crate::ops::query::batch::text_hash;
     pub use crate::ops::query::batch::{
-        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter, BatchQuery,
+        clear_spill_boundaries, last_spill_runs, publish_reducer_v2_spill, BatchFilter,
     };
     pub use crate::ops::query::float_key::{float_key, key_to_f64};
     pub use crate::ops::query::hll::Hll;
     pub use crate::ops::query::physical_type::is_float;
     pub use crate::ops::query::{
-        distinct_column, hashes_text_distinct, kind_tag, PartialAggSpec, PartialGroup,
-        PartialKeyPart, PartialSnapshot, PartialStat, SelectionMask, KIND_APPROX_DISTINCT,
+        distinct_column, hashes_text_distinct, kind_tag, SelectionMask, KIND_APPROX_DISTINCT,
     };
+    pub use crate::ops::sort::push_wide_integer_column;
 }
 
 /// What a task's row output is built from: the projection, the top-k, the row egress and
@@ -95,9 +94,7 @@ pub mod spill {
 }
 
 pub mod stream {
-    pub use crate::exec::partial_state_to_wcs_bytes;
     pub use crate::stream::core::Action;
-    pub use crate::stream::partials::{partial_snapshot_from_wire, partial_state_payloads};
     pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
     pub use crate::stream::{
         utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn,

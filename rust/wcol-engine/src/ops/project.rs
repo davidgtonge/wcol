@@ -162,7 +162,14 @@ mod tests {
         let out = project.project_item(&item).unwrap();
         assert_eq!(out.row_count(), 4);
         assert_eq!(out.effective_selection_mask().selected_count(), 2);
-        let cols = out.export_i64_columns().unwrap();
+        let mut columns = Vec::new();
+        let mut cols: Vec<_> = (out.view_with(&mut columns).columns.iter())
+            .map(|col| match col {
+                WcolColumn::I64 { column, values, .. } => (*column, values.to_vec()),
+                _ => panic!("an i64 column"),
+            })
+            .collect();
+        cols.sort_by_key(|(id, _)| *id);
         assert_eq!(cols.len(), 3);
         assert_eq!(cols[0].0, 1);
         assert_eq!(cols[0].1, vec![10, 20, 30, 40]);

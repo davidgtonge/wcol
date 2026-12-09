@@ -318,8 +318,8 @@ fn each_partitions_reducer_spills_to_its_own_session() {
 }
 
 #[test]
-fn a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget() {
-    use wcol_engine::ops::aggregate::COMBINER_FLUSH_BYTES;
+fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
+    use crate::plan::query_dispatch::COMBINER_BYTES;
     use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
     let config = PhysicalPlannerConfig::default();
     let (dispatch, _) = plan_query_dispatch(
@@ -341,7 +341,7 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget() {
             panic!("a v2 aggregate scan that does not combine");
         };
         assert_eq!(combines.len(), 1);
-        assert_eq!(combines[0].table_bytes, COMBINER_FLUSH_BYTES);
+        assert_eq!(combines[0].table_bytes, COMBINER_BYTES);
     }
 }
 

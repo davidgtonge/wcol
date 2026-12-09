@@ -10,8 +10,7 @@ pub use crate::stream::OwnedWcolBatch;
 pub use partitioning::{BatchPartitionPlan, HashPartitionPlan};
 pub use range_partition::RangePartitionPlan;
 pub use typed_hash::{
-    hash_row_keys_at, partition_for_row, partition_index, CombinerRoute,
-    WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
+    hash_row_keys_at, partition_for_row, partition_index, WCOL_EXCHANGE_HASH_VERSION_DEFAULT,
 };
 
 /// Split one batch across partition outputs (hash or range plan).

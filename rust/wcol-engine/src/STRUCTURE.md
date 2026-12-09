@@ -1,6 +1,6 @@
 # `wcol-engine` source layout
 
-The columnar execution engine. SQL parsing and planning live in `wcol-plan`; this crate runs owned IR, the wire programs the planner emits (node and coordinator fragments, PWCL partial state, WCS1 byte streams) and host I/O. The public modules are declared in [`lib.rs`](lib.rs).
+The columnar execution engine. SQL parsing and planning live in `wcol-plan`; this crate runs owned IR, the wire programs the planner emits (node and coordinator fragments, WCS1 byte streams) and host I/O. The public modules are declared in [`lib.rs`](lib.rs).
 
 ## How the pieces connect
 
@@ -12,14 +12,14 @@ program/          fragment wire formats, ingest groups; to_ir.rs → ir/
     ▼
 exec/             operator I/O, row and projection streams, Wasm FFI
     ▼
-ops/              filter, aggregate, reduce, exchange, sort, top-k, …
-    │  batch kernels in ops/query/batch/
+ops/              filter, project, exchange, sort, top-k, k-means
+    │  the conjunction filter in ops/query/batch/
     ▼
-stream/           OwnedWcolBatch, partial state (PWCL), WCS1 framing
+stream/           OwnedWcolBatch, WCS1 framing
     ▲
 formats/parquet/  Parquet column chunks → WCOL batches, and Parquet sinks (no query logic)
 
-spill/            sorted runs of partial groups, in memory or in R2
+spill.rs          the reducer's spill run wire (runs of groups in R2)
 ```
 
 In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../src/runtime/host/stream-pool.ts)) calls the `wcs_sp_*` exports in [`wcol-engine-v2/src/ffi.rs`](../../wcol-engine-v2/src/ffi.rs). They drive a `StreamPoolSession` ([`wcol-engine-v2/src/stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), up to 128 input and 128 output ports), which runs one task's v2 operator: a scan task, a reducer, a finaliser or the Parquet concat's page copy. This crate supplies their parts, which `wcol-engine-v2` reaches only through [`for_v2.rs`](for_v2.rs): program wire formats and IR, the scanner's footer and claims, row streams and Parquet sinks, batches, and the spill run wire.
@@ -39,12 +39,11 @@ In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |
 | Parquet footer, decode and scans | [`formats/parquet/schema.rs`](formats/parquet/schema.rs), [`formats/parquet/batch_decode.rs`](formats/parquet/batch_decode.rs), [`formats/parquet/numeric_scan.rs`](formats/parquet/numeric_scan.rs) |
 | Parquet output: encoder, `partitionBy`; the concat's page-copy program (run by `wcol-engine-v2`'s [`page_copy.rs`](../../wcol-engine-v2/src/page_copy.rs)) | [`formats/parquet/encode.rs`](formats/parquet/encode.rs), [`formats/parquet/partitioned.rs`](formats/parquet/partitioned.rs), [`program/page_copy.rs`](program/page_copy.rs) |
-| Operators | [`ops/`](ops/mod.rs): [`filter.rs`](ops/filter.rs), [`project.rs`](ops/project.rs), [`limit.rs`](ops/limit.rs), [`sort/`](ops/sort/mod.rs), [`topk.rs`](ops/topk.rs), [`aggregate/`](ops/aggregate/mod.rs), [`reduce.rs`](ops/reduce.rs), [`finalize.rs`](ops/finalize.rs) |
+| Operators | [`ops/`](ops/mod.rs): [`filter.rs`](ops/filter.rs), [`project.rs`](ops/project.rs), [`limit.rs`](ops/limit.rs), [`sort/`](ops/sort/mod.rs), [`topk.rs`](ops/topk.rs) |
 | Hash and range exchange | [`ops/exchange/`](ops/exchange/mod.rs) |
-| Group tables, batch kernels, group spill | [`ops/query/batch/`](ops/query/batch/mod.rs) |
-| Partial-state algebra, HLL | [`ops/query/mod.rs`](ops/query/mod.rs), [`ops/query/hll.rs`](ops/query/hll.rs) |
+| The conjunction filter (`BatchFilter`) and spill counters | [`ops/query/batch/`](ops/query/batch/mod.rs) |
+| Aggregate validation, float keys, HLL | [`ops/query/mod.rs`](ops/query/mod.rs), [`ops/query/float_key.rs`](ops/query/float_key.rs), [`ops/query/hll.rs`](ops/query/hll.rs) |
 | Iterative kernels (k-means) | [`ops/iterative.rs`](ops/iterative.rs), [`ops/iterative/`](ops/iterative/resident.rs) |
 | Batches and selection masks | [`stream/batch/`](stream/batch/mod.rs) |
-| WCS1 frames and PWCL partial state | [`stream/wcs.rs`](stream/wcs.rs), [`stream/partial_wcs/`](stream/partial_wcs/mod.rs), [`stream/partials.rs`](stream/partials.rs) |
-| Native poll loop for tests | [`stream/native_poll.rs`](stream/native_poll.rs) |
-| Spill runs, stores and merges | [`spill/`](spill/mod.rs), [`spill/r2/`](spill/r2/mod.rs) |
+| WCS1 frames | [`stream/wcs.rs`](stream/wcs.rs) |
+| The reducer's spill run wire | [`spill.rs`](spill.rs) |

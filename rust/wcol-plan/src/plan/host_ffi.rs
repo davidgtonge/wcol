@@ -115,14 +115,13 @@ pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
 
 /// Result JSON (`{"columns":[..],"rows":[[..],..]}`) at the client edge. `columns` is the
 /// result-column trailer of the [`wcol_plan_query`] output. `data` is the root task's WCS1 row
-/// frames (`kind` 0), or a footer-only answer's partial (`kind` 1). `row_cap` (`0`: none)
-/// bounds the rows printed; a capped body carries `"truncated":true`.
+/// frames. `row_cap` (`0`: none) bounds the rows printed; a capped body carries
+/// `"truncated":true`.
 /// Returns the byte length (read it at [`wcol_result_output_ptr`]), or `0` with the last error.
 #[no_mangle]
 pub unsafe extern "C" fn wcol_result_json(
     columns_ptr: *const u8,
     columns_len: u32,
-    kind: u32,
     data_ptr: *const u8,
     data_len: u32,
     row_cap: u32,
@@ -142,12 +141,7 @@ pub unsafe extern "C" fn wcol_result_json(
     } else {
         slice::from_raw_parts(data_ptr, data_len as usize)
     };
-    let json = match kind {
-        0 => crate::plan::result::rows_json(&columns, data, row_cap),
-        1 => crate::plan::result::partial_json(&columns, data),
-        _ => return ffi_fail("result json kind"),
-    };
-    match json {
+    match crate::plan::result::rows_json(&columns, data, row_cap) {
         Ok(json) => set_result_output(json),
         Err(err) => ffi_fail_msg(format!("result json: {err}")),
     }

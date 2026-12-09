@@ -5,10 +5,10 @@ pub(crate) mod wcol_stream;
 
 pub use crate::formats::parquet::ParquetDecode;
 pub use crate::ops::query::SelectionMask;
-pub use crate::ops::{AggregateOp, FilterOp, FinalizeOp, ReduceOp};
+pub use crate::ops::FilterOp;
 pub use crate::stream::OwnedWcolBatch;
 pub use stream_io::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-pub use wcol_stream::{drive_operator, partial_state_to_wcs_bytes, row_batches};
+pub use wcol_stream::{drive_operator, row_batches};
 
 pub mod ffi;
 

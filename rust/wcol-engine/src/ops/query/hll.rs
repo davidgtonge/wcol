@@ -132,14 +132,6 @@ impl Hll {
         raw
     }
 
-    pub(crate) fn resident_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + match &self.registers {
-                Registers::Sparse(entries) => entries.capacity() * std::mem::size_of::<u32>(),
-                Registers::Dense(regs) => regs.len(),
-            }
-    }
-
     pub fn encode(&self, out: &mut Vec<u8>) {
         match &self.registers {
             Registers::Sparse(entries) => {

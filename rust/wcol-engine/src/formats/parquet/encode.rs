@@ -352,9 +352,6 @@ impl ParquetEncode {
     }
 
     fn validate_batch(&self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if !batch.is_row_batch() {
-            return Err("parquet encode expects row batches".to_string());
-        }
         if batch.row_count() == 0 {
             return Ok(());
         }

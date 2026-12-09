@@ -5,13 +5,13 @@ use wcol_engine::for_v2::query::SelectionMask;
 
 use wcol_engine::for_v2::ir::ColumnKind;
 use wcol_engine::for_v2::program::{AggExpr, AggKind};
-use wcol_engine::for_v2::query::{PartialKeyPart, PartialStat};
 use wcol_engine::for_v2::stream::DictionaryValues;
 use wcol_reducer_v2::schema::{put_key, read_key, Part};
 
+use crate::reducer_v2::frames::decode;
 use crate::reducer_v2::frames::project_frames;
-use crate::reducer_v2::frames::snapshot_of;
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
+use crate::testutil::{self, groups_of, KeyPart};
 
 const INT64: i32 = 2;
 const DOUBLE: i32 = 5;
@@ -166,7 +166,7 @@ fn unique_keys_switch_to_forward_from_the_scan() {
     let (frames, _) = run(&mut output, &batch, &SelectionMask::all(n), 2);
     let mut by_key: BTreeMap<String, u64> = BTreeMap::new();
     for (_, payload) in &frames {
-        for group in snapshot_of(&schema, payload).unwrap().groups {
+        for group in groups_of(&schema, payload) {
             *by_key.entry(format!("{:?}", group.key)).or_insert(0) += group.stats[0].count;
         }
     }
@@ -970,7 +970,7 @@ struct Stat {
 }
 
 impl Stat {
-    fn of(agg: Agg, stat: &PartialStat) -> Self {
+    fn of(agg: Agg, stat: &testutil::Stat) -> Self {
         let (int, float) = match agg {
             Agg::Count | Agg::Sketch => (0, 0.0),
             Agg::SumInt => (stat.sum_i, 0.0),
@@ -1124,8 +1124,8 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
         for r in (0..n).filter(|&r| selection.is_selected(r)) {
             let key = match (keyed, r % 5 != 4) {
                 (false, _) => vec![],
-                (true, true) => vec![PartialKeyPart::Int(((r / 2) % 300) as i128)],
-                (true, false) => vec![PartialKeyPart::Null],
+                (true, true) => vec![KeyPart::Int(((r / 2) % 300) as i128)],
+                (true, false) => vec![KeyPart::Null],
             };
             let states = states_of(r, sketched);
             let states = states.iter().zip(&states).zip(schema.aggs());
@@ -1158,9 +1158,8 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
                 let (mut merged, mut passed) = (BTreeMap::<String, Vec<Stat>>::new(), 0);
                 let mut partition_of = BTreeMap::new();
                 for (port, payload) in &frames {
-                    let snapshot = snapshot_of(&schema, payload).unwrap();
-                    passed += snapshot.passed_rows;
-                    for group in snapshot.groups {
+                    passed += decode(&schema, payload).unwrap().header.passed_rows;
+                    for group in groups_of(&schema, payload) {
                         let key = format!("{:?}", group.key);
                         assert_eq!(*partition_of.entry(key.clone()).or_insert(*port), *port);
                         let into = merged
@@ -1217,7 +1216,7 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
     assert!(takes > 1, "{takes} takes");
     let mut merged = BTreeMap::<String, (u64, u64)>::new();
     for (_, payload) in &frames {
-        for group in snapshot_of(&schema, payload).unwrap().groups {
+        for group in groups_of(&schema, payload) {
             let [rows, seen] = &group.stats[..] else {
                 panic!("{:?}", group.stats);
             };
@@ -1228,8 +1227,8 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
     let mut expected = BTreeMap::<String, (u64, u64)>::new();
     for r in (0..n).filter(|&r| selection.is_selected(r)) {
         let (key, present) = match r % 5 {
-            4 => (PartialKeyPart::Null, 0),
-            _ => (PartialKeyPart::Int((r % 8) as i128), 1),
+            4 => (KeyPart::Null, 0),
+            _ => (KeyPart::Int((r % 8) as i128), 1),
         };
         let into = expected.entry(format!("{:?}", [key])).or_default();
         *into = (into.0 + 1, into.1 + present);
@@ -1270,7 +1269,7 @@ fn keyless_integer_offsets_share_one_column_fold() {
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     let mut merged = vec![Stat::default(); schema.aggs().len()];
     for (_, payload) in &frames {
-        for group in snapshot_of(&schema, payload).unwrap().groups {
+        for group in groups_of(&schema, payload) {
             for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
             {
                 *state = state.merge(Stat::of(agg_kind, stat), agg_kind);
@@ -1333,7 +1332,7 @@ fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     let mut merged = vec![Stat::default(); 4];
     for (_, payload) in &frames {
-        for group in snapshot_of(&schema, payload).unwrap().groups {
+        for group in groups_of(&schema, payload) {
             for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
             {
                 *state = state.merge(Stat::of(agg_kind, stat), agg_kind);
@@ -1362,7 +1361,7 @@ fn keyless_job(aggregates: Vec<AggExpr>) -> Combine {
 fn merge_frames(schema: &Schema, frames: &[(u32, Vec<u8>)]) -> Vec<Stat> {
     let mut merged = vec![Stat::default(); schema.aggs().len()];
     for (_, payload) in frames {
-        for group in snapshot_of(schema, payload).unwrap().groups {
+        for group in groups_of(schema, payload) {
             for ((state, stat), &agg_kind) in merged.iter_mut().zip(&group.stats).zip(schema.aggs())
             {
                 *state = state.merge(Stat::of(agg_kind, stat), agg_kind);

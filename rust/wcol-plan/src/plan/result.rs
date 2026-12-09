@@ -11,13 +11,11 @@ use crate::exec::operators::{
     owned_batch_from_projection_body_with_dicts, RowBatchWcsEgress, WcsIngress,
 };
 use crate::formats::parquet::stream_wcs::apply_dictionary_payload;
-use crate::ops::finalize::finalized_groups_batch;
 use crate::plan::coordinator_fragment::CoordinatorStep;
 use crate::plan::physical_plan::{AggExpr, AggKind, OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use crate::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireError};
 use crate::program::types::{SortKey, SortTarget};
-use crate::stream::partials::partial_snapshot_from_wire;
 use crate::stream::{
     utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_DATA_BATCH,
     FRAME_DICTIONARY,
@@ -456,18 +454,6 @@ pub fn rows_by_id_json(
         out.push_str(",\"truncated\":true");
     }
     out.push('}');
-    Ok(out)
-}
-
-/// JSON for a footer-only answer: the planner's merged partial, finalized here.
-pub fn partial_json(columns: &[ResultColumn], partial: &[u8]) -> Result<String, String> {
-    let snap = partial_snapshot_from_wire(partial).map_err(|err| format!("partial: {err}"))?;
-    let batch = finalized_groups_batch(&snap)?;
-    let mut out = String::new();
-    write_header(columns, &mut out);
-    let mut left = usize::MAX;
-    write_batch_rows(columns, &batch, &mut true, &mut left, &mut out)?;
-    out.push_str("]}");
     Ok(out)
 }
 

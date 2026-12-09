@@ -1,23 +1,17 @@
 //! Query operators: logical WCOL in, logical WCOL out.
 
-pub use aggregate::AggregateOp;
 pub use filter::FilterOp;
-pub use finalize::FinalizeOp;
 pub use limit::LimitOp;
 pub use project::ProjectOp;
-pub use reduce::ReduceOp;
 pub use sort::SortOp;
 pub use topk::TopKOp;
 
-pub mod aggregate;
 pub mod exchange;
 pub mod filter;
-pub mod finalize;
 pub mod iterative;
 pub mod limit;
 pub mod project;
 pub mod query;
-pub mod reduce;
 pub mod sort;
 pub mod topk;
 

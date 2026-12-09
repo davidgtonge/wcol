@@ -3,12 +3,10 @@ use wcol_reducer_v2::stream::MAX_FRAME;
 use wcol_reducer_v2::Invalid;
 
 use super::*;
-use crate::reducer_v2::frames::frames_of;
+use crate::scan_task::combine::testing::scan_stream;
+use crate::testutil::{groups_of, wcs_frames};
 use wcol_engine::for_v2::program::{AggExpr, AggKind as Kind};
-use wcol_engine::for_v2::query::BatchQuery;
-use wcol_engine::for_v2::query::SelectionMask;
-use wcol_engine::for_v2::stream::partial_state_to_wcs_bytes;
-use wcol_engine::for_v2::stream::{partial_snapshot_from_wire, OwnedWcolBatch};
+use wcol_engine::for_v2::stream::{OwnedWcolBatch, FRAME_PARTIAL};
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -60,20 +58,8 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
     }
 }
 
-/// The partials a scan's partial aggregate sends for `program`, over rows with NULLs in every
-/// column.
-fn engine_partials(program: &HashReducerProgram) -> Vec<u8> {
-    let aggregates = to_ir::aggregates(&program.aggregates).unwrap();
-    let mut query = BatchQuery::from_ir(
-        &[],
-        &program.group_by,
-        &aggregates,
-        None,
-        0,
-        false,
-        &program.catalog,
-    )
-    .unwrap();
+/// The stream a scan sends a reducer for `program`, over rows with NULLs in every column.
+fn scan_frames(program: &HashReducerProgram) -> Vec<u8> {
     let present = |row: usize, every: usize| u8::from(!row.is_multiple_of(every));
     let (mut offsets, mut bytes) = (vec![0u32], Vec::new());
     for row in 0..ROWS {
@@ -103,14 +89,12 @@ fn engine_partials(program: &HashReducerProgram) -> Vec<u8> {
         (0..ROWS).map(|r| present(r, 19)).collect(),
     );
     batch.set_row_count(ROWS).unwrap();
-    let mut cols = Vec::new();
-    let view = batch.view_with(&mut cols);
-    query.consume(&view, &SelectionMask::all(ROWS)).unwrap();
-    partial_state_to_wcs_bytes(&query.finish_partial_state()).unwrap()
+    let (group_by, aggregates) = (&program.group_by, &program.aggregates);
+    scan_stream(group_by, aggregates, &program.catalog, [batch]).1
 }
 
 #[test]
-fn the_config_decodes_the_engines_partials_for_every_clickbench_shape() {
+fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
     let shapes = [
         program(&[], vec![agg(Kind::CountStar, None)]),
         program(
@@ -184,17 +168,18 @@ fn the_config_decodes_the_engines_partials_for_every_clickbench_shape() {
     ];
     for program in &shapes {
         let config = config(program, 1).unwrap();
-        let payload = engine_partials(program);
-        // The scans' groups are of the types the schema says: each converts to v2 frames, and
-        // each frame is one v2 accepts.
-        let snapshot = partial_snapshot_from_wire(&payload).unwrap();
-        assert!(!snapshot.groups.is_empty(), "{program:?}");
-        assert_eq!(snapshot.passed_rows, ROWS as u64, "{program:?}");
-        let frames =
-            frames_of(&config.schema, &snapshot).unwrap_or_else(|e| panic!("{e} for {program:?}"));
-        for frame in frames {
-            open(&frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+        // Each frame a scan sends is one the reducer's schema opens, and together they hold
+        // groups and every row the scan passed.
+        let (mut passed, mut groups) = (0, 0);
+        let stream = scan_frames(program);
+        for (_, frame) in wcs_frames(&stream).filter(|(kind, _)| *kind == FRAME_PARTIAL) {
+            let header =
+                open(frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+            passed += header.passed_rows;
+            groups += groups_of(&config.schema, frame).len();
         }
+        assert!(groups > 0, "{program:?}");
+        assert_eq!(passed, ROWS as u64, "{program:?}");
     }
 }
 

@@ -14,7 +14,7 @@ describe("output plan wire v3", () => {
     pushU32(0);
     pushU32(0);
     pushU32(0);
-    parts.push(2);
+    parts.push(1); // root output: parquet
     parts.push(1);
     parts.push(0);
     parts.push(0);

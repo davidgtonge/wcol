@@ -60,7 +60,7 @@ describe("reducer spill memory", { concurrency: 1 }, () => {
           if (spillRuns !== undefined && spillRuns > 0) runs[spillRuns - 1] = Math.max(runs[spillRuns - 1] ?? 0, wasmMemoryBytes);
         },
       });
-      const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows }, planned.rowCap)) as { rows?: unknown[][] };
+      const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as { rows?: unknown[][] };
       assert.ok((parsed.rows?.length ?? 0) > 0, "query returned no rows");
       assert.ok(parsed.rows?.every((row) => String(row[1]) === "1"), "each key counted once");
       assert.equal(memory.size, 2, "both reducers reported");

@@ -1457,4 +1457,6 @@ fn key_bytes(schema: &Schema, parts: &[Part<'_>]) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
 mod tests;

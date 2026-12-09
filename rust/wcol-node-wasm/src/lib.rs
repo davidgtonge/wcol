@@ -1,6 +1,4 @@
-//! Node Wasm. Relocations below keep the session/spill/partial FFI.
-//! `ReduceOp` stays linked because `GraphHost` runs hash reducers. The
-//! `wcol_reduce_*` C ABI is behind `reduce-ffi`, which this crate does not enable.
+//! Node Wasm. The relocations below keep the engine's allocation, error and telemetry FFI.
 
 #![deny(unused, dead_code)]
 

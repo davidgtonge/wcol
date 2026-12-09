@@ -104,7 +104,7 @@ const cell = (value: unknown): Cell => (value === null ? null : String(value));
  * response cap (`job.rowCap`) is the API's business, not the engine's answer.
  */
 export function jobRows(coordinator: WcolStreamWasm, job: JsonJob, rows: Uint8Array): Cell[][] {
-  const json = JSON.parse(resultJson(coordinator, job.graph, { rows })) as { rows?: unknown[][] };
+  const json = JSON.parse(resultJson(coordinator, job.graph, rows)) as { rows?: unknown[][] };
   return (json.rows ?? []).map((row) => row.map(cell));
 }
 

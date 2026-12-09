@@ -62,7 +62,7 @@ describe("R2 spill byte port", () => {
       const bytes = graph.edges.some((edge) => edge.partition !== undefined)
         ? (await runLocalHashGraph({ node, coordinator }, graph, readAt, hooks)).bytes
         : await runGatherGraph({ node, coordinator }, graph, readAt, bucket);
-      const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows: bytes }, planned.rowCap)) as {
+      const parsed = JSON.parse(resultJson(coordinator, planned.graph, bytes, planned.rowCap)) as {
         rows?: unknown[][];
       };
       const rows = parsed.rows ?? [];

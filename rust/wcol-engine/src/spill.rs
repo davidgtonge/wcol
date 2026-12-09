@@ -1,18 +1,9 @@
-//! Run-open payloads for R2 put and read.
+//! The reducer's spill wire: the op codes a task asks its host for, and the run-open payloads
+//! of a run's put and read. The runs themselves are reducer v2's (`wcol-reducer-v2/src/spill.rs`).
 
-/// Smallest run read the merge issues.
-pub const RUN_READ_CHUNK: u32 = 256 * 1024;
-/// Largest single run read.
-pub const MAX_RUN_READ_CHUNK: u32 = 8 * 1024 * 1024;
-/// Raw bytes the merge may request across all open runs at once.
-pub const MERGE_READ_BUDGET: u64 = 8 * 1024 * 1024;
-
-/// Bytes per run read: the merge budget shared by the open runs. Each R2 read is one
-/// round trip, so few runs read large chunks; many runs fall back to the 256 KiB floor.
-pub fn run_read_chunk(open_runs: usize, budget: u64) -> u32 {
-    let share = budget / open_runs.max(1) as u64;
-    share.clamp(u64::from(RUN_READ_CHUNK), u64::from(MAX_RUN_READ_CHUNK)) as u32
-}
+pub const SPILL_OP_RUN_PUT: u8 = 5;
+pub const SPILL_OP_RUN_COMMIT: u8 = 6;
+pub const SPILL_OP_RUN_READ: u8 = 7;
 
 /// Bytes in every part of a run but its last. R2 needs at least 5 MiB per non-final part and
 /// equal sizes for all of them; the smallest legal part keeps the least run in Wasm memory.

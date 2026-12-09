@@ -9,11 +9,10 @@ use wcol_reducer_v2::Reducer;
 use super::{config, task_bytes};
 use crate::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::port_budget::Slots;
-use crate::reducer_v2::schema;
 use crate::stream_pool::StreamPoolSession;
 use crate::testutil::{
-    agg, assert_golden, catalog, reframe, run_pool, scan, scans, stream_of, Query, SpillHost,
-    BATCH_ROWS, GROUPS, INPUTS, PRICE, REGION, URL, USER,
+    agg, assert_golden, catalog, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS,
+    GROUPS, INPUTS, PRICE, REGION, URL, USER,
 };
 use std::sync::Arc;
 
@@ -23,7 +22,7 @@ use wcol_engine::for_v2::program::{
 use wcol_engine::for_v2::rows::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
 use wcol_engine::for_v2::stream::{
-    encode_frame, DictEntries, DictionaryValues, OwnedWcolBatch, FRAME_END,
+    encode_frame, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn, FRAME_END,
 };
 
 /// The planner's group target, a reducer's and a merging finaliser's.
@@ -48,16 +47,13 @@ fn no_spill(_: &mut StreamPoolSession) {
     panic!("this finaliser's table holds its groups");
 }
 
-/// The rows of `p` over `inputs`, the scans' engine partials, `serve` serving its spill; or
-/// its error.
+/// The rows of `p` over `inputs`, the scans' streams, `serve` serving its spill; or its error.
 fn v2_rows_of(
     p: &FinaliseProgram,
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
 ) -> Result<Vec<u8>, String> {
-    let schema = schema(&p.group_by, &p.aggregates, &p.catalog).unwrap();
-    let inputs = reframe(&schema, inputs);
-    run_pool(&encode_finalise_program(p), &inputs, serve).map(|(rows, _)| rows)
+    run_pool(&encode_finalise_program(p), inputs, serve).map(|(rows, _)| rows)
 }
 
 /// A merging finaliser's rows for `query` over `inputs`, or its error.
@@ -399,9 +395,20 @@ fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
     let mut rows = Vec::new();
     for mut batch in ingress.take_batches() {
         batch.expand_dicts(&[REGION, USER]).unwrap();
-        let columns = batch.export_i64_columns().unwrap();
+        let mut view = Vec::new();
+        let mut columns: Vec<_> = (batch.view_with(&mut view).columns.iter())
+            .map(|column| match *column {
+                WcolColumn::I64 {
+                    column,
+                    values,
+                    nulls,
+                } => (column, values, nulls),
+                _ => panic!("an integer column"),
+            })
+            .collect();
+        columns.sort_by_key(|&(id, _, _)| id);
         for r in 0..batch.row_count() {
-            let cell = |(_, values, nulls): &(u32, Vec<i64>, Vec<u8>)| {
+            let cell = |&(_, values, nulls): &(u32, &[i64], &[u8])| {
                 (nulls.get(r) != Some(&0)).then_some(values[r])
             };
             rows.push(columns.iter().map(cell).collect());
@@ -434,9 +441,8 @@ fn a_stream_far_larger_than_any_table_keeps_every_group() {
     });
     let input = vec![stream_of(q, batches)];
     let p = stream_program(q);
-    let schema = schema(&p.group_by, &p.aggregates, &p.catalog).unwrap();
     // More frames than the planned target, the most a merge's table holds.
-    let bytes = reframe(&schema, &input)[0].len();
+    let bytes = input[0].len();
     assert!(bytes > TARGET as usize, "{bytes} bytes");
     let rows = v2_rows_of(&p, &input, no_spill).unwrap();
     // USER, COUNT(*), MIN(USER) and SUM(REGION) of each group.

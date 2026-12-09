@@ -1,6 +1,6 @@
 //! A simulated host drives the reducer through arbitrary fragmentation, stream interleaving,
-//! spill boundaries, deferred and stale completions and failures. Inputs are real PWCL frames
-//! from `wcol-engine`, and the engine's own partial merge is the oracle.
+//! spill boundaries, deferred and stale completions and failures. Inputs are nodes' partials as
+//! v2 frames, and the engine's partial merge, kept in `common/partials.rs`, is the oracle.
 //!
 //! Float sums use whole numbers so they are exact in any order: the reducer and the oracle
 //! merge in different orders, and only rounding could tell them apart. MIN and MAX of floats
@@ -13,16 +13,16 @@ use std::panic;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "common/partials.rs"]
+mod partials;
+
+use partials::{
+    canonical_keys, distinct_counts_snapshot, finalize_groups, frames_of, merge_partial_snapshots,
+    snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
+    INT_FLAGS,
+};
 use wcol_engine::ops::query::hll::Hll;
-use wcol_engine::ops::query::{
-    distinct_counts_snapshot, finalize_groups, merge_partial_snapshots, PartialAggSpec,
-    PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
-};
-use wcol_engine::stream::partials::{
-    partial_snapshot_from_wire, partial_snapshot_to_wcol, partial_state_payloads,
-};
 use wcol_engine::stream::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
-use wcol_engine_v2::reducer_v2::frames::{frames_of, snapshot_of};
 use wcol_reducer_v2::agg::{Agg, AggError};
 use wcol_reducer_v2::frame::{self, DecodeError};
 use wcol_reducer_v2::schema::{self, AggSpec, Schema};
@@ -201,9 +201,6 @@ fn grouped_schema() -> Schema {
     Keys::Numeric.schema()
 }
 
-/// The flags the engine writes on a non-empty integer (or count) stat.
-const INT_FLAGS: u8 = 1 | 4;
-
 /// A node's stat for `count` integer rows all holding `v`.
 fn int_stat(count: u64, v: i64) -> PartialStat {
     PartialStat {
@@ -300,7 +297,7 @@ fn input(
     frames: usize,
     groups: usize,
     distinct: usize,
-) -> (Vec<u8>, Vec<Vec<u8>>) {
+) -> (Vec<u8>, Vec<PartialSnapshot>) {
     labelled_input(rng, keys, frames, groups, distinct, NO_LABEL)
 }
 
@@ -317,7 +314,7 @@ fn labelled_input(
     groups: usize,
     distinct: usize,
     label: Label,
-) -> (Vec<u8>, Vec<Vec<u8>>) {
+) -> (Vec<u8>, Vec<PartialSnapshot>) {
     let snaps = (0..frames).map(|_| {
         let mut snap = snapshot(rng, keys, groups, distinct);
         (snap.limit, snap.offset, snap.order_groups_by_count) = label;
@@ -326,27 +323,31 @@ fn labelled_input(
     stream_of(&keys.schema(), snaps.collect())
 }
 
-/// One input stream of `snaps`, rows of `schema`, then End; and the engine's payloads of them,
-/// which the oracle merges. Each engine payload is sent as the v2 frames of its groups, as the
-/// engine reads them.
-fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<Vec<u8>>) {
+/// One input stream of `snaps` as v2 frames of `schema`, each as full as it fits, then End;
+/// and `snaps` with the keys a node sends, which the oracle merges.
+fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<PartialSnapshot>) {
     let mut bytes = Vec::new();
-    let mut payloads = Vec::new();
     let mut out = vec![0; MAX_FRAME];
-    for snap in snaps {
-        let state = partial_snapshot_to_wcol(&snap).unwrap();
-        for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
-            let snap = partial_snapshot_from_wire(&payload).unwrap();
-            for frame in frames_of(schema, &snap).unwrap() {
-                let n = encode_frame(FRAME_PARTIAL, 0, &frame, &mut out).unwrap();
-                bytes.extend_from_slice(&out[..n]);
-            }
-            payloads.push(payload);
+    for snap in &snaps {
+        for frame in frames_of(schema, snap).unwrap() {
+            let n = encode_frame(FRAME_PARTIAL, 0, &frame, &mut out).unwrap();
+            bytes.extend_from_slice(&out[..n]);
         }
     }
     let n = encode_frame(FRAME_END, 0, &[], &mut out).unwrap();
     bytes.extend_from_slice(&out[..n]);
-    (bytes, payloads)
+    (bytes, snaps.into_iter().map(canonical_keys).collect())
+}
+
+/// How many frames `stream` holds, End included.
+fn frame_count(stream: &[u8]) -> usize {
+    let mut at = 0;
+    std::iter::from_fn(|| {
+        let header = stream.get(at..at + HEADER_BYTES)?;
+        at += HEADER_BYTES + u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        Some(())
+    })
+    .count()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -408,10 +409,8 @@ fn summarize(aggs: &[Agg], groups: &[PartialGroup], into: &mut Summary) {
     }
 }
 
-fn oracle(aggs: &[Agg], payloads: &[Vec<u8>]) -> (Summary, u64) {
-    let mut snaps = payloads
-        .iter()
-        .map(|p| partial_snapshot_from_wire(p).unwrap());
+fn oracle(aggs: &[Agg], payloads: &[PartialSnapshot]) -> (Summary, u64) {
+    let mut snaps = payloads.iter().cloned();
     let first = snaps.next().unwrap();
     let merged = snaps.fold(first, |acc, s| merge_partial_snapshots(&acc, &s).unwrap());
     let mut summary = Summary::new();
@@ -843,7 +842,7 @@ fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
     let streams: Vec<_> = (0..3)
         .map(|_| input(&mut rng, Keys::Numeric, 4, 150, 120))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -888,7 +887,7 @@ fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, Keys::Numeric, 10, 400, 1_000_000))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, _) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -917,7 +916,7 @@ fn string_keys_match_the_engine_through_spills_and_small_arenas() {
     let mut rng = Rng(77);
     let keys = Keys::Strings;
     let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 4, 150, 400)).collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -956,7 +955,7 @@ fn string_output_fills_frames_by_bytes_in_the_final_merge() {
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, keys, 2, 3_000, 20_000))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -1122,7 +1121,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     let streams: Vec<_> = (0..2)
         .map(|_| labelled_input(&mut rng, Keys::Numeric, 3, 200, 300, producer))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -1201,7 +1200,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         let mut rng = Rng(90 + seed as u64);
         // Few rows per group, so many groups tie on count at every cutoff.
         let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 3, 200, 400)).collect();
-        let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (all, expect_passed) = oracle(&aggs, &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         // (groups, io, fan_in): resident; spilled into one final pass; spilled into several.
@@ -1332,15 +1331,17 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
 }
 
 #[test]
-fn many_frames_split_by_the_engine_are_decoded() {
-    // Large partials split into several frames, and wide value encodings (fixed, varint,
-    // whole f64, constants and copies) are all chosen by the engine's encoder.
+fn large_partials_split_into_many_frames_are_decoded() {
     let mut rng = Rng(7);
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, Keys::Numeric, 2, 3_000, 5_000))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-    assert!(payloads.len() > 4, "expected split partials");
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let frames: usize = streams.iter().map(|(b, _)| frame_count(b)).sum();
+    assert!(
+        frames > 2 * payloads.len(),
+        "{frames} frames: expected split partials"
+    );
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
@@ -1387,7 +1388,7 @@ fn a_producer_that_never_opened_its_stream_contributes_nothing() {
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, Keys::Numeric, 3, 100, 80))
         .collect();
-    let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let [(first, _), (second, _)] = <[_; 2]>::try_from(streams).unwrap();
@@ -1622,10 +1623,8 @@ fn distinct_snapshot(
 
 /// The groups the engine's reducer outputs for these pair partials: it merges them, then folds
 /// each group's pairs. Also how many pairs there are.
-fn distinct_oracle(payloads: &[Vec<u8>]) -> (Summary, u64, usize) {
-    let mut snaps = payloads
-        .iter()
-        .map(|p| partial_snapshot_from_wire(p).unwrap());
+fn distinct_oracle(payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
+    let mut snaps = payloads.iter().cloned();
     let first = snaps.next().unwrap();
     let merged = snaps.fold(first, |acc, s| merge_partial_snapshots(&acc, &s).unwrap());
     let folded = distinct_counts_snapshot(&merged).unwrap();
@@ -1654,7 +1653,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
             stream_of(&pairs.schema(), snaps.collect())
         };
         let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
-        let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (all, expect_passed, all_pairs) = distinct_oracle(&payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         let limits = match pairs.groups() {
@@ -1853,10 +1852,8 @@ fn sketch_snapshot(rng: &mut Rng, shape: Approx, rows: usize, groups: usize) -> 
 /// (`finalize_groups`), as the reducer's output must finalize to it. Not the engine's reducer,
 /// whose fold (`distinct_counts_snapshot`) replaces a sketch with its estimate and drops it, so
 /// the finalizer then estimates an empty sketch.
-fn approx_oracle(shape: Approx, payloads: &[Vec<u8>]) -> (Summary, u64, usize) {
-    let mut snaps = payloads
-        .iter()
-        .map(|p| partial_snapshot_from_wire(p).unwrap());
+fn approx_oracle(shape: Approx, payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
+    let mut snaps = payloads.iter().cloned();
     let first = snaps.next().unwrap();
     let merged = snaps.fold(first, |acc, s| merge_partial_snapshots(&acc, &s).unwrap());
     let mut summary = Summary::new();
@@ -1951,7 +1948,7 @@ fn approx_distinct_matches_the_engine_resident_and_spilled() {
             stream_of(&shape.schema(), snaps.collect())
         };
         let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
-        let payloads: Vec<Vec<u8>> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (expect, expect_passed, held) = approx_oracle(shape, &payloads);
         // Output sketches both sparse and dense, by their tag.
         let tags: HashSet<u8> = expect

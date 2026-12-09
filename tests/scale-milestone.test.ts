@@ -69,7 +69,7 @@ describe("scale milestone", { concurrency: 1 }, () => {
         onScanProgress: (info) => wasmSamples.push(info.wasmMemoryBytes),
         onReducerProgress: (info) => wasmSamples.push(info.wasmMemoryBytes),
       });
-      const json = JSON.parse(resultJson(coordinator, planned.graph, { rows: result.bytes }, planned.rowCap)) as {
+      const json = JSON.parse(resultJson(coordinator, planned.graph, result.bytes, planned.rowCap)) as {
         rows?: unknown[][];
       };
       const peakWasm = wasmSamples.reduce((max, sample) => Math.max(max, sample), 0);

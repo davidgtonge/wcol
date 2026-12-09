@@ -65,7 +65,7 @@ export type ExecutionEdge = {
   partition?: number;
 };
 
-export type RootOutputKind = "partial" | "rows" | "parquet";
+export type RootOutputKind = "rows" | "parquet";
 
 export type OutputFormat = "json" | "parquet";
 /** `hive`: files split by `partitionBy` values, framed by the node sink (`HiveUploadSink`). */
@@ -121,7 +121,7 @@ function edgeTransportFromWire(byte: number | undefined): EdgeTransport {
   }
 }
 
-const ROOT_OUTPUTS: readonly RootOutputKind[] = ["partial", "rows", "parquet"];
+const ROOT_OUTPUTS: readonly RootOutputKind[] = ["rows", "parquet"];
 const OUTPUT_FORMATS: readonly OutputFormat[] = ["json", "parquet"];
 
 /** `table[byte]`, or an error naming the field: an unknown wire byte is a broken plan. */

@@ -3,7 +3,6 @@ use super::wcol_batch::{
     pack_utf8, utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
-use crate::stream::partials::{PartialSketchColumn, PartialStateSchemaV1, PartialStringKeyColumn};
 
 /// `(column, values, nulls)` of one i64 column moved out of a batch.
 pub type I64Column = (u32, Vec<i64>, Vec<u8>);
@@ -43,19 +42,11 @@ enum OwnedColumn {
 }
 
 /// Owned batch for one poll step (local WCOL edge).
-///
-/// Row batches from Parquet/decode have no partial metadata. Aggregate partial state uses the
-/// same column layout with [`Self::partial_meta`] set (synthetic `PARTIAL_*` column ids).
 #[derive(Clone, Default)]
 pub struct OwnedWcolBatch {
     row_count: usize,
     dict_scope: u32,
     columns: Vec<OwnedColumn>,
-    partial_schema: Option<PartialStateSchemaV1>,
-    partial_passed_rows: u64,
-    /// `approx_count_distinct` sketches of a partial-state batch (not WCOL columns).
-    partial_sketches: Vec<PartialSketchColumn>,
-    partial_string_keys: Vec<PartialStringKeyColumn>,
     /// Set by filter; aggregate reads via [`Self::effective_selection_mask`].
     selection: Option<SelectionMask>,
 }
@@ -68,10 +59,6 @@ impl OwnedWcolBatch {
     pub fn clear(&mut self) {
         self.row_count = 0;
         self.columns.clear();
-        self.partial_schema = None;
-        self.partial_passed_rows = 0;
-        self.partial_sketches.clear();
-        self.partial_string_keys.clear();
         self.selection = None;
     }
 
@@ -95,34 +82,7 @@ impl OwnedWcolBatch {
     }
 
     pub fn copy_stream_meta_from(&mut self, other: &OwnedWcolBatch) {
-        self.copy_partial_meta_from(other);
         self.selection = other.selection.clone();
-    }
-
-    pub fn is_row_batch(&self) -> bool {
-        self.partial_schema.is_none()
-    }
-
-    pub fn is_partial_batch(&self) -> bool {
-        self.partial_schema.is_some()
-    }
-
-    pub fn partial_meta(&self) -> Option<(&PartialStateSchemaV1, u64)> {
-        self.partial_schema
-            .as_ref()
-            .map(|schema| (schema, self.partial_passed_rows))
-    }
-
-    pub fn set_partial_meta(&mut self, schema: PartialStateSchemaV1, passed_rows: u64) {
-        self.partial_schema = Some(schema);
-        self.partial_passed_rows = passed_rows;
-    }
-
-    pub fn copy_partial_meta_from(&mut self, other: &OwnedWcolBatch) {
-        self.partial_schema = other.partial_schema.clone();
-        self.partial_passed_rows = other.partial_passed_rows;
-        self.partial_sketches = other.partial_sketches.clone();
-        self.partial_string_keys = other.partial_string_keys.clone();
     }
 
     pub fn row_count(&self) -> usize {
@@ -283,80 +243,6 @@ impl OwnedWcolBatch {
             *col = expanded;
         }
         Ok(())
-    }
-
-    /// All columns must be i64 (partial-state batches never use dictionary columns).
-    pub fn export_i64_columns(&self) -> Result<Vec<I64Column>, String> {
-        let mut out = Vec::with_capacity(self.columns.len());
-        for col in &self.columns {
-            match col {
-                OwnedColumn::I64 {
-                    column,
-                    values,
-                    nulls,
-                } => out.push((*column, values.clone(), nulls.clone())),
-                OwnedColumn::F64 { .. } => {
-                    return Err("partial batch must not contain float columns".to_string());
-                }
-                OwnedColumn::DictId { .. } => {
-                    return Err("partial batch must not contain dictionary columns".to_string());
-                }
-                OwnedColumn::Utf8 { .. } => {
-                    return Err("partial batch must not contain utf8 columns".to_string());
-                }
-            }
-        }
-        out.sort_by_key(|(id, _, _)| *id);
-        Ok(out)
-    }
-
-    pub fn set_partial_sketches(&mut self, sketches: Vec<PartialSketchColumn>) {
-        self.partial_sketches = sketches;
-    }
-
-    pub fn partial_sketches(&self) -> &[PartialSketchColumn] {
-        &self.partial_sketches
-    }
-
-    pub fn set_partial_string_keys(&mut self, keys: Vec<PartialStringKeyColumn>) {
-        self.partial_string_keys = keys;
-    }
-
-    pub fn partial_string_keys(&self) -> &[PartialStringKeyColumn] {
-        &self.partial_string_keys
-    }
-
-    /// Move out a partial batch's columns and sketches.
-    pub fn into_partial_columns(
-        mut self,
-    ) -> Result<(Vec<I64Column>, Vec<PartialSketchColumn>), String> {
-        let sketches = std::mem::take(&mut self.partial_sketches);
-        Ok((self.into_i64_columns()?, sketches))
-    }
-
-    /// Like [`Self::export_i64_columns`] but moves the columns out.
-    pub fn into_i64_columns(self) -> Result<Vec<I64Column>, String> {
-        let mut out = Vec::with_capacity(self.columns.len());
-        for col in self.columns {
-            match col {
-                OwnedColumn::I64 {
-                    column,
-                    values,
-                    nulls,
-                } => out.push((column, values, nulls)),
-                OwnedColumn::F64 { .. } => {
-                    return Err("partial batch must not contain float columns".to_string());
-                }
-                OwnedColumn::DictId { .. } => {
-                    return Err("partial batch must not contain dictionary columns".to_string());
-                }
-                OwnedColumn::Utf8 { .. } => {
-                    return Err("partial batch must not contain utf8 columns".to_string());
-                }
-            }
-        }
-        out.sort_by_key(|(id, _, _)| *id);
-        Ok(out)
     }
 
     pub fn set_row_count(&mut self, rows: usize) -> WcolResult<()> {

@@ -9,12 +9,11 @@ use wcol_reducer_v2::agg::Agg;
 
 use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
 use crate::testutil::{
-    self, agg, assert_golden, catalog, reframe, scan, scans, wcs_frames, Query, SpillHost, GROUPS,
-    INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
+    self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
+    SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::program::{decode_hash_reducer_program, AggKind, HashReducerProgram};
-use wcol_engine::for_v2::query::PartialKeyPart;
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
 use wcol_engine::for_v2::stream::FRAME_PARTIAL;
 
@@ -43,11 +42,6 @@ fn program(run: Run) -> Vec<u8> {
     super::encode_program(&program)
 }
 
-/// `inputs`, the scans' streams for `query`, as a v2 reducer reads them.
-fn v2_inputs(query: Query, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    reframe(&v2_config(query).schema, inputs)
-}
-
 /// The v2 config of `query`'s program.
 fn v2_config(query: Query) -> wcol_reducer_v2::Config {
     let program = program(Run { query, ..SPILLED });
@@ -65,7 +59,7 @@ fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut SpillHost) -> Result<
 
 /// Every output group's key and, per aggregate, its count and the field merges and
 /// finalisation read.
-type Summary = BTreeMap<Vec<PartialKeyPart>, Vec<(u64, Value)>>;
+type Summary = BTreeMap<Vec<KeyPart>, Vec<(u64, Value)>>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -81,8 +75,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
     let mut summary = Summary::new();
     for (kind, payload) in wcs_frames(bytes) {
         if kind == FRAME_PARTIAL {
-            let snapshot = super::frames::snapshot_of(config.schema.output(), payload).unwrap();
-            for g in snapshot.groups {
+            for g in groups_of(config.schema.output(), payload) {
                 let stats = config.schema.output().aggs().iter().zip(&g.stats);
                 let stats = stats
                     .map(|(agg, s)| {
@@ -144,12 +137,7 @@ const SPILLED: Run = Run {
 /// summary recorded as `name`.
 fn all_groups(name: &str, query: Query, inputs: &[Vec<u8>]) -> Summary {
     let run = Run { query, ..RESIDENT };
-    let output = run_pool(
-        &program(run),
-        &v2_inputs(query, inputs),
-        &mut SpillHost::default(),
-    )
-    .unwrap();
+    let output = run_pool(&program(run), inputs, &mut SpillHost::default()).unwrap();
     let all = summarize(query, &output);
     assert!(!all.is_empty());
     assert_golden(name, format!("{all:?}").as_bytes());
@@ -161,7 +149,7 @@ fn all_groups(name: &str, query: Query, inputs: &[Vec<u8>]) -> Summary {
 fn compare(name: &str, run: Run, inputs: &[Vec<u8>]) -> (SpillHost, Summary) {
     let all = all_groups(name, run.query, inputs);
     let mut host = SpillHost::default();
-    let output = run_pool(&program(run), &v2_inputs(run.query, inputs), &mut host).unwrap();
+    let output = run_pool(&program(run), inputs, &mut host).unwrap();
     let got = summarize(run.query, &output);
     assert!(
         keeps(&all, &got, run),
@@ -248,7 +236,7 @@ fn a_failed_spill_operation_fails_the_pool() {
         fail_put: Some(2),
         ..SpillHost::default()
     };
-    let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
+    let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("Io("), "{error}");
 }
@@ -259,7 +247,7 @@ fn a_corrupt_run_fails_the_pool() {
         corrupt_read: Some(0),
         ..SpillHost::default()
     };
-    let inputs = v2_inputs(GROUPS, &scans(GROUPS, 2, 6000));
+    let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
     assert!(error.contains("CorruptRun"), "{error}");
 }

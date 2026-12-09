@@ -1,27 +1,27 @@
-//! What the crate's tests share: a catalog and queries over it, scans' streams of the
-//! engine's partials, those streams as v2 frames, and a stream pool driven as the TypeScript
-//! host drives it.
+//! What the crate's tests share: a catalog and queries over it, scans' streams of v2 frames,
+//! their groups read back, and a stream pool driven as the TypeScript host drives it.
 
-use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::{HEADER_BYTES, MAX_PAYLOAD};
+use wcol_reducer_v2::agg::{self, Agg, State};
+use wcol_reducer_v2::schema::{read_key, Part, Schema};
+use wcol_reducer_v2::stream::HEADER_BYTES;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
+use crate::reducer_v2::frames::decode;
+use crate::scan_task::combine::testing::scan_stream;
 use crate::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
-use wcol_engine::for_v2::program::{to_ir, AggExpr, AggKind};
-use wcol_engine::for_v2::query::{BatchQuery, SelectionMask};
+use wcol_engine::for_v2::program::{AggExpr, AggKind};
+use wcol_engine::for_v2::query::Hll;
 use wcol_engine::for_v2::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
 };
-use wcol_engine::for_v2::stream::{
-    encode_frame, partial_snapshot_from_wire, partial_state_payloads, OwnedWcolBatch, FRAME_END,
-    FRAME_PARTIAL,
-};
+use wcol_engine::for_v2::stream::OwnedWcolBatch;
 
 pub(crate) const URL: u32 = 0;
 pub(crate) const REGION: u32 = 1;
@@ -85,8 +85,8 @@ pub(crate) const GROUPS: Query = Query {
     aggregates,
 };
 
-/// One scan's stream for `query`: a partial per batch of its rows, drawn from `distinct` rows'
-/// values, then End. Values are multiples of a quarter, so float sums are exact in any order.
+/// One scan's stream for `query` over `batches` of rows drawn from `distinct` rows' values.
+/// Values are multiples of a quarter, so float sums are exact in any order.
 pub(crate) fn scan(query: Query, input: usize, batches: usize, distinct: usize) -> Vec<u8> {
     let batches = (0..batches).map(|b| {
         let rows = (0..BATCH_ROWS).map(|r| ((input * 7 + b) * BATCH_ROWS + r) * 7919 % distinct);
@@ -116,60 +116,16 @@ pub(crate) fn scan(query: Query, input: usize, batches: usize, distinct: usize) 
     stream_of(query, batches)
 }
 
-/// A scan's stream for `query` over `batches` of the catalog's columns: a partial per batch,
-/// then End.
+/// A scan's stream for `query` over `batches` of the catalog's columns, as its combiner sends
+/// them to one reducer, then End.
 pub(crate) fn stream_of(query: Query, batches: impl Iterator<Item = OwnedWcolBatch>) -> Vec<u8> {
-    let aggregates = to_ir::aggregates(&(query.aggregates)()).unwrap();
-    let (group_by, catalog) = (query.group_by, catalog());
-    let mut out = Vec::new();
-    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
-    for batch in batches {
-        let mut partial =
-            BatchQuery::from_ir(&[], group_by, &aggregates, None, 0, false, &catalog).unwrap();
-        let mut cols = Vec::new();
-        let view = batch.view_with(&mut cols);
-        partial
-            .consume(&view, &SelectionMask::all(batch.row_count()))
-            .unwrap();
-        let state = partial.finish_partial_state();
-        for payload in partial_state_payloads(&state, MAX_PAYLOAD).unwrap() {
-            let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
-            out.extend_from_slice(&frame[..n]);
-        }
-    }
-    let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
-    out.extend_from_slice(&frame[..n]);
-    out
+    scan_stream(query.group_by, &(query.aggregates)(), &catalog(), batches).1
 }
 
 pub(crate) fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8>> {
     (0..INPUTS)
         .map(|i| scan(query, i, batches, distinct))
         .collect()
-}
-
-/// `inputs`, engine streams of partials, as v2 tasks of `schema` read them: each engine
-/// partial as the v2 frames of the same groups.
-pub(crate) fn reframe(schema: &Schema, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut frame = vec![0; MAX_PAYLOAD + HEADER_BYTES];
-    let reframe = |stream: &Vec<u8>| {
-        let mut out = Vec::new();
-        for (kind, payload) in wcs_frames(stream) {
-            let payloads = match kind {
-                FRAME_PARTIAL => {
-                    let snapshot = partial_snapshot_from_wire(payload).unwrap();
-                    crate::reducer_v2::frames::frames_of(schema, &snapshot).unwrap()
-                }
-                _ => vec![payload.to_vec()],
-            };
-            for payload in payloads {
-                let n = encode_frame(kind, 0, &payload, &mut frame).unwrap();
-                out.extend_from_slice(&frame[..n]);
-            }
-        }
-        out
-    };
-    inputs.iter().map(reframe).collect()
 }
 
 /// Each WCS frame of `bytes`: its kind and payload.
@@ -358,4 +314,118 @@ pub(crate) fn assert_golden(name: &str, bytes: &[u8]) {
         Some(line.as_str()),
         "{name}: regenerate with WCOL_UPDATE_GOLDEN=1"
     );
+}
+
+/// A key part as a frame holds it, ordered as the engine ordered its keys: NULL, then
+/// integers, floats and bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeyPart {
+    Null,
+    Int(i128),
+    Float(u64),
+    Bytes(Vec<u8>),
+}
+
+impl KeyPart {
+    fn rank(&self) -> u8 {
+        match self {
+            KeyPart::Null => 0,
+            KeyPart::Int(_) => 1,
+            KeyPart::Float(_) => 2,
+            KeyPart::Bytes(_) => 3,
+        }
+    }
+}
+
+impl Ord for KeyPart {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (KeyPart::Int(a), KeyPart::Int(b)) => a.cmp(b),
+            (KeyPart::Float(a), KeyPart::Float(b)) => {
+                f64::from_bits(*a).total_cmp(&f64::from_bits(*b))
+            }
+            (KeyPart::Bytes(a), KeyPart::Bytes(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialOrd for KeyPart {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One aggregate's state: its count, the field its kind keeps, and approx distinct's sketch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Stat {
+    pub(crate) count: u64,
+    pub(crate) sum_i: i128,
+    pub(crate) min_i: i128,
+    pub(crate) max_i: i128,
+    pub(crate) sum_f: f64,
+    pub(crate) min_f: f64,
+    pub(crate) max_f: f64,
+    pub(crate) sketch: Option<Hll>,
+}
+
+/// A group of a frame: its key and each aggregate's state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Group {
+    pub(crate) key: Vec<KeyPart>,
+    pub(crate) stats: Vec<Stat>,
+}
+
+/// The groups of `payload`, a frame of `schema`.
+pub(crate) fn groups_of(schema: &Schema, payload: &[u8]) -> Vec<Group> {
+    let frame = decode(schema, payload).unwrap();
+    (0..frame.len())
+        .map(|i| Group {
+            key: read_key(schema, frame.key(i)).map(key_part).collect(),
+            stats: agg::spans(schema.aggs())
+                .map(|(g, span)| stat_of(g, &frame.row(i)[span], frame.sketches()))
+                .collect(),
+        })
+        .collect()
+}
+
+fn key_part(part: Part) -> KeyPart {
+    match part {
+        Part::Null => KeyPart::Null,
+        Part::Int(v) => KeyPart::Int(v.into()),
+        Part::Float(v) => KeyPart::Float(v.to_bits()),
+        Part::Bytes(b) => KeyPart::Bytes(b.to_vec()),
+    }
+}
+
+/// One aggregate's state `w`, its sketch in `sketches`.
+fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
+    let mut stat = Stat::default();
+    match agg::read(g, w) {
+        State::Count(count) => stat.count = count,
+        State::Int { count, value } => {
+            stat.count = count;
+            if count > 0 {
+                match g {
+                    Agg::SumInt => stat.sum_i = value,
+                    Agg::MinInt => stat.min_i = value,
+                    _ => stat.max_i = value,
+                }
+            }
+        }
+        State::Float { count, value } => {
+            stat.count = count;
+            if count > 0 {
+                match g {
+                    Agg::SumFloat => stat.sum_f = value,
+                    Agg::MinFloat => stat.min_f = value,
+                    _ => stat.max_f = value,
+                }
+            }
+        }
+    }
+    if g == Agg::Sketch {
+        stat.sketch = Some(Hll::decode(agg::sketch_in(w, sketches)).unwrap().0);
+    }
+    stat
 }

@@ -575,7 +575,7 @@ fn emit_ordered(
             }
             ColData::Wide(values) => {
                 let values: Vec<i128> = order.iter().map(|&row| values[row]).collect();
-                crate::ops::finalize::push_wide_integer_column(&mut out, col.id, &values, nulls)?;
+                push_wide_integer_column(&mut out, col.id, &values, nulls)?;
             }
             ColData::Bytes { offsets, bytes } => {
                 let mut out_offsets = Vec::with_capacity(rows + 1);
@@ -606,6 +606,32 @@ fn column_id(col: &WcolColumn<'_>) -> u32 {
         | WcolColumn::DictId { column, .. }
         | WcolColumn::Utf8 { column, .. } => *column,
     }
+}
+
+/// An integer column that may outgrow `i64`: `i64` when every value fits, else exact
+/// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. The coordinator sort
+/// reads such text back as integers (`ops::sort`), so ORDER BY stays numeric.
+pub fn push_wide_integer_column(
+    batch: &mut OwnedWcolBatch,
+    column: u32,
+    values: &[i128],
+    valid: Vec<u8>,
+) -> Result<(), String> {
+    if values.iter().all(|value| i64::try_from(*value).is_ok()) {
+        batch.push_i64_column(column, values.iter().map(|v| *v as i64).collect(), valid);
+        return Ok(());
+    }
+    let mut offsets = Vec::with_capacity(values.len() + 1);
+    offsets.push(0u32);
+    let mut bytes = Vec::new();
+    for (value, present) in values.iter().zip(&valid) {
+        if *present != 0 {
+            bytes.extend_from_slice(value.to_string().as_bytes());
+        }
+        offsets.push(u32::try_from(bytes.len()).map_err(|_| "aggregate text exceeds 4 GiB")?);
+    }
+    batch.push_utf8_column(column, offsets, bytes, valid);
+    Ok(())
 }
 
 #[cfg(test)]

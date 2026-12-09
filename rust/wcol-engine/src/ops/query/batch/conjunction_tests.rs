@@ -2,6 +2,12 @@ use super::*;
 use crate::ir::{CmpOp, ColumnKind, Predicate, Scalar};
 use crate::stream::OwnedWcolBatch;
 
+fn selected_rows(mask: &SelectionMask) -> Vec<usize> {
+    (0..mask.rows())
+        .filter(|&row| mask.is_selected(row))
+        .collect()
+}
+
 fn text_col(name: &str) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
@@ -73,8 +79,7 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let selected = filter.selection(&view).unwrap();
-    let mut hits = Vec::new();
-    mask::for_each_set(selection_words(&selected).as_ref(), |row| hits.push(row));
+    let hits = selected_rows(&selected);
     assert_eq!(hits, vec![0, 4]);
 }
 
@@ -99,8 +104,7 @@ fn and_words_keeps_already_cleared_bits() {
     let view = batch.view_with(&mut columns);
     let fused = vec![0b001u32];
     let selected = filter.and_words(&view, &fused).unwrap();
-    let mut hits = Vec::new();
-    mask::for_each_set(selection_words(&selected).as_ref(), |row| hits.push(row));
+    let hits = selected_rows(&selected);
     assert_eq!(hits, vec![0]);
 }
 
@@ -146,8 +150,7 @@ fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
         batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
         let selected = filter.selection(&batch.view_with(&mut columns)).unwrap();
-        let mut hits = Vec::new();
-        mask::for_each_set(selection_words(&selected).as_ref(), |row| hits.push(row));
+        let hits = selected_rows(&selected);
         let want: Vec<usize> = if base == 0 { vec![0, 1, 2] } else { vec![] };
         assert_eq!(hits, want, "row group {scope}");
     }

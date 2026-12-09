@@ -132,7 +132,6 @@ export type HashJobTiming = {
 
 export type HashJobResult = {
   rows?: Uint8Array;
-  partial?: Uint8Array;
   parquet?: Uint8Array;
   outputs: ObjectPart[];
   invokedSlots: number[];
@@ -284,8 +283,6 @@ async function hashJobResult(
       if (shardOutputs.length > 0) return { ...base, outputs: shardOutputs };
       if (options.uploadParquetRoot) return { ...base, outputs: [await options.uploadParquetRoot(bytes, plan.rootTaskId)] };
       return { ...base, parquet: bytes };
-    case "partial":
-      return { ...base, partial: bytes };
     case "rows":
       return { ...base, rows: bytes };
   }

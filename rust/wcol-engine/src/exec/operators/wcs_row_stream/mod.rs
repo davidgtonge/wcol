@@ -14,7 +14,7 @@ use crate::stream::projection::{
     projection_columns_for_range,
 };
 use crate::stream::wcs::MAX_WCS_PAYLOAD;
-use crate::stream::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
+use crate::stream::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
 use crate::stream::{DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 fn note_referenced_ids(view: &crate::stream::WcolBatch<'_>, partition: u32) {
@@ -54,11 +54,6 @@ enum Staged {
     Rows {
         batch: OwnedWcolBatch,
         next_row: usize,
-        partition: u32,
-    },
-    /// One encoded `FRAME_PARTIAL` payload (`PWCL`).
-    Partial {
-        payload: Vec<u8>,
         partition: u32,
     },
     End {
@@ -273,36 +268,6 @@ impl RowBatchWcsEgress {
         self.enqueue_end(partition)
     }
 
-    /// Queue a partial state for `partition`, split into frames that each fit one WCS payload.
-    pub fn push_partial_partition(
-        &mut self,
-        state: &crate::stream::partials::PartialStateWcol,
-        partition: u32,
-    ) -> WcolResult<()> {
-        if self.stream_ended {
-            return Err(WcolError::from("WCS stream already ended"));
-        }
-        for payload in crate::stream::partials::partial_state_payloads(state, MAX_WCS_PAYLOAD)
-            .map_err(WcolError::msg)?
-        {
-            self.push_partial_payload(payload, partition)?;
-        }
-        Ok(())
-    }
-
-    /// Queue one encoded `FRAME_PARTIAL` payload (`PWCL`) for `partition`.
-    pub fn push_partial_payload(&mut self, payload: Vec<u8>, partition: u32) -> WcolResult<()> {
-        if self.stream_ended {
-            return Err(WcolError::from("WCS stream already ended"));
-        }
-        if payload.len() > MAX_WCS_PAYLOAD {
-            return Err(WcolError::from("partial payload exceeds one WCS frame"));
-        }
-        self.staged
-            .push_back(Staged::Partial { payload, partition });
-        self.fill_current()
-    }
-
     fn enqueue_dictionary(
         &mut self,
         view_scope: u32,
@@ -361,11 +326,6 @@ impl RowBatchWcsEgress {
             match stage {
                 Staged::End { partition } => {
                     self.current = Some(self.encode_end_frame(partition)?);
-                    return Ok(());
-                }
-                Staged::Partial { payload, partition } => {
-                    self.current =
-                        Some(self.encode_payload_frame(FRAME_PARTIAL, partition, &payload)?);
                     return Ok(());
                 }
                 Staged::Dictionary {

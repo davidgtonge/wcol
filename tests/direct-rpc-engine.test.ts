@@ -168,7 +168,7 @@ describe("real wasm direct RPC hash exchange", () => {
 
     assert.ok(result.rows && result.rows.byteLength > 0, "finalizer produced no rows");
     assert.ok(opened.length > 0, "no partition was opened");
-    const json = JSON.parse(resultJson(coordinator, plan, { rows: result.rows }, planned.rowCap)) as {
+    const json = JSON.parse(resultJson(coordinator, plan, result.rows, planned.rowCap)) as {
       rows?: unknown[][];
     };
     const ours = (json.rows ?? []).map((row) =>

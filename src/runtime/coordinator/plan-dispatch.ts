@@ -76,19 +76,17 @@ export function planQueryDispatch(
 }
 
 /**
- * Client JSON for a finished query: the root task's row frames (or a footer-only partial),
- * named by the plan's result columns. Serialization only; the graph already sorted and limited.
+ * Client JSON for a finished query: the root task's row frames, named by the plan's result
+ * columns. Serialization only; the graph already sorted and limited.
  */
 export function resultJson(
   module: WcolStreamWasm,
   plan: ExecutionPlan,
-  data: { rows: Uint8Array } | { partial: Uint8Array },
+  bytes: Uint8Array,
   rowCap = 0,
 ): string {
   const wasm = plannerWasm(module, "wcol_result_json");
   if (plan.resultColumns.byteLength === 0) throw new Error("plan has no result columns");
-  const kind = "rows" in data ? 0 : 1;
-  const bytes = "rows" in data ? data.rows : data.partial;
   const total = plan.resultColumns.byteLength + bytes.byteLength;
   const ptr = wasm.wcs_alloc(total);
   if (!ptr) throw new Error(`wcs_alloc failed for ${total} bytes`);
@@ -97,7 +95,7 @@ export function resultJson(
     mem.set(plan.resultColumns, 0);
     mem.set(bytes, plan.resultColumns.byteLength);
     const columnsLen = plan.resultColumns.byteLength;
-    const n = wasm.wcol_result_json(ptr, columnsLen, kind, wasmMemoryOffset(ptr) + columnsLen, bytes.byteLength, rowCap);
+    const n = wasm.wcol_result_json(ptr, columnsLen, wasmMemoryOffset(ptr) + columnsLen, bytes.byteLength, rowCap);
     if (!n) throw new Error(readWasmLastError(wasm, "result json failed"));
     return new TextDecoder().decode(wasmMemoryU8(wasm, wasm.wcol_result_output_ptr(), n));
   } finally {

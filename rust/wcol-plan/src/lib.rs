@@ -11,6 +11,3 @@ pub use wcol_engine::program;
 pub use wcol_engine::stream;
 
 pub mod plan;
-
-#[cfg(test)]
-mod batch_parity;

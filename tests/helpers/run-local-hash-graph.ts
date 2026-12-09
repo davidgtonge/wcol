@@ -434,7 +434,6 @@ export async function runLocalHashGraph(
     ?.map((part) => part.localBytes)
     .filter((part): part is Uint8Array => part != null);
   const bytes = result.rows
-    ?? result.partial
     ?? result.parquet
     ?? (shardBytes && shardBytes.length > 0 ? concatBytes(shardBytes) : undefined);
   if (!bytes) throw new Error("hash job produced no bytes");

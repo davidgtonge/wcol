@@ -26,14 +26,11 @@ flate2 = { version = "1.1", optional = true, default-features = false, features 
 # `hash` checks the frame content checksum. `std` is the `Read` impl the page decoder uses.
 ruzstd = { version = "0.9.1", optional = true, default-features = false, features = ["std", "hash"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
-default = ["sqlite"]
+default = []
 # Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33) with the
 # engine's scanner. The default build is Snappy only.
 gzip = ["dep:flate2"]
@@ -43,10 +40,7 @@ gzip = ["dep:flate2"]
 scanner-v2-gzip = ["wcol-scanner-v2/gzip"]
 # Decode Parquet zstd pages (Common Crawl URL index from CC-MAIN-2026-30). Off by default.
 zstd = ["dep:ruzstd"]
-# The SQLite spill store (native only). The container reducer leaves it off, so it builds as a
-# static binary with no C toolchain.
-sqlite = ["dep:rusqlite"]
-# Streaming `wcol_reduce_*` exports. The node cdylib leaves this off.
+# The coordinator's K-means FFI. The node cdylib leaves this off.
 coordinator-iterative-ffi = []
 alloc-track-native = []
 # Scanner v2's test fragment and catalog (`program::scan_v2::fixtures`), for the v2 crate's tests.

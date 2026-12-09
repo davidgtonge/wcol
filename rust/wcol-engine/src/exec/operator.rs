@@ -4,10 +4,6 @@
 
 use std::any::Any;
 
-use crate::stream::partials::{
-    partial_state_from_batch, partial_state_from_owned_batch, partial_state_to_batch,
-    PartialStateWcol,
-};
 use crate::stream::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 /// One message on the logical WCOL stream between operators.
@@ -16,11 +12,10 @@ use crate::stream::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 /// [`OwnedWcolBatch`]. Operators read either kind through [`Self::view`] and
 /// [`Self::selection`]; one that keeps rows past the route copies them with
 /// [`Self::into_owned`]. An operator is `'static`, so the compiler rejects one that keeps a
-/// lent item. Partial states are always owned.
+/// lent item.
 #[derive(Clone)]
 pub enum WcolStreamItem<'r> {
-    /// Rows or a partial state the item owns. Row batches and partial states differ by
-    /// [`OwnedWcolBatch::is_partial_batch`].
+    /// Rows the item owns.
     Owned(OwnedWcolBatch),
     /// Rows the source lends until the route ends, and the filter's mask.
     Lent {
@@ -31,12 +26,7 @@ pub enum WcolStreamItem<'r> {
 
 impl<'r> WcolStreamItem<'r> {
     pub fn from_row_batch(batch: OwnedWcolBatch) -> Self {
-        debug_assert!(batch.is_row_batch());
         Self::Owned(batch)
-    }
-
-    pub fn from_partial_state(state: PartialStateWcol) -> Self {
-        Self::Owned(partial_state_to_batch(state))
     }
 
     /// The item's columns, every row: `out` holds an owned batch's column list, and a lent
@@ -82,28 +72,7 @@ impl<'r> WcolStreamItem<'r> {
             Self::Lent { .. } => Err("lent rows where owned rows were expected".to_string()),
         }
     }
-
-    pub fn is_partial_batch(&self) -> bool {
-        matches!(self, Self::Owned(batch) if batch.is_partial_batch())
-    }
-
-    pub fn try_partial_state(&self) -> Result<PartialStateWcol, String> {
-        match self {
-            Self::Owned(batch) => partial_state_from_batch(batch),
-            Self::Lent { .. } => Err(LENT_NOT_PARTIAL.to_string()),
-        }
-    }
-
-    /// Take the partial state out of this item without copying its columns.
-    pub fn into_partial_state(self) -> Result<PartialStateWcol, String> {
-        match self {
-            Self::Owned(batch) => partial_state_from_owned_batch(batch),
-            Self::Lent { .. } => Err(LENT_NOT_PARTIAL.to_string()),
-        }
-    }
 }
-
-const LENT_NOT_PARTIAL: &str = "lent rows are not a partial state";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamProgress {

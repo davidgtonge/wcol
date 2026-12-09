@@ -396,7 +396,7 @@ export async function runFanInSpillCase(options: {
     },
   );
 
-  const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows: run.bytes }, planned.rowCap)) as {
+  const parsed = JSON.parse(resultJson(coordinator, planned.graph, run.bytes, planned.rowCap)) as {
     rows?: unknown[][];
   };
   const topRows = (parsed.rows ?? []).map((row) =>

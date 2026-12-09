@@ -111,7 +111,7 @@ async function instantiateWithTrace(source: Uint8Array): Promise<WcolStreamWasm>
   return exports;
 }
 
-/** Last error from a stateless Wasm FFI call (reduce, partial helpers, stream-pool open). */
+/** Last error from a stateless Wasm FFI call (planner, result JSON, stream-pool open). */
 export function readWasmLastError(wasm: PoolWasm, fallback: string): string {
   return decodeWasmUtf8(wasm, wasm.wcs_last_error_ptr(), wasm.wcs_last_error_len()) || fallback;
 }

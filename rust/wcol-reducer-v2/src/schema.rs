@@ -144,16 +144,6 @@ impl Schema {
         }
     }
 
-    /// Where a key's parts lie in its canonical key; `None` for pairs, whose key is two canonical
-    /// keys, a group's then a value's. Keys of either are sized by [`Schema::key_fixed`] and
-    /// [`Schema::max_key_bytes`].
-    pub fn key_layout(&self) -> Option<Layout> {
-        match &self.keys {
-            Keys::Groups(layout) => Some(*layout),
-            Keys::Pairs { .. } => None,
-        }
-    }
-
     /// Where the group parts lie in the key's first canonical key: the whole key for groups.
     pub(crate) fn group_layout(&self) -> Layout {
         match &self.keys {

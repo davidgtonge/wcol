@@ -201,7 +201,52 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
   `hash_version` and the unreferenced public items went. Production lines 39,919 → 38,849 as
   `loc.py` counts them (−1,070). Rust tests 804 → 778, all passing: the 26 removed tested only
   deleted code. Node Wasm 983,615 → 968,608 bytes, coordinator 1,650,934 → 1,636,044.
-- **Step 3 waits** for the reducer work in the main checkout to be committed.
+- **Step 3 deferred, 2026-12-09.** The reducer work in the main checkout is not committed and
+  no longer applies to this branch. It stays there, and the moves went first.
+- **Step 4, 2026-12-09: crate moves and renames** (`fd5c644`..`401d42e`, seven commits).
+  - `wcol-data` takes batches, the catalog, the dictionary frame and the row wire. The
+    last-error slot stays with the Wasm exports.
+  - `wcol-scanner-v2` is `wcol-parquet`, with the encoder and the footer plan.
+  - `wcol-reducer-v2` is `wcol-aggregate`, with the engine's HLL beside its sketches.
+  - `wcol-engine-v2` is `wcol-exec`, laid out as `tasks/`, `kernels/`, `program/`, `transport/`
+    and `ffi/`. The rest of `wcol-engine` moved into it, and the crate, with its `for_v2` door,
+    is gone. Kernels import nothing from tasks, transport or ffi.
+  - `run_native` and the allocator probe moved to `wcol`. `wcol-reducer` is
+    `wcol-reducer-server`.
+  - No crate re-exports another's items, so each type has one path.
+  - Where this differs from the layout above:
+    - The partitioned Parquet export (`partitionBy`) is in `wcol-exec`'s row sink, not
+      `wcol-parquet`, because it calls the project kernel.
+    - `export_sink_columns` sits beside `ExportColumn` in `program/coordinator.rs`.
+    - Each Wasm build declares dlmalloc as its allocator. The engine's probe wrapped dlmalloc
+      with live and peak counters that only native code reads. Dropping them from Wasm takes
+      node from 968,608 to 884,715 bytes, node with gzip from 1,005,717 to 921,495, and the
+      coordinator from 1,636,044 to 1,491,954. No code was lost: the exports are identical,
+      and the new node build with the wrapper put back is 960,888 bytes.
+    - The Cloudflare container keeps its deployed name, `wcol-reducer`.
+  - Left for later steps:
+    - Step 6: `wcol-aggregate/src/agg.rs` keeps private copies of `float_key` and
+      `key_to_f64` from `wcol_predicate::float_key`.
+    - Step 8:
+      - 51 identifiers with a v2 suffix (`ScanV2`, `OP_SCAN_V2`, `FinaliseV2`, ...);
+      - `scan_v2_sizes`;
+      - the `engine_v2.txt` golden file;
+      - `run-wcol-engine.ts`;
+      - the crate docs.
+
+      Wire-format versions and Parquet's own `DataPageV2` keep their names.
+  - Measured against `731bb12`:
+    - Rust tests: 778 → 774, all passing. The four removed tests guarded paths in the deleted
+      crates; Cargo enforces those boundaries now.
+    - Clippy: 27 findings before and after, the same count per crate.
+    - `npm test`: 157 pass, 1 skipped.
+    - Native bench: 33 of 33 matched, total time 479.8 → 478.7 ms, and no query changed by
+      more than 10%.
+    - ClickBench, query by query as before. JSON: 52 match, 3 unsupported, 1 too large to
+      compare. Parquet: 51 exported, 3 unsupported, and Q0 and Q6 refused because a
+      footer-only answer has no Parquet export.
+    - Production lines: 38,849 → 38,755 at `731bb12` → 38,598 now. The −157 is mostly the
+      deleted re-export files.
 
 ## Definition of done
 

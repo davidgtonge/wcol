@@ -1,6 +1,9 @@
 //! Minimal WCS1 frame helpers (no LZ4). Canonical home for wire framing (I-07).
 
-use crate::stream::core::{WCS_HEADER_BYTES, WCS_MAX_PAYLOAD};
+pub const WCS_HEADER_BYTES: usize = 32;
+/// Largest WCS1 payload. Producers split logical batches so each frame fits.
+pub const WCS_MAX_PAYLOAD: usize = 64 * 1024;
+pub const WCS_MAGIC: u32 = 0x3153_4357; // WCS1 little-endian
 
 pub const MAX_WCS_PAYLOAD: usize = WCS_MAX_PAYLOAD;
 
@@ -23,7 +26,7 @@ pub fn encode_frame(
     if out.len() < total {
         return None;
     }
-    out[..4].copy_from_slice(&crate::stream::core::WCS_MAGIC.to_le_bytes());
+    out[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
     out[4] = 1;
     out[5] = frame_type;
     out[6..8].copy_from_slice(&0u16.to_le_bytes());
@@ -49,7 +52,7 @@ pub fn encode_data_batch_projection(
     if out.len() < total {
         return None;
     }
-    out[..4].copy_from_slice(&crate::stream::core::WCS_MAGIC.to_le_bytes());
+    out[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
     out[4] = 1;
     out[5] = FRAME_DATA_BATCH;
     out[6..8].copy_from_slice(&0u16.to_le_bytes());

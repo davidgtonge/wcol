@@ -19,7 +19,7 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
     let wire = egress.drain_to_vec().unwrap();
     let mut off = 0;
     let mut data_frames = 0usize;
-    while off + crate::stream::core::WCS_HEADER_BYTES <= wire.len() {
+    while off + crate::stream::wcs::WCS_HEADER_BYTES <= wire.len() {
         let payload = u32::from_le_bytes(wire[off + 8..off + 12].try_into().unwrap()) as usize;
         assert!(
             payload <= MAX_WCS_PAYLOAD,
@@ -28,7 +28,7 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
         if wire[off + 5] == FRAME_DATA_BATCH {
             data_frames += 1;
         }
-        off += crate::stream::core::WCS_HEADER_BYTES + payload;
+        off += crate::stream::wcs::WCS_HEADER_BYTES + payload;
     }
     assert_eq!(off, wire.len());
     assert!(
@@ -108,7 +108,7 @@ fn dictionary_egress_holds_one_frame() {
     batch.set_row_count(20_000).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
-    let header = crate::stream::core::WCS_HEADER_BYTES;
+    let header = crate::stream::wcs::WCS_HEADER_BYTES;
     assert!(egress.pending_bytes() > 0);
     assert!(
         egress.pending_bytes() <= header + MAX_WCS_PAYLOAD,
@@ -161,7 +161,7 @@ fn later_oversized_dictionary_entry_keeps_failing() {
 fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     const STREAMS: usize = 100;
     const ENTRIES: usize = 2_500;
-    let header = crate::stream::core::WCS_HEADER_BYTES;
+    let header = crate::stream::wcs::WCS_HEADER_BYTES;
     let frame_cap = header + MAX_WCS_PAYLOAD;
     let mut egresses = Vec::with_capacity(STREAMS);
     let mut peak_one = 0usize;

@@ -89,7 +89,6 @@ pub mod spill {
 }
 
 pub mod stream {
-    pub use crate::stream::core::Action;
     pub use crate::stream::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
     pub use crate::stream::{
         utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn,

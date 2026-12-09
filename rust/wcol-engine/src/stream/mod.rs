@@ -1,7 +1,6 @@
 //! Canonical WCOL batches, dictionaries, partial state, and WCS1 wire framing.
 
 pub mod batch;
-pub mod core;
 pub mod projection;
 pub mod wcs;
 

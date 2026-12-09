@@ -16,7 +16,7 @@ use wcol::plan::{
     plan_query_graph, ExecutionPlan, OpKind, Order, PhysicalPlannerConfig, SinkKind, SortTarget,
     WcolPhysicalPlan,
 };
-use wcol::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
+use wcol::stream::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_engine_v2::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 

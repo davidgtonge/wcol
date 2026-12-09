@@ -103,13 +103,13 @@ fn dictionary_is_sent_once_and_scopes_do_not_mix() {
     let wire = egress.drain_to_vec().unwrap();
     let mut dict_frames = 0usize;
     let mut at = 0usize;
-    while at + crate::stream::core::WCS_HEADER_BYTES <= wire.len() {
+    while at + crate::stream::wcs::WCS_HEADER_BYTES <= wire.len() {
         let kind = wire[at + 5];
         let len = u32::from_le_bytes(wire[at + 8..at + 12].try_into().unwrap()) as usize;
         if kind == FRAME_DICTIONARY {
             dict_frames += 1;
         }
-        at += crate::stream::core::WCS_HEADER_BYTES + len;
+        at += crate::stream::wcs::WCS_HEADER_BYTES + len;
     }
     assert_eq!(
         dict_frames, 2,

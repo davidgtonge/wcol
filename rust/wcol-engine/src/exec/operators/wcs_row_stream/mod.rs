@@ -387,7 +387,7 @@ impl RowBatchWcsEgress {
         partition: u32,
         payload: &[u8],
     ) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::stream::core::WCS_HEADER_BYTES + payload.len()];
+        let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload.len()];
         let n = wcs::encode_frame(frame_type, self.next_sequence, payload, &mut scratch)
             .ok_or("WCS frame too large")?;
         self.next_sequence = self.next_sequence.wrapping_add(1);
@@ -397,7 +397,7 @@ impl RowBatchWcsEgress {
     }
 
     fn encode_end_frame(&mut self, partition: u32) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::stream::core::WCS_HEADER_BYTES];
+        let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES];
         let n = wcs::encode_frame(FRAME_END, self.next_sequence, &[], &mut scratch)
             .ok_or("end frame encode failed")?;
         self.next_sequence = self.next_sequence.wrapping_add(1);
@@ -458,7 +458,7 @@ fn encode_empty_row_frame(
             MAX_WCS_PAYLOAD
         )));
     }
-    let mut scratch = vec![0u8; crate::stream::core::WCS_HEADER_BYTES + payload_len];
+    let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload_len];
     let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
         .ok_or("data batch frame too large")?;
     scratch.truncate(n);
@@ -491,7 +491,7 @@ fn encode_row_frame(
             MAX_WCS_PAYLOAD
         )));
     }
-    let mut scratch = vec![0u8; crate::stream::core::WCS_HEADER_BYTES + payload_len];
+    let mut scratch = vec![0u8; crate::stream::wcs::WCS_HEADER_BYTES + payload_len];
     let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
         .ok_or("data batch frame too large")?;
     scratch.truncate(n);

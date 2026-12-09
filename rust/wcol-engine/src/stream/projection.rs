@@ -831,7 +831,7 @@ impl ScratchFrameOut {
     }
 }
 
-use crate::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC};
+use crate::stream::wcs::{WCS_HEADER_BYTES, WCS_MAGIC};
 
 const DATA_BATCH_PREFIX: usize = 13;
 

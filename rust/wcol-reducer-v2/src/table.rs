@@ -272,32 +272,18 @@ pub(crate) enum Group {
 
 /// `key`'s group, inserted when new: the one find-or-insert of the reducer's table and the
 /// scan's combiner. `Err(part)`, the table unchanged, when the key is new and `part` has no room
-/// for it. A new group's row is empty words, so the combiner can update it in place.
-pub(crate) fn group(t: &mut GroupTable, key: &[u8]) -> Result<Group, Part> {
+/// for it. A new group's row is `first`, or empty words to update in place.
+pub(crate) fn group(t: &mut GroupTable, key: &[u8], first: Option<&[u64]>) -> Result<Group, Part> {
     let hash = hash_key(key);
     let slot = match find(t, key, hash) {
         Ok(id) => return Ok(Group::Old(id)),
         Err(slot) => slot,
     };
-    let id = occupy(t, key, hash, slot)?;
-    t.rows.resize(t.rows.len() + t.row_words, 0);
-    Ok(Group::New(id))
-}
-
-/// Insert `key` as a new group: key bytes, offset, stored hash and index slot. The row is not
-/// written; the caller extends it.
-pub(crate) fn occupy(
-    t: &mut GroupTable,
-    key: &[u8],
-    hash: u64,
-    slot: usize,
-) -> Result<usize, Part> {
     let id = t.len;
     if id == t.groups {
         return Err(Part::Groups);
     }
-    let start = t.keys.len();
-    let end = start + key.len();
+    let end = t.keys.len() + key.len();
     if end > t.key_bytes {
         return Err(Part::Keys);
     }
@@ -306,7 +292,11 @@ pub(crate) fn occupy(
     t.hashes.push(hash);
     t.slots[slot] = (hash & TAG) | id as u64;
     t.len += 1;
-    Ok(id)
+    match first {
+        Some(row) => t.rows.extend_from_slice(row),
+        None => t.rows.resize(t.rows.len() + t.row_words, 0),
+    }
+    Ok(Group::New(id))
 }
 
 /// Take back the group [`group`] last inserted. No key inserted since probed past its slot, so
@@ -340,72 +330,36 @@ pub(crate) fn upsert(t: &mut GroupTable, aggs: &[Agg], batch: Batch) -> Result<C
     let sketched = aggs.contains(&Agg::Sketch);
     for i in 0..batch.len() {
         let (key, row) = (batch.key(i), &batch.rows[i * rw..][..rw]);
-        match apply_hashed(t, aggs, key, row, batch.sketches, hash_key(key), sketched)? {
-            Ok(()) => {}
+        // Without sketches to place, a new group's row is the partial's, copied once.
+        let group = match group(t, key, (!sketched).then_some(row)) {
+            Ok(group) => group,
             Err(part) => return Ok(Consumed::Full(i, part)),
+        };
+        let (Group::Old(id) | Group::New(id)) = group;
+        let (new, dst) = (group == Group::New(id), &mut t.rows[id * rw..][..rw]);
+        if new && !sketched {
+            clear_empty(aggs, dst);
+            continue;
+        }
+        match merge_row(aggs, dst, &mut t.sketches, row, batch.sketches) {
+            Ok(()) => {}
+            Err(AggError::Full) => {
+                if new {
+                    forget_last(t);
+                }
+                return Ok(Consumed::Full(i, Part::Sketches));
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(Consumed::All)
 }
 
-/// Probe the live table with a precomputed `hash` and insert or merge. `Err(part)` if this row
-/// needs room the table does not have; rows before it were applied.
-fn apply_hashed(
-    t: &mut GroupTable,
-    aggs: &[Agg],
-    key: &[u8],
-    row: &[u64],
-    sketches: &[u8],
-    hash: u64,
-    sketched: bool,
-) -> Result<Result<(), Part>, AggError> {
-    let rw = t.row_words;
-    match find(t, key, hash) {
-        Ok(id) => match merge_row(
-            aggs,
-            &mut t.rows[id * rw..][..rw],
-            &mut t.sketches,
-            row,
-            sketches,
-        ) {
-            Err(AggError::Full) => Ok(Err(Part::Sketches)),
-            result => result.map(|()| Ok(())),
-        },
-        Err(slot) => match occupy(t, key, hash, slot) {
-            Err(part) => Ok(Err(part)),
-            Ok(_) if !sketched => {
-                push_new_row(t, aggs, row);
-                Ok(Ok(()))
-            }
-            Ok(id) => {
-                t.rows.resize(t.rows.len() + rw, 0);
-                match merge_row(
-                    aggs,
-                    &mut t.rows[id * rw..][..rw],
-                    &mut t.sketches,
-                    row,
-                    sketches,
-                ) {
-                    Err(AggError::Full) => {
-                        forget_last(t);
-                        Ok(Err(Part::Sketches))
-                    }
-                    result => result.map(|()| Ok(())),
-                }
-            }
-        },
-    }
-}
-
-/// Append `src` as a new group's row, zeroing empty aggregate spans, without pre-zeroing the
-/// unused capacity.
-pub(crate) fn push_new_row(t: &mut GroupTable, aggs: &[Agg], src: &[u64]) {
-    let start = t.rows.len();
-    t.rows.extend_from_slice(src);
-    let dst = &mut t.rows[start..];
+/// Zero `row`'s empty aggregates' spans: a partial's row taken as a new group's.
+fn clear_empty(aggs: &[Agg], row: &mut [u64]) {
     for (_, span) in spans(aggs) {
-        if dst[span.start] == 0 {
-            dst[span].fill(0);
+        if row[span.start] == 0 {
+            row[span].fill(0);
         }
     }
 }

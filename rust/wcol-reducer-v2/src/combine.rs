@@ -477,7 +477,7 @@ impl Combiner {
         };
         for (i, id) in ids[..n].iter_mut().enumerate() {
             let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-            *id = match group(table, key) {
+            *id = match group(table, key, None) {
                 Ok(Group::Old(id)) => {
                     self.stats.updated += 1;
                     id as u32

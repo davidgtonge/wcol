@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use wcol_reducer_v2::agg::{Agg, Input, NO_GROUP};
 use wcol_reducer_v2::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
-use wcol_reducer_v2::schema::{put_key, Part, Schema};
+use wcol_reducer_v2::schema::{key_len, put_key, Part, Schema};
 use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 
 use wcol_engine::for_v2::ir::CatalogColumn;
@@ -1124,7 +1124,7 @@ impl Keyed {
         parts: &[Part<'_>],
         cache_at: Option<(usize, u128)>,
     ) -> Result<Option<u32>, String> {
-        let need = key_bytes(schema, parts);
+        let need = key_len(schema, parts);
         if need > self.longest {
             return Err(format!(
                 "a group key of {need} bytes, longer than a frame holds"
@@ -1444,19 +1444,6 @@ fn part(value: Value<'_>, hashed: bool) -> Part<'_> {
 }
 
 /// The bytes `put_key` writes for `parts`.
-fn key_bytes(schema: &Schema, parts: &[Part<'_>]) -> usize {
-    let strings = parts
-        .iter()
-        .enumerate()
-        .filter(|&(p, _)| schema.string_keys() & (1 << p) != 0)
-        .map(|(_, part)| match part {
-            Part::Bytes(b) => b.len(),
-            _ => 0,
-        })
-        .sum::<usize>();
-    schema.key_fixed() + strings
-}
-
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

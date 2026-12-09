@@ -436,6 +436,18 @@ pub enum KeyError {
     TooLong,
 }
 
+/// The length of the key `parts` make in `schema`: its fixed bytes and its string values'.
+pub fn key_len(schema: &Schema, parts: &[Part]) -> usize {
+    let strings = parts
+        .iter()
+        .enumerate()
+        .filter(|&(p, _)| schema.is_string(p));
+    strings.fold(schema.key_fixed(), |sum, (_, part)| match part {
+        Part::Bytes(b) => sum.saturating_add(b.len()),
+        _ => sum,
+    })
+}
+
 /// Write `parts`, a value for each key part, as `schema`'s key at the start of `key`, which
 /// holds [`Schema::max_key_bytes`], and return its length. Floats are written canonical, so
 /// equal values make equal keys whoever writes them.
@@ -443,15 +455,7 @@ pub fn put_key(schema: &Schema, parts: &[Part], key: &mut [u8]) -> Result<usize,
     if parts.len() != schema.key_parts {
         return Err(KeyError::Parts);
     }
-    let strings = parts
-        .iter()
-        .enumerate()
-        .filter(|&(p, _)| schema.is_string(p));
-    let string_bytes = strings.fold(0usize, |sum, (_, part)| match part {
-        Part::Bytes(b) => sum.saturating_add(b.len()),
-        _ => sum,
-    });
-    if schema.key_fixed().saturating_add(string_bytes) > schema.max_key_bytes() {
+    if key_len(schema, parts) > schema.max_key_bytes() {
         return Err(KeyError::TooLong);
     }
     let mut at = 0;

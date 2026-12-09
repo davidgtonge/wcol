@@ -360,7 +360,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         combines.begin(&batch, selection.words(), None).unwrap();
         takes += 1;
         tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);
-        while combines.holding {
+        while combines.holding() {
             combines.feed(&batch, selection.words()).unwrap();
             takes += 1;
             tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);

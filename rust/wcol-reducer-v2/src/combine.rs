@@ -146,7 +146,8 @@ const ADAPT_ROWS: u64 = 5;
 
 pub struct Combiner {
     config: CombinerConfig,
-    /// Absent while forwarding: the table is a local-combining scratch pad.
+    /// The local-combining scratch pad; absent while forwarding, which sorts lent rows by
+    /// partition and writes them as one-row partials, skipping the table.
     table: Option<GroupTable>,
     /// Rows that passed the filter since the last frame.
     passed: u64,
@@ -160,8 +161,6 @@ pub struct Combiner {
     drain: Drain,
     /// One forwarded row's partial, encoded on its way into the frame.
     row: Box<[u64]>,
-    /// Sort lent rows by partition and write them as one-row partials, skipping the table.
-    forwarding: bool,
     /// Rows applied through [`Combiner::update`], [`Combiner::forward`] or a fold.
     consumed: u64,
     /// [`consumed`] at the last flush, so Adaptive sees this filling's rows.
@@ -384,8 +383,7 @@ impl Combiner {
     pub fn new(config: CombinerConfig) -> Result<Self, ConfigError> {
         Self::bytes_for(&config)?;
         let rw = config.schema.row_words();
-        let forwarding = starts_forward(&config);
-        let table = match forwarding {
+        let table = match starts_forward(&config) {
             true => None,
             false => Some(GroupTable::new(
                 config.groups,
@@ -402,7 +400,6 @@ impl Combiner {
             starts: filled(config.partitions as usize + 1, 0)?,
             drain: Drain::None,
             row: filled(rw, 0)?,
-            forwarding,
             consumed: 0,
             adapt_seen: 0,
             adapt_in: 0,
@@ -421,7 +418,7 @@ impl Combiner {
 
     /// Whether rows skip the table's hash probe: each becomes a one-row partial.
     pub fn forwarding(&self) -> bool {
-        self.forwarding
+        self.table.is_none()
     }
 
     /// Rows applied, groups inserted vs updated, bytes of frames sent, and table flushes.
@@ -470,7 +467,7 @@ impl Combiner {
         if self.drain.busy() {
             return Err(CombineError::Flushing);
         }
-        if !self.forwarding {
+        if !self.forwarding() {
             return Err(CombineError::Internal("forward is for forwarding"));
         }
         self.check_keys(rows.key_offsets)?;
@@ -696,7 +693,7 @@ impl Combiner {
     /// forwarding.
     fn maybe_adapt(&mut self, rows: u64, groups: usize) {
         if self.config.mode != CombineMode::Adaptive
-            || self.forwarding
+            || self.forwarding()
             || !can_forward(&self.config)
         {
             return;
@@ -707,7 +704,6 @@ impl Combiner {
             return;
         }
         if self.adapt_out.saturating_mul(ADAPT_ROWS) >= self.adapt_in.saturating_mul(ADAPT_GROUPS) {
-            self.forwarding = true;
             self.table = None;
         }
     }

@@ -85,9 +85,6 @@ struct Combines {
     items: Vec<CombineOutput>,
     /// Computation currently consuming the lent batch.
     active: usize,
-    /// The current batch is still lent: `items[active]` has rows left, or later
-    /// computations have not taken it yet.
-    holding: bool,
     /// Residual batch-filter mask for the held batch. Fused bits stay in the scanner;
     /// `None` here means feed uses the lent fused slice, or every row when that is also `None`.
     selection: Option<SelectionMask>,
@@ -189,7 +186,7 @@ impl ScanTask {
                 } = self;
                 let mut views = Vec::new();
                 if let Output::Combine(combines) = output {
-                    if combines.holding {
+                    if combines.holding() {
                         let (batch, fused) = source
                             .lent(&mut views)
                             .map_err(ScanTaskError::Scan)?
@@ -445,9 +442,17 @@ impl Combines {
         Ok(Self {
             items,
             active: 0,
-            holding: false,
             selection: None,
         })
+    }
+
+    /// Whether the current batch is still lent: `items[active]` stopped in it, and it and the
+    /// computations after it have rows of it left. [`Self::feed`] leaves the first that stops
+    /// active.
+    fn holding(&self) -> bool {
+        self.items
+            .get(self.active)
+            .is_some_and(CombineOutput::resuming)
     }
 
     fn pending_port(&self) -> Option<u32> {
@@ -515,7 +520,6 @@ impl Combines {
         residual: Option<SelectionMask>,
     ) -> Result<(), String> {
         self.active = 0;
-        self.holding = true;
         self.selection = residual;
         self.feed(batch, fused)
     }
@@ -538,11 +542,9 @@ impl Combines {
                 item.take_words(batch, words, passed)?;
             }
             if item.resuming() {
-                self.holding = true;
                 return Ok(());
             }
             if self.active + 1 >= self.items.len() {
-                self.holding = false;
                 self.active = 0;
                 self.selection = None;
                 return Ok(());

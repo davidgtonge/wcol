@@ -3,14 +3,13 @@
 //! planning.
 
 use wcol_engine_v2::reducer_v2::Unsupported;
-use wcol_engine_v2::scan_task::program::ScanProgramError;
 use wcol_engine_v2::scan_task::task::ScanTaskError;
 
 /// Why the v2 host cannot run a job. Such a job fails planning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum V2Refusal {
-    /// A node fragment the scan task's program cannot express.
-    ScanProgram(ScanProgramError),
+    /// A node's part of the plan that a scan task program cannot express.
+    ScanShape(&'static str),
     /// A scan program the scan task cannot run yet, such as one that combines.
     ScanTask(ScanTaskError),
     /// Reducer v2 cannot run the job's aggregate.
@@ -25,7 +24,7 @@ impl core::fmt::Display for V2Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("the v2 host cannot run this job: ")?;
         match self {
-            Self::ScanProgram(why) => write!(f, "{why}"),
+            Self::ScanShape(why) => write!(f, "v2 scan: {why}"),
             Self::ScanTask(why) => write!(f, "{why}"),
             Self::Reducer(why) => write!(f, "reducer v2 cannot run its aggregate ({why:?})"),
             Self::Finaliser(why) => {

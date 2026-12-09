@@ -591,3 +591,33 @@ fn a_finaliser_v2_cannot_read_is_refused() {
         V2Refusal::Finaliser(wcol_engine_v2::reducer_v2::Unsupported::NoSuchColumn(9))
     );
 }
+
+#[test]
+fn whole_group_distinct_is_ranked_on_reducers() {
+    // Q13 on the hits sample: each phrase is whole on one reducer, so the reducers rank its
+    // distinct count; without a rank they would send every phrase.
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let footer = open_plan(&path).unwrap().1;
+    let mut config = PhysicalPlannerConfig::for_coordinator(32);
+    config.hash_aggregate.reducers = Some(4);
+    let rank = |sql: &str| {
+        let (_, plan) = plan_query_dispatch(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        builders::rank_count_aggregate(&plan)
+    };
+    assert_eq!(
+        rank(
+            "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
+              WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10"
+        ),
+        Some(0)
+    );
+    // RegionID groups are split across reducers: their counts are partial there.
+    assert_eq!(
+        rank(
+            "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits \
+              GROUP BY RegionID ORDER BY u DESC LIMIT 10"
+        ),
+        None
+    );
+}

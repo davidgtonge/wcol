@@ -1,25 +1,20 @@
 //! The v2 host's scan task program (`docs/scan-task.md`): what one scan reads, the rows it
-//! keeps, and where they go. [`scan_program`] translates a planner's node fragment into one;
-//! a fragment the v2 host cannot run is refused, never run another way.
-
-use std::fmt;
+//! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
 use wcol_engine::for_v2::error::{WcolError, WcolResult};
 use wcol_engine::for_v2::ir::CatalogColumn;
 use wcol_engine::for_v2::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
     encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,
-    push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_signed,
-    read_var_u32, LogicalWireError,
+    push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
+    read_var_signed, read_var_u32, LogicalWireError,
 };
 use wcol_engine::for_v2::program::{
-    decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, read_var_list, AggExpr, AggKind,
-    ClaimUnit, FragmentError, FragmentStep, IngestGroup, IngestGroupChunk, KMeansConfig, Literal,
-    NodeFragment, PartitionInput, PlanCursor, Predicate, SortKey, OP_SCAN_V2,
+    decode_scan_v2, encode_catalog, encode_scan_v2, plan_header, AggExpr, AggKind, ClaimUnit,
+    IngestGroup, IngestGroupChunk, KMeansConfig, Literal, PlanCursor, Predicate, SortKey,
+    OP_SCAN_V2,
 };
-use wcol_engine::for_v2::scan::{
-    chunk_columns, groups_footer, FragmentFooter, Scan, ScanV2, ScanV2Error,
-};
+use wcol_engine::for_v2::scan::{chunk_columns, groups_footer, ScanFooter, ScanV2, ScanV2Error};
 
 const SCAN_WIRE_VERSION: u8 = 1;
 
@@ -38,19 +33,15 @@ pub struct ScanSource {
 }
 
 impl ScanSource {
-    /// What `fragment`, sized as `scan`, reads.
-    pub fn of(fragment: &NodeFragment, scan: ScanV2) -> Result<Self, FragmentError> {
-        Ok(Self {
-            source: fragment.source,
-            groups: fragment.ingest_groups()?,
-            row_id: fragment.row_id,
-            scan,
-            claim_units: fragment.claim_units.clone(),
-        })
+    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<ScanFooter, ScanV2Error> {
+        groups_footer(&self.groups, self.row_id, catalog)
     }
 
-    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<FragmentFooter, ScanV2Error> {
-        groups_footer(&self.groups, self.row_id, catalog)
+    /// The columns a scan of this source lends: its chunks' columns, ascending, then its row id.
+    pub fn lent_columns(&self) -> Vec<u32> {
+        let mut columns = chunk_columns(&self.groups);
+        columns.extend(self.row_id);
+        columns
     }
 }
 
@@ -166,204 +157,6 @@ pub enum RowSend {
     /// Kept here for a k-means model, sending nothing: the host then runs its rounds over them
     /// by command.
     Resident(KMeansConfig),
-}
-
-/// Why a node fragment is not a v2 scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScanProgramError {
-    /// Its scan was not sized for scanner v2.
-    NotSized,
-    Fragment(FragmentError),
-    /// Raw rows hashed to reducers: every v2 scan combines instead.
-    HashedRows,
-    /// Partials partitioned with no aggregate to make them.
-    PartitionWithoutAggregate,
-    /// A partial aggregate with a row step: project, top-k, Parquet or a range partition.
-    AggregateWithRowStep,
-    /// Its rows go both to Parquet and to range workers.
-    TwoDestinations,
-    /// A step that may appear once appears twice.
-    Repeated,
-    /// A range partition whose split count is not one fewer than its partitions.
-    RangeSplits,
-}
-
-impl fmt::Display for ScanProgramError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self {
-            Self::NotSized => "its scan was not sized for scanner v2",
-            Self::Fragment(err) => return write!(f, "v2 scan: {err}"),
-            Self::HashedRows => "raw rows hashed to reducers; v2 scans combine",
-            Self::PartitionWithoutAggregate => "partials partitioned without an aggregate",
-            Self::AggregateWithRowStep => "a partial aggregate with a row step",
-            Self::TwoDestinations => "rows sent both to Parquet and to range workers",
-            Self::Repeated => "a step repeated",
-            Self::RangeSplits => "a range partition's splits do not match its partitions",
-        };
-        write!(f, "v2 scan: {reason}")
-    }
-}
-
-impl std::error::Error for ScanProgramError {}
-
-/// The v2 scan that runs `fragment`, whose combiner, if it aggregates, holds `table_bytes`.
-pub fn scan_program(
-    batch_rows: u32,
-    catalog: &[CatalogColumn],
-    fragment: &NodeFragment,
-    table_bytes: u64,
-) -> Result<ScanProgram, ScanProgramError> {
-    let Scan::V2(scan) = fragment.scan else {
-        return Err(ScanProgramError::NotSized);
-    };
-    let source = ScanSource::of(fragment, scan).map_err(ScanProgramError::Fragment)?;
-    let steps = Steps::of(&fragment.steps)?;
-    let output = match steps.aggregate {
-        Some((group_by, aggregates)) => {
-            if steps.project.is_some()
-                || steps.top_k.is_some()
-                || steps.parquet.is_some()
-                || steps.ranges.is_some()
-            {
-                return Err(ScanProgramError::AggregateWithRowStep);
-            }
-            {
-                let partitions = steps.partitions.unwrap_or(1);
-                // Several computations need several output ports. A gather scan has one
-                // port to the finaliser, so it keeps a single combine.
-                let parts = if partitions > 1 {
-                    scan_computations(group_by, aggregates)
-                } else {
-                    vec![(group_by.clone(), aggregates.clone())]
-                };
-                let each = table_bytes / parts.len().max(1) as u64;
-                ScanOutput::Combine(
-                    parts
-                        .into_iter()
-                        .map(|(group_by, aggregates)| Combine {
-                            group_by,
-                            aggregates,
-                            partitions,
-                            table_bytes: each.max(1),
-                        })
-                        .collect(),
-                )
-            }
-        }
-        None if steps.partitions.is_some() => {
-            return Err(ScanProgramError::PartitionWithoutAggregate)
-        }
-        None => {
-            let send = match (steps.parquet, steps.ranges) {
-                (Some(_), Some(_)) => return Err(ScanProgramError::TwoDestinations),
-                (Some((row_group_rows, partition_columns)), None) => RowSend::Parquet {
-                    row_group_rows,
-                    partition_columns: partition_columns.clone(),
-                },
-                (None, Some((keys, splits))) => RowSend::Ranges {
-                    keys: keys.clone(),
-                    splits: splits.clone(),
-                },
-                (None, None) => RowSend::Coordinator,
-            };
-            let columns = match (steps.project, &send) {
-                (Some(columns), _) => columns.clone(),
-                // As the engine's sink: the first group's columns.
-                (None, RowSend::Parquet { .. }) => fragment
-                    .decode
-                    .first()
-                    .map(|group| group.columns.clone())
-                    .unwrap_or_default(),
-                // Every column the scan lends: the chunks' columns, ascending, then the row id.
-                (None, _) => lent_columns(&source),
-            };
-            ScanOutput::Rows(Rows {
-                columns,
-                top_k: steps.top_k.map(|(keys, n)| TopK {
-                    keys: keys.clone(),
-                    n,
-                }),
-                send,
-            })
-        }
-    };
-    Ok(ScanProgram {
-        batch_rows,
-        catalog: catalog.to_vec(),
-        source,
-        filter: steps.filter,
-        output,
-    })
-}
-
-/// A fragment's steps, each at most once except filters, whose predicates all apply.
-#[derive(Default)]
-struct Steps<'f> {
-    filter: Vec<Predicate>,
-    project: Option<&'f Vec<u32>>,
-    aggregate: Option<(&'f Vec<u32>, &'f Vec<AggExpr>)>,
-    top_k: Option<(&'f Vec<SortKey>, u64)>,
-    parquet: Option<(u32, &'f Vec<u32>)>,
-    /// The partitions of the aggregate's partials.
-    partitions: Option<u32>,
-    ranges: Option<(&'f Vec<SortKey>, &'f Vec<Vec<Literal>>)>,
-}
-
-impl<'f> Steps<'f> {
-    fn of(steps: &'f [FragmentStep]) -> Result<Self, ScanProgramError> {
-        fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ScanProgramError> {
-            match slot.replace(value) {
-                Some(_) => Err(ScanProgramError::Repeated),
-                None => Ok(()),
-            }
-        }
-        let mut out = Self::default();
-        for step in steps {
-            match step {
-                FragmentStep::Filter(predicates) => out.filter.extend(predicates.iter().cloned()),
-                FragmentStep::Project(columns) => once(&mut out.project, columns)?,
-                FragmentStep::PartialAggregate {
-                    group_by,
-                    aggregates,
-                } => once(&mut out.aggregate, (group_by, aggregates))?,
-                FragmentStep::TopK { keys, n } => once(&mut out.top_k, (keys, *n))?,
-                FragmentStep::Parquet {
-                    target_row_group_rows,
-                    partition_columns,
-                } => once(
-                    &mut out.parquet,
-                    (*target_row_group_rows, partition_columns),
-                )?,
-                FragmentStep::HashPartition {
-                    input: PartitionInput::Rows { .. },
-                    ..
-                } => return Err(ScanProgramError::HashedRows),
-                FragmentStep::HashPartition {
-                    input: PartitionInput::Partials { .. },
-                    partitions,
-                    ..
-                } => once(&mut out.partitions, *partitions)?,
-                FragmentStep::RangePartition {
-                    keys,
-                    partitions,
-                    splits,
-                } => {
-                    if splits.len().checked_add(1) != Some(*partitions as usize) {
-                        return Err(ScanProgramError::RangeSplits);
-                    }
-                    once(&mut out.ranges, (keys, splits))?;
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// The columns a scan of `source` lends: its chunks' columns, ascending, then its row id.
-fn lent_columns(source: &ScanSource) -> Vec<u32> {
-    let mut columns = chunk_columns(&source.groups);
-    columns.extend(source.row_id);
-    columns
 }
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {

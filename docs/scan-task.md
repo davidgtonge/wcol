@@ -167,7 +167,9 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   - `ScanProgram`, `ScanOutput`, `Combine`, `Rows`, `TopK`, `RowSend`, and their wire under
     `OP_SCAN_V2` (19), with its own version byte;
   - `scan_program(batch_rows, catalog, fragment, table_bytes)`, which refuses with
-    `ScanProgramError`.
+    `ScanProgramError`. (2026-12-09: both are gone. The planner's `plan/scans.rs` builds each
+    node's `ScanSource`, and `scan_output` reads the scan's filter and output off the physical
+    plan, refusing with `V2Refusal::ScanShape`.)
 - **`ScanSource`** (now in `scan_task/program.rs`): what a scan reads (object, row groups as
   `IngestGroup`s, row id, sizing, claim units).
   - `ParquetScanV2::open` takes it instead of a node fragment.
@@ -176,7 +178,8 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   merged in.
 - **`Rows.columns` reproduces what the engine sent:**
   - the projection;
-  - else, for Parquet, the first group's columns, as the engine's sink;
+  - else, for Parquet, the first group's columns, as the engine's sink (2026-12-09: now the
+    lent columns, which are the same, since the row id is the largest column);
   - else every lent column (chunks ascending, then the row id).
 - **Tests:** 8, covering:
   - the source against `fragment_footer`;
@@ -265,7 +268,7 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
 - **`scan_task/source.rs`**: `ParquetScanV2`.
 - **Kept in the engine,** because the planner sizes scans with them:
   - the sizing (`size_scan`, `scan_bytes`, `scan_config`);
-  - the footer builder `groups_footer`, which `fragment_footer` and `ScanSource::footer`
+  - the footer builder `groups_footer`, which the planner's sizing and `ScanSource::footer`
     share;
   - `chunk_columns`;
   - the fragment wire's `encode_scan_v2` / `decode_scan_v2`.

@@ -84,6 +84,19 @@ pub fn read_var_u32(cur: &mut &[u8]) -> Result<u32, LogicalWireError> {
     u32::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)
 }
 
+/// A varint count, then that many items.
+pub fn read_var_list<T>(
+    cur: &mut &[u8],
+    mut item: impl FnMut(&mut &[u8]) -> Result<T, LogicalWireError>,
+) -> Result<Vec<T>, LogicalWireError> {
+    let count = usize::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnexpectedEnd)?;
+    // Every item is at least one byte, so a count beyond the input is corrupt.
+    if count > cur.len() {
+        return Err(LogicalWireError::UnexpectedEnd);
+    }
+    (0..count).map(|_| item(cur)).collect()
+}
+
 /// Signed values as varints: small magnitudes either side of zero stay short.
 pub fn push_var_signed(out: &mut Vec<u8>, value: i64) {
     push_var(out, ((value << 1) ^ (value >> 63)) as u64);

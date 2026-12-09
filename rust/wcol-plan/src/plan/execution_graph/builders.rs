@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan::host::V2Refusal;
+use crate::program::types::{AggKind, SortTarget};
 use crate::program::HashReducerProgram;
 use wcol_engine_v2::finalise::FinaliseInput;
 
@@ -298,7 +299,7 @@ pub(super) fn build_hash_graph(
             fetch = *limit;
         }
     }
-    let rank = crate::plan::node_fragment::rank_count_aggregate(plan);
+    let rank = rank_count_aggregate(plan);
     let target = config.hash_aggregate.target_group_bytes;
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
@@ -516,6 +517,54 @@ pub(crate) fn build_row_graph(
         RootOutputKind::Rows
     };
     Ok(execution_graph(tasks, edges, coord_id, root_output))
+}
+
+/// The count aggregate a final top-k orders by.
+///
+/// Only a single descending `Count` or `CountStar`, with a limit, and no `COUNT(DISTINCT)`
+/// hiding in the same aggregate. Anything else still emits every group.
+pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
+    let mut sort_keys = None;
+    let mut fetch = None;
+    let mut aggregates = None;
+    let mut group_by: &[u32] = &[];
+    for op in plan.operators.iter().filter(|op| op.node.is_none()) {
+        match &op.kind {
+            OpKind::Limit { fetch: n, .. } => fetch = Some(*n),
+            OpKind::Sort { keys } => sort_keys = Some(keys.as_slice()),
+            OpKind::FinalAggregate {
+                aggregates: aggs,
+                group_by: groups,
+            } => {
+                aggregates = Some(aggs.as_slice());
+                group_by = groups.as_slice();
+            }
+            _ => {}
+        }
+    }
+    // A distinct count is final on a reducer only when the exchange kept each group whole.
+    let groups_whole = !group_by.is_empty()
+        && plan.operators.iter().any(|op| {
+            matches!(&op.kind, OpKind::HashExchange { keys, .. } if keys.as_slice() == group_by)
+        });
+    let keys = sort_keys?;
+    if fetch.flatten().is_none() || keys.len() != 1 || !keys[0].descending {
+        return None;
+    }
+    let SortTarget::Aggregate(index) = keys[0].target else {
+        return None;
+    };
+    let aggregates = aggregates?;
+    let distinct = aggregates
+        .iter()
+        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let agg = aggregates.get(index as usize)?;
+    let rankable = if distinct {
+        groups_whole && agg.kind == AggKind::CountDistinct
+    } else {
+        matches!(agg.kind, AggKind::Count | AggKind::CountStar)
+    };
+    rankable.then_some(index)
 }
 
 pub(super) fn build_parquet_parts(nodes: &[NodeProgram]) -> Result<ExecutionPlan, String> {

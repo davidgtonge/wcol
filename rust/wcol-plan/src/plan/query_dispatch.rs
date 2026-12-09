@@ -2,8 +2,6 @@
 //! slot, or (for a footer-only count) the finished partial. This is the single entry hosts use;
 //! placement, reads and operators all come from [`lower_to_physical`].
 
-use std::collections::BTreeMap;
-
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
@@ -11,7 +9,6 @@ use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::host::V2Refusal;
 use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical::WcolLogicalPlan;
-use crate::plan::node_fragment::{node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
     lower_to_physical, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
     WcolPhysicalPlan,
@@ -19,11 +16,13 @@ use crate::plan::physical_plan::{
 use crate::plan::result::{
     encode_result_columns, export_steps, result_columns, row_frames, ResultColumn,
 };
+use crate::plan::scans::{node_groups, node_scans, scan_output};
 use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use crate::program::{
-    fragment_footer, size_scan, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+    groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
 use crate::stream::OwnedWcolBatch;
+use wcol_engine_v2::scan_task::program::{encode_scan_program, ScanProgram, ScanSource};
 
 /// One worker slot's program and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,32 +165,17 @@ fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
     })
 }
 
-/// `fragment`'s scanner v2 scan, sized from its own chunks in at most `limit` bytes.
-fn size_fragment(
-    fragment: &NodeFragment,
+/// The scanner v2 scan of `groups`, sized from their chunks in at most `limit` bytes.
+fn size_groups(
+    groups: &[IngestGroup],
+    row_id: Option<u32>,
     catalog: &[CatalogColumn],
     reads: Reads,
     batch_rows: u32,
     limit: usize,
 ) -> Result<ScanV2, ScanV2Error> {
-    let footer = fragment_footer(fragment, catalog)?;
+    let footer = groups_footer(groups, row_id, catalog)?;
     size_scan(&footer, reads, batch_rows as usize, limit)
-}
-
-/// Size each node's scanner v2 scan from its own chunks, or refuse the plan when scanner v2
-/// cannot scan a node's chunks.
-fn size_scans(
-    fragments: &mut BTreeMap<NodeId, NodeFragment>,
-    catalog: &[CatalogColumn],
-    config: &PhysicalPlannerConfig,
-    batch_rows: u32,
-) -> Result<(), String> {
-    let reads = scan_reads(config)?;
-    for (node, fragment) in fragments.iter_mut() {
-        let scan = size_fragment(fragment, catalog, reads, batch_rows, SCAN_BYTES_LIMIT);
-        fragment.scan = Scan::V2(scan.map_err(|err| format!("node {}: {err}", node.0))?);
-    }
-    Ok(())
 }
 
 /// Whether scanner v2 scans `logical` in one pass with room for each page and dictionary
@@ -209,10 +193,9 @@ pub(crate) fn scans_whole(
     let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
     let plan =
         lower_to_physical(logical, &metadata, &[NodeId(0)], config).map_err(|e| e.to_string())?;
-    let fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
     let reads = scan_reads(config)?;
-    Ok(fragments.values().all(|fragment| {
-        let sized = |limit| size_fragment(fragment, &catalog, reads, batch_rows, limit);
+    Ok(node_groups(&plan)?.iter().all(|groups| {
+        let sized = |limit| size_groups(groups, None, &catalog, reads, batch_rows, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
     }))
 }
@@ -222,16 +205,23 @@ pub(crate) fn scans_whole(
 /// beside their pipes.
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The scan task program for `fragment`, or why the task cannot run it yet. A job it cannot
-/// run fails here, before any program is encoded.
+/// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
+/// A job it cannot run fails here, before any program is encoded.
 fn v2_scan_program(
-    batch_rows: u32,
+    plan: &WcolPhysicalPlan,
+    node: NodeId,
+    source: ScanSource,
     catalog: &[CatalogColumn],
-    fragment: &NodeFragment,
+    batch_rows: u32,
 ) -> Result<Vec<u8>, V2Refusal> {
-    use wcol_engine_v2::scan_task::program::{encode_scan_program, scan_program};
-    let program = scan_program(batch_rows, catalog, fragment, COMBINER_BYTES)
-        .map_err(V2Refusal::ScanProgram)?;
+    let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)?;
+    let program = ScanProgram {
+        batch_rows,
+        catalog: catalog.to_vec(),
+        source,
+        filter,
+        output,
+    };
     wcol_engine_v2::scan_task::task::check(&program).map_err(V2Refusal::ScanTask)?;
     Ok(encode_scan_program(&program))
 }
@@ -258,23 +248,16 @@ pub(crate) fn dispatch_prepared(
         return Ok((QueryDispatch::Footer(frames), plan));
     }
 
-    let mut fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
     let row_id = metadata.row_id_column().filter(|column| {
-        fragments.values().any(|fragment| {
-            fragment
-                .decode
-                .iter()
-                .any(|group| group.columns.contains(column))
+        plan.operators.iter().any(|op| match &op.kind {
+            OpKind::Decode { groups } => groups.iter().any(|group| group.columns.contains(column)),
+            _ => false,
         })
     });
-    if let Some(column) = row_id {
+    if row_id.is_some() {
         catalog.push(row_id_catalog_column());
-        for fragment in fragments.values_mut() {
-            fragment.row_id = Some(column);
-        }
     }
     let object_ids: Vec<&str> = objects.iter().map(|(id, _)| *id).collect();
-    crate::plan::node_fragment::assign_sources(&mut fragments, &object_ids)?;
     // Uncompressed bytes are the decode work; compressed sizes hide dense string columns.
     let uncompressed: std::collections::HashMap<(&str, u32, u32), u64> = objects
         .iter()
@@ -285,30 +268,47 @@ pub(crate) fn dispatch_prepared(
                 .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.pages.uncompressed))
         })
         .collect();
-    crate::plan::node_fragment::add_claim_units(&mut fragments, &|object, row_group, leaf| {
+    let scans = node_scans(&plan, &object_ids, &|object, row_group, leaf| {
         uncompressed
             .get(&(object, row_group, leaf))
             .copied()
             .unwrap_or(0)
-    });
-    size_scans(&mut fragments, &catalog, config, batch_rows)?;
-    let programs: Vec<NodeProgram> = fragments
-        .values()
-        .map(|fragment| {
-            let metrics = plan.metrics.nodes.iter().find(|m| m.node == fragment.node);
-            let program = v2_scan_program(batch_rows, &catalog, fragment)
+    })?;
+    let reads = scan_reads(config)?;
+    let programs: Vec<NodeProgram> = scans
+        .into_iter()
+        .map(|scan| {
+            let node = scan.node;
+            let sized = size_groups(
+                &scan.groups,
+                row_id,
+                &catalog,
+                reads,
+                batch_rows,
+                SCAN_BYTES_LIMIT,
+            )
+            .map_err(|err| format!("node {}: {err}", node.0))?;
+            let work =
+                (!scan.own_units.is_empty()).then(|| crate::plan::execution_graph::TaskWork {
+                    group: u32::from(scan.source),
+                    own_units: scan.own_units,
+                });
+            let source = ScanSource {
+                source: scan.source,
+                groups: scan.groups,
+                row_id,
+                scan: sized,
+                claim_units: scan.claim_units,
+            };
+            let program = v2_scan_program(&plan, node, source, &catalog, batch_rows)
                 .map_err(|refusal| refusal.to_string())?;
+            let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
-                node: fragment.node,
+                node,
                 program,
                 request_count: metrics.map_or(0, |m| m.request_count),
                 fetched_bytes: metrics.map_or(0, |m| m.fetched_bytes),
-                work: (!fragment.own_units.is_empty()).then(|| {
-                    crate::plan::execution_graph::TaskWork {
-                        group: u32::from(fragment.source),
-                        own_units: fragment.own_units.clone(),
-                    }
-                }),
+                work,
             })
         })
         .collect::<Result<_, String>>()?;

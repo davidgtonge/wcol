@@ -258,11 +258,13 @@ scanner v2, were built after it and signed off the same day.
   (2026-12-09: both hints are gone, and planning refuses a job that names one). Each
   `NodeFragment` carries `scan: Scan`, `Engine` or `V2(ScanV2)`: the page, dictionary and
   string budgets, `window`, `read_bytes` and `gap_bytes`. Fragment wire version 8.
+  (2026-12-09: node fragments are gone. `wcol-plan`'s `plan/scans.rs` builds each node's scan
+  from the physical plan, and dispatch sizes it into the scan program's `ScanSource`.)
 - **Chunk fields.** `LogicalRead` carries the chunk's `uncompressed` size, `encodings` and
   `dictionary_bytes` (its dictionary page on disk). A chunk's reads must agree on them and on
-  the codec, or `ingest_groups` fails with `FragmentError::SplitChunk`.
-- **One footer builder,** `program::scan_v2::fragment_footer`: a scanner v2 `Footer` from a
-  fragment and its catalog, its columns ascending, its row groups in decode order. The planner
+  the codec, or `ingest_groups` (now in `plan/scans.rs`) refuses the plan.
+- **One footer builder,** `program::scan_v2::fragment_footer` (now `groups_footer`, over a
+  scan's ingest groups): a scanner v2 `Footer` from a fragment and its catalog, its columns ascending, its row groups in decode order. The planner
   sizes with it, and the node will scan with it (step 4). The engine depends on
   `wcol-scanner-v2` for it.
 - **Sizing at dispatch.** With `V2`, `dispatch_prepared` sizes each node's scan

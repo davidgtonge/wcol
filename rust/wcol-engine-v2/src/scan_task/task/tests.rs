@@ -1,139 +1,140 @@
 use super::*;
 use crate::reducer_v2::Unsupported;
-use crate::scan_task::program::{scan_program, Combine, RowSend, ScanProgram};
+use crate::scan_task::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::scan_task::split_combine::{end_stream, group_rows, reduce};
 use wcol_engine::for_v2::fixtures::{catalog, two_row_groups};
 use wcol_engine::for_v2::ir::{CatalogColumn, ColumnKind};
 use wcol_engine::for_v2::program::{
-    AggExpr, AggKind, CmpOp, Compare, FragmentStep, Literal, NodeFragment, PartitionInput,
-    Predicate, SortKey, SortTarget,
+    AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
 use wcol_engine::for_v2::query::SelectionMask;
-use wcol_engine::for_v2::scan::{Scan, ScanV2};
+use wcol_engine::for_v2::scan::ScanV2;
 use wcol_engine::for_v2::stream::{WcolBatch, WcolColumn};
 use wcol_reducer_v2::stream::HEADER_BYTES;
 
-fn program(steps: Vec<FragmentStep>) -> ScanProgram {
-    let fragment = NodeFragment {
-        steps,
-        scan: Scan::V2(ScanV2 {
+fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
+    let source = ScanSource {
+        source: 0,
+        groups: two_row_groups(),
+        row_id: None,
+        scan: ScanV2 {
             page_bytes: 1 << 20,
             dictionary_bytes: 1 << 20,
             string_bytes: 1 << 20,
             window: 4,
             read_bytes: 1 << 20,
             gap_bytes: 1 << 10,
-        }),
-        ..two_row_groups()
+        },
+        claim_units: Vec::new(),
     };
-    scan_program(512, &catalog(), &fragment, 1 << 20).unwrap()
+    ScanProgram {
+        batch_rows: 512,
+        catalog: catalog(),
+        source,
+        filter,
+        output,
+    }
 }
 
-fn opened(steps: Vec<FragmentStep>) -> Result<ScanTask, ScanTaskError> {
-    ScanTask::open(&program(steps), 32 << 10)
+fn opened(filter: Vec<Predicate>, output: ScanOutput) -> Result<ScanTask, ScanTaskError> {
+    ScanTask::open(&program(filter, output), 32 << 10)
+}
+
+/// The scan's lent columns, sent as `send` says.
+fn rows(send: RowSend) -> ScanOutput {
+    ScanOutput::Rows(Rows {
+        columns: vec![0, 2],
+        top_k: None,
+        send,
+    })
+}
+
+/// `COUNT(*)` by `group_by`, to `partitions` reducers.
+fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
+    let count = AggExpr {
+        kind: AggKind::CountStar,
+        column: None,
+        offset: 0,
+    };
+    ScanOutput::Combine(vec![Combine {
+        group_by,
+        aggregates: vec![count],
+        partitions,
+        table_bytes: 1 << 20,
+    }])
+}
+
+fn gt_zero() -> Predicate {
+    Predicate::Compare(Compare {
+        column: 0,
+        op: CmpOp::Gt,
+        value: Literal::Int(0),
+    })
 }
 
 /// A combine writes a port per partition, its frames at most a slot: a slot too small for
 /// one group is refused at open, and by the planner's check for the slots it plans.
 #[test]
 fn a_combine_writes_a_port_per_partition_and_needs_a_slot_a_group_fits() {
-    let count = vec![
-        FragmentStep::PartialAggregate {
-            group_by: vec![0],
-            aggregates: vec![AggExpr {
-                kind: AggKind::CountStar,
-                column: None,
-                offset: 0,
-            }],
-        },
-        FragmentStep::HashPartition {
-            input: PartitionInput::Partials { keys: vec![(0, 0)] },
-            partitions: 3,
-            hash_version: 1,
-        },
-    ];
-    let task = opened(count.clone()).unwrap();
+    let count = program(Vec::new(), count_by(vec![0], 3));
+    let task = ScanTask::open(&count, 32 << 10).unwrap();
     assert_eq!(task.ports(), 3);
     assert!(matches!(
-        ScanTask::open(&program(count.clone()), 16).err(),
+        ScanTask::open(&count, 16).err(),
         Some(ScanTaskError::Combine(Unsupported::Config(_)))
     ));
-    assert_eq!(check(&program(count)), Ok(()));
+    assert_eq!(check(&count), Ok(()));
 }
 
 /// Each row output writes its ports: one, or one per range.
 #[test]
 fn row_outputs_write_their_ports() {
-    let parquet = |partition_columns| FragmentStep::Parquet {
-        target_row_group_rows: 100,
+    let parquet = |partition_columns| RowSend::Parquet {
+        row_group_rows: 100,
         partition_columns,
     };
-    let ranges = FragmentStep::RangePartition {
+    let ranges = RowSend::Ranges {
         keys: vec![SortKey {
             target: SortTarget::Column(0),
             descending: false,
             nulls_first: false,
         }],
-        partitions: 3,
         splits: vec![vec![Literal::Int(10)], vec![Literal::Int(20)]],
     };
-    for (steps, ports) in [
-        (Vec::new(), 1),
-        (vec![parquet(Vec::new())], 1),
-        (vec![parquet(vec![0])], 1),
-        (vec![ranges], 3),
+    for (send, ports) in [
+        (RowSend::Coordinator, 1),
+        (parquet(Vec::new()), 1),
+        (parquet(vec![0]), 1),
+        (ranges, 3),
     ] {
-        let task = opened(steps.clone()).unwrap_or_else(|err| panic!("{steps:?}: {err}"));
-        assert_eq!(task.ports(), ports, "{steps:?}");
+        let task =
+            opened(Vec::new(), rows(send.clone())).unwrap_or_else(|err| panic!("{send:?}: {err}"));
+        assert_eq!(task.ports(), ports, "{send:?}");
     }
 }
 
 #[test]
 fn a_compare_filter_opens_with_scanner_fusion() {
-    let steps = vec![FragmentStep::Filter(vec![Predicate::Compare(Compare {
-        column: 0,
-        op: CmpOp::Gt,
-        value: Literal::Int(0),
-    })])];
-    opened(steps).unwrap();
+    opened(vec![gt_zero()], rows(RowSend::Coordinator)).unwrap();
 }
 
 #[test]
 fn fused_scan_starts_with_zero_counters() {
-    let steps = vec![FragmentStep::Filter(vec![Predicate::Compare(Compare {
-        column: 0,
-        op: CmpOp::Gt,
-        value: Literal::Int(0),
-    })])];
-    let task = opened(steps).unwrap();
+    let task = opened(vec![gt_zero()], rows(RowSend::Coordinator)).unwrap();
     assert_eq!(task.counters(), wcol_scanner_v2::Counters::default());
 }
 
 #[test]
 fn fused_plus_residual_without_output_is_both() {
-    let steps = vec![
-        FragmentStep::Filter(vec![
-            Predicate::Compare(Compare {
-                column: 0,
-                op: CmpOp::Gt,
-                value: Literal::Int(0),
-            }),
-            Predicate::In {
-                column: 0,
-                values: vec![Literal::Int(1)],
-                negated: false,
-            },
-        ]),
-        FragmentStep::PartialAggregate {
-            group_by: vec![],
-            aggregates: vec![AggExpr {
-                kind: AggKind::CountStar,
-                column: None,
-                offset: 0,
-            }],
+    let filter = vec![
+        gt_zero(),
+        Predicate::In {
+            column: 0,
+            values: vec![Literal::Int(1)],
+            negated: false,
         },
     ];
-    let program = program(steps);
+    let program = program(filter, count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2]).unwrap();
     assert_eq!(split.fused.roles[0], wcol_scanner_v2::ColumnRole::Both);
     assert_eq!(split.fused.specs.len(), 1);
@@ -142,22 +143,7 @@ fn fused_plus_residual_without_output_is_both() {
 
 #[test]
 fn fused_only_without_output_is_filter_mask() {
-    let steps = vec![
-        FragmentStep::Filter(vec![Predicate::Compare(Compare {
-            column: 0,
-            op: CmpOp::Gt,
-            value: Literal::Int(0),
-        })]),
-        FragmentStep::PartialAggregate {
-            group_by: vec![],
-            aggregates: vec![AggExpr {
-                kind: AggKind::CountStar,
-                column: None,
-                offset: 0,
-            }],
-        },
-    ];
-    let program = program(steps);
+    let program = program(vec![gt_zero()], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2]).unwrap();
     assert_eq!(
         split.fused.roles[0],
@@ -168,19 +154,15 @@ fn fused_only_without_output_is_filter_mask() {
 
 #[test]
 fn a_filter_on_a_column_the_scanner_does_not_plan_stays_on_the_batch_filter() {
-    let steps = vec![FragmentStep::Filter(vec![
-        Predicate::Compare(Compare {
-            column: 0,
-            op: CmpOp::Gt,
-            value: Literal::Int(0),
-        }),
+    let filter = vec![
+        gt_zero(),
         Predicate::In {
             column: 0,
             values: vec![Literal::Int(1)],
             negated: false,
         },
-    ])];
-    let program = program(steps);
+    ];
+    let program = program(filter, rows(RowSend::Coordinator));
     let split = split_fusion(&program, &[1, 2]).unwrap();
     assert!(
         split.fused.specs.is_empty(),
@@ -191,24 +173,20 @@ fn a_filter_on_a_column_the_scanner_does_not_plan_stays_on_the_batch_filter() {
 
 #[test]
 fn remaining_predicates_stay_on_the_batch_filter() {
-    let steps = vec![FragmentStep::Filter(vec![
-        Predicate::Compare(Compare {
-            column: 0,
-            op: CmpOp::Gt,
-            value: Literal::Int(0),
-        }),
+    let filter = vec![
+        gt_zero(),
         Predicate::Like {
             column: 2,
             pattern: "%x%".into(),
             negated: false,
         },
-    ])];
-    opened(steps).unwrap();
+    ];
+    opened(filter, rows(RowSend::Coordinator)).unwrap();
 }
 
 #[test]
 fn rows_to_the_coordinator_open_and_first_ask_for_a_read() {
-    let mut task = opened(Vec::new()).unwrap();
+    let mut task = opened(Vec::new(), rows(RowSend::Coordinator)).unwrap();
     let action = (0..8)
         .map(|_| task.step().unwrap())
         .find(|action| *action != Action::Progress);

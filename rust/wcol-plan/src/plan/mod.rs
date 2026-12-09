@@ -9,7 +9,6 @@ pub mod job;
 pub mod job_plan;
 pub mod late_rows;
 pub mod logical;
-pub mod node_fragment;
 pub mod output_plan;
 pub mod parquet_concat;
 pub mod physical_plan;
@@ -18,6 +17,7 @@ pub mod range_sample;
 pub mod range_sort;
 pub mod result;
 pub mod run_native;
+pub mod scans;
 pub mod sql_parser;
 
 pub use crate::program::stream_program;
@@ -32,7 +32,6 @@ pub use execution_graph::{
 };
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 pub use logical::{Body, Limit, WcolLogicalPlan};
-pub use node_fragment::{node_fragments, FragmentError, FragmentStep, FragmentTail, NodeFragment};
 pub use output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job,
     dispatch_is_unordered_parquet_parts, parse_layout_from_job, plan_has_global_sort_or_limit,

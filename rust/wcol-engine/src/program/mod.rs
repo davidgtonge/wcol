@@ -2,7 +2,7 @@
 
 pub mod codec;
 pub mod coordinator;
-pub mod fragment;
+pub mod hash_reducer;
 pub mod ingest;
 pub mod page_copy;
 pub mod row_id;
@@ -11,10 +11,9 @@ pub mod stream_program;
 pub mod types;
 
 pub use coordinator::{decode_coordinator_steps, CoordinatorStep, ExportColumn};
-pub use fragment::{
+pub use hash_reducer::{
     decode_hash_reducer_program, decode_schema_inputs, encode_hash_reducer_body,
-    encode_schema_inputs, FragmentError, FragmentStep, FragmentTail, HashReducerProgram,
-    NodeFragment, PartitionInput,
+    encode_schema_inputs, HashReducerProgram,
 };
 pub use ingest::{IngestGroup, IngestGroupChunk};
 pub use page_copy::{
@@ -22,8 +21,8 @@ pub use page_copy::{
     MAX_COPY_INPUTS,
 };
 pub use scan_v2::{
-    fragment_footer, scan_bytes, scan_config, size_scan, FragmentFooter, Reads, Scan, ScanV2,
-    ScanV2Error, SCAN_BYTES_LIMIT,
+    groups_footer, scan_bytes, scan_config, size_scan, Reads, ScanFooter, ScanV2, ScanV2Error,
+    SCAN_BYTES_LIMIT,
 };
 pub use stream_program::PlanCursor;
 pub use types::{ClaimUnit, FetchRequest, LogicalRead, NodeId};

@@ -1,6 +1,5 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
-use crate::program::types::LogicalRead;
 use wcol_scanner_v2::codec::Codec;
 use wcol_scanner_v2::encoding::Physical;
 use wcol_scanner_v2::footer::Unsupported;
@@ -16,8 +15,8 @@ fn reads() -> Reads {
 }
 
 #[test]
-fn the_footer_holds_the_fragments_chunks_in_its_decode_order() {
-    let footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
+fn the_footer_holds_the_scans_chunks_in_its_decode_order() {
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     assert_eq!(footer.columns, [0, 2]);
     assert_eq!(footer.row_groups, [5, 3]);
     assert_eq!(footer.footer.rows(), 80);
@@ -46,14 +45,14 @@ fn the_footer_holds_the_fragments_chunks_in_its_decode_order() {
 fn the_footer_says_which_columns_and_chunks_scanner_v2_cannot_scan() {
     let mut nested = catalog();
     nested[2].max_rep = 1;
-    let footer = fragment_footer(&two_row_groups(), &nested).unwrap();
+    let footer = groups_footer(&two_row_groups(), None, &nested).unwrap();
     assert_eq!(footer.footer.column_type(0, 1), Err(Unsupported::Nested));
 
-    let mut fragment = two_row_groups();
-    for read in &mut fragment.logical_reads {
-        read.codec = ZSTD;
+    let mut groups = two_row_groups();
+    for chunk in groups.iter_mut().flat_map(|group| &mut group.chunks) {
+        chunk.codec = ZSTD;
     }
-    let footer = fragment_footer(&fragment, &catalog()).unwrap();
+    let footer = groups_footer(&groups, None, &catalog()).unwrap();
     assert_eq!(
         footer.footer.column_type(1, 0),
         Err(Unsupported::Codec(ZSTD))
@@ -61,11 +60,11 @@ fn the_footer_says_which_columns_and_chunks_scanner_v2_cannot_scan() {
 }
 
 #[test]
-fn fragments_without_a_footer_are_errors() {
+fn groups_without_a_footer_are_errors() {
     let mut missing = two_row_groups();
-    missing.decode[1].reads.retain(|&read| read != 5);
+    missing[1].chunks.retain(|chunk| chunk.column != 0);
     assert_eq!(
-        fragment_footer(&missing, &catalog()).err(),
+        groups_footer(&missing, None, &catalog()).err(),
         Some(ScanV2Error::MissingChunk {
             row_group: 3,
             column: 0
@@ -73,34 +72,19 @@ fn fragments_without_a_footer_are_errors() {
     );
 
     let mut unknown = two_row_groups();
-    unknown.logical_reads[2].column = 9;
-    unknown.logical_reads[5].column = 9;
+    for group in &mut unknown {
+        group.chunks[1].column = 9;
+    }
     assert_eq!(
-        fragment_footer(&unknown, &catalog()).err(),
+        groups_footer(&unknown, None, &catalog()).err(),
         Some(ScanV2Error::UnknownColumn(9))
     );
-
-    // A chunk's reads disagreeing on any of its footer fields.
-    let splits: [fn(&mut LogicalRead); 4] = [
-        |read| read.codec = ZSTD,
-        |read| read.uncompressed += 1,
-        |read| read.encodings = None,
-        |read| read.dictionary_bytes = Some(99),
-    ];
-    for split in splits {
-        let mut fragment = two_row_groups();
-        split(&mut fragment.logical_reads[1]);
-        assert!(matches!(
-            fragment_footer(&fragment, &catalog()),
-            Err(ScanV2Error::Fragment(FragmentError::SplitChunk { read: 1 }))
-        ));
-    }
 }
 
 #[test]
 fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     // The limit leaves this small scan room for everything the footer bounds.
-    let footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
     let columns = [0, 1];
     let budgets = footer_budgets(&footer.footer, &columns).unwrap();
@@ -128,7 +112,7 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
 
 #[test]
 fn a_scan_holds_the_scanner_the_engines_dictionaries_and_its_row_ids() {
-    let mut footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
+    let mut footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
     let scanner = bytes_for(&footer.footer, &scan_config(&scan, 2, 1024)).unwrap();
     // `url`, the one column with a dictionary, holds byte arrays, which the engine copies as
@@ -153,7 +137,7 @@ fn a_scan_holds_the_scanner_the_engines_dictionaries_and_its_row_ids() {
 
 #[test]
 fn pages_and_dictionaries_share_what_the_limit_leaves() {
-    let footer = fragment_footer(&two_row_groups(), &catalog()).unwrap();
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     let sized = |limit| size_scan(&footer, reads(), 1024, limit);
     let full = sized(SCAN_BYTES_LIMIT).unwrap();
     let bytes = |scan: &ScanV2| scan_bytes(&footer, scan, 1024).unwrap();
@@ -214,9 +198,8 @@ fn pages_and_dictionaries_share_what_the_limit_leaves() {
 #[test]
 fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
     let mut zstd = two_row_groups();
-    zstd.logical_reads[4].codec = ZSTD;
-    zstd.logical_reads[3].codec = ZSTD;
-    let footer = fragment_footer(&zstd, &catalog()).unwrap();
+    zstd[1].chunks[0].codec = ZSTD;
+    let footer = groups_footer(&zstd, None, &catalog()).unwrap();
     assert!(matches!(
         size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT),
         Err(ScanV2Error::Scanner(Error::Unsupported {

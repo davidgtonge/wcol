@@ -24,7 +24,7 @@ pub mod program {
     pub use crate::ops::iterative::KMeansConfig;
     pub use crate::program::codec;
     pub use crate::program::coordinator::{encode_coordinator_steps, ExportColumn};
-    pub use crate::program::fragment::{decode_scan_v2, encode_scan_v2, read_var_list};
+    pub use crate::program::scan_v2::{decode_scan_v2, encode_scan_v2};
     pub use crate::program::stream_program::{
         encode_catalog, plan_header, plan_operator, PlanCursor, OP_FINALISE_V2, OP_HASH_REDUCER_V2,
         OP_PAGE_COMPACT, OP_SCAN_V2,
@@ -36,8 +36,8 @@ pub mod program {
     pub use crate::program::{
         decode_coordinator_steps, decode_hash_reducer_program, decode_page_copy,
         decode_schema_inputs, encode_hash_reducer_body, encode_schema_inputs, CoordinatorStep,
-        CopiedChunk, CopiedRowGroup, FragmentError, FragmentStep, HashReducerProgram, IngestGroup,
-        IngestGroupChunk, NodeFragment, PageCopyProgram, PartitionInput,
+        CopiedChunk, CopiedRowGroup, HashReducerProgram, IngestGroup, IngestGroupChunk,
+        PageCopyProgram,
     };
 }
 
@@ -76,8 +76,8 @@ pub mod rows {
 pub mod scan {
     pub use crate::program::row_id::{row_id, RowPosition};
     pub use crate::program::scan_v2::{
-        chunk_columns, dictionary_copy_bytes, fragment_footer, groups_footer, scan_config,
-        FragmentFooter, Scan, ScanV2, ScanV2Error,
+        chunk_columns, dictionary_copy_bytes, groups_footer, scan_config, ScanFooter, ScanV2,
+        ScanV2Error,
     };
     pub use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 }

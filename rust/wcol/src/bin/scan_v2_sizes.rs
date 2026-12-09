@@ -15,7 +15,7 @@ use std::path::Path;
 
 use wcol::exec::operators::RowBatchWcsEgress;
 use wcol::formats::parquet::{open_plan, plan_footer, Plan};
-use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
+use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig};
 use wcol::plan::{NodeProgram, QueryDispatch};
 use wcol::program::row_id::{row_id, RowPosition};
@@ -92,14 +92,15 @@ fn node_programs(
     };
     let mut scans = programs(&pick);
     let picked = pick_every_row_group(footer, columns[0].column);
-    if let LateRead::Graph(
+    let read = plan_late_read(sql, &objects, &picked, BATCH_ROWS, config, LateOutput::Rows)?;
+    if let (
         ExecutionPlan::Graph {
             tasks,
             root_task_id,
             ..
         },
         _,
-    ) = plan_late_read(sql, &objects, &picked, BATCH_ROWS, config)?
+    ) = read
     {
         let read_back = tasks.into_iter().filter(|task| task.id != root_task_id);
         scans.extend(read_back.map(|task| task.program));

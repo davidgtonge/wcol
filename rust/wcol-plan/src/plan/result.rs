@@ -182,7 +182,9 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
                     .map(CoordinatorStep::Sort),
             ),
             step @ CoordinatorStep::Limit { .. } => Some(Ok(step)),
-            CoordinatorStep::Project(_) | CoordinatorStep::Parquet { .. } => None,
+            CoordinatorStep::Project(_)
+            | CoordinatorStep::Parquet { .. }
+            | CoordinatorStep::RowsById { .. } => None,
         })
         .collect();
     Some(steps)
@@ -372,89 +374,6 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
         Ok(false)
     })?;
     Ok(values)
-}
-
-/// Rows put back together by id. `order` lists the row ids in result order; `parts` holds
-/// row frames whose batches each carry the id column `row_id` and some of the result columns.
-/// Every result column of every listed row must appear in exactly one batch.
-pub fn rows_by_id_json(
-    columns: &[ResultColumn],
-    row_id: u32,
-    order: &[i64],
-    parts: &[u8],
-    row_cap: u32,
-) -> Result<String, String> {
-    let shown = if row_cap == 0 {
-        order.len()
-    } else {
-        order.len().min(row_cap as usize)
-    };
-    let wanted: HashMap<i64, usize> = order[..shown]
-        .iter()
-        .enumerate()
-        .map(|(index, &id)| (id, index))
-        .collect();
-    let mut cells: Vec<Option<String>> = vec![None; shown * columns.len()];
-    for_each_batch(parts, |batch| {
-        let mut storage = Vec::new();
-        let view = batch.view_with(&mut storage);
-        let Some(WcolColumn::I64 { values: ids, .. }) =
-            view.columns.iter().find(|c| column_id(c) == row_id)
-        else {
-            return Err(format!("row frames have no row id column {row_id}"));
-        };
-        let present: Vec<(usize, &WcolColumn<'_>)> = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(at, result)| {
-                view.columns
-                    .iter()
-                    .find(|c| column_id(c) == result.column)
-                    .map(|c| (at, c))
-            })
-            .collect();
-        let mask = batch.effective_selection_mask();
-        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
-            let Some(&index) = wanted.get(&ids[row]) else {
-                continue;
-            };
-            for &(at, column) in &present {
-                let mut cell = String::new();
-                write_cell(&mut cell, column, row)?;
-                if cells[index * columns.len() + at].replace(cell).is_some() {
-                    return Err(format!("row {} has column {} twice", ids[row], at));
-                }
-            }
-        }
-        Ok(false)
-    })?;
-    let mut out = String::new();
-    write_header(columns, &mut out);
-    for (index, row) in cells.chunks(columns.len().max(1)).enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push('[');
-        for (at, cell) in row.iter().enumerate() {
-            if at > 0 {
-                out.push(',');
-            }
-            let cell = cell.as_deref().ok_or_else(|| {
-                format!(
-                    "row {} is missing column {}",
-                    order[index], columns[at].name
-                )
-            })?;
-            out.push_str(cell);
-        }
-        out.push(']');
-    }
-    out.push(']');
-    if shown < order.len() {
-        out.push_str(",\"truncated\":true");
-    }
-    out.push('}');
-    Ok(out)
 }
 
 fn write_header(columns: &[ResultColumn], out: &mut String) {

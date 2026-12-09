@@ -35,11 +35,11 @@ pub fn worker_slot(node: crate::plan::physical_plan::NodeId) -> SlotId {
     SlotId(node.0)
 }
 
-/// Where a graph's root (the finalizer) runs. A one-node graph stays colocated in the
-/// coordinator; otherwise the root gets its own node slot after every scan slot, so merging
+/// Where a graph's root (the finalizer) runs. A graph of at most one node stays colocated in
+/// the coordinator; otherwise the root gets its own node slot after every scan slot, so merging
 /// never happens in the coordinator and the scan nodes keep their memory for scanning.
 fn root_slot(nodes: &[NodeProgram]) -> SlotId {
-    if nodes.len() == 1 {
+    if nodes.len() <= 1 {
         return COORDINATOR_SLOT;
     }
     let last = nodes.iter().map(|node| node.node.0).max().unwrap_or(0);
@@ -206,9 +206,7 @@ pub fn execution_plan_for(
                 build_aggregate_graph(programs, plan, config, finalize)
             }
         }
-        QueryDispatch::Rows { nodes, coordinator } => {
-            build_row_graph(nodes, coordinator, config, plan)
-        }
+        QueryDispatch::Rows { nodes, coordinator } => build_row_graph(nodes, coordinator, config),
         QueryDispatch::Parquet(nodes) => build_parquet_parts(nodes),
     }
 }

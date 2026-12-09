@@ -18,8 +18,7 @@ use jobs::{
 };
 use wcol::formats::parquet::plan_footer;
 use wcol::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
-use wcol::plan::late_rows::LateRead;
-use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
+use wcol::plan::result::rows_json;
 use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind};
 use wcol::program::coordinator::CoordinatorStep;
 use wcol::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
@@ -109,10 +108,14 @@ fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<V
 
 /// Run a graph natively in tier order: its root's output kind, and each sink's bytes.
 fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>) {
+    (root_output(exec), native(file, exec, Order::Tiers))
+}
+
+fn root_output(exec: &ExecutionPlan) -> RootOutputKind {
     let ExecutionPlan::Graph { root_output, .. } = exec else {
         panic!("expected a graph");
     };
-    (*root_output, native(file, exec, Order::Tiers))
+    *root_output
 }
 
 fn export(file: &[u8], sql: Option<&str>, nodes: u32) -> (RootOutputKind, Vec<Vec<u8>>) {
@@ -643,7 +646,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
 #[test]
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     use wcol::exec::operators::RowBatchWcsEgress;
-    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead, READ_BACK_BATCH_ROWS};
+    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS};
     use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
     use wcol::program::row_id::{row_id, RowPosition};
     let path =
@@ -684,14 +687,14 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
         let n = egress.poll_write(&mut buf).unwrap();
         picked.extend_from_slice(&buf[..n]);
     }
-    let LateRead::Graph(
+    let (
         ExecutionPlan::Graph {
             tasks,
             root_task_id,
             ..
         },
         _,
-    ) = plan_late_read(q23, &objects, &picked, 32_768, &config).unwrap()
+    ) = plan_late_read(q23, &objects, &picked, 32_768, &config, LateOutput::Rows).unwrap()
     else {
         panic!("a read-back graph");
     };
@@ -761,7 +764,7 @@ fn full_hits_distinct_exchange_keys() {
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
     use wcol::exec::operators::RowBatchWcsEgress;
-    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
+    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
     use wcol::plan::physical_plan::OpKind;
     use wcol::plan::PhysicalPlannerConfig;
     use wcol::program::row_id::{row_id, RowPosition};
@@ -824,8 +827,8 @@ fn full_hits_wide_topk_reads_rows_late() {
         let n = egress.poll_write(&mut buf).unwrap();
         picked.extend_from_slice(&buf[..n]);
     }
-    let LateRead::Graph(ExecutionPlan::Graph { tasks, edges, .. }, columns) =
-        plan_late_read(q24, &objects, &picked, 1024, &config).unwrap()
+    let (ExecutionPlan::Graph { tasks, edges, .. }, columns) =
+        plan_late_read(q24, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
     else {
         panic!("Q23 reads its rows back in a graph");
     };
@@ -1329,62 +1332,66 @@ fn shard_writers_are_the_parquet_sinks() {
 }
 
 /// A late row job's answer, as the coordinator gets it: `run` runs the pick graph, then the
-/// read-back graph planned from its rows, and the rows are joined by row id in pick order.
-/// Its scans read the job's batches of 32,768 rows; a v2 read-back's scan tasks read
-/// `READ_BACK_BATCH_ROWS`.
+/// read-back graph planned from its rows, whose root joins them by row id in pick order.
 fn late_answer(
     file: &[u8],
     body: &str,
     nodes: u32,
     run: &dyn Fn(&ExecutionPlan) -> Vec<u8>,
 ) -> String {
-    use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
-    use wcol_engine_v2::scan_task::program::decode_scan_program;
-    const BATCH_ROWS: u32 = 32_768;
-    let request = PlanRequest {
+    let request = late_request(file, body, nodes);
+    let (job, _) = job_sources(body).unwrap();
+    let JobPlan::LateJson { exec, row_cap, .. } = plan_job(
+        &job,
+        &request.footers,
+        nodes,
+        LATE_BATCH_ROWS,
+        None,
+        None,
+        body,
+    )
+    .unwrap() else {
+        panic!("{body}: rows are not read late");
+    };
+    let (exec, columns) = plan_job_late_read(&request, &run(&exec)).unwrap();
+    assert_reads_back(&exec, body);
+    rows_json(&columns, &run(&exec), row_cap).unwrap()
+}
+
+/// The job's batches: a late read's pick scans read these, its read-back scans
+/// `READ_BACK_BATCH_ROWS`.
+const LATE_BATCH_ROWS: u32 = 32_768;
+
+fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
+    PlanRequest {
         max_nodes: nodes,
-        batch_rows: BATCH_ROWS,
+        batch_rows: LATE_BATCH_ROWS,
         body,
         footers: vec![footer(file)],
         min_bytes_per_node: None,
         hash_reducers: None,
+    }
+}
+
+/// `exec` is a read-back graph: its scan tasks, if any, read `READ_BACK_BATCH_ROWS`.
+fn assert_reads_back(exec: &ExecutionPlan, body: &str) {
+    use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
+    use wcol_engine_v2::scan_task::program::decode_scan_program;
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("{body}: a read-back graph");
     };
-    let (job, _) = job_sources(body).unwrap();
-    let JobPlan::LateRows {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan_job(&job, &request.footers, nodes, BATCH_ROWS, None, None, body).unwrap()
-    else {
-        panic!("{body}: rows are not read late");
-    };
-    let picked = run(&exec);
-    let row_id = columns[0].column;
-    let order = i64_column_values(&picked, row_id).unwrap();
-    let (columns, rows) = match plan_job_late_read(&request, &picked).unwrap() {
-        LateRead::Nothing(columns) => (columns, Vec::new()),
-        LateRead::Graph(exec, columns) => {
-            let ExecutionPlan::Graph { tasks, .. } = &exec else {
-                panic!("a read-back graph");
-            };
-            let reads: Vec<u32> = tasks
-                .iter()
-                .filter(|task| task.program[5] == OP_SCAN_V2)
-                .map(|task| {
-                    let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-                    decode_scan_program(&mut cur).unwrap().batch_rows
-                })
-                .collect();
-            assert!(!reads.is_empty(), "{body}: no scan task reads back");
-            assert!(
-                reads.iter().all(|&rows| rows == READ_BACK_BATCH_ROWS),
-                "{reads:?}"
-            );
-            (columns, run(&exec))
-        }
-    };
-    rows_by_id_json(&columns, row_id, &order, &rows, row_cap).unwrap()
+    let reads: Vec<u32> = tasks
+        .iter()
+        .filter(|task| task.program[5] == OP_SCAN_V2)
+        .map(|task| {
+            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+            decode_scan_program(&mut cur).unwrap().batch_rows
+        })
+        .collect();
+    assert!(
+        reads.iter().all(|&rows| rows == READ_BACK_BATCH_ROWS),
+        "{body}: {reads:?}"
+    );
 }
 
 /// Q23 reads its rows late, as scanner v2 must: the pick graph's scans and the read-back's
@@ -1393,8 +1400,7 @@ fn late_answer(
 #[test]
 fn q23_reads_its_rows_late() {
     let file = hits_subset();
-    let sql = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let body = json_body(sql, "");
+    let body = json_body(Q23, "");
     let answers: Vec<String> = [Order::Tiers, Order::Seeded(7)]
         .into_iter()
         .map(|order| {
@@ -1406,23 +1412,108 @@ fn q23_reads_its_rows_late() {
         })
         .collect();
     assert_eq!(answers[0], answers[1], "Tiers and Seeded(7)");
-    let answer: serde_json::Value = serde_json::from_str(&answers[0]).unwrap();
-    let column = |name: &str| {
-        let columns = answer["columns"].as_array().unwrap();
-        let at = columns.iter().position(|column| column == name).unwrap();
-        let rows = answer["rows"].as_array().unwrap();
-        rows.iter().map(move |row| row[at].clone())
-    };
-    let times = column("EventTime").map(|time| [time]).collect::<Vec<_>>();
+    assert_q23_rows(&answers[0]);
+}
+
+const Q23: &str = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+
+/// `answer` holds DuckDB's Q23 rows: its top ten event times, in order, and rows that are
+/// DuckDB's whichever tie at the tenth.
+fn assert_q23_rows(answer: &str) {
+    let value: serde_json::Value = serde_json::from_str(answer).unwrap();
+    let columns = value["columns"].as_array().unwrap();
+    let at = columns
+        .iter()
+        .position(|column| column == "EventTime")
+        .unwrap();
+    let times: Vec<_> = value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| [row[at].clone()])
+        .collect();
     let times = serde_json::json!({ "rows": times }).to_string();
     let top = "SELECT EventTime FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let candidates = "SELECT * FROM t WHERE URL LIKE '%google%' AND EventTime <= (SELECT EventTime FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 1 OFFSET 9)";
     let expected = duckdb_answers(&hits_subset_path(), "job_plan_q23", &[top, candidates]);
     assert_eq!(json_rows(&times, false), json_rows(&expected[0], false));
     let candidates = json_rows(&expected[1], false);
-    for row in json_rows(&answers[0], false) {
+    for row in json_rows(answer, false) {
         assert!(candidates.contains(&row), "not DuckDB's: {row:.400}");
     }
+}
+
+/// A late Parquet export: its pick graph run in `order`, then its read-back graph, whose root
+/// writes the export's only file.
+fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>) {
+    let body = format!(
+        r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096}}}}"#
+    );
+    let request = late_request(file, &body, 4);
+    let (job, _) = job_sources(&body).unwrap();
+    let plan = plan_job(
+        &job,
+        &request.footers,
+        4,
+        LATE_BATCH_ROWS,
+        None,
+        None,
+        &body,
+    );
+    let Ok(JobPlan::LateParquet { exec, prefix, .. }) = plan else {
+        panic!("{sql}: not exported late");
+    };
+    assert_eq!(prefix, "out/");
+    let picked = native(file, &exec, order).remove(0);
+    let (exec, _) = plan_job_late_read(&request, &picked).unwrap();
+    assert_reads_back(&exec, &body);
+    let (kind, mut files) = (root_output(&exec), native(file, &exec, order));
+    assert_eq!(kind, RootOutputKind::Parquet);
+    assert_eq!(files.len(), 1, "{sql}: one file");
+    let out = files.remove(0);
+    assert!(out.starts_with(b"PAR1") && out.ends_with(b"PAR1"));
+    (exec, out)
+}
+
+/// Q23 exported to Parquet reads its rows late, as its JSON answer does: one pass would decode
+/// whole-chunk Title and URL pages. The file holds the JSON answer's rows, in its order, in
+/// tier order and a seeded one.
+#[test]
+fn q23_exports_its_rows_late() {
+    let file = hits_subset();
+    let json = late_answer(&file, &json_body(Q23, ""), 4, &|exec| {
+        native(&file, exec, Order::Tiers).remove(0)
+    });
+    for order in [Order::Tiers, Order::Seeded(7)] {
+        let (exec, out) = late_export(&file, Q23, order);
+        assert!(scan_programs_in(&exec) > 0, "no scan task reads back");
+        let answer = query(&out, "SELECT * FROM t", 1);
+        assert_eq!(
+            json_rows(&answer, false),
+            json_rows(&json, false),
+            "{order:?}"
+        );
+        assert_q23_rows(&answer);
+    }
+}
+
+/// A late read that picks no rows still answers: with no scans its root ends at once, and a
+/// Parquet export writes one empty file of the query's columns.
+#[test]
+fn a_late_read_of_no_rows_answers_empty() {
+    let file = hits_subset();
+    let sql = "SELECT * FROM t WHERE URL LIKE '%no such url%' ORDER BY EventTime LIMIT 10";
+    let json = late_answer(&file, &json_body(sql, ""), 4, &|exec| {
+        native(&file, exec, Order::Tiers).remove(0)
+    });
+    assert!(json_rows(&json, false).is_empty(), "{json:.400}");
+    let (exec, out) = late_export(&file, sql, Order::Tiers);
+    assert_eq!(scan_programs_in(&exec), 0);
+    let footer = plan_footer(footer_bytes(&out), out.len() as u64).unwrap();
+    assert_eq!(footer.rows, 0);
+    let names: Vec<String> = footer.leaves.into_iter().map(|leaf| leaf.name).collect();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::json!(names), json["columns"]);
 }
 
 /// How many of `exec`'s v2 scan tasks combine.

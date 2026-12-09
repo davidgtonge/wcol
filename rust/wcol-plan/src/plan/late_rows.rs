@@ -8,17 +8,19 @@
 //! 2. Scans read the `SELECT` list back for those ids only. Each scan reads a group of
 //!    columns sized to fit a node, over the row groups that hold winners.
 //!
-//! [`rows_by_id_json`](crate::plan::result::rows_by_id_json) joins the second graph's rows
-//! back in the first graph's order.
+//! The second graph's root puts the column groups' rows back together in the first graph's
+//! order (`CoordinatorStep::RowsById`), then prints them or writes them as one Parquet file.
 
 use std::collections::BTreeSet;
 
 use crate::formats::parquet::Plan;
-use crate::plan::execution_graph::{execution_plan_for, ExecutionPlan, TaskWork};
+use crate::plan::coordinator_fragment::CoordinatorStep;
+use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
 use crate::plan::physical_plan::{LogicalOp, PhysicalPlannerConfig, WcolLogicalPlan};
 use crate::plan::query_dispatch::{
-    dispatch_prepared, same_schema, scans_whole, NodeProgram, QueryDispatch,
+    catalog_from_footer, dispatch_prepared, export_columns_of, same_schema, scans_whole,
+    NodeProgram, QueryDispatch,
 };
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
@@ -288,32 +290,68 @@ pub fn plan_late_pick(
     Ok(Some((dispatch, plan, columns)))
 }
 
-/// The second graph of a late row query, under the query's result columns.
-pub enum LateRead {
-    /// The first graph picked no rows: there is nothing to read.
-    Nothing(Vec<ResultColumn>),
-    /// Scans that read the picked rows back. The root prints them in no particular order.
-    Graph(ExecutionPlan, Vec<ResultColumn>),
+/// Where a late read's root sends the rows it puts back together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateOutput {
+    /// Row frames, for a JSON answer.
+    Rows,
+    /// One Parquet file, its row groups at most `target_row_group_rows` rows.
+    Parquet { target_row_group_rows: u32 },
 }
 
-/// Scans that read the `SELECT` list back for the row ids in `picked` (the first graph's
-/// row frames), one per column group and row group holding a picked row.
+/// The second graph of a late row query, under the query's result columns: scans that read
+/// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
+/// column group and row group holding a picked row, and a root that puts the rows back
+/// together in the pick's order and sends them to `output`. With no rows picked the root
+/// runs alone and sends an empty answer.
 pub fn plan_late_read(
     sql: &str,
     objects: &[(&str, &Plan)],
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<LateRead, String> {
-    let (query, output) = late_query(sql, objects, batch_rows, config)?
+    output: LateOutput,
+) -> Result<(ExecutionPlan, Vec<ResultColumn>), String> {
+    let (query, items) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
-    let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);
-    let columns = row_result_columns(&output)?;
+    let columns = row_result_columns(&items)?;
     let ids = i64_column_values(picked, query.row_id)?;
-    if ids.is_empty() {
-        return Ok(LateRead::Nothing(columns));
+    let nodes = read_back_scans(&query, objects, &ids, batch_rows, config)?;
+    let mut steps = vec![
+        CoordinatorStep::RowsById {
+            row_id: query.row_id,
+            ids,
+        },
+        CoordinatorStep::Project(query.projection.clone()),
+    ];
+    if let LateOutput::Parquet {
+        target_row_group_rows,
+    } = output
+    {
+        let catalog = catalog_from_footer(same_schema(objects)?);
+        steps.push(CoordinatorStep::Parquet {
+            target_row_group_rows,
+            columns: export_columns_of(&query.projection, &catalog)?,
+        });
     }
-    let winners = winning_groups(&ids)?;
+    let coordinator = row_root_program(nodes.len() as u32, steps);
+    Ok((build_row_graph(&nodes, &coordinator, config)?, columns))
+}
+
+/// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column
+/// group and row group holding one, in slots of their own. None when `ids` is empty.
+fn read_back_scans(
+    query: &LateQuery,
+    objects: &[(&str, &Plan)],
+    ids: &[i64],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Vec<NodeProgram>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);
+    let winners = winning_groups(ids)?;
     let narrowed: Vec<Plan> = objects
         .iter()
         .enumerate()
@@ -344,7 +382,7 @@ pub fn plan_late_read(
         width,
         config.late_rows.group_bytes,
         |group| {
-            let logical = query.read_back(group, &ids);
+            let logical = query.read_back(group, ids);
             scans_whole(&logical, &narrowed, read_back_rows, config).unwrap_or(false)
         },
     );
@@ -355,10 +393,9 @@ pub fn plan_late_read(
     let mut group_config = config.clone();
     group_config.max_nodes = holders;
     let mut nodes: Vec<NodeProgram> = Vec::new();
-    let mut last_plan = None;
     for (index, group) in groups.into_iter().enumerate() {
-        let logical = query.read_back(&group, &ids);
-        let (dispatch, plan) =
+        let logical = query.read_back(&group, ids);
+        let (dispatch, _) =
             dispatch_prepared(&logical, &narrowed, holders, read_back_rows, &group_config)?;
         let QueryDispatch::Rows {
             nodes: programs, ..
@@ -377,18 +414,8 @@ pub fn plan_late_read(
             }),
             ..program
         }));
-        last_plan = Some(plan);
     }
-    let plan = last_plan.ok_or("a late read-back has no columns")?;
-    let coordinator =
-        crate::plan::execution_graph::row_root_program(nodes.len() as u32, Vec::new());
-    let exec = execution_plan_for(
-        &QueryDispatch::Rows { nodes, coordinator },
-        &plan,
-        config,
-        None,
-    )?;
-    Ok(LateRead::Graph(exec, columns))
+    Ok(nodes)
 }
 
 /// The (source, row group) of every id.

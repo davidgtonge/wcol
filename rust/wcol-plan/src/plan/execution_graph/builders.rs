@@ -456,15 +456,13 @@ pub(super) fn build_hash_graph(
     Ok(execution_graph(tasks, edges, reduce_id, root_output))
 }
 
-pub(super) fn build_row_graph(
+/// `nodes`' scans streaming rows into the `coordinator` program, the root. With no scans the
+/// root runs alone (a late read that picked no rows); it writes Parquet when its program does.
+pub(crate) fn build_row_graph(
     nodes: &[NodeProgram],
     coordinator: &[u8],
     config: &PhysicalPlannerConfig,
-    plan: &WcolPhysicalPlan,
 ) -> Result<ExecutionPlan, String> {
-    if nodes.is_empty() {
-        return Err("row graph has no worker programs".into());
-    }
     let producer_count = nodes.len() as u32;
     check_stream_pool_layout(0, 1, "row scan")?;
     check_stream_pool_layout(producer_count, 1, "row coordinator")?;
@@ -512,15 +510,7 @@ pub(super) fn build_row_graph(
             partition: WHOLE_STREAM,
         });
     }
-    let root_output = if plan.operators.iter().any(|op| {
-        op.node.is_none()
-            && matches!(
-                op.kind,
-                crate::plan::physical_plan::OpKind::Sink {
-                    kind: crate::plan::physical_plan::SinkKind::Parquet { .. }
-                }
-            )
-    }) {
+    let root_output = if writes_parquet_file(coordinator) {
         RootOutputKind::Parquet
     } else {
         RootOutputKind::Rows

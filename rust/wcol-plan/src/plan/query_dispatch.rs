@@ -406,6 +406,14 @@ fn export_columns(
             })
         })
         .ok_or_else(|| "parquet export has no output columns".to_string())?;
+    export_columns_of(&ids, catalog)
+}
+
+/// The Parquet columns of catalog columns `ids`, in order, under their catalog names.
+pub(crate) fn export_columns_of(
+    ids: &[u32],
+    catalog: &[CatalogColumn],
+) -> Result<Vec<ExportColumn>, String> {
     ids.iter()
         .map(|id| {
             let column = catalog

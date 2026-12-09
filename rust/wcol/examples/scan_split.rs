@@ -61,7 +61,7 @@ fn main() {
             Ok(JobPlan::Json { exec, .. }) => (exec, false),
             // Rows picked by id, then read back: only the pick graph is planned here, since
             // the read-back is planned from the ids it prints.
-            Ok(JobPlan::LateRows { exec, .. }) => (exec, true),
+            Ok(JobPlan::LateJson { exec, .. }) => (exec, true),
             Ok(_) => {
                 skip("not a rows plan");
                 continue;

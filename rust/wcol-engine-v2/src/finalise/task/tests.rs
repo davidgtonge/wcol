@@ -657,3 +657,73 @@ fn a_row_finalisers_floor_is_a_frame_and_a_slot_a_producer() {
     let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
     assert_eq!(floor, INPUTS * (MAX_FRAME + slots.input) + slots.output);
 }
+
+/// A late read's row-id column in these tests.
+const ROW_ID: u32 = 9;
+
+/// One column group's batch, as a late read's scan sends it: integer column `column`, its
+/// value `value(id)` for each row id of `ids`, and the row ids.
+fn group_batch(column: u32, ids: &[i64], value: fn(i64) -> i64) -> OwnedWcolBatch {
+    let rows = ids.len();
+    let mut batch = OwnedWcolBatch::empty();
+    let values = ids.iter().map(|&id| value(id)).collect();
+    batch.push_i64_column(column, values, vec![1; rows]);
+    batch.push_i64_column(ROW_ID, ids.to_vec(), vec![1; rows]);
+    batch.set_row_count(rows).unwrap();
+    batch
+}
+
+#[test]
+fn a_late_reads_column_groups_join_in_the_picks_order() {
+    // Two scans read REGION's group, a row group each, and one reads USER's. Neither group's
+    // row 8 was picked.
+    let inputs = vec![
+        row_stream([group_batch(REGION, &[1, 3, 5, 8], |id| id * 10)]),
+        row_stream([group_batch(REGION, &[2, 4, 6], |id| id * 10)]),
+        row_stream([
+            group_batch(USER, &[6, 5, 4, 8], |id| -id),
+            group_batch(USER, &[3, 2, 1], |id| -id),
+        ]),
+    ];
+    let join = |ids: Vec<i64>| CoordinatorStep::RowsById {
+        row_id: ROW_ID,
+        ids,
+    };
+    let picked = vec![4, 1, 6, 2, 5, 3];
+    let steps = vec![
+        join(picked.clone()),
+        CoordinatorStep::Project(vec![REGION, USER]),
+    ];
+    let want: Vec<_> = picked
+        .iter()
+        .map(|&id| vec![Some(id * 10), Some(-id)])
+        .collect();
+    assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
+    // A picked row a group did not read back fails the task.
+    let v2 = encode_finalise_program(&rows_program(inputs.len(), vec![join(vec![4, 9])]));
+    let error = run_pool(&v2, &inputs, no_spill).unwrap_err();
+    assert!(error.contains("row 9 was not read back"), "{error}");
+}
+
+#[test]
+fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
+    // A late read that picked no rows: its join names none.
+    let join = || CoordinatorStep::RowsById {
+        row_id: ROW_ID,
+        ids: Vec::new(),
+    };
+    assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
+    let parquet = CoordinatorStep::Parquet {
+        target_row_group_rows: 128,
+        columns: vec![ExportColumn {
+            name: "UserID".into(),
+            optional: true,
+            physical: 2,
+            type_length: 0,
+        }],
+    };
+    let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];
+    let bytes = row_tail(steps, &[]);
+    assert_eq!(&bytes[..4], b"PAR1");
+    assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+}

@@ -84,18 +84,6 @@ export interface PlannerExports {
     rowCap: number,
   ): number;
   wcol_result_output_ptr(): number;
-  /** Client JSON of a late row job: the pick's columns and row frames, then the read-back's. */
-  wcol_rows_by_id_json(
-    pickColumnsPtr: number,
-    pickColumnsLen: number,
-    pickPtr: number,
-    pickLen: number,
-    columnsPtr: number,
-    columnsLen: number,
-    rowsPtr: number,
-    rowsLen: number,
-    rowCap: number,
-  ): number;
   wcol_iterative_kmeans_merge_moments(
     leftPtr: number, leftLen: number, rightPtr: number, rightLen: number, dimensions: number,
   ): number;
@@ -144,7 +132,7 @@ const POOL_EXPORTS = [
 const PLANNER_EXPORTS = [
   "wcol_plan_query", "wcol_plan_output_ptr", "wcol_job_sources", "wcol_plan_job",
   "wcol_concat_program", "wcol_plan_late_read", "wcol_result_json", "wcol_result_output_ptr",
-  "wcol_rows_by_id_json", "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
+  "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
   "wcol_iterative_kmeans_merge", "wcol_iterative_kmeans_update", "wcol_iterative_kmeans_centroids_json",
   "wcol_iterative_kmeans_output_ptr",
 ] as const satisfies readonly (keyof PlannerExports)[];

@@ -1,6 +1,6 @@
 /** Gather (non-hash) graphs: run ready tasks wave by wave, on nodes or here. */
-import { planLateRead, rowsByIdJson } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import { COORDINATOR_SLOT, edgesInto, type ExecutionPlan } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { planLateRead } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { COORDINATOR_SLOT, edgesInto } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
 import { type StageTimeline } from "../../../src/runtime/coordinator/stage-timeline.ts";
@@ -120,17 +120,18 @@ async function runRemoteGather(
   return result.bytes;
 }
 
+/** Run `plan`, whose root (or, with no edges, every task) writes the job's Parquet export. */
 export async function runParquetGatherPrepared(
   ctx: GraphJobContext,
   job: GraphJobRecord,
   prepared: Prepared,
+  plan: GraphPlan,
   wasm: Wasm,
   attempt: number,
   failTaskId: number | undefined,
   maxActiveTasks: number,
   facts: Map<number, TaskFacts>,
 ): Promise<ObjectPart[]> {
-  const plan = prepared.graph as Extract<ExecutionPlan, { kind: "graph" }>;
   const bucketName = prepared.descriptor.bucket;
   const bucket = bucketName ? r2Bucket(ctx.env, bucketName) : outputBucket(ctx.env);
   const layout = plan.output?.layout ?? "single_file";
@@ -205,30 +206,16 @@ export async function runParquetGatherPrepared(
   return parts;
 }
 
-/**
- * Rows of a late row job: plan the read-back of the rows `picked` names, run it with
- * `gather`, and print its rows in the pick's order.
- */
-export async function readLateRows(
-  ctx: GraphJobContext,
-  prepared: Prepared,
-  wasm: Wasm,
-  picked: Uint8Array,
-  gather: (graph: GraphPlan) => Promise<Uint8Array>,
-): Promise<string> {
+/** The read-back graph of a late row job, planned from the rows its pick graph `picked`. */
+export async function planReadBack(ctx: GraphJobContext, prepared: Prepared, wasm: Wasm, picked: Uint8Array): Promise<GraphPlan> {
   const { lateBody } = prepared.descriptor;
-  if (prepared.plan.kind !== "json" || lateBody == null) throw new Error("not a late row job");
+  if (lateBody == null) throw new Error("not a late row job");
   const late = parseJobRequest(lateBody, jobLimits(ctx.env));
   if (late.kind === "invalid") throw new Error(`stored late row request is invalid: ${late.error}`);
   const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
   const read = planLateRead(wasm, planRequest(late.request, footers), picked);
-  const rows = read.graph?.kind === "graph" ? await gather(read.graph) : new Uint8Array();
-  return rowsByIdJson(
-    wasm,
-    { resultColumns: prepared.plan.graph.resultColumns, rows: picked },
-    { resultColumns: read.resultColumns, rows },
-    prepared.plan.rowCap,
-  );
+  if (read.kind !== "graph") throw new Error("a late read plans no graph");
+  return read;
 }
 
 export async function runGatherPrepared(

@@ -327,3 +327,72 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     )];
     assert_eq!(ids_of(&sort_rows(&text, &[key]).unwrap()), vec![1, 2, 0]);
 }
+
+/// Column `slot` of `batch`, text, null as `None`.
+fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let view = batch.view_with(&mut buf);
+    let WcolColumn::Utf8 {
+        offsets,
+        lengths,
+        bytes,
+        nulls,
+        ..
+    } = &view.columns[slot]
+    else {
+        panic!("text");
+    };
+    (0..view.row_count)
+        .map(|row| (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()))
+        .collect()
+}
+
+#[test]
+fn rows_by_id_joins_column_groups_in_the_given_order() {
+    // Group (id, 1) over two batches, its text plain; group (id, 2) in one, its text a
+    // dictionary's, and its last row, a repeat of id 1, not selected.
+    let first = utf8_batch(&[2, 1], &[Some(b"two"), Some(b"one")]);
+    let second = utf8_batch(&[3], &[None]);
+    let mut other = OwnedWcolBatch::empty();
+    other.push_i64_column(0, vec![3, 1, 2, 1], vec![1; 4]);
+    other.push_dict_id_column(
+        2,
+        vec![0, 1, 0, 1],
+        vec![1; 4],
+        crate::stream::DictionaryValues {
+            scope: 0,
+            column: 2,
+            entries: crate::stream::DictEntries::Bytes {
+                offsets: Arc::from(vec![0, 1, 2]),
+                bytes: Arc::from(b"xy".to_vec()),
+            },
+        },
+    );
+    other.set_row_count(4).unwrap();
+    let mut mask = SelectionMask::with_rows(4);
+    (0..3).for_each(|row| mask.set_selected(row, true));
+    other.set_selection_mask(mask);
+    let joined = rows_by_id(&[first.clone(), other, second], 0, &[3, 1, 2]).unwrap();
+    assert_eq!(ids_of(&joined), vec![3, 1, 2]);
+    let text = |value: &[u8]| Some(value.to_vec());
+    assert_eq!(texts_of(&joined, 1), vec![None, text(b"one"), text(b"two")]);
+    assert_eq!(
+        texts_of(&joined, 2),
+        vec![text(b"x"), text(b"y"), text(b"x")]
+    );
+
+    let error = |batches: &[OwnedWcolBatch], ids: &[i64]| match rows_by_id(batches, 0, ids) {
+        Ok(_) => panic!("{ids:?} joined"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error(std::slice::from_ref(&first), &[5]),
+        "row 5 was not read back"
+    );
+    assert_eq!(
+        error(&[first.clone(), first.clone()], &[1]),
+        "row 2 was read back twice"
+    );
+    assert_eq!(error(&[], &[1]), "none of 1 rows were read back");
+    assert_eq!(rows_by_id(&[], 0, &[]).unwrap().row_count(), 0);
+}

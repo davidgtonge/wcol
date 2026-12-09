@@ -124,7 +124,7 @@ export async function planPinned(env: GraphJobEnv, request: JobRequest, pinned: 
     prefix: plan.kind === "parquet" ? plan.prefix : undefined,
     modelName: plan.kind === "model" ? plan.name : undefined,
     modelOptions: plan.kind === "model" ? plan.options : undefined,
-    lateBody: plan.kind === "json" && plan.late ? request.body : undefined,
+    lateBody: plan.kind !== "model" && plan.late ? request.body : undefined,
   };
   return { plan, graph, graphWire: plan.graphWire, descriptor, sources: pinned.map((item) => toTaskSource(item.location)) };
 }
@@ -209,7 +209,14 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
 function storedPlan(descriptor: JobDescriptor, graph: GraphPlan | null, graphWire: Uint8Array): JobPlan {
   const executable = (graph ?? { kind: "footer", rows: new Uint8Array(), resultColumns: new Uint8Array() }) as ExecutionPlan;
   if (descriptor.kind === "parquet") {
-    return { kind: "parquet", bucket: descriptor.bucket ?? "", prefix: descriptor.prefix ?? "", graph: executable, graphWire };
+    return {
+      kind: "parquet",
+      bucket: descriptor.bucket ?? "",
+      prefix: descriptor.prefix ?? "",
+      graph: executable,
+      graphWire,
+      late: descriptor.lateBody != null,
+    };
   }
   if (descriptor.kind === "model") {
     if (!descriptor.modelName || !descriptor.modelOptions) throw new Error("model job descriptor is incomplete");

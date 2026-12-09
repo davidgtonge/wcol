@@ -2,10 +2,10 @@
 //! These do not share a decoder with a fused path.
 
 use wcol_data::catalog::ColumnKind;
+use wcol_data::mask::{count, for_each_set, full_mask};
 use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::mask::{count, for_each_set, full_mask};
 use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use wcol_predicate::text::TextPred;
 use wcol_predicate::{compile, evaluate_conjunction, scratch_for};

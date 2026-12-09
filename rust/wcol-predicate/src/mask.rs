@@ -1,36 +1,7 @@
-//! Packed row masks (`u32` words, bit `i & 31` of word `i >> 5`) over any batch length.
+//! Predicate operations on a selection mask ([`wcol_data::mask`] has its layout): clearing
+//! the rows a predicate fails, a word, a run or a range at a time.
 
-/// Words needed for `rows` rows.
-#[inline]
-pub fn words_for(rows: usize) -> usize {
-    rows.div_ceil(32)
-}
-
-pub fn full_mask(rows: usize) -> Vec<u32> {
-    let mut mask = vec![u32::MAX; words_for(rows)];
-    clear_tail(&mut mask, rows);
-    mask
-}
-
-pub fn clear_tail(mask: &mut [u32], rows: usize) {
-    let tail = rows & 31;
-    if tail != 0 {
-        if let Some(last) = mask.get_mut(rows >> 5) {
-            *last &= (1u32 << tail) - 1;
-        }
-    }
-    for word in mask.iter_mut().skip(words_for(rows)) {
-        *word = 0;
-    }
-}
-
-pub fn count(mask: &[u32]) -> u64 {
-    mask.iter().map(|w| u64::from(w.count_ones())).sum()
-}
-
-pub fn is_zero(mask: &[u32]) -> bool {
-    mask.iter().all(|w| *w == 0)
-}
+use wcol_data::mask::words_for;
 
 /// Clear bits for rows whose validity byte is `0` (batch nulls are one byte per row).
 pub fn and_valid_bytes(mask: &mut [u32], nulls: &[u8], rows: usize) {
@@ -156,18 +127,6 @@ pub fn retain(mask: &mut [u32], mut keep: impl FnMut(usize) -> bool) {
     }
 }
 
-/// Keep or drop a single logical row. Unset bits stay unset.
-#[inline]
-pub fn retain_row(mask: &mut [u32], row: usize, keep: bool) {
-    if !keep {
-        let word = row >> 5;
-        let bit = row & 31;
-        if let Some(slot) = mask.get_mut(word) {
-            *slot &= !(1u32 << bit);
-        }
-    }
-}
-
 /// Keep a contiguous run of `count` rows starting at `row` when `keep` is true; otherwise drop them.
 ///
 /// Rejected runs clear whole mask words rather than one bit at a time.
@@ -245,20 +204,6 @@ fn clear_range(mask: &mut [u32], start: usize, end: usize) {
     }
 }
 
-/// Visit each selected row in ascending order.
-#[inline]
-pub fn for_each_set<F: FnMut(usize)>(mask: &[u32], mut f: F) {
-    for (word_idx, &word) in mask.iter().enumerate() {
-        let mut bits = word;
-        let base = word_idx << 5;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            f(base + bit);
-            bits &= bits - 1;
-        }
-    }
-}
-
 /// Fill `mask` 32 rows at a time from a per-row predicate. Does not allocate.
 #[inline]
 pub fn build_into<T: Copy, F: Fn(T) -> bool>(mask: &mut [u32], values: &[T], rows: usize, pred: F) {
@@ -289,6 +234,7 @@ pub fn build<T: Copy, F: Fn(T) -> bool>(values: &[T], rows: usize, pred: F) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::mask::{count, for_each_set, full_mask, is_zero, retain_row};
 
     #[test]
     fn build_and_iterate_round_trip() {
@@ -322,23 +268,6 @@ mod tests {
         let mut seen = Vec::new();
         for_each_set(&mask, |row| seen.push(row));
         assert!(!seen.contains(&3) && !seen.contains(&35));
-    }
-
-    #[test]
-    fn full_mask_has_no_tail_bits() {
-        assert_eq!(full_mask(33), vec![u32::MAX, 1]);
-        assert_eq!(count(&full_mask(64)), 64);
-    }
-
-    #[test]
-    fn retain_row_clears_null_and_failed_rows() {
-        let mut mask = full_mask(8);
-        retain_row(&mut mask, 2, false);
-        retain_row(&mut mask, 2, false);
-        retain_row(&mut mask, 3, true);
-        assert!(!((mask[0] >> 2) & 1 == 1));
-        assert!((mask[0] >> 3) & 1 == 1);
-        assert_eq!(count(&mask), 7);
     }
 
     #[test]

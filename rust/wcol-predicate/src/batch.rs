@@ -1,5 +1,6 @@
 //! Evaluate compiled filters on a batch's columns.
 
+use wcol_data::mask::is_zero;
 use wcol_data::{utf8_span, DictEntries, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
@@ -125,7 +126,7 @@ pub fn evaluate_conjunction(
         return Err("filter scratch shorter than filters".to_string());
     }
     for (filter, scratch) in filters.iter().zip(scratch.iter_mut()) {
-        if mask::is_zero(mask) {
+        if is_zero(mask) {
             break;
         }
         let col = batch

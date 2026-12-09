@@ -1,8 +1,8 @@
-use super::selection_mask::SelectionMask;
 use super::wcol_batch::{
     pack_utf8, utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
+use crate::mask::SelectionMask;
 
 /// `(column, values, nulls)` of one i64 column moved out of a batch.
 pub type I64Column = (u32, Vec<i64>, Vec<u8>);

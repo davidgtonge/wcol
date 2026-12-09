@@ -1,6 +1,7 @@
-//! Caller-owned selection bitmap. Wraps [`wcol_predicate::mask`].
+//! The scanner's selection: a batch's mask, in [`wcol_data::mask`]'s layout, and the results of
+//! rows read past the batch, carried over to the next.
 
-use wcol_predicate::mask::{clear_tail, full_mask, retain_row, words_for};
+use wcol_data::mask::{clear_tail, full_mask, retain_row, words_for};
 
 /// Packed mask for `rows` logical rows in a batch.
 pub struct Selection {

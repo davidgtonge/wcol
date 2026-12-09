@@ -8,6 +8,7 @@ pub mod batch;
 pub mod catalog;
 pub mod dictionary_frame;
 pub mod error;
+pub mod mask;
 pub mod projection;
 pub mod wcs;
 mod wcs_frame;
@@ -19,9 +20,8 @@ pub use wcs::{
     FRAME_PARTIAL,
 };
 
-pub use batch::{
-    utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
-};
+pub use batch::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
+pub use mask::SelectionMask;
 pub use wcs_frame::WcsIngress;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;
 pub use wcs_row_stream::{RowBatchWcsEgress, RowBatchWcsIngress};

@@ -1,13 +1,14 @@
 //! Independent INT32 fusion oracle: known values, not fused-vs-materialize on one decoder.
 
 use wcol_data::catalog::ColumnKind;
+use wcol_data::mask::{count, for_each_set};
 use wcol_parquet::decode::plain;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::state::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::mask::{count, for_each_set, retain};
+use wcol_predicate::mask::retain;
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 /// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
@@ -152,8 +153,9 @@ fn batch_sizes_32_128_4096_eq() {
 
 #[test]
 fn every_int_pred_variant_on_materialized_i64() {
+    use wcol_data::mask::full_mask;
     use wcol_predicate::integer::IntPred;
-    use wcol_predicate::mask::{full_mask, retain};
+    use wcol_predicate::mask::retain;
 
     let values: Vec<i64> = (0..64).map(i64::from).collect();
     let present = vec![1u8; 64];
@@ -227,7 +229,7 @@ fn generic_consumer_matches_manual_fuse() {
         row += chunk.len() / 4;
     })
     .unwrap();
-    let mut manual = wcol_predicate::mask::full_mask(values.len());
+    let mut manual = wcol_data::mask::full_mask(values.len());
     let mut word = 0usize;
     let mut local = [0i32; 32];
     let mut n = 0usize;

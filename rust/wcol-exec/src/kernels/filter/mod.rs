@@ -2,8 +2,9 @@
 //! per dictionary entry, so the engine knows nothing about the source format.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::mask::{clear_tail, full_mask, words_for};
 use wcol_data::{SelectionMask, WcolBatch};
-use wcol_predicate::{mask, ColumnMeta, DictScratch, Filter, Predicate};
+use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 
 /// `WHERE` predicates as packed masks.
 pub struct BatchFilter {
@@ -36,7 +37,7 @@ impl BatchFilter {
         if self.filters.is_empty() {
             return Ok(SelectionMask::all(rows));
         }
-        let mut mask = mask::full_mask(rows);
+        let mut mask = full_mask(rows);
         wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, &mut mask)?;
         Ok(SelectionMask::from_words(rows, mask))
     }
@@ -60,8 +61,8 @@ impl BatchFilter {
         if self.filters.is_empty() {
             return Ok(SelectionMask::from_words(rows, words));
         }
-        words.resize(mask::words_for(rows), 0);
-        mask::clear_tail(&mut words, rows);
+        words.resize(words_for(rows), 0);
+        clear_tail(&mut words, rows);
         wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, &mut words)?;
         Ok(SelectionMask::from_words(rows, words))
     }

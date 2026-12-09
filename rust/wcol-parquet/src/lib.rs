@@ -386,7 +386,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
                 .map(output)
                 .fold(0, usize::saturating_add),
             // The selection, and the results of rows read past a batch.
-            wcol_predicate::mask::words_for(config.batch_rows).saturating_mul(2 * size_of::<u32>()),
+            wcol_data::mask::words_for(config.batch_rows).saturating_mul(2 * size_of::<u32>()),
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),

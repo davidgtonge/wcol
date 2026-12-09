@@ -8,7 +8,6 @@ use compact_parquet_thrift::pages::{
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 
 use super::{compare_composite, row_composite, split_owned_batch, RangePartitionPlan};
-use crate::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use crate::formats::parquet::{ParquetEncode, ParquetEncodeConfig};
 use crate::ops::sort::sort_rows;
 use crate::ops::sort::RowSortKey;
@@ -305,47 +304,18 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
         },
     )
     .unwrap();
-    drive_encode(&mut enc, vec![batch.clone()]).unwrap()
+    encode_file(&mut enc, vec![batch.clone()]).unwrap()
 }
 
-fn drive_encode(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
-    let mut ring = vec![0u8; 64 * 1024];
-    let mut pending: Option<WcolStreamItem> = None;
-    let mut batch_iter = batches.into_iter();
-    let mut eof = false;
-    for _ in 0..100_000 {
-        if pending.is_none() && !eof {
-            if let Some(batch) = batch_iter.next() {
-                pending = Some(WcolStreamItem::from_row_batch(batch));
-            } else {
-                eof = true;
-            }
-        }
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = OperatorIo {
-            input: None,
-            input_slot: Some(&mut pending),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut ring),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io)? {
-            StreamProgress::Finished => {
-                file.extend_from_slice(&ring[..written]);
-                return Ok(file);
-            }
-            StreamProgress::HaveOutput => file.extend_from_slice(&ring[..written]),
-            StreamProgress::Blocked | StreamProgress::NeedInput => {}
-            StreamProgress::NeedHostRead { .. } => {
-                return Err("unexpected host read".to_string());
-            }
-        }
+    for batch in &batches {
+        enc.push_rows(batch)?;
+        enc.take_output(&mut file);
     }
-    Err("encode driver exceeded iteration budget".to_string())
+    enc.finish_file()?;
+    enc.take_output(&mut file);
+    Ok(file)
 }
 
 fn decode_shard(file: &[u8]) -> DecodedShard {

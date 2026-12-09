@@ -6,56 +6,19 @@ use compact_parquet_thrift::pages::{
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
-use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use wcol::formats::parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
 use wcol::stream::{DictionaryValues, SelectionMask};
 use wcol::OwnedWcolBatch;
 
-fn drive_encode(
-    enc: &mut ParquetEncode,
-    batches: Vec<OwnedWcolBatch>,
-    ring_size: usize,
-) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
-    let mut ring = vec![0u8; ring_size.max(1)];
-    let mut pending: Option<WcolStreamItem> = None;
-    let mut batch_iter = batches.into_iter();
-    let mut eof = false;
-    for _ in 0..500_000 {
-        if pending.is_none() && !eof {
-            if let Some(batch) = batch_iter.next() {
-                pending = Some(WcolStreamItem::from_row_batch(batch));
-            } else {
-                eof = true;
-            }
-        }
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = OperatorIo {
-            input: None,
-            input_slot: Some(&mut pending),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut ring),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io)? {
-            StreamProgress::Finished => {
-                file.extend_from_slice(&ring[..written]);
-                return Ok(file);
-            }
-            StreamProgress::Blocked => continue,
-            StreamProgress::HaveOutput => {
-                file.extend_from_slice(&ring[..written]);
-            }
-            StreamProgress::NeedInput => {}
-            StreamProgress::NeedHostRead { .. } => {
-                return Err("unexpected host read".to_string());
-            }
-        }
+    for batch in &batches {
+        enc.push_rows(batch)?;
+        enc.take_output(&mut file);
     }
-    Err("encode driver exceeded iteration budget".to_string())
+    enc.finish_file()?;
+    enc.take_output(&mut file);
+    Ok(file)
 }
 
 fn decode_i64_column(file: &[u8], place: &ChunkPlace) -> Vec<i64> {
@@ -159,7 +122,7 @@ fn parquet_encode_sum_roundtrip() {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, vec![20], vec![1]);
     batch.set_row_count(1).unwrap();
-    let file = drive_encode(&mut enc, vec![batch], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![batch]).unwrap();
     assert_eq!(sum_i64_values(&file), 20);
 }
 
@@ -176,7 +139,7 @@ fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
     .unwrap();
     let mut batch = batch_i64(&[1, 2, 3]);
     batch.set_selection_mask(SelectionMask::with_rows(3));
-    let file = drive_encode(&mut enc, vec![batch], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![batch]).unwrap();
     assert!(file.starts_with(b"PAR1"));
     assert!(file.ends_with(b"PAR1"));
     assert!(footer_row_groups(&file).is_empty());
@@ -212,7 +175,7 @@ fn parquet_encode_honours_selection_mask_and_dict_ids() {
     );
     dict_batch.set_row_count(2).unwrap();
 
-    let file = drive_encode(&mut enc, vec![masked, dict_batch], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![masked, dict_batch]).unwrap();
     assert_eq!(sum_i64_values(&file), 1 + 3 + 20 + 10);
     assert_eq!(footer_row_groups(&file), vec![4]);
 }
@@ -228,7 +191,7 @@ fn parquet_encode_multiple_batches_one_row_group() {
         },
     )
     .unwrap();
-    let file = drive_encode(&mut enc, vec![batch_i64(&[1, 2]), batch_i64(&[3, 4])], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![batch_i64(&[1, 2]), batch_i64(&[3, 4])]).unwrap();
     assert_eq!(sum_i64_values(&file), 10);
     let groups = footer_row_groups(&file);
     assert_eq!(groups.len(), 1);
@@ -246,7 +209,7 @@ fn parquet_encode_multiple_row_groups() {
         },
     )
     .unwrap();
-    let file = drive_encode(&mut enc, vec![batch_i64(&[1, 2, 3, 4, 5])], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![batch_i64(&[1, 2, 3, 4, 5])]).unwrap();
     let groups = footer_row_groups(&file);
     assert_eq!(groups.iter().sum::<i64>(), 5);
     assert_eq!(groups.len(), 3);
@@ -270,7 +233,7 @@ fn parquet_encode_writes_chunk_min_max() {
         },
     )
     .unwrap();
-    let file = drive_encode(&mut enc, vec![batch], 4096).unwrap();
+    let file = encode_file(&mut enc, vec![batch]).unwrap();
     let tail: [u8; 8] = file[file.len() - 8..].try_into().unwrap();
     let range = footer_range(file.len() as u64, &tail).unwrap();
     let plan = plan_footer(
@@ -306,71 +269,6 @@ fn parquet_encode_writes_chunk_min_max() {
         ]
     );
     assert_eq!(got, expect);
-}
-
-#[test]
-fn parquet_encode_small_output_ring_completes() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
-        ParquetEncodeConfig::default(),
-    )
-    .unwrap();
-    let file = drive_encode(&mut enc, vec![batch_i64(&[7])], 16).unwrap();
-    assert_eq!(sum_i64_values(&file), 7);
-}
-
-#[test]
-fn parquet_encode_slow_sink_backpressure() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
-        ParquetEncodeConfig::default(),
-    )
-    .unwrap();
-    let mut ring = [0u8; 64];
-    let mut batch_slot = Some(WcolStreamItem::from_row_batch(batch_i64(&[9])));
-    let mut blocked_while_pending = false;
-    let mut file = Vec::new();
-    let mut eof = false;
-    let mut deny_writes = true;
-    for _ in 0..10_000 {
-        deny_writes = !deny_writes;
-        let mut port: &mut [u8] = if deny_writes { &mut [] } else { &mut ring };
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = OperatorIo {
-            input: None,
-            input_slot: Some(&mut batch_slot),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut port),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io) {
-            Ok(StreamProgress::Blocked) => {
-                blocked_while_pending = true;
-                continue;
-            }
-            Ok(StreamProgress::HaveOutput) => {
-                if written > 0 {
-                    file.extend_from_slice(&ring[..written]);
-                }
-                continue;
-            }
-            Ok(StreamProgress::NeedInput) => {
-                if batch_slot.is_none() && !eof {
-                    eof = true;
-                }
-            }
-            Ok(StreamProgress::Finished) => break,
-            Err(e) => panic!("{e}"),
-            Ok(StreamProgress::NeedHostRead { .. }) => panic!("host read"),
-        }
-    }
-    assert!(blocked_while_pending);
-    assert_eq!(sum_i64_values(&file), 9);
 }
 
 #[test]

@@ -99,57 +99,9 @@ impl Operator for ProjectOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{CatalogColumn, ColumnKind};
-    use crate::program::types::{CmpOp, Compare, Literal, Predicate};
-
-    fn catalog() -> Vec<CatalogColumn> {
-        vec![
-            CatalogColumn {
-                name: "AdvEngineID".into(),
-                kind: ColumnKind::Number,
-                physical: 1,
-                type_length: 0,
-                max_def: 0,
-                max_rep: 0,
-            },
-            CatalogColumn {
-                name: "ResolutionWidth".into(),
-                kind: ColumnKind::Number,
-                physical: 1,
-                type_length: 0,
-                max_def: 0,
-                max_rep: 0,
-            },
-            CatalogColumn {
-                name: "ResolutionHeight".into(),
-                kind: ColumnKind::Number,
-                physical: 1,
-                type_length: 0,
-                max_def: 0,
-                max_rep: 0,
-            },
-            CatalogColumn {
-                name: "RegionID".into(),
-                kind: ColumnKind::Number,
-                physical: 1,
-                type_length: 0,
-                max_def: 0,
-                max_rep: 0,
-            },
-        ]
-    }
 
     #[test]
-    fn project_drops_filter_column_and_keeps_mask() {
-        let mut filter = crate::ops::FilterOp::from_predicates(
-            &[Predicate::Compare(Compare {
-                column: 0,
-                op: CmpOp::NotEq,
-                value: Literal::Int(0),
-            })],
-            &catalog(),
-        )
-        .unwrap();
+    fn project_drops_unlisted_columns_and_keeps_the_mask() {
         let project = ProjectOp::from_columns(vec![1, 2, 3]).unwrap();
         assert_eq!(project.output_ids(), &[1, 2, 3]);
         let mut batch = OwnedWcolBatch::empty();
@@ -158,9 +110,13 @@ mod tests {
         batch.push_i64_column(2, vec![11, 21, 31, 41], vec![1, 1, 1, 1]);
         batch.push_i64_column(3, vec![1, 2, 3, 4], vec![1, 1, 1, 1]);
         batch.set_row_count(4).unwrap();
-        let mut item = WcolStreamItem::from_row_batch(batch);
-        filter.apply(&mut item).unwrap();
-        let out = project.project_item(&item).unwrap();
+        let mut mask = SelectionMask::with_rows(4);
+        mask.set_selected(1, true);
+        mask.set_selected(3, true);
+        let mut view = Vec::new();
+        let out = project
+            .project(&batch.view_with(&mut view), Some(&mask))
+            .unwrap();
         assert_eq!(out.row_count(), 4);
         assert_eq!(out.effective_selection_mask().selected_count(), 2);
         let mut columns = Vec::new();

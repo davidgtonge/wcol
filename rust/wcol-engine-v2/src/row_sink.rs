@@ -259,3 +259,6 @@ impl RowSink {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

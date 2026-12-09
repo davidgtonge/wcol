@@ -18,7 +18,6 @@ use wcol::plan::{
 };
 use wcol::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
-use wcol::Operator;
 use wcol_engine_v2::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 const BATCH_ROWS: u32 = 8_192;
@@ -373,38 +372,10 @@ fn sample_two_column_file() -> Vec<u8> {
     )
     .unwrap();
     let mut file = Vec::new();
-    let mut ring = vec![0u8; 64 * 1024];
-    let mut pending = Some(wcol::WcolStreamItem::from_row_batch(batch));
-    let mut eof = false;
-    for _ in 0..100_000 {
-        if pending.is_none() {
-            eof = true;
-        }
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = wcol::exec::operator::OperatorIo {
-            input: None,
-            input_slot: Some(&mut pending),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut ring),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io).unwrap() {
-            wcol::exec::operator::StreamProgress::Finished => {
-                file.extend_from_slice(&ring[..written]);
-                return file;
-            }
-            wcol::exec::operator::StreamProgress::HaveOutput => {
-                file.extend_from_slice(&ring[..written])
-            }
-            wcol::exec::operator::StreamProgress::NeedInput
-            | wcol::exec::operator::StreamProgress::Blocked => {}
-            wcol::exec::operator::StreamProgress::NeedHostRead { .. } => panic!("host read"),
-        }
-    }
-    panic!("encode");
+    enc.push_rows(&batch).unwrap();
+    enc.finish_file().unwrap();
+    enc.take_output(&mut file);
+    file
 }
 
 fn dict_stream(text: &[u8]) -> Vec<u8> {

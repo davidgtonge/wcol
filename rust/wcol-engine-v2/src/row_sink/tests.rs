@@ -1,0 +1,50 @@
+use super::*;
+use wcol_engine::for_v2::rows::ParquetSinkColumn;
+
+/// A sink holding one Parquet file of ten rows in row groups of four.
+fn ended_file() -> RowSink {
+    let column = ParquetSinkColumn {
+        name: "v".into(),
+        optional: false,
+        physical: 2,
+        type_length: 0,
+        date: false,
+    };
+    let mut sink = RowSink::parquet(vec![column], 4).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, (0..10).collect(), vec![1; 10]);
+    batch.set_row_count(10).unwrap();
+    sink.push(batch).unwrap();
+    sink.end().unwrap();
+    sink
+}
+
+/// Every byte the sink holds, its `i`-th write given a port of `room(i)` bytes.
+fn drain(sink: &mut RowSink, room: impl Fn(usize) -> usize) -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut out = vec![0u8; 1 << 16];
+    let mut writes = 0;
+    while let Some(port) = sink.pending_port() {
+        let n = sink.write(port, &mut out[..room(writes)]).unwrap();
+        file.extend_from_slice(&out[..n]);
+        writes += 1;
+        assert!(writes < 100_000, "the file never finished leaving");
+    }
+    file
+}
+
+#[test]
+fn a_file_leaves_whole_through_a_port_smaller_than_its_footer() {
+    let whole = drain(&mut ended_file(), |_| 1 << 16);
+    assert!(whole.starts_with(b"PAR1") && whole.ends_with(b"PAR1"));
+    assert_eq!(drain(&mut ended_file(), |_| 16), whole);
+}
+
+#[test]
+fn a_port_with_no_room_keeps_the_bytes_for_the_next_write() {
+    let whole = drain(&mut ended_file(), |_| 1 << 16);
+    let mut sink = ended_file();
+    assert_eq!(sink.write(0, &mut []).unwrap(), 0);
+    assert_eq!(sink.pending_port(), Some(0));
+    assert_eq!(drain(&mut sink, |i| if i % 2 == 0 { 0 } else { 64 }), whole);
+}

@@ -5,47 +5,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol::stream::{DictEntries, DictionaryValues, OwnedWcolBatch};
 
-fn drive_encode(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
-    let mut ring = vec![0u8; 64 * 1024];
-    let mut pending: Option<WcolStreamItem> = None;
-    let mut batch_iter = batches.into_iter();
-    let mut eof = false;
-    for _ in 0..500_000 {
-        if pending.is_none() && !eof {
-            if let Some(batch) = batch_iter.next() {
-                pending = Some(WcolStreamItem::from_row_batch(batch));
-            } else {
-                eof = true;
-            }
-        }
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = OperatorIo {
-            input: None,
-            input_slot: Some(&mut pending),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut ring),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io)? {
-            StreamProgress::Finished => {
-                file.extend_from_slice(&ring[..written]);
-                return Ok(file);
-            }
-            StreamProgress::Blocked => continue,
-            StreamProgress::HaveOutput => file.extend_from_slice(&ring[..written]),
-            StreamProgress::NeedInput => {}
-            StreamProgress::NeedHostRead { .. } => return Err("unexpected host read".to_string()),
-        }
+    for batch in &batches {
+        enc.push_rows(batch)?;
+        enc.take_output(&mut file);
     }
-    Err("encode driver exceeded iteration budget".to_string())
+    enc.finish_file()?;
+    enc.take_output(&mut file);
+    Ok(file)
 }
 
 fn col(
@@ -343,7 +314,7 @@ fn typed_sink_round_trips_every_physical_type() {
         max_row_groups: 8,
     };
     let mut enc = ParquetEncode::open_typed(schema(), config).unwrap();
-    let bytes = drive_encode(&mut enc, vec![sample_batch()]).unwrap();
+    let bytes = encode_file(&mut enc, vec![sample_batch()]).unwrap();
     let path = std::env::temp_dir().join(format!("wcol-typed-sink-{}.parquet", std::process::id()));
     fs::write(&path, &bytes).unwrap();
 
@@ -477,7 +448,7 @@ fn required_null_is_rejected() {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, vec![1, 0], vec![1, 0]);
     batch.set_row_count(2).unwrap();
-    let err = drive_encode(&mut enc, vec![batch]).unwrap_err();
+    let err = encode_file(&mut enc, vec![batch]).unwrap_err();
     assert!(err.contains("null in required column"), "{err}");
 }
 
@@ -494,7 +465,7 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     let mut second = OwnedWcolBatch::empty();
     second.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"two"]));
     second.set_row_count(1).unwrap();
-    let bytes = drive_encode(&mut enc, vec![first, second]).unwrap();
+    let bytes = encode_file(&mut enc, vec![first, second]).unwrap();
     let path = std::env::temp_dir().join(format!(
         "wcol-typed-dict-flush-{}.parquet",
         std::process::id()
@@ -538,7 +509,7 @@ fn long_strings_cut_row_groups_by_bytes() {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_utf8_column(0, offsets, bytes, vec![1; ROWS]);
     batch.set_row_count(ROWS).unwrap();
-    let file = drive_encode(&mut enc, vec![batch]).unwrap();
+    let file = encode_file(&mut enc, vec![batch]).unwrap();
     let path = std::env::temp_dir().join(format!(
         "wcol-typed-byte-cut-{}.parquet",
         std::process::id()

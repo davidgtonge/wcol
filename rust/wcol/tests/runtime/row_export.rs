@@ -5,42 +5,19 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig};
 use wcol::plan::{plan_query_graph, OpKind, PhysicalPlannerConfig};
 use wcol::stream::OwnedWcolBatch;
 
-fn drive_encode(enc: &mut ParquetEncode, batch: OwnedWcolBatch) -> Vec<u8> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
-    let mut ring = vec![0u8; 64 * 1024];
-    let mut pending = Some(WcolStreamItem::from_row_batch(batch));
-    let mut eof = false;
-    for _ in 0..100_000 {
-        if pending.is_none() {
-            eof = true;
-        }
-        let mut written = 0usize;
-        let mut unused = None;
-        let mut io = OperatorIo {
-            input: None,
-            input_slot: Some(&mut pending),
-            input_eof: eof,
-            output: &mut unused,
-            host_bytes: None,
-            output_port: Some(&mut ring),
-            bytes_written: &mut written,
-        };
-        match enc.poll(&mut io).unwrap() {
-            StreamProgress::Finished => {
-                file.extend_from_slice(&ring[..written]);
-                return file;
-            }
-            StreamProgress::HaveOutput => file.extend_from_slice(&ring[..written]),
-            StreamProgress::NeedInput | StreamProgress::Blocked => {}
-            StreamProgress::NeedHostRead { .. } => panic!("encode requested a host read"),
-        }
+    for batch in &batches {
+        enc.push_rows(batch)?;
+        enc.take_output(&mut file);
     }
-    panic!("encode did not finish");
+    enc.finish_file()?;
+    enc.take_output(&mut file);
+    Ok(file)
 }
 
 fn source_bytes() -> Vec<u8> {
@@ -56,7 +33,7 @@ fn source_bytes() -> Vec<u8> {
         },
     )
     .unwrap();
-    drive_encode(&mut enc, batch)
+    encode_file(&mut enc, vec![batch]).unwrap()
 }
 
 fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {

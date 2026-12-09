@@ -101,8 +101,11 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
 fn footer_plan(output: &[u8]) -> wcol::formats::parquet::Plan {
     let tail: [u8; 8] = output[output.len() - 8..].try_into().unwrap();
     let range = footer_range(output.len() as u64, &tail).unwrap();
-    wcol::formats::parquet::plan_footer(&output[range.start as usize..range.end as usize])
-        .expect("plan footer")
+    wcol::formats::parquet::plan_footer(
+        &output[range.start as usize..range.end as usize],
+        output.len() as u64,
+    )
+    .expect("plan footer")
 }
 
 #[test]
@@ -120,7 +123,7 @@ fn page_compact_copies_each_row_group() {
     let pages: Vec<u8> = plan
         .chunks
         .iter()
-        .flat_map(|chunk| &source[chunk.start as usize..][..chunk.compressed_size as usize])
+        .flat_map(|chunk| &source[chunk.pages.start as usize..][..chunk.pages.len as usize])
         .copied()
         .collect();
     assert_eq!(&output[4..4 + pages.len()], pages);

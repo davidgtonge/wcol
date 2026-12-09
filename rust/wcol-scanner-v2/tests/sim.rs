@@ -274,7 +274,7 @@ fn config(
 /// groups in a random order.
 fn synthetic(rng: &mut Rng) -> (file::File, Config, Vec<usize>) {
     let file = file::file(rng);
-    let n = file.footer.columns.len();
+    let n = file.footer.leaves().len();
     let mut columns: Vec<usize> = (0..n).filter(|_| !rng.one_in(4)).collect();
     if columns.is_empty() {
         columns.push(0);
@@ -297,7 +297,7 @@ fn synthetic_files_decode_to_what_was_written() {
     for f in 0..300 {
         let (file, config, order) = synthetic(&mut rng);
         let planned = config.columns.clone();
-        let physical = |c: usize| file.footer.columns[c].layout.unwrap().physical;
+        let physical = |c: usize| file.footer.layout(c).unwrap().physical;
         let mut results: Vec<Vec<Rows>> = file
             .row_groups
             .iter()
@@ -356,7 +356,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
     let (bytes, footer) = read_file(path);
     let mut goldens = oracle::Goldens::of(path);
     let order: Vec<usize> = (0..footer.row_groups.len()).collect();
-    for leaf in 0..footer.columns.len() {
+    for leaf in 0..footer.leaves().len() {
         let longest = goldens.longest(leaf);
         let largest = order
             .iter()
@@ -369,8 +369,8 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             read_bytes: config.read_bytes.max(1 << 10) * [1, 16][rng.below(2) as usize],
             ..config
         };
-        let mut ours = rows::empty(footer.columns[leaf].layout.unwrap().physical);
-        ours.name.clone_from(&footer.columns[leaf].name);
+        let mut ours = rows::empty(footer.layout(leaf).unwrap().physical);
+        ours.name.clone_from(&footer.leaves()[leaf].name);
         scan(
             &bytes,
             footer.clone(),
@@ -444,7 +444,7 @@ fn truncated_files_end_in_rows_or_an_error() {
     let (mut scans, mut errors) = (0, 0);
     for path in fixtures() {
         let (file, footer) = read_file(&path);
-        let (columns, groups) = (footer.columns.len(), footer.row_groups.len());
+        let (columns, groups) = (footer.leaves().len(), footer.row_groups.len());
         let chunks = || (0..groups).flat_map(|g| (0..columns).map(move |c| (g, c)));
         let end = |(g, c)| footer.chunk(g, c).start + footer.chunk(g, c).len;
         let data_end = chunks().map(end).max().unwrap();
@@ -702,7 +702,7 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
         // fail first (`ValueTooLong`): this test is about ids, so its column has none.
         let packs = |c: usize| {
             let fixed = matches!(
-                file.footer.columns[c].layout.map(|l| l.physical),
+                file.footer.layout(c).map(|l| l.physical),
                 Ok(Physical::FixedLenByteArray(_))
             );
             groups.iter().any(|g| {
@@ -752,7 +752,7 @@ fn settings_that_cannot_work_are_errors() {
     let mut rng = Rng(35);
     let (file, config, _) = synthetic(&mut rng);
     let footer = &file.footer;
-    let n = footer.columns.len();
+    let n = footer.leaves().len();
     let cases = [
         (
             Config {

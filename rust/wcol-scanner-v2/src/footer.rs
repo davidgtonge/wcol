@@ -57,12 +57,40 @@ pub enum Unsupported {
     Codec(i32),
 }
 
-/// A leaf column.
+/// A leaf column, as the schema declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Column {
+pub struct Leaf {
     /// The leaf's own name, as the engine names it.
     pub name: String,
-    pub layout: Result<Layout, Unsupported>,
+    /// Its physical type's Thrift code.
+    pub physical: i32,
+    /// A FIXED_LEN_BYTE_ARRAY's width.
+    pub type_length: Option<i32>,
+    /// Its maximum definition and repetition levels. They saturate: only 0, 1 and more matter.
+    pub max_def: u8,
+    pub max_rep: u8,
+}
+
+impl Leaf {
+    /// A flat leaf of `physical`, optional or not.
+    pub fn flat(name: &str, physical: Physical, optional: bool) -> Self {
+        let (physical, type_length) = match physical {
+            Physical::Boolean => (0, None),
+            Physical::Int32 => (1, None),
+            Physical::Int64 => (2, None),
+            Physical::Float => (4, None),
+            Physical::Double => (5, None),
+            Physical::ByteArray => (6, None),
+            Physical::FixedLenByteArray(width) => (7, i32::try_from(width).ok()),
+        };
+        Self {
+            name: name.to_owned(),
+            physical,
+            type_length,
+            max_def: optional.into(),
+            max_rep: 0,
+        }
+    }
 }
 
 /// How a flat column stores its values.
@@ -73,35 +101,28 @@ pub struct Layout {
     pub optional: bool,
 }
 
-/// A leaf's layout from its physical type's Thrift code, its `type_length`, and its maximum
-/// definition and repetition levels, as a footer reader that has walked the schema knows them:
-/// unsupported unless flat and at most optional. A fixed-length byte array without a positive
-/// length is a malformed schema.
-pub fn layout(
-    code: i32,
-    type_length: Option<i32>,
-    max_def: u32,
-    max_rep: u32,
-) -> Result<Result<Layout, Unsupported>, FooterError> {
-    let physical = match code {
+/// A leaf's layout: unsupported unless flat and at most optional. A fixed-length byte array
+/// without a positive length is a malformed schema.
+fn layout(leaf: &Leaf) -> Result<Result<Layout, Unsupported>, FooterError> {
+    let physical = match leaf.physical {
         0 => Physical::Boolean,
         1 => Physical::Int32,
         2 => Physical::Int64,
         4 => Physical::Float,
         5 => Physical::Double,
         6 => Physical::ByteArray,
-        7 => match type_length.and_then(|len| usize::try_from(len).ok()) {
+        7 => match leaf.type_length.and_then(|len| usize::try_from(len).ok()) {
             Some(width) if width > 0 => Physical::FixedLenByteArray(width),
             _ => return Err(FooterError::Schema),
         },
         code => return Ok(Err(Unsupported::Physical(code))),
     };
-    if max_rep > 0 || max_def > 1 {
+    if leaf.max_rep > 0 || leaf.max_def > 1 {
         return Ok(Err(Unsupported::Nested));
     }
     Ok(Ok(Layout {
         physical,
-        optional: max_def == 1,
+        optional: leaf.max_def == 1,
     }))
 }
 
@@ -117,7 +138,8 @@ pub struct Chunk {
     /// Its dictionary page's bytes in the file, header included: from `start` to its first data
     /// page. `None` when the footer places no dictionary page before its data pages.
     pub dictionary: Option<u64>,
-    pub codec: Result<Codec, Unsupported>,
+    /// Its codec's Thrift code.
+    pub codec: i32,
     /// The encodings its data pages may use, as a set: bit `n` for code `n`, and bit 63 for any
     /// code past 62. From the footer's `encoding_stats`, which count data pages' encodings,
     /// where it has them; else from its `encodings`, which some writers fill with the
@@ -136,35 +158,34 @@ impl Chunk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Footer {
     /// The leaf columns, in schema order.
-    pub columns: Vec<Column>,
+    leaves: Vec<Leaf>,
+    /// Each leaf's layout.
+    layouts: Vec<Result<Layout, Unsupported>>,
     /// Each row group's rows.
     pub row_groups: Vec<u64>,
-    /// Row group `g`'s chunk of column `c` is at `g * columns.len() + c`.
+    /// Row group `g`'s chunk of column `c` is at `g * leaves.len() + c`.
     chunks: Vec<Chunk>,
 }
 
 impl Footer {
     /// A footer from its parts, as a planner sends them in place of the file's metadata:
-    /// `chunks` holds row group `g`'s chunk of column `c` at `g * columns.len() + c`.
+    /// `chunks` holds row group `g`'s chunk of column `c` at `g * leaves.len() + c`.
     ///
     /// Checked as [`read`] checks what it can without the file: there are columns, none of
-    /// fixed-length byte arrays of no bytes; there is a chunk for each column of each row group;
+    /// fixed-length byte arrays of no width; there is a chunk for each column of each row group;
     /// chunks start after the file's magic; and chunks' ends and the rows add up without
     /// overflow. That each chunk lies in the file's data is for the sender to have checked: a
     /// read past the file's end fails at the host.
     pub fn new(
-        columns: Vec<Column>,
+        leaves: Vec<Leaf>,
         row_groups: Vec<u64>,
         chunks: Vec<Chunk>,
     ) -> Result<Self, FooterError> {
-        let no_width = |column: &Column| {
-            let physical = column.layout.map(|layout| layout.physical);
-            physical == Ok(Physical::FixedLenByteArray(0))
-        };
-        if columns.is_empty() || columns.iter().any(no_width) {
+        if leaves.is_empty() {
             return Err(FooterError::Schema);
         }
-        let n = columns.len();
+        let layouts = leaves.iter().map(layout).collect::<Result<Vec<_>, _>>()?;
+        let n = leaves.len();
         if row_groups.len().checked_mul(n) != Some(chunks.len()) {
             // The first row group short of chunks; with too many, the one past the last.
             return Err(FooterError::RowGroup(
@@ -190,10 +211,26 @@ impl Footer {
             return Err(FooterError::Rows);
         }
         Ok(Self {
-            columns,
+            leaves,
+            layouts,
             row_groups,
             chunks,
         })
+    }
+
+    /// Its parts, as [`Footer::new`] takes them.
+    pub fn into_parts(self) -> (Vec<Leaf>, Vec<u64>, Vec<Chunk>) {
+        (self.leaves, self.row_groups, self.chunks)
+    }
+
+    /// The leaf columns, in schema order.
+    pub fn leaves(&self) -> &[Leaf] {
+        &self.leaves
+    }
+
+    /// Column `column`'s layout. Panics if it is out of range.
+    pub fn layout(&self, column: usize) -> Result<Layout, Unsupported> {
+        self.layouts[column]
     }
 
     pub fn rows(&self) -> u64 {
@@ -203,15 +240,16 @@ impl Footer {
 
     /// Row group `row_group`'s chunk of column `column`. Panics if either is out of range.
     pub fn chunk(&self, row_group: usize, column: usize) -> Chunk {
-        assert!(column < self.columns.len(), "column {column} out of range");
-        self.chunks[row_group * self.columns.len() + column]
+        assert!(column < self.leaves.len(), "column {column} out of range");
+        self.chunks[row_group * self.leaves.len() + column]
     }
 
     /// What decoding a chunk's pages needs, or why v2 cannot. Panics if either index is out of
     /// range.
     pub fn column_type(&self, row_group: usize, column: usize) -> Result<ColumnType, Unsupported> {
-        let codec = self.chunk(row_group, column).codec?;
-        let Layout { physical, optional } = self.columns[column].layout?;
+        let code = self.chunk(row_group, column).codec;
+        let codec = Codec::from_code(code).ok_or(Unsupported::Codec(code))?;
+        let Layout { physical, optional } = self.layouts[column]?;
         Ok(ColumnType {
             physical,
             optional,
@@ -228,14 +266,29 @@ pub fn metadata_range(file_size: u64, tail: &[u8; 8]) -> Result<Range<u64>, Foot
 /// Read and check the file's metadata, which starts at `data_end`: every column chunk must end
 /// by then.
 pub fn read(metadata: &[u8], data_end: u64) -> Result<Footer, FooterError> {
+    read_each(metadata, data_end, |_, _| {})
+}
+
+/// [`read`], handing `each` every column chunk once it is checked, with its footer entry, in the
+/// footer's order: for what a planner keeps beside the footer, such as statistics.
+pub fn read_each(
+    metadata: &[u8],
+    data_end: u64,
+    mut each: impl FnMut(&ColumnChunkInfo<'_>, &Chunk),
+) -> Result<Footer, FooterError> {
     let leaves = schema(metadata)?;
     let mut chunks = Vec::new();
     let mut row_groups = Vec::new();
     let mut failure = None;
     let summary = scan_footer(metadata, |info| {
         if failure.is_none() {
-            let added = add(&info, &leaves, data_end, &mut chunks, &mut row_groups);
-            failure = added.err();
+            match add(&info, &leaves, data_end, chunks.len(), &mut row_groups) {
+                Ok(chunk) => {
+                    each(&info, &chunk);
+                    chunks.push(chunk);
+                }
+                Err(error) => failure = Some(error),
+            }
         }
         Ok(())
     });
@@ -255,26 +308,18 @@ pub fn read(metadata: &[u8], data_end: u64) -> Result<Footer, FooterError> {
     if rows.is_none() || summary.num_rows.and_then(|n| u64::try_from(n).ok()) != rows {
         return Err(FooterError::Rows);
     }
-    let columns = leaves.into_iter().map(|leaf| leaf.column).collect();
-    Footer::new(columns, row_groups, chunks)
+    Footer::new(leaves, row_groups, chunks)
 }
 
-/// A leaf, with its physical type's code to check its chunks against.
-struct Leaf {
-    code: i32,
-    column: Column,
-}
-
-/// Check one column chunk against its place and column, and add it; the first chunk of a row
-/// group adds the group's rows.
+/// Check one column chunk against its place `at` and its column; the first chunk of a row group
+/// adds the group's rows.
 fn add(
     info: &ColumnChunkInfo<'_>,
     leaves: &[Leaf],
     data_end: u64,
-    chunks: &mut Vec<Chunk>,
+    at: usize,
     row_groups: &mut Vec<u64>,
-) -> Result<(), FooterError> {
-    let at = chunks.len();
+) -> Result<Chunk, FooterError> {
     let (row_group, column) = (info.row_group as usize, info.index as usize);
     if (row_group, column) != (at / leaves.len(), at % leaves.len()) {
         // The group with too few chunks is the expected one; with too many, this one.
@@ -287,9 +332,7 @@ fn add(
         let rows = info.row_group_rows.and_then(|n| u64::try_from(n).ok());
         row_groups.push(rows.ok_or(FooterError::RowGroup(row_group))?);
     }
-    let chunk = chunk(info, leaves[column].code, data_end);
-    chunks.push(chunk.ok_or(FooterError::Chunk { row_group, column })?);
-    Ok(())
+    chunk(info, leaves[column].physical, data_end).ok_or(FooterError::Chunk { row_group, column })
 }
 
 /// The file's magic comes before any page.
@@ -299,7 +342,7 @@ const FIRST_PAGE: u64 = 4;
 /// dictionary page offset. Some writers set a dictionary offset on chunks without a dictionary
 /// page (0, for one); as parquet-java does, it counts only after the magic and before the
 /// first data page.
-pub fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
+fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
     dictionary
         .filter(|dictionary| (FIRST_PAGE..data).contains(dictionary))
         .unwrap_or(data)
@@ -307,7 +350,7 @@ pub fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
 
 /// The encodings a column chunk's data pages may use ([`Chunk::encodings`]): the footer's page
 /// encoding stats where it has them, else the chunk's encodings.
-pub fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
+fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
     info.data_page_encodings.or(info.encodings)
 }
 
@@ -321,13 +364,12 @@ fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> 
     if !inside || info.physical_type != Some(code) {
         return None;
     }
-    let codec = info.codec?;
     Some(Chunk {
         start,
         len,
         uncompressed: offset(info.uncompressed_size)?,
         dictionary: (start < data).then(|| data - start),
-        codec: Codec::from_code(codec).ok_or(Unsupported::Codec(codec)),
+        codec: info.codec?,
         encodings: chunk_encodings(info),
     })
 }
@@ -357,10 +399,10 @@ fn schema(metadata: &[u8]) -> Result<Vec<Leaf>, FooterError> {
 /// A group whose children are still to come.
 struct Group {
     left: u32,
-    /// Optional and repeated levels above and including the group. Saturates: only 0, 1 and
-    /// more matter.
+    /// Optional and repeated levels above and including the group, and of those the repeated
+    /// ones. They saturate: only 0, 1 and more matter.
     def: u8,
-    repeated: bool,
+    rep: u8,
 }
 
 /// Walk the schema's elements, a depth-first tree, to its leaves. Iterative, so a hostile
@@ -373,17 +415,18 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
         let element = element(reader)?;
         let children =
             u32::try_from(element.num_children.unwrap_or(0)).map_err(|_| FooterError::Schema)?;
-        let (def, repeated) = match open.last_mut() {
+        let (def, rep) = match open.last_mut() {
             // The root's repetition, if it has one, means nothing; it must have children.
-            None if index == 0 && children > 0 => (0, false),
+            None if index == 0 && children > 0 => (0, 0),
             // A childless root, or elements after the tree ends.
             None => return Err(FooterError::Schema),
             Some(parent) => {
                 parent.left -= 1;
+                let (def, rep) = (parent.def, parent.rep);
                 match element.repetition {
-                    None | Some(0) => (parent.def, parent.repeated),
-                    Some(1) => (parent.def.saturating_add(1), parent.repeated),
-                    Some(2) => (parent.def.saturating_add(1), true),
+                    None | Some(0) => (def, rep),
+                    Some(1) => (def.saturating_add(1), rep),
+                    Some(2) => (def.saturating_add(1), rep.saturating_add(1)),
                     Some(_) => return Err(FooterError::Schema),
                 }
             }
@@ -392,10 +435,10 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
             open.push(Group {
                 left: children,
                 def,
-                repeated,
+                rep,
             });
         } else {
-            leaves.push(leaf(&element, def, repeated)?);
+            leaves.push(leaf(&element, def, rep)?);
         }
         while open.last().is_some_and(|group| group.left == 0) {
             open.pop();
@@ -407,16 +450,14 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
     Ok(leaves)
 }
 
-fn leaf(element: &Element<'_>, def: u8, repeated: bool) -> Result<Leaf, FooterError> {
-    let code = element.physical.ok_or(FooterError::Schema)?;
+fn leaf(element: &Element<'_>, max_def: u8, max_rep: u8) -> Result<Leaf, FooterError> {
     let name = std::str::from_utf8(element.name).map_err(|_| FooterError::Schema)?;
-    let layout = layout(code, element.type_length, def.into(), repeated.into())?;
     Ok(Leaf {
-        code,
-        column: Column {
-            name: name.to_owned(),
-            layout,
-        },
+        name: name.to_owned(),
+        physical: element.physical.ok_or(FooterError::Schema)?,
+        type_length: element.type_length,
+        max_def,
+        max_rep,
     })
 }
 
@@ -629,7 +670,7 @@ mod tests {
     }
 
     fn layouts(footer: &Footer) -> Vec<Result<Layout, Unsupported>> {
-        footer.columns.iter().map(|c| c.layout).collect()
+        (0..footer.leaves.len()).map(|c| footer.layout(c)).collect()
     }
 
     fn optional(physical: Physical) -> Result<Layout, Unsupported> {
@@ -646,13 +687,14 @@ mod tests {
         let read = read_flat(|_, _| {}).unwrap();
         let parts = || {
             (
-                read.columns.clone(),
+                read.leaves.clone(),
                 read.row_groups.clone(),
                 read.chunks.clone(),
             )
         };
         let (columns, row_groups, chunks) = parts();
         assert_eq!(Footer::new(columns, row_groups, chunks), Ok(read.clone()));
+        assert_eq!(read.clone().into_parts(), parts());
 
         let (_, row_groups, chunks) = parts();
         assert_eq!(
@@ -660,7 +702,7 @@ mod tests {
             Err(FooterError::Schema)
         );
         let (mut columns, row_groups, chunks) = parts();
-        columns[2].layout = optional(Physical::FixedLenByteArray(0));
+        columns[2].type_length = Some(0);
         assert_eq!(
             Footer::new(columns, row_groups, chunks),
             Err(FooterError::Schema)
@@ -705,8 +747,12 @@ mod tests {
     #[test]
     fn a_flat_file_is_read() {
         let footer = read_flat(|_, _| {}).unwrap();
-        let names: Vec<_> = footer.columns.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<_> = footer.leaves().iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "name", "uuid"]);
+        assert_eq!(
+            footer.leaves()[2],
+            Leaf::flat("uuid", Physical::FixedLenByteArray(16), true)
+        );
         assert_eq!(
             layouts(&footer),
             [
@@ -727,7 +773,7 @@ mod tests {
             len: 50,
             uncompressed: 100,
             dictionary: None,
-            codec: Ok(Codec::Snappy),
+            codec: Codec::Snappy.code(),
             encodings: Some(1 | 1 << 3),
         };
         assert_eq!(footer.chunk(1, 1), chunk);
@@ -800,7 +846,7 @@ mod tests {
             groups[1].1[2].codec = Some(6);
         })
         .unwrap();
-        assert_eq!(footer.columns[0].layout, Err(Unsupported::Physical(3)));
+        assert_eq!(footer.layout(0), Err(Unsupported::Physical(3)));
         assert_eq!(footer.column_type(0, 0), Err(Unsupported::Physical(3)));
         assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(6)));
         assert!(footer.column_type(0, 2).is_ok());

@@ -90,19 +90,18 @@ impl ParquetMetadataCatalog {
     }
 
     pub fn from_footers(table: &str, objects: &[(&str, &crate::formats::parquet::Plan)]) -> Self {
-        let all = crate::formats::parquet::Plan {
-            rows: objects.iter().map(|(_, footer)| footer.rows).sum(),
-            leaves: objects
-                .first()
-                .map(|(_, footer)| footer.leaves.clone())
-                .unwrap_or_default(),
-            chunks: objects
-                .iter()
-                .flat_map(|(_, footer)| footer.chunks.iter().cloned())
-                .collect(),
+        use crate::formats::parquet::{
+            leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, Chunk,
         };
-        let (leaf_min_i64, leaf_max_i64) = crate::formats::parquet::leaf_int_bounds(&all);
-        let (leaf_min_bytes, leaf_max_bytes) = crate::formats::parquet::leaf_byte_bounds(&all);
+        let leaves = objects
+            .first()
+            .map_or(&[][..], |(_, footer)| footer.leaves.as_slice());
+        let chunks: Vec<Chunk> = objects
+            .iter()
+            .flat_map(|(_, footer)| footer.chunks.iter().cloned())
+            .collect();
+        let (leaf_min_i64, leaf_max_i64) = leaf_int_bounds(leaves, &chunks);
+        let (leaf_min_bytes, leaf_max_bytes) = leaf_byte_bounds(leaves, &chunks);
         Self {
             tables: vec![TableMeta {
                 table: table.to_string(),
@@ -116,24 +115,24 @@ impl ParquetMetadataCatalog {
                             .map(|chunk| ChunkMeta {
                                 column: chunk.leaf,
                                 row_group: chunk.row_group,
-                                offset: chunk.start,
-                                length: chunk.compressed_size,
-                                rows: chunk.rows.max(0) as u64,
-                                dictionary_in_span: chunk.has_dictionary,
+                                offset: chunk.pages.start,
+                                length: chunk.pages.len,
+                                rows: footer.row_groups[chunk.row_group as usize],
+                                dictionary_in_span: chunk.pages.dictionary.is_some(),
                                 dictionary_page: None,
-                                codec: chunk.codec,
-                                uncompressed: chunk.uncompressed_size,
-                                encodings: chunk.encodings,
-                                dictionary_bytes: chunk.dictionary_bytes,
+                                codec: chunk.pages.codec,
+                                uncompressed: chunk.pages.uncompressed,
+                                encodings: chunk.pages.encodings,
+                                dictionary_bytes: chunk.pages.dictionary,
                                 int_range: int_range(chunk.min_i64, chunk.max_i64),
                             })
                             .collect(),
                     })
                     .collect(),
             }],
-            leaf_physical: all.leaves.iter().map(|leaf| leaf.physical).collect(),
-            leaf_distinct_upper: crate::formats::parquet::leaf_distinct_upper(&all),
-            leaf_dictionary_bytes: crate::formats::parquet::leaf_dictionary_bytes(&all),
+            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_distinct_upper: leaf_distinct_upper(leaves, &chunks),
+            leaf_dictionary_bytes: leaf_dictionary_bytes(leaves, &chunks),
             leaf_min_i64,
             leaf_max_i64,
             leaf_min_bytes,

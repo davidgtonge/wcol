@@ -418,8 +418,7 @@ fn bytes<T>(len: usize) -> usize {
 
 /// A planned column's physical type: [`check_columns`] found its layout supported.
 fn physical(footer: &Footer, column: usize) -> Physical {
-    let layout = footer.columns[column].layout;
-    layout.expect("checked").physical
+    footer.layout(column).expect("checked").physical
 }
 
 fn physical_tag(physical: Physical) -> i32 {
@@ -560,9 +559,7 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
 fn dictionary_bound(chunk: &footer::Chunk, size: usize) -> usize {
     match chunk.dictionary {
         Some(page) => {
-            let most = chunk
-                .codec
-                .ok()
+            let most = codec::Codec::from_code(chunk.codec)
                 .and_then(|codec| codec.most_decompressed(page));
             most.map_or(size, |most| {
                 size.min(usize::try_from(most).unwrap_or(usize::MAX))
@@ -593,7 +590,7 @@ fn entry_factor(physical: Physical) -> usize {
 /// index is out of range.
 pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<u64> {
     let chunk = footer.chunk(row_group, column);
-    let packed: &[Encoding] = match footer.columns[column].layout.map(|l| l.physical) {
+    let packed: &[Encoding] = match footer.layout(column).map(|l| l.physical) {
         Ok(Physical::ByteArray) => &[Encoding::DeltaLengthByteArray, Encoding::DeltaByteArray],
         Ok(Physical::FixedLenByteArray(_)) => &[Encoding::Plain, Encoding::DeltaByteArray],
         _ => &[],
@@ -668,7 +665,7 @@ fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
 fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
     for row_group in 0..footer.row_groups.len() {
         for &column in columns {
-            if let Ok(codec) = footer.chunk(row_group, column).codec {
+            if let Some(codec) = codec::Codec::from_code(footer.chunk(row_group, column).codec) {
                 if !codec.decodes() {
                     return Err(Error::Unsupported {
                         column,
@@ -686,7 +683,7 @@ fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
 /// every chunk.
 fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
     let ascending = columns.windows(2).all(|w| w[0] < w[1]);
-    if !ascending || columns.last().is_some_and(|&c| c >= footer.columns.len()) {
+    if !ascending || columns.last().is_some_and(|&c| c >= footer.leaves().len()) {
         return Err(Error::Config(Setting::Columns));
     }
     for &column in columns {
@@ -695,8 +692,8 @@ fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
             row_group,
             why,
         };
-        footer.columns[column]
-            .layout
+        footer
+            .layout(column)
             .map_err(|why| unsupported(None, why))?;
         for row_group in 0..footer.row_groups.len() {
             footer
@@ -1297,20 +1294,14 @@ mod tests {
             Physical::Boolean,
             Physical::FixedLenByteArray(2),
         ];
-        let column = |(i, physical)| footer::Column {
-            name: format!("c{i}"),
-            layout: Ok(footer::Layout {
-                physical,
-                optional: true,
-            }),
-        };
+        let column = |(i, physical)| footer::Leaf::flat(&format!("c{i}"), physical, true);
         let encodings = [None, Some(Encoding::DeltaByteArray.codes()), None, Some(4)];
         let chunk = |(uncompressed, encodings)| footer::Chunk {
             start: 4,
             len: 1,
             uncompressed,
             dictionary: None,
-            codec: Ok(codec::Codec::Uncompressed),
+            codec: codec::Codec::Uncompressed.code(),
             encodings,
         };
         let groups = [sizes, [u64::MAX; 4], [1; 4]];
@@ -1360,19 +1351,13 @@ mod tests {
 
     /// Two INT64 columns whose chunks lie at `spans`, row group by row group, of `rows` each.
     fn placed(rows: &[u64], spans: &[(u64, u64)]) -> Footer {
-        let column = |i| footer::Column {
-            name: format!("c{i}"),
-            layout: Ok(footer::Layout {
-                physical: Physical::Int64,
-                optional: false,
-            }),
-        };
+        let column = |i| footer::Leaf::flat(&format!("c{i}"), Physical::Int64, false);
         let chunk = |&(start, len): &(u64, u64)| footer::Chunk {
             start,
             len,
             uncompressed: len,
             dictionary: None,
-            codec: Ok(codec::Codec::Uncompressed),
+            codec: codec::Codec::Uncompressed.code(),
             encodings: Some(Encoding::Plain.codes()),
         };
         Footer::new(
@@ -1422,20 +1407,14 @@ mod tests {
     fn string_room_is_claimed_only_where_values_are_packed() {
         use Encoding as E;
         let claims = |physical, encodings: Option<&[E]>| {
-            let column = footer::Column {
-                name: "c".into(),
-                layout: Ok(footer::Layout {
-                    physical,
-                    optional: true,
-                }),
-            };
+            let column = footer::Leaf::flat("c", physical, true);
             let codes = encodings.map(|es| es.iter().fold(0, |set, e| set | e.codes()));
             let chunk = footer::Chunk {
                 start: 4,
                 len: 10,
                 uncompressed: 77,
                 dictionary: None,
-                codec: Ok(codec::Codec::Uncompressed),
+                codec: codec::Codec::Uncompressed.code(),
                 encodings: codes,
             };
             let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
@@ -1467,13 +1446,16 @@ mod tests {
             encodings: Some(Encoding::Plain.codes()),
         };
         let bound = |codec, dictionary| dictionary_bound(&chunk(codec, dictionary), 1000);
-        let (plain, snappy) = (Ok(codec::Codec::Uncompressed), Ok(codec::Codec::Snappy));
+        let (plain, snappy) = (
+            codec::Codec::Uncompressed.code(),
+            codec::Codec::Snappy.code(),
+        );
         assert_eq!(bound(plain, Some(30)), 30);
         // Snappy decompresses at most 64 bytes from 3: 30 bytes to 640.
         assert_eq!(bound(snappy, Some(30)), 640);
         assert_eq!(bound(snappy, Some(60)), 1000);
-        assert_eq!(bound(Ok(codec::Codec::Gzip), Some(30)), 1000);
-        assert_eq!(bound(Err(Unsupported::Codec(6)), Some(30)), 1000);
+        assert_eq!(bound(codec::Codec::Gzip.code(), Some(30)), 1000);
+        assert_eq!(bound(6, Some(30)), 1000);
         // No dictionary offset: none, unless the data pages may use one.
         assert_eq!(bound(snappy, None), 0);
         let ids = footer::Chunk {
@@ -1495,8 +1477,9 @@ mod tests {
         assert_eq!(footer_budgets(&footer, &[1, 0]), columns);
         assert_eq!(footer_budgets(&footer, &[1, 1]), columns);
         assert_eq!(footer_budgets(&footer, &[4]), columns);
-        let mut unsupported = footer.clone();
-        unsupported.columns[2].layout = Err(Unsupported::Nested);
+        let (mut leaves, row_groups, chunks) = footer.clone().into_parts();
+        leaves[2].max_rep = 1;
+        let unsupported = Footer::new(leaves, row_groups, chunks).unwrap();
         let nested = Err(Error::Unsupported {
             column: 2,
             row_group: None,

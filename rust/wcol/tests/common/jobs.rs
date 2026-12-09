@@ -35,7 +35,7 @@ pub fn footer_bytes(file: &[u8]) -> &[u8] {
 pub fn footer(file: &[u8]) -> JobFooter {
     JobFooter {
         file_size: file.len() as u64,
-        plan: plan_footer(footer_bytes(file)).unwrap(),
+        plan: plan_footer(footer_bytes(file), file.len() as u64).unwrap(),
         footer: footer_bytes(file).to_vec(),
     }
 }
@@ -150,9 +150,8 @@ pub fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
 pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     const SLOT: usize = 64 << 10;
     let ports = streams.len() as u32;
-    let mut pool =
-        StreamPoolSession::open_graph(program, ports, 1, SLOT as u32, SLOT as u32, 1)
-            .map_err(|err| err.to_string())?;
+    let mut pool = StreamPoolSession::open_graph(program, ports, 1, SLOT as u32, SLOT as u32, 1)
+        .map_err(|err| err.to_string())?;
     let mut fed = vec![0; streams.len()];
     let mut ended = vec![false; streams.len()];
     let mut out = Vec::new();

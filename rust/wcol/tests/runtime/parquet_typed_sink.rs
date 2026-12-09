@@ -172,7 +172,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
     let range = footer::metadata_range(bytes.len() as u64, tail).unwrap();
     let metadata = &bytes[range.start as usize..range.end as usize];
     let footer = footer::read(metadata, range.start).unwrap();
-    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let columns: Vec<usize> = (0..footer.leaves().len()).collect();
     let row_groups: Vec<usize> = (0..footer.row_groups.len()).collect();
     let budgets = footer_budgets(&footer, &columns).unwrap();
     let config = Config {
@@ -356,7 +356,7 @@ fn typed_sink_round_trips_every_physical_type() {
             .collect::<Vec<_>>(),
         vec![0, 1, 2, 1, 4, 5, 6, 7, 6, 2, 5]
     );
-    assert_eq!(plan.leaves[7].type_length, 2);
+    assert_eq!(plan.leaves[7].type_length, Some(2));
     assert_eq!(
         plan.leaves
             .iter()
@@ -367,10 +367,15 @@ fn typed_sink_round_trips_every_physical_type() {
     let groups: Vec<u32> = plan.chunks.iter().map(|chunk| chunk.row_group).collect();
     assert_eq!(groups.iter().filter(|group| **group == 0).count(), 11);
     assert_eq!(groups.iter().filter(|group| **group == 1).count(), 11);
-    assert!(plan.chunks.iter().all(|chunk| chunk.rows == 2));
+    assert_eq!(plan.row_groups, [2, 2]);
     for chunk in &plan.chunks {
         let dictionary = matches!(chunk.leaf, 8..=10);
-        assert_eq!(chunk.has_dictionary, dictionary, "leaf {}", chunk.leaf);
+        assert_eq!(
+            chunk.pages.dictionary.is_some(),
+            dictionary,
+            "leaf {}",
+            chunk.leaf
+        );
     }
 
     let got = read_back(&path);
@@ -498,10 +503,11 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     let (_, plan) = open_plan(&path).unwrap();
     assert_eq!(plan.rows, 2);
     assert_eq!(plan.chunks.len(), 2);
+    assert_eq!(plan.row_groups, [1, 1]);
     assert!(plan
         .chunks
         .iter()
-        .all(|chunk| chunk.has_dictionary && chunk.rows == 1));
+        .all(|chunk| chunk.pages.dictionary.is_some()));
     let got = read_back(&path);
     assert_eq!(
         got,
@@ -540,8 +546,8 @@ fn long_strings_cut_row_groups_by_bytes() {
     fs::write(&path, &file).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
     let _ = fs::remove_file(path);
-    assert_eq!(plan.rows, ROWS as i64);
+    assert_eq!(plan.rows, ROWS as u64);
     // 20,000 KiB of values in groups of at most 2 MiB.
     assert!(plan.chunks.len() >= 10, "{} row groups", plan.chunks.len());
-    assert!(plan.chunks.iter().all(|chunk| chunk.rows < ROWS as i64));
+    assert!(plan.row_groups.iter().all(|&rows| rows < ROWS as u64));
 }

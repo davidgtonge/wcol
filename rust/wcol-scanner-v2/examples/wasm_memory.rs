@@ -84,7 +84,7 @@ fn main() {
     );
     for path in &paths {
         let (bytes, footer) = support::read(Path::new(path));
-        let all: Vec<usize> = (0..footer.columns.len()).collect();
+        let all: Vec<usize> = (0..footer.leaves().len()).collect();
         let start = memory();
         let expected = check(&bytes, &footer, &all);
         let grown = start.zip(memory()).map(|(start, end)| end - start);

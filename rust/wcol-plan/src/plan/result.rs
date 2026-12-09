@@ -215,7 +215,7 @@ pub fn export_steps(
             if float(source.physical) {
                 (DOUBLE, 0, true)
             } else {
-                (source.physical, source.type_length, true)
+                (source.physical, source.type_length.unwrap_or(-1), true)
             }
         } else {
             let agg = aggregates

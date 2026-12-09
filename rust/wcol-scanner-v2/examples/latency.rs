@@ -112,10 +112,10 @@ fn main() {
         .unwrap_or_else(support::hits);
     let (bytes, footer) = support::read(&path);
     let rows = footer.rows() as f64;
-    let all: Vec<usize> = (0..footer.columns.len()).collect();
+    let all: Vec<usize> = (0..footer.leaves().len()).collect();
     let mut narrow: Vec<usize> = NARROW
         .iter()
-        .filter_map(|name| footer.columns.iter().position(|c| &c.name == name))
+        .filter_map(|name| footer.leaves().iter().position(|c| &c.name == name))
         .collect();
     narrow.sort();
     if narrow.is_empty() {
@@ -132,7 +132,7 @@ fn main() {
     );
     let names: Vec<&str> = narrow
         .iter()
-        .map(|&c| footer.columns[c].name.as_str())
+        .map(|&c| footer.leaves()[c].name.as_str())
         .collect();
     for (scan, columns) in [("every column", all), (&*names.join(", "), narrow)] {
         let budgets = support::budgets(&bytes, &footer, &columns, Sizing::Footer);

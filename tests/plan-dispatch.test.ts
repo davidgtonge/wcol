@@ -66,7 +66,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     const reader = fileReader(hits);
     try {
       const footer = await readParquetFooter(reader.read, reader.size);
-      const dispatch = planQueryDispatch(coordinator, { sql: QUERIES[4]!, objectId: "hits", footer, nodeCount: 2 });
+      const dispatch = planQueryDispatch(coordinator, { sql: QUERIES[4]!, objectId: "hits", fileSize: reader.size, footer, nodeCount: 2 });
       assert.equal(dispatch.kind, "graph");
       if (dispatch.kind !== "graph") return;
       for (const task of dispatch.tasks) assertNoSqlInProgram(task.program);
@@ -78,7 +78,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       for (const task of workers) await runNodeProgram(node, task.program, reader.read, task.work?.ownUnits);
       const sum = (pick: (task: (typeof workers)[number]) => number) => workers.reduce((total, task) => total + pick(task), 0);
       assert.deepEqual(reader.stats(), { calls: sum((task) => task.requestCount), bytes: sum((task) => task.fetchedBytes) });
-      const count = planQueryDispatch(coordinator, { sql: QUERIES[0]!, objectId: "hits", footer, nodeCount: 2 });
+      const count = planQueryDispatch(coordinator, { sql: QUERIES[0]!, objectId: "hits", fileSize: reader.size, footer, nodeCount: 2 });
       assert.equal(count.kind, "footer", "COUNT(*) comes from the footer");
     } finally {
       reader.close();
@@ -94,6 +94,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
         const planned = planQueryDispatch(wasm.coordinator, {
           sql,
           objectId: "hits",
+          fileSize: reader.size,
           footer,
           nodeCount: 2,
         });
@@ -106,6 +107,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
           const result = await runPlannedQuery(wasm, {
             sql,
             sourceKey: "hits",
+            fileSize: reader.size,
             footer,
             readAt: reader.read,
             nodeCount,

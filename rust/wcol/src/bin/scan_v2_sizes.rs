@@ -30,7 +30,9 @@ const MIB: f64 = (1 << 20) as f64;
 
 fn footer(path: &Path) -> Plan {
     if path.extension().is_some_and(|ext| ext == "bin") {
-        plan_footer(&std::fs::read(path).expect("read the footer")).expect("a Parquet footer")
+        // A cached footer does not give its file's size: its chunks are taken to lie in the file.
+        let metadata = std::fs::read(path).expect("read the footer");
+        plan_footer(&metadata, u64::MAX).expect("a Parquet footer")
     } else {
         open_plan(path).expect("open the Parquet file").1
     }

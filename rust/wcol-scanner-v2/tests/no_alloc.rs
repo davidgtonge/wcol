@@ -298,11 +298,11 @@ fn scanning_fixture_columns_allocates_only_when_built() {
         let order: Vec<usize> = (0..footer.row_groups.len()).collect();
         let largest = order
             .iter()
-            .flat_map(|&g| (0..footer.columns.len()).map(move |c| (g, c)))
+            .flat_map(|&g| (0..footer.leaves().len()).map(move |c| (g, c)))
             .map(|(g, c)| footer.chunk(g, c).uncompressed as usize)
             .max()
             .unwrap();
-        for leaf in 0..footer.columns.len() {
+        for leaf in 0..footer.leaves().len() {
             let config = Config {
                 columns: vec![leaf],
                 batch_rows: 1 + rng.below(4000) as usize,
@@ -330,7 +330,7 @@ fn scanning_synthetic_files_allocates_only_when_built() {
     let (mut rng, mut seen) = (Rng(22), Seen::default());
     for _ in 0..100 {
         let file = file::file(&mut rng);
-        let columns: Vec<usize> = (0..file.footer.columns.len()).collect();
+        let columns: Vec<usize> = (0..file.footer.leaves().len()).collect();
         let window = 1 + rng.below(6) as usize;
         let config = Config {
             string_bytes: file.string_bytes(&columns, rng.below(2000) as usize),

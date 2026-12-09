@@ -241,7 +241,7 @@ fn check_file(path: &Path, rng: &mut Rng, mut rewritten: Option<&mut Rewritten>)
     let mut goldens = oracle::Goldens::of(path);
     for leaf in 0..file.plan.leaves.len() {
         let ours = decode(&file, leaf, rng, rewritten.as_deref_mut());
-        assert_eq!(ours.present.len() as i64, file.plan.rows, "{}", ours.name);
+        assert_eq!(ours.present.len() as u64, file.plan.rows, "{}", ours.name);
         goldens.check(leaf, &ours);
     }
     goldens.finish();

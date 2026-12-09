@@ -44,13 +44,7 @@ fn main() {
     let mut last_group = u32::MAX;
     for chunk in &file.plan.chunks {
         if chunk.row_group != last_group && last_group != u32::MAX {
-            group_start += file
-                .plan
-                .chunks
-                .iter()
-                .find(|c| c.row_group == last_group)
-                .unwrap()
-                .rows as u64;
+            group_start += file.plan.row_groups[last_group as usize];
         }
         last_group = chunk.row_group;
         let bytes = file.chunk_bytes(chunk);
@@ -115,8 +109,8 @@ fn main() {
     // which for a batch crossing a page boundary is both pages.
     let (mut peak_raw, mut peak_comp) = (0usize, 0usize);
     let mut start = 0;
-    while start < file.plan.rows as u64 {
-        let end = (start + batch).min(file.plan.rows as u64);
+    while start < file.plan.rows {
+        let end = (start + batch).min(file.plan.rows);
         let held = |f: fn(&Page) -> usize| -> usize {
             pages
                 .iter()

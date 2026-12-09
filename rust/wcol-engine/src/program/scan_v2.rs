@@ -5,9 +5,8 @@
 
 use std::fmt;
 
-use wcol_scanner_v2::codec::Codec;
 use wcol_scanner_v2::encoding::{Encoding, Physical};
-use wcol_scanner_v2::footer::{self, Chunk, Column, Footer, FooterError, Unsupported};
+use wcol_scanner_v2::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_scanner_v2::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::ir::CatalogColumn;
@@ -127,22 +126,18 @@ pub fn groups_footer(
     catalog: &[CatalogColumn],
 ) -> Result<FragmentFooter, ScanV2Error> {
     let columns = chunk_columns(groups);
-    let footer_columns = columns
+    let leaves = columns
         .iter()
         .map(|&id| {
             let column = catalog
                 .get(id as usize)
                 .ok_or(ScanV2Error::UnknownColumn(id))?;
-            let layout = footer::layout(
-                column.physical,
-                Some(column.type_length),
-                column.max_def.into(),
-                column.max_rep.into(),
-            )
-            .map_err(ScanV2Error::Footer)?;
-            Ok(Column {
+            Ok(Leaf {
                 name: column.name.clone(),
-                layout,
+                physical: column.physical,
+                type_length: Some(column.type_length),
+                max_def: column.max_def,
+                max_rep: column.max_rep,
             })
         })
         .collect::<Result<Vec<_>, ScanV2Error>>()?;
@@ -162,13 +157,13 @@ pub fn groups_footer(
                 len: u64::from(chunk.length),
                 uncompressed: chunk.uncompressed,
                 dictionary: chunk.dictionary_bytes,
-                codec: Codec::from_code(chunk.codec).ok_or(Unsupported::Codec(chunk.codec)),
+                codec: chunk.codec,
                 encodings: chunk.encodings,
             });
         }
     }
     let rows = groups.iter().map(|group| group.rows).collect();
-    let footer = Footer::new(footer_columns, rows, chunks).map_err(ScanV2Error::Footer)?;
+    let footer = Footer::new(leaves, rows, chunks).map_err(ScanV2Error::Footer)?;
     Ok(FragmentFooter {
         footer,
         columns,
@@ -310,13 +305,13 @@ pub fn scan_bytes(
 /// twice the larger of `4n` and `wn`. The room is shared, so the type that grows most bounds
 /// it. Each column's copy also holds its leading offset and two `Arc` blocks.
 pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize {
-    let dictionary_columns = (0..footer.columns.len()).filter(|&c| {
+    let dictionary_columns = (0..footer.leaves().len()).filter(|&c| {
         (0..footer.row_groups.len()).any(|g| {
             let chunk = footer.chunk(g, c);
             chunk.dictionary.is_some() || chunk.may_use(Encoding::Dictionary)
         })
     });
-    let growth = |c: usize| match footer.columns[c].layout.map(|l| l.physical) {
+    let growth = |c: usize| match footer.layout(c).map(|l| l.physical) {
         Ok(Physical::Int64 | Physical::Double | Physical::ByteArray) => 1,
         _ => 2,
     };

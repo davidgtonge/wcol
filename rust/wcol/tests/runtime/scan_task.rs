@@ -11,10 +11,10 @@ use std::path::Path;
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
 use wcol::formats::parquet::open_plan;
-use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol::plan::result::{rows_json, ResultColumn};
 use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
 use wcol::program::row_id::{row_id, RowPosition};
+use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol::program::PlanCursor;
 use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput, ScanProgram};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
@@ -298,7 +298,7 @@ fn row_ids_are_positions_in_the_file() {
     for chunk in &footer.chunks {
         if starts.last().map(|&(group, _)| group) != Some(chunk.row_group) {
             starts.push((chunk.row_group, next));
-            next += chunk.rows as u64;
+            next += footer.row_groups[chunk.row_group as usize];
         }
     }
     let numbered = "SELECT d, p, file_row_number FROM t_numbered WHERE p > 1000";

@@ -222,7 +222,7 @@ pub fn plan_job(
             check_from(&sql, &source.table)?;
             let rows = footers
                 .iter()
-                .map(|footer| u64::try_from(footer.plan.rows.max(0)).unwrap_or(0))
+                .map(|footer| footer.plan.rows)
                 .sum();
             let bytes_per_row = 16u64.saturating_mul(footer.plan.leaves.len().max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
@@ -568,12 +568,9 @@ fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        if cur.len() < 8 {
-            return Err("job plan request is truncated".into());
-        }
         let file_size = take_u64(&mut cur)?;
         let footer = take_bytes(&mut cur)?;
-        let plan = crate::formats::parquet::plan_footer(footer)
+        let plan = crate::formats::parquet::plan_footer(footer, file_size)
             .map_err(|err| format!("parquet footer: {err:?}"))?;
         footers.push(JobFooter {
             file_size,
@@ -704,47 +701,44 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
-/// Page copy reads only the footers; the host still sends each file's size.
+/// Page copy reads only the footers, and each file's size places its footer.
 pub fn concat_program_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count);
     for _ in 0..count {
-        take_u64(&mut cur)?;
+        let file_size = take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
-        let plan = crate::formats::parquet::plan_footer(footer_bytes)
+        let plan = crate::formats::parquet::plan_footer(footer_bytes, file_size)
             .map_err(|err| format!("footer: {err}"))?;
         footers.push(plan);
     }
     crate::plan::parquet_concat::concat_program_from_footers(&footers)
 }
 
-fn take_u64(cur: &mut &[u8]) -> Result<u64, String> {
-    if cur.len() < 8 {
-        return Err("truncated u64".into());
-    }
-    let (head, tail) = cur.split_at(8);
-    *cur = tail;
-    Ok(u64::from_le_bytes(head.try_into().unwrap()))
-}
-
-fn take_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    if cur.len() < 4 {
-        return Err("job plan request is truncated".into());
-    }
-    let value = u32::from_le_bytes(cur[..4].try_into().unwrap());
-    *cur = &cur[4..];
-    Ok(value)
-}
-
-fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    let len = take_u32(cur)? as usize;
+/// Host requests' fields: little-endian integers, and bytes after their `u32` length.
+fn take<'a>(cur: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
     if cur.len() < len {
-        return Err("job plan request is truncated".into());
+        return Err("plan request is truncated".into());
     }
     let (head, tail) = cur.split_at(len);
     *cur = tail;
     Ok(head)
+}
+
+pub(crate) fn take_u64(cur: &mut &[u8]) -> Result<u64, String> {
+    let bytes = take(cur, 8)?;
+    Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+}
+
+pub(crate) fn take_u32(cur: &mut &[u8]) -> Result<u32, String> {
+    let bytes = take(cur, 4)?;
+    Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+}
+
+pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let len = take_u32(cur)? as usize;
+    take(cur, len)
 }
 
 #[cfg(test)]

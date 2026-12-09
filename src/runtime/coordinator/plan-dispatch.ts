@@ -28,6 +28,7 @@ const encoder = new TextEncoder();
 function encodePlanRequest(options: {
   sql: string;
   objectId: string;
+  fileSize: number;
   footer: Uint8Array;
   nodeCount: number;
   batchRows: number;
@@ -36,7 +37,7 @@ function encodePlanRequest(options: {
   const sql = encoder.encode(options.sql);
   const objectId = encoder.encode(options.objectId);
   const out = new Uint8Array(
-    12 + 12 + objectId.byteLength + options.footer.byteLength + sql.byteLength,
+    12 + 8 + 12 + objectId.byteLength + options.footer.byteLength + sql.byteLength,
   );
   const view = new DataView(out.buffer);
   let at = 0;
@@ -53,6 +54,8 @@ function encodePlanRequest(options: {
   u32(options.nodeCount);
   u32(options.maxRowGroups ?? 0);
   bytes(objectId);
+  view.setBigUint64(at, BigInt(options.fileSize), true);
+  at += 8;
   bytes(options.footer);
   bytes(sql);
   return out;
@@ -64,6 +67,8 @@ export function planQueryDispatch(
   options: {
     sql: string;
     objectId: string;
+    /** The object's size, which places its footer. */
+    fileSize: number;
     footer: Uint8Array;
     nodeCount: number;
     batchRows?: number;

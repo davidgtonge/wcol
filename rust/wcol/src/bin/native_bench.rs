@@ -123,7 +123,7 @@ fn footer(file: &[u8]) -> Result<JobFooter, String> {
         .ok_or("footer longer than the file")?;
     Ok(JobFooter {
         file_size: n as u64,
-        plan: plan_footer(bytes).map_err(|err| format!("{err:?}"))?,
+        plan: plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))?,
         footer: bytes.to_vec(),
     })
 }

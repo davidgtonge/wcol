@@ -9,6 +9,7 @@ use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::host::V2Refusal;
+use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
 use crate::plan::node_fragment::{node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
@@ -65,7 +66,7 @@ pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
                 ColumnKind::Number
             },
             physical: leaf.physical,
-            type_length: leaf.type_length,
+            type_length: leaf.type_length.unwrap_or(-1),
             max_def: leaf.max_def,
             max_rep: leaf.max_rep,
         })
@@ -262,7 +263,7 @@ pub(crate) fn dispatch_prepared(
             footer
                 .chunks
                 .iter()
-                .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.uncompressed_size))
+                .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.pages.uncompressed))
         })
         .collect();
     crate::plan::node_fragment::add_claim_units(&mut fragments, &|object, row_group, leaf| {
@@ -453,7 +454,7 @@ pub fn nodes_parquet_finalize_steps(
 }
 
 /// Wire form for hosts: the execution plan, then `u32`-length result columns. Input: `u32 batch_rows, u32 max_nodes, u32 max_row_groups (0 = all),
-/// str object_id, bytes footer, str sql` (strings and bytes are `u32` length + data).
+/// str object_id, u64 file_size, bytes footer, str sql` (strings and bytes are `u32` length + data).
 pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut cur = input;
     let batch_rows = take_u32(&mut cur)?;
@@ -461,12 +462,14 @@ pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let max_row_groups = take_u32(&mut cur)?;
     let object_id =
         std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "object id is not UTF-8")?;
+    let file_size = take_u64(&mut cur)?;
     let footer_bytes = take_bytes(&mut cur)?;
     let sql = std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "sql is not UTF-8")?;
     if !cur.is_empty() {
         return Err("trailing bytes after plan request".to_string());
     }
-    let mut footer = plan_footer(footer_bytes).map_err(|err| format!("parquet footer: {err:?}"))?;
+    let mut footer =
+        plan_footer(footer_bytes, file_size).map_err(|err| format!("parquet footer: {err:?}"))?;
     if max_row_groups > 0 {
         // Plan over the first row groups only (tests and benchmarks on a prefix of a large file).
         footer
@@ -488,23 +491,4 @@ pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
     out.extend_from_slice(&columns);
     Ok(out)
-}
-
-fn take_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    if cur.len() < 4 {
-        return Err("plan request is truncated".to_string());
-    }
-    let value = u32::from_le_bytes(cur[..4].try_into().unwrap());
-    *cur = &cur[4..];
-    Ok(value)
-}
-
-fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    let len = take_u32(cur)? as usize;
-    if cur.len() < len {
-        return Err("plan request is truncated".to_string());
-    }
-    let (head, tail) = cur.split_at(len);
-    *cur = tail;
-    Ok(head)
 }

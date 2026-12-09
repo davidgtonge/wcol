@@ -303,7 +303,9 @@ scanner v2, were built after it and signed off the same day.
 - **Scanner changes.** The footer describes gzip chunks in every build; a scan without the
   `gzip` feature refuses them when it starts (`Error::Unsupported`, `Codec(2)`). `Budgets`
   gives `string_bytes`. `footer::layout`, `footer::chunk_start` and `footer::chunk_encodings`
-  are public, so the engine's footer reader applies the same rules.
+  are public, so the engine's footer reader applies the same rules. (Later the planner read
+  footers with scanner v2's `footer::read_each`, the engine's reader went, and these became
+  private again.)
 - **Chunk start, a fix to the engine's scanner.** Some writers give a chunk without a
   dictionary page a dictionary offset of 0, and the engine read such a chunk from the file's
   first byte. It now starts a chunk by scanner v2's rule: a dictionary offset counts only

@@ -17,7 +17,7 @@ fn gzip_chunks_are_sized_in_every_build_and_scanned_exactly_with_the_feature() {
     let metadata = &bytes[range.start as usize..range.end as usize];
     let footer = footer::read(metadata, range.start).unwrap();
 
-    assert_eq!(footer.chunk(0, 0).codec, Ok(Codec::Gzip));
+    assert_eq!(footer.chunk(0, 0).codec, Codec::Gzip.code());
     let budgets = footer_budgets(&footer, &[0]).unwrap();
     let config = Config {
         columns: vec![0],

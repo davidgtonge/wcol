@@ -1,17 +1,11 @@
-//! v2's footer against the engine's footer plan, on every fixture and the hits subset: the same
-//! columns, row groups, rows and chunk ranges, and the same column types. Then the same
-//! metadata damaged, truncated or with bytes changed, which must be an error or a footer, never
-//! a panic.
+//! v2's footer of every fixture and the hits subset: its chunks list the encodings their pages
+//! use. Then the same metadata damaged, truncated or with bytes changed, which must be an error
+//! or a footer, never a panic.
 
-// Only the file loader and its column types are used here; the rest serves the oracle tests.
-#[allow(dead_code)]
-#[path = "oracle/engine.rs"]
-mod engine;
-
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use wcol_scanner_v2::encoding::Encoding;
-use wcol_scanner_v2::footer::{self, Footer};
+use wcol_scanner_v2::footer;
 use wcol_scanner_v2::page::{self, Kind};
 
 fn files() -> Vec<PathBuf> {
@@ -40,50 +34,6 @@ fn metadata(bytes: &[u8]) -> (&[u8], u64) {
     )
 }
 
-fn check(path: &Path) {
-    let file = engine::open(path).unwrap();
-    let (metadata, data_end) = metadata(&file.bytes);
-    let footer: Footer = footer::read(metadata, data_end).unwrap();
-    let plan = &file.plan;
-    let name = path.display();
-    let names: Vec<_> = footer.columns.iter().map(|c| c.name.as_str()).collect();
-    let leaves: Vec<_> = plan.leaves.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, leaves, "{name}");
-    assert_eq!(footer.rows(), u64::try_from(plan.rows).unwrap(), "{name}");
-    assert_eq!(
-        plan.chunks.len(),
-        footer.row_groups.len() * leaves.len(),
-        "{name}"
-    );
-    for chunk in &plan.chunks {
-        let (group, column) = (chunk.row_group as usize, chunk.leaf as usize);
-        let ours = footer.chunk(group, column);
-        let theirs = (chunk.start, chunk.compressed_size, chunk.uncompressed_size);
-        assert_eq!(
-            (ours.start, ours.len, ours.uncompressed),
-            theirs,
-            "{name} {group} {column}"
-        );
-        assert_eq!(
-            footer.row_groups[group], chunk.rows as u64,
-            "{name} {group}"
-        );
-        let column_type = footer.column_type(group, column);
-        assert_eq!(
-            column_type,
-            Ok(file.column_type(chunk)),
-            "{name} {group} {column}"
-        );
-    }
-}
-
-#[test]
-fn every_footer_matches_the_engine() {
-    for path in files() {
-        check(&path);
-    }
-}
-
 /// Every data page of every test file uses an encoding its chunk's footer lists, so a planner
 /// can size budgets by the encodings the footer gives.
 #[test]
@@ -94,7 +44,7 @@ fn every_page_uses_an_encoding_its_footer_lists() {
         let (metadata, data_end) = metadata(&bytes);
         let footer = footer::read(metadata, data_end).unwrap();
         for g in 0..footer.row_groups.len() {
-            for c in 0..footer.columns.len() {
+            for c in 0..footer.leaves().len() {
                 let (chunk, name) = (footer.chunk(g, c), path.display());
                 assert!(chunk.encodings.is_some(), "{name} {g} {c}");
                 delta += usize::from(chunk.may_use(Encoding::DeltaByteArray));
@@ -125,7 +75,7 @@ fn survives(metadata: &[u8], data_end: u64) -> bool {
     let Ok(footer) = footer::read(metadata, data_end) else {
         return false;
     };
-    let columns = footer.columns.len();
+    let columns = footer.leaves().len();
     assert!(columns > 0);
     for group in 0..footer.row_groups.len() {
         for column in 0..columns {

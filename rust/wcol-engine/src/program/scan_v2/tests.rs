@@ -1,7 +1,9 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
 use crate::program::types::LogicalRead;
+use wcol_scanner_v2::codec::Codec;
 use wcol_scanner_v2::encoding::Physical;
+use wcol_scanner_v2::footer::Unsupported;
 
 const ZSTD: i32 = 6;
 
@@ -24,7 +26,7 @@ fn the_footer_holds_the_fragments_chunks_in_its_decode_order() {
         len,
         uncompressed,
         dictionary,
-        codec: Ok(Codec::Snappy),
+        codec: Codec::Snappy.code(),
         encodings: Some(1),
     };
     // A chunk spans its dictionary and data reads.

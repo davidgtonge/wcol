@@ -34,8 +34,13 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
     };
     for path in files {
         let file = engine::open(&path).unwrap();
-        for chunk in file.plan.chunks.iter().filter(|c| matches!(c.codec, 1 | 2)) {
-            let codec = Codec::from_code(chunk.codec).unwrap();
+        for chunk in file
+            .plan
+            .chunks
+            .iter()
+            .filter(|c| matches!(c.pages.codec, 1 | 2))
+        {
+            let codec = Codec::from_code(chunk.pages.codec).unwrap();
             let leaf = &file.plan.leaves[chunk.leaf as usize];
             let bytes = file.chunk_bytes(chunk);
             let mut at = 0;

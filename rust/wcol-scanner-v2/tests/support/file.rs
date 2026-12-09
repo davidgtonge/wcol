@@ -51,7 +51,7 @@ pub enum Listing {
 impl File {
     /// Room for every column's largest page at once, and no more, so pages move.
     pub fn page_bytes(&self) -> usize {
-        let columns = self.footer.columns.len();
+        let columns = self.footer.leaves().len();
         let largest = |c: usize| {
             let rooms = self.row_groups.iter().map(|g| &g.chunks[c]);
             rooms.map(|k| k.largest.max(k.dictionary_size)).max()

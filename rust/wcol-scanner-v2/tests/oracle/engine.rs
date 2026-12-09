@@ -34,8 +34,8 @@ impl File {
     }
 
     pub fn chunk_bytes(&self, chunk: &Chunk) -> &[u8] {
-        let start = chunk.start as usize;
-        &self.bytes[start..start + chunk.compressed_size as usize]
+        let start = chunk.pages.start as usize;
+        &self.bytes[start..start + chunk.pages.len as usize]
     }
 
     /// What scanner v2 needs to know of `chunk`'s column, from the engine's footer plan.
@@ -48,13 +48,13 @@ impl File {
             4 => Physical::Float,
             5 => Physical::Double,
             6 => Physical::ByteArray,
-            7 => Physical::FixedLenByteArray(leaf.type_length as usize),
+            7 => Physical::FixedLenByteArray(leaf.type_length.expect("a width") as usize),
             code => panic!("{}: physical type {code}", leaf.name),
         };
         ColumnType {
             physical,
             optional: leaf.max_def == 1,
-            codec: Codec::from_code(chunk.codec).expect("a codec v2 decodes"),
+            codec: Codec::from_code(chunk.pages.codec).expect("a codec v2 decodes"),
         }
     }
 }

@@ -273,7 +273,11 @@ fn parquet_encode_writes_chunk_min_max() {
     let file = drive_encode(&mut enc, vec![batch], 4096).unwrap();
     let tail: [u8; 8] = file[file.len() - 8..].try_into().unwrap();
     let range = footer_range(file.len() as u64, &tail).unwrap();
-    let plan = plan_footer(&file[range.start as usize..range.end as usize]).unwrap();
+    let plan = plan_footer(
+        &file[range.start as usize..range.end as usize],
+        file.len() as u64,
+    )
+    .unwrap();
     let got: Vec<(Option<i64>, Option<i64>)> = plan
         .chunks
         .iter()

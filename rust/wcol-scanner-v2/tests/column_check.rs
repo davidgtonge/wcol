@@ -67,7 +67,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
         len: chunk.bytes.len() as u64,
         uncompressed: chunk.uncompressed as u64,
         dictionary: None,
-        codec: Ok(column.codec),
+        codec: column.codec.code(),
         encodings: None,
     };
     (column, values, chunk, file, at)
@@ -331,7 +331,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         len: page.len() as u64,
         uncompressed: page.len() as u64,
         dictionary: None,
-        codec: Ok(Codec::Uncompressed),
+        codec: Codec::Uncompressed.code(),
         encodings: None,
     };
     let mut arena = Arena::new(800, 2).unwrap();
@@ -381,7 +381,7 @@ fn dictionary_chunk(
         len: chunk.bytes.len() as u64,
         uncompressed: chunk.uncompressed as u64,
         dictionary: None,
-        codec: Ok(column.codec),
+        codec: column.codec.code(),
         encodings: None,
     };
     (chunk, file, at, truth)

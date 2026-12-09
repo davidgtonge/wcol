@@ -77,8 +77,7 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 /// until it finishes.
 fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
-    let mut pool =
-        StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
+    let mut pool = StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
     let mut out = vec![Vec::new(); ports as usize];
     loop {
         let status = pool.step(100);
@@ -248,9 +247,13 @@ fn identity_export_keeps_every_row() {
     let file = fixture();
     let (output, parts) = export(&file, None, 4);
     assert_eq!(output, RootOutputKind::Parquet);
-    let rows: i64 = parts
+    let rows: u64 = parts
         .iter()
-        .map(|part| plan_footer(footer_bytes(part)).unwrap().rows)
+        .map(|part| {
+            plan_footer(footer_bytes(part), part.len() as u64)
+                .unwrap()
+                .rows
+        })
         .sum();
     assert_eq!(rows, 10_000);
     let check = "SELECT COUNT(*), COUNT(d), SUM(p), MIN(d), MAX(p) FROM t";
@@ -320,7 +323,7 @@ fn aggregate_export_is_written_by_the_finalizer() {
     let sql = "SELECT COUNT(*) AS n, d, SUM(p) AS s, AVG(p) AS a FROM t GROUP BY d ORDER BY n DESC, d LIMIT 7";
     let (output, parts) = export(&file, Some(sql), 4);
     assert_eq!((output, parts.len()), (RootOutputKind::Parquet, 1));
-    let names: Vec<String> = plan_footer(footer_bytes(&parts[0]))
+    let names: Vec<String> = plan_footer(footer_bytes(&parts[0]), parts[0].len() as u64)
         .unwrap()
         .leaves
         .into_iter()
@@ -425,8 +428,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].program[5], OP_SCAN_V2);
     let mut pool =
-        StreamPoolSession::open_graph(&tasks[0].program, 0, 1, 64 * 1024, 128 * 1024, 1)
-            .unwrap();
+        StreamPoolSession::open_graph(&tasks[0].program, 0, 1, 64 * 1024, 128 * 1024, 1).unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
     for _ in 0..10_000 {
@@ -514,7 +516,8 @@ const FULL_HITS_FOOTER: &str =
 fn full_hits_footer() -> wcol::formats::parquet::Plan {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits.footer.bin");
     let bytes = std::fs::read(&path).expect(FULL_HITS_FOOTER);
-    plan_footer(&bytes).unwrap()
+    // The file's size is not in a cached footer: its chunks are taken to lie in the file.
+    plan_footer(&bytes, u64::MAX).unwrap()
 }
 
 fn hits_exchange_keys(sql: &str) -> Vec<u32> {
@@ -615,9 +618,9 @@ fn scans_are_sized_at_dispatch_or_refused() {
                 assert_eq!(
                     fields,
                     (
-                        chunk.uncompressed_size,
-                        chunk.encodings,
-                        chunk.dictionary_bytes
+                        chunk.pages.uncompressed,
+                        chunk.pages.encodings,
+                        chunk.pages.dictionary
                     )
                 );
                 dictionaries += usize::from(read.dictionary_bytes.is_some());
@@ -1253,14 +1256,8 @@ fn range_scans_send_each_row_to_one_range() {
             let ranges_reached = ranges.iter().filter(|rows| !rows.is_empty()).count();
             assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);
             sent.extend(ranges.into_iter().flatten());
-            let short = StreamPoolSession::open_graph(
-                &task.program,
-                0,
-                ports - 1,
-                64 << 10,
-                64 << 10,
-                1,
-            );
+            let short =
+                StreamPoolSession::open_graph(&task.program, 0, ports - 1, 64 << 10, 64 << 10, 1);
             assert!(short.is_err(), "{sql}: a pool short of a port opened");
         }
         sent.sort();

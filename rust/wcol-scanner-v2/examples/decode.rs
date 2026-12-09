@@ -165,7 +165,7 @@ fn main() {
         .plan
         .chunks
         .iter()
-        .map(|c| c.uncompressed_size)
+        .map(|c| c.pages.uncompressed)
         .max()
         .unwrap();
     let mut buffers = Buffers::new(largest as usize);
@@ -187,7 +187,7 @@ fn main() {
             }
             best = best.min(start.elapsed());
         }
-        let dictionary = chunks.iter().any(|c| c.has_dictionary);
+        let dictionary = chunks.iter().any(|c| c.pages.dictionary.is_some());
         *totals.entry(kind(spec.physical, dictionary)).or_default() += best;
     }
     println!("{}: best of {RUNS}, {ROWS}-row reads", path.display());

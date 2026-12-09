@@ -153,7 +153,8 @@ fn worth_reading_late(
     let fits_ids = objects.len() as u64 <= u64::from(MAX_SOURCES)
         && objects.iter().all(|(_, footer)| {
             footer.chunks.iter().all(|chunk| {
-                chunk.row_group < MAX_ROW_GROUPS && (chunk.rows.max(0) as u64) < MAX_GROUP_ROWS
+                chunk.row_group < MAX_ROW_GROUPS
+                    && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
             })
         });
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
@@ -174,7 +175,7 @@ fn group_bytes<'a>(
         .iter()
         .filter(|chunk| columns.contains(&chunk.leaf) && keep(chunk.row_group))
     {
-        *groups.entry(chunk.row_group).or_default() += chunk.uncompressed_size;
+        *groups.entry(chunk.row_group).or_default() += chunk.pages.uncompressed;
     }
     groups.into_values()
 }

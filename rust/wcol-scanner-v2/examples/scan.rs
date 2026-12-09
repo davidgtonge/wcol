@@ -139,7 +139,7 @@ fn main() {
          reads of {} MiB, {WINDOW} in flight, excluded from memory",
         path.display(),
         footer.rows(),
-        footer.columns.len(),
+        footer.leaves().len(),
         footer.row_groups.len(),
         support::BATCH_ROWS,
         READ_BYTES >> 20,
@@ -160,7 +160,7 @@ fn main() {
         let v2_best = time_v2(&bytes, &footer, &config);
         let footer_bytes = decode_bytes(bytes_for(&footer, &config).unwrap());
         let tight_bytes = decode_bytes(bytes_for(&footer, &tight).unwrap());
-        let physical = format!("{:?}", footer.columns[leaf].layout.unwrap().physical);
+        let physical = format!("{:?}", footer.layout(leaf).unwrap().physical);
         println!(
             "{:<28} {:>10} {:>9.1} {:>9.1} {:>9.1} {:>6}",
             spec.name,
@@ -170,7 +170,7 @@ fn main() {
             mib(tight_bytes),
             v2_best.1.drops,
         );
-        let dictionary = chunks.iter().any(|c| c.has_dictionary);
+        let dictionary = chunks.iter().any(|c| c.pages.dictionary.is_some());
         for totals in [
             by_kind.entry(kind(spec.physical, dictionary)).or_default(),
             &mut all,
@@ -193,7 +193,7 @@ fn main() {
     println!("(MiB columns: the most any one column took)");
 
     // Every column at once: one scanner, one budget, the batch rule across all of them.
-    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let columns: Vec<usize> = (0..footer.leaves().len()).collect();
     println!();
     println!("every column in one scan:");
     for (name, sizing) in [("footer", Sizing::Footer), ("tight", Sizing::Tight)] {

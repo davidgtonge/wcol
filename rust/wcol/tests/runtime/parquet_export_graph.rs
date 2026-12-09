@@ -20,7 +20,7 @@ fn duckdb_footer() -> JobFooter {
     let footer = file[n - 8 - len..n - 8].to_vec();
     JobFooter {
         file_size: n as u64,
-        plan: plan_footer(&footer).unwrap(),
+        plan: plan_footer(&footer, n as u64).unwrap(),
         footer,
     }
 }

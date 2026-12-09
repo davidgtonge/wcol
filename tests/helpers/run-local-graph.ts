@@ -83,6 +83,7 @@ export async function runGatherGraph(
 export type PlannedQueryOptions = {
   sql: string;
   sourceKey: string;
+  fileSize: number;
   footer: Uint8Array;
   readAt: ReadAt;
   nodeCount: number;
@@ -104,6 +105,7 @@ export async function runPlannedQuery(
   const dispatch = planQueryDispatch(wasm.coordinator, {
     sql: options.sql,
     objectId: options.sourceKey,
+    fileSize: options.fileSize,
     footer: options.footer,
     nodeCount: options.nodeCount,
     batchRows: options.batchRows,

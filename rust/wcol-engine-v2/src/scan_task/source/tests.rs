@@ -110,19 +110,13 @@ fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
     use wcol_scanner_v2::encoding::{Encoding, Physical};
     use wcol_scanner_v2::footer::{self, Footer};
     let footer_of = |physical| {
-        let column = footer::Column {
-            name: "c".into(),
-            layout: Ok(footer::Layout {
-                physical,
-                optional: false,
-            }),
-        };
+        let column = footer::Leaf::flat("c", physical, false);
         let chunk = footer::Chunk {
             start: 4,
             len: 10,
             uncompressed: 10,
             dictionary: None,
-            codec: Ok(Codec::Uncompressed),
+            codec: Codec::Uncompressed.code(),
             encodings: Some(Encoding::Dictionary.codes()),
         };
         Footer::new(vec![column], vec![1], vec![chunk]).unwrap()

@@ -36,7 +36,7 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
             return Err(format!("input {index} schema differs from input 0"));
         }
         for chunk in &plan.chunks {
-            if chunk.has_dictionary {
+            if chunk.pages.dictionary.is_some() {
                 return Err(format!(
                     "input {index} row group {} has dictionary pages",
                     chunk.row_group
@@ -48,10 +48,10 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
                     chunk.row_group
                 ));
             }
-            if chunk.codec != 0 {
+            if chunk.pages.codec != 0 {
                 return Err(format!(
                     "input {index} row group {} uses unsupported codec {}",
-                    chunk.row_group, chunk.codec
+                    chunk.row_group, chunk.pages.codec
                 ));
             }
         }
@@ -78,15 +78,16 @@ fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> Result<CopiedRowGr
         .map(|leaf| {
             let chunk = chunk(leaf)?;
             Ok(CopiedChunk {
-                start: chunk.start,
-                compressed: chunk.compressed_size,
-                uncompressed: chunk.uncompressed_size,
+                start: chunk.pages.start,
+                compressed: chunk.pages.len,
+                uncompressed: chunk.pages.uncompressed,
             })
         })
         .collect::<Result<_, String>>()?;
     Ok(CopiedRowGroup {
         input,
-        rows: chunk(0)?.rows,
+        rows: i64::try_from(plan.row_groups[row_group as usize])
+            .map_err(|_| format!("input {input} row group {row_group} has too many rows"))?,
         chunks,
     })
 }
@@ -98,7 +99,7 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
             name: leaf.name.clone(),
             kind: ColumnKind::Number,
             physical: leaf.physical,
-            type_length: leaf.type_length,
+            type_length: leaf.type_length.unwrap_or(-1),
             max_def: leaf.max_def,
             max_rep: leaf.max_rep,
         })
@@ -119,8 +120,8 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
         let (_, mut plan) = open_plan(&path).unwrap();
         for chunk in &mut plan.chunks {
-            chunk.codec = 0;
-            chunk.has_dictionary = false;
+            chunk.pages.codec = 0;
+            chunk.pages.dictionary = None;
             chunk.has_page_index = false;
         }
         plan

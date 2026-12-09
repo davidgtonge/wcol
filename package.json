@@ -22,7 +22,8 @@
     "clickbench:local": "tsx scripts/cf-clickbench-miniflare.ts",
     "bench:native": "tsx scripts/native-bench.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
-    "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs"
+    "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs",
+    "loc": "tsx scripts/loc.ts"
   },
   "devDependencies": {
     "@duckdb/node-api": "^1.5.3-r.3",

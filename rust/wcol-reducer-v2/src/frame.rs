@@ -96,6 +96,43 @@ pub enum DecodeError {
     Sketch,
 }
 
+/// Frames sent or taken: how many, their rows and bytes, and the smallest and largest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub frames: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub bytes_min: u64,
+    pub bytes_max: u64,
+}
+
+impl FrameStats {
+    /// Count one frame of `len` bytes and `rows` rows.
+    pub fn note(&mut self, len: usize, rows: usize) {
+        let one = Self {
+            frames: 1,
+            rows: rows as u64,
+            bytes: len as u64,
+            bytes_min: len as u64,
+            bytes_max: len as u64,
+        };
+        self.absorb(one);
+    }
+
+    /// Fold `other` into this total: a smallest of no frames is none.
+    pub fn absorb(&mut self, other: Self) {
+        self.bytes_min = match (self.frames, other.frames) {
+            (0, _) => other.bytes_min,
+            (_, 0) => self.bytes_min,
+            _ => self.bytes_min.min(other.bytes_min),
+        };
+        self.bytes_max = self.bytes_max.max(other.bytes_max);
+        self.frames += other.frames;
+        self.rows += other.rows;
+        self.bytes += other.bytes;
+    }
+}
+
 /// The payload bytes of a frame of `rows` rows of `schema`, with `key_bytes` of keys and
 /// `sketch_bytes` of sketches.
 pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize) -> usize {
@@ -190,6 +227,24 @@ impl Rows for Batch<'_> {
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
         (&self.rows[i * words..][..words], self.sketches)
     }
+}
+
+/// How many of `rows`, from the first, one frame of `schema` holds in `payload` bytes: the
+/// layout a frame is then written to, decided before any byte is.
+pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
+    let (sketched, rw) = (has_sketches(schema), schema.row_words());
+    let (mut keys, mut sketches) = (0, 0);
+    for n in 0..rows.count() {
+        keys += rows.key(n).len();
+        if sketched {
+            let (row, arena) = rows.row(n, rw);
+            sketches += row_sketch_bytes(schema, row, arena);
+        }
+        if !fits(schema, payload, n + 1, keys, sketches) {
+            return n;
+        }
+    }
+    rows.count()
 }
 
 /// Write `rows`, groups of `schema` that [`fits`] one frame, as a Partial frame at the start of

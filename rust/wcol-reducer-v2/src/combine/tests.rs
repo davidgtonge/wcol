@@ -945,7 +945,7 @@ fn forwarded_rows_resume_when_the_order_fills_and_merge_like_local() {
         let frames = decoded(&s, &sent);
         let frame_rows: usize = frames.iter().map(|(_, g, _)| g.len()).sum();
         assert_eq!(frame_rows, kept.len(), "each kept row once");
-        assert_eq!(c.stats().frame_rows, kept.len() as u64);
+        assert_eq!(c.stats().sent.rows, kept.len() as u64);
         assert_eq!(
             frames.iter().map(|(_, _, passed)| passed).sum::<u64>(),
             kept.len() as u64

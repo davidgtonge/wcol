@@ -28,9 +28,6 @@ use super::{FinaliseInput, FinaliseProgram};
 use crate::port_budget::Slots;
 use crate::reducer_v2::{self, schema, sized_config, ReducerV2, Unsupported};
 
-/// A WCS1 partial frame's kind byte.
-const PARTIAL: u8 = 4;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
     /// The program's schema, or a table of its size, that v2 rejects.
@@ -219,19 +216,12 @@ pub(crate) fn keep_partials(
     payloads: &mut Vec<Vec<u8>>,
     bytes: &[u8],
 ) -> Result<(), FinaliseError> {
-    let mut at = 0;
-    while at < bytes.len() {
-        let header = bytes
-            .get(at..at + HEADER_BYTES)
-            .ok_or_else(|| FinaliseError::Reducer("a partial frame header".into()))?;
-        let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-        let payload = bytes
-            .get(at + HEADER_BYTES..at + HEADER_BYTES + len)
-            .ok_or_else(|| FinaliseError::Reducer("a partial frame payload".into()))?;
-        if header[5] == PARTIAL {
-            payloads.push(payload.to_vec());
+    for frame in stream::split(bytes) {
+        let (frame, whole) =
+            frame.map_err(|e| FinaliseError::Reducer(format!("a reducer's frames: {e:?}")))?;
+        if frame.kind == stream::FrameKind::Partial {
+            payloads.push(whole[HEADER_BYTES..].to_vec());
         }
-        at += HEADER_BYTES + len;
     }
     Ok(())
 }

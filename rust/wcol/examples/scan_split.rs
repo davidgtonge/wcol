@@ -109,10 +109,10 @@ fn main() {
             .unwrap();
         let ms = |ns: u64| ns as f64 / 1e6;
         let (total, t, _c, s) = best;
-        let rows_per = if s.frames == 0 {
+        let rows_per = if s.sent.frames == 0 {
             0.0
         } else {
-            s.frame_rows as f64 / s.frames as f64
+            s.sent.rows as f64 / s.sent.frames as f64
         };
         println!(
             "{label:<5} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8} {:>8} {:>7.1} {:>7} {:>7}",
@@ -127,8 +127,8 @@ fn main() {
             ms(t.flush),
             ms(t.write),
             ms(t.resume),
-            s.frames,
-            s.bytes_emitted,
+            s.sent.frames,
+            s.sent.bytes,
             rows_per,
             s.inserted,
             s.updated,

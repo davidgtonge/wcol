@@ -4,9 +4,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use wcol_reducer_v2::frame::{self, decode_rows};
 use wcol_reducer_v2::schema::Schema;
-use wcol_reducer_v2::stream::{write_header, FrameKind, HEADER_BYTES};
+use wcol_reducer_v2::stream::{self, write_header, FrameKind, HEADER_BYTES};
 use wcol_reducer_v2::{input_spare, step, Action, Event, Limit, ReduceStats, Reducer};
 
 use crate::reducer_v2;
@@ -98,33 +97,16 @@ pub fn reduce(
 /// Groups in reducer output frames, keyed by the output schema (folded, for pairs).
 pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u64>)>, String> {
     let schema = schema.output();
-    let rw = schema.row_words();
     let mut groups = Vec::new();
-    let mut at = 0;
-    while at + HEADER_BYTES <= frames.len() {
-        let len = u32::from_le_bytes(frames[at + 8..at + 12].try_into().unwrap()) as usize;
-        let kind = frames[at + 5];
-        let payload = &frames[at + HEADER_BYTES..at + HEADER_BYTES + len];
-        at += HEADER_BYTES + len;
-        if kind != 4 {
+    for frame in stream::split(frames) {
+        let (frame, whole) = frame.map_err(|e| format!("{e:?}"))?;
+        if frame.kind != FrameKind::Partial {
             continue;
         }
-        let header = frame::open(payload, schema).map_err(|e| format!("{e:?}"))?;
-        let mut offsets = vec![0u32; header.rows + 1];
-        let mut words = vec![0u64; header.rows * rw];
-        decode_rows(
-            payload,
-            schema,
-            &header,
-            0..header.rows,
-            &mut offsets,
-            &mut words,
-        );
-        let keys = header.keys(payload);
-        for i in 0..header.rows {
-            let key = keys[offsets[i] as usize..offsets[i + 1] as usize].to_vec();
-            let row = words[i * rw..(i + 1) * rw].to_vec();
-            groups.push((key, row));
+        let decoded = reducer_v2::frames::decode(schema, &whole[HEADER_BYTES..])
+            .map_err(|e| format!("{e:?}"))?;
+        for i in 0..decoded.len() {
+            groups.push((decoded.key(i).to_vec(), decoded.row(i).to_vec()));
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

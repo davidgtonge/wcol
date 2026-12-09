@@ -15,7 +15,6 @@ use crate::testutil::{
 use wcol_engine::for_v2::program::plan_operator;
 use wcol_engine::for_v2::program::{decode_hash_reducer_program, AggKind, HashReducerProgram};
 use wcol_engine::for_v2::spill::RUN_PART_BYTES;
-use wcol_engine::for_v2::stream::FRAME_PARTIAL;
 
 #[derive(Clone, Copy)]
 struct Run {
@@ -74,7 +73,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
     let config = v2_config(query);
     let mut summary = Summary::new();
     for (kind, payload) in wcs_frames(bytes) {
-        if kind == FRAME_PARTIAL {
+        if kind == wcol_reducer_v2::stream::FrameKind::Partial {
             for g in groups_of(config.schema.output(), payload) {
                 let stats = config.schema.output().aggs().iter().zip(&g.stats);
                 let stats = stats

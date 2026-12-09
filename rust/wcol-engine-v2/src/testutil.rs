@@ -3,7 +3,7 @@
 
 use wcol_reducer_v2::agg::{self, Agg, State};
 use wcol_reducer_v2::schema::{read_key, Part, Schema};
-use wcol_reducer_v2::stream::HEADER_BYTES;
+use wcol_reducer_v2::stream::{FrameKind, HEADER_BYTES};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -129,18 +129,10 @@ pub(crate) fn scans(query: Query, batches: usize, distinct: usize) -> Vec<Vec<u8
 }
 
 /// Each WCS frame of `bytes`: its kind and payload.
-pub(crate) fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut at = 0;
-    core::iter::from_fn(move || {
-        (at < bytes.len()).then(|| {
-            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
-            let frame = (
-                bytes[at + 5],
-                &bytes[at + HEADER_BYTES..at + HEADER_BYTES + len],
-            );
-            at += HEADER_BYTES + len;
-            frame
-        })
+pub(crate) fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (FrameKind, &[u8])> {
+    wcol_reducer_v2::stream::split(bytes).map(|frame| {
+        let (frame, whole) = frame.unwrap();
+        (frame.kind, &whole[HEADER_BYTES..])
     })
 }
 

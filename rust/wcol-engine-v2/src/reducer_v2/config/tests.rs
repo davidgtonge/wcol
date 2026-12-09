@@ -6,7 +6,8 @@ use super::*;
 use crate::scan_task::combine::testing::scan_stream;
 use crate::testutil::{groups_of, wcs_frames};
 use wcol_engine::for_v2::program::{AggExpr, AggKind as Kind};
-use wcol_engine::for_v2::stream::{OwnedWcolBatch, FRAME_PARTIAL};
+use wcol_engine::for_v2::stream::OwnedWcolBatch;
+use wcol_reducer_v2::stream::FrameKind;
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -172,7 +173,7 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
         // groups and every row the scan passed.
         let (mut passed, mut groups) = (0, 0);
         let stream = scan_frames(program);
-        for (_, frame) in wcs_frames(&stream).filter(|(kind, _)| *kind == FRAME_PARTIAL) {
+        for (_, frame) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
             let header =
                 open(frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
             passed += header.passed_rows;

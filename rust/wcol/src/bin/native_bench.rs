@@ -321,13 +321,17 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
             task_open_bytes.push(*bytes);
         }
         for stats in &graph.run.task_pipeline {
-            task_combine_bytes.push(stats.combine.bytes_emitted);
-            task_reduce_bytes.push(stats.reduce.bytes);
+            task_combine_bytes.push(stats.combine.sent.bytes);
+            task_reduce_bytes.push(stats.reduce.taken.bytes);
         }
     }
     let ns = |n: u64| n as f64 / 1e6;
     let avg = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
-    let scanner = &pipeline.scanner;
+    let (scanner, sent, taken) = (
+        &pipeline.scanner,
+        pipeline.combine.sent,
+        pipeline.reduce.taken,
+    );
     let batch_avg = avg(scanner.batch_rows, scanner.batches);
     let mut out = json!({
         "ms": ms(wall),
@@ -340,12 +344,12 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "rows": pipeline.combine.rows,
                 "inserted": pipeline.combine.inserted,
                 "updated": pipeline.combine.updated,
-                "frames": pipeline.combine.frames,
-                "frame_rows": pipeline.combine.frame_rows,
-                "bytes": pipeline.combine.bytes_emitted,
-                "frame_bytes_min": pipeline.combine.frame_bytes_min,
-                "frame_bytes_max": pipeline.combine.frame_bytes_max,
-                "frame_bytes_avg": avg(pipeline.combine.bytes_emitted, pipeline.combine.frames),
+                "frames": sent.frames,
+                "frame_rows": sent.rows,
+                "bytes": sent.bytes,
+                "frame_bytes_min": sent.bytes_min,
+                "frame_bytes_max": sent.bytes_max,
+                "frame_bytes_avg": avg(sent.bytes, sent.frames),
                 "flushes": pipeline.combine.flushes,
             },
             "keying": {
@@ -368,12 +372,12 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "resume_ms": ns(pipeline.scan.resume),
             },
             "reduce": {
-                "frames": pipeline.reduce.frames,
-                "rows": pipeline.reduce.rows,
-                "bytes": pipeline.reduce.bytes,
-                "frame_bytes_min": pipeline.reduce.frame_bytes_min,
-                "frame_bytes_max": pipeline.reduce.frame_bytes_max,
-                "frame_bytes_avg": avg(pipeline.reduce.bytes, pipeline.reduce.frames),
+                "frames": taken.frames,
+                "rows": taken.rows,
+                "bytes": taken.bytes,
+                "frame_bytes_min": taken.bytes_min,
+                "frame_bytes_max": taken.bytes_max,
+                "frame_bytes_avg": avg(taken.bytes, taken.frames),
                 "new_groups": pipeline.reduce.new_groups,
                 "old_groups": pipeline.reduce.old_groups,
                 "apply_ms": ns(pipeline.reduce.apply_ns),
@@ -401,7 +405,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "materialized_bytes": scanner.materialized_bytes,
                 "key_bytes_constructed": pipeline.keying.key_bytes_constructed,
-                "frame_bytes_emitted": pipeline.combine.bytes_emitted,
+                "frame_bytes_emitted": sent.bytes,
                 "batches": scanner.batches,
                 "batch_rows": scanner.batch_rows,
                 "batch_rows_avg": batch_avg,

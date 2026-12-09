@@ -176,7 +176,7 @@ fn print_stats(label: &str, wall_ms: f64, s: ReduceStats, clock_ns: f64) {
         ms(s.output_ns),
         ms(s.finalize_ns),
         ms(s.other_ns),
-        s.frames,
+        s.taken.frames,
         s.new_groups,
         s.old_groups,
     );

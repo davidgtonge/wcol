@@ -249,11 +249,8 @@ pub enum Invalid {
 /// `step_ns` is the whole `step` body; [`accounted_ns`] is the buckets without it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReduceStats {
-    pub frames: u64,
-    pub rows: u64,
-    pub bytes: u64,
-    pub frame_bytes_min: u64,
-    pub frame_bytes_max: u64,
+    /// Partial frames taken from the streams: their payloads' bytes.
+    pub taken: frame::FrameStats,
     pub new_groups: u64,
     pub old_groups: u64,
     /// Host events: commit, end, completions.
@@ -280,19 +277,6 @@ pub struct ReduceStats {
 }
 
 impl ReduceStats {
-    fn note_frame(&mut self, len: usize, rows: usize) {
-        self.frames += 1;
-        self.rows += rows as u64;
-        self.bytes += len as u64;
-        let len = len as u64;
-        if self.frames == 1 {
-            self.frame_bytes_min = len;
-        } else {
-            self.frame_bytes_min = self.frame_bytes_min.min(len);
-        }
-        self.frame_bytes_max = self.frame_bytes_max.max(len);
-    }
-
     /// Exclusive buckets inside [`step`], not including `step_ns` itself.
     pub fn accounted_ns(&self) -> u64 {
         self.apply_ns
@@ -308,10 +292,7 @@ impl ReduceStats {
     }
 
     pub fn absorb(&mut self, other: Self) {
-        let frames = self.frames;
-        self.frames += other.frames;
-        self.rows += other.rows;
-        self.bytes += other.bytes;
+        self.taken.absorb(other.taken);
         self.new_groups += other.new_groups;
         self.old_groups += other.old_groups;
         self.apply_ns += other.apply_ns;
@@ -329,12 +310,6 @@ impl ReduceStats {
         self.other_ns += other.other_ns;
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
-        self.frame_bytes_min = match (frames, other.frames) {
-            (0, _) => other.frame_bytes_min,
-            (_, 0) => self.frame_bytes_min,
-            _ => self.frame_bytes_min.min(other.frame_bytes_min),
-        };
-        self.frame_bytes_max = self.frame_bytes_max.max(other.frame_bytes_max);
     }
 }
 
@@ -1296,7 +1271,7 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
             let payload = stream::payload(&r.streams[stream], frame);
             let header = frame::open(payload, &r.config.schema)
                 .map_err(|error| Error::Decode { stream, error })?;
-            r.stats.note_frame(payload.len(), header.rows);
+            r.stats.taken.note(payload.len(), header.rows);
             r.frame = Some(PendingFrame {
                 stream,
                 frame,

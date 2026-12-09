@@ -225,6 +225,33 @@ pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
     header[8..12].copy_from_slice(&(len as u32).to_le_bytes());
 }
 
+/// Each frame of `bytes`, which holds whole frames and nothing else: its header, and its bytes,
+/// header and payload. A bad header, or a last frame cut short, ends it with that error.
+pub fn split(bytes: &[u8]) -> impl Iterator<Item = Result<(Frame, &[u8]), StreamError>> {
+    let mut rest = bytes;
+    std::iter::from_fn(move || {
+        let bytes = rest;
+        if bytes.is_empty() {
+            return None;
+        }
+        let frame = bytes
+            .get(..HEADER_BYTES)
+            .ok_or(StreamError::Truncated)
+            .and_then(parse_header)
+            .and_then(|frame| {
+                let whole = bytes.get(..HEADER_BYTES + frame.len);
+                whole
+                    .map(|whole| (frame, whole))
+                    .ok_or(StreamError::Truncated)
+            });
+        rest = match frame {
+            Ok((_, whole)) => &bytes[whole.len()..],
+            Err(_) => &[],
+        };
+        Some(frame)
+    })
+}
+
 fn starved(closed: bool, empty: bool) -> StreamStatus {
     match (closed, empty) {
         (false, _) => StreamStatus::NeedBytes,

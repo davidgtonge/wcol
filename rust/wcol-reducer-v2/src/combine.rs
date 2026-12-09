@@ -20,7 +20,7 @@
 
 use crate::agg::{merge_row, update, update_sketches, Agg, AggError, Input};
 use crate::encode::encode_one;
-use crate::frame::{self, Label, Rows};
+use crate::frame::{self, FrameStats, Label, Rows};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, group, Group, GroupTable};
@@ -91,36 +91,23 @@ pub enum CombineError {
 /// and to compare the frames it sends against what the reducers ingest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CombineStats {
+    /// Rows applied through [`Combiner::update`], [`Combiner::forward`] or a fold.
     pub rows: u64,
     pub inserted: u64,
     pub updated: u64,
-    pub bytes_emitted: u64,
     pub flushes: u64,
     /// Encoded frames taken by the host.
-    pub frames: u64,
-    /// Rows packed into those frames.
-    pub frame_rows: u64,
-    pub frame_bytes_min: u64,
-    pub frame_bytes_max: u64,
+    pub sent: FrameStats,
 }
 
 impl CombineStats {
     /// Fold `other` into this total, as one job's scans or reducers do.
     pub fn absorb(&mut self, other: Self) {
-        let frames = self.frames;
         self.rows += other.rows;
         self.inserted += other.inserted;
         self.updated += other.updated;
-        self.bytes_emitted += other.bytes_emitted;
         self.flushes += other.flushes;
-        self.frames += other.frames;
-        self.frame_rows += other.frame_rows;
-        self.frame_bytes_min = match (frames, other.frames) {
-            (0, _) => other.frame_bytes_min,
-            (_, 0) => self.frame_bytes_min,
-            _ => self.frame_bytes_min.min(other.frame_bytes_min),
-        };
-        self.frame_bytes_max = self.frame_bytes_max.max(other.frame_bytes_max);
+        self.sent.absorb(other.sent);
     }
 }
 
@@ -161,20 +148,11 @@ pub struct Combiner {
     drain: Drain,
     /// One forwarded row's partial, encoded on its way into the frame.
     row: Box<[u64]>,
-    /// Rows applied through [`Combiner::update`], [`Combiner::forward`] or a fold.
-    consumed: u64,
-    /// [`consumed`] at the last flush, so Adaptive sees this filling's rows.
+    stats: CombineStats,
+    /// The rows applied at the last flush, so Adaptive sees this filling's rows.
     adapt_seen: u64,
     adapt_in: u64,
     adapt_out: u64,
-    inserted: u64,
-    updated: u64,
-    emitted: u64,
-    flushes: u64,
-    frames: u64,
-    frame_rows: u64,
-    frame_bytes_min: u64,
-    frame_bytes_max: u64,
 }
 
 /// What `order` holds, while its frames are taken.
@@ -342,24 +320,6 @@ fn payload(c: &CombinerConfig) -> Result<usize, ConfigError> {
     Ok(payload)
 }
 
-/// How many of `rows`, from the first, one frame of `payload` bytes holds: the layout a frame
-/// is then written to, decided before any byte is.
-fn frame_len(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
-    let (sketched, rw) = (frame::has_sketches(schema), schema.row_words());
-    let (mut keys, mut sketches) = (0, 0);
-    for n in 0..rows.count() {
-        keys += rows.key(n).len();
-        if sketched {
-            let (row, arena) = rows.row(n, rw);
-            sketches += frame::row_sketch_bytes(schema, row, arena);
-        }
-        if !frame::fits(schema, payload, n + 1, keys, sketches) {
-            return n;
-        }
-    }
-    rows.count()
-}
-
 impl Combiner {
     /// The bytes [`Combiner::new`] allocates for `config`, or why it would fail.
     pub fn bytes_for(config: &CombinerConfig) -> Result<usize, ConfigError> {
@@ -400,18 +360,10 @@ impl Combiner {
             starts: filled(config.partitions as usize + 1, 0)?,
             drain: Drain::None,
             row: filled(rw, 0)?,
-            consumed: 0,
+            stats: CombineStats::default(),
             adapt_seen: 0,
             adapt_in: 0,
             adapt_out: 0,
-            inserted: 0,
-            updated: 0,
-            emitted: 0,
-            flushes: 0,
-            frames: 0,
-            frame_rows: 0,
-            frame_bytes_min: 0,
-            frame_bytes_max: 0,
             config,
         })
     }
@@ -423,30 +375,7 @@ impl Combiner {
 
     /// Rows applied, groups inserted vs updated, bytes of frames sent, and table flushes.
     pub fn stats(&self) -> CombineStats {
-        CombineStats {
-            rows: self.consumed,
-            inserted: self.inserted,
-            updated: self.updated,
-            bytes_emitted: self.emitted,
-            flushes: self.flushes,
-            frames: self.frames,
-            frame_rows: self.frame_rows,
-            frame_bytes_min: self.frame_bytes_min,
-            frame_bytes_max: self.frame_bytes_max,
-        }
-    }
-
-    fn note_frame(&mut self, len: usize, rows: usize) {
-        self.frames += 1;
-        self.frame_rows += rows as u64;
-        self.emitted += len as u64;
-        let len = len as u64;
-        if self.frames == 1 {
-            self.frame_bytes_min = len;
-        } else {
-            self.frame_bytes_min = self.frame_bytes_min.min(len);
-        }
-        self.frame_bytes_max = self.frame_bytes_max.max(len);
+        self.stats
     }
 
     /// Count `rows` that passed the filter: the next flush's first frame carries them.
@@ -513,9 +442,9 @@ impl Combiner {
             &mut self.order,
             &mut self.starts,
         );
-        self.flushes += 1;
-        self.inserted += n as u64;
-        self.consumed += n as u64;
+        self.stats.flushes += 1;
+        self.stats.inserted += n as u64;
+        self.stats.rows += n as u64;
         self.drain = Drain::Frames {
             source: Source::Forwarded,
             next: 0,
@@ -550,12 +479,12 @@ impl Combiner {
             let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
             *id = match group(table, key) {
                 Ok(Group::Old(id)) => {
-                    self.updated += 1;
+                    self.stats.updated += 1;
                     id as u32
                 }
                 Ok(Group::New(id)) => {
                     table.states_mut().0[id * rw..][..rw].fill(0);
-                    self.inserted += 1;
+                    self.stats.inserted += 1;
                     id as u32
                 }
                 Err(_) => return Ok(i),
@@ -595,7 +524,7 @@ impl Combiner {
         };
         let n = n.map_err(CombineError::Agg)?;
         update(aggs, rows, rw, &groups[..n], inputs).map_err(CombineError::Agg)?;
-        self.consumed += groups[..n]
+        self.stats.rows += groups[..n]
             .iter()
             .filter(|&&g| g != crate::agg::NO_GROUP)
             .count() as u64;
@@ -663,9 +592,9 @@ impl Combiner {
         if n == 0 {
             return;
         }
-        let rows = self.consumed - self.adapt_seen;
-        self.adapt_seen = self.consumed;
-        self.flushes += 1;
+        let rows = self.stats.rows - self.adapt_seen;
+        self.adapt_seen = self.stats.rows;
+        self.stats.flushes += 1;
         for id in 0..n {
             self.partition[id] = partition_of(&self.config, table.key(id));
         }
@@ -686,7 +615,7 @@ impl Combiner {
 
     /// Rows applied through a fold: [`Self::merge_group`] does not count them.
     pub fn count_inputs(&mut self, n: u64) {
-        self.consumed += n;
+        self.stats.rows += n;
     }
 
     /// One-way: local combining that did not shrink over [`ADAPT_WINDOW`] rows becomes
@@ -769,14 +698,14 @@ impl Combiner {
                 return Err(CombineError::Internal("a forwarded drain without its rows"));
             }
         };
-        let n = frame_len(schema, self.config.frame_bytes - HEADER_BYTES, &mut run);
+        let n = frame::fitting(schema, self.config.frame_bytes - HEADER_BYTES, &mut run);
         if n == 0 {
             return Err(CombineError::Internal(
                 "a group does not fit an empty frame",
             ));
         }
         let len = frame::encode(out, schema, Label::NONE, passed, run.take(n));
-        self.note_frame(len, n);
+        self.stats.sent.note(len, n);
         let next = next + n;
         if next < end {
             self.drain = Drain::Frames {

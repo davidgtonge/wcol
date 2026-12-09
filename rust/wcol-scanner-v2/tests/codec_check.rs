@@ -1,32 +1,20 @@
-//! Every compressed page of the test files (Snappy and gzip) decompresses to exactly what the
-//! engine's `inflate_page_body` gives, whole, and given in pieces of random sizes.
+//! Every compressed page of the test files (Snappy and gzip) decompresses to the same bytes
+//! whole and given in pieces of random sizes; a gzip page to what flate2 gives. That a Snappy
+//! page's bytes are right is checked by the values decoded from them (`page_check`).
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
 #[path = "oracle/engine.rs"]
 mod engine;
 
+use std::io::Read;
 use std::path::PathBuf;
 
-use compact_parquet_thrift::pages::{ColumnSpec, Physical};
 use compact_parquet_thrift::parquet::page_header;
-use wcol_engine::formats::parquet::{inflate_page_body, PageScratch};
 use wcol_scanner_v2::codec::{Codec, Decompressor};
 
-fn physical(code: i32, width: i32) -> Physical {
-    match code {
-        0 => Physical::Boolean,
-        1 => Physical::Int32,
-        2 => Physical::Int64,
-        4 => Physical::Float,
-        5 => Physical::Double,
-        6 => Physical::ByteArray,
-        _ => Physical::FixedByteArray(width as u32),
-    }
-}
-
 #[test]
-fn every_compressed_page_matches_the_engine() {
+fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let files = [
         here.join("../../data/hits_subset_500k.parquet"),
@@ -49,12 +37,6 @@ fn every_compressed_page_matches_the_engine() {
         for chunk in file.plan.chunks.iter().filter(|c| matches!(c.codec, 1 | 2)) {
             let codec = Codec::from_code(chunk.codec).unwrap();
             let leaf = &file.plan.leaves[chunk.leaf as usize];
-            let mut spec = ColumnSpec::flat(physical(leaf.physical, leaf.type_length), chunk.codec);
-            // The hits subset has a 28 MB `Title` page: lift the engine's 16 MiB default.
-            spec.max_page_bytes = usize::MAX;
-            if leaf.max_def == 1 {
-                spec = spec.optional();
-            }
             let bytes = file.chunk_bytes(chunk);
             let mut at = 0;
             while at < bytes.len() {
@@ -66,17 +48,6 @@ fn every_compressed_page_matches_the_engine() {
                 if !matches!(header.page_type, Some(0 | 2)) {
                     continue;
                 }
-                let mut scratch = PageScratch {
-                    codec_cap: usize::MAX,
-                };
-                let spec = match header.page_type {
-                    Some(2) => spec,
-                    _ => spec.with_dictionary(u32::MAX),
-                };
-                let engine = inflate_page_body(header, spec, chunk.codec, body, &mut scratch)
-                    .unwrap_or_else(|e| {
-                        panic!("{} {}: {e:?} {header:?}", path.display(), leaf.name)
-                    });
                 let place = || {
                     format!(
                         "{} {} row group {}",
@@ -85,11 +56,17 @@ fn every_compressed_page_matches_the_engine() {
                         chunk.row_group
                     )
                 };
-                let mut v2 = vec![0; header.uncompressed_size.unwrap() as usize];
-                decompressor.decompress(codec, body, &mut v2).unwrap();
-                assert_eq!(v2, engine, "{}", place());
+                let mut whole = vec![0; header.uncompressed_size.unwrap() as usize];
+                decompressor.decompress(codec, body, &mut whole).unwrap();
+                if codec == Codec::Gzip {
+                    let mut flate2 = Vec::new();
+                    flate2::read::GzDecoder::new(body)
+                        .read_to_end(&mut flate2)
+                        .unwrap();
+                    assert_eq!(whole, flate2, "{}", place());
+                }
                 // Again in pieces, most short enough to cut headers and elements.
-                v2.fill(0);
+                let mut v2 = vec![0; whole.len()];
                 decompressor.start(codec);
                 let mut rest = body;
                 while !rest.is_empty() {
@@ -99,7 +76,7 @@ fn every_compressed_page_matches_the_engine() {
                     (rest, pieces) = (after, pieces + 1);
                 }
                 decompressor.finish(&v2).unwrap();
-                assert_eq!(v2, engine, "{} in pieces", place());
+                assert_eq!(v2, whole, "{} in pieces", place());
                 pages += 1;
                 gzip += usize::from(codec == Codec::Gzip);
             }

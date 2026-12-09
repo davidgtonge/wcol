@@ -16,8 +16,5 @@ pub mod spill;
 pub mod stream;
 
 pub use error::{WcolError, WcolResult};
-pub use exec::{
-    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
-};
 pub use ir::CatalogColumn;
 pub use stream::OwnedWcolBatch;

@@ -1,13 +1,10 @@
-//! Rows in the oracle's form, to compare with the engine's: the scanner's outputs, and the
-//! values a synthetic chunk was written from.
+//! Rows in the oracle's form: the scanner's outputs, and the values a synthetic chunk was
+//! written from.
 
-use crate::oracle::{self, Column as Rows, Values};
-use crate::support::file;
+use crate::oracle::{Column as Rows, Values};
 use crate::support::Value;
-use wcol_engine::formats::parquet::schema::{Chunk as EngineChunk, Leaf};
 use wcol_scanner_v2::column::Entries;
 use wcol_scanner_v2::encoding::Physical;
-use wcol_scanner_v2::page::ColumnType;
 use wcol_scanner_v2::Column;
 
 pub fn is_bytes(physical: Physical) -> bool {
@@ -148,44 +145,4 @@ pub fn expected(physical: Physical, rows: &[Option<Value>]) -> Rows {
         }
     }
     out
-}
-
-/// The engine's decoding of a synthetic chunk at `start` in `file`.
-pub fn engine_rows(
-    column: ColumnType,
-    chunk: &crate::support::Chunk,
-    start: usize,
-    rows: u64,
-) -> Rows {
-    let width = match column.physical {
-        Physical::FixedLenByteArray(n) => n as i32,
-        _ => -1,
-    };
-    let leaf = Leaf {
-        name: "synthetic".into(),
-        physical: file::code(column.physical),
-        type_length: width,
-        max_def: u8::from(column.optional),
-        max_rep: 0,
-    };
-    let spec = EngineChunk {
-        leaf: 0,
-        row_group: 0,
-        codec: column.codec as i32,
-        num_values: rows as i64,
-        start: start as u64,
-        compressed_size: chunk.bytes.len() as u64,
-        uncompressed_size: chunk.uncompressed as u64,
-        has_dictionary: chunk.dictionary,
-        dictionary_bytes: None,
-        encodings: None,
-        has_page_index: false,
-        rows: rows as i64,
-        min_i64: None,
-        max_i64: None,
-        min_bytes: None,
-        max_bytes: None,
-        distinct_count: None,
-    };
-    oracle::chunk(&leaf, &spec, &chunk.bytes).unwrap()
 }

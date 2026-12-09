@@ -1,9 +1,8 @@
-//! Stream runtime: WCS framing, colocated graph driver, Wasm FFI.
+//! Stream runtime: WCS framing, the operator driver, Wasm FFI.
 
 pub(crate) mod stream_io;
 pub(crate) mod wcol_stream;
 
-pub use crate::formats::parquet::ParquetDecode;
 pub use crate::ops::query::SelectionMask;
 pub use crate::ops::FilterOp;
 pub use crate::stream::OwnedWcolBatch;

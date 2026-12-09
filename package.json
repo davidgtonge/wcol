@@ -10,7 +10,6 @@
     "build:wasm": "npm run build:node-wasm && npm run build:coordinator-wasm",
     "build:node-wasm": "node scripts/build-split-wasm.mjs node",
     "build:node-wasm:gzip": "node scripts/build-split-wasm.mjs node gzip",
-    "build:node-wasm:zstd": "node scripts/build-split-wasm.mjs node zstd",
     "build:coordinator-wasm": "node scripts/build-split-wasm.mjs coordinator",
     "build:workers": "tsx scripts/build-workers.ts",
     "build:reducer": "bash cloudflare/reducer/build.sh",

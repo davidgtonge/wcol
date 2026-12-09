@@ -4,9 +4,9 @@
 //! bound is checked at every step.
 //!
 //! - Synthetic files of several row groups, given in any order, some columns planned and some
-//!   not: every planned column of every row group matches the values it was written from, and
-//!   the engine agrees on a third of the chunks.
-//! - Every column of every test file, each scanned alone: against the engine.
+//!   not: every planned column of every row group matches the values it was written from.
+//! - Every column of every test file, each scanned alone: against its goldens (DuckDB's answers
+//!   and recorded digests).
 //! - Every test file cut short, its footer intact and the bytes past the cut read as zeros,
 //!   ends in rows or an error, never a panic or a hang.
 //! - A failed read ends the scan in `Failed`; settings that cannot work, unsupported columns,
@@ -294,7 +294,6 @@ fn synthetic_files_decode_to_what_was_written() {
     let _watchdog = watchdog();
     let mut rng = Rng(31);
     let mut seen = Seen::default();
-    let mut engine_checked = 0;
     for f in 0..300 {
         let (file, config, order) = synthetic(&mut rng);
         let planned = config.columns.clone();
@@ -326,18 +325,10 @@ fn synthetic_files_decode_to_what_was_written() {
                 if let Some(diff) = first_difference(&results[g][k], &want) {
                     panic!("file {f}, row group {g}, column {c}: {diff}");
                 }
-                if f % 3 == 0 && group.rows > 0 {
-                    let (chunk, start) = (&group.chunks[c], group.starts[c] as usize);
-                    let engine = rows::engine_rows(group.types[c], chunk, start, group.rows);
-                    if let Some(diff) = first_difference(&engine, &want) {
-                        panic!("file {f}, row group {g}: the engine on column {c}: {diff}");
-                    }
-                    engine_checked += 1;
-                }
             }
         }
     }
-    println!("{seen:?}, {engine_checked} engine");
+    println!("{seen:?}");
     let Seen {
         batches,
         short,
@@ -358,21 +349,15 @@ fn synthetic_files_decode_to_what_was_written() {
         full > 1000 && stale > 1000 && late > 50 && drops > 0,
         "{seen:?}"
     );
-    assert!(engine_checked > 150);
 }
 
-/// Every column of `path`, each scanned alone over every row group, against the engine.
+/// Every column of `path`, each scanned alone over every row group, against its goldens.
 fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
     let (bytes, footer) = read_file(path);
-    let engine_file = oracle::engine::open(path).unwrap();
+    let mut goldens = oracle::Goldens::of(path);
     let order: Vec<usize> = (0..footer.row_groups.len()).collect();
     for leaf in 0..footer.columns.len() {
-        let engine = oracle::column(&engine_file, leaf).unwrap();
-        let longest = match &engine.values {
-            oracle::Values::Bytes { offsets, .. } => offsets.windows(2).map(|w| w[1] - w[0]).max(),
-            _ => None,
-        };
-        let longest = longest.unwrap_or(0) as usize;
+        let longest = goldens.longest(leaf);
         let largest = order
             .iter()
             .map(|&g| footer.chunk(g, leaf).uncompressed)
@@ -385,6 +370,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             ..config
         };
         let mut ours = rows::empty(footer.columns[leaf].layout.unwrap().physical);
+        ours.name.clone_from(&footer.columns[leaf].name);
         scan(
             &bytes,
             footer.clone(),
@@ -398,9 +384,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             },
         )
         .unwrap();
-        if let Some(diff) = first_difference(&ours, &engine) {
-            panic!("{} {}: {diff}", path.display(), engine.name);
-        }
+        goldens.check(leaf, &ours);
     }
 }
 
@@ -420,7 +404,7 @@ fn fixtures() -> Vec<PathBuf> {
 }
 
 #[test]
-fn every_fixture_column_matches_the_engine() {
+fn every_fixture_column_matches_its_goldens() {
     let _watchdog = watchdog();
     let (mut rng, mut seen) = (Rng(32), Seen::default());
     for path in fixtures() {
@@ -430,7 +414,7 @@ fn every_fixture_column_matches_the_engine() {
 }
 
 #[test]
-fn every_hits_column_matches_the_engine() {
+fn every_hits_column_matches_its_goldens() {
     let _watchdog = watchdog();
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = here.join("../../data/hits_subset_500k.parquet");

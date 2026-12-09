@@ -165,8 +165,7 @@ impl std::fmt::Display for FragmentError {
 }
 
 impl NodeFragment {
-    /// [`IngestGroup`]s for [`crate::formats::parquet::ParquetDecode`], one chunk per column per
-    /// row group. A dictionary page planned as its own read is folded into its column's chunk.
+    /// The scan's [`IngestGroup`]s, one chunk per column per row group. A dictionary page planned as its own read is folded into its column's chunk.
     pub fn ingest_groups(&self) -> Result<Vec<IngestGroup>, FragmentError> {
         let mut out = Vec::with_capacity(self.decode.len());
         for group in &self.decode {

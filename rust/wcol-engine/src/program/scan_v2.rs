@@ -206,10 +206,8 @@ pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
 /// by what its page on disk could decompress to, so neither waits for its bound. Where both do
 /// not fit, the pages get at most half the room, the dictionaries what that leaves, and the
 /// pages then what the dictionaries leave. A page or dictionary larger than its budget fails
-/// the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as the
-/// engine's scanner fails a page over its cap. An error if the scan needs `limit` before its
-/// pages and dictionaries, or scanner v2 cannot scan it; neither falls back to the engine's
-/// scanner.
+/// the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`). An error if
+/// the scan needs `limit` before its pages and dictionaries, or scanner v2 cannot scan it.
 pub fn size_scan(
     footer: &FragmentFooter,
     reads: Reads,

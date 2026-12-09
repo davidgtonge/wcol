@@ -1,5 +1,8 @@
 # Scanner v2 baseline: the current engine scanner
 
+The engine's scanner has since been deleted, with `examples/baseline.rs` and `examples/codecs.rs`
+that measured it; they are in the history before that change. These numbers stay as the record.
+
 The numbers scanner v2 is measured against. Recorded 2026-12-02 on an Apple M4 (10 cores,
 24 GiB), on AC power with Low Power Mode off and no other heavy process running; rustc 1.94.0,
 fat LTO, one codegen unit; repository at `901d876` plus the uncommitted reducer v2 work, which

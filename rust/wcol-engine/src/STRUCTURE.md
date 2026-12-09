@@ -17,7 +17,7 @@ ops/              filter, project, exchange, sort, top-k, k-means
     ▼
 stream/           OwnedWcolBatch, WCS1 framing
     ▲
-formats/parquet/  Parquet column chunks → WCOL batches, and Parquet sinks (no query logic)
+formats/parquet/  Parquet footer plans and sinks; scanner v2 decodes pages (no query logic)
 
 spill.rs          the reducer's spill run wire (runs of groups in R2)
 ```
@@ -37,7 +37,7 @@ In production the TypeScript host ([`src/runtime/host/stream-pool.ts`](../../../
 | Stream-pool ports and its Wasm exports (crate `wcol-engine-v2`) | [`stream_pool.rs`](../../wcol-engine-v2/src/stream_pool.rs), [`ffi.rs`](../../wcol-engine-v2/src/ffi.rs) |
 | What `wcol-engine-v2` may use of this crate | [`for_v2.rs`](for_v2.rs) |
 | Other Wasm exports | [`exec/runtime/ffi.rs`](exec/runtime/ffi.rs) |
-| Parquet footer, decode and scans | [`formats/parquet/schema.rs`](formats/parquet/schema.rs), [`formats/parquet/batch_decode.rs`](formats/parquet/batch_decode.rs), [`formats/parquet/numeric_scan.rs`](formats/parquet/numeric_scan.rs) |
+| Parquet footer plans, and scanner v2's scan sizing | [`formats/parquet/schema.rs`](formats/parquet/schema.rs), [`program/scan_v2.rs`](program/scan_v2.rs) |
 | Parquet output: encoder, `partitionBy`; the concat's page-copy program (run by `wcol-engine-v2`'s [`page_copy.rs`](../../wcol-engine-v2/src/page_copy.rs)) | [`formats/parquet/encode.rs`](formats/parquet/encode.rs), [`formats/parquet/partitioned.rs`](formats/parquet/partitioned.rs), [`program/page_copy.rs`](program/page_copy.rs) |
 | Operators | [`ops/`](ops/mod.rs): [`filter.rs`](ops/filter.rs), [`project.rs`](ops/project.rs), [`limit.rs`](ops/limit.rs), [`sort/`](ops/sort/mod.rs), [`topk.rs`](ops/topk.rs) |
 | Hash and range exchange | [`ops/exchange/`](ops/exchange/mod.rs) |

@@ -65,7 +65,6 @@ impl Encoding {
 }
 
 /// Whether values of `physical` type in `encoding` can be decoded: the one place that says so.
-/// The same set the current engine scanner decodes.
 pub fn supported(physical: Physical, encoding: Encoding) -> bool {
     use Encoding::*;
     use Physical::*;
@@ -262,24 +261,21 @@ mod tests {
     use crate::testing::{bit_packed, Rng};
 
     #[test]
-    fn the_encoding_table_matches_the_engine() {
-        use compact_parquet_thrift::pages::Physical as Engine;
-        use wcol_engine::formats::parquet::owned_cursor_supports_page;
-        let physicals = [
-            (Physical::Boolean, Engine::Boolean),
-            (Physical::Int32, Engine::Int32),
-            (Physical::Int64, Engine::Int64),
-            (Physical::Float, Engine::Float),
-            (Physical::Double, Engine::Double),
-            (Physical::ByteArray, Engine::ByteArray),
-            (Physical::FixedLenByteArray(4), Engine::FixedByteArray(4)),
+    fn each_physical_type_takes_its_encodings() {
+        // The codes the engine's scanner took, with the chunk's dictionary.
+        let table: [(Physical, &[i32]); 7] = [
+            (Physical::Boolean, &[0, 2, 3, 8]),
+            (Physical::Int32, &[0, 2, 5, 8]),
+            (Physical::Int64, &[0, 2, 5, 8]),
+            (Physical::Float, &[0, 2, 8]),
+            (Physical::Double, &[0, 2, 8]),
+            (Physical::ByteArray, &[0, 2, 6, 7, 8]),
+            (Physical::FixedLenByteArray(4), &[0, 2, 8]),
         ];
-        for (ours, engine) in physicals {
+        for (physical, codes) in table {
             for code in -1..=12 {
-                let v2 = Encoding::from_code(code).is_some_and(|e| supported(ours, e));
-                // With the chunk's dictionary, as every dictionary-encoded page has.
-                let want = owned_cursor_supports_page(engine, code, true);
-                assert_eq!(v2, want, "{ours:?} code {code}");
+                let v2 = Encoding::from_code(code).is_some_and(|e| supported(physical, e));
+                assert_eq!(v2, codes.contains(&code), "{physical:?} code {code}");
             }
         }
         use Encoding::*;

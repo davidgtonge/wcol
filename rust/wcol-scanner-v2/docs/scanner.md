@@ -197,7 +197,8 @@ not change it.
   - It completes reads out of order, late, twice, and stale.
   - It fails a read at random.
   - It hands out row groups in random units, sometimes late.
-  - Over the fixtures and the hits subset, every column matches the engine. Over synthetic files
+  - Over the fixtures and the hits subset, every column matches the engine (now its goldens in
+    `tests/oracle`). Over synthetic files
     of many pages, every column matches what was written. A failed read ends the scan in
     `Failed`.
   - It uses small `read_bytes`, so pages and headers straddle reads, and checks every bound at

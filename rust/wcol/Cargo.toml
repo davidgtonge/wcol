@@ -20,12 +20,13 @@ base64 = "0.22"
 
 [dev-dependencies]
 compact-parquet-thrift = "0.4.0"
+# Reads exported Parquet files back in tests, as jobs read them.
+wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 
 [features]
 default = []
 alloc-track-native = ["wcol-engine/alloc-track-native"]
-gzip = ["wcol-engine/gzip", "wcol-engine/scanner-v2-gzip"]
-zstd = ["wcol-engine/zstd"]
+gzip = ["wcol-engine/gzip"]
 native = []
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-engine/simd", "wcol-engine-v2/simd"]
@@ -40,29 +41,11 @@ path = "tests/runtime/formats_no_query.rs"
 name = "dependency_boundaries"
 path = "tests/runtime/dependency_boundaries.rs"
 [[test]]
-name = "bounded_memory"
-path = "tests/runtime/bounded_memory.rs"
-[[test]]
-name = "streaming_compressed_window"
-path = "tests/runtime/streaming_compressed_window.rs"
-[[test]]
-name = "ticketed_read_at"
-path = "tests/runtime/ticketed_read_at.rs"
-[[test]]
-name = "page_cursor_replay"
-path = "tests/runtime/page_cursor_replay.rs"
-[[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
 [[test]]
-name = "batch_decode_mixed_dict"
-path = "tests/runtime/batch_decode_mixed_dict.rs"
-[[test]]
 name = "legacy_paths_removed"
 path = "tests/runtime/legacy_paths_removed.rs"
-[[test]]
-name = "dod_acceptance"
-path = "tests/runtime/dod_acceptance.rs"
 [[test]]
 name = "hash_partition_wcs_exchange"
 path = "tests/runtime/hash_partition_wcs_exchange.rs"
@@ -85,30 +68,6 @@ path = "tests/runtime/row_export.rs"
 [[test]]
 name = "parquet_roundtrip"
 path = "tests/parquet/roundtrip.rs"
-[[test]]
-name = "numeric_scan_batches"
-path = "tests/parquet/numeric_scan_batches.rs"
-[[test]]
-name = "page_cursor_plain_batch"
-path = "tests/parquet/page_cursor_plain_batch.rs"
-[[test]]
-name = "page_cursor_optional_batch"
-path = "tests/parquet/page_cursor_optional_batch.rs"
-[[test]]
-name = "numeric_scan_dictionary"
-path = "tests/parquet/numeric_scan_dictionary.rs"
-[[test]]
-name = "string_scan_batches"
-path = "tests/parquet/string_scan_batches.rs"
-[[test]]
-name = "legacy_encodings"
-path = "tests/parquet/legacy_encodings.rs"
-[[test]]
-name = "hits_adv_engine_id_parity"
-path = "tests/parquet/hits_adv_engine_id_parity.rs"
-
-
-
 [[test]]
 name = "scan_task"
 path = "tests/runtime/scan_task.rs"
@@ -143,6 +102,3 @@ path = "tests/runtime/parquet_export_graph.rs"
 [[test]]
 name = "job_plan"
 path = "tests/runtime/job_plan.rs"
-[[test]]
-name = "parquet_malformed_pages"
-path = "tests/parquet/malformed_pages.rs"

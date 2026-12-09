@@ -136,9 +136,10 @@ error.
   - V1 and V2 pages, PLAIN, dictionary and delta encodings, Snappy and uncompressed;
   - a fallback part-way.
 
-  Checked row by row against the generator's values, and against the engine on the same bytes.
+  Checked row by row against the generator's values (and, until the engine's scanner was
+  deleted, against it on the same bytes).
 - Every fixture and hits subset column through `column.rs`, in random batch sizes and small
-  string buffers, against the engine.
+  string buffers, against the engine (now against the goldens in `tests/oracle`).
 - The arena: pages placed, consumed and compacted in every order, with decoders resuming after
   a move.
 - Truncation and corruption: errors, never panics. Decoding allocates nothing.

@@ -23,12 +23,7 @@ pub mod run_native;
 pub mod sql_parser;
 pub mod to_ir;
 
-pub use crate::program::ingest as physical;
 pub use crate::program::stream_program;
-pub use crate::program::{
-    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
-    IngestMemoryProfile,
-};
 pub use bind::columns_for_sql;
 pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,

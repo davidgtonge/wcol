@@ -1,14 +1,10 @@
-//! The oracle scanner v2 is checked against: the current engine scanner, decoding one column
-//! at a time to its logical values (dictionary ids resolved), and DuckDB's cached answers that
-//! check the oracle itself.
+//! What scanner v2 is checked against: columns of logical values (dictionary ids resolved),
+//! compared row by row with what a test wrote, and whole-file decodes against DuckDB's cached
+//! answers and recorded digests ([`Goldens`]).
 
 pub mod engine;
 
 use std::collections::HashSet;
-
-use wcol_engine::formats::parquet::schema::{Chunk, Leaf};
-use wcol_engine::formats::parquet::ScanValueMode;
-use wcol_engine::stream::batch::DictEntries;
 
 /// A column's logical values. A NULL row holds zero, or an empty string.
 #[derive(Debug, PartialEq)]
@@ -25,49 +21,9 @@ pub struct Column {
     pub present: Vec<bool>,
 }
 
-/// Leaf `leaf` of `file`, every row group, as the engine decodes it.
-pub fn column(file: &engine::File, leaf: usize) -> Result<Column, String> {
-    let spec = &file.plan.leaves[leaf];
-    let mut column = empty(spec);
-    for chunk in file.chunks(leaf) {
-        decode(spec, chunk, file.chunk_bytes(chunk), &mut column)?;
-    }
-    Ok(column)
-}
-
-/// One column chunk, `bytes`, as the engine decodes it.
-pub fn chunk(spec: &Leaf, chunk: &Chunk, bytes: &[u8]) -> Result<Column, String> {
-    let mut column = empty(spec);
-    decode(spec, chunk, bytes, &mut column)?;
-    Ok(column)
-}
-
-fn empty(spec: &Leaf) -> Column {
-    let values = match spec.physical {
-        4 | 5 => Values::Float(Vec::new()),
-        6 | 7 => Values::Bytes {
-            offsets: vec![0],
-            bytes: Vec::new(),
-        },
-        _ => Values::Int(Vec::new()),
-    };
-    Column {
-        name: spec.name.clone(),
-        values,
-        present: Vec::new(),
-    }
-}
-
-fn decode(spec: &Leaf, chunk: &Chunk, bytes: &[u8], column: &mut Column) -> Result<(), String> {
-    let mut batch = engine::Batch::default();
-    engine::decode_chunk(spec, chunk, bytes, 32_768, &mut batch, |b| {
-        append(&mut column.values, &mut column.present, b)
-    })
-}
-
-/// The first row where `ours` and the engine's differ, if any. Floats compare by bits.
-pub fn first_difference(ours: &Column, engine: &Column) -> Option<String> {
-    let rows = ours.present.len().max(engine.present.len());
+/// The first row where `ours` and `want` differ, if any. Floats compare by bits.
+pub fn first_difference(ours: &Column, want: &Column) -> Option<String> {
+    let rows = ours.present.len().max(want.present.len());
     let value = |c: &Column, row: usize| -> Option<String> {
         Some(match &c.values {
             Values::Int(v) => v.get(row)?.to_string(),
@@ -80,64 +36,9 @@ pub fn first_difference(ours: &Column, engine: &Column) -> Option<String> {
     };
     (0..rows).find_map(|row| {
         let ours = (ours.present.get(row), value(ours, row));
-        let theirs = (engine.present.get(row), value(engine, row));
-        (ours != theirs).then(|| format!("row {row}: ours {ours:?}, engine {theirs:?}"))
+        let want = (want.present.get(row), value(want, row));
+        (ours != want).then(|| format!("row {row}: ours {ours:?}, want {want:?}"))
     })
-}
-
-/// Append a batch's rows, resolving dictionary ids and zeroing NULL rows.
-fn append(values: &mut Values, present: &mut Vec<bool>, b: &engine::Batch) {
-    let start = present.len();
-    present.extend(b.nulls.iter().map(|&n| n != 0));
-    let rows = start..present.len();
-    let ids = || b.ids.iter().zip(&present[rows.clone()]);
-    match (values, b.mode.expect("a batch has a mode"), &b.dictionary) {
-        (Values::Int(out), ScanValueMode::MaterializedI64, _) => out.extend(
-            b.ints
-                .iter()
-                .zip(&present[rows.clone()])
-                .map(|(&v, &p)| if p { v } else { 0 }),
-        ),
-        (Values::Float(out), ScanValueMode::MaterializedF64, _) => out.extend(
-            b.floats
-                .iter()
-                .zip(&present[rows.clone()])
-                .map(|(&v, &p)| if p { v } else { 0.0 }),
-        ),
-        (Values::Bytes { offsets, bytes }, ScanValueMode::PlainUtf8, _) => {
-            for (i, &p) in present[rows.clone()].iter().enumerate() {
-                if p {
-                    bytes.extend_from_slice(
-                        &b.bytes[b.offsets[i] as usize..b.offsets[i + 1] as usize],
-                    );
-                }
-                offsets.push(bytes.len() as u32);
-            }
-        }
-        (
-            Values::Bytes { offsets, bytes },
-            ScanValueMode::DictionaryIds,
-            Some(DictEntries::Bytes {
-                offsets: o,
-                bytes: d,
-            }),
-        ) => {
-            for (&id, &p) in ids() {
-                if p {
-                    let id = id as usize;
-                    bytes.extend_from_slice(&d[o[id] as usize..o[id + 1] as usize]);
-                }
-                offsets.push(bytes.len() as u32);
-            }
-        }
-        (Values::Int(out), ScanValueMode::DictionaryIds, Some(DictEntries::Int(d))) => {
-            out.extend(ids().map(|(&id, &p)| if p { d[id as usize] } else { 0 }))
-        }
-        (Values::Float(out), ScanValueMode::DictionaryIds, Some(DictEntries::Float(d))) => {
-            out.extend(ids().map(|(&id, &p)| if p { d[id as usize] } else { 0.0 }))
-        }
-        (values, mode, _) => panic!("a {mode:?} batch for {values:?}"),
-    }
 }
 
 /// The fingerprint DuckDB's cached answers hold for a column (see `duckdb_answers.py`): its
@@ -180,4 +81,105 @@ pub fn fingerprint(column: &Column) -> String {
             format!("{}|float|{count}|{}|{}", column.name, show(min), show(max))
         }
     }
+}
+
+/// A file's goldens, which scanner v2's whole-file decodes are checked against column by
+/// column: DuckDB's fingerprints (`answers/`, see `duckdb_answers.py`), and a digest of every row
+/// (`digests/`). The digests were recorded from scanner v2 where it matched the engine's scanner
+/// row for row; `WCOL_UPDATE_GOLDEN=1` records them again from scanner v2.
+pub struct Goldens {
+    stem: String,
+    answers: Vec<String>,
+    digests: Vec<String>,
+    recorded: Option<Vec<String>>,
+}
+
+impl Goldens {
+    pub fn of(path: &std::path::Path) -> Self {
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let lines = |dir: &str| -> Vec<String> {
+            std::fs::read_to_string(golden_path(dir, &stem))
+                .map(|text| {
+                    let lines = text.lines().filter(|line| !line.starts_with('#'));
+                    lines.map(str::to_string).collect()
+                })
+                .unwrap_or_default()
+        };
+        let recording = std::env::var_os("WCOL_UPDATE_GOLDEN").is_some();
+        Self {
+            answers: lines("answers"),
+            digests: lines("digests"),
+            recorded: recording.then(Vec::new),
+            stem,
+        }
+    }
+
+    /// The longest byte value of leaf `leaf`, from its digest; zero for other columns.
+    pub fn longest(&self, leaf: usize) -> usize {
+        let digest = self.digests.get(leaf).expect("a digest per column");
+        digest.split('|').nth(2).unwrap().parse().unwrap()
+    }
+
+    /// Leaf `leaf` of the file, decoded whole, against both goldens. When recording, its digest
+    /// is kept for [`Goldens::finish`] instead.
+    pub fn check(&mut self, leaf: usize, column: &Column) {
+        let answer = self.answers.get(leaf).expect("a DuckDB answer per column");
+        assert_eq!(
+            fingerprint(column),
+            *answer,
+            "{}: DuckDB's answer",
+            self.stem
+        );
+        let digest = digest(column);
+        match &mut self.recorded {
+            Some(recorded) => recorded.push(digest),
+            None => assert_eq!(Some(&digest), self.digests.get(leaf), "{}", self.stem),
+        }
+    }
+
+    /// Write the digests when recording, once every column has been checked.
+    pub fn finish(self) {
+        let Some(recorded) = self.recorded else {
+            return;
+        };
+        assert_eq!(recorded.len(), self.answers.len(), "{}: columns", self.stem);
+        let header = "# name|rows|longest byte value|FNV-1a of every row; see oracle/mod.rs.";
+        let text = std::iter::once(header.to_string()).chain(recorded);
+        let text: String = text.map(|line| line + "\n").collect();
+        std::fs::write(golden_path("digests", &self.stem), text).unwrap();
+    }
+}
+
+fn golden_path(dir: &str, stem: &str) -> std::path::PathBuf {
+    let here = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    here.join(format!("tests/oracle/{dir}/{stem}.txt"))
+}
+
+/// A column's rows, its longest byte value, and FNV-1a over every row in order: its presence,
+/// then a present row's value (an integer, or a float's bits, as 8 little-endian bytes; a byte
+/// array as its 4-byte length, then its bytes).
+fn digest(column: &Column) -> String {
+    fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+        let step = |hash: u64, &byte: &u8| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        bytes.iter().fold(hash, step)
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut longest = 0;
+    for (row, &present) in column.present.iter().enumerate() {
+        hash = fnv(hash, &[u8::from(present)]);
+        if !present {
+            continue;
+        }
+        hash = match &column.values {
+            Values::Int(v) => fnv(hash, &v[row].to_le_bytes()),
+            Values::Float(v) => fnv(hash, &v[row].to_bits().to_le_bytes()),
+            Values::Bytes { offsets, bytes } => {
+                let value = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
+                longest = longest.max(value.len());
+                fnv(fnv(hash, &(value.len() as u32).to_le_bytes()), value)
+            }
+        };
+    }
+    let rows = column.present.len();
+    format!("{}|{rows}|{longest}|{hash:016x}", column.name)
 }

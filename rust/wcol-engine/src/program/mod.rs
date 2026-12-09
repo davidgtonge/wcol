@@ -18,10 +18,7 @@ pub use fragment::{
     encode_node_fragment, encode_node_fragment_program, encode_schema_inputs, FragmentError,
     FragmentStep, FragmentTail, HashReducerProgram, NodeFragment, PartitionInput,
 };
-pub use ingest::{
-    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
-    IngestMemoryProfile,
-};
+pub use ingest::{IngestGroup, IngestGroupChunk};
 pub use page_copy::{
     decode_page_copy, encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
     MAX_COPY_INPUTS,

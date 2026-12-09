@@ -1,19 +1,13 @@
 //! Native-typed Parquet sink: every physical type, dictionary pages, and row-group rotation.
 
-use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
-use wcol::formats::parquet::{
-    open_plan, ParquetDecode, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn, RowGroupSpec,
-};
-use wcol::ops::query::CatalogColumn;
-use wcol::plan::sql_parser::ColumnKind;
-use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol::stream::{DictEntries, DictionaryValues, OwnedWcolBatch};
 
 fn drive_encode(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -170,112 +164,112 @@ enum Cell {
     Bytes(Vec<u8>),
 }
 
-fn cell_at(col: &WcolColumn<'_>, row: usize) -> Cell {
-    let present = match col {
-        WcolColumn::I64 { nulls, .. }
-        | WcolColumn::F64 { nulls, .. }
-        | WcolColumn::Utf8 { nulls, .. }
-        | WcolColumn::DictId { nulls, .. } => nulls.get(row).copied().unwrap_or(1),
+/// Every column of `path`, read back with scanner v2, the reader jobs use.
+fn read_back(path: &Path) -> Vec<Vec<Cell>> {
+    use wcol_scanner_v2::{footer, footer_budgets, Action, Config, Event, Scanner, HEADER_BYTES};
+    let bytes = fs::read(path).unwrap();
+    let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
+    let range = footer::metadata_range(bytes.len() as u64, tail).unwrap();
+    let metadata = &bytes[range.start as usize..range.end as usize];
+    let footer = footer::read(metadata, range.start).unwrap();
+    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let row_groups: Vec<usize> = (0..footer.row_groups.len()).collect();
+    let budgets = footer_budgets(&footer, &columns).unwrap();
+    let config = Config {
+        columns: columns.clone(),
+        batch_rows: 1024,
+        page_bytes: budgets.page_bytes,
+        dictionary_bytes: budgets.dictionary_bytes,
+        string_bytes: budgets.string_bytes,
+        window: 2,
+        ahead: 1,
+        read_bytes: 1 << 20,
+        gap_bytes: 0,
+        header_bytes: HEADER_BYTES,
+        queued_row_groups: row_groups.len().max(1),
     };
-    if present == 0 {
+    let mut scanner = Scanner::new(footer, config).unwrap();
+    let mut cells: Vec<Vec<Cell>> = columns.iter().map(|_| Vec::new()).collect();
+    let (mut event, mut given) = (Event::Poll, false);
+    loop {
+        event = match scanner.step(event) {
+            Action::Read { op, offset, len } => {
+                let buf = scanner.read_buffer(op).unwrap();
+                buf.copy_from_slice(&bytes[offset as usize..][..len]);
+                Event::Done(op)
+            }
+            Action::Batch(batch) => {
+                for (k, out) in cells.iter_mut().enumerate() {
+                    out.extend((0..batch.rows).map(|row| cell(batch.column(k), row)));
+                }
+                Event::Poll
+            }
+            Action::NeedRowGroups { .. } if given => Event::NoMoreRowGroups,
+            Action::NeedRowGroups { room } => {
+                assert!(room >= row_groups.len(), "room for every row group");
+                given = true;
+                Event::RowGroups(&row_groups)
+            }
+            Action::Done => return cells,
+            action => panic!("reading {} back: {action:?}", path.display()),
+        };
+    }
+}
+
+/// Row `row` of a column scanner v2 gave, its dictionary ids resolved.
+fn cell(column: wcol_scanner_v2::Column<'_>, row: usize) -> Cell {
+    use wcol_scanner_v2::column::Entries;
+    use wcol_scanner_v2::Column;
+    if column.present()[row] == 0 {
         return Cell::Null;
     }
-    match col {
-        WcolColumn::I64 { values, .. } => Cell::Int(values[row]),
-        WcolColumn::F64 { values, .. } => Cell::Float(values[row].to_bits()),
-        WcolColumn::Utf8 {
+    let word = |bytes: &[u8], at: usize, width: usize| -> [u8; 8] {
+        let mut word = [0; 8];
+        word[..width].copy_from_slice(&bytes[at * width..][..width]);
+        word
+    };
+    match column {
+        Column::Int64 { values, .. } => Cell::Int(values[row]),
+        Column::Double { values, .. } => Cell::Float(values[row].to_bits()),
+        Column::Bytes {
             offsets,
             lengths,
             bytes,
             ..
-        } => Cell::Bytes(utf8_span(offsets, *lengths, bytes, row).to_vec()),
-        WcolColumn::DictId {
+        } => {
+            // Packed values end where the next starts; lent ones have lengths.
+            let start = offsets[row] as usize;
+            let end = match lengths {
+                None => offsets[row + 1] as usize,
+                Some(lengths) => start + lengths[row] as usize,
+            };
+            Cell::Bytes(bytes[start..end].to_vec())
+        }
+        Column::Ids {
             ids, dictionary, ..
         } => {
             let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(values) => Cell::Int(values[id]),
-                DictEntries::Float(values) => Cell::Float(values[id].to_bits()),
-                DictEntries::Bytes { offsets, bytes } => {
-                    Cell::Bytes(bytes[offsets[id] as usize..offsets[id + 1] as usize].to_vec())
+            match dictionary {
+                Entries::Bools(entries) => Cell::Int(i64::from(entries[id])),
+                Entries::Int32(entries) => {
+                    let value = i32::from_le_bytes(word(entries, id, 4)[..4].try_into().unwrap());
+                    Cell::Int(i64::from(value))
+                }
+                Entries::Int64(entries) => Cell::Int(i64::from_le_bytes(word(entries, id, 8))),
+                Entries::Float(entries) => {
+                    let value = f32::from_le_bytes(word(entries, id, 4)[..4].try_into().unwrap());
+                    Cell::Float(f64::from(value).to_bits())
+                }
+                Entries::Double(entries) => {
+                    Cell::Float(f64::from_le_bytes(word(entries, id, 8)).to_bits())
+                }
+                Entries::Bytes(ends, entries) => {
+                    let start = id.checked_sub(1).map_or(0, |before| ends[before] as usize);
+                    Cell::Bytes(entries[start..ends[id] as usize].to_vec())
                 }
             }
         }
     }
-}
-
-fn read_back(path: &Path, dict_columns: &HashSet<u32>) -> Vec<Vec<Cell>> {
-    let (mut file, plan) = open_plan(path).unwrap();
-    let catalog: Vec<CatalogColumn> = plan
-        .leaves
-        .iter()
-        .map(|leaf| CatalogColumn {
-            name: leaf.name.clone(),
-            kind: if matches!(leaf.physical, 6 | 7) {
-                ColumnKind::Text
-            } else {
-                ColumnKind::Number
-            },
-            physical: leaf.physical,
-            type_length: leaf.type_length,
-            max_def: leaf.max_def,
-            max_rep: leaf.max_rep,
-        })
-        .collect();
-    let mut by_group: Vec<RowGroupSpec> = Vec::new();
-    for chunk in &plan.chunks {
-        if by_group
-            .last()
-            .is_none_or(|group| group.0 != chunk.row_group)
-        {
-            by_group.push((chunk.row_group, chunk.rows as u64, Vec::new()));
-        }
-        by_group.last_mut().unwrap().2.push((
-            chunk.leaf,
-            chunk.start,
-            chunk.codec,
-            chunk.compressed_size as u32,
-        ));
-    }
-    let mut decode = ParquetDecode::new(8, catalog, by_group, dict_columns.clone());
-    let mut columns = Vec::with_capacity(plan.leaves.len());
-    for _ in 0..plan.leaves.len() {
-        columns.push(Vec::new());
-    }
-    let mut batch = OwnedWcolBatch::empty();
-    loop {
-        if decode.fill_batch(&mut batch).unwrap() {
-            let mut view_buf = Vec::new();
-            let view = batch.view_with(&mut view_buf);
-            for col in view.columns {
-                let column = match col {
-                    WcolColumn::I64 { column, .. }
-                    | WcolColumn::F64 { column, .. }
-                    | WcolColumn::Utf8 { column, .. }
-                    | WcolColumn::DictId { column, .. } => *column,
-                };
-                if dict_columns.contains(&column) {
-                    assert!(
-                        matches!(col, WcolColumn::DictId { .. }),
-                        "column {column} was not dictionary-decoded"
-                    );
-                }
-                for row in 0..view.row_count {
-                    columns[column as usize].push(cell_at(col, row));
-                }
-            }
-            continue;
-        }
-        if decode.ingest_complete() {
-            break;
-        }
-        let read = decode.host_read_request().unwrap().expect("host read");
-        let mut bytes = vec![0u8; read.length as usize];
-        file.seek(SeekFrom::Start(read.offset)).unwrap();
-        file.read_exact(&mut bytes).unwrap();
-        decode.complete_read(read.ticket, &bytes).unwrap();
-    }
-    columns
 }
 
 fn f32_bits(value: f64) -> u64 {
@@ -379,9 +373,7 @@ fn typed_sink_round_trips_every_physical_type() {
         assert_eq!(chunk.has_dictionary, dictionary, "leaf {}", chunk.leaf);
     }
 
-    let mut dict_columns = HashSet::new();
-    dict_columns.extend([8, 9, 10]);
-    let got = read_back(&path, &dict_columns);
+    let got = read_back(&path);
     let expected = vec![
         vec![Cell::Int(1), Cell::Int(0), Cell::Null, Cell::Int(0)],
         vec![Cell::Int(1), Cell::Int(-2), Cell::Int(3), Cell::Int(4)],
@@ -510,9 +502,7 @@ fn a_changed_dictionary_starts_a_new_row_group() {
         .chunks
         .iter()
         .all(|chunk| chunk.has_dictionary && chunk.rows == 1));
-    let mut dict_columns = HashSet::new();
-    dict_columns.insert(0);
-    let got = read_back(&path, &dict_columns);
+    let got = read_back(&path);
     assert_eq!(
         got,
         vec![vec![

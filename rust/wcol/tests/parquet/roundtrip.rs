@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use compact_parquet_thrift::encode::{
     scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY, UNCOMPRESSED,
 };
-use wcol::{aggregate_column, open_plan, Agg, Extreme, Sum};
+use wcol::open_plan;
 
 fn fixture() -> Vec<u8> {
     let rows = 4i64;
@@ -81,16 +81,9 @@ fn fixture() -> Vec<u8> {
     file
 }
 
-fn approx(agg: &Agg, sum: Sum, min: Extreme, max: Extreme, count: u64, nulls: u64) {
-    assert_eq!(agg.count, count);
-    assert_eq!(agg.nulls, nulls);
-    assert_eq!(agg.sum, sum);
-    assert_eq!(agg.min, min);
-    assert_eq!(agg.max, max);
-}
-
+/// Its values are checked against DuckDB's in scanner v2's tests (`tests/oracle/answers`).
 #[test]
-fn flat_file_aggregates_match_the_encoder() {
+fn the_flat_fixture_is_what_the_writer_writes() {
     let bytes = fixture();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
     // Other tests read the committed fixture, so this one compares rather than rewrites it.
@@ -114,56 +107,4 @@ fn flat_file_aggregates_match_the_encoder() {
     );
     assert!(plan.leaves[0].max_def == 1 && plan.leaves[0].max_rep == 0);
     assert_eq!(plan.chunks.len(), 6);
-
-    approx(
-        &aggregate_column(&path, "a").unwrap(),
-        Sum::Int(20),
-        Extreme::Int(3),
-        Extreme::Int(10),
-        3,
-        1,
-    );
-    approx(
-        &aggregate_column(&path, "d").unwrap(),
-        Sum::Int(3),
-        Extreme::Int(0),
-        Extreme::Int(1),
-        4,
-        0,
-    );
-    approx(
-        &aggregate_column(&path, "e").unwrap(),
-        Sum::Int(10),
-        Extreme::Int(1),
-        Extreme::Int(4),
-        4,
-        0,
-    );
-    approx(
-        &aggregate_column(&path, "big").unwrap(),
-        Sum::Int(43),
-        Extreme::Int(-9_007_199_254_740_995),
-        Extreme::Int(9_007_199_254_740_995),
-        4,
-        0,
-    );
-}
-
-#[test]
-fn nested_column_is_rejected() {
-    use wcol::formats::parquet::decode::ScanLimits;
-    use wcol::{Leaf, NumericScan};
-    let leaf = Leaf {
-        name: "nested".into(),
-        physical: 1,
-        type_length: -1,
-        max_def: 2,
-        max_rep: 1,
-    };
-    let err = match NumericScan::begin_with_limits(leaf, 0, ScanLimits::for_batch_rows(8), 0, None)
-    {
-        Ok(_) => panic!("nested column should be rejected"),
-        Err(err) => err.to_string(),
-    };
-    assert!(err.contains("nested"), "{err}");
 }

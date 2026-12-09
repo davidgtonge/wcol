@@ -6,11 +6,8 @@ pub mod operator;
 pub mod operators;
 pub mod runtime;
 
-pub use crate::program::{
-    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
-};
 pub use runtime::{
     drive_operator, encode_data_batch_projection, encode_frame, row_batches, FilterOp, Operator,
-    OperatorIo, OwnedWcolBatch, ParquetDecode, StreamProgress, WcolStreamItem, FRAME_DATA_BATCH,
-    FRAME_END, FRAME_PARTIAL,
+    OperatorIo, OwnedWcolBatch, StreamProgress, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END,
+    FRAME_PARTIAL,
 };

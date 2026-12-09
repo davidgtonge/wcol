@@ -157,8 +157,8 @@ fn size_fragment(
     size_scan(&footer, reads, batch_rows as usize, limit)
 }
 
-/// Size each node's scanner v2 scan from its own chunks, or refuse the plan: a node scanner v2
-/// cannot scan does not fall back to the engine's scanner.
+/// Size each node's scanner v2 scan from its own chunks, or refuse the plan when scanner v2
+/// cannot scan a node's chunks.
 fn size_scans(
     fragments: &mut BTreeMap<NodeId, NodeFragment>,
     catalog: &[CatalogColumn],

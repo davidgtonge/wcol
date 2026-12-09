@@ -4,12 +4,10 @@
  *
  *   node scripts/build-split-wasm.mjs node
  *   node scripts/build-split-wasm.mjs node gzip
- *   node scripts/build-split-wasm.mjs node zstd
- *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
  *
- * `gzip` and `zstd` enable those Parquet page decoders. They apply to the node Wasm
- * only: the coordinator does not scan pages. The default node build leaves both off.
+ * `gzip` enables scanner v2's gzip page decoder. It applies to the node Wasm only: the
+ * coordinator does not scan pages. The default node build leaves it off.
  */
 import { execFileSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
@@ -21,7 +19,7 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
-const NODE_CODECS = ["gzip", "zstd"];
+const NODE_CODECS = ["gzip"];
 
 function nodeFeatures(arg) {
   if (arg === undefined) return [];
@@ -42,7 +40,7 @@ function nodeFeatures(arg) {
 
 const features = nodeFeatures(process.argv[3]);
 if ((which !== "node" && which !== "coordinator") || features === null) {
-  console.error("usage: build-split-wasm.mjs node|coordinator [gzip|zstd|gzip,zstd]");
+  console.error("usage: build-split-wasm.mjs node|coordinator [gzip]");
   process.exit(2);
 }
 if (features.length && which !== "node") {
@@ -129,17 +127,14 @@ if (which === "node") {
   // Then the default and gzip ceilings were raised for scanner v2's fragment fields (its scan
   // settings and chunk fields on the wire) with reducer v2's sketches merged: the default to
   // 1,380,000 / 501,000 (measured 1,374,696 / 498,981), gzip to 1,425,000 / 531,000 (measured
-  // 1,419,750 / 528,258). zstd measured 1,477,601 / 528,138 and both 1,522,280 / 557,537,
-  // under their ceilings.
+  // 1,419,750 / 528,258).
   // gzip (miniz_oxide): 1,377,343 / 512,339.
-  // zstd (ruzstd): 1,435,122 / 512,852.
-  // gzip and zstd together: 1,480,014 / 541,308.
+  // The engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
+  // gzip pages decode with scanner v2's decoder only, and zstd pages not at all.
   const codecKey = [...features].sort().join(",");
   const ceilings = {
     "": [1_380_000, 501_000],
     gzip: [1_425_000, 531_000],
-    zstd: [1_480_000, 530_000],
-    "gzip,zstd": [1_530_000, 560_000],
   };
   const [budget, gzipBudget] = ceilings[codecKey];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));

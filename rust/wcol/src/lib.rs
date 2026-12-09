@@ -31,17 +31,11 @@ static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
 pub use error::{WcolError, WcolResult};
 
 pub use exec::runtime::{encode_frame, Operator, WcolStreamItem, FRAME_DATA_BATCH, FRAME_END};
-pub use exec::{
-    dict_columns_from_ingest_groups, ingest_groups_from_plan, IngestGroup, IngestGroupChunk,
-};
 #[cfg(not(target_arch = "wasm32"))]
-pub use formats::parquet::{aggregate_column, open_plan};
-pub use formats::parquet::{Agg, Extreme, Sum};
-pub use formats::parquet::{Leaf, NumericScan, Plan, ScanLimits, ScanValueMode};
-pub use formats::parquet::{ParquetDecode, ParquetEncode, ParquetEncodeConfig};
+pub use formats::parquet::open_plan;
+pub use formats::parquet::{Leaf, ParquetEncode, ParquetEncodeConfig, Plan};
 pub use ir::CatalogColumn;
 pub use ops::query::SelectionMask;
 pub use plan::columns_for_sql;
-pub use plan::IngestMemoryProfile;
 pub use stream::OwnedWcolBatch;
 pub use wcol_engine::spill;

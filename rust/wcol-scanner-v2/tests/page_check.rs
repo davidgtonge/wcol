@@ -1,10 +1,11 @@
 //! Every column of every test file, decoded page by page with `page.rs` in reads of random
-//! sizes, matches the engine scanner: presence and values, row by row. Byte arrays are read
-//! into small buffers, so that reads stop early and resume.
+//! sizes, matches its goldens: DuckDB's answers and the digest of every row recorded when v2
+//! matched the engine's scanner row by row. Byte arrays are read into small buffers, so that
+//! reads stop early and resume.
 //!
 //! The test files lack some forms of page that v2 decodes: compressed V2 pages and RLE
 //! booleans. So the fixtures are also decoded with their pages rewritten into those forms,
-//! holding the same rows, and must still match the engine's decoding of the originals.
+//! holding the same rows, and must still match the originals' goldens.
 
 #[allow(dead_code)]
 mod oracle;
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::page_header;
-use oracle::{engine, first_difference, Column, Values};
+use oracle::{engine, Column, Values};
 use support::{compress, uleb, v1_header, v2_header, Rng};
 use wcol_scanner_v2::codec::{Codec, Decompressor};
 use wcol_scanner_v2::encoding::{Encoding, Physical};
@@ -237,14 +238,13 @@ fn decode(
 
 fn check_file(path: &Path, rng: &mut Rng, mut rewritten: Option<&mut Rewritten>) {
     let file = engine::open(path).unwrap();
+    let mut goldens = oracle::Goldens::of(path);
     for leaf in 0..file.plan.leaves.len() {
         let ours = decode(&file, leaf, rng, rewritten.as_deref_mut());
-        let engine = oracle::column(&file, leaf).unwrap();
         assert_eq!(ours.present.len() as i64, file.plan.rows, "{}", ours.name);
-        if let Some(diff) = first_difference(&ours, &engine) {
-            panic!("{} {}: {diff}", path.display(), ours.name);
-        }
+        goldens.check(leaf, &ours);
     }
+    goldens.finish();
 }
 
 /// The shared fixtures and this crate's own.
@@ -265,7 +265,7 @@ fn fixtures() -> Vec<PathBuf> {
 }
 
 #[test]
-fn every_fixture_column_matches_the_engine() {
+fn every_fixture_column_matches_its_goldens() {
     let mut rng = Rng(3);
     for path in fixtures() {
         check_file(&path, &mut rng, None);
@@ -273,7 +273,7 @@ fn every_fixture_column_matches_the_engine() {
 }
 
 #[test]
-fn rewritten_fixture_pages_match_the_engine() {
+fn rewritten_fixture_pages_match_their_goldens() {
     let (mut rng, mut rewritten) = (Rng(4), Rewritten::default());
     for path in fixtures() {
         check_file(&path, &mut rng, Some(&mut rewritten));
@@ -288,7 +288,7 @@ fn rewritten_fixture_pages_match_the_engine() {
 }
 
 #[test]
-fn every_hits_column_matches_the_engine() {
+fn every_hits_column_matches_its_goldens() {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     check_file(
         &here.join("../../data/hits_subset_500k.parquet"),

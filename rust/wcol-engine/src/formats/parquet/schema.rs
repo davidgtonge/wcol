@@ -494,13 +494,11 @@ mod tests {
         ));
         std::fs::write(&path, &file).unwrap();
         let plan = crate::formats::parquet::open_plan(&path).map(|(_, plan)| plan);
-        let sum = crate::formats::parquet::aggregate_column(&path, "v").map(|agg| agg.sum);
         std::fs::remove_file(&path).unwrap();
         let chunk = &plan.unwrap().chunks[0];
         assert_eq!(chunk.start, data);
         assert!(!chunk.has_dictionary);
         assert_eq!(chunk.dictionary_bytes, None);
-        assert_eq!(sum.unwrap(), crate::formats::parquet::Sum::Int(500_500));
     }
 
     #[test]

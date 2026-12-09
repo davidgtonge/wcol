@@ -313,7 +313,9 @@ scanner v2, were built after it and signed off the same day.
 - **Features.** The engine's `gzip` is its own scanner's gzip; `scanner-v2-gzip` is scanner
   v2's. `wcol` and `wcol-node-wasm` turn on both with `gzip`. They are separate because
   scanner v2's tests use the engine's scanner as their oracle with `gzip`, and still build
-  scanner v2 without it. They merge when the engine's scanner is deleted (step 8).
+  scanner v2 without it. They merge when the engine's scanner is deleted (step 8). Done:
+  the engine's `gzip` is now scanner v2's, and zstd, which only the engine's scanner decoded,
+  is gone with it.
 - **One node program decoder,** `decode_node_fragment_program`, which `resident_node_program`
   and the listing use.
 

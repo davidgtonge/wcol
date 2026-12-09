@@ -11,7 +11,7 @@ compact-parquet-thrift = "0.4.0"
 # Reached only through `wcol_engine::for_v2`.
 wcol-engine = { path = "../wcol-engine", default-features = false }
 wcol-reducer-v2 = { path = "../wcol-reducer-v2" }
-# The scan task's source. Gzip and zstd pages come with the engine's `scanner-v2-*` features.
+# The scan task's source. Gzip pages come with the engine's `gzip` feature.
 wcol-scanner-v2 = { path = "../wcol-scanner-v2", default-features = false }
 
 [dev-dependencies]

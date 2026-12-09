@@ -1,10 +1,9 @@
-//! Scanner v2's page path against the engine scanner, decoding every column of a file from
-//! memory into reused buffers, in 32,768-row reads. Each column is timed with both, one after
-//! the other, best of 3, so that both run under the same conditions; totals are printed by
-//! physical type and encoding.
+//! Scanner v2's page path, decoding every column of a file from memory into reused buffers, in
+//! 32,768-row reads, best of 3; totals are printed by physical type and encoding.
 //!
-//! The engine resolves dictionary-encoded numbers to their values and keeps byte arrays as
-//! dictionary ids, so v2 does the same, numbers widened to `i64` and `f64` as a batch has them.
+//! Dictionary-encoded numbers are resolved to their values and byte arrays kept as dictionary
+//! ids, as the engine's scanner did when this was its baseline, numbers widened to `i64` and
+//! `f64` as a batch has them.
 //!
 //! ```text
 //! cargo run --release --example decode [-- file.parquet]
@@ -115,7 +114,7 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
             };
             let rows = reader.read(page, &mut b.present, out).unwrap();
             assert!(rows > 0);
-            // Numbers are resolved to their values, as the engine does; byte arrays stay ids.
+            // Numbers are resolved to their values; byte arrays stay ids.
             // A NULL row's id is 0, which is in the dictionary whenever a row is present.
             if ids {
                 let ids = &b.ids[..rows];
@@ -171,21 +170,11 @@ fn main() {
         .unwrap();
     let mut buffers = Buffers::new(largest as usize);
     let mut decompressor = Decompressor::default();
-    let mut batch = engine::Batch::default();
-    let mut totals: BTreeMap<String, [Duration; 2]> = BTreeMap::new();
+    let mut totals: BTreeMap<String, Duration> = BTreeMap::new();
     for (leaf, spec) in file.plan.leaves.iter().enumerate() {
         let chunks: Vec<_> = file.chunks(leaf).collect();
-        let mut best = [Duration::MAX; 2];
+        let mut best = Duration::MAX;
         for _ in 0..RUNS {
-            let start = Instant::now();
-            for chunk in &chunks {
-                let bytes = file.chunk_bytes(chunk);
-                engine::decode_chunk(spec, chunk, bytes, ROWS, &mut batch, |b| {
-                    black_box(b.nulls.len());
-                })
-                .unwrap();
-            }
-            best[0] = best[0].min(start.elapsed());
             let start = Instant::now();
             for chunk in &chunks {
                 let column = file.column_type(chunk);
@@ -196,34 +185,16 @@ fn main() {
                     &mut decompressor,
                 );
             }
-            best[1] = best[1].min(start.elapsed());
+            best = best.min(start.elapsed());
         }
         let dictionary = chunks.iter().any(|c| c.has_dictionary);
-        let total = totals.entry(kind(spec.physical, dictionary)).or_default();
-        total[0] += best[0];
-        total[1] += best[1];
+        *totals.entry(kind(spec.physical, dictionary)).or_default() += best;
     }
     println!("{}: best of {RUNS}, {ROWS}-row reads", path.display());
-    println!(
-        "{:<24} {:>10} {:>10} {:>7}",
-        "type and encoding", "engine ms", "v2 ms", "v2/eng"
-    );
-    let mut all = [Duration::ZERO; 2];
-    for (kind, [engine, v2]) in &totals {
-        println!(
-            "{kind:<24} {:>10.1} {:>10.1} {:>7.2}",
-            engine.as_secs_f64() * 1e3,
-            v2.as_secs_f64() * 1e3,
-            v2.as_secs_f64() / engine.as_secs_f64()
-        );
-        all[0] += *engine;
-        all[1] += *v2;
+    println!("{:<24} {:>10}", "type and encoding", "v2 ms");
+    for (kind, v2) in &totals {
+        println!("{kind:<24} {:>10.1}", v2.as_secs_f64() * 1e3);
     }
-    println!(
-        "{:<24} {:>10.1} {:>10.1} {:>7.2}",
-        "all",
-        all[0].as_secs_f64() * 1e3,
-        all[1].as_secs_f64() * 1e3,
-        all[1].as_secs_f64() / all[0].as_secs_f64()
-    );
+    let all: Duration = totals.values().sum();
+    println!("{:<24} {:>10.1}", "all", all.as_secs_f64() * 1e3);
 }

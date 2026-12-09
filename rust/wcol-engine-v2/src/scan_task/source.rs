@@ -25,7 +25,7 @@ use wcol_engine::for_v2::stream::{DictEntries, DictionaryValues, WcolBatch, Wcol
 
 use super::program::ScanSource;
 
-/// The tickets of this scan's reads, apart from claim tickets and the engine scanner's.
+/// The tickets of this scan's reads, apart from claim tickets.
 const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
 
 /// What the scan needs of the graph.

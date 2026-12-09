@@ -1,4 +1,4 @@
-//! A HyperLogLog sketch kept as the engine's encoding (`wcol-engine`'s `ops/query/hll.rs`), and
+//! A HyperLogLog sketch kept in [`crate::hll`]'s encoding, and
 //! the arena that holds a holder's sketches ([sparse sketches](../docs/sparse-sketches.md)).
 //!
 //! A sketch is sparse (tag [`SPARSE`], a `u32` count, then 3-byte `(register u16, rank u8)`

@@ -2,8 +2,8 @@
 //! and the v2 finaliser (`rust/wcol-aggregate/docs/v2-host.md`). What it cannot run fails
 //! planning.
 
-use wcol_engine_v2::reducer_v2::Unsupported;
-use wcol_engine_v2::scan_task::task::ScanTaskError;
+use wcol_exec::tasks::reduce::Unsupported;
+use wcol_exec::tasks::scan::task::ScanTaskError;
 
 /// Why the v2 host cannot run a job. Such a job fails planning.
 #[derive(Clone, Debug, PartialEq, Eq)]

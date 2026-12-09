@@ -2,7 +2,7 @@
 
 use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::range_sort::SampledSortBoundaries;
-use crate::program::types::{Literal, SortKey, SortTarget};
+use wcol_exec::program::types::{Literal, SortKey, SortTarget};
 
 /// Reservoir sample size per scan fragment.
 pub const DEFAULT_SAMPLE_SIZE: usize = 8192;
@@ -213,7 +213,7 @@ fn scalar_key_cmp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::types::SortTarget;
+    use wcol_exec::program::types::SortTarget;
 
     fn catalog_int(min: i64, max: i64) -> ParquetMetadataCatalog {
         ParquetMetadataCatalog {

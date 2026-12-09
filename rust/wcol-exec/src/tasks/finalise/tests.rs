@@ -1,0 +1,184 @@
+use super::*;
+use crate::program::types::AggKind;
+use crate::program::HashReducerProgram;
+use wcol_data::catalog::ColumnKind;
+
+fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
+    CatalogColumn {
+        name: name.into(),
+        kind,
+        physical,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+    }
+}
+
+fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
+    AggExpr {
+        kind,
+        column,
+        offset: 0,
+    }
+}
+
+/// A finaliser with every kind of step.
+fn program() -> FinaliseProgram {
+    use crate::program::coordinator::ExportColumn;
+    use crate::program::types::{SortKey, SortTarget};
+    FinaliseProgram {
+        producer_count: 4,
+        input: FinaliseInput::Merge {
+            spill_target: 16 << 20,
+            partition: 3,
+        },
+        catalog: vec![
+            column("URL", ColumnKind::Text, 6),
+            column("UserID", ColumnKind::Number, 2),
+        ],
+        group_by: vec![0],
+        aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Count, Some(1))],
+        steps: vec![
+            CoordinatorStep::Sort(vec![SortKey {
+                target: SortTarget::Aggregate(1),
+                descending: true,
+                nulls_first: false,
+            }]),
+            CoordinatorStep::Limit {
+                skip: 2,
+                fetch: Some(10),
+            },
+            CoordinatorStep::Project(vec![0, 2]),
+            CoordinatorStep::RowsById {
+                row_id: 3,
+                ids: vec![-1, 7, 1 << 40],
+            },
+            CoordinatorStep::Parquet {
+                target_row_group_rows: 4096,
+                columns: vec![ExportColumn {
+                    name: "URL".into(),
+                    optional: true,
+                    physical: 6,
+                    type_length: 0,
+                }],
+            },
+        ],
+    }
+}
+
+#[test]
+fn a_finaliser_program_round_trips() {
+    let program = program();
+    let bytes = encode_finalise_program(&program);
+    assert_eq!(bytes[5], OP_FINALISE_V2);
+    let decoded = decode_finalise_program(&bytes).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{program:?}"));
+    let no_steps = FinaliseProgram {
+        steps: Vec::new(),
+        group_by: Vec::new(),
+        ..program
+    };
+    let decoded = decode_finalise_program(&encode_finalise_program(&no_steps)).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{no_steps:?}"));
+    let stream = FinaliseProgram {
+        producer_count: 1,
+        input: FinaliseInput::Stream,
+        ..no_steps
+    };
+    let decoded = decode_finalise_program(&encode_finalise_program(&stream)).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{stream:?}"));
+}
+
+#[test]
+fn a_row_finaliser_round_trips_and_has_no_groups() {
+    let rows = FinaliseProgram {
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        ..program()
+    };
+    let decoded = decode_finalise_program(&encode_finalise_program(&rows)).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{rows:?}"));
+    let grouped = FinaliseProgram {
+        input: FinaliseInput::Rows,
+        ..program()
+    };
+    let err = decode_finalise_program(&encode_finalise_program(&grouped)).unwrap_err();
+    assert!(err.to_string().contains("no groups"), "{err}");
+}
+
+#[test]
+fn a_streaming_finaliser_reads_one_producer() {
+    let stream = FinaliseProgram {
+        input: FinaliseInput::Stream,
+        ..program()
+    };
+    let err = decode_finalise_program(&encode_finalise_program(&stream)).unwrap_err();
+    assert!(err.to_string().contains("one producer"), "{err}");
+}
+
+#[test]
+fn a_damaged_finaliser_program_is_refused() {
+    let bytes = encode_finalise_program(&program());
+    for len in 0..bytes.len() {
+        assert!(
+            decode_finalise_program(&bytes[..len]).is_err(),
+            "cut at {len}"
+        );
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(decode_finalise_program(&trailing).is_err());
+    let none = encode_finalise_program(&FinaliseProgram {
+        producer_count: 0,
+        ..program()
+    });
+    assert!(decode_finalise_program(&none).is_err());
+}
+
+#[test]
+fn another_program_is_not_a_finaliser() {
+    let reducer = crate::tasks::reduce::encode_program(&HashReducerProgram {
+        producer_count: 4,
+        catalog: program().catalog,
+        group_by: vec![0],
+        aggregates: vec![agg(AggKind::CountStar, None)],
+        skip: 0,
+        fetch: None,
+        rank: None,
+        group_budget: 0,
+        spill: None,
+        emit_aggregates: None,
+    });
+    let err = decode_finalise_program(&reducer).unwrap_err();
+    assert!(err.to_string().contains("not a v2 finaliser"), "{err}");
+}
+
+#[test]
+fn bytes_past_the_aggregates_their_length_claims_are_refused() {
+    let p = program();
+    let mut inputs = Vec::new();
+    encode_schema_inputs(&mut inputs, &p.catalog, &p.group_by, &p.aggregates);
+    let mut no_aggregates = Vec::new();
+    encode_schema_inputs(&mut no_aggregates, &p.catalog, &p.group_by, &[]);
+    // The schema inputs end in the aggregates: a byte length, then a count and each aggregate.
+    let (head, aggregates) = inputs.split_at(no_aggregates.len() - 8);
+    let (len, aggregates) = aggregates.split_at(4);
+    let len = u32::from_le_bytes(len.try_into().unwrap());
+    let mut bytes = plan_header(OP_FINALISE_V2);
+    bytes.extend_from_slice(&p.producer_count.to_le_bytes());
+    encode_input(&mut bytes, p.input);
+    bytes.extend_from_slice(head);
+    bytes.extend_from_slice(&(len + 1).to_le_bytes());
+    bytes.extend_from_slice(aggregates);
+    bytes.push(0);
+    let steps = encode_coordinator_steps(&p.steps);
+    bytes.extend_from_slice(&(steps.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&steps);
+    let err = decode_finalise_program(&bytes).unwrap_err();
+    assert!(
+        err.to_string().contains("trailing bytes in aggregates"),
+        "{err}"
+    );
+}

@@ -1,7 +1,7 @@
 //! Distributed global sort planning: sampled boundaries and in-memory capacity limits.
 
-use crate::program::types::{Literal, SortKey};
-use wcol_engine::ops::sort::DEFAULT_SORT_BYTE_BUDGET;
+use wcol_exec::kernels::sort::DEFAULT_SORT_BYTE_BUDGET;
+use wcol_exec::program::types::{Literal, SortKey};
 
 #[derive(Clone, Debug)]
 pub struct SampledSortBoundaries {

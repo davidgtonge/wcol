@@ -4,16 +4,16 @@
 
 use std::collections::BTreeMap;
 
-use wcol_engine_v2::scan_task::program::{
+use wcol_exec::tasks::scan::program::{
     scan_computations, Combine, RowSend, Rows, ScanOutput, ScanSource, TopK,
 };
 
 use crate::plan::host::V2Refusal;
 use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
-use crate::program::types::{
+use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, Literal, LogicalRead, NodeId, Predicate, SortKey,
 };
-use crate::program::{IngestGroup, IngestGroupChunk};
+use wcol_exec::program::{IngestGroup, IngestGroupChunk};
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]

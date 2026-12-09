@@ -2,7 +2,7 @@
 
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
-use crate::program::types::{
+use wcol_exec::program::types::{
     AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
 };
 use wcol_predicate::float_key::float_text_literal;

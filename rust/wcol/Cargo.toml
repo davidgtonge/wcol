@@ -2,7 +2,7 @@
 name = "wcol"
 version = "0.1.0"
 edition = "2021"
-description = "Facade over wcol-engine and wcol-plan"
+description = "Native entry points: run_native, the bench and CLI binaries, the allocator probe and the end-to-end tests"
 license = "MIT"
 
 [lib]
@@ -11,9 +11,11 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
-wcol-engine = { path = "../wcol-engine", features = ["coordinator-iterative-ffi"] }
+wcol-exec = { path = "../wcol-exec", features = ["coordinator-iterative-ffi"] }
 wcol-plan = { path = "../wcol-plan" }
-wcol-engine-v2 = { path = "../wcol-engine-v2" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dlmalloc = { version = "0.2", features = ["global"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -26,21 +28,15 @@ compact-parquet-thrift = "0.4.0"
 
 [features]
 default = []
-alloc-track-native = ["wcol-engine/alloc-track-native"]
-gzip = ["wcol-engine/gzip"]
+alloc-track-native = []
+gzip = ["wcol-exec/gzip"]
 native = []
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
-simd = ["wcol-engine/simd", "wcol-engine-v2/simd"]
+simd = ["wcol-exec/simd"]
 
 [[test]]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
-[[test]]
-name = "formats_no_query"
-path = "tests/runtime/formats_no_query.rs"
-[[test]]
-name = "dependency_boundaries"
-path = "tests/runtime/dependency_boundaries.rs"
 [[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"

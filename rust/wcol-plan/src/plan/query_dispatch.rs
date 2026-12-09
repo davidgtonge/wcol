@@ -20,13 +20,13 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{node_groups, node_scans, scan_output};
 use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
-use crate::program::{
-    groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
-};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
-use wcol_engine_v2::scan_task::program::{ScanProgram, ScanSource};
+use wcol_exec::program::{
+    groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+};
+use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
 use wcol_parquet::{plan_footer, Plan};
 
 /// One worker slot's scan and the reads the plan expects it to make.
@@ -219,7 +219,7 @@ fn v2_scan_program(
         filter,
         output,
     };
-    wcol_engine_v2::scan_task::task::check(&program).map_err(V2Refusal::ScanTask)?;
+    wcol_exec::tasks::scan::task::check(&program).map_err(V2Refusal::ScanTask)?;
     Ok(program)
 }
 

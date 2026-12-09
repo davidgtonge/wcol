@@ -23,9 +23,9 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
-use crate::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
-use crate::program::types::{Literal, Predicate, SortKey, SortTarget};
-use crate::program::NodeId;
+use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
+use wcol_exec::program::types::{Literal, Predicate, SortKey, SortTarget};
+use wcol_exec::program::NodeId;
 use wcol_parquet::Plan;
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.

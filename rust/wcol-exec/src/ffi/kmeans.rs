@@ -1,0 +1,304 @@
+//! The coordinator's K-means exports: merging residents' moments and samples, preparing,
+//! merging and updating centroids. Resident compute runs in the node build's tasks.
+//!
+//! # Safety
+//!
+//! Every export shares one contract: each `(ptr, len)` pair names `len` valid bytes in Wasm
+//! memory, a pointer passed to `wcs_dealloc` came from `wcs_alloc` with the same length, a
+//! handle pointer is null or live (not yet closed), and the host is single-threaded and never
+//! calls in re-entrantly.
+
+// The shared contract above covers each `unsafe extern "C"` export.
+#![allow(clippy::missing_safety_doc)]
+
+use super::memory::{clear_last_error, set_last_error, FfiSymbol};
+use std::cell::RefCell;
+
+use std::slice;
+
+use crate::kernels::kmeans::{IterativeKernel, KMeansConfig, KMeansKernel};
+
+use wcol_data::error::WcolError;
+
+fn ffi_fail(msg: &'static str) -> u32 {
+    set_last_error(WcolError::from(msg));
+    0
+}
+
+fn ffi_fail_msg(msg: impl Into<String>) -> u32 {
+    set_last_error(WcolError::msg(msg));
+    0
+}
+
+use crate::kernels::kmeans::wire::{
+    decode_kmeans_moments, encode_kmeans_moments, encode_kmeans_normalization, kmeans_normalization,
+};
+
+thread_local! {
+    static ITERATIVE_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Merge compact per-resident moments and bounded initialization samples in Rust.
+#[no_mangle]
+pub unsafe extern "C" fn wcol_iterative_kmeans_merge_moments(
+    left_ptr: *const u8,
+    left_len: u32,
+    right_ptr: *const u8,
+    right_len: u32,
+    dimensions: u32,
+) -> u32 {
+    if left_ptr.is_null() || right_ptr.is_null() || dimensions == 0 {
+        return ffi_fail("invalid K-means moments merge request");
+    }
+    let dims = dimensions as usize;
+    let (mut left, mut left_sample) =
+        match decode_kmeans_moments(slice::from_raw_parts(left_ptr, left_len as usize), dims) {
+            Ok(value) => value,
+            Err(error) => return ffi_fail_msg(error),
+        };
+    let (right, right_sample) =
+        match decode_kmeans_moments(slice::from_raw_parts(right_ptr, right_len as usize), dims) {
+            Ok(value) => value,
+            Err(error) => return ffi_fail_msg(error),
+        };
+    if let Err(error) = left.merge(&right) {
+        return ffi_fail_msg(format!("iterative moments merge: {error:?}"));
+    }
+    let remaining_rows = 4096usize.saturating_sub(left_sample.len() / dims);
+    left_sample.extend(right_sample.into_iter().take(dims * remaining_rows));
+    store_iterative_output(encode_kmeans_moments(&left, &left_sample))
+}
+
+/// Compute global normalization and deterministic initial centroids in Rust.
+#[no_mangle]
+pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
+    moments_ptr: *const u8,
+    moments_len: u32,
+    dimensions: u32,
+    clusters: u32,
+    max_iterations: u32,
+    tolerance: f64,
+    seed: u64,
+) -> u32 {
+    if moments_ptr.is_null()
+        || moments_len == 0
+        || dimensions == 0
+        || clusters == 0
+        || max_iterations == 0
+    {
+        return ffi_fail("invalid K-means prepare request");
+    }
+    let dims = dimensions as usize;
+    let (moments, sample) = match decode_kmeans_moments(
+        slice::from_raw_parts(moments_ptr, moments_len as usize),
+        dims,
+    ) {
+        Ok(value) => value,
+        Err(error) => return ffi_fail_msg(error),
+    };
+    if sample.is_empty() {
+        return ffi_fail("K-means initialization sample is empty");
+    }
+    let (means, scales) = kmeans_normalization(&moments);
+    let normalized: Vec<f32> = sample
+        .chunks_exact(dims)
+        .flat_map(|row| {
+            row.iter().enumerate().map(|(column, value)| {
+                if value.is_nan() || scales[column] == 0.0 {
+                    0.0
+                } else {
+                    ((value - means[column]) / scales[column]) as f32
+                }
+            })
+        })
+        .collect();
+    let kernel = KMeansKernel {
+        config: KMeansConfig {
+            clusters: clusters as usize,
+            dimensions: dims,
+            max_iterations,
+            tolerance,
+        },
+    };
+    let state = match kernel
+        .seeded_centroids(&normalized, seed)
+        .and_then(|state| kernel.encode_state(&state))
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return ffi_fail_msg(format!("iterative centroid seed: {error:?}")),
+    };
+    let normalization = encode_kmeans_normalization(&means, &scales);
+    let mut output = Vec::with_capacity(12 + state.len() + normalization.len());
+    output.extend_from_slice(b"WKP1");
+    output.extend_from_slice(&(state.len() as u32).to_le_bytes());
+    output.extend_from_slice(&state);
+    output.extend_from_slice(&(normalization.len() as u32).to_le_bytes());
+    output.extend_from_slice(&normalization);
+    store_iterative_output(output)
+}
+
+/// Merge two versioned K-means partials using the shared Rust kernel.
+#[no_mangle]
+pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
+    left_ptr: *const u8,
+    left_len: u32,
+    right_ptr: *const u8,
+    right_len: u32,
+    dimensions: u32,
+    clusters: u32,
+    max_iterations: u32,
+    tolerance: f64,
+) -> u32 {
+    if left_ptr.is_null()
+        || right_ptr.is_null()
+        || left_len == 0
+        || right_len == 0
+        || dimensions == 0
+        || clusters == 0
+        || max_iterations == 0
+    {
+        return ffi_fail("invalid iterative partial merge request");
+    }
+    let kernel = KMeansKernel {
+        config: KMeansConfig {
+            clusters: clusters as usize,
+            dimensions: dimensions as usize,
+            max_iterations,
+            tolerance,
+        },
+    };
+    let left = match kernel.decode_partial(slice::from_raw_parts(left_ptr, left_len as usize)) {
+        Ok(partial) => partial,
+        Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+    };
+    let right = match kernel.decode_partial(slice::from_raw_parts(right_ptr, right_len as usize)) {
+        Ok(partial) => partial,
+        Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+    };
+    match kernel
+        .merge(left, right)
+        .and_then(|partial| kernel.encode_partial(&partial))
+    {
+        Ok(output) => store_iterative_output(output),
+        Err(error) => ffi_fail_msg(format!("iterative partial merge: {error:?}")),
+    }
+}
+
+/// Apply one merged partial to global state. Output: `WKR1`, convergence byte, state length,
+/// encoded state, then this round's inertia as f64.
+#[no_mangle]
+pub unsafe extern "C" fn wcol_iterative_kmeans_update(
+    state_ptr: *const u8,
+    state_len: u32,
+    partial_ptr: *const u8,
+    partial_len: u32,
+    dimensions: u32,
+    clusters: u32,
+    max_iterations: u32,
+    tolerance: f64,
+) -> u32 {
+    if state_ptr.is_null()
+        || partial_ptr.is_null()
+        || state_len == 0
+        || partial_len == 0
+        || dimensions == 0
+        || clusters == 0
+        || max_iterations == 0
+    {
+        return ffi_fail("invalid iterative global update request");
+    }
+    let kernel = KMeansKernel {
+        config: KMeansConfig {
+            clusters: clusters as usize,
+            dimensions: dimensions as usize,
+            max_iterations,
+            tolerance,
+        },
+    };
+    let mut state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize))
+    {
+        Ok(state) => state,
+        Err(error) => return ffi_fail_msg(format!("iterative state decode: {error:?}")),
+    };
+    let partial =
+        match kernel.decode_partial(slice::from_raw_parts(partial_ptr, partial_len as usize)) {
+            Ok(partial) => partial,
+            Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+        };
+    let inertia = partial.inertia;
+    let converged = match kernel.update(&mut state, partial) {
+        Ok(converged) => converged,
+        Err(error) => return ffi_fail_msg(format!("iterative state update: {error:?}")),
+    };
+    let state = match kernel.encode_state(&state) {
+        Ok(state) => state,
+        Err(error) => return ffi_fail_msg(format!("iterative state encode: {error:?}")),
+    };
+    let mut output = Vec::with_capacity(17 + state.len());
+    output.extend_from_slice(b"WKR1");
+    output.push(u8::from(converged));
+    output.extend_from_slice(&(state.len() as u32).to_le_bytes());
+    output.extend_from_slice(&state);
+    output.extend_from_slice(&inertia.to_le_bytes());
+    store_iterative_output(output)
+}
+
+/// Decode global state inside Rust and serialize the centroid values for the model artifact.
+#[no_mangle]
+pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
+    state_ptr: *const u8,
+    state_len: u32,
+    dimensions: u32,
+    clusters: u32,
+    max_iterations: u32,
+    tolerance: f64,
+) -> u32 {
+    if state_ptr.is_null() || state_len == 0 || dimensions == 0 || clusters == 0 {
+        return ffi_fail("invalid iterative state serialization request");
+    }
+    let kernel = KMeansKernel {
+        config: KMeansConfig {
+            clusters: clusters as usize,
+            dimensions: dimensions as usize,
+            max_iterations: max_iterations.max(1),
+            tolerance,
+        },
+    };
+    let state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize)) {
+        Ok(state) => state,
+        Err(error) => return ffi_fail_msg(format!("iterative state decode: {error:?}")),
+    };
+    let values = state
+        .centroids
+        .iter()
+        .map(f64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    store_iterative_output(format!("{{\"centroids\":[{values}]}}").into_bytes())
+}
+
+fn store_iterative_output(output: Vec<u8>) -> u32 {
+    match u32::try_from(output.len()) {
+        Ok(len) => {
+            ITERATIVE_OUTPUT.with(|cell| *cell.borrow_mut() = output);
+            clear_last_error();
+            len
+        }
+        Err(_) => ffi_fail("iterative output exceeds 4 GiB"),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wcol_iterative_kmeans_output_ptr() -> *const u8 {
+    ITERATIVE_OUTPUT.with(|output| output.borrow().as_ptr())
+}
+
+/// Coordinator-only K-means kernel operations. Resident compute remains in the node bundle.
+pub static ITERATIVE_COORDINATOR_FFI: [FfiSymbol; 6] = [
+    FfiSymbol::of(wcol_iterative_kmeans_merge_moments as *const ()),
+    FfiSymbol::of(wcol_iterative_kmeans_prepare as *const ()),
+    FfiSymbol::of(wcol_iterative_kmeans_output_ptr as *const ()),
+    FfiSymbol::of(wcol_iterative_kmeans_merge as *const ()),
+    FfiSymbol::of(wcol_iterative_kmeans_update as *const ()),
+    FfiSymbol::of(wcol_iterative_kmeans_centroids_json as *const ()),
+];

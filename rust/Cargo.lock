@@ -464,11 +464,11 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "compact-parquet-thrift",
+ "dlmalloc",
  "serde",
  "serde_json",
  "wcol-data",
- "wcol-engine",
- "wcol-engine-v2",
+ "wcol-exec",
  "wcol-parquet",
  "wcol-plan",
 ]
@@ -486,8 +486,7 @@ dependencies = [
 name = "wcol-coordinator-wasm"
 version = "0.1.0"
 dependencies = [
- "wcol-engine",
- "wcol-engine-v2",
+ "wcol-exec",
  "wcol-plan",
 ]
 
@@ -499,35 +498,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "wcol-engine"
-version = "0.1.0"
-dependencies = [
- "compact-parquet-thrift",
- "dlmalloc",
- "thiserror",
- "wcol-data",
- "wcol-parquet",
- "wcol-predicate",
- "xxhash-rust",
-]
-
-[[package]]
-name = "wcol-engine-v2"
+name = "wcol-exec"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
  "wcol-aggregate",
  "wcol-data",
- "wcol-engine",
  "wcol-parquet",
+ "wcol-predicate",
 ]
 
 [[package]]
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
- "wcol-engine",
- "wcol-engine-v2",
+ "wcol-exec",
 ]
 
 [[package]]
@@ -551,8 +536,7 @@ dependencies = [
  "thiserror",
  "wcol-aggregate",
  "wcol-data",
- "wcol-engine",
- "wcol-engine-v2",
+ "wcol-exec",
  "wcol-parquet",
  "wcol-predicate",
 ]
@@ -572,8 +556,7 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "httparse",
- "wcol-engine",
- "wcol-engine-v2",
+ "wcol-exec",
 ]
 
 [[package]]

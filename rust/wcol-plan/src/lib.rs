@@ -1,10 +1,6 @@
-//! Coordinator planner. Depends on `wcol-engine`. The engine does not depend on this crate.
+//! Coordinator planner: SQL parsing, logical and physical planning, and the job graph. It
+//! emits the programs `wcol-exec` runs; `wcol-exec` does not depend on it.
 
 #![deny(unused, dead_code)]
-
-pub use wcol_engine::exec;
-pub use wcol_engine::formats;
-pub use wcol_engine::ops;
-pub use wcol_engine::program;
 
 pub mod plan;

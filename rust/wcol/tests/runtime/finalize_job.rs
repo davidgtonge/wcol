@@ -8,9 +8,10 @@ mod jobs;
 use std::path::PathBuf;
 
 use jobs::{native, run_finaliser};
-use wcol::plan::result::rows_json;
-use wcol::plan::{plan_query_job, ExecutionPlan, Order, PhysicalPlannerConfig, RootOutputKind};
+use wcol::run_native::Order;
 use wcol_parquet::open_plan;
+use wcol_plan::plan::result::rows_json;
+use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind};
 
 fn fixture() -> PathBuf {
     fixture_named("duckdb_nulls.parquet")
@@ -58,7 +59,7 @@ fn job_json(sql: &str, nodes: u32) -> String {
         .unwrap()
         .slot;
     if producers > 1 {
-        assert_ne!(root_slot, wcol::plan::COORDINATOR_SLOT, "{sql}");
+        assert_ne!(root_slot, wcol_plan::plan::COORDINATOR_SLOT, "{sql}");
         assert!(tasks
             .iter()
             .filter(|t| t.id != root_task_id)

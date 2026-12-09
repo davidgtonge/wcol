@@ -64,13 +64,12 @@ function classifySymbol(name) {
   if (name.startsWith("code[")) return "code (stripped index)";
   if (name.includes("compact_parquet_thrift")) return "dep: compact-parquet-thrift";
   if (name.includes("dlmalloc")) return "dep: dlmalloc";
-  if (name.startsWith("wcol_engine::exec::")) return "engine: exec";
-  if (name.startsWith("wcol_engine::formats::")) return "engine: formats (parquet)";
-  if (name.startsWith("wcol_engine::ops::")) return "engine: ops";
-  if (name.startsWith("wcol_engine::stream::")) return "engine: stream";
-  if (name.startsWith("wcol_engine::spill::")) return "engine: spill";
-  if (name.startsWith("wcol_engine::program::")) return "engine: program (wire)";
-  if (name.startsWith("wcol_engine::")) return "engine: other";
+  for (const module of ["tasks", "kernels", "program", "transport", "ffi"]) {
+    if (name.startsWith(`wcol_exec::${module}::`)) return `exec: ${module}`;
+  }
+  for (const crate of ["wcol_exec", "wcol_data", "wcol_parquet", "wcol_predicate", "wcol_aggregate", "wcol_plan"]) {
+    if (name.startsWith(`${crate}::`)) return crate.replace("_", "-");
+  }
   if (name.startsWith("wcs_") || name.startsWith("wcol_")) return "ffi export body";
   if (name.startsWith("<core::") || name.startsWith("core::")) return "rust core";
   return "other";

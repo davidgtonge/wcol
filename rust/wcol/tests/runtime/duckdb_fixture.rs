@@ -14,7 +14,7 @@ mod jobs;
 
 use jobs::{fixture_path, json_body, native_answer, plan};
 use serde_json::{json, Value};
-use wcol::plan::Order;
+use wcol::run_native::Order;
 
 /// The rows of `sql` over fixture `name`, its scan reading batches of `batch_rows` rows.
 fn rows(name: &str, sql: &str, batch_rows: u32) -> Vec<Value> {

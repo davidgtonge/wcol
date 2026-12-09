@@ -16,11 +16,9 @@ pub mod query_dispatch;
 pub mod range_sample;
 pub mod range_sort;
 pub mod result;
-pub mod run_native;
 pub mod scans;
 pub mod sql_parser;
 
-pub use crate::program::stream_program;
 pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
 };
@@ -49,6 +47,6 @@ pub use query_dispatch::{
     catalog_from_footer, plan_query_dispatch_wire, plan_query_graph, plan_query_job, plan_sql,
     NodeProgram,
 };
-pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use stream_program::PlanCursor;
-pub use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+pub use wcol_exec::program::stream_program;
+pub use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};

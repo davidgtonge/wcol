@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan::host::V2Refusal;
-use crate::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -141,10 +141,7 @@ fn final_aggregate(plan: &WcolPhysicalPlan) -> Result<(Vec<u32>, Vec<AggExpr>), 
 
 /// The task at the root of `producer_count` streams of row frames, a row query's, a late
 /// read's or a range's, running `steps` over them: the row finaliser.
-pub(crate) fn row_root_program(
-    producer_count: u32,
-    steps: Vec<CoordinatorStep>,
-) -> FinaliseProgram {
+pub fn row_root_program(producer_count: u32, steps: Vec<CoordinatorStep>) -> FinaliseProgram {
     FinaliseProgram {
         producer_count,
         input: FinaliseInput::Rows,
@@ -165,7 +162,7 @@ pub(super) fn v2_finaliser_program(
     aggregates: Vec<AggExpr>,
     steps: Vec<CoordinatorStep>,
 ) -> Result<FinaliseProgram, V2Refusal> {
-    wcol_engine_v2::reducer_v2::schema(&group_by, &aggregates, &catalog)
+    wcol_exec::tasks::reduce::schema(&group_by, &aggregates, &catalog)
         .map_err(V2Refusal::Finaliser)?;
     Ok(FinaliseProgram {
         producer_count,
@@ -210,7 +207,7 @@ pub(super) fn hash_reducer(
             .filter(|_| v2_rank_fits(reducer.skip, reducer.fetch)),
         ..reducer
     };
-    wcol_engine_v2::reducer_v2::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
+    wcol_exec::tasks::reduce::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
     Ok(reducer)
 }
 
@@ -270,7 +267,7 @@ pub(crate) fn build_hash_graph(
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
     let emit_aggregates =
-        (family_count > 1).then(|| wcol_engine_v2::reducer_v2::folded(&aggregate.1));
+        (family_count > 1).then(|| wcol_exec::tasks::reduce::folded(&aggregate.1));
     let send_partials = scans_send_partials(plan, &programs);
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let mut tasks = scan_tasks(programs, false);
@@ -323,7 +320,7 @@ pub(crate) fn build_hash_graph(
     }
     // The v2 host's finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
     // Complementary producers pad to this union schema; the scanner does not know why.
-    let emit_folded = wcol_engine_v2::reducer_v2::folded(&aggregate.1);
+    let emit_folded = wcol_exec::tasks::reduce::folded(&aggregate.1);
     let v2_finaliser = |producer_count, input| {
         v2_finaliser_program(
             producer_count,

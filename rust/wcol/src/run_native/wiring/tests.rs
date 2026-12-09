@@ -1,0 +1,144 @@
+use super::*;
+use wcol_plan::plan::execution_graph::{row_root_program, EdgeTransport, SlotId, TaskProgram};
+
+fn task(id: u32) -> ExecutionTask {
+    ExecutionTask {
+        id,
+        slot: SlotId(id),
+        program: TaskProgram::Finaliser(row_root_program(0, Vec::new())),
+        request_count: 0,
+        fetched_bytes: 0,
+        work: None,
+    }
+}
+
+fn edge(from: u32, to: u32, partition: u32) -> ExecutionEdge {
+    ExecutionEdge {
+        from,
+        to,
+        transport: EdgeTransport::InProcess,
+        partition,
+    }
+}
+
+fn ports(inputs: u32, outputs: u32, sink: bool, tier: u32) -> TaskPorts {
+    TaskPorts {
+        inputs,
+        outputs,
+        sink,
+        tier,
+    }
+}
+
+#[test]
+fn a_hash_graph_leaves_scans_by_partition_and_enters_in_edge_order() {
+    // Scans 1 and 2, reducers 3 and 4, root 5; the plan lists the root first.
+    let tasks = [task(5), task(1), task(2), task(3), task(4)];
+    let edges = [
+        edge(1, 3, 0),
+        edge(2, 3, 0),
+        edge(1, 4, 1),
+        edge(2, 4, 1),
+        edge(4, 5, WHOLE_STREAM),
+        edge(3, 5, WHOLE_STREAM),
+    ];
+    let wiring = wire(&tasks, &edges).unwrap();
+    assert_eq!(
+        wiring.tasks,
+        [
+            ports(2, 1, true, 2),
+            ports(0, 2, false, 0),
+            ports(0, 2, false, 0),
+            ports(2, 1, false, 1),
+            ports(2, 1, false, 1),
+        ]
+    );
+    let w = |from, output, to, input| Wire {
+        from,
+        output,
+        to,
+        input,
+    };
+    assert_eq!(
+        wiring.wires,
+        [
+            w(1, 0, 3, 0),
+            w(2, 0, 3, 1),
+            w(1, 1, 4, 0),
+            w(2, 1, 4, 1),
+            w(4, 0, 0, 0),
+            w(3, 0, 0, 1),
+        ]
+    );
+}
+
+#[test]
+fn a_task_with_no_edges_is_a_sink_on_one_port() {
+    let wiring = wire(&[task(1), task(2)], &[]).unwrap();
+    assert_eq!(wiring.tasks, [ports(0, 1, true, 0), ports(0, 1, true, 0)]);
+    assert!(wiring.wires.is_empty());
+}
+
+#[test]
+fn a_tier_is_the_longest_path_from_a_scan() {
+    // 1 → 2 → 3, and 1 → 3 directly.
+    let edges = [
+        edge(1, 2, WHOLE_STREAM),
+        edge(2, 3, WHOLE_STREAM),
+        edge(1, 3, 0),
+    ];
+    let err = wire(&[task(1), task(2), task(3)], &edges).unwrap_err();
+    assert!(
+        err.contains("both its whole stream and partitions"),
+        "{err}"
+    );
+    let edges = [edge(2, 3, WHOLE_STREAM), edge(1, 2, 0), edge(1, 3, 1)];
+    let wiring = wire(&[task(1), task(2), task(3)], &edges).unwrap();
+    let tiers: Vec<u32> = wiring.tasks.iter().map(|t| t.tier).collect();
+    assert_eq!(tiers, [0, 1, 2]);
+    // Two scans: 1 → 2 → 3 and 4 → 3. Task 3 is tier 2 whichever scan is placed last.
+    for tasks in [
+        [task(4), task(1), task(2), task(3)],
+        [task(1), task(4), task(2), task(3)],
+    ] {
+        let edges = [
+            edge(1, 2, WHOLE_STREAM),
+            edge(2, 3, WHOLE_STREAM),
+            edge(4, 3, WHOLE_STREAM),
+        ];
+        let wiring = wire(&tasks, &edges).unwrap();
+        let tier = |id: u32| {
+            let at = tasks.iter().position(|t| t.id == id).unwrap();
+            wiring.tasks[at].tier
+        };
+        assert_eq!([tier(1), tier(4), tier(2), tier(3)], [0, 0, 1, 2]);
+    }
+}
+
+#[test]
+fn graphs_the_ports_cannot_carry_are_refused() {
+    let cases: [(&[ExecutionTask], &[ExecutionEdge], &str); 6] = [
+        (&[task(1), task(1)], &[], "repeats a task id"),
+        (&[task(1)], &[edge(1, 9, WHOLE_STREAM)], "does not have"),
+        (&[task(1)], &[edge(1, 1, WHOLE_STREAM)], "feeds itself"),
+        (
+            &[task(1), task(2), task(3)],
+            &[edge(1, 2, WHOLE_STREAM), edge(1, 3, WHOLE_STREAM)],
+            "exactly one edge",
+        ),
+        (
+            &[task(1), task(2)],
+            &[edge(1, 2, 0), edge(1, 2, 2)],
+            "exactly one edge",
+        ),
+        (
+            &[task(1), task(2)],
+            &[edge(1, 2, WHOLE_STREAM), edge(2, 1, WHOLE_STREAM)],
+            "cycle",
+        ),
+    ];
+    for (tasks, edges, why) in cases {
+        let err = wire(tasks, edges).unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}

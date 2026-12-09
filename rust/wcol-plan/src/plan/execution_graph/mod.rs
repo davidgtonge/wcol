@@ -5,10 +5,10 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
 use crate::plan::query_dispatch::NodeProgram;
-use crate::program::{CoordinatorStep, HashReducerProgram};
-use wcol_engine_v2::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
-use wcol_engine_v2::scan_task::program::{encode_scan_program, ScanProgram};
-use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+use wcol_exec::program::{CoordinatorStep, HashReducerProgram};
+use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
+use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
 fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> Result<(), String> {
@@ -84,7 +84,7 @@ impl TaskProgram {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Scan(scan) => encode_scan_program(scan),
-            Self::Reducer(reducer) => wcol_engine_v2::reducer_v2::encode_program(reducer),
+            Self::Reducer(reducer) => wcol_exec::tasks::reduce::encode_program(reducer),
             Self::Finaliser(finaliser) => encode_finalise_program(finaliser),
         }
     }
@@ -253,5 +253,6 @@ mod builders;
 mod tests;
 mod wire;
 
+pub use builders::row_root_program;
 pub(crate) use builders::*;
 pub use wire::*;

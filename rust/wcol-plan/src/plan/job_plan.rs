@@ -18,8 +18,8 @@ use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::result::{encode_result_columns, ResultColumn};
 use crate::plan::sql_parser::KMeansOptions;
-use crate::program::coordinator::CoordinatorStep;
-use wcol_engine_v2::scan_task::program::{RowSend, Rows, ScanOutput};
+use wcol_exec::program::coordinator::CoordinatorStep;
+use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
 use wcol_parquet::Plan;
 
 /// One footer the host read, in [`job_sources`] order.
@@ -97,7 +97,7 @@ pub fn plan_job(
     hash_reducers: Option<u32>,
     job_body: &str,
 ) -> Result<JobPlan, String> {
-    let host_stream_cap = wcol_engine_v2::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+    let host_stream_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
         return Err(format!(
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
@@ -158,7 +158,7 @@ pub fn plan_job(
                 for task in tasks.iter_mut() {
                     keep_resident(
                         &mut task.program,
-                        wcol_engine::ops::iterative::KMeansConfig {
+                        wcol_exec::kernels::kmeans::KMeansConfig {
                             dimensions: columns.len(),
                             clusters: options.clusters as usize,
                             max_iterations: options.max_iterations,
@@ -308,7 +308,7 @@ fn late_output_plan(bucket: &str, prefix: &str, job_body: &str) -> OutputPlan {
 /// Make `program`, a scan of a model's rows, keep them for its k-means instead of sending them.
 fn keep_resident(
     program: &mut TaskProgram,
-    kmeans: wcol_engine::ops::iterative::KMeansConfig,
+    kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
 ) -> Result<(), String> {
     let TaskProgram::Scan(scan) = program else {
         return Err("a model reads its rows with scan tasks".into());

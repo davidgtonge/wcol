@@ -1,6 +1,6 @@
 //! The logical plan: what a query asks of one table, without storage.
 
-use crate::program::types::{AggExpr, Predicate, SortKey};
+use wcol_exec::program::types::{AggExpr, Predicate, SortKey};
 
 /// What a query asks of one table: a scan, its filter, its rows' projection or an aggregate,
 /// then a sort and a limit, each at most once and in that order. Byte offsets and node ids are

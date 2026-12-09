@@ -2,8 +2,7 @@
 members = [
   "wcol",
   "wcol-data",
-  "wcol-engine",
-  "wcol-engine-v2",
+  "wcol-exec",
   "wcol-plan",
   "wcol-node-wasm",
   "wcol-coordinator-wasm",
@@ -31,12 +30,10 @@ opt-level = 1
 [profile.dev.package.crc32fast]
 opt-level = 1
 # wcol's job_plan and plan_execution_equivalence tests run ClickBench jobs over the hits subset
-# on both engines: at opt-level 1 they take 18 s rather than 65 s each.
+# at opt-level 1 they take 18 s rather than 65 s each.
 [profile.dev.package.wcol-data]
 opt-level = 1
-[profile.dev.package.wcol-engine]
-opt-level = 1
-[profile.dev.package.wcol-engine-v2]
+[profile.dev.package.wcol-exec]
 opt-level = 1
 [profile.dev.package.wcol-aggregate]
 opt-level = 1

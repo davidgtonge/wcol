@@ -4,7 +4,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, AggExpr, AggKind, ChunkMeta, CmpOp, Compare, ParquetMetadataCatalog,
     ParquetObject, PhysicalPlannerConfig, SortTarget, TableMeta,
 };
-use crate::program::ScanV2;
+use wcol_exec::program::ScanV2;
 
 fn sample_meta() -> ParquetMetadataCatalog {
     let chunk = |column, row_group, offset| ChunkMeta {

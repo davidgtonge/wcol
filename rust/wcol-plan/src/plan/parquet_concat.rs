@@ -2,8 +2,8 @@
 //! row groups, in shard order, into one file without decoding a page.
 
 use crate::plan::sql_parser::ColumnKind;
-use crate::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
 use wcol_data::catalog::CatalogColumn;
+use wcol_exec::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
@@ -109,8 +109,8 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{decode_page_copy, PlanCursor};
     use std::path::PathBuf;
+    use wcol_exec::program::{decode_page_copy, PlanCursor};
     use wcol_parquet::open_plan;
 
     /// The fixture's footer as one of our own shards: page copy only takes the

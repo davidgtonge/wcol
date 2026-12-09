@@ -1,14 +1,14 @@
 //! Execution graph shape for hash shard export and range-sort parquet.
 
 use std::path::PathBuf;
-use wcol::plan::execution_graph::{
+use wcol_exec::tasks::finalise::FinaliseInput;
+use wcol_parquet::{open_plan, plan_footer};
+use wcol_plan::plan::execution_graph::{
     plan_range_exchange, ExecutionPlan, RootOutputKind, WHOLE_STREAM,
 };
-use wcol::plan::job::{JobRequest, NamedObject, ObjectLocation};
-use wcol::plan::job_plan::{plan_job, JobFooter, JobPlan};
-use wcol::plan::{PhysicalPlannerConfig, TaskProgram};
-use wcol_engine_v2::finalise::FinaliseInput;
-use wcol_parquet::{open_plan, plan_footer};
+use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
+use wcol_plan::plan::job_plan::{plan_job, JobFooter, JobPlan};
+use wcol_plan::plan::{PhysicalPlannerConfig, TaskProgram};
 
 fn duckdb_footer() -> JobFooter {
     let path =
@@ -94,7 +94,7 @@ fn ordered_parquet_scan_plans_range_exchange() {
     };
     let sql = "SELECT d, p FROM t ORDER BY d, p";
     let (_, plan) =
-        wcol::plan::plan_query_graph(sql, "t.parquet", &footer, 4, 1024, &config).unwrap();
+        wcol_plan::plan::plan_query_graph(sql, "t.parquet", &footer, 4, 1024, &config).unwrap();
     assert!(
         plan_range_exchange(&plan).is_some(),
         "multi-node ordered parquet should plan range exchange"

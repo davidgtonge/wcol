@@ -2,29 +2,21 @@
 
 #![deny(unused, dead_code)]
 
-pub use wcol_engine::exec;
-pub use wcol_engine::formats;
-pub use wcol_engine::ops;
-pub use wcol_engine::program;
-pub use wcol_plan::plan;
+pub mod alloc_track;
+pub mod run_native;
 
 /// Keep engine and planner C exports in the cdylib. Copying the pointer tables
 /// emits relocations so `--gc-sections` does not drop `no_mangle` symbols that
 /// live in the rlib dependencies.
 #[allow(dead_code)]
 #[used]
-static KEEP_ENGINE_FFI: [wcol_engine::exec::runtime::ffi::FfiSymbol;
-    wcol_engine::exec::runtime::ffi::NODE_EXPORTED_FFI_LEN] =
-    wcol_engine::exec::runtime::ffi::NODE_EXPORTED_FFI;
+static KEEP_ENGINE_FFI: [wcol_exec::ffi::memory::FfiSymbol;
+    wcol_exec::ffi::memory::NODE_EXPORTED_FFI_LEN] = wcol_exec::ffi::memory::NODE_EXPORTED_FFI;
 #[allow(dead_code)]
 #[used]
-static KEEP_ITERATIVE_FFI: [wcol_engine::exec::runtime::ffi::FfiSymbol; 6] =
-    wcol_engine::exec::runtime::ffi::ITERATIVE_COORDINATOR_FFI;
+static KEEP_ITERATIVE_FFI: [wcol_exec::ffi::memory::FfiSymbol; 6] =
+    wcol_exec::ffi::kmeans::ITERATIVE_COORDINATOR_FFI;
 #[allow(dead_code)]
 #[used]
 static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
     wcol_plan::plan::host_ffi::EXPORTED_FFI_LEN] = wcol_plan::plan::host_ffi::EXPORTED_FFI;
-
-pub use exec::runtime::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
-pub use ops::query::SelectionMask;
-pub use wcol_engine::spill;

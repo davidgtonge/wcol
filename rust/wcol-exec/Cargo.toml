@@ -1,0 +1,24 @@
+[package]
+name = "wcol-exec"
+version = "0.1.0"
+edition = "2021"
+description = "Execution: the stream pool's tasks, the kernels they call, their programs, ports and spill, and the Wasm exports"
+license = "MIT"
+
+[dependencies]
+wcol-data = { path = "../wcol-data" }
+wcol-aggregate = { path = "../wcol-aggregate" }
+wcol-predicate = { path = "../wcol-predicate" }
+# The scan task's source. Gzip pages come with `gzip`, so the default Wasm stays Snappy only.
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
+# The Parquet concat's footer.
+compact-parquet-thrift = "0.4.0"
+
+[features]
+default = []
+# Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33).
+gzip = ["wcol-parquet/gzip"]
+# The coordinator's K-means exports. The node cdylib leaves this off.
+coordinator-iterative-ffi = []
+# Portable SIMD in wcol-parquet / wcol-predicate. Requires nightly-2026-05-01.
+simd = ["wcol-parquet/simd"]

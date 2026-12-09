@@ -2,7 +2,7 @@
 //! and a row top-k.
 
 use super::*;
-use crate::program::types::check_aggregates;
+use wcol_exec::program::types::check_aggregates;
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
 /// column suits it, the scan's columns are ascending, every column an operator reads is

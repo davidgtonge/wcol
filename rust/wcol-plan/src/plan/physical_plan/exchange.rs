@@ -32,7 +32,7 @@ pub(super) fn range_exchange_for(
     let keys = plan.sort.clone();
     let partitions = crate::plan::range_sort::partition_count_for_sort(
         estimated_sort_bytes.max(1),
-        wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
+        wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
     );
     crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
         .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
@@ -130,10 +130,11 @@ pub(super) fn hash_exchange_for(
         return Ok(None);
     }
     let families =
-        wcol_engine_v2::scan_task::program::scan_computations(&agg.group_by, &agg.aggregates)
+        wcol_exec::tasks::scan::program::scan_computations(&agg.group_by, &agg.aggregates)
             .len()
             .max(1) as u32;
-    let port_cap = (wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32 / families).max(1);
+    let port_cap =
+        (wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32 / families).max(1);
     // COUNT(DISTINCT) beside SUM/COUNT/AVG is summable once each (group, value) is on one
     // reducer. The estimate then includes the distinct column, so a value with no footer
     // bound cannot stay on the gather plan. Every aggregate partitions: an approximate
@@ -156,7 +157,7 @@ pub(super) fn hash_exchange_for(
                     "hash reducer override must be a power of two",
                 ));
             }
-            if fixed as usize > wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS
+            if fixed as usize > wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS
                 || fixed > port_cap
             {
                 return Err(PlanError::Unsupported(

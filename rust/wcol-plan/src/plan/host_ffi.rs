@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::slice;
 
 use wcol_data::error::WcolError;
-use wcol_engine::exec::runtime::ffi::{clear_last_error, set_last_error};
+use wcol_exec::ffi::memory::{clear_last_error, set_last_error};
 
 thread_local! {
     static PLAN_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };

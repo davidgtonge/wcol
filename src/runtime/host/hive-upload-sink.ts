@@ -1,6 +1,6 @@
 /**
  * Splits a partitioned Parquet sink's output into objects. The engine frames its files
- * (`rust/wcol-engine/src/formats/parquet/partitioned.rs`); this reads only the framing:
+ * (`rust/wcol-exec/src/tasks/row_sink/partitioned.rs`); this reads only the framing:
  *
  *   OPEN  u8 1, u32 slot, u32 len, path   a file under `path` (`Name=value/...`)
  *   DATA  u8 2, u32 slot, u32 len, bytes  its next bytes

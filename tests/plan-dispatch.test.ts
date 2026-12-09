@@ -44,7 +44,7 @@ function fileReader(file: string) {
 }
 
 /**
- * Opcodes the stream pool runs for a query (rust/wcol-engine/src/program/stream_program.rs): 18
+ * Opcodes the stream pool runs for a query (rust/wcol-exec/src/program/stream_program.rs): 18
  * is a hash reducer, 19 a scan, 20 a finaliser.
  */
 const NODE_OPCODES = new Set([18, 19, 20]);

@@ -11,9 +11,8 @@ name = "wcol_node"
 crate-type = ["cdylib"]
 
 [dependencies]
-wcol-engine = { path = "../wcol-engine" }
-wcol-engine-v2 = { path = "../wcol-engine-v2" }
+wcol-exec = { path = "../wcol-exec" }
 
 [features]
 # `node scripts/build-split-wasm.mjs node gzip`. The coordinator Wasm does not scan.
-gzip = ["wcol-engine/gzip"]
+gzip = ["wcol-exec/gzip"]

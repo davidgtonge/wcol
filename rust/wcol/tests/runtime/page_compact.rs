@@ -7,9 +7,11 @@ use compact_parquet_thrift::encode::{
     UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
-use wcol::plan::concat_program_from_footers;
-use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
+use wcol_exec::transport::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+};
 use wcol_parquet::open_plan;
+use wcol_plan::plan::concat_program_from_footers;
 
 fn write_three_row_group_fixture(path: &PathBuf) {
     write_fixture(

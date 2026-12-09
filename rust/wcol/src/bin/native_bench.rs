@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use wcol::formats::parquet::alloc_track;
-use wcol::plan::job_plan::{
+use wcol::alloc_track;
+use wcol::run_native::{run_native, NativeRun, Order};
+use wcol_parquet::plan_footer;
+use wcol_plan::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
-use wcol::plan::result::rows_json;
-use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order, TaskProgram};
-use wcol_parquet::plan_footer;
+use wcol_plan::plan::result::rows_json;
+use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -310,7 +311,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     split.insert("other".into(), json!(ms(wall.saturating_sub(counted))));
     let tasks: usize = graphs.iter().map(|graph| graph.ops.len()).sum();
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
-    let mut pipeline = wcol_engine_v2::stream_pool::PipelineStats::default();
+    let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_open_bytes = Vec::new();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
@@ -424,8 +425,8 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
 /// Each scan memory part's reservation beside the most of it a scan held (`null` where use
 /// is not measured: those parts are used whole).
 fn scan_memory(
-    m: &wcol_engine_v2::scan_task::ScanMemory,
-    scanner: &wcol_engine_v2::scan_task::Counters,
+    m: &wcol_exec::tasks::scan::ScanMemory,
+    scanner: &wcol_exec::tasks::scan::Counters,
 ) -> Value {
     let r = m.reserved;
     let part = |reserved: usize, peak: Option<u64>| json!({ "reserved": reserved, "peak": peak });

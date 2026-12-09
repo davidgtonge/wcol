@@ -11,6 +11,5 @@ name = "wcol_coordinator"
 crate-type = ["cdylib"]
 
 [dependencies]
-wcol-engine = { path = "../wcol-engine", features = ["coordinator-iterative-ffi"] }
+wcol-exec = { path = "../wcol-exec", features = ["coordinator-iterative-ffi"] }
 wcol-plan = { path = "../wcol-plan" }
-wcol-engine-v2 = { path = "../wcol-engine-v2" }

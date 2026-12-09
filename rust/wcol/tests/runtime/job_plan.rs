@@ -16,15 +16,16 @@ use jobs::{
     fixture_path, footer, footer_bytes, hits_subset_path, job, json_body, json_job, json_rows,
     native, native_answer, native_orders, query, same_answer,
 };
-use wcol::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
-use wcol::plan::result::rows_json;
-use wcol::plan::{
-    run_native, ExecutionPlan, ExecutionTask, NativeError, Order, RootOutputKind, TaskProgram,
+use wcol::run_native::{run_native, NativeError, Order};
+use wcol_exec::program::coordinator::CoordinatorStep;
+use wcol_exec::tasks::scan::program::ScanProgram;
+use wcol_exec::transport::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
-use wcol::program::coordinator::CoordinatorStep;
-use wcol_engine_v2::scan_task::program::ScanProgram;
-use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 use wcol_parquet::plan_footer;
+use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
+use wcol_plan::plan::result::rows_json;
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
 const NULLS: &str = "duckdb_nulls.parquet";
 
@@ -63,8 +64,8 @@ fn is_reducer(task: &ExecutionTask) -> bool {
 }
 
 /// Where each of `exec`'s v2 scan tasks sends its rows.
-fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_engine_v2::scan_task::program::RowSend> {
-    use wcol_engine_v2::scan_task::program::ScanOutput;
+fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowSend> {
+    use wcol_exec::tasks::scan::program::ScanOutput;
     scan_tasks(exec)
         .into_iter()
         .map(|(_, scan)| match &scan.output {
@@ -358,7 +359,7 @@ fn finaliser_concat_copies_every_input_into_one_file() {
         .iter()
         .map(|file| footer(file).plan)
         .collect();
-    let program = wcol::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
+    let program = wcol_plan::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
     // Both inputs are the same file, so one file answers every source's reads.
     let merged = run_pool(input, &program, &[], 1).remove(0);
     let read = |bytes: &[u8]| -> serde_json::Value {
@@ -423,8 +424,8 @@ fn create_model_plans_its_select_as_a_row_graph() {
 /// and sample, then the rounds' partials, without reads.
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
-    use wcol::ops::iterative::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
-    use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
+    use wcol_exec::kernels::kmeans::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
+    use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {
@@ -531,8 +532,8 @@ fn full_hits_footer() -> wcol_parquet::Plan {
 }
 
 fn hits_exchange_keys(sql: &str) -> Vec<u32> {
-    use wcol::plan::physical_plan::OpKind;
-    use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::physical_plan::OpKind;
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
@@ -565,7 +566,7 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
 /// a scan over the limit is a plan error.
 #[test]
 fn scans_are_sized_at_dispatch_or_refused() {
-    use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
@@ -637,10 +638,12 @@ fn scans_are_sized_at_dispatch_or_refused() {
 /// read back in small batches.
 #[test]
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
-    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS};
-    use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
-    use wcol::program::row_id::{row_id, RowPosition};
     use wcol_data::RowBatchWcsEgress;
+    use wcol_exec::program::row_id::{row_id, RowPosition};
+    use wcol_plan::plan::late_rows::{
+        plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS,
+    };
+    use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
@@ -708,8 +711,8 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
-    use wcol::plan::physical_plan::OpKind;
-    use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::physical_plan::OpKind;
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(64);
@@ -755,12 +758,12 @@ fn full_hits_distinct_exchange_keys() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
-    use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
-    use wcol::plan::physical_plan::OpKind;
-    use wcol::plan::PhysicalPlannerConfig;
-    use wcol::program::row_id::{row_id, RowPosition};
     use wcol_data::OwnedWcolBatch;
     use wcol_data::RowBatchWcsEgress;
+    use wcol_exec::program::row_id::{row_id, RowPosition};
+    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
+    use wcol_plan::plan::physical_plan::OpKind;
+    use wcol_plan::plan::PhysicalPlannerConfig;
     let footer = full_hits_footer();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
@@ -843,7 +846,7 @@ fn full_hits_wide_topk_reads_rows_late() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_grouped_sketches_partition_by_size() {
-    use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
     let footer = full_hits_footer();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let reducers = |sql: &str| {
@@ -1117,7 +1120,7 @@ fn answer_of(rows: &[String]) -> String {
 /// exports write their frames (`tests/parquet-partition-by.test.ts` reads them back).
 #[test]
 fn exports_write_duckdbs_rows() {
-    use wcol_engine_v2::scan_task::program::RowSend;
+    use wcol_exec::tasks::scan::program::RowSend;
     type Sends = fn(&RowSend) -> bool;
     let file = fixture();
     let parquet: Sends = |send| matches!(send, RowSend::Parquet { partition_columns, .. } if partition_columns.is_empty());
@@ -1178,8 +1181,8 @@ fn exports_write_duckdbs_rows() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
-    use wcol::plan::result::ResultColumn;
-    use wcol_engine_v2::scan_task::program::{RowSend, ScanOutput};
+    use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
+    use wcol_plan::plan::result::ResultColumn;
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
     let queries = [
@@ -1256,8 +1259,8 @@ fn range_scans_send_each_row_to_one_range() {
 /// shard export task's (`node/reducer.ts`), so a concat over them would miss the parts.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
-    use wcol::plan::execution_graph::parquet_export_shard_task_ids;
-    use wcol::plan::output_plan::OutputFinalizer;
+    use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
+    use wcol_plan::plan::output_plan::OutputFinalizer;
     let file = fixture();
     let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     for (sql, hints, nodes, writers) in [
@@ -1354,7 +1357,7 @@ fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
 
 /// `exec` is a read-back graph: its scan tasks, if any, read `READ_BACK_BATCH_ROWS`.
 fn assert_reads_back(exec: &ExecutionPlan, body: &str) {
-    use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
+    use wcol_plan::plan::late_rows::READ_BACK_BATCH_ROWS;
     assert!(
         matches!(exec, ExecutionPlan::Graph { .. }),
         "{body}: a read-back graph"
@@ -1493,7 +1496,7 @@ fn a_late_read_of_no_rows_answers_empty() {
 
 /// How many of `exec`'s v2 scan tasks combine.
 fn combines_in(exec: &ExecutionPlan) -> usize {
-    use wcol_engine_v2::scan_task::program::ScanOutput;
+    use wcol_exec::tasks::scan::program::ScanOutput;
     scan_tasks(exec)
         .iter()
         .filter(|(_, scan)| matches!(scan.output, ScanOutput::Combine(_)))

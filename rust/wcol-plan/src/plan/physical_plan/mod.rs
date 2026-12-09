@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-pub use crate::program::types::{
+pub use wcol_exec::program::types::{
     AggExpr, AggKind, ByteSpan, CmpOp, Compare, DecodeGroup, FetchPiece, FetchRequest, Literal,
     LogicalRead, NodeId, Predicate, SortKey, SortTarget,
 };

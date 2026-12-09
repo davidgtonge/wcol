@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use wcol::plan::{
+use wcol_plan::plan::{
     lower_to_physical, plan_sql, NodeId, ParquetMetadataCatalog, PhysicalPlannerConfig,
 };
 

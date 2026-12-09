@@ -6,9 +6,9 @@ mod jobs;
 
 use jobs::{hits_subset_path, query};
 use serde_json::{json, Value};
-use wcol::plan::result::i64_column_values;
-use wcol::plan::{plan_query_graph, ExecutionPlan, PhysicalPlannerConfig};
 use wcol_parquet::open_plan;
+use wcol_plan::plan::result::i64_column_values;
+use wcol_plan::plan::{plan_query_graph, ExecutionPlan, PhysicalPlannerConfig};
 
 const Q8: &str = "SELECT AdvEngineID, COUNT(*) FROM t WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC";
 const Q3: &str = "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM t";

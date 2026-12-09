@@ -226,7 +226,7 @@ impl<'a> Executor<'a> {
             let slots = Slots::for_ports(ports.inputs as usize, ports.outputs as usize);
             let live = alloc_track::snapshot().live_bytes;
             let session = StreamPoolSession::open_graph(
-                &task.program,
+                &task.program.encode(),
                 ports.inputs,
                 ports.outputs,
                 slots.input as u32,

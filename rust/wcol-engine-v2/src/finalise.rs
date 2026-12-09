@@ -23,7 +23,7 @@ use wcol_engine::for_v2::program::{
     plan_header, AggExpr, CoordinatorStep, OP_FINALISE_V2,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FinaliseProgram {
     /// Streams of frames it reads: at least 1, but rows may come from none (a late read that
     /// picked none), whose tail ends as it opens.

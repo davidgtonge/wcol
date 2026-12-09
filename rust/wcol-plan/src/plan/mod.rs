@@ -25,17 +25,17 @@ pub use coordinator_fragment::{
     coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
 };
 pub use execution_graph::{
-    attach_output_plan, edge_transport, encode_execution_plan_wire, execution_plan_from_dispatch,
-    worker_slot, EdgeTransport, ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind,
-    SlotId, COORDINATOR_SLOT, WIRE_TAG_EXECUTION_GRAPH_V1, WIRE_TAG_EXECUTION_GRAPH_V3,
+    attach_output_plan, edge_transport, encode_execution_plan_wire, worker_slot, EdgeTransport,
+    ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,
+    COORDINATOR_SLOT, WIRE_TAG_EXECUTION_GRAPH_V1, WIRE_TAG_EXECUTION_GRAPH_V3,
     WIRE_TAG_FOOTER_ROWS,
 };
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 pub use logical::{Body, Limit, WcolLogicalPlan};
 pub use output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job,
-    dispatch_is_unordered_parquet_parts, parse_layout_from_job, plan_has_global_sort_or_limit,
-    OutputDestination, OutputFinalizer, OutputFormat, OutputLayout, OutputPlan,
+    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
+    plan_has_global_sort_or_limit, plan_writes_parquet_parts, OutputDestination, OutputFinalizer,
+    OutputFormat, OutputLayout, OutputPlan,
 };
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
@@ -46,8 +46,8 @@ pub use physical_plan::{
     TableMeta, WcolPhysicalPlan,
 };
 pub use query_dispatch::{
-    catalog_from_footer, plan_query_dispatch, plan_query_dispatch_wire, plan_query_job, plan_sql,
-    NodeProgram, QueryDispatch,
+    catalog_from_footer, plan_query_dispatch_wire, plan_query_graph, plan_query_job, plan_sql,
+    NodeProgram,
 };
 pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};
 pub use stream_program::PlanCursor;

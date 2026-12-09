@@ -50,14 +50,14 @@ impl Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::execution_graph::TaskWork;
+    use crate::plan::execution_graph::{row_root_program, TaskProgram, TaskWork};
     use crate::plan::SlotId;
 
     fn scan(id: u32, group: u32, own_units: &[u32]) -> ExecutionTask {
         ExecutionTask {
             id,
             slot: SlotId(id),
-            program: Vec::new(),
+            program: TaskProgram::Finaliser(row_root_program(0, Vec::new())),
             request_count: 0,
             fetched_bytes: 0,
             work: Some(TaskWork {

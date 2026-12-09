@@ -10,12 +10,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use wcol::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
-use wcol::plan::ExecutionPlan;
-use wcol::program::stream_program::OP_SCAN_V2;
+use wcol::plan::{ExecutionPlan, TaskProgram};
 use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
-use wcol::program::PlanCursor;
 use wcol_engine_v2::port_budget::{port_bytes, OUTPUT_SLOTS};
-use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
+use wcol_engine_v2::scan_task::program::{ScanOutput, ScanProgram};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
 use wcol_engine_v2::scan_task::timings::Timings;
 use wcol_engine_v2::scan_task::Counters;
@@ -80,7 +78,10 @@ fn main() {
         }
         let scans: Vec<_> = tasks
             .iter()
-            .filter(|task| task.program[5] == OP_SCAN_V2)
+            .filter_map(|task| match &task.program {
+                TaskProgram::Scan(scan) => Some((scan, task.work.as_ref())),
+                _ => None,
+            })
             .collect();
         if scans.is_empty() {
             skip("no scanner v2 scans");
@@ -95,9 +96,9 @@ fn main() {
                         Counters::default(),
                         CombineStats::default(),
                     ),
-                    |(total, sum, counters, stats), task| {
-                        let units = task.work.as_ref().map_or(&[][..], |w| &w.own_units);
-                        let (ns, t, c, s) = run(&file, &task.program, units);
+                    |(total, sum, counters, stats), (scan, work)| {
+                        let units = work.map_or(&[][..], |w| &w.own_units);
+                        let (ns, t, c, s) = run(&file, scan, units);
                         let mut stats = stats;
                         stats.absorb(s);
                         (total + ns, add(sum, t), counters + c, stats)
@@ -142,15 +143,14 @@ fn add(a: Timings, b: Timings) -> Timings {
 }
 
 /// Run one scan task to its end: its whole time, its split, and kernel coverage.
-fn run(file: &[u8], program: &[u8], units: &[u32]) -> (u64, Timings, Counters, CombineStats) {
-    let scan = decode_scan_program(&mut PlanCursor::new(&program[6..])).unwrap();
+fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counters, CombineStats) {
     let ports = match &scan.output {
         ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
         ScanOutput::Rows(_) => 1,
     };
     let slot_bytes = port_bytes(OUTPUT_SLOTS, ports);
     let started = Instant::now();
-    let mut task = ScanTask::open(&scan, slot_bytes).unwrap();
+    let mut task = ScanTask::open(scan, slot_bytes).unwrap();
     let mut units: VecDeque<u32> = units.iter().copied().collect();
     let mut slot = vec![0; slot_bytes];
     loop {

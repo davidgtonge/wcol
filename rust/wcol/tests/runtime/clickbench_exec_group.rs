@@ -8,7 +8,7 @@ use jobs::{hits_subset_path, query};
 use serde_json::{json, Value};
 use wcol::open_plan;
 use wcol::plan::result::i64_column_values;
-use wcol::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
+use wcol::plan::{plan_query_graph, ExecutionPlan, PhysicalPlannerConfig};
 
 const Q8: &str = "SELECT AdvEngineID, COUNT(*) FROM t WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC";
 const Q3: &str = "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM t";
@@ -51,8 +51,8 @@ fn clickbench_q3_matches_oracle() {
 fn clickbench_q1_metadata_count() {
     let (_file, plan) = open_plan(&hits_subset_path()).unwrap();
     let config = PhysicalPlannerConfig::default();
-    let (dispatch, _) = plan_query_dispatch(Q1, "hits", &plan, 1, 32_768, &config).unwrap();
-    let QueryDispatch::Footer(rows) = dispatch else {
+    let (exec, _) = plan_query_graph(Q1, "hits", &plan, 1, 32_768, &config).unwrap();
+    let ExecutionPlan::Footer(rows) = exec else {
         panic!("COUNT(*) is answered from the footer");
     };
     assert_eq!(i64_column_values(&rows, 0).unwrap(), [500_000]);

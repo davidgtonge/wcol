@@ -7,8 +7,7 @@
 use crate::formats::parquet::Plan;
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
-    attach_output_plan, encode_execution_plan_wire, execution_plan_for, ExecutionPlan,
-    RootOutputKind,
+    attach_output_plan, encode_execution_plan_wire, ExecutionPlan, RootOutputKind, TaskProgram,
 };
 use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
@@ -17,12 +16,11 @@ use crate::plan::output_plan::{
     OutputFinalizer, OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig};
-use crate::plan::query_dispatch::{nodes_parquet_finalize_steps, plan_query_job, QueryDispatch};
+use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::result::{encode_result_columns, ResultColumn};
 use crate::plan::sql_parser::KMeansOptions;
 use crate::program::coordinator::CoordinatorStep;
-use crate::program::stream_program::OP_SCAN_V2;
-use crate::program::PlanCursor;
+use wcol_engine_v2::scan_task::program::{RowSend, Rows, ScanOutput};
 
 /// One footer the host read, in [`job_sources`] order.
 pub struct JobFooter {
@@ -123,14 +121,14 @@ pub fn plan_job(
         } => {
             let ids = object_ids(&source.table, footers)?;
             check_from(query_sql, &source.table)?;
-            let (dispatch, plan, columns) = plan_query_job(
+            let (mut exec, plan, columns) = plan_query_job(
                 query_sql,
                 &table_objects(&ids, footers),
                 config.max_nodes,
                 batch_rows,
                 &config,
             )?;
-            if matches!(dispatch, QueryDispatch::Footer(_)) {
+            if matches!(exec, ExecutionPlan::Footer(_)) {
                 return Err("CREATE MODEL query must produce rows".into());
             }
             if plan.operators.iter().any(|op| {
@@ -144,7 +142,6 @@ pub fn plan_job(
                         .into(),
                 );
             }
-            let mut exec = execution_plan_for(&dispatch, &plan, &config, None)?;
             if let ExecutionPlan::Graph {
                 tasks,
                 edges,
@@ -159,8 +156,8 @@ pub fn plan_job(
                     .collect();
                 tasks.retain(|task| resident_ids.contains(&task.id));
                 for task in tasks.iter_mut() {
-                    task.program = resident_program(
-                        &task.program,
+                    keep_resident(
+                        &mut task.program,
                         wcol_engine::ops::iterative::KMeansConfig {
                             dimensions: columns.len(),
                             clusters: options.clusters as usize,
@@ -188,10 +185,9 @@ pub fn plan_job(
             let ids = object_ids(&source.table, footers)?;
             check_from(sql, &source.table)?;
             let objects = table_objects(&ids, footers);
-            if let Some((dispatch, plan, columns)) =
+            if let Some((mut exec, plan, columns)) =
                 plan_late_pick(sql, &objects, batch_rows, &config)?
             {
-                let mut exec = execution_plan_for(&dispatch, &plan, &config, None)?;
                 tighten_root_row_cap(&mut exec, *row_cap)?;
                 return Ok(JobPlan::LateJson {
                     exec,
@@ -200,9 +196,8 @@ pub fn plan_job(
                     group_bytes: plan.metrics.estimated_group_bytes,
                 });
             }
-            let (dispatch, plan, columns) =
+            let (mut exec, plan, columns) =
                 plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
-            let mut exec = execution_plan_for(&dispatch, &plan, &config, None)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
             tighten_root_row_cap(&mut exec, *row_cap)?;
@@ -231,10 +226,9 @@ pub fn plan_job(
             // partitioned export of a top-k is refused below, as one pass refuses it.
             if partition_by.is_empty() {
                 let objects = table_objects(&ids, footers);
-                if let Some((dispatch, plan, columns)) =
+                if let Some((exec, plan, columns)) =
                     plan_late_pick(&sql, &objects, batch_rows, &config)?
                 {
-                    let exec = execution_plan_for(&dispatch, &plan, &config, None)?;
                     let output = late_output_plan(bucket, prefix, job_body);
                     return Ok(JobPlan::LateParquet {
                         exec: attach_output_plan(exec, output, OutputFinalizer::None)?,
@@ -266,19 +260,10 @@ pub fn plan_job(
                 config.partition_columns = request.bind_partition_by(&names)?;
                 planned = plan_query_job(&sql, &objects, config.max_nodes, batch_rows, &config)?;
             }
-            let (dispatch, plan, columns) = planned;
-            let finalize = match &dispatch {
-                QueryDispatch::Nodes(_) => Some(nodes_parquet_finalize_steps(
-                    &plan,
-                    &columns,
-                    &footer.plan,
-                    *target_row_group_rows,
-                )?),
-                QueryDispatch::Footer(_) => {
-                    return Err("a footer-only answer has no Parquet export".into());
-                }
-                _ => None,
-            };
+            let (exec, plan, columns) = planned;
+            if matches!(exec, ExecutionPlan::Footer(_)) {
+                return Err("a footer-only answer has no Parquet export".into());
+            }
             if !plan
                 .operators
                 .iter()
@@ -286,10 +271,9 @@ pub fn plan_job(
             {
                 return Err("export plan has no sink".into());
             }
-            let exec = execution_plan_for(&dispatch, &plan, &config, finalize)?;
             let layout = if partition_by.is_empty() {
                 parse_layout_from_job(job_body).unwrap_or_else(|| {
-                    default_layout_for_parquet_job(&dispatch, &plan, estimated, *target_file_bytes)
+                    default_layout_for_parquet_job(&plan, estimated, *target_file_bytes)
                 })
             } else {
                 OutputLayout::Hive
@@ -321,19 +305,14 @@ fn late_output_plan(bucket: &str, prefix: &str, job_body: &str) -> OutputPlan {
     OutputPlan::parquet(bucket.to_string(), prefix.to_string(), layout)
 }
 
-/// `program`, a scan of a model's rows, keeping them for its k-means instead of sending them.
-fn resident_program(
-    program: &[u8],
+/// Make `program`, a scan of a model's rows, keep them for its k-means instead of sending them.
+fn keep_resident(
+    program: &mut TaskProgram,
     kmeans: wcol_engine::ops::iterative::KMeansConfig,
-) -> Result<Vec<u8>, String> {
-    use wcol_engine_v2::scan_task::program::{
-        decode_scan_program, encode_scan_program, RowSend, Rows, ScanOutput,
-    };
-    if program.get(5) != Some(&OP_SCAN_V2) {
+) -> Result<(), String> {
+    let TaskProgram::Scan(scan) = program else {
         return Err("a model reads its rows with scan tasks".into());
-    }
-    let mut scan =
-        decode_scan_program(&mut PlanCursor::new(&program[6..])).map_err(|err| err.to_string())?;
+    };
     let ScanOutput::Rows(Rows {
         top_k: None,
         send: send @ RowSend::Coordinator,
@@ -343,7 +322,7 @@ fn resident_program(
         return Err("resident input must be a row projection".into());
     };
     *send = RowSend::Resident(kmeans);
-    Ok(encode_scan_program(&scan))
+    Ok(())
 }
 
 /// The planner config of a job on at most `max_nodes` scans.
@@ -475,16 +454,11 @@ fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> Result<(), St
         .iter_mut()
         .find(|task| task.id == *root_task_id)
         .ok_or("json graph has no root task")?;
-    root.program = cap_fragment_fetch(&root.program, want)?;
-    Ok(())
-}
-
-fn cap_fragment_fetch(program: &[u8], want: u64) -> Result<Vec<u8>, String> {
-    use wcol_engine_v2::finalise::{decode_finalise_program, encode_finalise_program};
-    let mut finaliser = decode_finalise_program(program)
-        .map_err(|err| format!("json root is not a finaliser: {err}"))?;
+    let TaskProgram::Finaliser(finaliser) = &mut root.program else {
+        return Err("json root is not a finaliser".into());
+    };
     cap_steps(&mut finaliser.steps, want);
-    Ok(encode_finalise_program(&finaliser))
+    Ok(())
 }
 
 /// Fetch at most `want` rows: the steps' limit, or a new one.
@@ -829,32 +803,17 @@ mod tests {
     }
 
     #[test]
-    fn a_json_root_caps_a_v2_finalisers_fetch() {
-        use wcol_engine_v2::finalise::{
-            decode_finalise_program, encode_finalise_program, FinaliseInput, FinaliseProgram,
-        };
-        let finaliser = |steps| FinaliseProgram {
-            producer_count: 2,
-            input: FinaliseInput::Merge {
-                spill_target: 1 << 24,
-                partition: 2,
-            },
-            catalog: Vec::new(),
-            group_by: Vec::new(),
-            aggregates: Vec::new(),
-            steps,
-        };
-        let capped = |steps| {
-            let program = cap_fragment_fetch(&encode_finalise_program(&finaliser(steps)), 11);
-            decode_finalise_program(&program.unwrap()).unwrap()
+    fn a_json_root_caps_its_fetch() {
+        let capped = |mut steps: Vec<CoordinatorStep>| {
+            cap_steps(&mut steps, 11);
+            steps
         };
         let limited = capped(vec![CoordinatorStep::Limit {
             skip: 3,
             fetch: Some(100),
         }]);
-        assert_eq!(limited.producer_count, 2);
         assert_eq!(
-            limited.steps,
+            limited,
             vec![CoordinatorStep::Limit {
                 skip: 3,
                 fetch: Some(11)
@@ -862,7 +821,7 @@ mod tests {
         );
         let unlimited = capped(vec![CoordinatorStep::Project(vec![1, 0])]);
         assert_eq!(
-            unlimited.steps,
+            unlimited,
             vec![
                 CoordinatorStep::Project(vec![1, 0]),
                 CoordinatorStep::Limit {

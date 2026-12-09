@@ -1,11 +1,11 @@
 use super::*;
-use crate::plan::execution_graph::{EdgeTransport, SlotId};
+use crate::plan::execution_graph::{row_root_program, EdgeTransport, SlotId, TaskProgram};
 
 fn task(id: u32) -> ExecutionTask {
     ExecutionTask {
         id,
         slot: SlotId(id),
-        program: Vec::new(),
+        program: TaskProgram::Finaliser(row_root_program(0, Vec::new())),
         request_count: 0,
         fetched_bytes: 0,
         work: None,

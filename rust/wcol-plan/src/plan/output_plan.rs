@@ -1,7 +1,6 @@
 //! Query output layout and post-graph finalisation (concat, manifest).
 
-use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
-use crate::plan::query_dispatch::QueryDispatch;
+use crate::plan::physical_plan::{OpKind, SinkKind, WcolPhysicalPlan};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -70,19 +69,27 @@ pub fn plan_has_global_sort_or_limit(plan: &WcolPhysicalPlan) -> bool {
     })
 }
 
-/// Whether the dispatch is an unordered per-node parquet export (no edges).
-pub fn dispatch_is_unordered_parquet_parts(dispatch: &QueryDispatch) -> bool {
-    matches!(dispatch, QueryDispatch::Parquet(_))
+/// Whether each scan of `plan` writes its own Parquet part: an unordered export, with no
+/// edges.
+pub fn plan_writes_parquet_parts(plan: &WcolPhysicalPlan) -> bool {
+    plan.operators.iter().any(|op| {
+        op.node.is_some()
+            && matches!(
+                op.kind,
+                OpKind::Sink {
+                    kind: SinkKind::Parquet { .. }
+                }
+            )
+    })
 }
 
 /// Pick layout when the job body did not specify one.
 pub fn default_layout_for_parquet_job(
-    dispatch: &QueryDispatch,
     plan: &WcolPhysicalPlan,
     estimated_output_bytes: u64,
     target_file_bytes: u64,
 ) -> OutputLayout {
-    if dispatch_is_unordered_parquet_parts(dispatch) {
+    if plan_writes_parquet_parts(plan) {
         return OutputLayout::Partitioned;
     }
     if plan_has_global_sort_or_limit(plan) {
@@ -124,11 +131,21 @@ mod tests {
     use crate::plan::PlannerMetrics;
 
     #[test]
-    fn unordered_dispatch_defaults_partitioned() {
-        let dispatch = QueryDispatch::Parquet(vec![]);
+    fn unordered_export_defaults_partitioned() {
+        let sink = crate::plan::physical_plan::Operator {
+            id: 0,
+            node: Some(crate::plan::NodeId(0)),
+            kind: OpKind::Sink {
+                kind: SinkKind::Parquet {
+                    target_row_group_rows: 1,
+                    partition_columns: Vec::new(),
+                },
+            },
+            inputs: Vec::new(),
+        };
         let plan = WcolPhysicalPlan {
             root: 0,
-            operators: vec![],
+            operators: vec![sink],
             fetches: vec![],
             logical_reads: vec![],
             metrics: PlannerMetrics {
@@ -144,7 +161,7 @@ mod tests {
             },
         };
         assert!(matches!(
-            default_layout_for_parquet_job(&dispatch, &plan, 1, 1),
+            default_layout_for_parquet_job(&plan, 1, 1),
             OutputLayout::Partitioned
         ));
     }

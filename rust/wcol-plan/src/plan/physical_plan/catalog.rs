@@ -71,6 +71,12 @@ pub struct ParquetMetadataCatalog {
     pub leaf_max_bytes: Vec<Option<Vec<u8>>>,
 }
 
+/// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
+/// `None` when the leaves are unknown.
+pub fn row_id_column(leaves: usize) -> Option<u32> {
+    (leaves > 0).then_some(leaves as u32)
+}
+
 impl ParquetMetadataCatalog {
     /// One table backed by one Parquet object, from that object's cached footer.
     pub fn from_footer(
@@ -81,14 +87,12 @@ impl ParquetMetadataCatalog {
         Self::from_footers(table, &[(object_id, footer)])
     }
 
-    /// One table backed by `objects` (same schema), in job-source order. Column statistics
-    /// cover every object's chunks, so a table split into parts plans like the whole file.
-    /// The column a scan fills with each row's id: the one after the last leaf. `None` when
-    /// the leaves are unknown.
     pub fn row_id_column(&self) -> Option<u32> {
-        (!self.leaf_physical.is_empty()).then_some(self.leaf_physical.len() as u32)
+        row_id_column(self.leaf_physical.len())
     }
 
+    /// One table backed by `objects` (same schema), in job-source order. Column statistics
+    /// cover every object's chunks, so a table split into parts plans like the whole file.
     pub fn from_footers(table: &str, objects: &[(&str, &crate::formats::parquet::Plan)]) -> Self {
         use crate::formats::parquet::{
             leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, Chunk,

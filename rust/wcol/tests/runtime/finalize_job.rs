@@ -10,10 +10,7 @@ use std::path::PathBuf;
 use jobs::{native, run_finaliser};
 use wcol::formats::parquet::open_plan;
 use wcol::plan::result::rows_json;
-use wcol::plan::{
-    execution_plan_from_dispatch, plan_query_job, ExecutionPlan, Order, PhysicalPlannerConfig,
-    QueryDispatch, RootOutputKind,
-};
+use wcol::plan::{plan_query_job, ExecutionPlan, Order, PhysicalPlannerConfig, RootOutputKind};
 
 fn fixture() -> PathBuf {
     fixture_named("duckdb_nulls.parquet")
@@ -33,12 +30,10 @@ fn job_json(sql: &str, nodes: u32) -> String {
         min_bytes_per_node: 1,
         ..PhysicalPlannerConfig::for_coordinator(nodes)
     };
-    let (dispatch, plan, columns) =
-        plan_query_job(sql, &[("t", &footer)], nodes, 1024, &config).unwrap();
-    if let QueryDispatch::Footer(rows) = &dispatch {
+    let (exec, _, columns) = plan_query_job(sql, &[("t", &footer)], nodes, 1024, &config).unwrap();
+    if let ExecutionPlan::Footer(rows) = &exec {
         return rows_json(&columns, rows, 0).unwrap();
     }
-    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -138,8 +133,7 @@ fn finaliser_fails_when_a_producer_never_finishes() {
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, COUNT(*) FROM t GROUP BY d";
-    let (dispatch, plan, _) = plan_query_job(sql, &[("t", &footer)], 4, 1024, &config).unwrap();
-    let mut exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
+    let (mut exec, _, _) = plan_query_job(sql, &[("t", &footer)], 4, 1024, &config).unwrap();
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -150,7 +144,7 @@ fn finaliser_fails_when_a_producer_never_finishes() {
         panic!("expected a graph");
     };
     let root = tasks.iter().find(|task| task.id == *root_task_id).unwrap();
-    let root = root.program.clone();
+    let root = root.program.encode();
     let root_task_id = *root_task_id;
     // Without the root, its producers are the graph's sinks: their streams, in plan order.
     tasks.retain(|task| task.id != root_task_id);

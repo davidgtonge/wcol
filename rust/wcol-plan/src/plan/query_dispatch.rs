@@ -1,20 +1,25 @@
-//! SQL + one Parquet footer → what the coordinator dispatches: one stream-pool program per node
-//! slot, or (for a footer-only count) the finished partial. This is the single entry hosts use;
-//! placement, reads and operators all come from [`lower_to_physical`].
+//! SQL + a table's Parquet footers → the execution graph the coordinator runs: one scan program
+//! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
+//! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
 
 use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
+use crate::plan::execution_graph::{
+    build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
+    build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
+};
 use crate::plan::host::V2Refusal;
 use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical::WcolLogicalPlan;
+use crate::plan::output_plan::plan_writes_parquet_parts;
 use crate::plan::physical_plan::{
-    lower_to_physical, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
-    WcolPhysicalPlan,
+    lower_to_physical, row_id_column, NodeId, OpKind, ParquetMetadataCatalog,
+    PhysicalPlannerConfig, SinkKind, WcolPhysicalPlan,
 };
 use crate::plan::result::{
-    encode_result_columns, export_steps, result_columns, row_frames, ResultColumn,
+    encode_result_columns, export_steps, finalize_steps, result_columns, row_frames, ResultColumn,
 };
 use crate::plan::scans::{node_groups, node_scans, scan_output};
 use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
@@ -22,35 +27,16 @@ use crate::program::{
     groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
 use crate::stream::OwnedWcolBatch;
-use wcol_engine_v2::scan_task::program::{encode_scan_program, ScanProgram, ScanSource};
+use wcol_engine_v2::scan_task::program::{ScanProgram, ScanSource};
 
-/// One worker slot's program and the reads the plan expects it to make.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One worker slot's scan and the reads the plan expects it to make.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeProgram {
     pub node: NodeId,
-    pub program: Vec<u8>,
+    pub program: ScanProgram,
     pub request_count: u32,
     pub fetched_bytes: u64,
-    pub work: Option<crate::plan::execution_graph::TaskWork>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum QueryDispatch {
-    /// Aggregate job: run every scan program. The graph's reducers and finaliser merge their
-    /// groups (the plan's exchange and final aggregate).
-    Nodes(Vec<NodeProgram>),
-    /// The footer answers the query, with no node work: its one row, as the row frames a root
-    /// task sends.
-    Footer(Vec<u8>),
-    /// Row query: run every node program, then the coordinator program over their row frames
-    /// concatenated in node order. The coordinator writes row frames, or one Parquet file when
-    /// the plan's sink is Parquet.
-    Rows {
-        nodes: Vec<NodeProgram>,
-        coordinator: Vec<u8>,
-    },
-    /// Unordered row export: each program writes its own Parquet part. There is no merge.
-    Parquet(Vec<NodeProgram>),
+    pub work: Option<TaskWork>,
 }
 
 /// Parquet leaves as the batch engine's catalog: BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY are text.
@@ -86,19 +72,19 @@ fn row_id_catalog_column() -> CatalogColumn {
 }
 
 /// Plan `sql` over one Parquet object for `node_count` slots.
-pub fn plan_query_dispatch(
+pub fn plan_query_graph(
     sql: &str,
     object_id: &str,
     footer: &Plan,
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(QueryDispatch, WcolPhysicalPlan), String> {
+) -> Result<(ExecutionPlan, WcolPhysicalPlan), String> {
     plan_query_job(sql, &[(object_id, footer)], node_count, batch_rows, config)
-        .map(|(dispatch, plan, _)| (dispatch, plan))
+        .map(|(exec, plan, _)| (exec, plan))
 }
 
-/// [`plan_query_dispatch`] plus the result columns: each output name and the row-frame column
+/// [`plan_query_graph`] plus the result columns: each output name and the row-frame column
 /// of the graph's root that holds it.
 /// `objects` are one table's Parquet objects in job-source order (an object's index is its
 /// ReadAt source). They share one schema; the first footer gives it to the SQL frontend.
@@ -108,16 +94,29 @@ pub fn plan_query_job(
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(QueryDispatch, WcolPhysicalPlan, Vec<ResultColumn>), String> {
+) -> Result<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>), String> {
     if node_count == 0 {
         return Err("query needs at least one node slot".to_string());
     }
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
-    let (dispatch, plan) = dispatch_prepared(&logical, objects, node_count, batch_rows, config)?;
+    let plan = lower(&logical, objects, node_count, config)?;
     let names: Vec<String> = footer.leaves.iter().map(|leaf| leaf.name.clone()).collect();
     let columns = result_columns(&plan, Some(output.as_slice()), &names)?;
-    Ok((dispatch, plan, columns))
+    let exec = plan_graph(&plan, objects, batch_rows, config, &columns)?;
+    Ok((exec, plan, columns))
+}
+
+/// `logical` placed on slots `0..node_count` over `objects`.
+pub(crate) fn lower(
+    logical: &WcolLogicalPlan,
+    objects: &[(&str, &Plan)],
+    node_count: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<WcolPhysicalPlan, String> {
+    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
+    let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
+    lower_to_physical(logical, &metadata, &nodes, config).map_err(|err| err.to_string())
 }
 
 /// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
@@ -190,9 +189,7 @@ pub(crate) fn scans_whole(
     config: &PhysicalPlannerConfig,
 ) -> Result<bool, String> {
     let catalog = catalog_from_footer(same_schema(objects)?);
-    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
-    let plan =
-        lower_to_physical(logical, &metadata, &[NodeId(0)], config).map_err(|e| e.to_string())?;
+    let plan = lower(logical, objects, 1, config)?;
     let reads = scan_reads(config)?;
     Ok(node_groups(&plan)?.iter().all(|groups| {
         let sized = |limit| size_groups(groups, None, &catalog, reads, batch_rows, limit);
@@ -206,14 +203,14 @@ pub(crate) fn scans_whole(
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
-/// A job it cannot run fails here, before any program is encoded.
+/// A job it cannot run fails here, before its graph is built.
 fn v2_scan_program(
     plan: &WcolPhysicalPlan,
     node: NodeId,
     source: ScanSource,
     catalog: &[CatalogColumn],
     batch_rows: u32,
-) -> Result<Vec<u8>, V2Refusal> {
+) -> Result<ScanProgram, V2Refusal> {
     let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)?;
     let program = ScanProgram {
         batch_rows,
@@ -223,32 +220,113 @@ fn v2_scan_program(
         output,
     };
     wcol_engine_v2::scan_task::task::check(&program).map_err(V2Refusal::ScanTask)?;
-    Ok(encode_scan_program(&program))
+    Ok(program)
 }
 
-pub(crate) fn dispatch_prepared(
-    logical: &WcolLogicalPlan,
+/// The graph that runs `plan` over `objects`: the footer's answer, or its scans and what the
+/// plan's shape runs after them. `columns` are its result columns, which an aggregate export
+/// writes.
+pub(crate) fn plan_graph(
+    plan: &WcolPhysicalPlan,
     objects: &[(&str, &Plan)],
-    node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(QueryDispatch, WcolPhysicalPlan), String> {
-    let footer = same_schema(objects)?;
-    let mut catalog = catalog_from_footer(footer);
-    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
-    let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
-    let plan =
-        lower_to_physical(logical, &metadata, &nodes, config).map_err(|err| err.to_string())?;
-
+    columns: &[ResultColumn],
+) -> Result<ExecutionPlan, String> {
     if let Some(values) = plan.operators.iter().find_map(|op| match &op.kind {
         OpKind::MetadataAggregate { values, .. } => Some(values),
         _ => None,
     }) {
-        let frames = row_frames(footer_row(values)?)?;
-        return Ok((QueryDispatch::Footer(frames), plan));
+        return Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?));
     }
+    let programs = node_programs(plan, objects, batch_rows, config)?;
+    graph(plan, programs, config, columns)
+}
 
-    let row_id = metadata.row_id_column().filter(|column| {
+/// The graph that runs `programs`, `plan`'s scans, then what the plan's shape runs after them:
+/// nothing for an unordered export, range workers for a sorted one, reducers and a finaliser
+/// for an aggregate, a root for a row query.
+fn graph(
+    plan: &WcolPhysicalPlan,
+    programs: Vec<NodeProgram>,
+    config: &PhysicalPlannerConfig,
+    columns: &[ResultColumn],
+) -> Result<ExecutionPlan, String> {
+    if plan_writes_parquet_parts(plan) {
+        return build_parquet_parts(programs);
+    }
+    let catalog = programs
+        .first()
+        .map_or(&[][..], |scan| scan.program.catalog.as_slice());
+    if let Some((keys, partitions)) = plan_range_exchange(plan) {
+        // Each range worker sorts the rows its range holds, then writes them.
+        let mut steps = crate::plan::coordinator_steps(plan);
+        if !steps
+            .iter()
+            .any(|step| matches!(step, CoordinatorStep::Sort { .. }))
+        {
+            steps.push(CoordinatorStep::Sort(keys));
+        }
+        let parquet = parquet_step(plan, catalog)?;
+        steps.push(parquet.ok_or("range-sort parquet export needs export steps")?);
+        return build_range_sort_graph(programs, config, steps, partitions);
+    }
+    if plan
+        .operators
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::FinalAggregate { .. }))
+    {
+        let steps = match coordinator_parquet_rows(plan) {
+            Some(rows) => export_steps(plan, columns, catalog, rows)?,
+            None => finalize_steps(plan).ok_or("aggregate plan has no aggregate operator")??,
+        };
+        return if plan_hash(plan).is_some() {
+            build_hash_graph(programs, plan, config, steps)
+        } else {
+            build_aggregate_graph(programs, plan, config, steps)
+        };
+    }
+    let row_sink = plan.operators.iter().any(|op| {
+        matches!(
+            op.kind,
+            OpKind::Sink {
+                kind: SinkKind::Rows
+            }
+        )
+    });
+    if row_sink || coordinator_parquet_rows(plan).is_some() {
+        let mut steps = crate::plan::coordinator_steps(plan);
+        steps.extend(parquet_step(plan, catalog)?);
+        let root = row_root_program(programs.len() as u32, steps);
+        return build_row_graph(programs, root, config);
+    }
+    Err("plan has no aggregate, row sink or export".into())
+}
+
+/// The Parquet export a row query's root writes, when the plan exports one at the coordinator.
+fn parquet_step(
+    plan: &WcolPhysicalPlan,
+    catalog: &[CatalogColumn],
+) -> Result<Option<CoordinatorStep>, String> {
+    coordinator_parquet_rows(plan)
+        .map(|target_row_group_rows| {
+            Ok(CoordinatorStep::Parquet {
+                target_row_group_rows,
+                columns: export_columns(plan, catalog)?,
+            })
+        })
+        .transpose()
+}
+
+/// The scan program of each node of `plan` over `objects`, sized for scanner v2.
+pub(crate) fn node_programs(
+    plan: &WcolPhysicalPlan,
+    objects: &[(&str, &Plan)],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Vec<NodeProgram>, String> {
+    let mut catalog = catalog_from_footer(same_schema(objects)?);
+    let row_id = row_id_column(catalog.len()).filter(|column| {
         plan.operators.iter().any(|op| match &op.kind {
             OpKind::Decode { groups } => groups.iter().any(|group| group.columns.contains(column)),
             _ => false,
@@ -268,14 +346,14 @@ pub(crate) fn dispatch_prepared(
                 .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.pages.uncompressed))
         })
         .collect();
-    let scans = node_scans(&plan, &object_ids, &|object, row_group, leaf| {
+    let scans = node_scans(plan, &object_ids, &|object, row_group, leaf| {
         uncompressed
             .get(&(object, row_group, leaf))
             .copied()
             .unwrap_or(0)
     })?;
     let reads = scan_reads(config)?;
-    let programs: Vec<NodeProgram> = scans
+    scans
         .into_iter()
         .map(|scan| {
             let node = scan.node;
@@ -288,11 +366,10 @@ pub(crate) fn dispatch_prepared(
                 SCAN_BYTES_LIMIT,
             )
             .map_err(|err| format!("node {}: {err}", node.0))?;
-            let work =
-                (!scan.own_units.is_empty()).then(|| crate::plan::execution_graph::TaskWork {
-                    group: u32::from(scan.source),
-                    own_units: scan.own_units,
-                });
+            let work = (!scan.own_units.is_empty()).then(|| TaskWork {
+                group: u32::from(scan.source),
+                own_units: scan.own_units,
+            });
             let source = ScanSource {
                 source: scan.source,
                 groups: scan.groups,
@@ -300,7 +377,7 @@ pub(crate) fn dispatch_prepared(
                 scan: sized,
                 claim_units: scan.claim_units,
             };
-            let program = v2_scan_program(&plan, node, source, &catalog, batch_rows)
+            let program = v2_scan_program(plan, node, source, &catalog, batch_rows)
                 .map_err(|refusal| refusal.to_string())?;
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
@@ -311,53 +388,7 @@ pub(crate) fn dispatch_prepared(
                 work,
             })
         })
-        .collect::<Result<_, String>>()?;
-    if programs_write_parquet(&plan) {
-        return Ok((QueryDispatch::Parquet(programs), plan));
-    }
-    if crate::plan::execution_graph::plan_range_exchange(&plan).is_some() {
-        return Ok((QueryDispatch::Nodes(programs), plan));
-    }
-    // An aggregate's nodes emit partials, so even with a coordinator sink it is not a row
-    // query: its finalizer writes the sink (`execution_plan_for`).
-    let aggregate = plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::FinalAggregate { .. }));
-    let row_query = !aggregate
-        && plan.operators.iter().any(|op| {
-            matches!(
-                op.kind,
-                OpKind::Sink {
-                    kind: SinkKind::Rows
-                }
-            ) || (op.node.is_none()
-                && matches!(
-                    op.kind,
-                    OpKind::Sink {
-                        kind: SinkKind::Parquet { .. }
-                    }
-                ))
-        });
-    if row_query {
-        let mut steps = crate::plan::coordinator_steps(&plan);
-        if let Some(target_row_group_rows) = coordinator_parquet_rows(&plan) {
-            steps.push(CoordinatorStep::Parquet {
-                target_row_group_rows,
-                columns: export_columns(&plan, &catalog)?,
-            });
-        }
-        let coordinator =
-            crate::plan::execution_graph::row_root_program(programs.len() as u32, steps);
-        return Ok((
-            QueryDispatch::Rows {
-                nodes: programs,
-                coordinator,
-            },
-            plan,
-        ));
-    }
-    Ok((QueryDispatch::Nodes(programs), plan))
+        .collect()
 }
 
 /// The footer's answer as one row: aggregate `i`'s value is column `i`, as in a finaliser's
@@ -369,18 +400,6 @@ fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
     }
     row.set_row_count(1).map_err(|err| err.to_string())?;
     Ok(row)
-}
-
-fn programs_write_parquet(plan: &WcolPhysicalPlan) -> bool {
-    plan.operators.iter().any(|op| {
-        op.node.is_some()
-            && matches!(
-                op.kind,
-                OpKind::Sink {
-                    kind: SinkKind::Parquet { .. }
-                }
-            )
-    })
 }
 
 fn coordinator_parquet_rows(plan: &WcolPhysicalPlan) -> Option<u32> {
@@ -437,38 +456,6 @@ pub(crate) fn export_columns_of(
         .collect()
 }
 
-/// Finalizer steps for a [`QueryDispatch::Nodes`] parquet job: aggregate exports use
-/// [`export_steps`]; ordered row exports (range exchange) sort and encode on each worker.
-pub fn nodes_parquet_finalize_steps(
-    plan: &WcolPhysicalPlan,
-    columns: &[ResultColumn],
-    footer: &Plan,
-    target_row_group_rows: u32,
-) -> Result<Vec<CoordinatorStep>, String> {
-    if plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::FinalAggregate { .. }))
-    {
-        return export_steps(plan, columns, &footer.leaves, target_row_group_rows);
-    }
-    let catalog = catalog_from_footer(footer);
-    let mut steps = crate::plan::coordinator_steps(plan);
-    if let Some((keys, _)) = crate::plan::execution_graph::plan_range_exchange(plan) {
-        if !steps
-            .iter()
-            .any(|step| matches!(step, CoordinatorStep::Sort { .. }))
-        {
-            steps.push(CoordinatorStep::Sort(keys));
-        }
-    }
-    steps.push(CoordinatorStep::Parquet {
-        target_row_group_rows,
-        columns: export_columns(plan, &catalog)?,
-    });
-    Ok(steps)
-}
-
 /// Wire form for hosts: the execution plan, then `u32`-length result columns. Input: `u32 batch_rows, u32 max_nodes, u32 max_row_groups (0 = all),
 /// str object_id, u64 file_size, bytes footer, str sql` (strings and bytes are `u32` length + data).
 pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
@@ -493,14 +480,13 @@ pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
             .retain(|chunk| chunk.row_group < max_row_groups);
     }
     let config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    let (dispatch, plan, columns) = plan_query_job(
+    let (exec, _, columns) = plan_query_job(
         sql,
         &[(object_id, &footer)],
         config.max_nodes,
         batch_rows,
         &config,
     )?;
-    let exec = crate::plan::execution_plan_from_dispatch(&dispatch, &plan, &config)?;
     let mut out = crate::plan::encode_execution_plan_wire(&exec);
     // Trailer: `u32` length + result columns. Only the coordinator reads it, to print JSON.
     let columns = encode_result_columns(&columns);

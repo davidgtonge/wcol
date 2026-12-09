@@ -13,8 +13,8 @@ use jobs::{native, run_finaliser};
 use wcol::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol::plan::{
-    execution_plan_from_dispatch, plan_query_dispatch, ExecutionPlan, OpKind, Order,
-    PhysicalPlannerConfig, QueryDispatch, SortTarget, WcolPhysicalPlan,
+    plan_query_graph, ExecutionPlan, OpKind, Order, PhysicalPlannerConfig, SinkKind, SortTarget,
+    WcolPhysicalPlan,
 };
 use wcol::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
@@ -160,7 +160,7 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     let file = std::fs::read(path).unwrap();
     let (_file, footer) = open_plan(path).unwrap();
     let config = PhysicalPlannerConfig::default();
-    let (dispatch, plan) = plan_query_dispatch(
+    let (exec, plan) = plan_query_graph(
         sql,
         "hits_subset_500k.parquet",
         &footer,
@@ -170,17 +170,21 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     )
     .unwrap();
     assert!(
-        matches!(dispatch, QueryDispatch::Rows { .. }),
+        plan.operators.iter().any(|op| matches!(
+            op.kind,
+            OpKind::Sink {
+                kind: SinkKind::Rows
+            }
+        )),
         "{sql} did not plan as a row query"
     );
     if sql.contains("ORDER BY EventTime LIMIT 10") && sql.contains("SearchPhrase FROM") {
         assert_sort_key_survives_until_project(&plan, "EventTime");
     }
-    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
     let ExecutionPlan::Graph { tasks, .. } = &exec else {
         panic!("{sql}: a graph");
     };
-    tasks.iter().for_each(|task| no_sql(&task.program));
+    tasks.iter().for_each(|task| no_sql(&task.program.encode()));
     let root = native(&file, &exec, order).remove(0);
     assert_frames_fit(&root);
     Ran {

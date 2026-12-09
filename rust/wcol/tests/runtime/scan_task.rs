@@ -12,11 +12,10 @@ use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
 use wcol::formats::parquet::open_plan;
 use wcol::plan::result::{rows_json, ResultColumn};
-use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
+use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 use wcol::program::row_id::{row_id, RowPosition};
 use wcol::program::types::{CLAIM_SOURCE, NO_UNIT};
-use wcol::program::PlanCursor;
-use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput, ScanProgram};
+use wcol_engine_v2::scan_task::program::{ScanOutput, ScanProgram};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
 
 const BATCH_ROWS: u32 = 1000;
@@ -31,19 +30,19 @@ struct Scan {
 fn scans(path: &Path, sql: &str, nodes: u32) -> Vec<Scan> {
     let (_, footer) = open_plan(path).unwrap();
     let config = PhysicalPlannerConfig::for_coordinator(nodes);
-    let (dispatch, _, _) = plan_query_job(sql, &[("t", &footer)], nodes, BATCH_ROWS, &config)
+    let (exec, _, _) = plan_query_job(sql, &[("t", &footer)], nodes, BATCH_ROWS, &config)
         .unwrap_or_else(|err| panic!("{sql}: {err}"));
-    let QueryDispatch::Rows { nodes, .. } = dispatch else {
-        panic!("{sql}: a row query");
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("{sql}: a graph");
     };
-    nodes
-        .iter()
-        .map(|node| Scan {
-            program: decode_scan_program(&mut PlanCursor::new(&node.program[6..])).unwrap(),
-            own_units: node
-                .work
-                .as_ref()
-                .map_or(Vec::new(), |work| work.own_units.clone()),
+    tasks
+        .into_iter()
+        .filter_map(|task| match task.program {
+            TaskProgram::Scan(program) => Some(Scan {
+                program,
+                own_units: task.work.map_or(Vec::new(), |work| work.own_units),
+            }),
+            _ => None,
         })
         .collect()
 }

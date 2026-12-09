@@ -19,8 +19,8 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    catalog_from_footer, dispatch_prepared, export_columns_of, plan_sql, same_schema, scans_whole,
-    NodeProgram, QueryDispatch,
+    catalog_from_footer, export_columns_of, lower, node_programs, plan_graph, plan_sql,
+    same_schema, scans_whole, NodeProgram,
 };
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
@@ -237,7 +237,7 @@ pub fn plan_late_pick(
     config: &PhysicalPlannerConfig,
 ) -> Result<
     Option<(
-        QueryDispatch,
+        ExecutionPlan,
         crate::plan::WcolPhysicalPlan,
         Vec<ResultColumn>,
     )>,
@@ -246,13 +246,13 @@ pub fn plan_late_pick(
     let Some((query, _)) = late_query(sql, objects, batch_rows, config)? else {
         return Ok(None);
     };
-    let (dispatch, plan) =
-        dispatch_prepared(&query.pick(), objects, config.max_nodes, batch_rows, config)?;
+    let plan = lower(&query.pick(), objects, config.max_nodes, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
     }];
-    Ok(Some((dispatch, plan, columns)))
+    let exec = plan_graph(&plan, objects, batch_rows, config, &columns)?;
+    Ok(Some((exec, plan, columns)))
 }
 
 /// Where a late read's root sends the rows it puts back together.
@@ -299,8 +299,8 @@ pub fn plan_late_read(
             columns: export_columns_of(&query.projection, &catalog)?,
         });
     }
-    let coordinator = row_root_program(nodes.len() as u32, steps);
-    Ok((build_row_graph(&nodes, &coordinator, config)?, columns))
+    let root = row_root_program(nodes.len() as u32, steps);
+    Ok((build_row_graph(nodes, root, config)?, columns))
 }
 
 /// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column
@@ -360,14 +360,8 @@ fn read_back_scans(
     let mut nodes: Vec<NodeProgram> = Vec::new();
     for (index, group) in groups.into_iter().enumerate() {
         let logical = query.read_back(&group, ids);
-        let (dispatch, _) =
-            dispatch_prepared(&logical, &narrowed, holders, read_back_rows, &group_config)?;
-        let QueryDispatch::Rows {
-            nodes: programs, ..
-        } = dispatch
-        else {
-            return Err("a late read-back is not a row query".into());
-        };
+        let plan = lower(&logical, &narrowed, holders, &group_config)?;
+        let programs = node_programs(&plan, &narrowed, read_back_rows, &group_config)?;
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;

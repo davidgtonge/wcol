@@ -254,7 +254,9 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   Planning refuses a job that names `"host"`, `"scanner"` or `"reducer"`
   (`plan/host.rs`).)
 - **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
-  program shares. `the_graph_reads_a_scan_programs_catalog` pins it.
+  program shares. `the_graph_reads_a_scan_programs_catalog` pins it. (2026-12-09: gone. A
+  task's program stays typed (`TaskProgram`) until the wire encodes it, so the graph builder
+  reads a scan's catalog from its `ScanProgram`.)
 
 ## Merged with reducer-v2 again (`fe4238e`), 2026-12-06
 
@@ -915,7 +917,7 @@ one-line fix. Line numbers are as of the review.
 the v2 host the model's scans keep their rows instead of sending them:
 
 - **`RowSend::Resident(KMeansConfig)`**, wire tag 3, is set by the planner (`job_plan.rs`'s
-  `resident_program`) on each scan of a row query with no top-k that sent to the coordinator.
+  `resident_program`, now `keep_resident` on the typed scan program) on each scan of a row query with no top-k that sent to the coordinator.
   The engine's resident step (`FragmentStep::Resident`), the old host's way of saying the
   same thing, has since been deleted.
 - **`RowSink::Resident`** holds the engine's `ResidentExec` (`ops/iterative/resident.rs`),

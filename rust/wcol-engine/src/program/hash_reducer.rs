@@ -93,7 +93,7 @@ pub fn decode_schema_inputs(
 }
 
 /// A hash reducer's settings, as [`encode_hash_reducer_body`] writes them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HashReducerProgram {
     pub producer_count: u32,
     pub catalog: Vec<CatalogColumn>,

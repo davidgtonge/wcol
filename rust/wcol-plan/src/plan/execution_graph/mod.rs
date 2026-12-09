@@ -4,8 +4,10 @@
 
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{NodeProgram, QueryDispatch};
-use crate::program::stream_program::OP_FINALISE_V2;
+use crate::plan::query_dispatch::NodeProgram;
+use crate::program::{CoordinatorStep, HashReducerProgram};
+use wcol_engine_v2::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_engine_v2::scan_task::program::{encode_scan_program, ScanProgram};
 use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
@@ -69,11 +71,30 @@ impl EdgeTransport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What one task runs. Encoded only for the host: [`TaskProgram::encode`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TaskProgram {
+    Scan(ScanProgram),
+    /// The hash reducer of one partition.
+    Reducer(HashReducerProgram),
+    Finaliser(FinaliseProgram),
+}
+
+impl TaskProgram {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Scan(scan) => encode_scan_program(scan),
+            Self::Reducer(reducer) => wcol_engine_v2::reducer_v2::encode_program(reducer),
+            Self::Finaliser(finaliser) => encode_finalise_program(finaliser),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionTask {
     pub id: u32,
     pub slot: SlotId,
-    pub program: Vec<u8>,
+    pub program: TaskProgram,
     pub request_count: u32,
     pub fetched_bytes: u64,
     /// A scan that takes units of work at run time: its queue on the coordinator.
@@ -109,7 +130,7 @@ pub enum RootOutputKind {
     Parquet,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExecutionPlan {
     /// The footer answers the query, with no tasks: its one row, as row frames.
     Footer(Vec<u8>),
@@ -177,40 +198,6 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     }
 }
 
-/// Build an execution graph from an already-planned query dispatch.
-pub fn execution_plan_from_dispatch(
-    dispatch: &QueryDispatch,
-    plan: &WcolPhysicalPlan,
-    config: &PhysicalPlannerConfig,
-) -> Result<ExecutionPlan, String> {
-    execution_plan_for(dispatch, plan, config, None)
-}
-
-/// [`execution_plan_from_dispatch`] with explicit finalizer steps for an aggregate (an export
-/// adds its projection and Parquet sink; see [`crate::plan::result::export_steps`]).
-pub fn execution_plan_for(
-    dispatch: &QueryDispatch,
-    plan: &WcolPhysicalPlan,
-    config: &PhysicalPlannerConfig,
-    finalize: Option<Vec<crate::program::CoordinatorStep>>,
-) -> Result<ExecutionPlan, String> {
-    match dispatch {
-        QueryDispatch::Footer(rows) => Ok(ExecutionPlan::Footer(rows.clone())),
-        QueryDispatch::Nodes(programs) => {
-            if let Some((keys, partitions)) = plan_range_exchange(plan) {
-                let steps = finalize.ok_or("range-sort parquet export needs export steps")?;
-                build_range_sort_graph(programs, plan, config, steps, partitions, &keys)
-            } else if plan_hash(plan).is_some() {
-                build_hash_graph(programs, plan, config, finalize)
-            } else {
-                build_aggregate_graph(programs, plan, config, finalize)
-            }
-        }
-        QueryDispatch::Rows { nodes, coordinator } => build_row_graph(nodes, coordinator, config),
-        QueryDispatch::Parquet(nodes) => build_parquet_parts(nodes),
-    }
-}
-
 /// Range shuffle on a row scan (global sort parquet export).
 pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32)> {
     plan.operators.iter().find_map(|op| match &op.kind {
@@ -225,17 +212,15 @@ pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32
 
 /// Whether `program` is a finaliser that writes Parquet from merged groups or rows: not a hash
 /// shard export, which streams one reducer's groups (`FinaliseInput::Stream`).
-fn writes_parquet_file(program: &[u8]) -> bool {
-    if program.get(5) != Some(&OP_FINALISE_V2) {
-        return false;
-    }
-    wcol_engine_v2::finalise::decode_finalise_program(program).is_ok_and(|finaliser| {
-        finaliser.input != wcol_engine_v2::finalise::FinaliseInput::Stream
-            && finaliser
-                .steps
-                .iter()
-                .any(|step| matches!(step, crate::program::CoordinatorStep::Parquet { .. }))
-    })
+fn writes_parquet_file(program: &TaskProgram) -> bool {
+    matches!(program, TaskProgram::Finaliser(finaliser)
+        if finaliser.input != FinaliseInput::Stream && exports_parquet(&finaliser.steps))
+}
+
+fn exports_parquet(steps: &[CoordinatorStep]) -> bool {
+    steps
+        .iter()
+        .any(|step| matches!(step, CoordinatorStep::Parquet { .. }))
 }
 
 /// Tasks that each write one Parquet attempt object: every finaliser that writes Parquet and
@@ -253,16 +238,12 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
     ids
 }
 
-fn hash_parquet_shard_export(
-    steps: &[crate::program::CoordinatorStep],
-    root_output: RootOutputKind,
-) -> bool {
+fn hash_parquet_shard_export(steps: &[CoordinatorStep], root_output: RootOutputKind) -> bool {
     root_output == RootOutputKind::Parquet
         && !steps.iter().any(|step| {
             matches!(
                 step,
-                crate::program::CoordinatorStep::Sort { .. }
-                    | crate::program::CoordinatorStep::Limit { .. }
+                CoordinatorStep::Sort { .. } | CoordinatorStep::Limit { .. }
             )
         })
 }
@@ -272,5 +253,5 @@ mod builders;
 mod tests;
 mod wire;
 
-pub use builders::*;
+pub(crate) use builders::*;
 pub use wire::*;

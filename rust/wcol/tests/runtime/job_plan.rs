@@ -19,9 +19,11 @@ use jobs::{
 use wcol::formats::parquet::plan_footer;
 use wcol::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol::plan::result::rows_json;
-use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind};
+use wcol::plan::{
+    run_native, ExecutionPlan, ExecutionTask, NativeError, Order, RootOutputKind, TaskProgram,
+};
 use wcol::program::coordinator::CoordinatorStep;
-use wcol::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
+use wcol_engine_v2::scan_task::program::ScanProgram;
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -42,33 +44,39 @@ fn scan_programs(plan: &JobPlan) -> usize {
     }
 }
 
-/// Where each of `exec`'s v2 scan tasks sends its rows.
-fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_engine_v2::scan_task::program::RowSend> {
-    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
+/// `exec`'s scan tasks, each with its program.
+fn scan_tasks(exec: &ExecutionPlan) -> Vec<(&ExecutionTask, &ScanProgram)> {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Vec::new();
     };
     tasks
         .iter()
-        .filter(|task| task.program[5] == OP_SCAN_V2)
-        .map(|task| {
-            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            match decode_scan_program(&mut cur).unwrap().output {
-                ScanOutput::Rows(rows) => rows.send,
-                ScanOutput::Combine(_) => panic!("a scan combines"),
-            }
+        .filter_map(|task| match &task.program {
+            TaskProgram::Scan(scan) => Some((task, scan)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_reducer(task: &ExecutionTask) -> bool {
+    matches!(task.program, TaskProgram::Reducer(_))
+}
+
+/// Where each of `exec`'s v2 scan tasks sends its rows.
+fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_engine_v2::scan_task::program::RowSend> {
+    use wcol_engine_v2::scan_task::program::ScanOutput;
+    scan_tasks(exec)
+        .into_iter()
+        .map(|(_, scan)| match &scan.output {
+            ScanOutput::Rows(rows) => rows.send.clone(),
+            ScanOutput::Combine(_) => panic!("a scan combines"),
         })
         .collect()
 }
 
 /// How many of `exec`'s tasks run a v2 scan program.
 fn scan_programs_in(exec: &ExecutionPlan) -> usize {
-    match exec {
-        ExecutionPlan::Graph { tasks, .. } => {
-            tasks.iter().filter(|t| t.program[5] == OP_SCAN_V2).count()
-        }
-        _ => 0,
-    }
+    scan_tasks(exec).len()
 }
 
 /// Every port's bytes of a scan task run in a stream pool with `ports` outputs, as Workers and
@@ -180,8 +188,9 @@ fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
         panic!("expected a graph");
     };
     let root = tasks.iter().find(|task| task.id == *root_task_id).unwrap();
-    assert_eq!(root.program.first(), Some(&PLAN_V2));
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(&root.program).unwrap();
+    let TaskProgram::Finaliser(finaliser) = root.program.clone() else {
+        panic!("the root is a finaliser");
+    };
     finaliser
         .steps
         .into_iter()
@@ -379,9 +388,7 @@ fn distinct_group_job_plans_hash_reducers() {
         panic!("expected graph");
     };
     assert!(
-        tasks
-            .iter()
-            .any(|task| task.program.get(5) == Some(&OP_HASH_REDUCER_V2)),
+        tasks.iter().any(is_reducer),
         "distinct job planned no hash reducers"
     );
 }
@@ -429,9 +436,9 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     };
     assert!(edges.is_empty());
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].program[5], OP_SCAN_V2);
-    let mut pool =
-        StreamPoolSession::open_graph(&tasks[0].program, 0, 1, 64 * 1024, 128 * 1024, 1).unwrap();
+    assert!(matches!(tasks[0].program, TaskProgram::Scan(_)));
+    let program = tasks[0].program.encode();
+    let mut pool = StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1).unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
     for _ in 0..10_000 {
@@ -554,37 +561,22 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
     assert_eq!(hits_exchange_keys(q8).len(), 2);
 }
 
-/// The scan task program of every node of `programs`.
-fn node_scans(
-    programs: &[wcol::plan::NodeProgram],
-) -> Vec<wcol_engine_v2::scan_task::program::ScanProgram> {
-    use wcol::program::stream_program::OP_SCAN_V2;
-    programs
-        .iter()
-        .map(|p| {
-            assert_eq!(p.program[5], OP_SCAN_V2);
-            let mut cur = wcol::program::PlanCursor::new(&p.program[6..]);
-            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur).unwrap()
-        })
-        .collect()
-}
-
 /// Each node's scan is sized at dispatch, from the node's own chunks and the planner's reads;
 /// a scan over the limit is a plan error.
 #[test]
 fn scans_are_sized_at_dispatch_or_refused() {
-    use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
+    use wcol::plan::{plan_query_job, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let scans = |sql: &str| {
-        let (dispatch, _, _) =
-            plan_query_job(sql, &[("hits", &footer)], 32, 32_768, &config).unwrap();
-        let QueryDispatch::Nodes(programs) = dispatch else {
-            panic!("{sql}: node programs");
-        };
-        node_scans(&programs)
+        let (exec, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, &config).unwrap();
+        let scans = scan_tasks(&exec);
+        scans
+            .into_iter()
+            .map(|(_, scan)| scan.clone())
+            .collect::<Vec<_>>()
     };
     let q1 = "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0";
     let sized = scans(q1);
@@ -701,9 +693,9 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     let scans: Vec<_> = tasks
         .iter()
         .filter(|task| task.id != root_task_id)
-        .map(|task| {
-            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur).unwrap()
+        .map(|task| match &task.program {
+            TaskProgram::Scan(scan) => scan,
+            other => panic!("a read-back scan: {other:?}"),
         })
         .collect();
     assert!(scans.len() > 1, "column groups");
@@ -898,10 +890,7 @@ fn shard_exports_write_the_rows_a_gather_writes() {
         let ExecutionPlan::Graph { tasks, .. } = &exec else {
             panic!("a graph");
         };
-        let reducers = tasks
-            .iter()
-            .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
-            .count();
+        let reducers = tasks.iter().filter(|task| is_reducer(task)).count();
         let parts = native(&file, &exec, Order::Tiers);
         (reducers, parts.len(), parts_rows(&parts))
     };
@@ -1190,7 +1179,7 @@ fn exports_write_duckdbs_rows() {
 #[test]
 fn range_scans_send_each_row_to_one_range() {
     use wcol::plan::result::ResultColumn;
-    use wcol_engine_v2::scan_task::program::{decode_scan_program, RowSend, ScanOutput};
+    use wcol_engine_v2::scan_task::program::{RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
     let queries = [
@@ -1213,19 +1202,11 @@ fn range_scans_send_each_row_to_one_range() {
     );
     for ((sql, select, reached), expected) in queries.into_iter().zip(&answers) {
         let exec = export_plan(&file, Some(sql), 3, 1, "", "", Some(1));
-        let ExecutionPlan::Graph { tasks, .. } = &exec else {
-            panic!("a graph");
-        };
-        let scans: Vec<_> = tasks
-            .iter()
-            .filter(|task| task.program[5] == OP_SCAN_V2)
-            .collect();
+        let scans = scan_tasks(&exec);
         assert_eq!(scans.len(), 3, "{sql}");
         let mut sent = Vec::new();
-        for task in scans {
-            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            let scan = decode_scan_program(&mut cur).unwrap();
-            let ScanOutput::Rows(rows) = scan.output else {
+        for (task, scan) in scans {
+            let ScanOutput::Rows(rows) = &scan.output else {
                 panic!("{sql}: a scan combines");
             };
             let RowSend::Ranges { splits, .. } = &rows.send else {
@@ -1252,7 +1233,8 @@ fn range_scans_send_each_row_to_one_range() {
                 .work
                 .as_ref()
                 .map_or(Vec::new(), |work| work.own_units.clone());
-            let ranges: Vec<Vec<String>> = run_pool(&file, &task.program, &own_units, ports)
+            let program = task.program.encode();
+            let ranges: Vec<Vec<String>> = run_pool(&file, &program, &own_units, ports)
                 .iter()
                 .map(|port| json_rows(&rows_json(&columns, port, 0).unwrap(), false))
                 .collect();
@@ -1260,7 +1242,7 @@ fn range_scans_send_each_row_to_one_range() {
             assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);
             sent.extend(ranges.into_iter().flatten());
             let short =
-                StreamPoolSession::open_graph(&task.program, 0, ports - 1, 64 << 10, 64 << 10, 1);
+                StreamPoolSession::open_graph(&program, 0, ports - 1, 64 << 10, 64 << 10, 1);
             assert!(short.is_err(), "{sql}: a pool short of a port opened");
         }
         sent.sort();
@@ -1311,10 +1293,7 @@ fn shard_writers_are_the_parquet_sinks() {
                 "{sql}: {id} sends on"
             );
             let task = tasks.iter().find(|task| task.id == *id).unwrap();
-            assert_ne!(
-                task.program[5], OP_HASH_REDUCER_V2,
-                "{sql}: a reducer writes"
-            );
+            assert!(!is_reducer(task), "{sql}: a reducer writes");
         }
         if writers == 0 {
             continue;
@@ -1376,17 +1355,13 @@ fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
 /// `exec` is a read-back graph: its scan tasks, if any, read `READ_BACK_BATCH_ROWS`.
 fn assert_reads_back(exec: &ExecutionPlan, body: &str) {
     use wcol::plan::late_rows::READ_BACK_BATCH_ROWS;
-    use wcol_engine_v2::scan_task::program::decode_scan_program;
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        panic!("{body}: a read-back graph");
-    };
-    let reads: Vec<u32> = tasks
+    assert!(
+        matches!(exec, ExecutionPlan::Graph { .. }),
+        "{body}: a read-back graph"
+    );
+    let reads: Vec<u32> = scan_tasks(exec)
         .iter()
-        .filter(|task| task.program[5] == OP_SCAN_V2)
-        .map(|task| {
-            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            decode_scan_program(&mut cur).unwrap().batch_rows
-        })
+        .map(|(_, scan)| scan.batch_rows)
         .collect();
     assert!(
         reads.iter().all(|&rows| rows == READ_BACK_BATCH_ROWS),
@@ -1518,18 +1493,10 @@ fn a_late_read_of_no_rows_answers_empty() {
 
 /// How many of `exec`'s v2 scan tasks combine.
 fn combines_in(exec: &ExecutionPlan) -> usize {
-    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return 0;
-    };
-    tasks
+    use wcol_engine_v2::scan_task::program::ScanOutput;
+    scan_tasks(exec)
         .iter()
-        .filter(|task| task.program[5] == OP_SCAN_V2)
-        .filter(|task| {
-            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            let program = decode_scan_program(&mut cur).unwrap();
-            matches!(program.output, ScanOutput::Combine(_))
-        })
+        .filter(|(_, scan)| matches!(scan.output, ScanOutput::Combine(_)))
         .count()
 }
 
@@ -1696,10 +1663,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         let ExecutionPlan::Graph { tasks, .. } = &exec else {
             panic!("expected a graph");
         };
-        assert!(
-            tasks.iter().any(|t| t.program[5] == OP_HASH_REDUCER_V2),
-            "{hints}: no hash reducer"
-        );
+        assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
         for order in native_orders() {
             let run = run_native(&exec, &[&file], order).unwrap();
             assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
@@ -1738,7 +1702,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
     edges.retain(|edge| edge.from != gone);
     let reducers: Vec<u32> = tasks
         .iter()
-        .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
+        .filter(|task| is_reducer(task))
         .map(|task| task.id)
         .collect();
     assert_eq!(reducers.len(), 2);

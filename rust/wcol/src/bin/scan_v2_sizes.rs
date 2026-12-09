@@ -16,13 +16,11 @@ use std::path::Path;
 use wcol::exec::operators::RowBatchWcsEgress;
 use wcol::formats::parquet::{open_plan, plan_footer, Plan};
 use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
-use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig};
-use wcol::plan::{NodeProgram, QueryDispatch};
+use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 use wcol::program::row_id::{row_id, RowPosition};
-use wcol::program::stream_program::OP_SCAN_V2;
-use wcol::program::{scan_bytes, size_scan, PlanCursor, Reads, ScanV2, SCAN_BYTES_LIMIT};
+use wcol::program::{scan_bytes, size_scan, Reads, ScanV2, SCAN_BYTES_LIMIT};
 use wcol::OwnedWcolBatch;
-use wcol_engine_v2::scan_task::program::decode_scan_program;
+use wcol_engine_v2::scan_task::program::ScanProgram;
 
 /// The coordinator's batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -38,13 +36,18 @@ fn footer(path: &Path) -> Plan {
     }
 }
 
-fn programs(dispatch: &QueryDispatch) -> Vec<Vec<u8>> {
-    let programs: &[NodeProgram] = match dispatch {
-        QueryDispatch::Nodes(programs) | QueryDispatch::Parquet(programs) => programs,
-        QueryDispatch::Rows { nodes, .. } => nodes,
-        QueryDispatch::Footer(_) => &[],
+/// The scans of `exec`, a graph or a footer's answer.
+fn scans(exec: ExecutionPlan) -> Vec<ScanProgram> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Vec::new();
     };
-    programs.iter().map(|p| p.program.clone()).collect()
+    tasks
+        .into_iter()
+        .filter_map(|task| match task.program {
+            TaskProgram::Scan(scan) => Some(scan),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Row frames of one row id column, `column`, naming row 0 of each of `footer`'s row groups.
@@ -84,28 +87,15 @@ fn node_programs(
     footer: &Plan,
     nodes: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(Vec<Vec<u8>>, bool), String> {
+) -> Result<(Vec<ScanProgram>, bool), String> {
     let objects = [("hits", footer)];
     let Some((pick, _, columns)) = plan_late_pick(sql, &objects, BATCH_ROWS, config)? else {
-        let (dispatch, _, _) = plan_query_job(sql, &objects, nodes, BATCH_ROWS, config)?;
-        return Ok((programs(&dispatch), false));
+        let (exec, _, _) = plan_query_job(sql, &objects, nodes, BATCH_ROWS, config)?;
+        return Ok((scans(exec), false));
     };
-    let mut scans = programs(&pick);
     let picked = pick_every_row_group(footer, columns[0].column);
-    let read = plan_late_read(sql, &objects, &picked, BATCH_ROWS, config, LateOutput::Rows)?;
-    if let (
-        ExecutionPlan::Graph {
-            tasks,
-            root_task_id,
-            ..
-        },
-        _,
-    ) = read
-    {
-        let read_back = tasks.into_iter().filter(|task| task.id != root_task_id);
-        scans.extend(read_back.map(|task| task.program));
-    }
-    Ok((scans, true))
+    let (read, _) = plan_late_read(sql, &objects, &picked, BATCH_ROWS, config, LateOutput::Rows)?;
+    Ok(([scans(pick), scans(read)].concat(), true))
 }
 
 /// A node's scan: its bounds, and the budgets dispatch gave it.
@@ -118,12 +108,7 @@ struct NodeScan {
     sized: ScanV2,
 }
 
-fn node_scan(program: &[u8], reads: Reads) -> Result<NodeScan, String> {
-    if program.get(5) != Some(&OP_SCAN_V2) {
-        return Err("not a scan task".into());
-    }
-    let scan =
-        decode_scan_program(&mut PlanCursor::new(&program[6..])).map_err(|e| e.to_string())?;
+fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
     let footer = scan
         .source
         .footer(&scan.catalog)

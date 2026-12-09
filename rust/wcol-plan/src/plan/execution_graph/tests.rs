@@ -1,11 +1,67 @@
 use super::*;
 use crate::formats::parquet::{open_plan, Plan};
 use crate::plan::host::V2Refusal;
-use crate::plan::stream_program::PLAN_V2;
-use crate::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
+use crate::plan::physical_plan::NodeId;
+use crate::plan::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
+use crate::plan::{plan_query_graph, PhysicalPlannerConfig};
 use crate::program::HashReducerProgram;
 use std::path::PathBuf;
 use wcol_engine_v2::finalise::FinaliseInput;
+use wcol_engine_v2::scan_task::program::ScanOutput;
+
+fn graph_tasks(exec: &ExecutionPlan) -> &[ExecutionTask] {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("expected a graph");
+    };
+    tasks
+}
+
+/// Each task's program, as the opcode it is encoded under.
+fn opcodes(exec: &ExecutionPlan) -> Vec<u8> {
+    graph_tasks(exec)
+        .iter()
+        .map(|task| match task.program {
+            TaskProgram::Scan(_) => OP_SCAN_V2,
+            TaskProgram::Reducer(_) => OP_HASH_REDUCER_V2,
+            TaskProgram::Finaliser(_) => OP_FINALISE_V2,
+        })
+        .collect()
+}
+
+fn scans(exec: &ExecutionPlan) -> Vec<&ScanProgram> {
+    graph_tasks(exec)
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Scan(scan) => Some(scan),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finalisers(exec: &ExecutionPlan) -> Vec<&FinaliseProgram> {
+    graph_tasks(exec)
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Finaliser(finaliser) => Some(finaliser),
+            _ => None,
+        })
+        .collect()
+}
+
+fn root_program(exec: &ExecutionPlan) -> &FinaliseProgram {
+    let ExecutionPlan::Graph {
+        tasks,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        panic!("expected a graph");
+    };
+    match &tasks[*root_task_id as usize].program {
+        TaskProgram::Finaliser(finaliser) => finaliser,
+        other => panic!("the root is not a finaliser: {other:?}"),
+    }
+}
 
 fn flat_footer() -> Plan {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
@@ -19,7 +75,7 @@ fn flat_footer() -> Plan {
 #[test]
 fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     let footer = flat_footer();
-    let (dispatch, plan) = plan_query_dispatch(
+    let (exec, _) = plan_query_graph(
         "SELECT SUM(a) FROM flat",
         "flat",
         &footer,
@@ -28,11 +84,6 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    let QueryDispatch::Nodes(_) = dispatch else {
-        panic!("expected nodes dispatch");
-    };
-    let exec =
-        execution_plan_from_dispatch(&dispatch, &plan, &PhysicalPlannerConfig::default()).unwrap();
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -47,12 +98,8 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert_eq!(edges.len(), tasks.len() - 1);
     assert_eq!(root_task_id, tasks.len() as u32 - 1);
     assert_eq!(tasks[root_task_id as usize].slot, COORDINATOR_SLOT);
-    let root = &tasks[root_task_id as usize].program;
-    assert_eq!(root.first(), Some(&PLAN_V2));
-    assert_eq!(
-        root.get(5),
-        Some(&crate::program::stream_program::OP_FINALISE_V2)
-    );
+    let root = tasks[root_task_id as usize].program.encode();
+    assert_eq!(root[..6], [PLAN_V2, 1, 0, 0, 0, OP_FINALISE_V2]);
     for edge in &edges {
         assert_eq!(edge.to, root_task_id);
     }
@@ -66,34 +113,21 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
 #[test]
 fn several_nodes_use_do_rpc() {
     let footer = flat_footer();
-    let (dispatch, plan) = plan_query_dispatch(
-        "SELECT SUM(a) FROM flat",
-        "flat",
-        &footer,
-        2,
-        8,
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    let QueryDispatch::Nodes(scans) = dispatch else {
-        panic!("expected node programs");
-    };
+    let config = PhysicalPlannerConfig::default();
+    let (exec, plan) =
+        plan_query_graph("SELECT SUM(a) FROM flat", "flat", &footer, 2, 8, &config).unwrap();
     // The same scan on two nodes.
     let programs = (0..2)
-        .map(|node| crate::plan::query_dispatch::NodeProgram {
-            node: crate::plan::physical_plan::NodeId(node),
-            program: scans[0].program.clone(),
+        .map(|node| NodeProgram {
+            node: NodeId(node),
+            program: scans(&exec)[0].clone(),
             request_count: 1,
             fetched_bytes: 80_000,
             work: None,
         })
         .collect();
-    let exec = execution_plan_from_dispatch(
-        &QueryDispatch::Nodes(programs),
-        &plan,
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
+    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
+    let exec = build_aggregate_graph(programs, &plan, &config, steps).unwrap();
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         panic!("expected graph");
     };
@@ -109,7 +143,7 @@ fn several_nodes_use_do_rpc() {
 fn one_node_aggregate_is_colocated_on_the_coordinator() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::for_coordinator(8);
-    let (dispatch, plan) = plan_query_dispatch(
+    let (exec, _) = plan_query_graph(
         "SELECT SUM(a) FROM flat",
         "flat",
         &footer,
@@ -118,7 +152,6 @@ fn one_node_aggregate_is_colocated_on_the_coordinator() {
         &config,
     )
     .unwrap();
-    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         panic!("expected a scan graph");
     };
@@ -139,7 +172,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         parquet_row_group_rows: Some(4096),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
-    let (dispatch, plan, columns) = crate::plan::plan_query_job(
+    let (exec, plan, _) = crate::plan::plan_query_job(
         "SELECT d, p FROM t ORDER BY d, p",
         &[("t", &footer)],
         4,
@@ -148,10 +181,6 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     )
     .unwrap();
     let (_, partitions) = plan_range_exchange(&plan).expect("range exchange");
-    let finalize =
-        crate::plan::query_dispatch::nodes_parquet_finalize_steps(&plan, &columns, &footer, 4096)
-            .unwrap();
-    let exec = execution_plan_for(&dispatch, &plan, &config, Some(finalize)).unwrap();
     let ExecutionPlan::Graph {
         tasks, mut edges, ..
     } = exec
@@ -199,7 +228,6 @@ fn same_slot_uses_in_process_transport() {
 /// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes
 /// and four reducers; `None` when the sample is missing.
 fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
-    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER_V2};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     if !path.exists() {
@@ -212,25 +240,16 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
     let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
     let mut reducers = Vec::new();
     for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
-        let Ok((dispatch, plan)) = plan_query_dispatch(sql, "hits", &footer, 4, 8192, &config)
+        let Ok((ExecutionPlan::Graph { tasks, .. }, _)) =
+            plan_query_graph(sql, "hits", &footer, 4, 8192, &config)
         else {
             continue;
         };
-        let Ok(ExecutionPlan::Graph { tasks, .. }) =
-            execution_plan_from_dispatch(&dispatch, &plan, &config)
-        else {
-            continue;
-        };
-        let reducer = tasks
-            .iter()
-            .find(|task| task.program[5] == OP_HASH_REDUCER_V2);
-        reducers.extend(reducer.map(|task| {
-            let program = crate::program::decode_hash_reducer_program(&mut PlanCursor::new(
-                &task.program[6..],
-            ))
-            .unwrap();
-            (label.to_string(), program)
-        }));
+        let reducer = tasks.iter().find_map(|task| match &task.program {
+            TaskProgram::Reducer(reducer) => Some(reducer.clone()),
+            _ => None,
+        });
+        reducers.extend(reducer.map(|reducer| (label.to_string(), reducer)));
     }
     Some(reducers)
 }
@@ -306,9 +325,9 @@ fn a_v2_reducer_ranks_only_what_fits() {
 
 #[test]
 fn each_partitions_reducer_spills_to_its_own_session() {
-    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER_V2};
+    use crate::program::stream_program::PlanCursor;
     let reducer = count_by_a(Some((1 << 20, 0)));
-    let program = hash_reducer_program(&reducer, 3);
+    let program = hash_reducer_program(&reducer, 3).encode();
     assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, OP_HASH_REDUCER_V2]);
     let decoded =
         crate::program::decode_hash_reducer_program(&mut PlanCursor::new(&program[6..])).unwrap();
@@ -320,9 +339,8 @@ fn each_partitions_reducer_spills_to_its_own_session() {
 #[test]
 fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
     use crate::plan::query_dispatch::COMBINER_BYTES;
-    use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
     let config = PhysicalPlannerConfig::default();
-    let (dispatch, _) = plan_query_dispatch(
+    let (exec, _) = plan_query_graph(
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
         "flat",
         &flat_footer(),
@@ -331,13 +349,9 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
         &config,
     )
     .unwrap();
-    let QueryDispatch::Nodes(programs) = dispatch else {
-        panic!("expected nodes dispatch");
-    };
-    assert!(!programs.is_empty());
-    for node in &programs {
-        let mut cur = crate::program::PlanCursor::new(&node.program[6..]);
-        let ScanOutput::Combine(combines) = decode_scan_program(&mut cur).unwrap().output else {
+    assert!(!scans(&exec).is_empty());
+    for scan in scans(&exec) {
+        let ScanOutput::Combine(combines) = &scan.output else {
             panic!("a v2 aggregate scan that does not combine");
         };
         assert_eq!(combines.len(), 1);
@@ -347,12 +361,10 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
 
 #[test]
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
-    use crate::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
-    use wcol_engine_v2::scan_task::program::ScanOutput;
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
-    let (dispatch, plan) = plan_query_dispatch(
+    let (exec, _) = plan_query_graph(
         "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
         "flat",
         &flat_footer(),
@@ -361,16 +373,8 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         &config,
     )
     .unwrap();
-    let QueryDispatch::Nodes(programs) = &dispatch else {
-        panic!("expected nodes dispatch");
-    };
-    for node in programs {
-        let mut cur = crate::program::PlanCursor::new(&node.program[6..]);
-        let ScanOutput::Combine(combines) =
-            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur)
-                .unwrap()
-                .output
-        else {
+    for scan in scans(&exec) {
+        let ScanOutput::Combine(combines) = &scan.output else {
             panic!("a mixed scan that does not combine");
         };
         assert_eq!(combines.len(), 2);
@@ -379,20 +383,17 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         assert_eq!(combines[0].partitions, 2);
         assert_eq!(combines[1].partitions, 2);
     }
-    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = &exec else {
+    let finaliser = root_program(&exec);
+    let ExecutionPlan::Graph { edges, .. } = &exec else {
         panic!("expected graph");
     };
-    let scans = tasks
+    let opcodes = opcodes(&exec);
+    let scans = opcodes.iter().filter(|&&op| op == OP_SCAN_V2).count();
+    let reducers = opcodes
         .iter()
-        .filter(|task| task.program[5] == OP_SCAN_V2)
+        .filter(|&&op| op == OP_HASH_REDUCER_V2)
         .count();
-    let reducers = tasks
-        .iter()
-        .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
-        .count();
-    assert_eq!(scans, programs.len());
+    assert!(scans > 0);
     assert_eq!(reducers, 4);
     let scan_to_reducer = edges
         .iter()
@@ -414,11 +415,10 @@ fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 }
 
 #[test]
-fn the_graph_reads_a_scan_programs_catalog() {
+fn a_scan_task_is_encoded_as_its_program() {
+    use crate::program::stream_program::PlanCursor;
     use crate::program::ScanV2;
-    use wcol_engine_v2::scan_task::program::{
-        encode_scan_program, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
-    };
+    use wcol_engine_v2::scan_task::program::{decode_scan_program, RowSend, Rows, ScanSource};
     let catalog = crate::plan::catalog_from_footer(&flat_footer());
     let program = ScanProgram {
         batch_rows: 512,
@@ -444,53 +444,35 @@ fn the_graph_reads_a_scan_programs_catalog() {
             send: RowSend::Coordinator,
         }),
     };
-    assert_eq!(catalog_of(&encode_scan_program(&program)), Ok(catalog));
+    let bytes = TaskProgram::Scan(program.clone()).encode();
+    assert_eq!(bytes[..6], [PLAN_V2, 1, 0, 0, 0, OP_SCAN_V2]);
+    let decoded = decode_scan_program(&mut PlanCursor::new(&bytes[6..])).unwrap();
+    assert_eq!(decoded, program);
 }
 
-/// `sql` on `flat.parquet` with two nodes and `reducers`: its graph, and its plan's finalize
-/// steps.
+/// `sql` on `flat.parquet` with two nodes and `reducers`, exported to Parquet with
+/// `export_rows` rows a row group: its graph, and its plan's finalize steps.
 fn built(
     sql: &str,
     reducers: u32,
-    finalize: Option<Vec<crate::program::CoordinatorStep>>,
+    export_rows: Option<u32>,
 ) -> (ExecutionPlan, Vec<crate::program::CoordinatorStep>) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
-    let (dispatch, plan) = plan_query_dispatch(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    config.parquet_row_group_rows = export_rows;
+    let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
-    let exec = execution_plan_for(&dispatch, &plan, &config, finalize).unwrap();
     (exec, steps)
-}
-
-/// Each task's opcode.
-fn opcodes(exec: &ExecutionPlan) -> Vec<u8> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        panic!("expected a graph");
-    };
-    tasks.iter().map(|task| task.program[5]).collect()
-}
-
-fn root_program(exec: &ExecutionPlan) -> &[u8] {
-    let ExecutionPlan::Graph {
-        tasks,
-        root_task_id,
-        ..
-    } = exec
-    else {
-        panic!("expected a graph");
-    };
-    &tasks[*root_task_id as usize].program
 }
 
 #[test]
 fn a_gather_finaliser_reads_the_scans_partials() {
-    use crate::program::stream_program::{OP_FINALISE_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, steps) = built(sql, 1, None);
     // `flat.parquet` is below the byte floor of a second node.
     assert_eq!(opcodes(&exec), [OP_SCAN_V2, OP_FINALISE_V2]);
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
+    let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 1);
     assert_eq!(finaliser.steps, steps);
     assert_eq!(finaliser.group_by, vec![0]);
@@ -509,7 +491,6 @@ fn a_gather_finaliser_reads_the_scans_partials() {
 
 #[test]
 fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
-    use crate::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, steps) = built(sql, 2, None);
@@ -522,7 +503,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
             OP_FINALISE_V2
         ]
     );
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
+    let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 2);
     // Its spill session follows its reducers' (partitions 0 and 1).
     let spill_target = PhysicalPlannerConfig::default()
@@ -541,14 +522,9 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
-    use crate::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::CoordinatorStep;
-    let parquet = vec![CoordinatorStep::Parquet {
-        target_row_group_rows: 4096,
-        columns: Vec::new(),
-    }];
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
-    let (exec, _) = built(sql, 2, Some(parquet.clone()));
+    let (exec, _) = built(sql, 2, Some(4096));
     assert_eq!(
         opcodes(&exec),
         [
@@ -559,19 +535,18 @@ fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
             OP_FINALISE_V2
         ]
     );
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
-        unreachable!()
-    };
-    let exports: Vec<_> = tasks
-        .iter()
-        .filter(|task| task.program[5] == OP_FINALISE_V2)
-        .map(|task| wcol_engine_v2::finalise::decode_finalise_program(&task.program).unwrap())
-        .collect();
+    let exports = finalisers(&exec);
     assert_eq!(exports.len(), 2);
     for export in exports {
         assert_eq!(export.producer_count, 1);
         assert_eq!(export.input, FinaliseInput::Stream);
-        assert_eq!(export.steps, parquet);
+        assert!(matches!(
+            export.steps.last(),
+            Some(CoordinatorStep::Parquet {
+                target_row_group_rows: 4096,
+                ..
+            })
+        ));
     }
 }
 
@@ -602,7 +577,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(4);
     let rank = |sql: &str| {
-        let (_, plan) = plan_query_dispatch(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
         builders::rank_count_aggregate(&plan)
     };
     assert_eq!(

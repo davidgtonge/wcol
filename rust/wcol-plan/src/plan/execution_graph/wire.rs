@@ -44,8 +44,9 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 out.extend_from_slice(&task.slot.0.to_le_bytes());
                 out.extend_from_slice(&task.request_count.to_le_bytes());
                 out.extend_from_slice(&task.fetched_bytes.to_le_bytes());
-                out.extend_from_slice(&(task.program.len() as u32).to_le_bytes());
-                out.extend_from_slice(&task.program);
+                let program = task.program.encode();
+                out.extend_from_slice(&(program.len() as u32).to_le_bytes());
+                out.extend_from_slice(&program);
                 // Run-time work: group (u32::MAX for none), then the task's own unit ids.
                 match &task.work {
                     None => out.extend_from_slice(&u32::MAX.to_le_bytes()),

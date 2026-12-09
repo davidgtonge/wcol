@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use wcol::exec::operator::{Operator, OperatorIo, StreamProgress, WcolStreamItem};
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig};
-use wcol::plan::{plan_query_dispatch, OpKind, PhysicalPlannerConfig};
+use wcol::plan::{plan_query_graph, OpKind, PhysicalPlannerConfig};
 use wcol::stream::OwnedWcolBatch;
 
 fn drive_encode(enc: &mut ParquetEncode, batch: OwnedWcolBatch) -> Vec<u8> {
@@ -83,7 +83,7 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
         parquet_row_group_rows: Some(8),
         ..PhysicalPlannerConfig::default()
     };
-    let (_, physical) = plan_query_dispatch(
+    let (_, physical) = plan_query_graph(
         "SELECT a FROM t ORDER BY a DESC",
         "rows.parquet",
         &footer,

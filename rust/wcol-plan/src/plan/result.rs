@@ -197,15 +197,15 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
 pub fn export_steps(
     plan: &WcolPhysicalPlan,
     columns: &[ResultColumn],
-    leaves: &[crate::formats::parquet::Leaf],
+    catalog: &[crate::ir::CatalogColumn],
     target_row_group_rows: u32,
 ) -> Result<Vec<CoordinatorStep>, String> {
     let (group_by, aggregates) = plan_aggregate(plan).ok_or("export plan has no aggregate")?;
     let mut steps = finalize_steps(plan).ok_or("export plan has no aggregate")??;
     let leaf = |column: u32| {
-        leaves
+        catalog
             .get(column as usize)
-            .ok_or_else(|| format!("column {column} is not in the footer"))
+            .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
     use crate::ops::query::physical_type::{self, DOUBLE, INT64};
     let float = physical_type::is_float;
@@ -217,7 +217,7 @@ pub fn export_steps(
             if float(source.physical) {
                 (DOUBLE, 0, true)
             } else {
-                (source.physical, source.type_length.unwrap_or(-1), true)
+                (source.physical, source.type_length, true)
             }
         } else {
             let agg = aggregates

@@ -23,8 +23,7 @@ use wcol::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
 use wcol::plan::result::rows_json;
-use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order};
-use wcol::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
+use wcol::plan::{run_native, ExecutionPlan, NativeRun, Order, TaskProgram};
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -213,7 +212,7 @@ fn report(status: &str, why: String) -> Map<String, Value> {
 
 /// One graph's run: each task's op, in plan order, beside what `run_native` measured.
 struct Graph {
-    ops: Vec<u8>,
+    ops: Vec<&'static str>,
     run: NativeRun,
 }
 
@@ -269,7 +268,7 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> Result<Graph, String> {
     };
     let run = run_native(exec, &[file], Order::Tiers).map_err(|err| err.to_string())?;
     Ok(Graph {
-        ops: tasks.iter().map(|task| task.program[5]).collect(),
+        ops: tasks.iter().map(|task| kind(&task.program)).collect(),
         run,
     })
 }
@@ -282,12 +281,11 @@ fn sink(graph: &Graph) -> Result<&[u8], String> {
     }
 }
 
-fn kind(op: u8) -> String {
-    match op {
-        OP_SCAN_V2 => "scan".into(),
-        OP_HASH_REDUCER_V2 => "reducer".into(),
-        OP_FINALISE_V2 => "finaliser".into(),
-        other => format!("op {other}"),
+fn kind(program: &TaskProgram) -> &'static str {
+    match program {
+        TaskProgram::Scan(_) => "scan",
+        TaskProgram::Reducer(_) => "reducer",
+        TaskProgram::Finaliser(_) => "finaliser",
     }
 }
 
@@ -303,7 +301,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     };
     for graph in graphs {
         for (op, time) in graph.ops.iter().zip(&graph.run.step_time) {
-            add(kind(*op), *time);
+            add(op.to_string(), *time);
         }
         add("open".into(), graph.run.open_time);
         add("edges".into(), graph.run.edge_time);
@@ -319,7 +317,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
         for (op, bytes) in graph.ops.iter().zip(&graph.run.task_open_bytes) {
-            task_kind.push(kind(*op));
+            task_kind.push(op.to_string());
             task_open_bytes.push(*bytes);
         }
         for stats in &graph.run.task_pipeline {

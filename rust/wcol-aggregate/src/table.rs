@@ -742,7 +742,7 @@ mod tests {
 
     /// A group of a count and a sketch, keyed `k`, its sketch the engine's of `values`.
     fn sketched(k: u64, values: core::ops::Range<i64>) -> (Vec<u8>, [u64; 3], Vec<u8>) {
-        let mut hll = crate::hll::Hll::new();
+        let mut hll = crate::testutil::hll::Hll::new();
         values.for_each(|v| hll.insert_i64(v));
         let mut sketch = Vec::new();
         hll.encode(&mut sketch);

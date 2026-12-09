@@ -2,6 +2,10 @@
 //! the engine merged and finalised its partials before v2 replaced it, and the v2 frames that
 //! carry them. Shared by `tests/sim.rs` and `examples/bench.rs`.
 
+#[path = "hll.rs"]
+pub mod hll;
+
+use hll::Hll;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
@@ -9,7 +13,6 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
-use wcol_aggregate::hll::Hll;
 use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
 use wcol_aggregate::sketch;
 use wcol_aggregate::sketch::Slot;

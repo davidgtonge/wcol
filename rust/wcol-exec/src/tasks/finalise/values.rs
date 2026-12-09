@@ -22,9 +22,9 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema::{read_key, Part, Schema};
+use wcol_aggregate::sketch;
 
 use crate::kernels::sort::push_wide_integer_column;
-use wcol_aggregate::hll::Hll;
 use wcol_data::OwnedWcolBatch;
 
 use crate::tasks::reduce::frames;
@@ -38,8 +38,6 @@ const MAX: u8 = 5;
 pub enum ValuesError {
     /// A frame of the reducer's output that does not decode: a reducer bug.
     Frame(DecodeError),
-    /// An approx distinct's sketch the engine's decoder rejects.
-    Sketch(String),
     /// Rows the batch cannot hold, such as text past 4 GiB.
     Batch(String),
 }
@@ -180,9 +178,7 @@ fn push_aggregate_column<'a>(
             .map(|(s, w, sketches)| match (g, count(&s)) {
                 (_, 0) => Ok(0),
                 (Agg::Sketch, _) => {
-                    let (hll, _) =
-                        Hll::decode(agg::sketch_in(w, sketches)).map_err(ValuesError::Sketch)?;
-                    Ok(hll.estimate().round() as i64)
+                    Ok(sketch::estimate(agg::sketch_in(w, sketches)).round() as i64)
                 }
                 (_, c) => Ok(c as i64),
             })

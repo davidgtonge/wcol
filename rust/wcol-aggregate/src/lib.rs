@@ -32,7 +32,6 @@ mod encode;
 mod fold;
 pub mod frame;
 mod heap;
-pub mod hll;
 mod key;
 mod rank;
 mod run;

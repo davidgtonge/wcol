@@ -1,5 +1,7 @@
-//! A HyperLogLog sketch kept in [`crate::hll`]'s encoding, and
-//! the arena that holds a holder's sketches ([sparse sketches](../docs/sparse-sketches.md)).
+//! The HyperLogLog sketch of `approx_count_distinct`: its encoding, merged in place, its
+//! estimate, and the arena that holds a holder's sketches
+//! ([sparse sketches](../docs/sparse-sketches.md)). Precision is fixed at 14 bits (16,384
+//! registers, about 0.8% standard error) so that sketches from any worker merge.
 //!
 //! A sketch is sparse (tag [`SPARSE`], a `u32` count, then 3-byte `(register u16, rank u8)`
 //! entries sorted by register, at most [`SPARSE_MAX`]) or dense (tag [`DENSE`], then
@@ -42,10 +44,10 @@ pub const SLACK: usize = HEAD * (SPARSE_MAX / MIN_ENTRIES).ilog2() as usize;
 /// The empty sketch: sparse, with no entries.
 pub const EMPTY: [u8; HEAD] = [SPARSE, 0, 0, 0, 0];
 
-/// The sketch of one value: sparse, with one entry. It is the engine's `Hll::insert_i64`: xxh3
-/// of the value's little-endian bytes, whose top 14 bits pick the register and whose rank is 1
-/// plus the leading zeros of the rest. A value whose source is a float is sketched by its
-/// order key, as the engine does, so the caller passes that.
+/// The sketch of one value: sparse, with one entry. Its hash is xxh3 of the value's
+/// little-endian bytes, whose top 14 bits pick the register and whose rank is 1 plus the leading
+/// zeros of the rest. A value whose source is a float is sketched by its order key, so the
+/// caller passes that.
 pub fn of_value(value: i64) -> [u8; HEAD + ENTRY] {
     of_hash(xxhash_rust::xxh3::xxh3_64(&value.to_le_bytes()))
 }
@@ -141,8 +143,8 @@ impl Slot {
     }
 }
 
-/// Whether `sketch` is exactly one sketch as the engine's `Hll::decode` accepts, and more: its
-/// sparse entries in register order with ranks at least 1, and every rank at most
+/// Whether `sketch` is exactly one sketch: a known tag, a sparse count at most [`SPARSE_MAX`]
+/// with its entries in register order and ranks at least 1, and every rank at most
 /// [`MAX_RANK`], as this module keeps them.
 pub fn is_valid(sketch: &[u8]) -> bool {
     match sketch.split_first() {
@@ -174,6 +176,35 @@ pub fn is_valid(sketch: &[u8]) -> bool {
 pub fn get(bytes: &[u8], slot: Slot) -> &[u8] {
     let bytes = &bytes[slot.at as usize..][..slot.capacity as usize];
     &bytes[..len(bytes)]
+}
+
+/// The distinct count `sketch` estimates: the standard estimator, with the small-range
+/// correction while registers are still empty. It sums in register order, as the engine did, so
+/// the estimate is the same to the bit.
+pub fn estimate(sketch: &[u8]) -> f64 {
+    let m = REGISTERS as f64;
+    let alpha = 0.7213 / (1.0 + 1.079 / m);
+    let (sum, zeros) = match sketch[0] {
+        SPARSE => {
+            let n = entries(sketch);
+            let set: f64 = (0..n).map(|i| 2f64.powi(-i32::from(rank(sketch, i)))).sum();
+            let zeros = (REGISTERS - n) as u32;
+            (set + f64::from(zeros), zeros)
+        }
+        _ => sketch[1..DENSE_BYTES]
+            .iter()
+            .fold((0.0f64, 0u32), |(sum, zeros), &rank| {
+                (
+                    sum + 2f64.powi(-i32::from(rank)),
+                    zeros + u32::from(rank == 0),
+                )
+            }),
+    };
+    let raw = alpha * m * m / sum;
+    match raw <= 2.5 * m && zeros > 0 {
+        true => m * (m / f64::from(zeros)).ln(),
+        false => raw,
+    }
 }
 
 /// The arena has no room for a merge's new slot. Nothing was changed.
@@ -247,8 +278,8 @@ impl Plan {
     }
 }
 
-/// How `src` merges into the sketch at `dst` (`None`: none yet), as the engine's `Hll::merge`
-/// would: dense if either is, or if their registers together pass [`SPARSE_MAX`].
+/// How `src` merges into the sketch at `dst` (`None`: none yet): dense if either is, or if
+/// their registers together pass [`SPARSE_MAX`].
 fn plan(arena: &Arena, dst: Option<Slot>, src: &[u8]) -> Plan {
     let Some(slot) = dst else {
         return match src[0] {
@@ -471,7 +502,7 @@ fn max_registers(d: &mut [u8], s: &[u8]) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::hll::Hll;
+    use crate::testutil::hll::Hll;
 
     use super::*;
     use crate::agg::MAX_RANK;
@@ -514,6 +545,56 @@ mod tests {
 
     fn arena() -> Arena {
         Arena::new(8 << 20).unwrap()
+    }
+
+    /// The sketch of `values`, merged into an arena one at a time.
+    fn of_values(values: impl IntoIterator<Item = i64>) -> Vec<u8> {
+        let (mut arena, mut slot) = (arena(), None);
+        for v in values {
+            slot = Some(merge(&mut arena, slot, &of_value(v)).unwrap());
+        }
+        slot.map_or(EMPTY.to_vec(), |slot| get(arena.bytes(), slot).to_vec())
+    }
+
+    #[test]
+    fn an_estimate_is_within_a_few_percent() {
+        for n in [0i64, 1, 10, 1_000, 50_000, 400_000] {
+            let estimate = estimate(&of_values(0..n));
+            let error = (estimate - n as f64).abs() / (n.max(1) as f64);
+            assert!(error < 0.03, "n {n}: estimate {estimate}");
+        }
+    }
+
+    #[test]
+    fn duplicates_do_not_count() {
+        assert_eq!(
+            of_values(0..5_000),
+            of_values((0..15_000).map(|v| v % 5_000))
+        );
+    }
+
+    #[test]
+    fn an_estimate_is_the_engines_to_the_bit() {
+        let mut rng = Rng::new(11);
+        for set in [
+            0,
+            1,
+            2,
+            100,
+            SPARSE_MAX - 1,
+            SPARSE_MAX,
+            SPARSE_MAX + 1,
+            12_000,
+            REGISTERS,
+        ] {
+            let bytes = sketch(&mut rng, set);
+            let (hll, _) = Hll::decode(&bytes).unwrap();
+            assert_eq!(
+                estimate(&bytes).to_bits(),
+                hll.estimate().to_bits(),
+                "{set} registers"
+            );
+        }
     }
 
     #[test]

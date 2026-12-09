@@ -726,7 +726,7 @@ fn table_order(order: &mut [u32]) {
 
 #[cfg(test)]
 mod tests {
-    use crate::hll::Hll;
+    use crate::testutil::hll::Hll;
 
     use super::*;
     use crate::sketch::Slot;

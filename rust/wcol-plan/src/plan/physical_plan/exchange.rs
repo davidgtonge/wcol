@@ -99,14 +99,14 @@ pub(super) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> 
         .is_some_and(|bytes| bytes < FEW_VALUES_DICTIONARY_BYTES)
 }
 
-/// Planned state of one group: the fixed estimate, plus a dense sketch for each
+/// Planned state of one group: the fixed estimate, plus a dense sketch's registers for each
 /// approximate distinct. On the gather plan every scan holds every group's sketches.
 pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     let sketches = aggregates
         .iter()
         .filter(|agg| agg.kind == AggKind::ApproxDistinct)
         .count() as u64;
-    ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::hll::HLL_DENSE_BYTES as u64
+    ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
 
 pub(super) fn hash_exchange_for(

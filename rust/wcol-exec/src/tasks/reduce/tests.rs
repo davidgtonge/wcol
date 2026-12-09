@@ -90,8 +90,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                             Agg::MinFloat => s.min_f.to_bits().into(),
                             Agg::MaxFloat => s.max_f.to_bits().into(),
                             Agg::Sketch => {
-                                let mut bytes = Vec::new();
-                                s.sketch.as_ref().expect("a sketch").encode(&mut bytes);
+                                let bytes = s.sketch.clone().expect("a sketch");
                                 return (s.count, Value::Sketch(bytes));
                             }
                         };

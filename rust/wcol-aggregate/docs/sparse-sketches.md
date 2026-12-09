@@ -24,7 +24,7 @@ It wins when sketches are dense and loses badly when they are small:
   engine writes 7.
 
 The engine keeps a sparse sketch as a list of set registers that grows, densifies past 5,461
-entries (`ops/query/hll.rs`), and counts each sketch's resident bytes against its spill
+entries (now the reference model in `tests/common/hll.rs`), and counts each sketch's resident bytes against its spill
 target (`group_table.rs`). Its cost follows the data. v2's should too, without giving up what
 v2 is built on: no allocation in `step`, `bytes_for` exact, the table, runs and sinks
 unchanged in what they do.

@@ -833,7 +833,7 @@ pub(crate) fn canonical(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hll::Hll;
+    use crate::testutil::hll::Hll;
     use crate::testutil::Rng;
 
     #[test]

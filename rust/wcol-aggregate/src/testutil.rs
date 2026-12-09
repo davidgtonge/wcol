@@ -2,6 +2,10 @@
 
 use core::ops::Range;
 
+/// The reference sketch the unit tests check `sketch.rs` against.
+#[path = "../tests/common/hll.rs"]
+pub mod hll;
+
 use crate::agg::{self, Agg};
 use crate::schema::AggSpec;
 use crate::sketch::Slot;

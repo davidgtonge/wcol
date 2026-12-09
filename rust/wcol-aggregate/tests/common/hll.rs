@@ -1,9 +1,13 @@
-//! HyperLogLog sketch for `approx_count_distinct`.
+//! A reference HyperLogLog for the tests: an independent model of the bytes `sketch.rs` keeps
+//! and merges in place, written as a plain sparse list or dense register array.
 //!
 //! Precision is fixed at p = 14 (16 384 registers, ~0.8% standard error) so sketches from any
 //! worker merge. Values are hashed as `i64` with xxh3, whatever their Parquet width, so shards
 //! reading different physical types still agree. Small sketches stay sparse (a sorted list of
 //! `(register, rank)`) and turn dense once that list would outgrow the registers.
+
+// Each test crate that includes this file uses part of it.
+#![allow(dead_code)]
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -216,70 +220,4 @@ fn register_rank(hash: u64) -> (usize, u8) {
         rest.leading_zeros() as u8 + 1
     };
     (register, rank)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sketch(values: impl IntoIterator<Item = i64>) -> Hll {
-        let mut hll = Hll::new();
-        for v in values {
-            hll.insert_i64(v);
-        }
-        hll
-    }
-
-    #[test]
-    fn estimates_are_within_a_few_percent() {
-        for n in [0i64, 1, 10, 1_000, 50_000, 400_000] {
-            let estimate = sketch(0..n).estimate();
-            let error = (estimate - n as f64).abs() / (n.max(1) as f64);
-            assert!(error < 0.03, "n {n}: estimate {estimate}");
-        }
-    }
-
-    #[test]
-    fn duplicates_do_not_count() {
-        let once = sketch(0..5_000).estimate();
-        let thrice = sketch((0..15_000).map(|v| v % 5_000)).estimate();
-        assert_eq!(once, thrice);
-    }
-
-    #[test]
-    fn merge_equals_sketch_of_union_sparse_and_dense() {
-        for (a, b) in [
-            (0..100, 50..300),
-            (0..20_000, 10_000..60_000),
-            (0..10, 0..40_000),
-        ] {
-            let mut merged = sketch(a.clone());
-            merged.merge(&sketch(b.clone()));
-            let union = sketch(a.chain(b));
-            assert_eq!(merged.estimate(), union.estimate());
-        }
-    }
-
-    #[test]
-    fn encode_round_trips_and_sparse_stays_small() {
-        for n in [0i64, 3, 2_000, 30_000] {
-            let hll = sketch(0..n);
-            let mut bytes = Vec::new();
-            hll.encode(&mut bytes);
-            let (back, used) = Hll::decode(&bytes).unwrap();
-            assert_eq!(used, bytes.len());
-            assert_eq!(back, hll);
-            assert!(bytes.len() <= 1 + REGISTERS);
-        }
-        let mut small = Vec::new();
-        sketch(0..3).encode(&mut small);
-        assert_eq!(small.len(), 5 + 3 * 3);
-    }
-
-    #[test]
-    fn decode_rejects_bad_input() {
-        assert!(Hll::decode(&[]).is_err());
-        assert!(Hll::decode(&[TAG_SPARSE, 1, 0, 0, 0, 0xff, 0xff, 1]).is_err());
-        assert!(Hll::decode(&[9]).is_err());
-    }
 }

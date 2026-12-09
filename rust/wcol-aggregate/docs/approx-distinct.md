@@ -26,7 +26,7 @@ ClickBench query runs on v2, and the engine's hash reducer can be removed (see
 Checked in `wcol-engine` and `wcol-plan`:
 
 - **An approx distinct (wire kind 6) is a count plus a sketch.** The stat's count is the
-  number of non-NULL rows; the sketch is a HyperLogLog (`ops/query/hll.rs`) with precision 14:
+  number of non-NULL rows; the sketch is a HyperLogLog (`src/sketch.rs`) with precision 14:
   16,384 registers, each the highest rank seen, at most 51.
 - **A sketch is encoded sparse or dense.** Sparse: tag 0, a `u32` entry count, then 3-byte
   `(register u16, rank u8)` entries, sorted by register, at most 5,461 of them (16,388 bytes

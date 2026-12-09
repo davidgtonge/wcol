@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[path = "common/partials.rs"]
 mod partials;
 
+use partials::hll::Hll;
 use partials::{
     canonical_keys, distinct_counts_snapshot, finalize_groups, frames_of, merge_partial_snapshots,
     snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
@@ -24,7 +25,6 @@ use partials::{
 use wcol_aggregate::agg::{Agg, AggError};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
-use wcol_aggregate::hll::Hll;
 use wcol_aggregate::schema;
 use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};

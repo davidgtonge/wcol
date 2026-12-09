@@ -20,7 +20,6 @@ use crate::transport::spill::{
 use crate::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
-use wcol_aggregate::hll::Hll;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::OwnedWcolBatch;
 
@@ -357,7 +356,7 @@ pub(crate) struct Stat {
     pub(crate) sum_f: f64,
     pub(crate) min_f: f64,
     pub(crate) max_f: f64,
-    pub(crate) sketch: Option<Hll>,
+    pub(crate) sketch: Option<Vec<u8>>,
 }
 
 /// A group of a frame: its key and each aggregate's state.
@@ -416,7 +415,7 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
         }
     }
     if g == Agg::Sketch {
-        stat.sketch = Some(Hll::decode(agg::sketch_in(w, sketches)).unwrap().0);
+        stat.sketch = Some(agg::sketch_in(w, sketches).to_vec());
     }
     stat
 }

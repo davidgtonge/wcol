@@ -19,12 +19,12 @@ mod partials;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use partials::hll::Hll;
 use partials::{
     frames_of, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot,
     PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::hll::Hll;
 use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};

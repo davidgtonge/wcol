@@ -252,7 +252,6 @@ function startFinalizer(
   const work = runWcolEngine({
     wasm: options.wasm.coordinator,
     plan: program,
-    scratchBytes: 1024 * 1024,
     layout: { inputs, outputs: 1 },
     inputLatch: latch,
     host: {

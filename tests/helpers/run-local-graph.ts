@@ -30,7 +30,6 @@ async function runTask(
   await runWcolEngine({
     wasm,
     plan: program,
-    scratchBytes: 1024 * 1024,
     layout: { inputs: inputs.length, outputs: 1 },
     onPoolReady: attachBytesInputs(inputs),
     host: {
@@ -138,7 +137,6 @@ export async function runNodeProgram(
   await runWcolEngine({
     wasm,
     plan: program,
-    scratchBytes: 256 * 1024,
     layout: { inputs: 0, outputs: 1 },
     host: {
       readAt: read,

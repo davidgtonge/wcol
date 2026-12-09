@@ -110,7 +110,6 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
             const exportWork = runWcolEngine({
               wasm,
               plan: params.exportProgram,
-              scratchBytes: 1024 * 1024,
               layout: { inputs: 1, outputs: 1 },
               inputLatch: exportLatch,
               host: {

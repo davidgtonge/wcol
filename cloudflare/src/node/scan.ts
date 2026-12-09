@@ -145,7 +145,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
         signal: scanAbort.signal,
         wasm,
         program: params.program,
-        scratchBytes: 1024 * 1024,
         partitionCount,
         readAt: claimingReadAt(
           async (source, offset, length) => {

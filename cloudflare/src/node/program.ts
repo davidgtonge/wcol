@@ -127,7 +127,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     write,
     chunks,
     closePort,
-    openPort,
     onActivity,
     onYield,
     inputLatch,
@@ -204,7 +203,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     const stats = await runWcolEngine({
       wasm,
       plan: params.program,
-      scratchBytes: 1024 * 1024,
       budgetShare,
       hostBytes,
       layout: poolLayout,
@@ -243,7 +241,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
           done();
         },
         closePort,
-        openPort,
         spillR2Bucket: env.OUTPUT ?? undefined,
         spillKeyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/`,
         yield: heartbeat,

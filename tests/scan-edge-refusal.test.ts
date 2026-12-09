@@ -47,7 +47,6 @@ describe("hash scan edges", () => {
       runScanStreamPool({
         wasm: await loadNodeWasm(),
         program: scan.program,
-        scratchBytes: 1024 * 1024,
         partitionCount,
         readAt: async (_source, offset, length) => readAt(Number(offset), length),
         signal: abort.signal,

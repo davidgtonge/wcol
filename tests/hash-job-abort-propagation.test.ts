@@ -88,7 +88,6 @@ describe("hash job failure propagation", () => {
                 wasm: node,
                 plan: task.program,
                 host,
-                scratchBytes: 256 * 1024,
                 layout: { inputs: expectedScans, outputs: 1 },
                 inputLatch,
               }).then(
@@ -341,7 +340,6 @@ describe("hash job failure propagation", () => {
                 wasm: reducerWasm,
                 plan: task.program,
                 host,
-                scratchBytes: 256 * 1024,
                 layout: { inputs: expectedScans, outputs: 1 },
                 inputLatch,
               }).then(

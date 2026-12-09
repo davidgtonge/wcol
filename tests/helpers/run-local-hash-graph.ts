@@ -83,12 +83,6 @@ export type LocalHashGraphHooks = {
     pipeCapacity: number;
     pipeBlockedWriters: number;
   }) => void;
-  /** Spill host I/O totals (local memory R2 or real bucket). */
-  onSpillHostTelemetry?: (info: {
-    runPutsCompleted: number;
-    runReads: number;
-    runCommits: number;
-  }) => void;
 };
 
 export type RunLocalHashGraphResult = {
@@ -123,7 +117,6 @@ export async function runLocalHashGraph(
   const onScanProgress = hooks?.onScanProgress;
   const onReducerProgress = hooks?.onReducerProgress;
   const onReducerOutputMetrics = hooks?.onReducerOutputMetrics;
-  const onSpillHostTelemetry = hooks?.onSpillHostTelemetry;
   const discardReducerOutput = process.env.WCOL_DISCARD_REDUCER_OUTPUT === "1";
   const scheduling = hooks?.scheduling;
   const maxHostBytes = hooks?.maxHostBytes ?? LOCAL_HOST_BUDGET;
@@ -212,7 +205,6 @@ export async function runLocalHashGraph(
           exportDone = runWcolEngine({
             wasm: exportWasm,
             plan: exportProgram,
-            scratchBytes: 1024 * 1024,
             layout: { inputs: 1, outputs: 1 },
             inputLatch: exportLatch,
             host: {
@@ -238,7 +230,6 @@ export async function runLocalHashGraph(
         const running = runWcolEngine({
           wasm: reducerWasm,
           plan: task.program,
-          scratchBytes: 1024 * 1024,
           layout: { inputs: expectedScans, outputs: 1 },
           inputLatch,
           readAt: (_source, offset, length) => readAt(offset, length),
@@ -277,13 +268,6 @@ export async function runLocalHashGraph(
               spillRuns: stats.spillRuns,
             });
             if (writer) await writer.close();
-            if (onSpillHostTelemetry && stats.spillDiag) {
-              onSpillHostTelemetry({
-                runPutsCompleted: stats.spillDiag.spillExecByOp.end,
-                runReads: stats.spillDiag.spillExecByOp.scan,
-                runCommits: stats.spillDiag.spillExecByOp.commit,
-              });
-            }
           },
           async (error: unknown) => {
             session.abort(error);
@@ -362,7 +346,6 @@ export async function runLocalHashGraph(
         const stats = await runScanStreamPool({
           wasm: scanWasm,
           program: task.program,
-          scratchBytes: 1024 * 1024,
           partitionCount,
           readAt: claimingReadAt(
             (_source, offset, length) => scanRead(offset, length),

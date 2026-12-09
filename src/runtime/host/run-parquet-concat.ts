@@ -22,7 +22,6 @@ export async function runConcatProgram(options: {
     await runWcolEngine({
       wasm: options.wasm,
       plan: options.program,
-      scratchBytes: 1024 * 1024,
       layout: { inputs: 0, outputs: 1 },
       host: {
         readAt: (source, offset, length) => {

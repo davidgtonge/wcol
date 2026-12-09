@@ -6,7 +6,6 @@ import { hashScanOutputStream } from "./pool-streams.ts";
 type RunScanStreamPoolOptions = {
   wasm: PoolWasm;
   program: Uint8Array;
-  scratchBytes: number;
   partitionCount: number;
   inputSizeKiB?: number;
   outputSizeKiB?: number;
@@ -25,7 +24,7 @@ export async function runScanStreamPool(options: RunScanStreamPoolOptions): Prom
     inputSize: options.inputSizeKiB ?? 64,
     outputSize: options.outputSizeKiB ?? portKiB(OUTPUT_SLOTS, options.partitionCount),
     wasm: options.wasm,
-    graph: { program: options.program, scratchBytes: options.scratchBytes },
+    graph: { program: options.program },
     readAt: options.readAt,
     // Prefer scheduler.wait/setTimeout so queued DO RPCs can enter between steps.
     yieldToEventLoop: options.yieldToEventLoop,

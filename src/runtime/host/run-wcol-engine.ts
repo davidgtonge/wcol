@@ -37,9 +37,7 @@ function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Pro
 /** Run one graph program on the stream pool (only supported host path). */
 export async function runWcolEngine(options: RunWcolEngineOptions): Promise<StreamRunStats> {
   const { host, wasm } = options;
-  const spillStats = host.spillR2Bucket
-    ? { spillExec: 0, spillExecByOp: { begin: 0, scan: 0, end: 0, commit: 0 }, io: emptySpillIo() }
-    : undefined;
+  const spillIo = host.spillR2Bucket ? emptySpillIo() : undefined;
   let spillDriver: PoolSpillDriver | undefined;
   let pollIterations = 0;
 
@@ -50,13 +48,13 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
     outputSize: options.outputSizeKiB ?? portKiB(OUTPUT_SLOTS, options.layout.outputs),
     wasm,
     residentMemoryLimitBytes: options.residentMemoryLimitBytes,
-    graph: { program: options.plan, scratchBytes: options.scratchBytes ?? 256 * 1024, budgetShare: options.budgetShare },
+    graph: { program: options.plan, budgetShare: options.budgetShare },
     hostBytes: options.hostBytes,
     readAt: options.readAt ?? host.readAt,
     yieldToEventLoop: options.yieldToEventLoop ?? (() => host.yield()),
     onSpillExec: host.spillR2Bucket
       ? async (handle) => {
-          spillDriver ??= createPoolSpillDriver(wasm, handle, host, spillStats, options.hostBytes);
+          spillDriver ??= createPoolSpillDriver(wasm, handle, host, spillIo, options.hostBytes);
           await spillDriver.advance();
           pollIterations += 1;
           const { profile } = pool.stats();
@@ -65,7 +63,7 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
             inputBytes: profile.inputBytes,
             outputBytes: profile.outputBytes,
             wasmMemoryBytes: wasm.memory.buffer.byteLength,
-            spillRuns: spillStats?.spillExecByOp.commit ?? 0,
+            spillRuns: spillIo?.commits ?? 0,
           });
         }
       : undefined,
@@ -97,8 +95,8 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
       outputBytes: profile.outputBytes,
       maxWasmMemoryBytes: wasm.memory.buffer.byteLength,
       // The host counts the runs it commits.
-      spillRuns: spillStats?.spillExecByOp.commit ?? 0,
-      spillDiag: spillStats && { pollIterations, ...spillStats },
+      spillRuns: spillIo?.commits ?? 0,
+      spillDiag: spillIo && { pollIterations, io: spillIo },
     };
   } finally {
     if (!retained) await pool.close();

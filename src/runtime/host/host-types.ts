@@ -8,8 +8,6 @@ import type { ResidentGraph } from "./resident-graph.ts";
 export type WcolHost = {
   readAt?: SourceReadAt;
   writePort(port: number, bytes: Uint8Array): void | Promise<void>;
-  /** Not called by the runtime; kept until the node host stops passing it. */
-  openPort?(port: number): void | Promise<void>;
   closePort?(port: number): void | Promise<void>;
   yield(): Promise<void>;
   spillR2Bucket?: R2OutputBucket;
@@ -24,7 +22,6 @@ export type RunWcolEngineOptions = {
   wasm: PoolWasm;
   plan: Uint8Array;
   host: WcolHost;
-  scratchBytes?: number;
   /** Tasks sharing this isolate's memory, this one included; see the stream pool's `graph`. */
   budgetShare?: number;
   /** Counts the host's edge, spill-upload and spill read-ahead bytes. */

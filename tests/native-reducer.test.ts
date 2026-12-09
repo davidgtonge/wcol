@@ -148,7 +148,6 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
         await runScanStreamPool({
           wasm: node,
           program: task.program,
-          scratchBytes: 1024 * 1024,
           partitionCount: Math.max(...destinations.map((d) => d.partition)) + 1,
           readAt: claimingReadAt((_source, offset, length) => readAt(Number(offset), length), () => nextUnit(task.taskId)),
           onPartitionStream: (partition, body) => {

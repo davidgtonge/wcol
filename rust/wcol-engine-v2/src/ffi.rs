@@ -58,9 +58,6 @@ pub unsafe extern "C" fn wcs_sp_open_echo(
 pub unsafe extern "C" fn wcs_sp_open_graph(
     program: *const u8,
     program_len: u32,
-    // The TypeScript host still sends a scratch size, which nothing reads since the engine
-    // host went; it leaves the ABI with the host's own engine paths.
-    _scratch_bytes: u32,
     input_ports: u32,
     output_ports: u32,
     input_kib: u32,

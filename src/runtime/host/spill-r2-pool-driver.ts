@@ -64,6 +64,8 @@ export async function deleteSpillRuns(bucket: R2OutputBucket, prefix: string): P
  * time. Read time is what the merge waited; `prefetchHits` reads were already fetched.
  */
 export type SpillIo = {
+  /** Runs committed: the task's spill runs. */
+  commits: number;
   puts: number;
   putBytes: number;
   putMs: number;
@@ -76,6 +78,7 @@ export type SpillIo = {
 
 export function emptySpillIo(): SpillIo {
   return {
+    commits: 0,
     puts: 0,
     putBytes: 0,
     putMs: 0,
@@ -275,23 +278,13 @@ export function createPoolSpillDriver(
   wasm: PoolWasm,
   handle: number,
   host: Pick<WcolHost, "spillR2Bucket" | "spillKeyPrefix">,
-  stats?: {
-    spillExec: number;
-    spillExecByOp: { begin: number; scan: number; end: number; commit: number };
-    io: SpillIo;
-  },
+  io?: SpillIo,
   hostBytes?: HostBytes,
 ): PoolSpillDriver {
   if (!host.spillR2Bucket) {
     throw new Error("stream pool spill requires spillR2Bucket on the host");
   }
   const bucket = host.spillR2Bucket;
-
-  const note = (op: "begin" | "scan" | "end" | "commit") => {
-    if (!stats) return;
-    stats.spillExec += 1;
-    stats.spillExecByOp[op] += 1;
-  };
 
   const runReads = createRunPrefetch(async (objectKey, offset, length) => {
     await uploads.uploaded(objectKey);
@@ -322,7 +315,7 @@ export function createPoolSpillDriver(
     async advance(): Promise<void> {
       const op = wasm.wcs_sp_spill_op(handle);
       if (op === SPILL_OP_RUN_COMMIT) {
-        note("commit");
+        if (io) io.commits += 1;
         // The run's upload may still be running: its first merge read waits for it.
         try {
           uploads.throwIfFailed();
@@ -341,16 +334,14 @@ export function createPoolSpillDriver(
           completeSpill(wasm, handle, false);
           throw new Error("sorted run part length mismatch");
         }
-        note("begin");
         const putStarted = Date.now();
         try {
           // The copy is taken inside `accept`, once a slot is free and before Wasm resumes.
           await uploads.accept(plan, () => viewAt(wasm.memory, wasmPtr, wasmLen).slice());
-          note("end");
-          if (stats) {
-            stats.io.puts += 1;
-            stats.io.putBytes += wasmLen;
-            stats.io.putMs += Date.now() - putStarted;
+          if (io) {
+            io.puts += 1;
+            io.putBytes += wasmLen;
+            io.putMs += Date.now() - putStarted;
           }
           completeSpill(wasm, handle, true);
         } catch (error) {
@@ -364,15 +355,14 @@ export function createPoolSpillDriver(
         const readStarted = Date.now();
         try {
           const { bytes, prefetched } = await runReads.read(objectKey, offset, length, byteLength);
-          if (stats) {
+          if (io) {
             const ms = Date.now() - readStarted;
-            stats.io.reads += 1;
-            stats.io.readBytes += bytes.byteLength;
-            stats.io.readMs += ms;
-            stats.io.maxReadMs = Math.max(stats.io.maxReadMs, ms);
-            if (prefetched) stats.io.prefetchHits += 1;
+            io.reads += 1;
+            io.readBytes += bytes.byteLength;
+            io.readMs += ms;
+            io.maxReadMs = Math.max(io.maxReadMs, ms);
+            if (prefetched) io.prefetchHits += 1;
           }
-          note("scan");
           // Write into the pool's reused read buffer: a fresh Wasm allocation per read
           // fragmented linear memory during the merge. Fill it before any other Wasm call.
           const slot = wasm.wcs_sp_spill_read_slot(handle, bytes.byteLength);

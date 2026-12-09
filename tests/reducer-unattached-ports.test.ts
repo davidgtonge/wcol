@@ -123,7 +123,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     const finalizerWork = runWcolEngine({
       wasm: coordinator,
       plan: root.program,
-      scratchBytes: 1024 * 1024,
       layout: { inputs: reducers.length, outputs: 1 },
       inputLatch: finalizerLatch,
       host: {
@@ -159,7 +158,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
             wasm: node,
             plan: taskOf(reducer.id).program,
             host,
-            scratchBytes: 1024 * 1024,
             layout: { inputs: scanIds.length, outputs: 1 },
             inputLatch,
           });
@@ -221,7 +219,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
           await runScanStreamPool({
             wasm: node,
             program: task.program,
-            scratchBytes: 1024 * 1024,
             partitionCount,
             readAt: claimingReadAt((_source, offset, length) => readFileAt(Number(offset), length), () => nextUnit(task.taskId)),
             onPartitionStream: (port, body) => {
@@ -348,7 +345,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         const runningEngine = runWcolEngine({
           wasm: node,
           plan: taskOf(reducer.id).program,
-          scratchBytes: 1024 * 1024,
           layout: { inputs: scanIds.length, outputs: 1 },
           inputLatch,
           host: {
@@ -387,7 +383,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
           const stats = await runScanStreamPool({
             wasm: node,
             program: taskOf(scanIds[scanIndex]!).program,
-            scratchBytes: 1024 * 1024,
             partitionCount,
             readAt: claimingReadAt((_source, offset, length) => readAt(Number(offset), length), () => nextUnit(scanIds[scanIndex]!)),
             onPartitionStream: (port, body) => {

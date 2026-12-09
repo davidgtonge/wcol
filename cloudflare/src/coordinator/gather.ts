@@ -163,7 +163,6 @@ export async function runParquetGatherPrepared(
       await runWcolEngine({
         wasm,
         plan: program,
-        scratchBytes: 1024 * 1024,
         layout: { inputs: inputs.length, outputs: 1 },
         onPoolReady: attachBytesInputs(inputs),
         host: {
@@ -266,7 +265,6 @@ async function runGatherLocal(
   await runWcolEngine({
     wasm,
     plan: program,
-    scratchBytes: 1024 * 1024,
     layout: { inputs: inputs.length, outputs: 1 },
     onPoolReady: attachBytesInputs(inputs),
     readAt: inputs.length ? undefined : (source, offset, length) => readAt(source, Number(offset), length),

@@ -106,7 +106,6 @@ describe("real wasm direct RPC hash exchange", () => {
             wasm: node,
             plan: task.program,
             host,
-            scratchBytes: 1024 * 1024,
             layout: { inputs: expectedScans, outputs: 1 },
             inputLatch,
           });
@@ -142,7 +141,6 @@ describe("real wasm direct RPC hash exchange", () => {
           await runScanStreamPool({
             wasm: node,
             program: task.program,
-            scratchBytes: 1024 * 1024,
             partitionCount,
             readAt: claimingReadAt(
               async (_source, offset, length) => readFileAt(Number(offset), length),

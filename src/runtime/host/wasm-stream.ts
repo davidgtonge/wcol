@@ -17,7 +17,6 @@ export interface PoolWasm {
   wcs_sp_open_graph(
     programPtr: number,
     programLen: number,
-    scratchBytes: number,
     inputPorts: number,
     outputPorts: number,
     inputKib: number,
@@ -196,8 +195,6 @@ export type StreamRunStats = {
   /** Spill driver totals; absent when the host has no spill bucket. */
   spillDiag?: {
     pollIterations: number;
-    spillExec: number;
-    spillExecByOp: { begin: number; scan: number; end: number; commit: number };
     io: SpillIo;
   };
 };

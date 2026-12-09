@@ -26,7 +26,7 @@ export type SourceReadAt = (source: number, offset: number, length: number) => U
  */
 type PoolProgram =
   | { echo: true; graph?: never }
-  | { echo?: never; graph: { program: Uint8Array; scratchBytes: number; budgetShare?: number } };
+  | { echo?: never; graph: { program: Uint8Array; budgetShare?: number } };
 
 export type CreateStreamPoolOptions = PoolProgram & {
   inputs: number;
@@ -113,12 +113,12 @@ function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Arra
 function openPool(options: CreateStreamPoolOptions, inputSize: number, outputSize: number): number {
   const { wasm, inputs, outputs } = options;
   if (!options.graph) return wasm.wcs_sp_open_echo(inputs, outputs, inputSize, outputSize);
-  const { program, scratchBytes, budgetShare = 1 } = options.graph;
+  const { program, budgetShare = 1 } = options.graph;
   const ptr = wasm.wcs_alloc(program.byteLength);
   if (!ptr) throw new Error(`wcs_alloc failed for a ${program.byteLength}-byte program`);
   try {
     viewAt(wasm.memory, ptr, program.byteLength).set(program);
-    return wasm.wcs_sp_open_graph(ptr, program.byteLength, scratchBytes, inputs, outputs, inputSize, outputSize, budgetShare);
+    return wasm.wcs_sp_open_graph(ptr, program.byteLength, inputs, outputs, inputSize, outputSize, budgetShare);
   } finally {
     wasm.wcs_dealloc(ptr, program.byteLength);
   }

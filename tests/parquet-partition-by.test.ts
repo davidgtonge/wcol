@@ -76,7 +76,6 @@ async function exportPartitioned(
     await runWcolEngine({
       wasm: node,
       plan: task.program,
-      scratchBytes: 1024 * 1024,
       layout: { inputs: 0, outputs: 1 },
       host: {
         readAt: async (_source, offset, length) => readAt(offset, length),

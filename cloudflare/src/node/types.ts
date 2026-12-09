@@ -179,7 +179,6 @@ export type RunProgramOptions = {
   write: (port: number, chunk: Uint8Array) => void | Promise<void>;
   chunks: () => number;
   closePort?: (port: number) => void | Promise<void>;
-  openPort?: (port: number) => void | Promise<void>;
   onActivity?: () => void;
   onYield?: () => void;
   inputLatch?: PoolInputLatch;

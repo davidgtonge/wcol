@@ -53,7 +53,7 @@ test("partial reduce: a sealed absent input waits for the open one", async () =>
     inputSize: 64 * 1024,
     outputSize: 64 * 1024,
     wasm: await loadNodeWasm(),
-    graph: { program: await reducerOfTwoScans(), scratchBytes: 0 },
+    graph: { program: await reducerOfTwoScans() },
   });
   const output = pool.outputStreams[0]!.pipeTo(new WritableStream());
   let settled = false;

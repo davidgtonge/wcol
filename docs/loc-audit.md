@@ -28,9 +28,9 @@ reclassified by hand (see "Counting").
 
 ## Progress
 
-Production Rust is **61,751** lines after step 3 (2026-12-09): 61,662 after steps 1 and 2
-(2026-12-08), down from 64,243. The count uses the same script and reclassifications as
-"Counting" below.
+Production Rust is **41,894** lines after step 4 (2026-12-09): 61,751 after step 3, and 61,662
+after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
+reclassifications as "Counting" below.
 
 **Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
 
@@ -91,6 +91,51 @@ Left for step 4:
   and `graph_host/resident.rs` go with the engine host. `ResidentExec` and the k-means kernel
   stay.
 
+**Step 4** (`4344ed1`…`20e4cb5` and the commit with this note, −19,857) validated the v2 host on
+Workers, made it the only host, and deleted the engine host:
+
+| Commit | What | Lines |
+|---|---|---:|
+| `4344ed1` | v2 the only host in the planner; jobs tested against DuckDB, natively and on Miniflare | −455 |
+| `d013b1e` | The engine host (`GraphHost`, `wcol_session`, the graph scheduler, fetch stage, colocated plan, `wcs_port`) and the stream pool's graph driver | −5,287 |
+| `f7356a4` | `BatchQuery`, PWCL partial state, the engine's aggregate operators and spill; rusqlite | −9,248 |
+| `c42108f` | The engine's Parquet decoder, with flate2, ruzstd and the `zstd` feature. Scanner v2's tests check DuckDB answers and recorded per-row digests instead of the engine | −3,848 |
+| `20e4cb5` | The node-fragment wire, `FragmentStep::Resident`, and the telemetry exports (`wcs_last_*`, dictionary traffic, memory growth, spill boundaries) | −1,018 |
+| this note | The stream pool's unused scratch-size argument; the host counts each spill operation once | −1 |
+
+| Crate | Step 3 | Step 4 |
+|---|---:|---:|
+| wcol-engine | 30,526 | 11,846 |
+| wcol-plan | 10,243 | 9,594 |
+| wcol-engine-v2 | 7,185 | 6,702 |
+| wcol-scanner-v2 | 5,514 | 5,514 |
+| wcol-reducer-v2 | 5,049 | 5,043 |
+| wcol-predicate | 1,754 | 1,754 |
+| wcol-reducer | 808 | 798 |
+| wcol, Wasm crates | 672 | 643 |
+| **Total** | **61,751** | **41,894** |
+
+TypeScript (lines with blanks): `src/runtime` 5,426 → 5,197, `cloudflare/src` 6,794 → 6,743,
+tests 8,244 → 7,019. The node Wasm is 987,719 bytes, 366,021 gzipped (1,023,312 / 389,940 with
+gzip pages), inside its 1,380,000 / 501,000 ceilings.
+
+At the last commit, all of these pass:
+- the Rust suite (818 tests: the engine host's own tests went with it);
+- the TypeScript suite, apart from the full-hits footer test, which needs `HITS_URL`;
+- clippy on the changed crates, with only findings that predate step 4;
+- `RUNS=3 npm run bench:native`: 33 of 33 matched;
+- `npm run clickbench:local` (Miniflare, `hits_subset_500k`): 52 queries ran, none failed, and 3
+  are unsupported. S10's answer is over the script's JSON row cap, as it was at `4344ed1`.
+
+One v2 gap is left from step 4. Q23 exported to Parquet (`CLICKBENCH_OUTPUT=parquet npm run
+clickbench:local`) fails with `PageTooLarge`: the scan holds Title's and URL's whole-chunk pages
+(27.6 MB and 9.8 MB) at once. A JSON answer reads those wide columns late, for the kept rows
+only; a Parquet export decodes every column in one pass. The fix is a late read for Parquet
+exports.
+
+Left for step 5: `Scan::Engine` is now only the "not yet sized" state between `node_fragments`
+and `size_scans`, and `NodeFragment` has one consumer, the v2 scan task's `ScanProgram`.
+
 ## A wrong-result bug found by this audit
 
 A column used only for filtering (`ColumnRole::FilterMask`) with two predicates the scanner fuses
@@ -150,6 +195,9 @@ and `scan_task/split_combine.rs` (125), `wcol-reducer-v2` `testutil.rs`, `wcol-s
 TypeScript: `src/runtime` about 5.4k lines, `cloudflare/` about 8.0k (with blank lines).
 
 ## Legacy engine (`wcol-engine`, 31.0k)
+
+As measured before step 4, which deleted the engine host (see "Progress"). `wcol-engine` is now
+11.8k: the Parquet sink, schema, program codec and the other "Shared, stays" items below.
 
 | Bucket | Lines | What |
 |---|---:|---|

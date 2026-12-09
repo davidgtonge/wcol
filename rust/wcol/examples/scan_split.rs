@@ -46,7 +46,7 @@ fn main() {
             .trim_end_matches(';')
             .replace("FROM hits", "FROM t");
         let body = format!(
-            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"host":"v2"}}"#
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
         );
         // A query not timed says why, so that a total never drops one unseen.
         let skip = |why: &str| println!("{label:<5} skipped: {why}");

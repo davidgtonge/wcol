@@ -5,20 +5,6 @@ use super::*;
 pub(super) struct Side<'a> {
     pub(super) linear: &'a Linear,
     pub(super) partial: Option<&'a AggSpec>,
-    /// Columns a hash exchange sends its reducers. Filter-only columns stay on the scan:
-    /// each partition would otherwise get every row group's dictionary for them.
-    pub(super) exchange_columns: Option<Vec<u32>>,
-}
-
-/// Group keys, then aggregate inputs, each once.
-pub(super) fn reducer_columns(agg: &AggSpec) -> Vec<u32> {
-    let mut columns = agg.group_by.clone();
-    for column in agg.aggregates.iter().filter_map(|agg| agg.column) {
-        if !columns.contains(&column) {
-            columns.push(column);
-        }
-    }
-    columns
 }
 
 pub(super) fn build_ops(
@@ -45,14 +31,7 @@ pub(super) fn build_ops(
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
     let estimated_row_bytes = source_rows.saturating_mul(16);
-    let hash_parts = hash_exchange_for(
-        shape,
-        hash,
-        estimated_groups,
-        source_rows,
-        metadata,
-        config.host,
-    )?;
+    let hash_parts = hash_exchange_for(shape, hash, estimated_groups, source_rows, metadata)?;
     let range_parts = range_exchange_for(
         shape,
         nodes.len(),
@@ -61,15 +40,12 @@ pub(super) fn build_ops(
         estimated_row_bytes,
         metadata,
     )?;
-    let partial = shape.aggregate.as_ref().filter(|agg| {
-        hash_parts.is_none() || hash_scan_combines(agg, metadata, source_rows, config.host)
-    });
-    // Raw rows to reducers carry only the reducer columns; a combiner sends partials.
-    let raw_rows = hash_parts.as_ref().and(shape.aggregate.as_ref());
+    // Every scan of an aggregate combines, near-unique key or not: reducer v2 and the v2
+    // finaliser read only partials. A combiner's table is bounded, so this costs scan CPU, not
+    // memory.
     let side = Side {
         linear: &shape.scan,
-        partial,
-        exchange_columns: raw_rows.filter(|_| partial.is_none()).map(reducer_columns),
+        partial: shape.aggregate.as_ref(),
     };
     let mut operators = Vec::new();
     let mut producers = Vec::new();
@@ -320,16 +296,6 @@ pub(super) fn lower_fragment(
             ),
             Step::Project(_) => current,
         };
-    }
-    if let Some(columns) = &side.exchange_columns {
-        current = push(
-            operators,
-            Some(node),
-            OpKind::Project {
-                columns: columns.clone(),
-            },
-            vec![current],
-        );
     }
     if let Some(agg) = side.partial {
         current = push(

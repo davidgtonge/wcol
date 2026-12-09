@@ -8,7 +8,8 @@ use wcol::plan::execution_graph::{
 use wcol::plan::job::{JobRequest, NamedObject, ObjectLocation};
 use wcol::plan::job_plan::{plan_job, JobFooter, JobPlan};
 use wcol::plan::PhysicalPlannerConfig;
-use wcol::program::stream_program::{OP_HASH_REDUCER, OP_SHARD_EXPORT};
+use wcol::program::stream_program::OP_HASH_REDUCER_V2;
+use wcol_engine_v2::finalise::{decode_finalise_program, FinaliseInput};
 
 fn duckdb_footer() -> JobFooter {
     let path =
@@ -55,17 +56,16 @@ fn hash_parquet_without_order_by_emits_export_shards() {
         panic!("expected graph");
     };
     assert_eq!(root_output, RootOutputKind::Parquet);
-    // Each hash reducer feeds its own shard export task, which writes that reducer's file
-    // (the host runs it beside the reducer). Nothing concatenates them.
-    let opcode = |id: u32| {
-        tasks
-            .iter()
-            .find(|task| task.id == id)
-            .map(|task| task.program[5])
+    // Each hash reducer feeds its own shard export task, a finaliser that streams that
+    // reducer's groups to its file (the host runs it beside the reducer). Nothing
+    // concatenates them.
+    let input = |id: u32| {
+        let task = tasks.iter().find(|task| task.id == id).unwrap();
+        decode_finalise_program(&task.program).unwrap().input
     };
     let reducers: Vec<u32> = tasks
         .iter()
-        .filter(|task| task.program[5] == OP_HASH_REDUCER)
+        .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
         .map(|task| task.id)
         .collect();
     assert_eq!(reducers.len(), 2, "two hash reducers");
@@ -76,7 +76,7 @@ fn hash_parquet_without_order_by_emits_export_shards() {
             .map(|edge| edge.to)
             .collect();
         assert_eq!(exports.len(), 1, "reducer {reducer} feeds one shard export");
-        assert_eq!(opcode(exports[0]), Some(OP_SHARD_EXPORT));
+        assert_eq!(input(exports[0]), FinaliseInput::Stream);
     }
 }
 

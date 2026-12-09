@@ -254,7 +254,8 @@ Built and signed off 2026-12-05. Its page budgets, then the shared room and late
 scanner v2, were built after it and signed off the same day.
 
 - **Scanner choice.** `PhysicalPlannerConfig::parquet_scanner` (`Engine` by default), set by a
-  job's `"scanner": "engine" | "v2"`; anything else is an error, as for `"reducer"`. Each
+  job's `"scanner": "engine" | "v2"`; anything else is an error, as for `"reducer"`
+  (2026-12-09: both hints are gone, and planning refuses a job that names one). Each
   `NodeFragment` carries `scan: Scan`, `Engine` or `V2(ScanV2)`: the page, dictionary and
   string budgets, `window`, `read_bytes` and `gap_bytes`. Fragment wire version 8.
 - **Chunk fields.** `LogicalRead` carries the chunk's `uncompressed` size, `encodings` and

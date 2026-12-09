@@ -1,126 +1,41 @@
 //! `POST /jobs` plans run natively: json, parquet export (per-node parts, a root-written file,
-//! an aggregate), and the finaliser's concat. Exported files are read back through the engine and compared
-//! with the same query run directly.
+//! an aggregate), and the finaliser's concat. Exported files are read back by a job over them.
+//! Answers are DuckDB's on the same file.
 
 #[path = "../common/claims.rs"]
 mod claims;
+#[path = "../common/duckdb.rs"]
+mod duckdb;
+#[path = "../common/jobs.rs"]
+mod jobs;
 
 use std::path::PathBuf;
 
-use wcol::formats::parquet::plan_footer;
-use wcol::open_wcol_plan;
-use wcol::plan::job_plan::{
-    job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
+use duckdb::duckdb_answers;
+use jobs::{
+    fixture_path, footer, footer_bytes, hits_subset_path, job, json_body, json_job, json_rows,
+    native, native_answer, native_orders, query, same_answer,
 };
+use wcol::formats::parquet::plan_footer;
+use wcol::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol::plan::late_rows::LateRead;
 use wcol::plan::result::{i64_column_values, rows_by_id_json, rows_json};
-use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind, Wait};
-use wcol::program::coordinator::{decode_coordinator_steps, CoordinatorStep};
-use wcol::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_SCAN_V2,
-    PLAN_V2,
-};
-use wcol::stream::core::Action;
+use wcol::plan::{run_native, ExecutionPlan, NativeError, Order, RootOutputKind};
+use wcol::program::coordinator::CoordinatorStep;
+use wcol::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
 use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 
 const RING: usize = 256 * 1024;
 
+const NULLS: &str = "duckdb_nulls.parquet";
+
 fn fixture() -> Vec<u8> {
-    std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/duckdb_nulls.parquet"),
-    )
-    .unwrap()
+    std::fs::read(fixture_path(NULLS)).unwrap()
 }
 
-/// The footer bytes of a whole Parquet file (`... footer len PAR1`).
-fn footer_bytes(file: &[u8]) -> &[u8] {
-    let n = file.len();
-    let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    &file[n - 8 - len..n - 8]
+fn hits_subset() -> Vec<u8> {
+    std::fs::read(hits_subset_path()).expect("committed hits sample")
 }
-
-fn footer(file: &[u8]) -> JobFooter {
-    JobFooter {
-        file_size: file.len() as u64,
-        plan: plan_footer(footer_bytes(file)).unwrap(),
-        footer: footer_bytes(file).to_vec(),
-    }
-}
-
-/// Run one task. `sources[i]` answers ReadAt source `i`; `input` is its edge bytes.
-fn run_task(sources: &[&[u8]], program: &[u8], own_units: &[u32], wires: &[Vec<u8>]) -> Vec<u8> {
-    let mut claims = claims::Claims::new(own_units);
-    let mut pipe = open_wcol_plan(program, RING).unwrap();
-    let mut out = Vec::new();
-    let mut at = vec![0usize; wires.len()];
-    let mut eof = vec![false; wires.len()];
-    let mut ended = false;
-    let mut rr = 0usize;
-    loop {
-        match pipe.poll() {
-            Action::ReadAt => {
-                let (ticket, source, offset, len) = pipe.read_at();
-                if let Some(unit) = claims.answer(source) {
-                    pipe.input()[..4].copy_from_slice(&unit);
-                    pipe.commit_input(4).unwrap();
-                    pipe.complete_read(ticket).unwrap();
-                    continue;
-                }
-                let file = sources[source as usize];
-                let slice = &file[offset as usize..offset as usize + len as usize];
-                for part in slice.chunks(RING) {
-                    pipe.input()[..part.len()].copy_from_slice(part);
-                    pipe.commit_input(part.len()).unwrap();
-                    pipe.complete_read(ticket).unwrap();
-                }
-            }
-            Action::NeedInput => {
-                if wires.is_empty() {
-                    if !ended {
-                        pipe.end_input().unwrap();
-                        ended = true;
-                    }
-                } else {
-                    let nports = wires.len();
-                    let mut fed = false;
-                    for step in 0..nports {
-                        let port = (rr + step) % nports;
-                        if at[port] < wires[port].len() {
-                            let dst = pipe.input();
-                            if dst.is_empty() {
-                                break;
-                            }
-                            let n = dst.len().min(wires[port].len() - at[port]);
-                            dst[..n].copy_from_slice(&wires[port][at[port]..at[port] + n]);
-                            pipe.commit_input_port(port as u32, n).unwrap();
-                            at[port] += n;
-                            rr = port + 1;
-                            fed = true;
-                            break;
-                        }
-                    }
-                    if !fed {
-                        if let Some(port) = eof.iter().position(|done| !done) {
-                            pipe.end_input_port(port as u32).unwrap();
-                            eof[port] = true;
-                        }
-                    }
-                }
-            }
-            Action::Yield => {}
-            Action::HaveOutput => {
-                out.extend_from_slice(pipe.output());
-                pipe.consume_output(pipe.output().len()).unwrap();
-            }
-            Action::Finished => return out,
-            Action::SpillExec => panic!("{}", wcol::stream::native_poll::SPILL_EXEC_NATIVE),
-            Action::Failed => panic!("{}", pipe.error().unwrap_or("task failed")),
-        }
-    }
-}
-
-/// The hint that runs a job's tasks on the v2 host.
-const V2: &str = r#","host":"v2""#;
 
 /// How many of `plan`'s tasks run a v2 scan program.
 fn scan_programs(plan: &JobPlan) -> usize {
@@ -159,15 +74,9 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
     }
 }
 
-/// Run a v2 scan task in a stream pool, as Workers and `run_native` do: every read it offers
-/// is taken and answered, and its output slot drained, until it finishes.
-fn run_scan_task(file: &[u8], program: &[u8], own_units: &[u32]) -> Vec<u8> {
-    run_pool(file, program, own_units, 1).remove(0)
-}
-
-/// Every port's bytes of a scan run in a stream pool with `ports` outputs: a v2 scan task or
-/// the engine's scan program. Each read it offers is taken and answered, and each slot
-/// drained, until it finishes.
+/// Every port's bytes of a scan task run in a stream pool with `ports` outputs, as Workers and
+/// `run_native` run it. Each read it offers is taken and answered, and each slot drained,
+/// until it finishes.
 fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
     let mut pool =
@@ -201,142 +110,12 @@ fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<V
     }
 }
 
-/// Run a v2 finaliser in a stream pool, one input port per wire, as Workers and `run_native`
-/// do: each wire fed a slot at a time, then ended, or absent when it is empty, and the output
-/// slot drained until it finishes.
-fn run_finaliser(program: &[u8], wires: &[Vec<u8>]) -> Vec<u8> {
-    const SLOT: usize = 64 << 10;
-    let ports = wires.len() as u32;
-    let mut pool =
-        StreamPoolSession::open_graph(program, RING, ports, 1, SLOT as u32, SLOT as u32, 1)
-            .unwrap();
-    let (mut fed, mut ended) = (vec![0; wires.len()], vec![false; wires.len()]);
-    let mut out = Vec::new();
-    loop {
-        for (port, wire) in wires.iter().enumerate() {
-            let at = port as u32;
-            if ended[port] || pool.input_free(at) == 0 {
-                continue;
-            }
-            if fed[port] == wire.len() {
-                match wire.is_empty() {
-                    true => pool.input_absent(at).unwrap(),
-                    false => pool.input_end(at).unwrap(),
-                }
-                ended[port] = true;
-                continue;
-            }
-            let take = SLOT.min(wire.len() - fed[port]);
-            // SAFETY: a free slot has `SLOT` writable bytes until `input_commit`.
-            let slot = unsafe { std::slice::from_raw_parts_mut(pool.input_ptr(at), take) };
-            slot.copy_from_slice(&wire[fed[port]..fed[port] + take]);
-            pool.input_commit(at, take as u32).unwrap();
-            fed[port] += take;
-        }
-        let status = pool.step(100);
-        assert_eq!(status & STEP_FAILED, 0, "{:?}", pool.error());
-        let bytes = pool.output(0);
-        if !bytes.is_empty() {
-            out.extend_from_slice(bytes);
-            pool.output_release(0).unwrap();
-        } else if status & STEP_FINISHED != 0 {
-            return out;
-        } else {
-            let waiting = ended.iter().any(|ended| !ended);
-            assert!(
-                waiting || status & STEP_PROGRESS != 0,
-                "the finaliser is stuck"
-            );
-        }
-    }
-}
-
-fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
-    let (request, sources) = job_sources(body).unwrap();
-    assert_eq!(sources.len(), files.len());
-    let footers: Vec<JobFooter> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, 1024, None, None, body).unwrap()
-}
-
-/// Run a graph: (root output, or each task's output when there are no edges).
+/// Run a graph natively in tier order: its root's output kind, and each sink's bytes.
 fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>) {
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        root_task_id,
-        root_output,
-        ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph { root_output, .. } = exec else {
         panic!("expected a graph");
     };
-    if edges.is_empty() {
-        return (
-            *root_output,
-            tasks
-                .iter()
-                .map(|t| {
-                    run_task(
-                        &[file],
-                        &t.program,
-                        t.work.as_ref().map_or(&[][..], |work| &work.own_units),
-                        &[],
-                    )
-                })
-                .collect(),
-        );
-    }
-    let mut wires = Vec::new();
-    for edge in edges.iter().filter(|e| e.to == *root_task_id) {
-        let task = tasks.iter().find(|t| t.id == edge.from).unwrap();
-        let own_units = task.work.as_ref().map_or(&[][..], |work| &work.own_units);
-        wires.push(if task.program[5] == OP_SCAN_V2 {
-            run_scan_task(file, &task.program, own_units)
-        } else {
-            run_task(&[file], &task.program, own_units, &[])
-        });
-    }
-    let root = tasks.iter().find(|t| t.id == *root_task_id).unwrap();
-    let output = match root.program[5] {
-        OP_FINALISE_V2 => run_finaliser(&root.program, &wires),
-        _ => run_task(&[file], &root.program, &[], &wires),
-    };
-    (*root_output, vec![output])
-}
-
-/// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).
-fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
-    );
-    job(&body, &[file], nodes)
-}
-
-/// JSON for `sql` over `file` (table `t`).
-fn query(file: &[u8], sql: &str, nodes: u32) -> String {
-    json_answer(file, json_job(file, sql, nodes, ""))
-}
-
-/// A JSON plan's answer over `file`.
-fn json_answer(file: &[u8], plan: JobPlan) -> String {
-    match plan {
-        JobPlan::Json {
-            exec: ExecutionPlan::Footer(rows),
-            columns,
-            row_cap,
-            ..
-        } => rows_json(&columns, &rows, row_cap).unwrap(),
-        JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } => {
-            let (_, out) = run_graph(file, &exec);
-            rows_json(&columns, &out[0], row_cap).unwrap()
-        }
-        _ => panic!("expected a json plan"),
-    }
+    (*root_output, native(file, exec, Order::Tiers))
 }
 
 fn export(file: &[u8], sql: Option<&str>, nodes: u32) -> (RootOutputKind, Vec<Vec<u8>>) {
@@ -402,11 +181,9 @@ fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
     };
     let root = tasks.iter().find(|task| task.id == *root_task_id).unwrap();
     assert_eq!(root.program.first(), Some(&PLAN_V2));
-    let opcode = root.program[5];
-    assert!(opcode == OP_FINALIZE_FRAGMENT || opcode == OP_COORDINATOR_FRAGMENT);
-    let body_len = u32::from_le_bytes(root.program[10..14].try_into().unwrap()) as usize;
-    let steps = decode_coordinator_steps(&root.program[14..14 + body_len]).unwrap();
-    steps
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(&root.program).unwrap();
+    finaliser
+        .steps
         .into_iter()
         .find_map(|step| match step {
             CoordinatorStep::Limit { fetch, .. } => fetch,
@@ -513,8 +290,10 @@ fn scan_export_writes_one_part_per_node() {
             v["rows"][0][1].to_string(),
         )
     };
+    // A node whose rows were all filtered out writes a file with no row groups.
     let (rows, _) = parts
         .iter()
+        .filter(|part| !footer(part).plan.chunks.is_empty())
         .map(|part| sum(part, "SELECT COUNT(*), SUM(CounterID) FROM hits"))
         .fold((0, String::new()), |(n, _), (m, s)| (n + m, s));
     let (expected, _) = sum(
@@ -598,7 +377,7 @@ fn distinct_group_job_plans_hash_reducers() {
     assert!(
         tasks
             .iter()
-            .any(|task| task.program.get(5) == Some(&OP_HASH_REDUCER)),
+            .any(|task| task.program.get(5) == Some(&OP_HASH_REDUCER_V2)),
         "distinct job planned no hash reducers"
     );
 }
@@ -629,35 +408,24 @@ fn create_model_plans_its_select_as_a_row_graph() {
     assert_eq!(root_output, RootOutputKind::Rows);
 }
 
+/// A model's one task, loaded through the stream pool, then two rounds run on it: its moments
+/// and sample, then the rounds' partials, without reads.
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
-    let engine = resident_run("");
-    assert_eq!(
-        resident_run(V2),
-        engine,
-        "the v2 scan's resident answers as the engine's graph"
-    );
-}
-
-/// A model's one task on `host`, loaded through the stream pool, then two rounds run on it:
-/// its moments and sample, then the rounds' partials.
-fn resident_run(host: &str) -> (Vec<u8>, Vec<u8>) {
     use wcol::ops::iterative::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
     use wcol_engine_v2::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"{host}}}"#
-    );
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {
         exec: ExecutionPlan::Graph { tasks, edges, .. },
         ..
-    } = job(&body, &[&file], 1)
+    } = job(body, &[&file], 1)
     else {
         panic!("expected resident graph");
     };
     assert!(edges.is_empty());
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].program[5] == OP_SCAN_V2, host == V2);
+    assert_eq!(tasks[0].program[5], OP_SCAN_V2);
     let mut pool =
         StreamPoolSession::open_graph(&tasks[0].program, RING, 0, 1, 64 * 1024, 128 * 1024, 1)
             .unwrap();
@@ -737,7 +505,6 @@ fn resident_run(host: &str) -> (Vec<u8>, Vec<u8>) {
         );
     }
     assert_eq!(pool.step(100) & 1, 0, "an idle resident graph must park");
-    (loaded, first)
 }
 
 /// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.
@@ -783,52 +550,43 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
     assert_eq!(hits_exchange_keys(q8).len(), 2);
 }
 
-/// A job that asks for scanner v2 has each node's scan sized at dispatch, from the node's own
-/// chunks and the planner's reads; a scan over the limit is a plan error, not the engine's scan.
+/// The scan task program of every node of `programs`.
+fn node_scans(
+    programs: &[wcol::plan::NodeProgram],
+) -> Vec<wcol_engine_v2::scan_task::program::ScanProgram> {
+    use wcol::program::stream_program::OP_SCAN_V2;
+    programs
+        .iter()
+        .map(|p| {
+            assert_eq!(p.program[5], OP_SCAN_V2);
+            let mut cur = wcol::program::PlanCursor::new(&p.program[6..]);
+            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur).unwrap()
+        })
+        .collect()
+}
+
+/// Each node's scan is sized at dispatch, from the node's own chunks and the planner's reads;
+/// a scan over the limit is a plan error.
 #[test]
-fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
-    use wcol::exec::colocated_plan::{open_fragment_graph, SCANNER_V2_ON_OLD_HOST};
+fn scans_are_sized_at_dispatch_or_refused() {
     use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
-    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
-    let fragments = |sql: &str, config: &PhysicalPlannerConfig| {
-        let (dispatch, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, config)?;
+    let config = PhysicalPlannerConfig::for_coordinator(32);
+    let scans = |sql: &str| {
+        let (dispatch, _, _) =
+            plan_query_job(sql, &[("hits", &footer)], 32, 32_768, &config).unwrap();
         let QueryDispatch::Nodes(programs) = dispatch else {
             panic!("{sql}: node programs");
         };
-        Ok::<_, String>(
-            programs
-                .iter()
-                .map(|p| decode_node_fragment_program(&p.program).unwrap())
-                .collect::<Vec<_>>(),
-        )
-    };
-    let scans = |sql: &str, config: &PhysicalPlannerConfig| {
-        let fragments = fragments(sql, config)?;
-        Ok::<_, String>(
-            fragments
-                .into_iter()
-                .map(|(_, _, f)| f.scan)
-                .collect::<Vec<_>>(),
-        )
+        node_scans(&programs)
     };
     let q1 = "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0";
-    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    assert!(scans(q1, &config)
-        .unwrap()
-        .iter()
-        .all(|scan| *scan == Scan::Engine));
-
-    config.parquet_scanner = ParquetScanner::V2;
-    let sized = scans(q1, &config).unwrap();
+    let sized = scans(q1);
     assert!(!sized.is_empty());
-    for scan in sized {
-        let Scan::V2(scan) = scan else {
-            panic!("a v2 job's scans are v2's");
-        };
+    for scan in &sized {
+        let scan = scan.source.scan;
         assert!(scan.page_bytes > 0);
         // AdvEngineID holds numbers: the scan needs no string buffer.
         assert_eq!(scan.string_bytes, 0);
@@ -837,42 +595,41 @@ fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
         let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
         assert_eq!(reads, (5, 6397, 128 << 10));
     }
-    // Only the v2 host's scan task runs them: GraphHost refuses, and does not scan them its way.
-    let (_, catalog, fragment) = fragments(q1, &config).unwrap().remove(0);
-    let opened = open_fragment_graph(32_768, catalog, &fragment, Default::default());
-    assert_eq!(opened.err().as_deref(), Some(SCANNER_V2_ON_OLD_HOST));
-    // Scanner v2's footer is built from the reads, so each read carries its chunk's footer
+    // Scanner v2's footer is built from the scan's chunks, so each carries its chunk's footer
     // fields as the file has them.
     let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
     let mut dictionaries = 0;
-    for (_, catalog, fragment) in fragments(q, &config).unwrap() {
-        for read in &fragment.logical_reads {
-            let name = &catalog[read.column as usize].name;
-            let leaf = footer
-                .leaves
-                .iter()
-                .position(|leaf| &leaf.name == name)
-                .unwrap();
-            let chunk = footer
-                .chunks
-                .iter()
-                .find(|c| c.row_group == read.row_group && c.leaf as usize == leaf)
-                .unwrap();
-            let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
-            assert_eq!(
-                fields,
-                (
-                    chunk.uncompressed_size,
-                    chunk.encodings,
-                    chunk.dictionary_bytes
-                )
-            );
-            dictionaries += usize::from(read.dictionary_bytes.is_some());
+    for scan in scans(q) {
+        for group in &scan.source.groups {
+            for read in &group.chunks {
+                let name = &scan.catalog[read.column as usize].name;
+                let leaf = footer
+                    .leaves
+                    .iter()
+                    .position(|leaf| &leaf.name == name)
+                    .unwrap();
+                let chunk = footer
+                    .chunks
+                    .iter()
+                    .find(|c| c.row_group == group.row_group && c.leaf as usize == leaf)
+                    .unwrap();
+                let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
+                assert_eq!(
+                    fields,
+                    (
+                        chunk.uncompressed_size,
+                        chunk.encodings,
+                        chunk.dictionary_bytes
+                    )
+                );
+                dictionaries += usize::from(read.dictionary_bytes.is_some());
+            }
         }
     }
     assert!(dictionaries > 0, "SearchPhrase's chunks have dictionaries");
     // A scan whose reads and batch outputs alone reach the limit is refused: every column, in
     // batches of 65,536 rows.
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
     assert!(
         refused.contains("resource limit: scanner v2 needs"),
@@ -880,34 +637,27 @@ fn scanner_v2_scans_are_sized_at_dispatch_or_refused() {
     );
 }
 
-/// Scanner v2 reads a wide row top-k late when one pass does not fit it whole, where the
-/// engine's scanner goes by `wide_bytes`, and reads its rows back in small batches.
+/// A wide row top-k is read late when one pass does not fit scanner v2 whole, and its rows are
+/// read back in small batches.
 #[test]
-fn scanner_v2_reads_wide_rows_late_when_one_pass_does_not_fit() {
+fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     use wcol::exec::operators::RowBatchWcsEgress;
     use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead, READ_BACK_BATCH_ROWS};
     use wcol::plan::{ExecutionPlan, PhysicalPlannerConfig};
     use wcol::program::row_id::{row_id, RowPosition};
-    use wcol::program::{decode_node_fragment_program, ParquetScanner, Scan};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol::formats::parquet::open_plan(&path).unwrap();
     let objects = [("hits", &footer)];
-    let engine = PhysicalPlannerConfig::for_coordinator(32);
-    let v2 = PhysicalPlannerConfig {
-        parquet_scanner: ParquetScanner::V2,
-        ..engine.clone()
-    };
-    let late = |sql, config| plan_late_pick(sql, &objects, 32_768, config).unwrap();
+    let config = PhysicalPlannerConfig::for_coordinator(32);
+    let late = |sql| plan_late_pick(sql, &objects, 32_768, &config).unwrap();
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
-    // The subset's printed-only columns are under `wide_bytes`, but scanner v2 cannot hold
-    // every column's pages and dictionaries at once.
-    assert!(late(q23, &engine).is_none());
-    let (_, _, pick) = late(q23, &v2).expect("scanner v2 reads Q23 late");
-    assert!(late(narrow, &v2).is_none(), "a narrow top-k is one pass");
+    // Scanner v2 cannot hold every column's pages and dictionaries at once.
+    let (_, _, pick) = late(q23).expect("Q23 is read late");
+    assert!(late(narrow).is_none(), "a narrow top-k is one pass");
 
-    // A pick of a row in every row group: each read-back scan is scanner v2's, in small batches.
+    // A pick of a row in every row group: each read-back scan is in small batches.
     let mut row_groups: Vec<u32> = footer.chunks.iter().map(|c| c.row_group).collect();
     row_groups.dedup();
     let ids: Vec<i64> = row_groups
@@ -933,37 +683,29 @@ fn scanner_v2_reads_wide_rows_late_when_one_pass_does_not_fit() {
         let n = egress.poll_write(&mut buf).unwrap();
         picked.extend_from_slice(&buf[..n]);
     }
-    let read_back = |config| {
-        let LateRead::Graph(
-            ExecutionPlan::Graph {
-                tasks,
-                root_task_id,
-                ..
-            },
-            _,
-        ) = plan_late_read(q23, &objects, &picked, 32_768, config).unwrap()
-        else {
-            panic!("a read-back graph");
-        };
-        let scans: Vec<_> = tasks
-            .iter()
-            .filter(|task| task.id != root_task_id)
-            .map(|task| decode_node_fragment_program(&task.program).unwrap())
-            .collect();
-        assert!(scans.len() > 1, "column groups");
-        scans
+    let LateRead::Graph(
+        ExecutionPlan::Graph {
+            tasks,
+            root_task_id,
+            ..
+        },
+        _,
+    ) = plan_late_read(q23, &objects, &picked, 32_768, &config).unwrap()
+    else {
+        panic!("a read-back graph");
     };
-    for (batch_rows, _, fragment) in read_back(&v2) {
-        assert_eq!(batch_rows, READ_BACK_BATCH_ROWS);
-        assert!(matches!(fragment.scan, Scan::V2(_)));
-    }
-    // The engine's scanner reads back in the job's batches.
-    let mut wide = engine.clone();
-    wide.late_rows.wide_bytes = 0;
-    for (batch_rows, _, fragment) in read_back(&wide) {
-        assert_eq!(batch_rows, 32_768);
-        assert_eq!(fragment.scan, Scan::Engine);
-    }
+    let scans: Vec<_> = tasks
+        .iter()
+        .filter(|task| task.id != root_task_id)
+        .map(|task| {
+            let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
+            wcol_engine_v2::scan_task::program::decode_scan_program(&mut cur).unwrap()
+        })
+        .collect();
+    assert!(scans.len() > 1, "column groups");
+    assert!(scans
+        .iter()
+        .all(|scan| scan.batch_rows == READ_BACK_BATCH_ROWS));
 }
 
 /// Distinct exchange keys on the full hits footer at the hosted shape (32 scans, 64 reducers).
@@ -1140,64 +882,35 @@ fn full_hits_grouped_sketches_partition_by_size() {
     );
 }
 
-/// A hash Parquet shard export streams its reducer's groups to Parquet frame by frame
-/// instead of merging them first. Fed the same one-producer partial stream, it writes the
-/// rows the merging finalizer writes.
+/// A hash Parquet export's shard exports each stream their reducer's groups to Parquet frame
+/// by frame instead of merging them first: together they write the rows the gather's
+/// finaliser writes, which are DuckDB's.
 #[test]
-fn shard_export_streams_the_rows_a_finalizer_merges() {
-    use wcol::program::coordinator::encode_shard_export_program;
+fn shard_exports_write_the_rows_a_gather_writes() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s, AVG(p) AS a FROM t GROUP BY d";
-    let body = format!(
-        r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":16}}}}"#
-    );
-    let JobPlan::Parquet {
-        exec:
-            ExecutionPlan::Graph {
-                tasks,
-                edges,
-                root_task_id,
-                ..
-            },
-        ..
-    } = job(&body, &[&file], 1)
+    let rows = |hints: &str| {
+        let exec = export_plan(&file, Some(sql), 3, 512 << 20, "", hints, Some(1));
+        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+            panic!("a graph");
+        };
+        let reducers = tasks
+            .iter()
+            .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
+            .count();
+        let parts = native(&file, &exec, Order::Tiers);
+        (reducers, parts.len(), parts_rows(&parts))
+    };
+    let (reducers, files, gathered) = rows("");
+    assert_eq!((reducers, files), (0, 1), "a gather writes one file");
+    let (reducers, files, sharded) = rows(r#","hashReducers":2"#);
+    assert_eq!((reducers, files), (2, 2), "a shard export per reducer");
+    assert_eq!(sharded, gathered);
+    let [expected] = &duckdb_answers(&fixture_path(NULLS), "job_plan_shard_export", &[sql])[..]
     else {
-        panic!("expected a parquet graph");
+        unreachable!()
     };
-    let root = tasks.iter().find(|task| task.id == root_task_id).unwrap();
-    assert_eq!(root.program[5], OP_FINALIZE_FRAGMENT);
-    let [edge] = edges.as_slice() else {
-        panic!("one producer feeds the finalizer");
-    };
-    let producer = tasks.iter().find(|task| task.id == edge.from).unwrap();
-    let partials = run_task(
-        &[&file],
-        &producer.program,
-        producer
-            .work
-            .as_ref()
-            .map_or(&[][..], |work| &work.own_units),
-        &[],
-    );
-    let steps = decode_coordinator_steps(&root.program[14..]).unwrap();
-    let merged = run_task(
-        &[&file],
-        &root.program,
-        &[],
-        std::slice::from_ref(&partials),
-    );
-    let streamed = run_task(
-        &[&file],
-        &encode_shard_export_program(&steps),
-        &[],
-        &[partials],
-    );
-    let rows = |parquet: &[u8]| query(parquet, "SELECT d, c, s, a FROM t ORDER BY d", 1);
-    assert_eq!(rows(&streamed), rows(&merged));
-    assert_eq!(
-        rows(&streamed),
-        query(&file, &format!("{sql} ORDER BY d"), 1)
-    );
+    assert!(same_answer(&answer_of(&gathered), expected, false));
 }
 
 #[test]
@@ -1265,67 +978,58 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));
 }
 
-/// A v2 job's row queries give the engine host's rows: its scans are the v2 host's scan tasks,
-/// run in a stream pool, on one node and on three that claim their units.
+/// Row jobs give DuckDB's rows in every order of `run_native`, on one node and on three that
+/// claim their units: their scans are scan tasks, run in a stream pool, through filters,
+/// projections and top-k with offsets. An ordered answer has them in order.
 #[test]
-fn a_v2_row_job_gives_the_engine_hosts_rows() {
+fn row_jobs_give_duckdbs_rows_in_every_order() {
     let file = fixture();
-    for sql in [
-        "SELECT * FROM t",
-        "SELECT p, d FROM t WHERE d > 30",
-        "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
-        "SELECT d FROM t WHERE p < 5000000 LIMIT 20",
-    ] {
+    // Unordered answers stay under the 1000-row cap, which may keep any of their rows.
+    let queries = [
+        ("SELECT * FROM t WHERE d < 3", false),
+        ("SELECT p, d FROM t WHERE d > 30 AND p < 200000000", false),
+        ("SELECT d, p FROM t ORDER BY p DESC, d LIMIT 7", true),
+        (
+            "SELECT * FROM t WHERE p > 1000000 ORDER BY p, d LIMIT 9 OFFSET 2",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
+            true,
+        ),
+    ];
+    let answers = duckdb_answers(
+        &fixture_path(NULLS),
+        "job_plan_rows",
+        &queries.map(|(sql, _)| sql),
+    );
+    for ((sql, ordered), expected) in queries.into_iter().zip(&answers) {
+        let expected = json_rows(expected, !ordered);
+        assert!(
+            (1..1000).contains(&expected.len()),
+            "{sql}: {} rows",
+            expected.len()
+        );
         for nodes in [1, 3] {
-            let engine = query(&file, sql, nodes);
-            assert!(engine.len() > 10, "{sql}: {engine}");
-            let v2 = json_job(&file, sql, nodes, V2);
-            assert!(scan_programs(&v2) > 0, "{sql}: no scan task on the v2 host");
-            assert_eq!(json_answer(&file, v2), engine, "{sql} on {nodes} nodes");
+            let plan = json_job(&file, sql, nodes, "");
+            assert!(scan_programs(&plan) > 0, "{sql}: no scan task");
+            for order in native_orders() {
+                let rows = json_rows(&native_answer(&file, &plan, order), !ordered);
+                assert_eq!(rows, expected, "{sql} on {nodes}, {order:?}");
+            }
         }
     }
-}
-
-/// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.
-fn native_orders() -> impl Iterator<Item = Order> {
-    std::iter::once(Order::Tiers).chain((0..20).map(Order::Seeded))
-}
-
-/// Every sink's bytes, in plan order, as `run_native` writes them.
-fn native(file: &[u8], exec: &ExecutionPlan, order: Order) -> Vec<Vec<u8>> {
-    run_native(exec, &[file], order)
-        .unwrap_or_else(|err| panic!("{order:?}: {err}"))
-        .sinks
-        .into_iter()
-        .map(|sink| sink.bytes)
-        .collect()
-}
-
-/// A JSON answer's rows, sorted when `sorted`: an unordered query promises a multiset.
-fn json_rows(json: &str, sorted: bool) -> Vec<String> {
-    let value: serde_json::Value = serde_json::from_str(json).unwrap();
-    let mut rows: Vec<String> = value["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row.to_string())
-        .collect();
-    if sorted {
-        rows.sort();
-    }
-    rows
 }
 
 /// What two runs of a job must agree on.
 type Same = Box<dyn Fn(&[Vec<u8>]) -> Vec<String>>;
 
-/// On every job `run_graph` can run, every order of `run_native` writes what it does: json
-/// aggregates, rows and top-k, a scan export's parts, an ordered file and an aggregate one.
-/// An ordered answer has the same rows in the same order; an unordered one the same rows.
-/// Bytes can differ: producers' streams interleave, so frames are cut, and scans claim
-/// units, in the order the tasks run.
+/// Every order of `run_native` writes what tier order does: json aggregates, rows and top-k,
+/// a scan export's parts, an ordered file and an aggregate one. An ordered answer has the
+/// same rows in the same order; an unordered one the same rows. Bytes can differ: producers'
+/// streams interleave, so frames are cut, and scans claim units, in the order the tasks run.
 #[test]
-fn run_native_writes_what_run_graph_does_in_every_order() {
+fn run_native_writes_the_same_rows_in_every_order() {
     let file = fixture();
     let parts = |sorted: bool| -> Same {
         Box::new(move |parts| {
@@ -1379,9 +1083,8 @@ fn run_native_writes_what_run_graph_does_in_every_order() {
         }
     }
     for (name, exec, same) in &cases {
-        let (_, expected) = run_graph(&file, exec);
-        let expected = same(&expected);
-        for order in native_orders() {
+        let expected = same(&native(&file, exec, Order::Tiers));
+        for order in native_orders().skip(1) {
             assert!(
                 same(&native(&file, exec, order)) == expected,
                 "{name}, {order:?}"
@@ -1390,197 +1093,168 @@ fn run_native_writes_what_run_graph_does_in_every_order() {
     }
 }
 
-/// `run_native` runs a v2 row job's scan tasks: in every order, its rows are the engine
-/// host's, on one node and on three that claim their units. An ordered answer has them in
-/// the same order.
-#[test]
-fn run_native_runs_v2_row_jobs_to_the_engine_hosts_rows() {
-    let file = fixture();
-    // Unordered answers stay under the 1000-row cap, which may keep any of their rows.
-    for (sql, ordered) in [
-        ("SELECT * FROM t WHERE d < 3", false),
-        ("SELECT p, d FROM t WHERE d > 30 AND p < 200000000", false),
-        ("SELECT d, p FROM t ORDER BY p DESC, d LIMIT 7", true),
-        (
-            "SELECT * FROM t WHERE p > 1000000 ORDER BY p, d LIMIT 9 OFFSET 2",
-            true,
-        ),
-    ] {
-        for nodes in [1, 3] {
-            let expected = json_rows(&query(&file, sql, nodes), !ordered);
-            assert!(
-                (1..1000).contains(&expected.len()),
-                "{sql}: {} rows",
-                expected.len()
-            );
-            let JobPlan::Json {
-                exec,
-                columns,
-                row_cap,
-                ..
-            } = json_job(&file, sql, nodes, V2)
-            else {
-                panic!("expected json");
-            };
-            for order in native_orders() {
-                let out = native(&file, &exec, order);
-                let rows = json_rows(&rows_json(&columns, &out[0], row_cap).unwrap(), !ordered);
-                assert_eq!(rows, expected, "{sql} on {nodes}, {order:?}");
-            }
-        }
-    }
-}
-
 /// Every row of Parquet `file`, as JSON, under a cap no fixture reaches.
 fn every_row(file: &[u8]) -> Vec<String> {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT * FROM t","output":{"format":"json","rowCap":1000000}}"#;
-    json_rows(&json_answer(file, job(body, &[file], 1)), false)
+    json_rows(
+        &native_answer(file, &job(body, &[file], 1), Order::Tiers),
+        false,
+    )
 }
 
-/// v2 exports write the engine host's bytes: each scan's file, partitioned files, and
-/// ordered files, sorted at the root on one node and by range workers on two and three. In
-/// every order of `run_native` their rows are the same; in tier order, so are their bytes.
+/// Every row of each Parquet file of `parts`, sorted. A part that is not a file is skipped, as
+/// is a file with no row groups: a node whose rows were all filtered out writes one.
+fn parts_rows(parts: &[Vec<u8>]) -> Vec<String> {
+    let mut rows: Vec<String> = parts
+        .iter()
+        .filter(|part| part.starts_with(b"PAR1") && !footer(part).plan.chunks.is_empty())
+        .flat_map(|part| every_row(part))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// `rows` as a JSON answer, for [`same_answer`].
+fn answer_of(rows: &[String]) -> String {
+    format!("{{\"rows\":[{}]}}", rows.join(","))
+}
+
+/// Exports write DuckDB's rows: each scan's file, and ordered files, sorted at the root on one
+/// node and by range workers on two and three, in every order of `run_native`. Partitioned
+/// exports write their frames (`tests/parquet-partition-by.test.ts` reads them back).
 #[test]
-fn v2_exports_write_the_engine_hosts_files() {
+fn exports_write_duckdbs_rows() {
     use wcol_engine_v2::scan_task::program::RowSend;
     type Sends = fn(&RowSend) -> bool;
     let file = fixture();
     let parquet: Sends = |send| matches!(send, RowSend::Parquet { partition_columns, .. } if partition_columns.is_empty());
     let partitioned: Sends = |send| matches!(send, RowSend::Parquet { partition_columns, .. } if !partition_columns.is_empty());
-    let cases: [(Option<&str>, &str, Option<Sends>); 5] = [
-        (None, "", Some(parquet)),
+    let cases: [(&str, &str, Option<Sends>); 5] = [
+        ("SELECT * FROM t", "", Some(parquet)),
+        ("SELECT p, d FROM t WHERE p > 1000000", "", Some(parquet)),
         (
-            Some("SELECT p, d FROM t WHERE p > 1000000"),
-            "",
-            Some(parquet),
-        ),
-        (
-            Some("SELECT d, p FROM t WHERE d < 10"),
+            "SELECT d, p FROM t WHERE d < 10",
             r#","partitionBy":["d"]"#,
             Some(partitioned),
         ),
         // Ordered: sorted at the root on one node, else split by range.
-        (Some("SELECT d, p FROM t ORDER BY p, d"), "", None),
+        ("SELECT d, p FROM t ORDER BY p, d", "", None),
         (
-            Some("SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p"),
+            "SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p",
             "",
             None,
         ),
     ];
+    let answers = duckdb_answers(
+        &fixture_path(NULLS),
+        "job_plan_exports",
+        &cases.map(|(sql, _, _)| sql),
+    );
     // A target file of one byte spreads every export over all its nodes.
     for nodes in [1, 2, 3] {
-        for (sql, output, sends) in cases {
+        for ((sql, output, sends), expected) in cases.into_iter().zip(&answers) {
+            let ordered = sends.is_none();
             let sends = sends.unwrap_or(if nodes == 1 {
                 |send| matches!(send, RowSend::Coordinator)
             } else {
                 |send| matches!(send, RowSend::Ranges { .. })
             });
-            let name = format!("{sql:?}{output} on {nodes}");
-            let engine = export_plan(&file, sql, nodes, 1, output, "", Some(1));
-            let v2 = export_plan(&file, sql, nodes, 1, output, V2, Some(1));
-            let sent = scan_sends(&v2);
+            let name = format!("{sql}{output} on {nodes}");
+            let exec = export_plan(&file, Some(sql), nodes, 1, output, "", Some(1));
+            let sent = scan_sends(&exec);
             assert_eq!(sent.len(), nodes as usize, "{name}: {sent:?}");
             assert!(sent.iter().all(sends), "{name}: {sent:?}");
-            let expected = native(&file, &engine, Order::Tiers);
-            assert!(expected.iter().any(|bytes| !bytes.is_empty()), "{name}");
-            assert!(
-                native(&file, &v2, Order::Tiers) == expected,
-                "{name}: bytes"
-            );
-            let rows = |parts: &[Vec<u8>]| -> Vec<String> {
-                let mut rows: Vec<String> = parts
-                    .iter()
-                    // Partitioned frames are compared as bytes; a node whose rows were all
-                    // filtered out writes a file with no row groups.
-                    .filter(|part| {
-                        part.starts_with(b"PAR1") && !footer(part).plan.chunks.is_empty()
-                    })
-                    .flat_map(|part| every_row(part))
-                    .collect();
-                rows.sort();
-                rows
-            };
-            let expected = rows(&expected);
             for order in native_orders() {
-                assert_eq!(
-                    rows(&native(&file, &v2, order)),
-                    expected,
-                    "{name}, {order:?}"
-                );
+                let parts = native(&file, &exec, order);
+                assert!(parts.iter().any(|bytes| !bytes.is_empty()), "{name}");
+                if !output.is_empty() {
+                    continue;
+                }
+                // Range workers write their files in range order.
+                let rows: Vec<String> = match ordered {
+                    true => parts.iter().flat_map(|part| every_row(part)).collect(),
+                    false => parts_rows(&parts),
+                };
+                assert_eq!(rows, json_rows(expected, !ordered), "{name}, {order:?}");
             }
         }
     }
 }
 
-/// v2 scans that split their rows by range send each range the rows the engine's scan
-/// sends it, port by port: what each range worker reads is the same on either host.
+/// Scans that split their rows by range send each row to one range: together the ranges hold
+/// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
-fn v2_range_scans_send_the_engine_hosts_rows() {
+fn range_scans_send_each_row_to_one_range() {
     use wcol::plan::result::ResultColumn;
     use wcol_engine_v2::scan_task::program::{decode_scan_program, RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
-    for (sql, reached) in [
-        ("SELECT d, p FROM t ORDER BY p, d", 2),
-        ("SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p", 2),
-        ("SELECT p, d FROM t WHERE p < 100000000 ORDER BY p", 1),
-    ] {
-        let engine = export_plan(&file, Some(sql), 3, 1, "", "", Some(1));
-        let v2 = export_plan(&file, Some(sql), 3, 1, "", V2, Some(1));
-        let (ExecutionPlan::Graph { tasks: old, .. }, ExecutionPlan::Graph { tasks: new, .. }) =
-            (&engine, &v2)
-        else {
-            panic!("graphs");
+    let queries = [
+        ("SELECT d, p FROM t ORDER BY p, d", ["d", "p"], 2),
+        (
+            "SELECT p, d FROM t WHERE d > 5 ORDER BY d DESC, p",
+            ["p", "d"],
+            2,
+        ),
+        (
+            "SELECT p, d FROM t WHERE p < 100000000 ORDER BY p",
+            ["p", "d"],
+            1,
+        ),
+    ];
+    let answers = duckdb_answers(
+        &fixture_path(NULLS),
+        "job_plan_ranges",
+        &queries.map(|(sql, _, _)| sql),
+    );
+    for ((sql, select, reached), expected) in queries.into_iter().zip(&answers) {
+        let exec = export_plan(&file, Some(sql), 3, 1, "", "", Some(1));
+        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+            panic!("a graph");
         };
-        let scans: Vec<_> = new
+        let scans: Vec<_> = tasks
             .iter()
             .filter(|task| task.program[5] == OP_SCAN_V2)
             .collect();
         assert_eq!(scans.len(), 3, "{sql}");
-        for (task, old) in scans.into_iter().zip(old) {
+        let mut sent = Vec::new();
+        for task in scans {
             let mut cur = wcol::program::PlanCursor::new(&task.program[6..]);
-            let ScanOutput::Rows(rows) = decode_scan_program(&mut cur).unwrap().output else {
+            let scan = decode_scan_program(&mut cur).unwrap();
+            let ScanOutput::Rows(rows) = scan.output else {
                 panic!("{sql}: a scan combines");
             };
             let RowSend::Ranges { splits, .. } = &rows.send else {
                 panic!("{sql}: {:?}", rows.send);
             };
             let ports = splits.len() as u32 + 1;
-            let columns: Vec<ResultColumn> = rows
-                .columns
+            // The scan's columns, in the select list's order, as DuckDB prints them.
+            let columns: Vec<ResultColumn> = select
                 .iter()
-                .map(|&column| ResultColumn {
-                    name: column.to_string(),
-                    column,
+                .map(|name| {
+                    let column = rows
+                        .columns
+                        .iter()
+                        .copied()
+                        .find(|&column| scan.catalog[column as usize].name == *name)
+                        .unwrap();
+                    ResultColumn {
+                        name: name.to_string(),
+                        column,
+                    }
                 })
                 .collect();
-            let ranges = |bytes: Vec<Vec<u8>>| -> Vec<Vec<String>> {
-                bytes
-                    .iter()
-                    .map(|port| {
-                        let mut rows = json_rows(&rows_json(&columns, port, 0).unwrap(), true);
-                        rows.sort();
-                        rows
-                    })
-                    .collect()
-            };
-            let own_units = |task: &wcol::plan::ExecutionTask| {
-                task.work
-                    .as_ref()
-                    .map_or(Vec::new(), |work| work.own_units.clone())
-            };
-            let old_bytes = run_pool(&file, &old.program, &own_units(old), ports);
-            let new_bytes = run_pool(&file, &task.program, &own_units(task), ports);
-            let expected = ranges(old_bytes.clone());
-            let ranges_reached = expected.iter().filter(|rows| !rows.is_empty()).count();
-            assert_eq!(ranges_reached, reached, "{sql}");
-            assert_eq!(
-                ranges(new_bytes.clone()),
-                expected,
-                "{sql}, task {}",
-                task.id
-            );
-            assert!(new_bytes == old_bytes, "{sql}, task {}: bytes", task.id);
+            let own_units = task
+                .work
+                .as_ref()
+                .map_or(Vec::new(), |work| work.own_units.clone());
+            let ranges: Vec<Vec<String>> = run_pool(&file, &task.program, &own_units, ports)
+                .iter()
+                .map(|port| json_rows(&rows_json(&columns, port, 0).unwrap(), false))
+                .collect();
+            let ranges_reached = ranges.iter().filter(|rows| !rows.is_empty()).count();
+            assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);
+            sent.extend(ranges.into_iter().flatten());
             let short = StreamPoolSession::open_graph(
                 &task.program,
                 RING,
@@ -1592,13 +1266,15 @@ fn v2_range_scans_send_the_engine_hosts_rows() {
             );
             assert!(short.is_err(), "{sql}: a pool short of a port opened");
         }
+        sent.sort();
+        assert_eq!(sent, json_rows(expected, true), "{sql}");
     }
 }
 
 /// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
 /// root or a range sort's range workers, never a hash reducer, which sends on. A hash
-/// export finds none: the engine host tags its parts with the reducer's id, not the shard
-/// export task's, so a concat over the shard export tasks would miss them.
+/// export finds none: the node tags a shard export's parts with its reducer's id, not the
+/// shard export task's (`node/reducer.ts`), so a concat over them would miss the parts.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol::plan::execution_graph::parquet_export_shard_task_ids;
@@ -1638,7 +1314,10 @@ fn shard_writers_are_the_parquet_sinks() {
                 "{sql}: {id} sends on"
             );
             let task = tasks.iter().find(|task| task.id == *id).unwrap();
-            assert_ne!(task.program[5], OP_HASH_REDUCER, "{sql}: a reducer writes");
+            assert_ne!(
+                task.program[5], OP_HASH_REDUCER_V2,
+                "{sql}: a reducer writes"
+            );
         }
         if writers == 0 {
             continue;
@@ -1714,38 +1393,41 @@ fn late_answer(
     rows_by_id_json(&columns, row_id, &order, &rows, row_cap).unwrap()
 }
 
-/// Q23 on the v2 host reads its rows late, as scanner v2 must: the pick graph's scans and the
-/// read-back's are scan tasks, and its rows are the engine host's one-pass rows, through
-/// `run_graph` and through `run_native` in tier order and a seeded one.
+/// Q23 reads its rows late, as scanner v2 must: the pick graph's scans and the read-back's
+/// are scan tasks. In tier order and a seeded one its rows are the same: DuckDB's rows, with
+/// its top ten event times, whichever rows tie at the tenth.
 #[test]
-fn q23_reads_its_rows_late_on_the_v2_host() {
-    let file = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
-    )
-    .unwrap();
+fn q23_reads_its_rows_late() {
+    let file = hits_subset();
     let sql = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let nodes = 4;
-    let expected = query(&file, sql, nodes);
-    assert!(expected.contains("google"), "{expected}");
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{V2}}}"#
-    );
-    let graph = |exec: &ExecutionPlan| {
-        assert!(scan_programs_in(exec) > 0, "no scan task picks");
-        run_graph(&file, exec).1.remove(0)
+    let body = json_body(sql, "");
+    let answers: Vec<String> = [Order::Tiers, Order::Seeded(7)]
+        .into_iter()
+        .map(|order| {
+            let native = |exec: &ExecutionPlan| {
+                assert!(scan_programs_in(exec) > 0, "no scan task picks");
+                native(&file, exec, order).remove(0)
+            };
+            late_answer(&file, &body, 4, &native)
+        })
+        .collect();
+    assert_eq!(answers[0], answers[1], "Tiers and Seeded(7)");
+    let answer: serde_json::Value = serde_json::from_str(&answers[0]).unwrap();
+    let column = |name: &str| {
+        let columns = answer["columns"].as_array().unwrap();
+        let at = columns.iter().position(|column| column == name).unwrap();
+        let rows = answer["rows"].as_array().unwrap();
+        rows.iter().map(move |row| row[at].clone())
     };
-    assert_eq!(
-        late_answer(&file, &body, nodes, &graph),
-        expected,
-        "run_graph"
-    );
-    for order in [Order::Tiers, Order::Seeded(7)] {
-        let native = |exec: &ExecutionPlan| native(&file, exec, order).remove(0);
-        assert_eq!(
-            late_answer(&file, &body, nodes, &native),
-            expected,
-            "{order:?}"
-        );
+    let times = column("EventTime").map(|time| [time]).collect::<Vec<_>>();
+    let times = serde_json::json!({ "rows": times }).to_string();
+    let top = "SELECT EventTime FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let candidates = "SELECT * FROM t WHERE URL LIKE '%google%' AND EventTime <= (SELECT EventTime FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 1 OFFSET 9)";
+    let expected = duckdb_answers(&hits_subset_path(), "job_plan_q23", &[top, candidates]);
+    assert_eq!(json_rows(&times, false), json_rows(&expected[0], false));
+    let candidates = json_rows(&expected[1], false);
+    for row in json_rows(&answers[0], false) {
+        assert!(candidates.contains(&row), "not DuckDB's: {row:.400}");
     }
 }
 
@@ -1766,87 +1448,46 @@ fn combines_in(exec: &ExecutionPlan) -> usize {
         .count()
 }
 
-/// A JSON job's answer over `file`, its tasks run natively in `order`.
-fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan
-    else {
-        panic!("expected a json plan");
-    };
-    match exec {
-        ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
-        exec => rows_json(columns, &native(file, exec, order)[0], *row_cap).unwrap(),
-    }
-}
-
-/// Whether two answers have the same rows, in order when `ordered`: integers exactly, floats
-/// within a relative 1e-9, as float sums differ in their last bits when scans add in another
-/// order.
-fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
-    fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-        use serde_json::Value;
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
-                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-                x == y || (x - y).abs() <= 1e-9 * x.abs().max(y.abs())
-            }
-            (Value::Array(x), Value::Array(y)) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y))
-            }
-            (Value::Object(x), Value::Object(y)) => {
-                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w)))
-            }
-            _ => a == b,
-        }
-    }
-    let rows = |json: &str| {
-        let value: serde_json::Value = serde_json::from_str(json).unwrap();
-        let mut rows = value["rows"].as_array().unwrap().clone();
-        if !ordered {
-            rows.sort_by_key(|row| row.to_string());
-        }
-        rows
-    };
-    let (a, b) = (rows(a), rows(b));
-    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| close(a, b))
-}
-
-/// v2 aggregate jobs, their scans combining, give the engine host's rows natively in every
-/// order: on one node and three, through hash reducers or straight to the finaliser, with
-/// NULL keys and inputs, offsets, COUNT(DISTINCT) pairs, approx distinct and filters.
+/// Aggregate jobs, their scans combining, give DuckDB's rows in every order of `run_native`:
+/// on one node and three, through hash reducers or straight to the finaliser, with NULL keys
+/// and inputs, offsets, COUNT(DISTINCT) pairs and filters. An approximate distinct count is
+/// the same sketch however its rows are split.
 #[test]
-fn run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows() {
+fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
     let file = fixture();
-    let queries = [
+    let exact = [
         "SELECT d, COUNT(*) AS c, COUNT(p) AS n, SUM(p) AS s, AVG(p) AS a, MIN(p) AS lo, MAX(p) AS hi FROM t GROUP BY d",
         "SELECT COUNT(*) AS c, SUM(p) AS s, MIN(d) AS lo FROM t WHERE p > 1000",
         "SELECT COUNT(*) AS c, COUNT(p) AS n, SUM(p) AS s, SUM(p + 3) AS s3, SUM(p - 7) AS s7, MIN(p + 1) AS lo, MAX(p - 2) AS hi, AVG(p + 5) AS a FROM t",
         "SELECT d, SUM(p + 3) AS s, MIN(p + 1) AS lo FROM t GROUP BY d ORDER BY d",
         "SELECT d, COUNT(DISTINCT p) AS c, COUNT(*) AS n FROM t GROUP BY d ORDER BY d",
         "SELECT COUNT(DISTINCT p) AS c FROM t WHERE d > 3",
-        "SELECT d, APPROX_COUNT_DISTINCT(p) AS a FROM t GROUP BY d",
         "SELECT p, COUNT(*) AS c FROM t GROUP BY p ORDER BY c DESC, p LIMIT 5",
     ];
-    for sql in queries {
+    let answers = duckdb_answers(&fixture_path(NULLS), "job_plan_aggregates", &exact);
+    let approx = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a FROM t GROUP BY d";
+    let queries = exact.iter().zip(answers.iter().map(Some));
+    for (sql, duckdb) in queries.chain([(&approx, None)]) {
+        let ordered = sql.contains("ORDER BY");
+        let reference = query(&file, sql, 1);
+        if let Some(duckdb) = duckdb {
+            assert!(
+                same_answer(&reference, duckdb, ordered),
+                "{sql}:\n{reference}\n{duckdb}"
+            );
+        }
         for nodes in [1, 3] {
             for hints in ["", r#","hashReducers":2"#] {
-                let engine = json_job(&file, sql, nodes, hints);
-                let expected = native_answer(&file, &engine, Order::Tiers);
-                let v2 = json_job(&file, sql, nodes, &format!("{hints}{V2}"));
-                let JobPlan::Json { exec, .. } = &v2 else {
+                let plan = json_job(&file, sql, nodes, hints);
+                let JobPlan::Json { exec, .. } = &plan else {
                     panic!("expected json");
                 };
                 assert!(combines_in(exec) > 0, "{sql}: no scan combines");
-                let ordered = sql.contains("ORDER BY");
                 for order in native_orders() {
-                    let answer = native_answer(&file, &v2, order);
+                    let answer = native_answer(&file, &plan, order);
                     assert!(
-                        same_answer(&answer, &expected, ordered),
-                        "{sql} on {nodes}{hints}, {order:?}:\n{answer}\n{expected}"
+                        same_answer(&answer, &reference, ordered),
+                        "{sql} on {nodes}{hints}, {order:?}:\n{answer}\n{reference}"
                     );
                 }
             }
@@ -1854,65 +1495,49 @@ fn run_native_runs_v2_aggregate_jobs_to_the_engine_hosts_rows() {
     }
 }
 
-/// Every ClickBench query whose scans combine, on the hits subset: the v2 host's rows
-/// natively are the engine host's on 1, 2 and 4 nodes, with strings, floats, pairs and
-/// sketches.
+/// Every ClickBench query whose scans combine, on the hits subset, gives the same rows on 1, 2
+/// and 4 nodes, with strings, floats, pairs and sketches. `npm run bench:native` checks their
+/// answers against DuckDB under the oracle's rules for ties (`scripts/clickbench-oracle.ts`).
 #[test]
-fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
-    let file = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
-    )
-    .unwrap();
+fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
+    let file = hits_subset();
     let tsv = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
     )
     .unwrap();
-    let plan = |sql: &str, nodes: u32, hints: &str| {
-        let body = format!(
-            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
-        );
-        let (request, _) = job_sources(&body).unwrap();
-        plan_job(&request, &[footer(&file)], nodes, 1024, None, None, &body)
-    };
+    let plan = |sql: &str, nodes: u32| jobs::plan(&json_body(sql, ""), &[&file], nodes, 1024);
     let (mut ran, mut differ, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
         let sql = sql
             .trim()
             .trim_end_matches(';')
             .replace("FROM hits", "FROM t");
-        // What the engine host cannot plan is not the v2 host's to run.
-        let Ok(engine) = plan(&sql, 2, "") else {
-            continue;
-        };
-        let expected = native_answer(&file, &engine, Order::Tiers);
-        let mut combined = false;
-        for nodes in [1, 2, 4] {
-            let v2 = match plan(&sql, nodes, V2) {
-                Ok(v2) => v2,
-                Err(err) => {
-                    refused.push(format!("{label} on {nodes}: {err}"));
-                    continue;
-                }
-            };
-            let JobPlan::Json { exec, .. } = &v2 else {
-                continue;
-            };
-            if combines_in(exec) == 0 {
+        let one = match plan(&sql, 1) {
+            Ok(plan @ JobPlan::Json { .. }) => plan,
+            Ok(_) => continue,
+            Err(err) => {
+                refused.push(format!("{label}: {err}"));
                 continue;
             }
-            combined = true;
-            let answer = native_answer(&file, &v2, Order::Tiers);
+        };
+        let JobPlan::Json { exec, .. } = &one else {
+            unreachable!()
+        };
+        if combines_in(exec) == 0 {
+            continue;
+        }
+        let expected = native_answer(&file, &one, Order::Tiers);
+        for nodes in [2, 4] {
+            let answer = native_answer(&file, &plan(&sql, nodes).unwrap(), Order::Tiers);
             if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
                 differ.push(format!(
-                    "{label} on {nodes}: {sql}\n  v2:     {answer:.400}\n  engine: {expected:.400}"
+                    "{label} on {nodes}: {sql}\n  {nodes}: {answer:.400}\n  1: {expected:.400}"
                 ));
             }
         }
-        if combined {
-            ran.push(label);
-        }
+        ran.push(label);
     }
-    println!("refused by v2: {refused:#?}");
+    println!("refused: {refused:#?}");
     assert!(
         differ.is_empty(),
         "{} differ:\n{}",
@@ -1923,50 +1548,33 @@ fn clickbench_aggregates_on_the_v2_host_are_the_engine_hosts() {
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
-/// Filters the scanner evaluates, INT compares (Q19 Eq, Q1 and Q7 Ne) and LIKE (Q20), give the
-/// engine host's answers.
+/// Filters the scanner evaluates, INT compares (Q19 Eq, Q1 and Q7 Ne) and LIKE (Q20), give
+/// DuckDB's answers.
 #[test]
-fn clickbench_fused_filters_give_the_engine_hosts_answers() {
-    let file = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet"),
-    )
-    .unwrap();
+fn clickbench_fused_filters_give_duckdbs_answers() {
+    let file = hits_subset();
     let queries = [
+        ("SELECT COUNT(*) FROM t WHERE AdvEngineID <> 0", false),
         (
-            "Q1",
-            "SELECT COUNT(*) FROM t WHERE AdvEngineID <> 0",
-            false,
-        ),
-        (
-            "Q19",
             "SELECT UserID FROM t WHERE UserID = 435090932899640449",
-            true,
-        ),
-        (
-            "Q20",
-            "SELECT COUNT(*) FROM t WHERE URL LIKE '%google%'",
             false,
         ),
+        ("SELECT COUNT(*) FROM t WHERE URL LIKE '%google%'", false),
         (
-            "Q7",
             "SELECT AdvEngineID, COUNT(*) FROM t WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
             true,
         ),
     ];
-    let plan = |sql: &str, hints: &str| {
-        let body = format!(
-            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
-        );
-        let (request, _) = job_sources(&body).unwrap();
-        plan_job(&request, &[footer(&file)], 1, 1024, None, None, &body)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"))
-    };
-    for (label, sql, order) in queries {
-        let v2 = native_answer(&file, &plan(sql, V2), Order::Tiers);
-        let engine = native_answer(&file, &plan(sql, ""), Order::Tiers);
+    let answers = duckdb_answers(
+        &hits_subset_path(),
+        "job_plan_fused_filters",
+        &queries.map(|(sql, _)| sql),
+    );
+    for ((sql, ordered), expected) in queries.into_iter().zip(&answers) {
+        let answer = query(&file, sql, 1);
         assert!(
-            same_answer(&v2, &engine, order),
-            "{label} differs\n  v2:     {v2:.400}\n  engine: {engine:.400}"
+            same_answer(&answer, expected, ordered),
+            "{sql}\n  wcol:   {answer:.400}\n  duckdb: {expected:.400}"
         );
     }
 }
@@ -1978,6 +1586,8 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
     let file = fixture();
     let sql = "SELECT d, COUNT(DISTINCT p) AS c, SUM(p) AS s FROM t GROUP BY d ORDER BY d";
     let expected = query(&file, sql, 1);
+    let duckdb = duckdb_answers(&fixture_path(NULLS), "job_plan_hash_job", &[sql]);
+    assert!(same_answer(&expected, &duckdb[0], true), "{expected}");
     for (hints, spills) in [
         (r#","hashReducers":2"#, false),
         (
@@ -2002,7 +1612,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
             panic!("expected a graph");
         };
         assert!(
-            tasks.iter().any(|t| t.program[5] == OP_HASH_REDUCER),
+            tasks.iter().any(|t| t.program[5] == OP_HASH_REDUCER_V2),
             "{hints}: no hash reducer"
         );
         for order in native_orders() {
@@ -2020,11 +1630,10 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
     }
 }
 
-/// A graph that cannot finish fails with `Stalled`, naming what each task waits on, rather
-/// than hanging. Here one scan of a hash job is gone, so its reducers wait on a stream that
-/// never comes.
+/// A graph that cannot run fails rather than hanging. Here one scan of a hash job is gone, so
+/// each reducer, which reads every scan, cannot open with the ports the graph gives it.
 #[test]
-fn run_native_fails_a_graph_that_cannot_finish() {
+fn run_native_fails_a_graph_missing_a_producer() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     let body = format!(
@@ -2042,25 +1651,20 @@ fn run_native_fails_a_graph_that_cannot_finish() {
     let gone = tasks.iter().find(|task| task.work.is_some()).unwrap().id;
     tasks.retain(|task| task.id != gone);
     edges.retain(|edge| edge.from != gone);
-    // The reducers' streams from the other scans have ended: their programs wait on the
-    // missing one, which has no port. The root waits on the reducers.
-    let expected: Vec<(u32, Wait)> = tasks
+    let reducers: Vec<u32> = tasks
         .iter()
-        .filter(|task| task.work.is_none())
-        .map(|task| {
-            let reducer = task.program[5] == OP_HASH_REDUCER;
-            (task.id, if reducer { Wait::Nothing } else { Wait::Input })
-        })
+        .filter(|task| task.program[5] == OP_HASH_REDUCER_V2)
+        .map(|task| task.id)
         .collect();
-    assert_eq!(expected.len(), 3);
+    assert_eq!(reducers.len(), 2);
     for order in native_orders() {
-        assert_eq!(
-            run_native(&exec, &[&file], order),
-            Err(NativeError::Stalled {
-                waiting: expected.clone()
-            }),
-            "{order:?}"
-        );
+        match run_native(&exec, &[&file], order) {
+            Err(NativeError::Open { task, error }) => {
+                assert!(reducers.contains(&task), "{order:?}: task {task}");
+                assert!(error.contains("input ports"), "{order:?}: {error}");
+            }
+            other => panic!("{order:?}: {other:?}"),
+        }
     }
 }
 

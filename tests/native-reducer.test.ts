@@ -16,6 +16,7 @@ import { runHashJob, type HashRemote, type PreparedHashReducer } from "../src/ru
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const reducerBin = path.join(root, "rust/target/debug/wcol-reducer");
@@ -162,7 +163,9 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     };
 
     try {
-      const result = await runHashJob({ wasm: { node, coordinator }, plan: graph, readAt, hashRemote });
+      // The coordinator's finaliser merges the reducers' groups, spilling as a reducer does.
+      const finalizerSpill = { bucket: createMemoryR2SpillBucket(), keyPrefix: "_spill/finalizer/" };
+      const result = await runHashJob({ wasm: { node, coordinator }, plan: graph, readAt, hashRemote, finalizerSpill });
       const data = result.rows ? { rows: result.rows } : { partial: result.partial! };
       const ours = (JSON.parse(resultJson(coordinator, graph, data, planned.rowCap)) as { rows: unknown[][] }).rows
         .map((row) => row.map(String));

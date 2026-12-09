@@ -7,7 +7,7 @@
  * memory_limit, 4GB), `HINTS` (planner hints added to each job's body, as JSON, such as
  * `{"hashReducers":4,"targetGroupBytes":268435456}`).
  *
- * `native_bench` plans each supported ClickBench query with `"host":"v2"` and runs it
+ * `native_bench` plans each supported ClickBench query and runs it
  * through `run_native` with the file in memory, on one thread. Each answer is checked against
  * DuckDB under the ladder's oracle rules first, and only an answer that matches is timed.
  * DuckDB then runs the query itself with one thread and the memory cap, reading the same

@@ -8,9 +8,9 @@ use crate::formats::parquet::{plan_footer, Plan};
 use crate::ir::CatalogColumn;
 use crate::ir::ColumnKind;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
-use crate::plan::host::{Host, V2Refusal};
+use crate::plan::host::V2Refusal;
 use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
-use crate::plan::node_fragment::{encode_node_fragment_program, node_fragments, NodeFragment};
+use crate::plan::node_fragment::{node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
     lower_to_physical, LogicalOp, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
@@ -19,7 +19,7 @@ use crate::plan::result::{
     encode_result_columns, export_steps, result_columns, row_frames, ResultColumn,
 };
 use crate::program::{
-    fragment_footer, size_scan, ParquetScanner, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+    fragment_footer, size_scan, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
 use crate::stream::OwnedWcolBatch;
 
@@ -196,8 +196,8 @@ pub(crate) fn scans_whole(
     }))
 }
 
-/// The v2 host's scan task program for `fragment`, or why the task cannot run it yet. A job
-/// it cannot run fails here, before any program is encoded, never on the engine's host.
+/// The scan task program for `fragment`, or why the task cannot run it yet. A job it cannot
+/// run fails here, before any program is encoded.
 fn v2_scan_program(
     batch_rows: u32,
     catalog: &[CatalogColumn],
@@ -268,19 +268,13 @@ pub(crate) fn dispatch_prepared(
             .copied()
             .unwrap_or(0)
     });
-    let host = config.host;
-    if config.scanner() == ParquetScanner::V2 {
-        size_scans(&mut fragments, &catalog, config, batch_rows)?;
-    }
+    size_scans(&mut fragments, &catalog, config, batch_rows)?;
     let programs: Vec<NodeProgram> = fragments
         .values()
         .map(|fragment| {
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == fragment.node);
-            let program = match host {
-                Host::Engine => encode_node_fragment_program(batch_rows, &catalog, fragment),
-                Host::V2 => v2_scan_program(batch_rows, &catalog, fragment)
-                    .map_err(|refusal| refusal.to_string())?,
-            };
+            let program = v2_scan_program(batch_rows, &catalog, fragment)
+                .map_err(|refusal| refusal.to_string())?;
             Ok(NodeProgram {
                 node: fragment.node,
                 program,
@@ -330,11 +324,8 @@ pub(crate) fn dispatch_prepared(
                 columns: export_columns(&plan, &catalog)?,
             });
         }
-        let coordinator = crate::plan::execution_graph::row_root_program(
-            config.host,
-            programs.len() as u32,
-            steps,
-        );
+        let coordinator =
+            crate::plan::execution_graph::row_root_program(programs.len() as u32, steps);
         return Ok((
             QueryDispatch::Rows {
                 nodes: programs,

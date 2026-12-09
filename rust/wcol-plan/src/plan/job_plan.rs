@@ -10,7 +10,6 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, execution_plan_for, ExecutionPlan,
     RootOutputKind,
 };
-use crate::plan::host::Host;
 use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
 use crate::plan::output_plan::{
@@ -21,12 +20,8 @@ use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::{nodes_parquet_finalize_steps, plan_query_job, QueryDispatch};
 use crate::plan::result::{encode_result_columns, ResultColumn};
 use crate::plan::sql_parser::KMeansOptions;
-use crate::program::coordinator::{
-    decode_coordinator_steps, encode_coordinator_program, encode_finalize_program, CoordinatorStep,
-};
-use crate::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALIZE_FRAGMENT, OP_SCAN_V2, PLAN_V2,
-};
+use crate::program::coordinator::CoordinatorStep;
+use crate::program::stream_program::OP_SCAN_V2;
 use crate::program::PlanCursor;
 
 /// One footer the host read, in [`job_sources`] order.
@@ -155,7 +150,6 @@ pub fn plan_job(
                 tasks.retain(|task| resident_ids.contains(&task.id));
                 for task in tasks.iter_mut() {
                     task.program = resident_program(
-                        config.host,
                         &task.program,
                         wcol_engine::ops::iterative::KMeansConfig {
                             dimensions: columns.len(),
@@ -292,38 +286,32 @@ pub fn plan_job(
     }
 }
 
-/// The planner config of a job on at most `max_nodes` scans.
 /// `program`, a scan of a model's rows, keeping them for its k-means instead of sending them.
 fn resident_program(
-    host: Host,
     program: &[u8],
     kmeans: wcol_engine::ops::iterative::KMeansConfig,
 ) -> Result<Vec<u8>, String> {
     use wcol_engine_v2::scan_task::program::{
         decode_scan_program, encode_scan_program, RowSend, Rows, ScanOutput,
     };
-    match host {
-        Host::Engine => wcol_engine::program::fragment::resident_node_program(program, kmeans),
-        Host::V2 => {
-            if program.get(5) != Some(&OP_SCAN_V2) {
-                return Err("a v2 model reads its rows with scan tasks".into());
-            }
-            let mut scan = decode_scan_program(&mut PlanCursor::new(&program[6..]))
-                .map_err(|err| err.to_string())?;
-            let ScanOutput::Rows(Rows {
-                top_k: None,
-                send: send @ RowSend::Coordinator,
-                ..
-            }) = &mut scan.output
-            else {
-                return Err("resident input must be a row projection".into());
-            };
-            *send = RowSend::Resident(kmeans);
-            Ok(encode_scan_program(&scan))
-        }
+    if program.get(5) != Some(&OP_SCAN_V2) {
+        return Err("a model reads its rows with scan tasks".into());
     }
+    let mut scan =
+        decode_scan_program(&mut PlanCursor::new(&program[6..])).map_err(|err| err.to_string())?;
+    let ScanOutput::Rows(Rows {
+        top_k: None,
+        send: send @ RowSend::Coordinator,
+        ..
+    }) = &mut scan.output
+    else {
+        return Err("resident input must be a row projection".into());
+    };
+    *send = RowSend::Resident(kmeans);
+    Ok(encode_scan_program(&scan))
 }
 
+/// The planner config of a job on at most `max_nodes` scans.
 fn job_config(
     max_nodes: u32,
     min_bytes_per_node: Option<u64>,
@@ -458,28 +446,10 @@ fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> Result<(), St
 
 fn cap_fragment_fetch(program: &[u8], want: u64) -> Result<Vec<u8>, String> {
     use wcol_engine_v2::finalise::{decode_finalise_program, encode_finalise_program};
-    if program.get(5) == Some(&crate::program::stream_program::OP_FINALISE_V2) {
-        let mut finaliser = decode_finalise_program(program).map_err(|err| err.to_string())?;
-        cap_steps(&mut finaliser.steps, want);
-        return Ok(encode_finalise_program(&finaliser));
-    }
-    if program.first() != Some(&PLAN_V2) || program.len() < 14 {
-        return Err("json root is not a coordinator fragment".into());
-    }
-    let opcode = program[5];
-    let count = u32::from_le_bytes(program[6..10].try_into().unwrap());
-    let body_len = u32::from_le_bytes(program[10..14].try_into().unwrap()) as usize;
-    if 14 + body_len != program.len() {
-        return Err("json root program length mismatch".into());
-    }
-    let mut steps = decode_coordinator_steps(&program[14..])
-        .map_err(|err| format!("json root steps: {err:?}"))?;
-    cap_steps(&mut steps, want);
-    match opcode {
-        OP_FINALIZE_FRAGMENT => Ok(encode_finalize_program(count, &steps)),
-        OP_COORDINATOR_FRAGMENT => Ok(encode_coordinator_program(count, &steps)),
-        _ => Err("json root is not a finalizer".into()),
-    }
+    let mut finaliser = decode_finalise_program(program)
+        .map_err(|err| format!("json root is not a finaliser: {err}"))?;
+    cap_steps(&mut finaliser.steps, want);
+    Ok(encode_finalise_program(&finaliser))
 }
 
 /// Fetch at most `want` rows: the steps' limit, or a new one.
@@ -702,23 +672,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(());
     };
-    // Unlike the sizes below, a host the job names must not quietly become another.
-    config.host = crate::plan::host::host_from_hints(&value)?;
-    // Likewise a scanner: a scan scanner v2 cannot run is a plan error, not the engine's scan.
-    if let Some(scanner) = value.get("scanner") {
-        config.parquet_scanner = match scanner.as_str() {
-            Some("engine") => crate::program::ParquetScanner::Engine,
-            Some("v2") => crate::program::ParquetScanner::V2,
-            _ => {
-                return Err(format!(
-                    "scanner must be \"engine\" or \"v2\", not {scanner}"
-                ))
-            }
-        };
-        if config.scanner() != config.parquet_scanner {
-            return Err("the v2 host scans only with scanner v2".into());
-        }
-    }
+    crate::plan::host::refuse_host_hints(&value)?;
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -740,10 +694,6 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     }
     if config.hash_aggregate.hard_group_bytes < config.hash_aggregate.target_group_bytes {
         config.hash_aggregate.hard_group_bytes = config.hash_aggregate.target_group_bytes;
-    }
-    // Lower it to read a wide row top-k late on a small file.
-    if let Some(bytes) = value.get("lateWideBytes").and_then(|v| v.as_u64()) {
-        config.late_rows.wide_bytes = bytes;
     }
     if let Some(reducers) = value.get("hashReducers").and_then(|v| v.as_u64()) {
         if reducers > 0 {
@@ -819,50 +769,10 @@ mod tests {
     }
 
     #[test]
-    fn the_host_hint_sets_the_jobs_host() {
-        use crate::plan::host::Host;
-        let host = |body| {
-            let mut config = PhysicalPlannerConfig::default();
-            apply_planner_hints(&mut config, body).map(|()| config.host)
-        };
-        assert_eq!(host(r#"{"sql":"SELECT 1"}"#), Ok(Host::Engine));
-        assert_eq!(host(r#"{"host":"v2"}"#), Ok(Host::V2));
-        assert!(host(r#"{"reducer":"v2"}"#).is_err());
-    }
-
-    #[test]
-    fn the_scanner_is_the_engines_unless_a_job_names_v2() {
-        use crate::program::ParquetScanner;
-        let scanner = |body| {
-            let mut config = PhysicalPlannerConfig::default();
-            apply_planner_hints(&mut config, body).map(|()| config.parquet_scanner)
-        };
-        assert_eq!(scanner(r#"{"sql":"SELECT 1"}"#), Ok(ParquetScanner::Engine));
-        assert_eq!(
-            scanner(r#"{"scanner":"engine"}"#),
-            Ok(ParquetScanner::Engine)
-        );
-        assert_eq!(scanner(r#"{"scanner":"v2"}"#), Ok(ParquetScanner::V2));
-        assert!(scanner(r#"{"scanner":"V2"}"#).is_err());
-        assert!(scanner(r#"{"scanner":null}"#).is_err());
-    }
-
-    #[test]
-    fn the_v2_host_scans_with_scanner_v2_only() {
-        use crate::program::ParquetScanner;
-        let scanner = |body| {
-            let mut config = PhysicalPlannerConfig::default();
-            apply_planner_hints(&mut config, body).map(|()| config.scanner())
-        };
-        assert_eq!(scanner(r#"{"host":"v2"}"#), Ok(ParquetScanner::V2));
-        assert_eq!(
-            scanner(r#"{"host":"v2","scanner":"v2"}"#),
-            Ok(ParquetScanner::V2)
-        );
-        assert_eq!(
-            scanner(r#"{"host":"v2","scanner":"engine"}"#),
-            Err("the v2 host scans only with scanner v2".into())
-        );
+    fn a_job_naming_a_host_does_not_plan() {
+        let mut config = PhysicalPlannerConfig::default();
+        let refused = apply_planner_hints(&mut config, r#"{"host":"v2"}"#).unwrap_err();
+        assert!(refused.contains("\"host\" hint is gone"), "{refused}");
     }
 
     #[test]

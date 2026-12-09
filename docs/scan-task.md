@@ -247,7 +247,9 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   When the refusal goes, the v2 host always scans with scanner v2. That makes the `"scanner"`
   hint redundant; it is for decision then. (2026-12-06: the v2 host now derives scanner v2,
   see "Q23 read late". The hint still plans scanner v2 for the engine's host, which then
-  fails at the node; removing it is still for decision.)
+  fails at the node; removing it is still for decision.) (2026-12-09: v2 is the only host.
+  Planning refuses a job that names `"host"`, `"scanner"` or `"reducer"`
+  (`plan/host.rs`).)
 - **`catalog_of`** in wcol-plan reads a scan program's catalog from its prefix, which the scan
   program shares. `the_graph_reads_a_scan_programs_catalog` pins it.
 
@@ -294,7 +296,7 @@ job's root is the engine's coordinator program, so only its scans change.
     `run_native`'s sink drain and edge copies read through it, so only the input side of an
     edge copy is still `unsafe`.
 - **Planner (`query_dispatch.rs`):** on `"host":"v2"`, every node's program is
-  `v2_scan_program`, and scans are always sized for scanner v2.
+  `v2_scan_program`, and scans are always sized for scanner v2. (2026-12-09: every job's.)
   - `task::sent_rows` says whether the task can send a program's output yet; the planner asks
     before encoding, so an aggregate, export or range sort fails planning with
     `V2Refusal::ScanTask`, never runs on the engine's host instead.

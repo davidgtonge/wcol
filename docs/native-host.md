@@ -621,7 +621,7 @@ approved, with the changes below folded in.
         cached DuckDB answers before any time is reported. Queries it refuses are listed with
         their `V2Refusal`.
    - **The harness** (built 2026-12-06): `npm run bench:native -- <file>`.
-     - `native_bench`, beside `query_bench`, plans each query with `"host": "v2"`, holds the
+     - `native_bench`, beside `query_bench`, plans each query on the v2 host, holds the
        file in memory, and runs `run_native` in tier order. It reports each run's time, peak
        engine memory (live heap above the run's start, by `alloc_track`), spilled bytes, and
        the split: opening the sessions, steps by task kind, the host's copies on edges, and

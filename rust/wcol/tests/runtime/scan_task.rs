@@ -1,44 +1,36 @@
-//! The scan task against the old host: each node fragment of a row query, sized for scanner
-//! v2, sends the rows that GraphHost's graph gets from the engine's scanner, however its host
-//! answers (`docs/scan-task.md`, step 2).
+//! The scan task as a stream pool hosts it, against DuckDB: each node's scan of a row query
+//! sends the rows DuckDB selects, however its host answers (`docs/scan-task.md`).
 
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+#[path = "../common/duckdb.rs"]
+mod duckdb;
+#[path = "../common/jobs.rs"]
+mod jobs;
 
-use wcol::exec::colocated_plan::open_fragment_graph;
-use wcol::exec::operators::RowBatchWcsIngress;
-use wcol::exec::GraphPump;
+use std::path::Path;
+
+use duckdb::duckdb_answers;
+use jobs::{fixture_path, json_rows, same_answer};
 use wcol::formats::parquet::open_plan;
 use wcol::ops::parquet_source::{CLAIM_SOURCE, NO_UNIT};
+use wcol::plan::result::{rows_json, ResultColumn};
 use wcol::plan::{plan_query_job, PhysicalPlannerConfig, QueryDispatch};
-use wcol::program::{decode_node_fragment_program, NodeFragment, ParquetScanner, Scan};
-use wcol::stream::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
-use wcol::CatalogColumn;
-use wcol_engine_v2::scan_task::program::{
-    decode_scan_program, encode_scan_program, scan_program, ScanProgram,
-};
+use wcol::program::row_id::{row_id, RowPosition};
+use wcol::program::PlanCursor;
+use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput, ScanProgram};
 use wcol_engine_v2::scan_task::task::{Action, ScanTask};
 
 const BATCH_ROWS: u32 = 1000;
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
+/// A node's scan task: its program, as dispatch encodes it, and the units planned for it.
+struct Scan {
+    program: ScanProgram,
+    own_units: Vec<u32>,
 }
 
-/// One node fragment of `sql` over `path`, sized for scanner v2, with its catalog.
-struct Node {
-    catalog: Vec<CatalogColumn>,
-    fragment: NodeFragment,
-}
-
-fn nodes(path: &Path, sql: &str, nodes: u32) -> Vec<Node> {
+/// Each node's scan of row query `sql` over `path`.
+fn scans(path: &Path, sql: &str, nodes: u32) -> Vec<Scan> {
     let (_, footer) = open_plan(path).unwrap();
-    let config = PhysicalPlannerConfig {
-        parquet_scanner: ParquetScanner::V2,
-        ..PhysicalPlannerConfig::for_coordinator(nodes)
-    };
+    let config = PhysicalPlannerConfig::for_coordinator(nodes);
     let (dispatch, _, _) = plan_query_job(sql, &[("t", &footer)], nodes, BATCH_ROWS, &config)
         .unwrap_or_else(|err| panic!("{sql}: {err}"));
     let QueryDispatch::Rows { nodes, .. } = dispatch else {
@@ -46,9 +38,29 @@ fn nodes(path: &Path, sql: &str, nodes: u32) -> Vec<Node> {
     };
     nodes
         .iter()
-        .map(|node| {
-            let (_, catalog, fragment) = decode_node_fragment_program(&node.program).unwrap();
-            Node { catalog, fragment }
+        .map(|node| Scan {
+            program: decode_scan_program(&mut PlanCursor::new(&node.program[6..])).unwrap(),
+            own_units: node
+                .work
+                .as_ref()
+                .map_or(Vec::new(), |work| work.own_units.clone()),
+        })
+        .collect()
+}
+
+/// The columns `scan` sends, named as its catalog names them: `row_id` for its row id.
+fn sent_columns(scan: &ScanProgram) -> Vec<ResultColumn> {
+    let ScanOutput::Rows(rows) = &scan.output else {
+        panic!("a scan of rows");
+    };
+    rows.columns
+        .iter()
+        .map(|&column| ResultColumn {
+            name: scan
+                .catalog
+                .get(column as usize)
+                .map_or("row_id".into(), |entry| entry.name.clone()),
+            column,
         })
         .collect()
 }
@@ -72,39 +84,37 @@ const PLAIN: Host = Host {
     slot: 64 << 10,
 };
 
-/// The units a node claims: its fragment's, in order, then none.
-fn units(fragment: &NodeFragment) -> VecDeque<u32> {
-    fragment.claim_units.iter().map(|unit| unit.id).collect()
+/// The units a scan claims: its own, in order, then none, as its coordinator answers with no
+/// other scan to steal from.
+fn units(scan: &Scan) -> std::collections::VecDeque<u32> {
+    scan.own_units.iter().copied().collect()
 }
 
-/// The program the planner's fragment becomes, through its wire.
-fn program(node: &Node) -> ScanProgram {
-    let program = scan_program(BATCH_ROWS, &node.catalog, &node.fragment, 0).unwrap();
-    let bytes = encode_scan_program(&program);
-    let mut cur = wcol::program::PlanCursor::new(&bytes[6..]);
-    decode_scan_program(&mut cur).unwrap()
-}
-
-/// What a scan task sent: its rows, its bytes, and the most it wrote without a step between.
+/// What a scan task sent: its frames, their bytes, and the most it wrote without a step
+/// between.
 struct Sent {
-    rows: Vec<String>,
+    frames: Vec<u8>,
     bytes: usize,
     longest_write: usize,
 }
 
-fn task_rows(file: &[u8], node: &Node, host: Host) -> Result<Vec<String>, String> {
-    run_task(file, node, host).map(|sent| sent.rows)
+/// The rows `scan`'s task sends, each a JSON array as a job prints it, sorted.
+fn task_rows(file: &[u8], scan: &Scan, host: Host) -> Result<Vec<String>, String> {
+    let sent = run_task(file, scan, host)?;
+    Ok(json_rows(
+        &rows_json(&sent_columns(&scan.program), &sent.frames, 0)?,
+        true,
+    ))
 }
 
-/// Run `node`'s scan task to its end: reads wait until the task can do nothing else, then
-/// finish newest first; frames go through the port's slot to the coordinator's ingress.
-fn run_task(file: &[u8], node: &Node, mut host: Host) -> Result<Sent, String> {
-    let mut task = ScanTask::open(&program(node), host.slot).map_err(|err| err.to_string())?;
-    let mut units = units(&node.fragment);
+/// Run `scan`'s task to its end: reads wait until the task can do nothing else, then finish
+/// newest first; frames go through the port's slot.
+fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
+    let mut task = ScanTask::open(&scan.program, host.slot).map_err(|err| err.to_string())?;
+    let mut units = units(scan);
     let mut reads: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut slot = vec![0; host.slot];
-    let mut sent = Vec::new();
-    let mut ingress = RowBatchWcsIngress::new();
+    let mut frames = Vec::new();
     let (mut bytes, mut run, mut longest_write) = (0, 0, 0);
     loop {
         let action = task.step().map_err(|err| err.to_string())?;
@@ -148,9 +158,7 @@ fn run_task(file: &[u8], node: &Node, mut host: Host) -> Result<Sent, String> {
                 bytes += n;
                 run += n;
                 longest_write = longest_write.max(run);
-                sent.extend_from_slice(&slot[..n]);
-                let used = ingress.feed(&sent).map_err(|err| err.to_string())?;
-                sent.drain(..used);
+                frames.extend_from_slice(&slot[..n]);
             }
             Action::Progress => {}
             Action::Wait => {
@@ -163,172 +171,68 @@ fn run_task(file: &[u8], node: &Node, mut host: Host) -> Result<Sent, String> {
             Action::Finished => break,
         }
     }
-    assert!(sent.is_empty() && reads.is_empty());
-    ingress.finish_feed().map_err(|err| err.to_string())?;
+    assert!(reads.is_empty());
     Ok(Sent {
-        rows: rows(&ingress.take_batches()),
+        frames,
         bytes,
         longest_write,
     })
 }
 
-/// The rows GraphHost's graph gives for `node` with the engine's scanner.
-fn old_host_rows(file: &[u8], node: &Node) -> Vec<String> {
-    let fragment = NodeFragment {
-        scan: Scan::Engine,
-        ..node.fragment.clone()
-    };
-    let mut graph = open_fragment_graph(
-        BATCH_ROWS as usize,
-        node.catalog.clone(),
-        &fragment,
-        Default::default(),
-    )
-    .unwrap();
-    let mut units = units(&fragment);
-    let mut batches = Vec::new();
-    loop {
-        match graph.pump().unwrap() {
-            GraphPump::ReadAt { ticket, source, .. } if source == CLAIM_SOURCE => {
-                let unit = units.pop_front().unwrap_or(NO_UNIT);
-                graph
-                    .complete_ingest_read(ticket, unit.to_le_bytes().to_vec())
-                    .unwrap();
-            }
-            GraphPump::ReadAt {
-                ticket,
-                offset,
-                length,
-                ..
-            } => {
-                let at = offset as usize;
-                graph
-                    .complete_ingest_read(ticket, file[at..at + length as usize].to_vec())
-                    .unwrap();
-            }
-            GraphPump::Progress | GraphPump::RowsReady => {}
-            GraphPump::AwaitHost => panic!("every read is answered at once"),
-            GraphPump::Done => break,
-        }
-        batches.extend(std::iter::from_fn(|| graph.pop_row_batch()));
-    }
-    graph.flush_row_ops().unwrap();
-    batches.extend(std::iter::from_fn(|| graph.pop_row_batch()));
-    rows(&batches)
-}
-
-/// Each selected row as text: every column's id and value.
-fn rows(batches: &[OwnedWcolBatch]) -> Vec<String> {
-    let mut out = Vec::new();
-    for batch in batches {
-        let mut columns = Vec::new();
-        let view = batch.view_with(&mut columns);
-        for row in 0..view.row_count {
-            if batch
-                .selection_mask()
-                .is_some_and(|mask| !mask.is_selected(row))
-            {
-                continue;
-            }
-            let values: Vec<String> = view.columns.iter().map(|c| value(c, row)).collect();
-            out.push(values.join(" "));
-        }
-    }
-    out
-}
-
-fn value(column: &WcolColumn<'_>, row: usize) -> String {
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    match *column {
-        WcolColumn::I64 {
-            column,
-            values,
-            nulls,
-        } => format!(
-            "{column}={}",
-            present(nulls, row, || values[row].to_string())
-        ),
-        WcolColumn::F64 {
-            column,
-            values,
-            nulls,
-        } => format!(
-            "{column}={}",
-            present(nulls, row, || values[row].to_string())
-        ),
-        WcolColumn::Utf8 {
-            column,
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-        } => format!(
-            "{column}={}",
-            present(nulls, row, || text(utf8_span(offsets, lengths, bytes, row)))
-        ),
-        WcolColumn::DictId {
-            column,
-            ids,
-            nulls,
-            dictionary,
-        } => format!(
-            "{column}={}",
-            present(nulls, row, || {
-                let id = ids[row] as usize;
-                match &dictionary.entries {
-                    DictEntries::Int(values) => values[id].to_string(),
-                    DictEntries::Float(values) => values[id].to_string(),
-                    DictEntries::Bytes { offsets, bytes } => {
-                        text(&bytes[offsets[id] as usize..offsets[id + 1] as usize])
-                    }
-                }
-            })
-        ),
-    }
-}
-
-fn present(nulls: &[u8], row: usize, value: impl FnOnce() -> String) -> String {
-    if nulls.get(row).is_some_and(|&present| present == 0) {
-        "NULL".into()
-    } else {
-        value()
-    }
-}
-
-const QUERIES: [(&str, &str); 6] = [
-    ("duckdb_nulls.parquet", "SELECT * FROM t"),
-    ("duckdb_nulls.parquet", "SELECT p, d FROM t WHERE d > 30"),
+/// Row queries with no top-k, each with its filter, by fixture: one scan or three that claim
+/// their units send DuckDB's rows between them.
+const QUERIES: [(&str, &[(&str, &str)]); 3] = [
     (
         "duckdb_nulls.parquet",
-        "SELECT * FROM t WHERE p > 1000000 ORDER BY p DESC LIMIT 7 OFFSET 2",
+        &[
+            ("SELECT * FROM t", ""),
+            ("SELECT p, d FROM t WHERE d > 30", "WHERE d > 30"),
+        ],
     ),
     (
         "duckdb_rle_padding.parquet",
-        "SELECT d FROM t WHERE p < 5000000",
+        &[("SELECT d FROM t WHERE p < 5000000", "WHERE p < 5000000")],
     ),
-    ("flat.parquet", "SELECT * FROM t ORDER BY a DESC LIMIT 3"),
     (
         "flat.parquet",
-        "SELECT b, big, c FROM t WHERE e > 0 ORDER BY e LIMIT 10",
+        &[
+            ("SELECT a, b, c, e, big FROM t", ""),
+            ("SELECT b, big, c FROM t WHERE e > 0", "WHERE e > 0"),
+        ],
     ),
 ];
 
-/// Through a filter, the engine's columns and a top-k, on one node and on three that claim
-/// their units.
 #[test]
-fn a_scan_task_sends_the_rows_the_old_host_gives() {
-    for (name, sql) in QUERIES {
-        let path = fixture(name);
+fn scan_tasks_send_duckdbs_rows() {
+    for (name, queries) in QUERIES {
+        let path = fixture_path(name);
         let file = std::fs::read(&path).unwrap();
-        for count in [1, 3] {
-            let mut sent = 0;
-            for node in nodes(&path, sql, count) {
-                let expected = old_host_rows(&file, &node);
-                sent += expected.len();
-                let rows = task_rows(&file, &node, PLAIN).unwrap();
-                assert_eq!(rows, expected, "{name}: {sql} on {count} nodes");
+        // DuckDB selects the columns a scan sends, in its order.
+        let oracle: Vec<String> = queries
+            .iter()
+            .map(|(sql, filter)| {
+                let names: Vec<String> = sent_columns(&scans(&path, sql, 1)[0].program)
+                    .into_iter()
+                    .map(|column| column.name)
+                    .collect();
+                format!("SELECT {} FROM t {filter}", names.join(", "))
+            })
+            .collect();
+        let oracle: Vec<&str> = oracle.iter().map(String::as_str).collect();
+        let stem = name.trim_end_matches(".parquet");
+        let answers = duckdb_answers(&path, &format!("scan_task_{stem}"), &oracle);
+        for ((sql, _), expected) in queries.iter().zip(&answers) {
+            for count in [1, 3] {
+                let rows: Vec<String> = scans(&path, sql, count)
+                    .iter()
+                    .flat_map(|scan| task_rows(&file, scan, PLAIN).unwrap())
+                    .collect();
+                let answer = format!("{{\"rows\":[{}]}}", rows.join(","));
+                assert!(
+                    same_answer(&answer, expected, false),
+                    "{name}: {sql} on {count} nodes"
+                );
             }
-            assert!(sent > 0, "{name}: {sql} on {count} nodes sends no rows");
         }
     }
 }
@@ -337,67 +241,104 @@ fn a_scan_task_sends_the_rows_the_old_host_gives() {
 /// host gives up on, which is asked again.
 #[test]
 fn however_the_host_answers_the_rows_are_the_same() {
-    let path = fixture("duckdb_nulls.parquet");
+    let path = fixture_path("duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
-    let nodes = nodes(&path, "SELECT p, d FROM t WHERE d > 30", 3);
-    assert!(nodes
+    let scans = scans(&path, "SELECT p, d FROM t WHERE d > 30", 3);
+    assert!(scans
         .iter()
-        .any(|node| !node.fragment.claim_units.is_empty()));
-    for node in nodes {
-        let expected = old_host_rows(&file, &node);
+        .any(|scan| !scan.program.source.claim_units.is_empty()));
+    for scan in scans {
+        let expected = task_rows(&file, &scan, PLAIN).unwrap();
         for (part, slot) in [(1000, 64 << 10), (7, 100)] {
             let host = Host {
-                cancel_a_claim: !node.fragment.claim_units.is_empty(),
+                cancel_a_claim: !scan.program.source.claim_units.is_empty(),
                 part,
                 slot,
                 ..PLAIN
             };
-            assert_eq!(task_rows(&file, &node, host).unwrap(), expected);
+            assert_eq!(task_rows(&file, &scan, host).unwrap(), expected);
         }
     }
 }
 
 #[test]
 fn a_read_the_host_gives_up_on_fails_the_task() {
-    let path = fixture("duckdb_nulls.parquet");
+    let path = fixture_path("duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
-    let node = nodes(&path, "SELECT * FROM t", 1).remove(0);
+    let scan = scans(&path, "SELECT * FROM t", 1).remove(0);
     let host = Host {
         cancel_a_read: true,
         ..PLAIN
     };
-    let err = task_rows(&file, &node, host).unwrap_err();
+    let err = task_rows(&file, &scan, host).unwrap_err();
     assert!(err.contains("scanner v2: Read("), "{err}");
 }
 
-/// Scanner v2 fills each row's id as the engine's scanner does: its source, its row group in
-/// the file, and its row in that group, through every batch of every row group.
+/// Scanner v2 fills each row's id with its source, its row group in the file, and its row in
+/// that group, through every batch of every row group: DuckDB's row numbers in the file.
 #[test]
-fn row_ids_are_the_engines() {
-    let path = fixture("duckdb_nulls.parquet");
+fn row_ids_are_positions_in_the_file() {
+    let path = fixture_path("duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
-    let mut node = nodes(&path, "SELECT d, p FROM t WHERE p > 1000", 1).remove(0);
-    let id = node.catalog.len() as u32;
-    node.fragment.row_id = Some(id);
-    node.fragment.source = 3;
-    let expected = old_host_rows(&file, &node);
-    assert!(expected.len() > 5000, "{} rows", expected.len());
-    assert!(expected[0].contains(&format!(" {id}=")), "{}", expected[0]);
-    assert_eq!(task_rows(&file, &node, PLAIN).unwrap(), expected);
+    let mut scan = scans(&path, "SELECT d, p FROM t WHERE p > 1000", 1).remove(0);
+    let id = scan.program.catalog.len() as u32;
+    scan.program.source.row_id = Some(id);
+    scan.program.source.source = 3;
+    let ScanOutput::Rows(rows) = &mut scan.program.output else {
+        panic!("a scan of rows");
+    };
+    rows.columns.push(id);
+    let got = task_rows(&file, &scan, PLAIN).unwrap();
+    assert!(got.len() > 5000, "{} rows", got.len());
+
+    // Each row group's first row in the file.
+    let (_, footer) = open_plan(&path).unwrap();
+    let mut starts: Vec<(u32, u64)> = Vec::new();
+    let mut next = 0;
+    for chunk in &footer.chunks {
+        if starts.last().map(|&(group, _)| group) != Some(chunk.row_group) {
+            starts.push((chunk.row_group, next));
+            next += chunk.rows as u64;
+        }
+    }
+    let numbered = "SELECT d, p, file_row_number FROM t_numbered WHERE p > 1000";
+    let answer = &duckdb_answers(&path, "scan_task_row_ids", &[numbered])[0];
+    let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+    let mut expected: Vec<String> = answer["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let number = row[2].as_u64().unwrap();
+            let &(row_group, start) = starts
+                .iter()
+                .rev()
+                .find(|&&(_, start)| start <= number)
+                .unwrap();
+            let position = RowPosition {
+                source: 3,
+                row_group,
+                row: number - start,
+            };
+            serde_json::json!([row[0], row[1], row_id(position).unwrap()]).to_string()
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(got, expected);
 }
 
 /// A batch's frames go out before the scan steps on, so the task holds one batch's frames,
 /// not the scan's: no run of writes carries most of the output.
 #[test]
 fn frames_go_out_as_the_scan_goes() {
-    let path = fixture("duckdb_nulls.parquet");
+    let path = fixture_path("duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
-    let node = nodes(&path, "SELECT * FROM t", 1).remove(0);
+    let scan = scans(&path, "SELECT * FROM t", 1).remove(0);
     let host = Host {
         part: 1000,
         ..PLAIN
     };
-    let sent = run_task(&file, &node, host).unwrap();
+    let sent = run_task(&file, &scan, host).unwrap();
     assert!(
         sent.longest_write * 2 < sent.bytes,
         "{} of {} bytes",

@@ -9,8 +9,7 @@
 //! it prints what it needs before its pages and dictionaries, and the page and dictionary
 //! budgets dispatch gave it ([`size_scan`]) against the footer's bounds. A query "fits" when
 //! every scan has both bounds, and is "limited" when one has less: a page or dictionary over
-//! its budget would fail it. Where scanner v2 refuses a plan, the engine's plan is sized to show by how
-//! much.
+//! its budget would fail it.
 
 use std::path::Path;
 
@@ -20,11 +19,10 @@ use wcol::plan::late_rows::{plan_late_pick, plan_late_read, LateRead};
 use wcol::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig};
 use wcol::plan::{NodeProgram, QueryDispatch};
 use wcol::program::row_id::{row_id, RowPosition};
-use wcol::program::{
-    decode_node_fragment_program, fragment_footer, scan_bytes, size_scan, ParquetScanner, Reads,
-    Scan, ScanV2, SCAN_BYTES_LIMIT,
-};
+use wcol::program::stream_program::OP_SCAN_V2;
+use wcol::program::{scan_bytes, size_scan, PlanCursor, Reads, ScanV2, SCAN_BYTES_LIMIT};
 use wcol::OwnedWcolBatch;
+use wcol_engine_v2::scan_task::program::decode_scan_program;
 
 /// The coordinator's batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -107,20 +105,27 @@ fn node_programs(
     Ok((scans, true))
 }
 
-/// A node's scan: its bounds, and its budgets where scanner v2 planned it.
+/// A node's scan: its bounds, and the budgets dispatch gave it.
 struct NodeScan {
     columns: Vec<String>,
     /// What it needs before its pages and dictionaries.
     fixed: usize,
     /// The footer's bounds on its pages and dictionaries.
     bounds: ScanV2,
-    sized: Option<ScanV2>,
+    sized: ScanV2,
 }
 
 fn node_scan(program: &[u8], reads: Reads) -> Result<NodeScan, String> {
-    let (batch_rows, catalog, fragment) = decode_node_fragment_program(program)?;
-    let footer = fragment_footer(&fragment, &catalog).map_err(|err| err.to_string())?;
-    let batch_rows = batch_rows as usize;
+    if program.get(5) != Some(&OP_SCAN_V2) {
+        return Err("not a scan task".into());
+    }
+    let scan =
+        decode_scan_program(&mut PlanCursor::new(&program[6..])).map_err(|e| e.to_string())?;
+    let footer = scan
+        .source
+        .footer(&scan.catalog)
+        .map_err(|err| err.to_string())?;
+    let batch_rows = scan.batch_rows as usize;
     let bounds = size_scan(&footer, reads, batch_rows, usize::MAX).map_err(|e| e.to_string())?;
     let nothing = ScanV2 {
         page_bytes: 0,
@@ -128,15 +133,12 @@ fn node_scan(program: &[u8], reads: Reads) -> Result<NodeScan, String> {
         ..bounds
     };
     let fixed = scan_bytes(&footer, &nothing, batch_rows).map_err(|err| err.to_string())?;
-    let name = |&id: &u32| catalog[id as usize].name.clone();
+    let name = |&id: &u32| scan.catalog[id as usize].name.clone();
     Ok(NodeScan {
         columns: footer.columns.iter().map(name).collect(),
         fixed,
         bounds,
-        sized: match fragment.scan {
-            Scan::V2(scan) => Some(scan),
-            Scan::Engine => None,
-        },
+        sized: scan.source.scan,
     })
 }
 
@@ -147,15 +149,11 @@ fn main() {
         .expect("usage: scan_v2_sizes <file.parquet | file.footer.bin> [nodes]");
     let nodes: u32 = args.next().map_or(32, |n| n.parse().expect("a node count"));
     let footer = footer(Path::new(&path));
-    let engine = PhysicalPlannerConfig::for_coordinator(nodes);
-    let v2 = PhysicalPlannerConfig {
-        parquet_scanner: ParquetScanner::V2,
-        ..engine.clone()
-    };
+    let config = PhysicalPlannerConfig::for_coordinator(nodes);
     let reads = Reads {
-        window: engine.fetch_depth as u32,
-        read_bytes: engine.max_request_bytes,
-        gap_bytes: engine.max_gap_bytes,
+        window: config.fetch_depth as u32,
+        read_bytes: config.max_request_bytes,
+        gap_bytes: config.max_gap_bytes,
     };
     let limit = SCAN_BYTES_LIMIT as f64 / MIB;
     println!(
@@ -165,12 +163,7 @@ fn main() {
     let mib = |bytes: u64| bytes as f64 / MIB;
     let queries = include_str!("../../../../scripts/clickbench-queries.tsv");
     for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
-        let plan = |config| node_programs(sql, &footer, nodes, config);
-        let (planned, refused) = match plan(&v2) {
-            Ok(planned) => (Ok(planned), None),
-            Err(refused) => (plan(&engine), Some(refused)),
-        };
-        let (programs, late) = match planned {
+        let (programs, late) = match node_programs(sql, &footer, nodes, &config) {
             Ok(planned) => planned,
             Err(err) => {
                 println!("{label}\t-\t-\t-\t-\t-\tdoes not plan: {err}\t-");
@@ -193,24 +186,17 @@ fn main() {
             println!("{label}\t0\t-\t-\t-\t-\tno scan\t-");
             continue;
         };
-        let budget = |sized: Option<u64>, bound: u64| match sized {
-            Some(sized) => format!("{:.1} / {:.1}", mib(sized), mib(bound)),
-            None => format!("- / {:.1}", mib(bound)),
-        };
+        let budget = |sized: u64, bound: u64| format!("{:.1} / {:.1}", mib(sized), mib(bound));
         let (sized, bounds) = (tightest.sized, tightest.bounds);
-        let whole = scans.iter().all(|scan| scan.sized == Some(scan.bounds));
-        let verdict = match refused {
-            Some(refused) => format!("over: {refused}"),
-            None if whole => "fits".to_string(),
-            None => "limited".to_string(),
-        };
+        let whole = scans.iter().all(|scan| scan.sized == scan.bounds);
+        let verdict = if whole { "fits" } else { "limited" };
         println!(
             "{label}\t{}\t{}\t{:.1}\t{}\t{}\t{verdict}\t{}",
             scans.len(),
             tightest.columns.len(),
             mib(tightest.fixed as u64),
-            budget(sized.map(|s| s.page_bytes), bounds.page_bytes),
-            budget(sized.map(|s| s.dictionary_bytes), bounds.dictionary_bytes),
+            budget(sized.page_bytes, bounds.page_bytes),
+            budget(sized.dictionary_bytes, bounds.dictionary_bytes),
             tightest.columns.join(","),
         );
     }

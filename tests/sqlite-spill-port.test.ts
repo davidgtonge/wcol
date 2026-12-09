@@ -16,7 +16,7 @@ import {
   type MemoryR2SpillBucket,
 } from "./helpers/memory-r2-spill-bucket.ts";
 
-const GROUPS = 800;
+const GROUPS = 100_000;
 
 describe("R2 spill byte port", () => {
   it("spills a grouped aggregate through sorted run put and merge read", async () => {
@@ -44,7 +44,7 @@ describe("R2 spill byte port", () => {
       body: JSON.stringify({
         sources: { t: { key: "http://example.invalid/t.parquet" } },
         sql,
-        output: { format: "json" },
+        output: { format: "json", rowCap: GROUPS },
         groupSpill: true,
         targetGroupBytes: 64 * 1024,
       }),
@@ -62,7 +62,7 @@ describe("R2 spill byte port", () => {
       const bytes = graph.edges.some((edge) => edge.partition !== undefined)
         ? (await runLocalHashGraph({ node, coordinator }, graph, readAt, hooks)).bytes
         : await runGatherGraph({ node, coordinator }, graph, readAt, bucket);
-      const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows: bytes }, 0)) as {
+      const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows: bytes }, planned.rowCap)) as {
         rows?: unknown[][];
       };
       const rows = parsed.rows ?? [];

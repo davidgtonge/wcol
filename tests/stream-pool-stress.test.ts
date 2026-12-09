@@ -13,7 +13,6 @@ import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
 import { streamFromBytes } from "../src/runtime/host/pool-streams.ts";
-import type { SpillBoundary } from "../src/runtime/host/host-types.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -66,7 +65,7 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
 
   it("hash group-by with R2 spill uses streaming upload without huge JS buffers", { timeout: 300_000 }, async () => {
     const parquet = path.join(os.tmpdir(), `wcol-stream-stress-spill-${process.pid}.parquet`);
-    const groups = 8_000;
+    const groups = 200_000;
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (
@@ -109,22 +108,21 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
     }
 
     const spillR2 = createMemoryR2SpillBucket();
-    let boundaries: SpillBoundary[] = [];
+    // The most runs any reducer committed.
+    let runs = 0;
     const heapBefore = heapMb();
     const { bytes: rows } = await runLocalHashGraph({ node, coordinator }, planned.graph, readAt, {
       spillR2Bucket: spillR2,
       reducerEgressPipeBytes: 1024 * 1024,
       onReducerProgress: (info) => {
-        if ((info.spillBoundaries?.length ?? 0) > boundaries.length) {
-          boundaries = info.spillBoundaries ?? boundaries;
-        }
+        runs = Math.max(runs, info.spillRuns ?? 0);
       },
     });
     const parsed = JSON.parse(resultJson(coordinator, planned.graph, { rows }, planned.rowCap)) as {
       rows?: unknown[];
     };
     assert.ok((parsed.rows?.length ?? 0) > 0, "spill stress returned no rows");
-    assert.ok(boundaries.length >= 4, `expected multiple spill runs, saw ${boundaries.length}`);
+    assert.ok(runs >= 4, `expected multiple spill runs, saw ${runs}`);
     assert.ok(spillR2.puts >= 1, "expected at least one R2 spill put");
     assert.ok(spillR2.bytesUploaded > 0, "expected spill bytes uploaded");
 

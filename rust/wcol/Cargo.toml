@@ -41,9 +41,6 @@ path = "tests/runtime/wcol_operator_chain.rs"
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
 [[test]]
-name = "colocated_ops"
-path = "tests/runtime/colocated_ops.rs"
-[[test]]
 name = "typed_colocated_graph"
 path = "tests/runtime/typed_colocated_graph.rs"
 [[test]]
@@ -92,12 +89,6 @@ path = "tests/runtime/i15_single_impl.rs"
 name = "dod_acceptance"
 path = "tests/runtime/dod_acceptance.rs"
 [[test]]
-name = "distributed_row_group_jobs"
-path = "tests/runtime/distributed_row_group_jobs.rs"
-[[test]]
-name = "distributed_string_group"
-path = "tests/runtime/distributed_string_group.rs"
-[[test]]
 name = "memory_plateau"
 path = "tests/runtime/memory_plateau.rs"
 required-features = ["memory-plateau"]
@@ -117,9 +108,6 @@ path = "tests/runtime/parquet_encode_sink.rs"
 [[test]]
 name = "parquet_typed_sink"
 path = "tests/runtime/parquet_typed_sink.rs"
-[[test]]
-name = "row_fragment"
-path = "tests/runtime/row_fragment.rs"
 [[test]]
 name = "row_export"
 path = "tests/runtime/row_export.rs"

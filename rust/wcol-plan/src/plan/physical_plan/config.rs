@@ -33,12 +33,6 @@ pub struct PhysicalPlannerConfig {
     pub hash_aggregate: HashAggregateConfig,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
-    /// The Parquet scanner the engine host's nodes scan with. `V2` sizes each node's scan at
-    /// dispatch and refuses the plan when one cannot run; it never falls back to the engine's
-    /// scanner. Read it through [`Self::scanner`], which knows the v2 host has no other.
-    pub parquet_scanner: crate::program::ParquetScanner,
-    /// The host that runs the job's tasks, from its `"host"` hint.
-    pub host: crate::plan::host::Host,
 }
 
 /// Memory budget for a hash-partitioned `GROUP BY`. The planner picks a power-of-two
@@ -84,8 +78,6 @@ impl Default for PhysicalPlannerConfig {
             max_nodes: wcol_engine_v2::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
             late_rows: crate::plan::late_rows::LateRowsConfig::default(),
-            parquet_scanner: crate::program::ParquetScanner::Engine,
-            host: crate::plan::host::Host::Engine,
         }
     }
 }
@@ -107,15 +99,6 @@ impl Default for HashAggregateConfig {
 }
 
 impl PhysicalPlannerConfig {
-    /// The scanner the nodes scan with: scanner v2 on the v2 host, whose scan task has no
-    /// other, so its scans are sized, and its rows read late, as scanner v2's.
-    pub fn scanner(&self) -> crate::program::ParquetScanner {
-        match self.host {
-            crate::plan::host::Host::V2 => crate::program::ParquetScanner::V2,
-            crate::plan::host::Host::Engine => self.parquet_scanner,
-        }
-    }
-
     /// Coordinator default: one node until the planned read exceeds 64 KB, then
     /// several, never more than `max_nodes`.
     pub fn for_coordinator(max_nodes: u32) -> Self {
@@ -270,43 +253,6 @@ pub fn estimated_distinct_groups(
         }
     }
     groups.min(source_rows)
-}
-
-/// Whether a hash scan combines. On the v2 host every scan combines, near-unique key or not:
-/// reducer v2 reads only partials. A combiner's table is bounded, so this costs scan CPU, not
-/// memory.
-pub(super) fn hash_scan_combines(
-    agg: &AggSpec,
-    metadata: &ParquetMetadataCatalog,
-    source_rows: u64,
-    host: crate::plan::host::Host,
-) -> bool {
-    host == crate::plan::host::Host::V2 || scan_combines(agg, metadata, source_rows)
-}
-
-/// A hash scan keeps its partial aggregate (a combiner) and sends partial states instead of
-/// raw rows, unless the footer proves its partial key near-unique. Edges between scans and
-/// reducers are the slow part: a combiner sends each repeated key once per flush, and its
-/// table is bounded, so it only loses when nearly every row is its own group. A key with no
-/// footer bound (most text) combines. The partial key is the GROUP BY columns plus any
-/// `COUNT(DISTINCT)` column.
-pub(super) fn scan_combines(
-    agg: &AggSpec,
-    metadata: &ParquetMetadataCatalog,
-    source_rows: u64,
-) -> bool {
-    let mut keys = agg.group_by.clone();
-    if let Ok(Some(column)) = single_distinct_column(&agg.aggregates) {
-        keys.push(column);
-    }
-    let mut groups = 1u64;
-    for key in &keys {
-        let Some(bound) = key_distinct_upper(*key, metadata) else {
-            return true;
-        };
-        groups = groups.saturating_mul(bound.max(1));
-    }
-    groups < source_rows / 2
 }
 
 pub(super) fn key_distinct_upper(column: u32, metadata: &ParquetMetadataCatalog) -> Option<u64> {

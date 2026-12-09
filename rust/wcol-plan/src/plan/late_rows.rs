@@ -24,7 +24,7 @@ use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
 use crate::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use crate::program::types::{Literal, Predicate, SortKey, SortTarget};
-use crate::program::{NodeId, ParquetScanner};
+use crate::program::NodeId;
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
@@ -34,14 +34,10 @@ pub const LATE_MAX_ROWS: u64 = 1024;
 /// of the rows it drops.
 pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
-/// Memory bounds that decide when and how a row top-k reads its printed columns late.
+/// Memory bounds that decide how a row top-k reads its printed columns late. It reads them
+/// late when one pass does not fit scanner v2 whole (`query_dispatch::scans_whole`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateRowsConfig {
-    /// Uncompressed bytes of the printed-only columns in one row group above which a query
-    /// reads them late with the engine's scanner. Below it, one pass decodes them alongside the
-    /// filter. Scanner v2 reads them late when one pass does not fit it whole
-    /// (`query_dispatch::scans_whole`).
-    pub wide_bytes: u64,
     /// Uncompressed bytes per row group that one second-graph scan decodes. A larger column
     /// gets a scan of its own.
     pub group_bytes: u64,
@@ -50,7 +46,6 @@ pub struct LateRowsConfig {
 impl Default for LateRowsConfig {
     fn default() -> Self {
         Self {
-            wide_bytes: 64 << 20,
             group_bytes: 32 << 20,
         }
     }
@@ -164,17 +159,7 @@ fn worth_reading_late(
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
-    match config.scanner() {
-        ParquetScanner::Engine => {
-            let widest = objects
-                .iter()
-                .flat_map(|(_, footer)| group_bytes(footer, &wide, |_| true))
-                .max()
-                .unwrap_or(0);
-            Ok(widest > config.late_rows.wide_bytes)
-        }
-        ParquetScanner::V2 => Ok(!scans_whole(logical, objects, batch_rows, config)?),
-    }
+    Ok(!scans_whole(logical, objects, batch_rows, config)?)
 }
 
 /// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
@@ -321,10 +306,7 @@ pub fn plan_late_read(
 ) -> Result<LateRead, String> {
     let (query, output) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
-    let read_back_rows = match config.scanner() {
-        ParquetScanner::Engine => batch_rows,
-        ParquetScanner::V2 => batch_rows.min(READ_BACK_BATCH_ROWS),
-    };
+    let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);
     let columns = row_result_columns(&output)?;
     let ids = i64_column_values(picked, query.row_id)?;
     if ids.is_empty() {
@@ -398,7 +380,7 @@ pub fn plan_late_read(
     }
     let plan = last_plan.ok_or("a late read-back has no columns")?;
     let coordinator =
-        crate::plan::execution_graph::row_root_program(config.host, nodes.len() as u32, Vec::new());
+        crate::plan::execution_graph::row_root_program(nodes.len() as u32, Vec::new());
     let exec = execution_plan_for(
         &QueryDispatch::Rows { nodes, coordinator },
         &plan,

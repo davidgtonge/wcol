@@ -9,7 +9,6 @@
  *
  *   npm run clickbench:local
  *   CLICKBENCH_ONLY=Q15 npm run clickbench:local
- *   CLICKBENCH_HOST=v2 npm run clickbench:local
  */
 
 import { createServer } from "node:http";
@@ -35,13 +34,6 @@ const QUERY_TIMEOUT_MS = Number(process.env.CLICKBENCH_TIMEOUT_MS ?? 180_000);
 const OUTPUT_PARQUET = process.env.CLICKBENCH_OUTPUT === "parquet";
 /** Rows a JSON answer may print, so a checked answer is never cut short. */
 const ROW_CAP = 100_000;
-/** Below the sample's widest row group, so a `SELECT *` top-k reads its rows late. */
-const LATE_WIDE_BYTES = process.env.CLICKBENCH_LATE_WIDE_BYTES
-  ? Number(process.env.CLICKBENCH_LATE_WIDE_BYTES)
-  : undefined;
-/** `v2`: run every job on the v2 host (the job's `host` hint); each query prints its reducer. A query the v2 host cannot run fails planning. */
-const HOST = process.env.CLICKBENCH_HOST;
-assert(HOST == null || HOST === "engine" || HOST === "v2", `CLICKBENCH_HOST must be engine or v2, not ${HOST}`);
 const TARGET_GROUP_BYTES = process.env.CLICKBENCH_TARGET_GROUP_BYTES
   ? Number(process.env.CLICKBENCH_TARGET_GROUP_BYTES)
   : undefined;
@@ -221,8 +213,6 @@ try {
       // A small budget forces reducers to spill runs to R2 (eg. 65536).
       // The hard ceiling stays the 32 MiB default; only the flush target shrinks.
       ...(TARGET_GROUP_BYTES ? { targetGroupBytes: TARGET_GROUP_BYTES, hardGroupBytes: 32 * 1024 * 1024 } : {}),
-      ...(LATE_WIDE_BYTES != null ? { lateWideBytes: LATE_WIDE_BYTES } : {}),
-      ...(HOST ? { host: HOST } : {}),
     });
     const message = posted.body.error ?? "";
     if (posted.status === 400 && /unsupported|unexpected token/i.test(message)) {
@@ -279,7 +269,6 @@ try {
         nodeCount,
         rows: ours.length,
         ...(openedEdges != null ? { openedEdges } : {}),
-        ...(HOST ? { reducer: (await getJob(posted.body.jobId ?? jobId)).hashReducer ?? "none" } : {}),
         wallMs: Date.now() - started,
         ...(TARGET_GROUP_BYTES ? await spillStatsOf(mf, posted.body.jobId ?? jobId) : {}),
       }),

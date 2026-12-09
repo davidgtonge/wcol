@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { planJob, planLateRead, readParquetFooter, resultJson, rowsByIdJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runGatherGraph } from "./helpers/run-local-graph.ts";
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
@@ -176,20 +176,21 @@ async function runSuite(options: {
   for (const { label, sql } of queries) {
     // Too many groups for a JSON answer once reducers send them: the ladder exports these.
     if (options.requireMultiplex && JSON_TOO_LARGE.has(label)) continue;
+    const request = {
+      body: JSON.stringify({
+        sources: { hits: { key: "http://example.invalid/hits.parquet" } },
+        sql,
+        output: { format: "json" },
+        ...(options.groupSpill ? { groupSpill: true } : {}),
+      }),
+      footers: [{ fileSize: size, footer }],
+      maxNodes: options.maxNodes,
+      minBytesPerNode: options.minBytesPerNode,
+      hashReducers: options.hashReducers,
+    };
     let planned: ReturnType<typeof planJob>;
     try {
-      planned = planJob(coordinator, {
-          body: JSON.stringify({
-            sources: { hits: { key: "http://example.invalid/hits.parquet" } },
-            sql,
-            output: { format: "json" },
-            ...(options.groupSpill ? { groupSpill: true } : {}),
-          }),
-        footers: [{ fileSize: size, footer }],
-        maxNodes: options.maxNodes,
-        minBytesPerNode: options.minBytesPerNode,
-        hashReducers: options.hashReducers,
-      });
+      planned = planJob(coordinator, request);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/unsupported|unexpected token/i.test(message)) {
@@ -221,7 +222,19 @@ async function runSuite(options: {
         graph.kind === "graph" && graph.rootOutput === "partial"
           ? { partial: bytes }
           : { rows: bytes };
-      const parsed = JSON.parse(resultJson(coordinator, graph, data, planned.rowCap)) as { rows?: unknown[] };
+      let json: string;
+      if (planned.late && graph.kind === "graph") {
+        // The graph picked the rows by id; a read-back graph reads them (as `gather.ts` does).
+        const read = planLateRead(coordinator, request, bytes);
+        const rows = read.graph?.kind === "graph" ? await runGatherGraph({ node, coordinator }, read.graph, readAt) : new Uint8Array();
+        json = rowsByIdJson(
+          coordinator,
+          { resultColumns: graph.resultColumns, rows: bytes },
+          { resultColumns: read.resultColumns, rows },
+          planned.rowCap,
+        );
+      } else json = resultJson(coordinator, graph, data, planned.rowCap);
+      const parsed = JSON.parse(json) as { rows?: unknown[] };
       const ours = rowsOf(parsed.rows);
       const duckRows = rowsOf((await duck.runAndReadAll(sql)).getRows());
       ran++;

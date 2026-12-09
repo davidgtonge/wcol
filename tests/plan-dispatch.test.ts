@@ -44,10 +44,10 @@ function fileReader(file: string) {
 }
 
 /**
- * Opcodes the stream pool runs (rust/wcol-engine/src/program/stream_program.rs). Opcode 10
- * (SQL body) is gone. 15 is the finalizer, 16 a hash reducer, 17 a shard export.
+ * Opcodes the stream pool runs for a query (rust/wcol-engine/src/program/stream_program.rs): 18
+ * is a hash reducer, 19 a scan, 20 a finaliser.
  */
-const NODE_OPCODES = new Set([11, 12, 13, 14, 15, 16, 17]);
+const NODE_OPCODES = new Set([18, 19, 20]);
 
 function assertNoSqlInProgram(program: Uint8Array): void {
   assert.equal(program[0], 0xff, "plan prefix");

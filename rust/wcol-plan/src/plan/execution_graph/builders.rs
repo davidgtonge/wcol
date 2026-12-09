@@ -1,7 +1,7 @@
 //! Execution graphs per plan shape: aggregate, hash, row, Parquet parts and range sort.
 
 use super::*;
-use crate::plan::host::{Host, V2Refusal};
+use crate::plan::host::V2Refusal;
 use crate::program::HashReducerProgram;
 use wcol_engine_v2::finalise::FinaliseInput;
 
@@ -61,22 +61,17 @@ pub(super) fn build_aggregate_graph(
     } else {
         RootOutputKind::Rows
     };
-    let program = match config.host {
-        Host::Engine => crate::program::encode_finalize_program(producer_count, &steps),
-        // A gather's scans send their partials straight to the finaliser.
-        Host::V2 => {
-            let (group_by, aggregates) = final_aggregate(plan)?;
-            let catalog = catalog_of(&programs[0].program)?;
-            // Scans flush when their tables fill, so even one scan can send a group twice. Its
-            // table is sized as a reducer's, spilling to the session a lone reducer's would use.
-            let input = FinaliseInput::Merge {
-                spill_target: config.hash_aggregate.target_group_bytes,
-                partition: 0,
-            };
-            v2_finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
-                .map_err(|refusal| refusal.to_string())?
-        }
+    // A gather's scans send their partials straight to the finaliser.
+    let (group_by, aggregates) = final_aggregate(plan)?;
+    let catalog = catalog_of(&programs[0].program)?;
+    // Scans flush when their tables fill, so even one scan can send a group twice. Its table is
+    // sized as a reducer's, spilling to the session a lone reducer's would use.
+    let input = FinaliseInput::Merge {
+        spill_target: config.hash_aggregate.target_group_bytes,
+        partition: 0,
     };
+    let program = v2_finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
+        .map_err(|refusal| refusal.to_string())?;
     let reduce_slot = root_slot(programs);
     tasks.push(ExecutionTask {
         id: reduce_id,
@@ -132,17 +127,13 @@ pub(super) fn catalog_of(program: &[u8]) -> Result<Vec<crate::ir::CatalogColumn>
         .map_err(|err| format!("scan program catalog: {err}"))
 }
 
-/// Computations the scans actually combine. The graph follows the scan program: one family
-/// when the scans are engine fragments, or each `Combine` of a v2 scan.
+/// Computations the scans actually combine. The graph follows the scan program: each
+/// `Combine` of its scans, or the aggregate's one.
 fn scan_families(
     programs: &[NodeProgram],
-    host: Host,
     aggregate: &(Vec<u32>, Vec<crate::program::types::AggExpr>),
 ) -> Vec<(Vec<u32>, Vec<crate::program::types::AggExpr>)> {
     let one = || vec![(aggregate.0.clone(), aggregate.1.clone())];
-    if host != Host::V2 {
-        return one();
-    }
     let Some(program) = programs.first() else {
         return one();
     };
@@ -183,26 +174,19 @@ fn final_aggregate(
 }
 
 /// The task at the root of `producer_count` streams of row frames, a row query's, a late
-/// read's or a range's, running `steps` over them: the engine's coordinator, or v2's row
-/// finaliser.
+/// read's or a range's, running `steps` over them: the row finaliser.
 pub(crate) fn row_root_program(
-    host: Host,
     producer_count: u32,
     steps: Vec<crate::program::CoordinatorStep>,
 ) -> Vec<u8> {
-    match host {
-        Host::Engine => crate::program::encode_coordinator_program(producer_count, &steps),
-        Host::V2 => wcol_engine_v2::finalise::encode_finalise_program(
-            &wcol_engine_v2::finalise::FinaliseProgram {
-                producer_count,
-                input: FinaliseInput::Rows,
-                catalog: Vec::new(),
-                group_by: Vec::new(),
-                aggregates: Vec::new(),
-                steps,
-            },
-        ),
-    }
+    wcol_engine_v2::finalise::encode_finalise_program(&wcol_engine_v2::finalise::FinaliseProgram {
+        producer_count,
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        steps,
+    })
 }
 
 /// The v2 finaliser reading `producer_count` streams of partials of `group_by` and
@@ -247,46 +231,31 @@ fn scans_send_partials(plan: &WcolPhysicalPlan, programs: &[NodeProgram]) -> boo
     })
 }
 
-/// A hash graph's reducer settings for its host: the engine's reducer on the engine's host,
-/// reducer v2 on the v2 host, which refuses what v2 cannot run rather than handing it to the
-/// engine's reducer. Decided once per plan, so every reducer of a job runs the same one.
+/// A hash graph's reducer settings: reducer v2's, refused where it cannot run them. Decided
+/// once per plan, so every reducer of a job runs the same.
 pub(super) fn hash_reducer(
-    host: Host,
     reducer: HashReducerProgram,
     scans_send_partials: bool,
 ) -> Result<HashReducerProgram, V2Refusal> {
-    match host {
-        Host::Engine => Ok(reducer),
-        Host::V2 => {
-            if !scans_send_partials {
-                return Err(V2Refusal::ScansSendRows);
-            }
-            let reducer = HashReducerProgram {
-                rank: reducer
-                    .rank
-                    .filter(|_| v2_rank_fits(reducer.skip, reducer.fetch)),
-                ..reducer
-            };
-            wcol_engine_v2::reducer_v2::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
-            Ok(reducer)
-        }
+    if !scans_send_partials {
+        return Err(V2Refusal::ScansSendRows);
     }
+    let reducer = HashReducerProgram {
+        rank: reducer
+            .rank
+            .filter(|_| v2_rank_fits(reducer.skip, reducer.fetch)),
+        ..reducer
+    };
+    wcol_engine_v2::reducer_v2::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
+    Ok(reducer)
 }
 
 /// The program of the reducer of `partition`.
-pub(super) fn hash_reducer_program(
-    host: Host,
-    reducer: &HashReducerProgram,
-    partition: u32,
-) -> Vec<u8> {
-    let reducer = HashReducerProgram {
+pub(super) fn hash_reducer_program(reducer: &HashReducerProgram, partition: u32) -> Vec<u8> {
+    wcol_engine_v2::reducer_v2::encode_program(&HashReducerProgram {
         spill: reducer.spill.map(|(target, _)| (target, partition)),
         ..reducer.clone()
-    };
-    match host {
-        Host::Engine => crate::program::encode_hash_reducer_program(&reducer),
-        Host::V2 => wcol_engine_v2::reducer_v2::encode_program(&reducer),
-    }
+    })
 }
 
 /// Scan tasks emit hash-partitioned rows. One reducer task owns each partition.
@@ -311,7 +280,7 @@ pub(super) fn build_hash_graph(
     {
         return Err("hash exchange keys are not the group by and distinct columns".into());
     }
-    let families = scan_families(programs, config.host, &aggregate);
+    let families = scan_families(programs, &aggregate);
     let family_count = families.len() as u32;
     let scan_ports = partitions.saturating_mul(family_count);
     check_stream_pool_layout(0, scan_ports, "hash scan")?;
@@ -353,7 +322,6 @@ pub(super) fn build_hash_graph(
     let mut reducer_group_by = aggregate.0.clone();
     for (family, (group_by, aggregates)) in families.iter().enumerate() {
         let reducer = hash_reducer(
-            config.host,
             HashReducerProgram {
                 producer_count: programs.len() as u32,
                 catalog: catalog.clone(),
@@ -376,7 +344,7 @@ pub(super) fn build_hash_graph(
             tasks.push(ExecutionTask {
                 id: reducer_base + global,
                 slot: SlotId(last_scan + 1 + global),
-                program: hash_reducer_program(config.host, &reducer, global),
+                program: hash_reducer_program(&reducer, global),
                 request_count: 0,
                 fetched_bytes: 0,
                 work: None,
@@ -428,10 +396,7 @@ pub(super) fn build_hash_graph(
     if hash_parquet_shard_export(&steps, root_output) {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
-            let program = match config.host {
-                Host::Engine => crate::program::coordinator::encode_shard_export_program(&steps),
-                Host::V2 => v2_finaliser(family_count, FinaliseInput::Stream)?,
-            };
+            let program = v2_finaliser(family_count, FinaliseInput::Stream)?;
             let export_slot = if family_count == 1 {
                 SlotId(last_scan + 1 + partition)
             } else {
@@ -467,18 +432,15 @@ pub(super) fn build_hash_graph(
     tasks.push(ExecutionTask {
         id: reduce_id,
         slot: reduce_slot,
-        program: match config.host {
-            Host::Engine => crate::program::encode_finalize_program(partitions, &steps),
-            // Its table is sized as a reducer's, and its spill runs follow the reducers'
-            // sessions, `0..scan_ports`.
-            Host::V2 => v2_finaliser(
-                scan_ports,
-                FinaliseInput::Merge {
-                    spill_target: target,
-                    partition: scan_ports,
-                },
-            )?,
-        },
+        // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions,
+        // `0..scan_ports`.
+        program: v2_finaliser(
+            scan_ports,
+            FinaliseInput::Merge {
+                spill_target: target,
+                partition: scan_ports,
+            },
+        )?,
         request_count: 0,
         fetched_bytes: 0,
         work: None,
@@ -627,7 +589,7 @@ pub fn build_range_sort_graph(
             id: worker_base + partition,
             slot: SlotId(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            program: row_root_program(config.host, scan_count, steps.clone()),
+            program: row_root_program(scan_count, steps.clone()),
             request_count: 0,
             fetched_bytes: 0,
             work: None,

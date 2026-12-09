@@ -4,7 +4,6 @@ pub mod bind;
 pub mod coordinator_fragment;
 pub mod distributed;
 pub mod execution_graph;
-pub mod hash_group;
 pub mod host;
 pub mod host_ffi;
 pub mod job;
@@ -42,7 +41,6 @@ pub use execution_graph::{
     SlotId, COORDINATOR_SLOT, WIRE_TAG_EXECUTION_GRAPH_V1, WIRE_TAG_EXECUTION_GRAPH_V3,
     WIRE_TAG_FOOTER_ROWS,
 };
-pub use hash_group::{run_hash_aggregate, HashAggregateStats};
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 pub use logical_from_parser::{lower_query_plan, lower_sql_v0_to_logical};
 pub use node_fragment::{

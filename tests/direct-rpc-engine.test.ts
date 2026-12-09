@@ -1,8 +1,8 @@
 /**
- * Real node Wasm, 2 scans × 2 hash reducers. Rust Open creates a stream only
- * for a partition that receives rows. A scanner that sends nothing is reported
- * with completeScan, which the reducer sees as an absent producer, not as
- * transport EOF.
+ * Real node Wasm, 2 scans × 2 hash reducers, every row in one partition. A scan ends every
+ * port's stream with an End frame (`docs/scan-task.md`), so the partition with no rows still
+ * opens its edges, and its reducer finishes with no groups. A scan that never opens an edge
+ * is reported with completeScan, which the reducer sees as an absent producer.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -29,7 +29,7 @@ const parquet = path.join(os.tmpdir(), `wcol-direct-rpc-${process.pid}.parquet`)
 const readFileAt = fileRangeReader(parquet);
 
 describe("real wasm direct RPC hash exchange", () => {
-  it("runs 2×2 with an empty partition and rejects a late edge", async () => {
+  it("runs 2×2 with a partition that gets no rows and rejects a late edge", async () => {
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT 7 AS k FROM range(4096)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`,
@@ -168,10 +168,6 @@ describe("real wasm direct RPC hash exchange", () => {
 
     assert.ok(result.rows && result.rows.byteLength > 0, "finalizer produced no rows");
     assert.ok(opened.length > 0, "no partition was opened");
-    assert.ok(
-      opened.length < scanIds.length * 2,
-      `every edge opened (${opened.join(",")}); expected an empty partition`,
-    );
     const json = JSON.parse(resultJson(coordinator, plan, { rows: result.rows }, planned.rowCap)) as {
       rows?: unknown[][];
     };

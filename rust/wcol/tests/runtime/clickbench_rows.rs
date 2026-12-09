@@ -1,28 +1,27 @@
-//! ClickBench row queries on the physical graph: Q19 and Q23–Q26 against the hits subset,
-//! plus the row-graph regressions those queries are meant to catch.
+//! ClickBench row queries on the physical graph: Q19 and Q24–Q26 against the hits subset,
+//! plus the row-graph regressions those queries are meant to catch. Q23 reads its rows late
+//! (`job_plan.rs`).
 
-#[path = "../common/claims.rs"]
-mod claims;
+#[path = "../common/jobs.rs"]
+mod jobs;
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use jobs::{native, run_finaliser};
 use wcol::exec::operators::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol::formats::parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
-use wcol::open_wcol_plan;
 use wcol::plan::{
-    encode_coordinator_program, plan_query_dispatch, OpKind, PhysicalPlannerConfig, QueryDispatch,
-    SortTarget, WcolPhysicalPlan,
+    execution_plan_from_dispatch, plan_query_dispatch, ExecutionPlan, OpKind, Order,
+    PhysicalPlannerConfig, QueryDispatch, SortTarget, WcolPhysicalPlan,
 };
-use wcol::stream::core::{Action, WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
+use wcol::stream::core::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol::stream::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol::Operator;
+use wcol_engine_v2::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 const BATCH_ROWS: u32 = 8_192;
-const RING: usize = 256 * 1024;
 
 fn hits_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet")
@@ -143,100 +142,6 @@ fn assert_frames_fit(wire: &[u8]) {
     assert_eq!(at, wire.len(), "trailing bytes after WCS frames");
 }
 
-fn run_node(path: &Path, program: &[u8], own_units: &[u32]) -> (Vec<u8>, u32, u64) {
-    let mut claims = claims::Claims::new(own_units);
-    let mut file = File::open(path).unwrap();
-    let mut host = open_wcol_plan(program, RING).unwrap();
-    let mut wire = Vec::new();
-    let (mut reads, mut bytes) = (0u32, 0u64);
-    for _ in 0..5_000_000 {
-        match host.poll() {
-            Action::ReadAt => {
-                let (ticket, source, offset, len) = host.read_at();
-                if let Some(unit) = claims.answer(source) {
-                    host.input()[..4].copy_from_slice(&unit);
-                    host.commit_input(4).unwrap();
-                    host.complete_read(ticket).unwrap();
-                    continue;
-                }
-                reads += 1;
-                bytes += u64::from(len);
-                let mut buf = vec![0u8; len as usize];
-                file.seek(SeekFrom::Start(offset)).unwrap();
-                file.read_exact(&mut buf).unwrap();
-                for part in buf.chunks(RING) {
-                    let dst = host.input();
-                    dst[..part.len()].copy_from_slice(part);
-                    host.commit_input(part.len()).unwrap();
-                    host.complete_read(ticket).unwrap();
-                }
-            }
-            Action::HaveOutput => {
-                wire.extend_from_slice(host.output());
-                let n = host.output().len();
-                host.consume_output(n).unwrap();
-            }
-            Action::NeedInput | Action::Yield => {}
-            Action::Finished => return (wire, reads, bytes),
-            Action::SpillExec => panic!("{}", wcol::stream::native_poll::SPILL_EXEC_NATIVE),
-            Action::Failed => panic!("{}", host.error().unwrap()),
-        }
-    }
-    panic!("node did not finish");
-}
-
-fn run_coordinator(program: &[u8], wires: &[Vec<u8>]) -> Vec<u8> {
-    let mut host = open_wcol_plan(program, RING).unwrap();
-    let mut at = vec![0usize; wires.len()];
-    let mut eof = vec![false; wires.len()];
-    let mut rr = 0usize;
-    let mut out = Vec::new();
-    for _ in 0..5_000_000 {
-        match host.poll() {
-            Action::NeedInput => {
-                let nports = wires.len();
-                let mut fed = false;
-                for step in 0..nports {
-                    let port = (rr + step) % nports;
-                    if at[port] < wires[port].len() {
-                        let dst = host.input();
-                        if dst.is_empty() {
-                            break;
-                        }
-                        let n = dst.len().min(wires[port].len() - at[port]).min(1);
-                        dst[..n].copy_from_slice(&wires[port][at[port]..at[port] + n]);
-                        host.commit_input_port(port as u32, n).unwrap();
-                        at[port] += n;
-                        rr = port + 1;
-                        fed = true;
-                        break;
-                    }
-                }
-                if !fed {
-                    if let Some(port) = eof.iter().position(|done| !done) {
-                        host.end_input_port(port as u32).unwrap();
-                        eof[port] = true;
-                    }
-                }
-            }
-            Action::Yield => {}
-            Action::HaveOutput => {
-                out.extend_from_slice(host.output());
-                let n = host.output().len();
-                host.consume_output(n).unwrap();
-            }
-            Action::Finished => {
-                assert_frames_fit(&out);
-                return out;
-            }
-            Action::ReadAt => panic!("coordinator requested a host read"),
-            Action::SpillExec => panic!("{}", wcol::stream::native_poll::SPILL_EXEC_NATIVE),
-            Action::Failed => panic!("{}", host.error().unwrap()),
-        }
-    }
-    panic!("coordinator did not finish");
-}
-
 fn no_sql(program: &[u8]) {
     assert!(
         !program
@@ -250,55 +155,36 @@ struct Ran {
     rows: Vec<Vec<Cell>>,
 }
 
-fn execute(path: &Path, sql: &str, nodes: u32, reverse_nodes: bool) -> Ran {
+/// `sql`'s rows over the file at `path` from at most `nodes` scans, run natively in `order`.
+fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
+    let file = std::fs::read(path).unwrap();
     let (_file, footer) = open_plan(path).unwrap();
+    let config = PhysicalPlannerConfig::default();
     let (dispatch, plan) = plan_query_dispatch(
         sql,
         "hits_subset_500k.parquet",
         &footer,
         nodes,
         BATCH_ROWS,
-        &PhysicalPlannerConfig::default(),
+        &config,
     )
     .unwrap();
-    let QueryDispatch::Rows {
-        nodes: programs,
-        coordinator,
-    } = dispatch
-    else {
-        panic!("{sql} did not plan as a row query");
-    };
+    assert!(
+        matches!(dispatch, QueryDispatch::Rows { .. }),
+        "{sql} did not plan as a row query"
+    );
     if sql.contains("ORDER BY EventTime LIMIT 10") && sql.contains("SearchPhrase FROM") {
         assert_sort_key_survives_until_project(&plan, "EventTime");
     }
-    no_sql(&coordinator);
-    let mut wires = Vec::new();
-    // Scans deal their units by cost at plan time, so one node's reads need not match the
-    // figures planned for it; all of them together read every planned byte once.
-    let (mut reads, mut bytes) = (0u32, 0u64);
-    for node in &programs {
-        no_sql(&node.program);
-        let (wire, node_reads, node_bytes) = run_node(
-            path,
-            &node.program,
-            node.work.as_ref().map_or(&[][..], |work| &work.own_units),
-        );
-        reads += node_reads;
-        bytes += node_bytes;
-        wires.push(wire);
-    }
-    let planned_reads: u32 = programs.iter().map(|node| node.request_count).sum();
-    let planned_bytes: u64 = programs.iter().map(|node| node.fetched_bytes).sum();
-    assert_eq!(
-        (reads, bytes),
-        (planned_reads, planned_bytes),
-        "{sql}: reads and bytes"
-    );
-    if reverse_nodes {
-        wires.reverse();
-    }
+    let exec = execution_plan_from_dispatch(&dispatch, &plan, &config).unwrap();
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("{sql}: a graph");
+    };
+    tasks.iter().for_each(|task| no_sql(&task.program));
+    let root = native(&file, &exec, order).remove(0);
+    assert_frames_fit(&root);
     Ran {
-        rows: rows_of(&run_coordinator(&coordinator, &wires)),
+        rows: rows_of(&root),
     }
 }
 
@@ -542,10 +428,17 @@ fn dict_stream(text: &[u8]) -> Vec<u8> {
 
 #[test]
 fn conflicting_dictionary_scopes_stay_with_their_producer() {
-    let program = encode_coordinator_program(2, &[]);
+    let program = encode_finalise_program(&FinaliseProgram {
+        producer_count: 2,
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        steps: Vec::new(),
+    });
     let left = dict_stream(b"left");
     let right = dict_stream(b"right");
-    let rows = rows_of(&run_coordinator(&program, &[left, right]));
+    let rows = rows_of(&run_finaliser(&program, &[left, right]).unwrap());
     let mut texts: Vec<String> = rows
         .into_iter()
         .map(|row| match &row[0] {
@@ -562,7 +455,7 @@ fn order_by_a_non_output_column_keeps_the_key_through_topk() {
     let bytes = sample_two_column_file();
     let path = std::env::temp_dir().join(format!("wcol-row-order-{}.parquet", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
-    let got = execute(&path, "SELECT a FROM t ORDER BY b LIMIT 3", 2, false);
+    let got = execute(&path, "SELECT a FROM t ORDER BY b LIMIT 3", 2, Order::Tiers);
     let _ = std::fs::remove_file(&path);
     assert_eq!(got.rows.len(), 3);
     let mut values: Vec<i64> = got
@@ -594,20 +487,12 @@ fn clickbench_row_queries_match_duckdb_on_one_two_and_four_nodes() {
         "SELECT CAST(UserID AS VARCHAR) FROM hits WHERE UserID = 435090932899640449",
     );
     for nodes in [1u32, 2, 4] {
-        for reverse in [false, true] {
-            let got = execute(&path, q19, nodes, reverse);
+        for order in [Order::Tiers, Order::Seeded(1)] {
+            let got = execute(&path, q19, nodes, order);
             multiset_eq(got.rows, expected_q19.clone());
         }
     }
 
-    check_ordered(
-        &path,
-        "q23_google_by_time",
-        "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
-        "SELECT *, CAST(EventTime AS VARCHAR) FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
-        1,
-        "SELECT * FROM hits WHERE URL LIKE '%google%' AND EventTime = (SELECT EventTime FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 1 OFFSET 9)",
-    );
     check_ordered(
         &path,
         "q24_phrase_by_time",
@@ -684,8 +569,8 @@ fn check_ordered(
     let ranked = golden_cells(path, name, ranked_sql);
     let ties = golden_cells(path, &format!("{name}_ties"), tie_sql);
     for nodes in [1u32, 2, 4] {
-        for reverse in [false, true] {
-            let got = execute(path, wcol_sql, nodes, reverse);
+        for order in [Order::Tiers, Order::Seeded(1)] {
+            let got = execute(path, wcol_sql, nodes, order);
             assert_topk(&got.rows, &ranked, key_width, &ties);
         }
     }

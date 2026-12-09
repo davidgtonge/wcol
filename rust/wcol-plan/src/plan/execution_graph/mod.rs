@@ -5,9 +5,7 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{NodeProgram, QueryDispatch};
-use crate::program::stream_program::{
-    OP_COORDINATOR_FRAGMENT, OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, PLAN_V2,
-};
+use crate::program::stream_program::OP_FINALISE_V2;
 use wcol_engine_v2::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
@@ -239,67 +237,29 @@ pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32
     })
 }
 
-/// The producer count a coordinator or finaliser program declares: each puts it first.
-#[cfg(test)]
-fn program_producer_count(program: &[u8]) -> Option<u32> {
-    if program.first().copied()? != PLAN_V2 {
-        return None;
+/// Whether `program` is a finaliser that writes Parquet from merged groups or rows: not a hash
+/// shard export, which streams one reducer's groups (`FinaliseInput::Stream`).
+fn writes_parquet_file(program: &[u8]) -> bool {
+    if program.get(5) != Some(&OP_FINALISE_V2) {
+        return false;
     }
-    let mut at = 5usize;
-    let opcode = *program.get(at)?;
-    at += 1;
-    match opcode {
-        OP_FINALIZE_FRAGMENT | OP_COORDINATOR_FRAGMENT | OP_FINALISE_V2 => {
-            let bytes = program.get(at..at + 4)?;
-            Some(u32::from_le_bytes(bytes.try_into().ok()?))
-        }
-        _ => None,
-    }
+    wcol_engine_v2::finalise::decode_finalise_program(program).is_ok_and(|finaliser| {
+        finaliser.input != wcol_engine_v2::finalise::FinaliseInput::Stream
+            && finaliser
+                .steps
+                .iter()
+                .any(|step| matches!(step, crate::program::CoordinatorStep::Parquet { .. }))
+    })
 }
 
-fn program_has_parquet_step(program: &[u8]) -> bool {
-    let steps = match decode_finalize_steps(program) {
-        Ok(steps) => steps,
-        Err(_) => return false,
-    };
-    steps
-        .iter()
-        .any(|step| matches!(step, crate::program::CoordinatorStep::Parquet { .. }))
-}
-
-fn decode_finalize_steps(program: &[u8]) -> Result<Vec<crate::program::CoordinatorStep>, String> {
-    if program.first().copied() != Some(PLAN_V2) {
-        return Err("not plan v2".into());
-    }
-    let opcode = program.get(5).copied().ok_or("missing opcode")?;
-    if opcode == OP_FINALISE_V2 {
-        return wcol_engine_v2::finalise::decode_finalise_program(program)
-            .map(|finaliser| finaliser.steps)
-            .map_err(|err| err.to_string());
-    }
-    if opcode != OP_FINALIZE_FRAGMENT && opcode != OP_COORDINATOR_FRAGMENT {
-        return Err("not coordinator/finalize fragment".into());
-    }
-    let at = 14usize;
-    let body_len = u32::from_le_bytes(
-        program
-            .get(10..14)
-            .ok_or("missing body len")?
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    let body = program.get(at..at + body_len).ok_or("truncated body")?;
-    crate::program::decode_coordinator_steps(body).map_err(|e| format!("{e:?}"))
-}
-
-/// Tasks that each write one Parquet attempt object: every coordinator or finaliser task that
-/// writes Parquet and sends nothing on, as `run_native` finds its sinks. A gather's root is
-/// one; a range sort has one per range. A hash export's shard export tasks are not counted:
-/// the engine host uploads their parts tagged with the reducer's task id.
+/// Tasks that each write one Parquet attempt object: every finaliser that writes Parquet and
+/// sends nothing on, as `run_native` finds its sinks. A gather's root is one; a range sort has
+/// one per range. A hash export's shard exports are not counted: the node uploads their parts
+/// tagged with their reducer's task id (`node/reducer.ts`).
 pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Vec<u32> {
     let mut ids: Vec<u32> = tasks
         .iter()
-        .filter(|task| program_has_parquet_step(&task.program))
+        .filter(|task| writes_parquet_file(&task.program))
         .filter(|task| !edges.iter().any(|edge| edge.from == task.id))
         .map(|task| task.id)
         .collect();

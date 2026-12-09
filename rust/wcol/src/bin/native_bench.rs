@@ -1,5 +1,5 @@
 //! ClickBench on the v2 host, natively (`docs/native-host.md` stage 0): each query planned
-//! with `"host":"v2"` and run through `run_native` in tier order, with the file in memory.
+//! and run through `run_native` in tier order, with the file in memory.
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
@@ -154,7 +154,6 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
             "output".into(),
             json!({"format": "json", "rowCap": ROW_CAP}),
         ),
-        ("host".into(), json!("v2")),
     ]);
     let body = Value::Object(body).to_string();
     let request = PlanRequest {

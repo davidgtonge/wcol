@@ -174,6 +174,7 @@ export async function runLocalHashGraph(
     openingConcurrency: scheduling?.openingConcurrency,
     maxActiveScans: scheduling?.maxActiveScans,
     maxActiveIngress: scheduling?.maxActiveIngress,
+    finalizerSpill: { bucket: spillR2Bucket, keyPrefix: "_spill/local/finalizer/" },
     hashRemote: {
       prepareReducer: async (
         task: RunnableTask,

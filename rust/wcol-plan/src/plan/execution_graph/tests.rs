@@ -1,6 +1,6 @@
 use super::*;
 use crate::formats::parquet::{open_plan, Plan};
-use crate::plan::host::{Host, V2Refusal};
+use crate::plan::host::V2Refusal;
 use crate::plan::stream_program::PLAN_V2;
 use crate::plan::{plan_query_dispatch, PhysicalPlannerConfig, QueryDispatch};
 use crate::program::HashReducerProgram;
@@ -51,7 +51,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert_eq!(root.first(), Some(&PLAN_V2));
     assert_eq!(
         root.get(5),
-        Some(&crate::program::stream_program::OP_FINALIZE_FRAGMENT)
+        Some(&crate::program::stream_program::OP_FINALISE_V2)
     );
     for edge in &edges {
         assert_eq!(edge.to, root_task_id);
@@ -66,7 +66,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
 #[test]
 fn several_nodes_use_do_rpc() {
     let footer = flat_footer();
-    let (_, plan) = plan_query_dispatch(
+    let (dispatch, plan) = plan_query_dispatch(
         "SELECT SUM(a) FROM flat",
         "flat",
         &footer,
@@ -75,22 +75,19 @@ fn several_nodes_use_do_rpc() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    let programs = vec![
-        crate::plan::query_dispatch::NodeProgram {
-            node: crate::plan::physical_plan::NodeId(0),
-            program: vec![PLAN_V2],
+    let QueryDispatch::Nodes(scans) = dispatch else {
+        panic!("expected node programs");
+    };
+    // The same scan on two nodes.
+    let programs = (0..2)
+        .map(|node| crate::plan::query_dispatch::NodeProgram {
+            node: crate::plan::physical_plan::NodeId(node),
+            program: scans[0].program.clone(),
             request_count: 1,
             fetched_bytes: 80_000,
             work: None,
-        },
-        crate::plan::query_dispatch::NodeProgram {
-            node: crate::plan::physical_plan::NodeId(1),
-            program: vec![PLAN_V2],
-            request_count: 1,
-            fetched_bytes: 80_000,
-            work: None,
-        },
-    ];
+        })
+        .collect();
     let exec = execution_plan_from_dispatch(
         &QueryDispatch::Nodes(programs),
         &plan,
@@ -200,9 +197,9 @@ fn same_slot_uses_in_process_transport() {
 }
 
 /// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes
-/// and four reducers, on the engine's host; `None` when the sample is missing.
+/// and four reducers; `None` when the sample is missing.
 fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
-    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER};
+    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER_V2};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     if !path.exists() {
@@ -224,7 +221,9 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
         else {
             continue;
         };
-        let reducer = tasks.iter().find(|task| task.program[5] == OP_HASH_REDUCER);
+        let reducer = tasks
+            .iter()
+            .find(|task| task.program[5] == OP_HASH_REDUCER_V2);
         reducers.extend(reducer.map(|task| {
             let program = crate::program::decode_hash_reducer_program(&mut PlanCursor::new(
                 &task.program[6..],
@@ -237,19 +236,19 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
 }
 
 #[test]
-fn the_v2_host_accepts_every_clickbench_reducer() {
+fn reducer_v2_accepts_every_clickbench_reducer() {
     let Some(reducers) = clickbench_reducers() else {
         return;
     };
     let mut accepted: Vec<&str> = reducers
         .iter()
-        .filter(|(_, reducer)| hash_reducer(Host::V2, reducer.clone(), true).is_ok())
+        .filter(|(_, reducer)| hash_reducer(reducer.clone(), true).is_ok())
         .map(|(label, _)| label.as_str())
         .collect();
     accepted.sort_unstable();
     // Every aggregate with reducers: COUNT(DISTINCT)'s (group, value) pairs (Q4, Q8 to Q11, Q13)
     // and approx distinct's sketches (A2 to A4) included. A v2 job's scans all combine
-    // (`hash_scan_combines`), so their reducers read partials.
+    // (`build_ops`), so their reducers read partials.
     let mut v2 = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
         "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
@@ -281,65 +280,48 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
 }
 
 #[test]
-fn the_v2_host_refuses_a_reducer_v2_cannot_run_and_never_falls_back() {
+fn a_reducer_v2_cannot_run_is_refused() {
     let spill_on = count_by_a(Some((1 << 20, 0)));
-    assert!(hash_reducer(Host::V2, spill_on.clone(), true).is_ok());
+    assert!(hash_reducer(spill_on.clone(), true).is_ok());
     assert_eq!(
-        hash_reducer(Host::V2, spill_on.clone(), false).unwrap_err(),
+        hash_reducer(spill_on.clone(), false).unwrap_err(),
         V2Refusal::ScansSendRows
     );
     assert_eq!(
-        hash_reducer(Host::V2, count_by_a(None), true).unwrap_err(),
+        hash_reducer(count_by_a(None), true).unwrap_err(),
         V2Refusal::Reducer(wcol_engine_v2::reducer_v2::Unsupported::SpillOff)
     );
-    // The engine's host takes the settings as they are.
-    let engine = hash_reducer(Host::Engine, count_by_a(None), false).unwrap();
-    assert_eq!(engine.spill, None);
-    assert_eq!(engine.rank, Some(0));
 }
 
 #[test]
-fn a_v2_reducer_ranks_only_what_fits_and_the_engines_always_ranks() {
+fn a_v2_reducer_ranks_only_what_fits() {
     let big = HashReducerProgram {
         fetch: Some(1 << 20),
         ..count_by_a(Some((1 << 20, 0)))
     };
-    assert_eq!(
-        hash_reducer(Host::V2, big.clone(), true).unwrap().rank,
-        None
-    );
-    assert_eq!(hash_reducer(Host::Engine, big, true).unwrap().rank, Some(0));
+    assert_eq!(hash_reducer(big, true).unwrap().rank, None);
     let small = count_by_a(Some((1 << 20, 0)));
-    assert_eq!(hash_reducer(Host::V2, small, true).unwrap().rank, Some(0));
+    assert_eq!(hash_reducer(small, true).unwrap().rank, Some(0));
 }
 
 #[test]
-fn each_host_encodes_its_reducer_for_each_partition() {
-    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER, OP_HASH_REDUCER_V2};
+fn each_partitions_reducer_spills_to_its_own_session() {
+    use crate::program::stream_program::{PlanCursor, OP_HASH_REDUCER_V2};
     let reducer = count_by_a(Some((1 << 20, 0)));
-    for (host, op) in [
-        (Host::Engine, OP_HASH_REDUCER),
-        (Host::V2, OP_HASH_REDUCER_V2),
-    ] {
-        let program = hash_reducer_program(host, &reducer, 3);
-        assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, op]);
-        let decoded =
-            crate::program::decode_hash_reducer_program(&mut PlanCursor::new(&program[6..]))
-                .unwrap();
-        assert_eq!(decoded.spill, Some((1 << 20, 3)));
-        assert_eq!(decoded.group_by, reducer.group_by);
-        assert_eq!(decoded.rank, reducer.rank);
-    }
+    let program = hash_reducer_program(&reducer, 3);
+    assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, OP_HASH_REDUCER_V2]);
+    let decoded =
+        crate::program::decode_hash_reducer_program(&mut PlanCursor::new(&program[6..])).unwrap();
+    assert_eq!(decoded.spill, Some((1 << 20, 3)));
+    assert_eq!(decoded.group_by, reducer.group_by);
+    assert_eq!(decoded.rank, reducer.rank);
 }
 
 #[test]
 fn a_v2_aggregate_jobs_scans_combine_in_the_engine_combiners_budget() {
     use wcol_engine::ops::aggregate::COMBINER_FLUSH_BYTES;
     use wcol_engine_v2::scan_task::program::{decode_scan_program, ScanOutput};
-    let config = PhysicalPlannerConfig {
-        host: Host::V2,
-        ..PhysicalPlannerConfig::default()
-    };
+    let config = PhysicalPlannerConfig::default();
     let (dispatch, _) = plan_query_dispatch(
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
         "flat",
@@ -368,11 +350,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use crate::program::stream_program::{OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
     use wcol_engine_v2::scan_task::program::ScanOutput;
-    let config = PhysicalPlannerConfig {
-        host: Host::V2,
-        ..PhysicalPlannerConfig::default()
-    };
-    let mut config = config;
+    let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
     let (dispatch, plan) = plan_query_dispatch(
         "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
@@ -469,38 +447,27 @@ fn the_graph_reads_a_scan_programs_catalog() {
     assert_eq!(catalog_of(&encode_scan_program(&program)), Ok(catalog));
 }
 
-/// `sql` on `flat.parquet` with two nodes and `reducers`, dispatched on the engine's host, then
-/// built on each host. The v2 scan task's program does not exist yet, so both keep the
-/// engine's scans; only the other tasks' programs may differ.
-fn on_both_hosts(
+/// `sql` on `flat.parquet` with two nodes and `reducers`: its graph, and its plan's finalize
+/// steps.
+fn built(
     sql: &str,
     reducers: u32,
     finalize: Option<Vec<crate::program::CoordinatorStep>>,
-) -> [ExecutionPlan; 2] {
+) -> (ExecutionPlan, Vec<crate::program::CoordinatorStep>) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
     let (dispatch, plan) = plan_query_dispatch(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
-    [Host::Engine, Host::V2].map(|host| {
-        let config = PhysicalPlannerConfig {
-            host,
-            ..config.clone()
-        };
-        execution_plan_for(&dispatch, &plan, &config, finalize.clone()).unwrap()
-    })
+    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
+    let exec = execution_plan_for(&dispatch, &plan, &config, finalize).unwrap();
+    (exec, steps)
 }
 
-/// The graph without its programs, and each task's opcode.
-fn shape(exec: &ExecutionPlan) -> (String, Vec<u8>) {
+/// Each task's opcode.
+fn opcodes(exec: &ExecutionPlan) -> Vec<u8> {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         panic!("expected a graph");
     };
-    let ops = tasks.iter().map(|task| task.program[5]).collect();
-    let mut bare = exec.clone();
-    let ExecutionPlan::Graph { tasks, .. } = &mut bare else {
-        unreachable!()
-    };
-    tasks.iter_mut().for_each(|task| task.program.clear());
-    (format!("{bare:?}"), ops)
+    tasks.iter().map(|task| task.program[5]).collect()
 }
 
 fn root_program(exec: &ExecutionPlan) -> &[u8] {
@@ -515,37 +482,17 @@ fn root_program(exec: &ExecutionPlan) -> &[u8] {
     &tasks[*root_task_id as usize].program
 }
 
-/// Both hosts build the same tasks, slots and edges; the v2 host swaps each program in `swaps`
-/// (engine opcode, v2 opcode) and keeps the rest.
-fn assert_same_graph(engine: &ExecutionPlan, v2: &ExecutionPlan, swaps: &[(u8, u8)]) {
-    let ((engine_graph, engine_ops), (v2_graph, v2_ops)) = (shape(engine), shape(v2));
-    assert_eq!(v2_graph, engine_graph);
-    let swapped: Vec<u8> = engine_ops
-        .iter()
-        .map(|op| {
-            swaps
-                .iter()
-                .find(|(from, _)| from == op)
-                .map_or(*op, |(_, to)| *to)
-        })
-        .collect();
-    assert_eq!(v2_ops, swapped);
-}
-
 #[test]
-fn a_v2_gather_finaliser_reads_the_scans_partials() {
-    use crate::program::stream_program::{OP_FINALISE_V2, OP_FINALIZE_FRAGMENT};
+fn a_gather_finaliser_reads_the_scans_partials() {
+    use crate::program::stream_program::{OP_FINALISE_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
-    let [engine, v2] = on_both_hosts(sql, 1, None);
-    assert_same_graph(&engine, &v2, &[(OP_FINALIZE_FRAGMENT, OP_FINALISE_V2)]);
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&v2)).unwrap();
-    let engine_root = root_program(&engine);
-    assert_eq!(
-        Some(finaliser.producer_count),
-        program_producer_count(engine_root)
-    );
-    assert_eq!(finaliser.steps, decode_finalize_steps(engine_root).unwrap());
+    let (exec, steps) = built(sql, 1, None);
+    // `flat.parquet` is below the byte floor of a second node.
+    assert_eq!(opcodes(&exec), [OP_SCAN_V2, OP_FINALISE_V2]);
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
+    assert_eq!(finaliser.producer_count, 1);
+    assert_eq!(finaliser.steps, steps);
     assert_eq!(finaliser.group_by, vec![0]);
     let spill_target = PhysicalPlannerConfig::default()
         .hash_aggregate
@@ -561,22 +508,21 @@ fn a_v2_gather_finaliser_reads_the_scans_partials() {
 }
 
 #[test]
-fn a_v2_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
-    use crate::program::stream_program::{
-        OP_FINALISE_V2, OP_FINALIZE_FRAGMENT, OP_HASH_REDUCER, OP_HASH_REDUCER_V2,
-    };
+fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
+    use crate::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::types::AggKind;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
-    let [engine, v2] = on_both_hosts(sql, 2, None);
-    assert_same_graph(
-        &engine,
-        &v2,
-        &[
-            (OP_HASH_REDUCER, OP_HASH_REDUCER_V2),
-            (OP_FINALIZE_FRAGMENT, OP_FINALISE_V2),
-        ],
+    let (exec, steps) = built(sql, 2, None);
+    assert_eq!(
+        opcodes(&exec),
+        [
+            OP_SCAN_V2,
+            OP_HASH_REDUCER_V2,
+            OP_HASH_REDUCER_V2,
+            OP_FINALISE_V2
+        ]
     );
-    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&v2)).unwrap();
+    let finaliser = wcol_engine_v2::finalise::decode_finalise_program(root_program(&exec)).unwrap();
     assert_eq!(finaliser.producer_count, 2);
     // Its spill session follows its reducers' (partitions 0 and 1).
     let spill_target = PhysicalPlannerConfig::default()
@@ -587,37 +533,33 @@ fn a_v2_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
         partition: 2,
     };
     assert_eq!(finaliser.input, merge);
-    assert_eq!(
-        finaliser.steps,
-        decode_finalize_steps(root_program(&engine)).unwrap()
-    );
+    assert_eq!(finaliser.steps, steps);
     // The reducers fold COUNT(DISTINCT)'s pairs: their output counts each group's values.
     let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
     assert_eq!(kinds, vec![AggKind::Count]);
 }
 
 #[test]
-fn a_v2_hash_shard_export_is_a_finaliser_of_one_reducer() {
-    use crate::program::stream_program::{
-        OP_FINALISE_V2, OP_HASH_REDUCER, OP_HASH_REDUCER_V2, OP_SHARD_EXPORT,
-    };
+fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
+    use crate::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2};
     use crate::program::CoordinatorStep;
     let parquet = vec![CoordinatorStep::Parquet {
         target_row_group_rows: 4096,
         columns: Vec::new(),
     }];
-    // Its scans combine on the engine's host too, so it builds there from the same scans.
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
-    let [engine, v2] = on_both_hosts(sql, 2, Some(parquet.clone()));
-    assert_same_graph(
-        &engine,
-        &v2,
-        &[
-            (OP_HASH_REDUCER, OP_HASH_REDUCER_V2),
-            (OP_SHARD_EXPORT, OP_FINALISE_V2),
-        ],
+    let (exec, _) = built(sql, 2, Some(parquet.clone()));
+    assert_eq!(
+        opcodes(&exec),
+        [
+            OP_SCAN_V2,
+            OP_HASH_REDUCER_V2,
+            OP_HASH_REDUCER_V2,
+            OP_FINALISE_V2,
+            OP_FINALISE_V2
+        ]
     );
-    let ExecutionPlan::Graph { tasks, .. } = &v2 else {
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
         unreachable!()
     };
     let exports: Vec<_> = tasks

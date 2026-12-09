@@ -380,9 +380,22 @@ impl DataPage {
             rows
         };
         spread_out(&present[..rows], decoded, base, out);
+        self.read_off(rows, decoded)
+    }
+
+    /// The next rows a consume reads, as many as `present` holds or the page has left: their
+    /// levels into `present`. Returns how many rows, and how many of them are present.
+    fn levels(&mut self, page: &[u8], present: &mut [u8]) -> Result<(usize, usize), Malformed> {
+        let rows = present.len().min(self.rows as usize);
+        let n_present = read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        Ok((rows, n_present))
+    }
+
+    /// Count off `rows` rows read, `decoded` of them present. A V2 page holds no more NULLs
+    /// than its header declares as they are read, and no fewer by the end.
+    fn read_off(&mut self, rows: usize, decoded: usize) -> Result<usize, Malformed> {
         self.rows -= rows as u32;
         if let Definitions::V2 { nulls, .. } = &mut self.definitions {
-            // No more NULLs than the header declares as they are read, and no fewer by the end.
             *nulls = nulls
                 .checked_sub((rows - decoded) as u32)
                 .ok_or(Malformed::NullCount)?;
@@ -391,6 +404,14 @@ impl DataPage {
             }
         }
         Ok(rows)
+    }
+
+    /// Panics unless the column is required: the word consumes read no levels' gaps.
+    fn required(&self) {
+        assert!(
+            matches!(self.definitions, Definitions::Required),
+            "a word consume on an optional page"
+        );
     }
 
     /// PLAIN INT32 rows as `(row, Option<value>)`. Levels are decoded first; the value kernel
@@ -401,28 +422,14 @@ impl DataPage {
         present: &mut [u8],
         mut emit: impl FnMut(usize, Option<i32>),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        read_levels(&mut self.definitions, page, &mut present[..rows])?;
-        let (at, end) = match &mut self.values {
-            Values::Plain { at, end } => (at, *end),
-            _ => panic!("PLAIN INT32 consume on a non-PLAIN page"),
-        };
+        let (rows, n_present) = self.levels(page, present)?;
+        let (at, end) = plain_values(&mut self.values);
         if matches!(self.definitions, Definitions::Required) {
             decode::plain::i32_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
         } else {
             decode::plain::i32_optional(page, at, end, &present[..rows], &mut emit)?;
         }
-        self.rows -= rows as u32;
-        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
-            let decoded = present[..rows].iter().filter(|&&p| p != 0).count();
-            *nulls = nulls
-                .checked_sub((rows - decoded) as u32)
-                .ok_or(Malformed::NullCount)?;
-            if self.rows == 0 && *nulls != 0 {
-                return Err(Malformed::NullCount);
-            }
-        }
-        Ok(rows)
+        self.read_off(rows, n_present)
     }
 
     /// Required PLAIN INT32 rows in borrowed 32-value byte blocks (128 bytes), no `i32` scratch.
@@ -432,22 +439,15 @@ impl DataPage {
         present: &mut [u8],
         mut emit: impl FnMut(usize, &[u8]),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        read_levels(&mut self.definitions, page, &mut present[..rows])?;
-        if !matches!(self.definitions, Definitions::Required) {
-            panic!("PLAIN INT32 words consume on an optional page");
-        }
-        let (at, end) = match &mut self.values {
-            Values::Plain { at, end } => (at, *end),
-            _ => panic!("PLAIN INT32 consume on a non-PLAIN page"),
-        };
+        let (rows, n_present) = self.levels(page, present)?;
+        self.required();
+        let (at, end) = plain_values(&mut self.values);
         let mut row = 0usize;
         decode::plain::i32_plain_blocks(page, at, end, rows, |chunk| {
             emit(row, chunk);
             row += chunk.len() / 4;
         })?;
-        self.rows -= rows as u32;
-        Ok(rows)
+        self.read_off(rows, n_present)
     }
 
     /// PLAIN INT64 rows as `(row, Option<value>)`.
@@ -457,28 +457,14 @@ impl DataPage {
         present: &mut [u8],
         mut emit: impl FnMut(usize, Option<i64>),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        read_levels(&mut self.definitions, page, &mut present[..rows])?;
-        let (at, end) = match &mut self.values {
-            Values::Plain { at, end } => (at, *end),
-            _ => panic!("PLAIN INT64 consume on a non-PLAIN page"),
-        };
+        let (rows, n_present) = self.levels(page, present)?;
+        let (at, end) = plain_values(&mut self.values);
         if matches!(self.definitions, Definitions::Required) {
             decode::plain::i64_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
         } else {
             decode::plain::i64_optional(page, at, end, &present[..rows], &mut emit)?;
         }
-        self.rows -= rows as u32;
-        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
-            let decoded = present[..rows].iter().filter(|&&p| p != 0).count();
-            *nulls = nulls
-                .checked_sub((rows - decoded) as u32)
-                .ok_or(Malformed::NullCount)?;
-            if self.rows == 0 && *nulls != 0 {
-                return Err(Malformed::NullCount);
-            }
-        }
-        Ok(rows)
+        self.read_off(rows, n_present)
     }
 
     /// Required PLAIN INT64 rows in blocks of at most 32, for word-level mask construction.
@@ -488,22 +474,15 @@ impl DataPage {
         present: &mut [u8],
         mut emit: impl FnMut(usize, &[i64]),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        read_levels(&mut self.definitions, page, &mut present[..rows])?;
-        if !matches!(self.definitions, Definitions::Required) {
-            panic!("PLAIN INT64 words consume on an optional page");
-        }
-        let (at, end) = match &mut self.values {
-            Values::Plain { at, end } => (at, *end),
-            _ => panic!("PLAIN INT64 consume on a non-PLAIN page"),
-        };
+        let (rows, n_present) = self.levels(page, present)?;
+        self.required();
+        let (at, end) = plain_values(&mut self.values);
         let mut row = 0usize;
         decode::plain::i64_blocks(page, at, end, rows, 32, |chunk| {
             emit(row, chunk);
             row += chunk.len();
         })?;
-        self.rows -= rows as u32;
-        Ok(rows)
+        self.read_off(rows, n_present)
     }
 
     /// Dictionary ids: RLE runs, packed blocks, and (for optional columns) NULL rows.
@@ -514,8 +493,7 @@ impl DataPage {
         scratch: &mut [u32],
         mut emit: impl FnMut(DictEmit<'_>),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        let n_present = read_levels(&mut self.definitions, page, &mut present[..rows])?;
+        let (rows, n_present) = self.levels(page, present)?;
         let ids = match &mut self.values {
             Values::Ids(ids) => ids,
             _ => panic!("dictionary consume on a non-dictionary page"),
@@ -566,16 +544,7 @@ impl DataPage {
                 row += 1;
             }
         }
-        self.rows -= rows as u32;
-        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
-            *nulls = nulls
-                .checked_sub((rows - n_present) as u32)
-                .ok_or(Malformed::NullCount)?;
-            if self.rows == 0 && *nulls != 0 {
-                return Err(Malformed::NullCount);
-            }
-        }
-        Ok(rows)
+        self.read_off(rows, n_present)
     }
 
     /// Whether values are PLAIN BYTE_ARRAY that can be lent from this page.
@@ -591,12 +560,8 @@ impl DataPage {
         present: &mut [u8],
         mut emit: impl FnMut(usize, Option<&[u8]>),
     ) -> Result<usize, Malformed> {
-        let rows = present.len().min(self.rows as usize);
-        let n_present = read_levels(&mut self.definitions, page, &mut present[..rows])?;
-        let (at, end) = match &mut self.values {
-            Values::Plain { at, end } => (at, *end),
-            _ => panic!("PLAIN bytes consume on a non-PLAIN page"),
-        };
+        let (rows, n_present) = self.levels(page, present)?;
+        let (at, end) = plain_values(&mut self.values);
         if matches!(self.definitions, Definitions::Required) {
             let mut row = 0usize;
             decode::plain::byte_arrays(page, at, end, rows, |slice| {
@@ -618,16 +583,16 @@ impl DataPage {
                 row += 1;
             }
         }
-        self.rows -= rows as u32;
-        if let Definitions::V2 { nulls, .. } = &mut self.definitions {
-            *nulls = nulls
-                .checked_sub((rows - n_present) as u32)
-                .ok_or(Malformed::NullCount)?;
-            if self.rows == 0 && *nulls != 0 {
-                return Err(Malformed::NullCount);
-            }
-        }
-        Ok(rows)
+        self.read_off(rows, n_present)
+    }
+}
+
+/// A PLAIN page's next value and its end. Panics on another encoding: a consume is chosen for
+/// its page's encoding.
+fn plain_values(values: &mut Values) -> (&mut usize, usize) {
+    match values {
+        Values::Plain { at, end } => (at, *end),
+        values => panic!("a PLAIN consume on {values:?}"),
     }
 }
 

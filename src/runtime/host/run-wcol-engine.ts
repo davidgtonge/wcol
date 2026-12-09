@@ -27,7 +27,6 @@ export { readDictTraffic, readMemGrowth } from "./host-types.ts";
 
 function readSpillProgress(wasm: PoolWasm) {
   return {
-    spillRuns: Number(wasm.wcs_last_spill_runs()),
     spillGroupsFlushed: Number(wasm.wcs_last_spill_groups_flushed()),
     spillPeakLiveBytes: Number(wasm.wcs_last_spill_peak_live_bytes()),
     spillPeakInternerBytes: Number(wasm.wcs_last_spill_peak_interner_bytes()),
@@ -91,6 +90,7 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
             outputBytes: profile.outputBytes,
             wasmMemoryBytes: wasm.memory.buffer.byteLength,
             ...readSpillProgress(wasm),
+            spillRuns: spillStats?.spillExecByOp.commit ?? 0,
           });
         }
       : undefined,
@@ -122,6 +122,8 @@ export async function runWcolEngine(options: RunWcolEngineOptions): Promise<Stre
       outputBytes: profile.outputBytes,
       maxWasmMemoryBytes: wasm.memory.buffer.byteLength,
       ...readSpillProgress(wasm),
+      // The host counts the runs it commits: the task's own counters are the engine's.
+      spillRuns: spillStats?.spillExecByOp.commit ?? 0,
       spillDiag: spillStats && { pollIterations, ...spillStats },
       dictTraffic: readDictTraffic(wasm),
       memGrowth: readMemGrowth(wasm),

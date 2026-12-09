@@ -7,7 +7,7 @@ use wcol_exec::program::types::{
 };
 use wcol_predicate::float_key::float_text_literal;
 
-pub use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::ColumnKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -33,7 +33,7 @@ pub enum OutputSource {
     Column(u32),
 }
 
-pub use wcol_data::catalog::MAX_GROUP_KEYS;
+use wcol_data::catalog::MAX_GROUP_KEYS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {

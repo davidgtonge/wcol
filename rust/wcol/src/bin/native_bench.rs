@@ -424,10 +424,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
 
 /// Each scan memory part's reservation beside the most of it a scan held (`null` where use
 /// is not measured: those parts are used whole).
-fn scan_memory(
-    m: &wcol_exec::tasks::scan::ScanMemory,
-    scanner: &wcol_exec::tasks::scan::Counters,
-) -> Value {
+fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::Counters) -> Value {
     let r = m.reserved;
     let part = |reserved: usize, peak: Option<u64>| json!({ "reserved": reserved, "peak": peak });
     json!({

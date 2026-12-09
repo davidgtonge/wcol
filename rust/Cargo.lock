@@ -467,6 +467,7 @@ dependencies = [
  "dlmalloc",
  "serde",
  "serde_json",
+ "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
  "wcol-parquet",

@@ -2,9 +2,7 @@
 //! No dependencies, so it stays small in Wasm; strict about what it accepts.
 
 mod plan;
-pub use plan::{
-    plan_query, Column, ColumnKind, OutputItem, OutputSource, PlanError, MAX_GROUP_KEYS,
-};
+pub use plan::{plan_query, Column, OutputItem, OutputSource, PlanError};
 
 mod ast;
 mod lexer;

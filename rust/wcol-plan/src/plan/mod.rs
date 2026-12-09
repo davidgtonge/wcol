@@ -19,9 +19,7 @@ pub mod result;
 pub mod scans;
 pub mod sql_parser;
 
-pub use coordinator_fragment::{
-    coordinator_steps, decode_coordinator_steps, CoordinatorStep, ExportColumn,
-};
+pub use coordinator_fragment::coordinator_steps;
 pub use execution_graph::{
     attach_output_plan, edge_transport, encode_execution_plan_wire, worker_slot, EdgeTransport,
     ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,
@@ -37,16 +35,11 @@ pub use output_plan::{
 };
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
-    estimated_distinct_groups, hash_reducer_count, lower_to_physical, AggExpr, AggKind, ByteSpan,
-    ChunkMeta, CmpOp, Compare, FetchPiece, FetchRequest, Literal, LogicalRead, NodeId, NodeMetrics,
+    estimated_distinct_groups, hash_reducer_count, lower_to_physical, ChunkMeta, NodeMetrics,
     OpKind, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
-    PlanError as PhysicalPlanError, PlannerMetrics, Predicate, SinkKind, SortKey, SortTarget,
-    TableMeta, WcolPhysicalPlan,
+    PlanError as PhysicalPlanError, PlannerMetrics, SinkKind, TableMeta, WcolPhysicalPlan,
 };
 pub use query_dispatch::{
     catalog_from_footer, plan_query_dispatch_wire, plan_query_graph, plan_query_job, plan_sql,
     NodeProgram,
 };
-pub use stream_program::PlanCursor;
-pub use wcol_exec::program::stream_program;
-pub use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};

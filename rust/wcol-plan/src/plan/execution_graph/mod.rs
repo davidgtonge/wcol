@@ -3,8 +3,9 @@
 //! The host runs this graph; it does not re-derive placement or HTTP vs RPC.
 
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
-use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, SortKey, WcolPhysicalPlan};
+use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::NodeProgram;
+use wcol_exec::program::types::SortKey;
 use wcol_exec::program::{CoordinatorStep, HashReducerProgram};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
@@ -33,7 +34,7 @@ pub struct SlotId(pub u32);
 pub const COORDINATOR_SLOT: SlotId = SlotId(u32::MAX);
 
 /// Worker scan slots use `NodeId.0` today (one DO per planner node slot).
-pub fn worker_slot(node: crate::plan::physical_plan::NodeId) -> SlotId {
+pub fn worker_slot(node: wcol_exec::program::types::NodeId) -> SlotId {
     SlotId(node.0)
 }
 

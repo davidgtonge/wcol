@@ -1,9 +1,9 @@
 use super::*;
 use crate::plan::host::V2Refusal;
-use crate::plan::physical_plan::NodeId;
-use crate::plan::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
 use crate::plan::{plan_query_graph, PhysicalPlannerConfig};
 use std::path::PathBuf;
+use wcol_exec::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
+use wcol_exec::program::types::NodeId;
 use wcol_exec::program::HashReducerProgram;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_exec::tasks::scan::program::ScanOutput;

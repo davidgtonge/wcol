@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::*;
+use wcol_exec::program::types::CmpOp;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
 /// nesting and the number of composite nodes are all bounded to keep the Wasm stack safe.

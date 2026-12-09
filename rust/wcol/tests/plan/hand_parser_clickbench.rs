@@ -3,9 +3,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use wcol_plan::plan::{
-    lower_to_physical, plan_sql, NodeId, ParquetMetadataCatalog, PhysicalPlannerConfig,
-};
+use wcol_exec::program::types::NodeId;
+use wcol_plan::plan::{lower_to_physical, plan_sql, ParquetMetadataCatalog, PhysicalPlannerConfig};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")

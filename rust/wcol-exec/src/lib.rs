@@ -11,6 +11,5 @@ pub mod program;
 pub mod tasks;
 pub mod transport;
 
-pub use wcol_aggregate::{CombineStats, ReduceStats};
 #[cfg(test)]
 mod testutil;

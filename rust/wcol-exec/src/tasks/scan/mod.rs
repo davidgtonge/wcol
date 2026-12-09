@@ -12,4 +12,3 @@ pub mod timings;
 
 pub use combine::KeyingStats;
 pub use scan_memory::ScanMemory;
-pub use wcol_parquet::Counters;

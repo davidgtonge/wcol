@@ -1,9 +1,10 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    lower_to_physical, AggExpr, AggKind, ChunkMeta, CmpOp, Compare, ParquetMetadataCatalog,
-    ParquetObject, PhysicalPlannerConfig, SortTarget, TableMeta,
+    lower_to_physical, ChunkMeta, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
+    TableMeta,
 };
+use wcol_exec::program::types::{AggExpr, AggKind, CmpOp, Compare, SortTarget};
 use wcol_exec::program::ScanV2;
 
 fn sample_meta() -> ParquetMetadataCatalog {

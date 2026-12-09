@@ -9,13 +9,13 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use wcol_aggregate::CombineStats;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask};
 use wcol_exec::tasks::scan::timings::Timings;
-use wcol_exec::tasks::scan::Counters;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
-use wcol_exec::CombineStats;
+use wcol_parquet::Counters;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 

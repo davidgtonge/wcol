@@ -2,7 +2,6 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
 
-use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
     build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
@@ -12,8 +11,8 @@ use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::output_plan::plan_writes_parquet_parts;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, NodeId, OpKind, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, SinkKind, WcolPhysicalPlan,
+    lower_to_physical, row_id_column, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
+    SinkKind, WcolPhysicalPlan,
 };
 use crate::plan::result::{
     encode_result_columns, export_steps, finalize_steps, result_columns, row_frames, ResultColumn,
@@ -23,6 +22,8 @@ use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
+use wcol_exec::program::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::program::types::NodeId;
 use wcol_exec::program::{
     groups_footer, size_scan, IngestGroup, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };

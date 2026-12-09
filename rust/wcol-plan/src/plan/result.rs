@@ -7,8 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::plan::coordinator_fragment::CoordinatorStep;
-use crate::plan::physical_plan::{AggExpr, AggKind, OpKind, WcolPhysicalPlan};
+use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::dictionary_frame::apply_dictionary_payload;
 use wcol_data::{owned_batch_from_projection_body_with_dicts, RowBatchWcsEgress, WcsIngress};
@@ -17,6 +16,8 @@ use wcol_data::{
     FRAME_DICTIONARY,
 };
 use wcol_exec::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireError};
+use wcol_exec::program::coordinator::CoordinatorStep;
+use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::program::types::{SortKey, SortTarget};
 
 /// One result column: its name and the row-frame column id that holds it.

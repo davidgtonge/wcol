@@ -134,7 +134,7 @@ mod tests {
     fn unordered_export_defaults_partitioned() {
         let sink = crate::plan::physical_plan::Operator {
             id: 0,
-            node: Some(crate::plan::NodeId(0)),
+            node: Some(wcol_exec::program::types::NodeId(0)),
             kind: OpKind::Sink {
                 kind: SinkKind::Parquet {
                     target_row_group_rows: 1,

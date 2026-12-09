@@ -23,6 +23,8 @@ serde_json = "1"
 base64 = "0.22"
 
 [dev-dependencies]
+# The scan-split example reads its combiner stats.
+wcol-aggregate = { path = "../wcol-aggregate" }
 compact-parquet-thrift = "0.4.0"
 # Reads exported Parquet files back in tests, as jobs read them.
 

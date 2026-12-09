@@ -1,8 +1,8 @@
 //! The query finaliser's Parquet concat: one opcode-11 program that copies every shard's
 //! row groups, in shard order, into one file without decoding a page.
 
-use crate::plan::sql_parser::ColumnKind;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::{encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 

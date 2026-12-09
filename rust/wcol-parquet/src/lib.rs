@@ -51,7 +51,6 @@ pub use footer_plan::{
     Leaf, Plan,
 };
 pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, PageKernel};
-pub use wcol_predicate::{CmpOp as PredCmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
 pub use writer::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
@@ -387,7 +386,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
                 .map(output)
                 .fold(0, usize::saturating_add),
             // The selection, and the results of rows read past a batch.
-            selection::words_for(config.batch_rows).saturating_mul(2 * size_of::<u32>()),
+            wcol_predicate::mask::words_for(config.batch_rows).saturating_mul(2 * size_of::<u32>()),
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),

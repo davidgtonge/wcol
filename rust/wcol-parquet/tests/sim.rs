@@ -34,7 +34,7 @@ use wcol_parquet::{
     bytes_for, footer_budgets, Action, Batch, Column, ColumnRole, Config, Error, Event, Fusion,
     Scanner, Setting,
 };
-use wcol_parquet::{PredCmpOp as CmpOp, PredicateSpec, ScalarSpec};
+use wcol_predicate::{CmpOp, PredicateSpec, ScalarSpec};
 
 /// The header buffer: room for every test file's page headers, the largest 70 bytes.
 const HEADER_BYTES: usize = 128;

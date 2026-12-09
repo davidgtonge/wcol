@@ -1,9 +1,6 @@
 //! Caller-owned selection bitmap. Wraps [`wcol_predicate::mask`].
 
-pub use wcol_predicate::mask::{
-    clear_tail, count, for_each_set, full_mask, is_zero, retain, retain_range, retain_row,
-    retain_run, words_for,
-};
+use wcol_predicate::mask::{clear_tail, full_mask, retain_row, words_for};
 
 /// Packed mask for `rows` logical rows in a batch.
 pub struct Selection {

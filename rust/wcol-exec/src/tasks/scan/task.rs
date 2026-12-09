@@ -588,14 +588,14 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
         specs.push(spec);
         spec_from_filter.push(i);
     }
-    let meta: Vec<wcol_parquet::ColumnMeta> = planned
+    let meta: Vec<wcol_predicate::ColumnMeta> = planned
         .iter()
         .map(|&catalog_id| {
             let col = &program.catalog[catalog_id as usize];
-            wcol_parquet::ColumnMeta {
+            wcol_predicate::ColumnMeta {
                 kind: match col.physical {
-                    6 | 7 => wcol_parquet::ColumnKind::Text,
-                    _ => wcol_parquet::ColumnKind::Number,
+                    6 | 7 => wcol_predicate::ColumnKind::Text,
+                    _ => wcol_predicate::ColumnKind::Number,
                 },
                 physical: col.physical,
             }

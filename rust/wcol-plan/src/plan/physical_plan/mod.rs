@@ -55,6 +55,8 @@ pub enum PlanError {
     EmptyRange,
     #[error("{0}")]
     Unsupported(&'static str),
+    #[error("{0}")]
+    Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
     #[error("physical plan failed its own consistency check")]
@@ -67,7 +69,6 @@ mod config;
 mod display;
 mod exchange;
 mod fetch;
-mod logical;
 mod operators;
 mod ops;
 mod shape;
@@ -75,13 +76,13 @@ mod shape;
 mod tests;
 mod units;
 
+use crate::plan::logical::*;
 use audit::*;
 pub use catalog::*;
 pub use config::*;
 use display::*;
 pub use exchange::*;
 use fetch::*;
-pub use logical::*;
 pub use operators::*;
 use ops::*;
 use shape::*;
@@ -106,12 +107,12 @@ pub fn lower_to_physical(
         return Err(PlanError::DuplicateNode);
     }
 
-    let shape = analyze(&logical.root)?;
-    if let Some(answer) = metadata_answer(&shape, metadata)? {
+    check(logical)?;
+    if let Some(answer) = metadata_answer(logical, metadata)? {
         return build_metadata_plan(answer);
     }
 
-    let mut units = resolve(0, &shape.scan, metadata)?;
+    let mut units = resolve(0, logical, metadata)?;
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.drafts, config);
     }
@@ -141,15 +142,14 @@ pub fn lower_to_physical(
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
-    let estimated_groups = shape
-        .aggregate
-        .as_ref()
+    let estimated_groups = logical
+        .aggregate()
         .map(|agg| exchange_keys(&agg.group_by, &agg.aggregates))
         .filter(|keys| !keys.is_empty())
         .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
         .unwrap_or(0);
     let (operators, root) = build_ops(
-        &shape,
+        logical,
         &units,
         nodes,
         &fetches,
@@ -165,7 +165,7 @@ pub fn lower_to_physical(
         metrics,
     };
     plan.metrics.estimated_distinct_groups = estimated_groups;
-    plan.metrics.estimated_group_bytes = shape.aggregate.as_ref().map_or(0, |agg| {
+    plan.metrics.estimated_group_bytes = logical.aggregate().map_or(0, |agg| {
         estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
     });
     if let Some(partitions) = plan.operators.iter().find_map(|op| match &op.kind {

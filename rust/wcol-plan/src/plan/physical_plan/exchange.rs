@@ -13,7 +13,7 @@ pub(super) fn is_exchange(kind: &OpKind) -> bool {
 pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Literal>>);
 
 pub(super) fn range_exchange_for(
-    shape: &Shape,
+    plan: &WcolLogicalPlan,
     node_count: usize,
     row_topk: &Option<(Vec<SortKey>, u64)>,
     coordinator_parquet: bool,
@@ -23,25 +23,13 @@ pub(super) fn range_exchange_for(
     if node_count < 2 {
         return Ok(None);
     }
-    if shape.aggregate.is_some() {
+    if plan.aggregate().is_some() || row_topk.is_some() || !coordinator_parquet {
         return Ok(None);
     }
-    if row_topk.is_some() {
+    if plan.sort.is_empty() {
         return Ok(None);
     }
-    if !coordinator_parquet {
-        return Ok(None);
-    }
-    let mut sort_keys = None;
-    for step in &shape.after {
-        if let After::Sort(keys) = step {
-            sort_keys = Some(keys.clone());
-            break;
-        }
-    }
-    let Some(keys) = sort_keys else {
-        return Ok(None);
-    };
+    let keys = plan.sort.clone();
     let partitions = crate::plan::range_sort::partition_count_for_sort(
         estimated_sort_bytes.max(1),
         wcol_engine_v2::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
@@ -122,14 +110,14 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
 }
 
 pub(super) fn hash_exchange_for(
-    shape: &Shape,
+    plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
     estimated_groups: u64,
     source_rows: u64,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
-    let Some(agg) = &shape.aggregate else {
+    let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
     if single_distinct_column(&agg.aggregates).is_err() {

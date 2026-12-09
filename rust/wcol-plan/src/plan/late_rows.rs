@@ -16,10 +16,10 @@ use std::collections::BTreeSet;
 use crate::formats::parquet::Plan;
 use crate::plan::coordinator_fragment::CoordinatorStep;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
-use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
-use crate::plan::physical_plan::{LogicalOp, PhysicalPlannerConfig, WcolLogicalPlan};
+use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
+use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    catalog_from_footer, dispatch_prepared, export_columns_of, same_schema, scans_whole,
+    catalog_from_footer, dispatch_prepared, export_columns_of, plan_sql, same_schema, scans_whole,
     NodeProgram, QueryDispatch,
 };
 use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
@@ -68,73 +68,47 @@ struct LateQuery {
     row_id: u32,
 }
 
-/// The parts of `Limit(Sort(Project? / Filter* / Scan))`, or `None` for any other shape.
-fn row_topk(root: &LogicalOp, row_id: u32) -> Option<LateQuery> {
-    let LogicalOp::Limit {
-        input,
+/// The parts of a row query that keeps a prefix of its sorted rows, or `None` for any other.
+fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
+    let Body::Rows { project } = &plan.body else {
+        return None;
+    };
+    let Some(Limit {
         skip,
         fetch: Some(fetch),
-    } = root
+    }) = plan.limit
     else {
         return None;
     };
-    let LogicalOp::Sort { input, keys } = input.as_ref() else {
+    if plan.sort.is_empty() {
         return None;
-    };
+    }
     let mut narrow = BTreeSet::new();
-    for key in keys {
+    for key in &plan.sort {
         let SortTarget::Column(column) = key.target else {
             return None;
         };
         narrow.insert(column);
     }
-    let mut projection = None;
-    let mut predicates = Vec::new();
-    let mut cur = input.as_ref();
-    let (table, scanned) = loop {
-        match cur {
-            LogicalOp::Project { input, columns } => {
-                projection.get_or_insert_with(|| columns.clone());
-                cur = input;
-            }
-            LogicalOp::Filter {
-                input,
-                predicates: step,
-            } => {
-                predicates.extend(step.iter().cloned());
-                cur = input;
-            }
-            LogicalOp::Scan { table, columns } => break (table, columns),
-            _ => return None,
-        }
-    };
-    narrow.extend(predicates.iter().map(predicate_column));
+    narrow.extend(plan.filter.iter().map(Predicate::column));
     let mut seen = BTreeSet::new();
-    let projection = projection
-        .unwrap_or_else(|| scanned.clone())
-        .into_iter()
+    let projection = project
+        .as_deref()
+        .unwrap_or(&plan.columns)
+        .iter()
+        .copied()
         .filter(|column| seen.insert(*column))
         .collect();
     Some(LateQuery {
-        table: table.clone(),
-        predicates,
-        keys: keys.clone(),
-        skip: *skip,
-        fetch: *fetch,
+        table: plan.table.clone(),
+        predicates: plan.filter.clone(),
+        keys: plan.sort.clone(),
+        skip,
+        fetch,
         projection,
         narrow: narrow.into_iter().collect(),
         row_id,
     })
-}
-
-fn predicate_column(predicate: &Predicate) -> u32 {
-    match predicate {
-        Predicate::Compare(compare) => compare.column,
-        Predicate::IsNull { column }
-        | Predicate::IsNotNull { column }
-        | Predicate::Like { column, .. }
-        | Predicate::In { column, .. } => *column,
-    }
 }
 
 /// Whether `query` (`logical`) over `objects` reads its printed columns late: a small top-k,
@@ -193,37 +167,32 @@ fn late_query(
     config: &PhysicalPlannerConfig,
 ) -> Result<Option<Late>, String> {
     let footer = same_schema(objects)?;
-    let (logical, output) = logical_plan_and_output_from_footer(sql, footer)?;
+    let (logical, output) = plan_sql(sql, footer)?;
     let row_id = footer.leaves.len() as u32;
-    let Some(query) = row_topk(&logical.root, row_id) else {
+    let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);
     };
     let late = worth_reading_late(&query, &logical, objects, batch_rows, config)?;
     Ok(late.then_some((query, output)))
 }
 
-/// `Project(project) ← Filter(predicates) ← Scan(project ∪ read)`, the filter left out when
-/// there is none.
+/// `project` of the rows that pass `filter`, scanning `read` too.
 fn scan_plan(
     table: &str,
     read: &[u32],
-    predicates: Vec<Predicate>,
+    filter: Vec<Predicate>,
     project: Vec<u32>,
-) -> LogicalOp {
+) -> WcolLogicalPlan {
     let columns: BTreeSet<u32> = read.iter().chain(&project).copied().collect();
-    let mut root = LogicalOp::Scan {
+    WcolLogicalPlan {
         table: table.to_string(),
         columns: columns.into_iter().collect(),
-    };
-    if !predicates.is_empty() {
-        root = LogicalOp::Filter {
-            input: Box::new(root),
-            predicates,
-        };
-    }
-    LogicalOp::Project {
-        input: Box::new(root),
-        columns: project,
+        filter,
+        body: Body::Rows {
+            project: Some(project),
+        },
+        sort: Vec::new(),
+        limit: None,
     }
 }
 
@@ -237,14 +206,12 @@ impl LateQuery {
             vec![self.row_id],
         );
         WcolLogicalPlan {
-            root: LogicalOp::Limit {
-                input: Box::new(LogicalOp::Sort {
-                    input: Box::new(scan),
-                    keys: self.keys.clone(),
-                }),
+            sort: self.keys.clone(),
+            limit: Some(Limit {
                 skip: self.skip,
                 fetch: Some(self.fetch),
-            },
+            }),
+            ..scan
         }
     }
 
@@ -257,9 +224,7 @@ impl LateQuery {
         };
         let mut project = columns.to_vec();
         project.push(self.row_id);
-        WcolLogicalPlan {
-            root: scan_plan(&self.table, &[], vec![filter], project),
-        }
+        scan_plan(&self.table, &[], vec![filter], project)
     }
 }
 
@@ -481,25 +446,26 @@ mod tests {
 
     #[test]
     fn only_a_sorted_limited_scan_is_a_row_topk() {
-        let scan = LogicalOp::Scan {
-            table: "t".into(),
-            columns: vec![0, 1, 2],
-        };
-        let sorted = LogicalOp::Sort {
-            input: Box::new(LogicalOp::Filter {
-                input: Box::new(scan.clone()),
-                predicates: vec![Predicate::IsNotNull { column: 2 }],
-            }),
-            keys: vec![SortKey {
+        let scan = scan_plan(
+            "t",
+            &[0, 1, 2],
+            vec![Predicate::IsNotNull { column: 2 }],
+            vec![0, 1, 2],
+        );
+        let sorted = WcolLogicalPlan {
+            sort: vec![SortKey {
                 target: SortTarget::Column(1),
                 descending: false,
                 nulls_first: false,
             }],
+            ..scan.clone()
         };
-        let topk = LogicalOp::Limit {
-            input: Box::new(sorted.clone()),
-            skip: 0,
-            fetch: Some(10),
+        let topk = WcolLogicalPlan {
+            limit: Some(Limit {
+                skip: 0,
+                fetch: Some(10),
+            }),
+            ..sorted.clone()
         };
         let query = row_topk(&topk, 3).unwrap();
         assert_eq!(query.projection, vec![0, 1, 2]);

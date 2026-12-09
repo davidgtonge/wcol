@@ -3,8 +3,7 @@
 
 mod plan;
 pub use plan::{
-    plan_query, AggKind, Aggregate, Column, ColumnKind, Filter, GroupSortKey, GroupSortTarget,
-    OrderKey, OutputItem, OutputSource, PlanError, QueryPlan, Scalar, MAX_GROUP_KEYS,
+    plan_query, Column, ColumnKind, OutputItem, OutputSource, PlanError, MAX_GROUP_KEYS,
 };
 
 mod ast;

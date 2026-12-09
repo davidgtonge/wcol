@@ -2,13 +2,8 @@
 
 use super::*;
 
-pub(super) struct Side<'a> {
-    pub(super) linear: &'a Linear,
-    pub(super) partial: Option<&'a AggSpec>,
-}
-
 pub(super) fn build_ops(
-    shape: &Shape,
+    plan: &WcolLogicalPlan,
     units: &[Unit],
     nodes: &[NodeId],
     fetches: &[FetchRequest],
@@ -19,21 +14,16 @@ pub(super) fn build_ops(
     let export_row_group_rows = config.parquet_row_group_rows;
     let partition_columns = config.partition_columns.as_slice();
     let hash = &config.hash_aggregate;
-    // A node's rows are final only for a plain row scan. Below an aggregate a per-node
-    // top-k would drop rows that still have to be grouped.
-    let row_topk = match &shape.aggregate {
-        None => row_topk_spec(&shape.after),
-        Some(_) => None,
-    };
+    let row_topk = row_topk_spec(plan);
     let (local_export, coordinator_export) =
-        export_placement(shape, export_row_group_rows, !partition_columns.is_empty())?;
+        export_placement(plan, export_row_group_rows, !partition_columns.is_empty())?;
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
     let estimated_row_bytes = source_rows.saturating_mul(16);
-    let hash_parts = hash_exchange_for(shape, hash, estimated_groups, source_rows, metadata)?;
+    let hash_parts = hash_exchange_for(plan, hash, estimated_groups, source_rows, metadata)?;
     let range_parts = range_exchange_for(
-        shape,
+        plan,
         nodes.len(),
         &row_topk,
         coordinator_export.is_some(),
@@ -43,10 +33,6 @@ pub(super) fn build_ops(
     // Every scan of an aggregate combines, near-unique key or not: reducer v2 and the v2
     // finaliser read only partials. A combiner's table is bounded, so this costs scan CPU, not
     // memory.
-    let side = Side {
-        linear: &shape.scan,
-        partial: shape.aggregate.as_ref(),
-    };
     let mut operators = Vec::new();
     let mut producers = Vec::new();
     for node in nodes {
@@ -74,14 +60,14 @@ pub(super) fn build_ops(
             *node,
             fetch_op,
             groups,
-            &side,
+            plan,
             row_topk.as_ref(),
             local_export.is_some(),
         )?;
         producers.push(output);
     }
     if producers.is_empty() {
-        if !side.linear.columns.is_empty() {
+        if !plan.columns.is_empty() {
             return Err(PlanError::Inconsistent);
         }
         let output = lower_fragment(
@@ -89,7 +75,7 @@ pub(super) fn build_ops(
             nodes[0],
             None,
             Vec::new(),
-            &side,
+            plan,
             row_topk.as_ref(),
             local_export.is_some(),
         )?;
@@ -140,7 +126,7 @@ pub(super) fn build_ops(
     } else {
         gather(&mut operators, &producers)?
     };
-    let mut current = if let Some(agg) = &shape.aggregate {
+    let mut current = if let Some(agg) = plan.aggregate() {
         push(
             &mut operators,
             None,
@@ -153,33 +139,22 @@ pub(super) fn build_ops(
     } else {
         gathered
     };
-    for step in shape.after.iter().rev() {
-        if range_parts.is_some() && matches!(step, After::Sort(_)) {
-            continue;
-        }
-        current = match step {
-            After::Sort(keys) => push(
-                &mut operators,
-                None,
-                OpKind::Sort { keys: keys.clone() },
-                vec![current],
-            ),
-            After::Limit { skip, fetch } => push(
-                &mut operators,
-                None,
-                OpKind::Limit {
-                    skip: *skip,
-                    fetch: *fetch,
-                },
-                vec![current],
-            ),
-        };
+    // A range exchange's partitions arrive sorted.
+    if !plan.sort.is_empty() && range_parts.is_none() {
+        let keys = plan.sort.clone();
+        current = push(&mut operators, None, OpKind::Sort { keys }, vec![current]);
     }
-    if shape.aggregate.is_none() {
-        if let Some(columns) = shape.scan.steps.iter().find_map(|step| match step {
-            Step::Project(columns) => Some(columns.clone()),
-            Step::Filter(_) => None,
-        }) {
+    if let Some(Limit { skip, fetch }) = plan.limit {
+        current = push(
+            &mut operators,
+            None,
+            OpKind::Limit { skip, fetch },
+            vec![current],
+        );
+    }
+    if plan.aggregate().is_none() {
+        if let Some(columns) = plan.project() {
+            let columns = columns.to_vec();
             current = push(
                 &mut operators,
                 None,
@@ -233,7 +208,7 @@ pub(super) fn decode_groups(units: &[Unit], node: NodeId) -> Vec<DecodeGroup> {
 /// after the final reduction or global step. `partitionBy` is only legal on the
 /// distributed shape.
 pub(super) fn export_placement(
-    shape: &Shape,
+    plan: &WcolLogicalPlan,
     export_row_group_rows: Option<u32>,
     partitioned: bool,
 ) -> Result<(Option<u32>, Option<u32>), PlanError> {
@@ -245,11 +220,7 @@ pub(super) fn export_placement(
         }
         return Ok((None, None));
     };
-    let single_writer = shape.aggregate.is_some()
-        || shape
-            .after
-            .iter()
-            .any(|step| matches!(step, After::Sort(_) | After::Limit { .. }));
+    let single_writer = plan.aggregate().is_some() || !plan.sort.is_empty() || plan.limit.is_some();
     if partitioned && single_writer {
         return Err(PlanError::Unsupported(
             "partitionBy is only supported on scan, filter, and projection",
@@ -267,37 +238,33 @@ pub(super) fn lower_fragment(
     node: NodeId,
     fetch_op: Option<u32>,
     groups: Vec<DecodeGroup>,
-    side: &Side<'_>,
+    plan: &WcolLogicalPlan,
     row_topk: Option<&(Vec<SortKey>, u64)>,
     project_on_node: bool,
 ) -> Result<u32, PlanError> {
     let inputs = fetch_op.into_iter().collect();
     let mut current = push(operators, Some(node), OpKind::Decode { groups }, inputs);
-    for step in &side.linear.steps {
-        current = match step {
-            Step::Filter(predicates) if !predicates.is_empty() => push(
-                operators,
-                Some(node),
-                OpKind::Filter {
-                    predicates: predicates.clone(),
-                },
-                vec![current],
-            ),
-            Step::Filter(_) => current,
-            // Sort keys must survive the exchange, so a coordinator sort projects afterwards.
-            // A per-node Parquet sink projects here: there is no later stage.
-            Step::Project(columns) if project_on_node => push(
-                operators,
-                Some(node),
-                OpKind::Project {
-                    columns: columns.clone(),
-                },
-                vec![current],
-            ),
-            Step::Project(_) => current,
-        };
+    if !plan.filter.is_empty() {
+        let predicates = plan.filter.clone();
+        current = push(
+            operators,
+            Some(node),
+            OpKind::Filter { predicates },
+            vec![current],
+        );
     }
-    if let Some(agg) = side.partial {
+    // Sort keys must survive the exchange, so a coordinator sort projects afterwards. A
+    // per-node Parquet sink projects here: there is no later stage.
+    if let Some(columns) = plan.project().filter(|_| project_on_node) {
+        let columns = columns.to_vec();
+        current = push(
+            operators,
+            Some(node),
+            OpKind::Project { columns },
+            vec![current],
+        );
+    }
+    if let Some(agg) = plan.aggregate() {
         current = push(
             operators,
             Some(node),

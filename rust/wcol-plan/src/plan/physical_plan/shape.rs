@@ -1,63 +1,49 @@
-//! Logical plan shape: the linear scan, aggregate and post-steps the planner accepts.
+//! Checks of a logical plan, and the answers its shape alone decides: a footer-only answer,
+//! and a row top-k.
 
 use super::*;
+use crate::program::types::check_aggregates;
 
-pub(super) struct AggSpec {
-    pub(super) group_by: Vec<u32>,
-    pub(super) aggregates: Vec<AggExpr>,
-}
-
-pub(super) enum After {
-    Sort(Vec<SortKey>),
-    Limit { skip: u64, fetch: Option<u64> },
-}
-
-pub(super) enum Step {
-    Filter(Vec<Predicate>),
-    Project(Vec<u32>),
-}
-
-pub(super) struct Linear {
-    pub(super) table: String,
-    pub(super) columns: Vec<u32>,
-    pub(super) steps: Vec<Step>,
-}
-
-pub(super) struct Shape {
-    pub(super) scan: Linear,
-    pub(super) aggregate: Option<AggSpec>,
-    pub(super) after: Vec<After>,
-}
-
-pub(super) fn analyze(op: &LogicalOp) -> Result<Shape, PlanError> {
-    let (after, core) = peel(op);
-    let shape = match core {
-        LogicalOp::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => {
-            if group_by.is_empty() && aggregates.is_empty() {
+/// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
+/// column suits it, the scan's columns are ascending, every column an operator reads is
+/// scanned, and each sort key names a column or aggregate of the body's rows.
+pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
+    if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(PlanError::Unsupported("scan columns are not ascending"));
+    }
+    let scanned = |column: &u32| plan.columns.binary_search(column).is_ok();
+    let read = plan.filter.iter().map(Predicate::column);
+    let read: Vec<u32> = match &plan.body {
+        Body::Rows { project } => read.chain(project.iter().flatten().copied()).collect(),
+        Body::Aggregate(agg) => {
+            if agg.group_by.is_empty() && agg.aggregates.is_empty() {
                 return Err(PlanError::Unsupported("empty aggregate"));
             }
-            check_agg_args(aggregates)?;
-            Shape {
-                scan: linear(input)?,
-                aggregate: Some(AggSpec {
-                    group_by: group_by.clone(),
-                    aggregates: aggregates.clone(),
-                }),
-                after,
-            }
+            check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
+            read.chain(agg.group_by.iter().copied())
+                .chain(agg.aggregates.iter().filter_map(|agg| agg.column))
+                .collect()
         }
-        other => Shape {
-            scan: linear(other)?,
-            aggregate: None,
-            after,
-        },
     };
-    check_shape(&shape)?;
-    Ok(shape)
+    if !read.iter().all(scanned) {
+        return Err(PlanError::Unsupported(
+            "operator column is not available from the scan",
+        ));
+    }
+    let sortable = |key: &SortKey| match (&plan.body, key.target) {
+        (Body::Rows { .. }, SortTarget::Column(column)) => scanned(&column),
+        (Body::Rows { .. }, SortTarget::Aggregate(_)) => false,
+        (Body::Aggregate(agg), SortTarget::Column(column)) => agg.group_by.contains(&column),
+        (Body::Aggregate(agg), SortTarget::Aggregate(index)) => {
+            (index as usize) < agg.aggregates.len()
+        }
+    };
+    if !plan.sort.iter().all(sortable) {
+        return Err(PlanError::Unsupported(
+            "sort key is neither a column nor an aggregate of the rows",
+        ));
+    }
+    Ok(())
 }
 
 /// What a footer-only plan answers: each aggregate's value.
@@ -70,32 +56,25 @@ pub(super) struct MetadataAnswer {
 /// `MIN`/`MAX` of an integer column from every chunk's statistics. A column with any chunk
 /// lacking trustworthy bounds (see [`int_range`]) is read instead.
 pub(super) fn metadata_answer(
-    shape: &Shape,
+    plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Option<MetadataAnswer>, PlanError> {
-    let Some(agg) = &shape.aggregate else {
+    let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
-    if !shape.after.is_empty() || !agg.group_by.is_empty() || agg.aggregates.is_empty() {
-        return Ok(None);
-    }
-    let linear = &shape.scan;
-    if linear
-        .steps
-        .iter()
-        .any(|step| matches!(step, Step::Filter(p) if !p.is_empty()))
-    {
+    let after = !plan.sort.is_empty() || plan.limit.is_some();
+    if after || !agg.group_by.is_empty() || agg.aggregates.is_empty() || !plan.filter.is_empty() {
         return Ok(None);
     }
     // Only the aggregated columns may be read; anything else needs the rows.
-    if linear.columns.iter().any(|column| {
+    if plan.columns.iter().any(|column| {
         !agg.aggregates
             .iter()
             .any(|aggregate| aggregate.column == Some(*column))
     }) {
         return Ok(None);
     }
-    let table = find_table(metadata, &linear.table)?;
+    let table = find_table(metadata, &plan.table)?;
     let mut rows = 0u64;
     for object in &table.objects {
         let mut seen = BTreeMap::<u32, u64>::new();
@@ -174,146 +153,18 @@ pub(super) fn build_metadata_plan(answer: MetadataAnswer) -> Result<WcolPhysical
     Ok(plan)
 }
 
-pub(super) fn row_topk_spec(after: &[After]) -> Option<(Vec<SortKey>, u64)> {
-    let [After::Limit {
+/// A row query's sort keys and how many of its first rows it keeps, when it keeps a sorted
+/// prefix of rows: each node's top-k is then all the coordinator needs.
+pub(super) fn row_topk_spec(plan: &WcolLogicalPlan) -> Option<(Vec<SortKey>, u64)> {
+    // A node's rows are final only for a row query: below an aggregate a per-node top-k
+    // would drop rows that still have to be grouped.
+    let Some(Limit {
         skip,
         fetch: Some(fetch),
-    }, After::Sort(keys)] = after
+    }) = plan.limit
     else {
         return None;
     };
-    if keys
-        .iter()
-        .any(|key| matches!(key.target, SortTarget::Aggregate(_)))
-    {
-        return None;
-    }
-    Some((keys.clone(), skip.saturating_add(*fetch)))
-}
-
-pub(super) fn check_agg_args(aggregates: &[AggExpr]) -> Result<(), PlanError> {
-    for agg in aggregates {
-        match (agg.kind, agg.column) {
-            (AggKind::CountStar, None) => {}
-            (AggKind::CountStar, Some(_)) => {
-                return Err(PlanError::Unsupported("count star takes no column"));
-            }
-            (AggKind::CountDistinct | AggKind::ApproxDistinct, None) => {
-                return Err(PlanError::Unsupported("aggregate argument required"));
-            }
-            (_, None) => return Err(PlanError::Unsupported("aggregate argument required")),
-            (_, Some(_)) => {}
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn peel(op: &LogicalOp) -> (Vec<After>, &LogicalOp) {
-    let mut after = Vec::new();
-    let mut cur = op;
-    loop {
-        match cur {
-            LogicalOp::Limit { input, skip, fetch } => {
-                after.push(After::Limit {
-                    skip: *skip,
-                    fetch: *fetch,
-                });
-                cur = input;
-            }
-            LogicalOp::Sort { input, keys } => {
-                after.push(After::Sort(keys.clone()));
-                cur = input;
-            }
-            _ => break,
-        }
-    }
-    (after, cur)
-}
-
-pub(super) fn linear(op: &LogicalOp) -> Result<Linear, PlanError> {
-    let mut steps = Vec::new();
-    let mut cur = op;
-    loop {
-        match cur {
-            LogicalOp::Project { input, columns } => {
-                steps.push(Step::Project(columns.clone()));
-                cur = input;
-            }
-            LogicalOp::Filter { input, predicates } => {
-                steps.push(Step::Filter(predicates.clone()));
-                cur = input;
-            }
-            LogicalOp::Scan { table, columns } => {
-                steps.reverse();
-                let mut columns = columns.clone();
-                columns.sort_unstable();
-                columns.dedup();
-                return Ok(Linear {
-                    table: table.clone(),
-                    columns,
-                    steps,
-                });
-            }
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "scan pipeline only allows filter and project",
-                ));
-            }
-        }
-    }
-}
-
-pub(super) fn check_shape(shape: &Shape) -> Result<(), PlanError> {
-    let available = output_columns(&shape.scan)?;
-    if let Some(agg) = &shape.aggregate {
-        require_columns(&agg.group_by, &available)?;
-        require_agg_columns(&agg.aggregates, &available)?;
-    }
-    Ok(())
-}
-
-pub(super) fn output_columns(scan: &Linear) -> Result<Vec<u32>, PlanError> {
-    let mut available = scan.columns.clone();
-    for step in &scan.steps {
-        match step {
-            Step::Filter(preds) => require_columns(
-                &preds.iter().map(predicate_column).collect::<Vec<_>>(),
-                &available,
-            )?,
-            Step::Project(columns) => {
-                require_columns(columns, &available)?;
-                available = columns.clone();
-            }
-        }
-    }
-    Ok(available)
-}
-
-pub(super) fn predicate_column(pred: &Predicate) -> u32 {
-    match pred {
-        Predicate::Compare(compare) => compare.column,
-        Predicate::IsNull { column } | Predicate::IsNotNull { column } => *column,
-        Predicate::Like { column, .. } | Predicate::In { column, .. } => *column,
-    }
-}
-
-pub(super) fn require_columns(needed: &[u32], available: &[u32]) -> Result<(), PlanError> {
-    if needed.iter().any(|column| !available.contains(column)) {
-        return Err(PlanError::Unsupported(
-            "operator column is not available from the scan",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn require_agg_columns(
-    aggregates: &[AggExpr],
-    available: &[u32],
-) -> Result<(), PlanError> {
-    for agg in aggregates {
-        if let Some(column) = agg.column {
-            require_columns(&[column], available)?;
-        }
-    }
-    Ok(())
+    let rows = plan.aggregate().is_none() && !plan.sort.is_empty();
+    rows.then(|| (plan.sort.clone(), skip.saturating_add(fetch)))
 }

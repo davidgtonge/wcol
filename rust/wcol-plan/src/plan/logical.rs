@@ -1,4 +1,57 @@
-pub use crate::plan::sql_parser::{
-    parse_sql_v0, plan_query, AggKind, CmpOp, Column, ColumnKind, Filter, PlanError, QueryPlan,
-    Scalar,
-};
+//! The logical plan: what a query asks of one table, without storage.
+
+use crate::program::types::{AggExpr, Predicate, SortKey};
+
+/// What a query asks of one table: a scan, its filter, its rows' projection or an aggregate,
+/// then a sort and a limit, each at most once and in that order. Byte offsets and node ids are
+/// not representable here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WcolLogicalPlan {
+    pub table: String,
+    /// The columns the scan reads, ascending and without repeats.
+    pub columns: Vec<u32>,
+    /// A conjunction: the rows that pass every predicate. Empty keeps every row.
+    pub filter: Vec<Predicate>,
+    pub body: Body,
+    /// The order of the body's rows. Empty leaves it unspecified.
+    pub sort: Vec<SortKey>,
+    pub limit: Option<Limit>,
+}
+
+/// What a query makes of its filtered rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// The rows themselves: projected to `project`'s columns, or as the scan reads them.
+    Rows { project: Option<Vec<u32>> },
+    /// A row for each group of `group_by`'s values; one row when there are no keys.
+    Aggregate(Aggregate),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    pub group_by: Vec<u32>,
+    pub aggregates: Vec<AggExpr>,
+}
+
+/// Rows `skip..skip + fetch` of the body's, in its order; to the end without `fetch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub skip: u64,
+    pub fetch: Option<u64>,
+}
+
+impl WcolLogicalPlan {
+    pub fn aggregate(&self) -> Option<&Aggregate> {
+        match &self.body {
+            Body::Aggregate(aggregate) => Some(aggregate),
+            Body::Rows { .. } => None,
+        }
+    }
+
+    pub fn project(&self) -> Option<&[u32]> {
+        match &self.body {
+            Body::Rows { project } => project.as_deref(),
+            Body::Aggregate(_) => None,
+        }
+    }
+}

@@ -41,17 +41,8 @@ fn partition_by_rejects_a_grouped_export() {
 #[test]
 fn partition_by_sinks_on_each_scan_node() {
     let logical = WcolLogicalPlan {
-        root: LogicalOp::Filter {
-            predicates: vec![Predicate::Compare(Compare {
-                column: 0,
-                op: CmpOp::Gt,
-                value: Literal::Int(1),
-            })],
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![0],
-            }),
-        },
+        filter: vec![compare(0, CmpOp::Gt, 1)],
+        ..scan(vec![0])
     };
     let plan = lower_to_physical(
         &logical,

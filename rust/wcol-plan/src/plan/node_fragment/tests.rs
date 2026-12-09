@@ -41,10 +41,10 @@ fn a_combiner_partitions_its_partials_by_partial_key_position() {
     // Without a partial aggregate the step still splits rows.
     assert_eq!(partition_step(&hash(vec![5]), &[]).unwrap(), hash(vec![5]));
 }
+use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    lower_to_physical, AggExpr, ChunkMeta, CmpOp, Compare, Literal, LogicalOp,
-    ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig, Predicate, SortKey, SortTarget,
-    TableMeta, WcolLogicalPlan,
+    lower_to_physical, AggExpr, ChunkMeta, CmpOp, Compare, Literal, ParquetMetadataCatalog,
+    ParquetObject, PhysicalPlannerConfig, Predicate, SortKey, SortTarget, TableMeta,
 };
 use crate::program::IngestGroup;
 
@@ -88,36 +88,30 @@ fn sample_meta() -> ParquetMetadataCatalog {
 
 fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
     let logical = WcolLogicalPlan {
-        root: LogicalOp::Limit {
+        table: "hits".into(),
+        columns: vec![0, 1],
+        filter: vec![Predicate::Compare(Compare {
+            column: 0,
+            op: CmpOp::Gt,
+            value: Literal::Int(3),
+        })],
+        body: Body::Aggregate(Aggregate {
+            group_by: vec![1],
+            aggregates: vec![AggExpr {
+                kind: crate::plan::physical_plan::AggKind::CountStar,
+                column: None,
+                offset: 0,
+            }],
+        }),
+        sort: vec![SortKey {
+            target: SortTarget::Aggregate(0),
+            descending: true,
+            nulls_first: false,
+        }],
+        limit: Some(Limit {
             skip: 1,
             fetch: Some(5),
-            input: Box::new(LogicalOp::Sort {
-                keys: vec![SortKey {
-                    target: SortTarget::Aggregate(0),
-                    descending: true,
-                    nulls_first: false,
-                }],
-                input: Box::new(LogicalOp::Aggregate {
-                    input: Box::new(LogicalOp::Filter {
-                        predicates: vec![Predicate::Compare(Compare {
-                            column: 0,
-                            op: CmpOp::Gt,
-                            value: Literal::Int(3),
-                        })],
-                        input: Box::new(LogicalOp::Scan {
-                            table: "hits".into(),
-                            columns: vec![0, 1],
-                        }),
-                    }),
-                    group_by: vec![1],
-                    aggregates: vec![AggExpr {
-                        kind: crate::plan::physical_plan::AggKind::CountStar,
-                        column: None,
-                        offset: 0,
-                    }],
-                }),
-            }),
-        },
+        }),
     };
     lower_to_physical(
         &logical,

@@ -245,10 +245,7 @@ pub fn plan_job(
                     });
                 }
             }
-            let rows = footers
-                .iter()
-                .map(|footer| footer.plan.rows)
-                .sum();
+            let rows = footers.iter().map(|footer| footer.plan.rows).sum();
             let bytes_per_row = 16u64.saturating_mul(footer.plan.leaves.len().max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =

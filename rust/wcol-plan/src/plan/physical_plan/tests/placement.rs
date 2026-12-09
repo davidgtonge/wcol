@@ -38,17 +38,6 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
 }
 
 #[test]
-fn logical_plan_has_no_storage_fields() {
-    let text = example().display();
-    assert_eq!(
-        text,
-        "Aggregate(group=[0], avg(1))\n  Filter(2 gt i64:30)\n    Scan(respondents, [0, 1, 2])\n"
-    );
-    assert!(!text.contains("offset"));
-    assert!(!text.contains("node"));
-}
-
-#[test]
 fn distributed_aggregate_coalesces_inside_each_node() {
     let logical = example();
     let meta = catalog(nearby_groups());
@@ -137,12 +126,7 @@ fn node_shares_give_every_object_a_node_and_the_rest_by_weight() {
 
 #[test]
 fn each_scan_node_reads_one_object_of_a_split_table() {
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Scan {
-            table: "respondents".into(),
-            columns: vec![0],
-        },
-    };
+    let logical = scan(vec![0]);
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
         ..PhysicalPlannerConfig::for_coordinator(16)
@@ -175,12 +159,7 @@ fn each_scan_node_reads_one_object_of_a_split_table() {
 
 #[test]
 fn more_objects_than_scan_nodes_is_refused() {
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Scan {
-            table: "respondents".into(),
-            columns: vec![0],
-        },
-    };
+    let logical = scan(vec![0]);
     let err = lower_to_physical(
         &logical,
         &split_catalog(5, 1),
@@ -195,12 +174,7 @@ fn more_objects_than_scan_nodes_is_refused() {
 
 #[test]
 fn gap_and_request_cap_bound_fetches() {
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Scan {
-            table: "respondents".into(),
-            columns: vec![0],
-        },
-    };
+    let logical = scan(vec![0]);
     let wide = catalog(vec![
         chunk(0, 0, 0, 64),
         chunk(0, 1, 64 + 128 * 1024 + 1, 64),
@@ -265,20 +239,12 @@ fn gap_and_request_cap_bound_fetches() {
 
 #[test]
 fn metadata_count_star_without_columns_is_footer_only() {
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: vec![],
-            aggregates: vec![AggExpr {
-                kind: AggKind::CountStar,
-                column: None,
-                offset: 0,
-            }],
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![],
-            }),
-        },
+    let count = AggExpr {
+        kind: AggKind::CountStar,
+        column: None,
+        offset: 0,
     };
+    let logical = grouped(Vec::new(), Vec::new(), vec![count]);
     let meta = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]);
     let plan = lower_to_physical(
         &logical,
@@ -297,23 +263,15 @@ fn metadata_count_star_without_columns_is_footer_only() {
 
 #[test]
 fn min_max_need_bounds_on_every_chunk() {
-    let min_max = WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: vec![],
-            aggregates: [AggKind::Min, AggKind::Max]
-                .into_iter()
-                .map(|kind| AggExpr {
-                    kind,
-                    column: Some(0),
-                    offset: 0,
-                })
-                .collect(),
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![0],
-            }),
-        },
-    };
+    let aggregates = [AggKind::Min, AggKind::Max]
+        .into_iter()
+        .map(|kind| AggExpr {
+            kind,
+            column: Some(0),
+            offset: 0,
+        })
+        .collect();
+    let min_max = grouped(vec![0], Vec::new(), aggregates);
     let plan_with = |ranges: [Option<(i64, i64)>; 2]| {
         let mut meta = catalog(
             ranges
@@ -397,12 +355,7 @@ fn placement_keeps_adjacent_row_groups_and_balances_bytes() {
     let chunks = (0..4)
         .map(|row_group| chunk(0, row_group, u64::from(row_group) * 10_000, 100))
         .collect();
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Scan {
-            table: "respondents".into(),
-            columns: vec![0],
-        },
-    };
+    let logical = scan(vec![0]);
     let plan = lower_to_physical(
         &logical,
         &catalog(chunks),
@@ -426,12 +379,7 @@ fn dictionary_page_outside_the_span_stays_with_its_row_group() {
         length: 40,
     });
     (data.uncompressed, data.encodings, data.dictionary_bytes) = (300, Some(0b101), Some(40));
-    let logical = WcolLogicalPlan {
-        root: LogicalOp::Scan {
-            table: "respondents".into(),
-            columns: vec![0],
-        },
-    };
+    let logical = scan(vec![0]);
     let plan = lower_to_physical(
         &logical,
         &catalog(vec![data]),

@@ -1,7 +1,11 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::{AggFn, BinOp, CmpOp, Expr, Ident, Query};
+use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::ops::query::float_key::float_text_literal;
+use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
+use crate::program::types::{
+    AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
+};
 
 pub use crate::ir::ColumnKind;
 
@@ -11,77 +15,6 @@ pub struct Column<'a> {
     pub kind: ColumnKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Scalar<'a> {
-    /// Integer literal kept exact. Values above 2^53 must not round through `f64`.
-    Int(i64),
-    Number(f64),
-    Text(&'a str),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Filter<'a> {
-    Compare {
-        column: u32,
-        op: CmpOp,
-        value: Scalar<'a>,
-    },
-    In {
-        column: u32,
-        values: Vec<Scalar<'a>>,
-        negated: bool,
-    },
-    Like {
-        column: u32,
-        pattern: &'a str,
-        negated: bool,
-    },
-}
-
-pub use crate::program::types::AggKind;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Aggregate {
-    /// `None` is `COUNT(*)`.
-    pub column: Option<u32>,
-    pub kind: AggKind,
-    pub offset: i8,
-}
-
-/// One row `ORDER BY` key. Nulls sort last in both directions, as DuckDB does by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OrderKey {
-    pub column: u32,
-    pub desc: bool,
-}
-
-/// What a grouped `ORDER BY` key sorts on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupSortTarget {
-    /// Index into [`QueryPlan::aggregates`].
-    Aggregate(usize),
-    /// A `GROUP BY` source column.
-    Key(u32),
-}
-
-/// One `ORDER BY` key on a grouped query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupSortKey {
-    pub target: GroupSortTarget,
-    pub desc: bool,
-}
-
-/// Where one result column comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputSource {
-    /// Position in [`QueryPlan::group_by`].
-    Key(u32),
-    /// Index into [`QueryPlan::aggregates`].
-    Aggregate(u32),
-    /// Source column of a row query.
-    Column(u32),
-}
-
 /// One result column, in `SELECT` order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputItem {
@@ -89,25 +22,15 @@ pub struct OutputItem {
     pub source: OutputSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueryPlan<'a> {
-    pub limit: Option<u32>,
-    pub offset: u32,
-    pub filters: Vec<Filter<'a>>,
-    pub group_by: Vec<u32>,
-    pub aggregates: Vec<Aggregate>,
-    pub select: Vec<u32>,
-    /// True when [`Self::group_sort`] is non-empty (legacy flag for the batch kernel).
-    pub order_groups_by_count: bool,
-    pub group_sort: Vec<GroupSortKey>,
-    /// True when the query has a non-group `ORDER BY`, even if no column resolved.
-    pub row_order: bool,
-    pub order_rows_by: Vec<OrderKey>,
-    pub group_approx_column: Option<u32>,
-    pub group_count_star: bool,
-    pub group_other_agg: bool,
-    /// Result columns in `SELECT` order, named by alias or by the expression as DuckDB prints it.
-    pub output: Vec<OutputItem>,
+/// Where one result column comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSource {
+    /// Position in the aggregate's `group_by`.
+    Key(u32),
+    /// Index into the aggregate's `aggregates`.
+    Aggregate(u32),
+    /// Source column of a row query.
+    Column(u32),
 }
 
 pub use crate::ir::MAX_GROUP_KEYS;
@@ -122,37 +45,32 @@ pub enum PlanError {
     TextForNumber,
 }
 
+/// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
+/// alias or by the expression as DuckDB prints it.
 pub fn plan_query<'a>(
     query: &'a Query<'a>,
     columns: &[Column<'a>],
-) -> Result<QueryPlan<'a>, PlanError> {
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
     if query.having.is_some() {
         return Err(PlanError::Unsupported("HAVING"));
     }
     let row_count = |value: u64| {
-        u32::try_from(value).map_err(|_| PlanError::Unsupported("LIMIT or OFFSET above 2^32 - 1"))
+        u32::try_from(value)
+            .map(u64::from)
+            .map_err(|_| PlanError::Unsupported("LIMIT or OFFSET above 2^32 - 1"))
     };
-    let mut plan = QueryPlan {
-        limit: query.limit.map(row_count).transpose()?,
-        offset: row_count(query.offset.unwrap_or(0))?,
-        filters: Vec::new(),
+    let fetch = query.limit.map(row_count).transpose()?;
+    let skip = row_count(query.offset.unwrap_or(0))?;
+    let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
+    let filter = match &query.where_ {
+        Some(pred) => collect_filters(pred, columns)?,
+        None => Vec::new(),
+    };
+
+    let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
-        select: Vec::new(),
-        order_groups_by_count: false,
-        row_order: false,
-        order_rows_by: Vec::new(),
-        group_approx_column: None,
-        group_count_star: false,
-        group_other_agg: false,
-        group_sort: Vec::new(),
-        output: Vec::new(),
     };
-
-    if let Some(pred) = &query.where_ {
-        plan.filters = collect_filters(pred, columns)?;
-    }
-
     for expr in &query.group_by {
         // `GROUP BY 1` names the first SELECT item.
         let expr = match expr {
@@ -163,16 +81,17 @@ pub fn plan_query<'a>(
             return Err(PlanError::Unsupported("GROUP BY on an expression"));
         }
         let id = expr_to_col_id(expr, columns).ok_or(PlanError::UnknownColumn)?;
-        if plan.group_by.contains(&id) {
+        if agg.group_by.contains(&id) {
             continue;
         }
-        if plan.group_by.len() >= MAX_GROUP_KEYS {
+        if agg.group_by.len() >= MAX_GROUP_KEYS {
             return Err(PlanError::Unsupported("too many GROUP BY keys"));
         }
-        plan.group_by.push(id);
+        agg.group_by.push(id);
     }
 
-    let grouped = !plan.group_by.is_empty();
+    let grouped = !agg.group_by.is_empty();
+    let mut select = Vec::new();
     for item in &query.select {
         if let Expr::Agg {
             func,
@@ -181,27 +100,14 @@ pub fn plan_query<'a>(
         } = &item.expr
         {
             let aggregate = if matches!((func, arg.as_ref()), (AggFn::Count, Expr::Star)) {
-                if grouped {
-                    plan.group_count_star = true;
-                }
-                Aggregate {
+                AggExpr {
                     column: None,
                     kind: AggKind::CountStar,
                     offset: 0,
                 }
             } else if let Some((column, offset)) = agg_arg(arg, columns) {
-                let approx = matches!(func, AggFn::ApproxDistinct);
-                if grouped {
-                    if approx {
-                        if plan.group_approx_column.is_none() {
-                            plan.group_approx_column = Some(column);
-                        }
-                    } else {
-                        plan.group_other_agg = true;
-                    }
-                }
                 // Text aggregates stay in the plan; executors reject what they cannot run.
-                Aggregate {
+                AggExpr {
                     column: Some(column),
                     kind: if *distinct && matches!(func, AggFn::Count) {
                         AggKind::CountDistinct
@@ -213,58 +119,78 @@ pub fn plan_query<'a>(
             } else {
                 return Err(PlanError::Unsupported("aggregate argument is not a column"));
             };
-            if !plan.aggregates.iter().any(|existing| {
-                existing.column == aggregate.column
-                    && existing.kind == aggregate.kind
-                    && existing.offset == aggregate.offset
-            }) {
-                plan.aggregates.push(aggregate);
+            if !agg.aggregates.contains(&aggregate) {
+                agg.aggregates.push(aggregate);
             }
         } else if !grouped {
-            if matches!(item.expr, Expr::Star) {
-                for id in 0..columns.len() as u32 {
-                    if !plan.select.contains(&id) {
-                        plan.select.push(id);
-                    }
-                }
-            } else if let Some(id) = expr_to_col_id(&item.expr, columns) {
-                if !plan.select.contains(&id) {
-                    plan.select.push(id);
+            let ids = match item.expr {
+                Expr::Star => 0..columns.len() as u32,
+                _ => match expr_to_col_id(&item.expr, columns) {
+                    Some(id) => id..id + 1,
+                    None => 0..0,
+                },
+            };
+            for id in ids {
+                if !select.contains(&id) {
+                    select.push(id);
                 }
             }
         }
     }
+    let aggregate_query = grouped || !agg.aggregates.is_empty();
 
     // An ungrouped aggregate is one row: its ORDER BY is a no-op.
-    let single_row = plan.group_by.is_empty() && !plan.aggregates.is_empty();
-    if !query.order_by.is_empty() && !single_row {
-        if !plan.group_by.is_empty() {
-            for item in &query.order_by {
-                let target = resolve_group_order(&item.expr, columns, &query.select, &plan)?;
-                plan.group_sort.push(GroupSortKey {
-                    target,
-                    desc: item.desc,
-                });
-            }
-            plan.order_groups_by_count = !plan.group_sort.is_empty();
-        } else {
-            plan.row_order = true;
-            // Every key must be a plain column: dropping one would return rows in the wrong order.
-            for item in &query.order_by {
+    let mut sort = Vec::new();
+    if grouped || !aggregate_query {
+        for item in &query.order_by {
+            let target = if grouped {
+                group_order(&item.expr, columns, &query.select, &agg)?
+            } else {
+                // Every key must be a plain column: dropping one would return rows in the
+                // wrong order.
                 let expr = order_by_target(&item.expr, &query.select)?;
                 let column = expr_to_col_id(expr, columns).ok_or(PlanError::Unsupported(
                     "ORDER BY on a row query needs a column",
                 ))?;
-                plan.order_rows_by.push(OrderKey {
-                    column,
-                    desc: item.desc,
-                });
-            }
+                SortTarget::Column(column)
+            };
+            sort.push(SortKey {
+                target,
+                descending: item.desc,
+                nulls_first: false,
+            });
         }
     }
 
-    plan.output = output_items(&query.select, columns, &plan)?;
-    Ok(plan)
+    let output = output_items(&query.select, columns, aggregate_query.then_some(&agg))?;
+    let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
+    scanned.extend(&agg.group_by);
+    scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+    scanned.extend(&select);
+    if !aggregate_query {
+        scanned.extend(sort.iter().filter_map(|key| match key.target {
+            SortTarget::Column(column) => Some(column),
+            SortTarget::Aggregate(_) => None,
+        }));
+    }
+    scanned.sort_unstable();
+    scanned.dedup();
+    let body = if aggregate_query {
+        Body::Aggregate(agg)
+    } else {
+        // A row query whose SELECT list is exactly the scanned columns needs no projection.
+        let project = (!select.is_empty() && select != scanned).then_some(select);
+        Body::Rows { project }
+    };
+    let logical = WcolLogicalPlan {
+        table: query.from.0.to_string(),
+        columns: scanned,
+        filter,
+        body,
+        sort,
+        limit,
+    };
+    Ok((logical, output))
 }
 
 fn select_ordinal<'q, 'a>(
@@ -300,8 +226,8 @@ fn order_by_target<'q, 'a>(
 fn aggregate_index<'a>(
     expr: &Expr<'a>,
     columns: &[Column<'a>],
-    aggregates: &[Aggregate],
-) -> Option<usize> {
+    aggregates: &[AggExpr],
+) -> Option<u32> {
     let Expr::Agg {
         func,
         arg,
@@ -313,6 +239,7 @@ fn aggregate_index<'a>(
     aggregates
         .iter()
         .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, columns))
+        .map(|index| index as u32)
 }
 
 /// Result columns for the `SELECT` list. A grouped or aggregate query may only select group
@@ -320,19 +247,18 @@ fn aggregate_index<'a>(
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
     columns: &[Column<'a>],
-    plan: &QueryPlan<'a>,
+    aggregate: Option<&Aggregate>,
 ) -> Result<Vec<OutputItem>, PlanError> {
-    let aggregate_query = !plan.group_by.is_empty() || !plan.aggregates.is_empty();
     let mut out = Vec::with_capacity(select.len());
     for item in select {
-        let source = if aggregate_query {
-            if let Some(index) = aggregate_index(&item.expr, columns, &plan.aggregates) {
-                OutputSource::Aggregate(index as u32)
+        let source = if let Some(agg) = aggregate {
+            if let Some(index) = aggregate_index(&item.expr, columns, &agg.aggregates) {
+                OutputSource::Aggregate(index)
             } else {
                 let not_grouped =
                     PlanError::Unsupported("selected column is neither a key nor an aggregate");
                 let id = expr_to_col_id(&item.expr, columns).ok_or(not_grouped)?;
-                let key = plan
+                let key = agg
                     .group_by
                     .iter()
                     .position(|&column| column == id)
@@ -424,18 +350,19 @@ fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
     find_column(expr_to_col_name(expr)?, columns)
 }
 
-fn expr_to_scalar<'a>(expr: &'a Expr<'a>) -> Option<Scalar<'a>> {
+/// A literal, kept exact: an integer above 2^53 must not round through `f64`.
+fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
-        Expr::Int(value) => Some(Scalar::Int(*value)),
-        Expr::Number(value) => Some(Scalar::Number(*value)),
-        Expr::Str(value) => Some(Scalar::Text(value)),
+        Expr::Int(value) => Some(Literal::Int(*value)),
+        Expr::Number(value) => Some(Literal::float(*value)),
+        Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
             op: BinOp::Sub,
             left,
             right,
         } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Scalar::Int),
-            (Expr::Int(0), Expr::Number(value)) => Some(Scalar::Number(-value)),
+            (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
+            (Expr::Int(0), Expr::Number(value)) => Some(Literal::float(-value)),
             _ => None,
         },
         _ => None,
@@ -474,20 +401,20 @@ fn agg_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
 
 /// A grouped `ORDER BY` key: a SELECT alias, ordinal or expression, an aggregate, or a
 /// `GROUP BY` column.
-fn resolve_group_order<'a>(
+fn group_order<'a>(
     order_expr: &Expr<'a>,
     columns: &[Column<'a>],
     select: &[super::SelectItem<'a>],
-    plan: &QueryPlan<'a>,
-) -> Result<GroupSortTarget, PlanError> {
+    agg: &Aggregate,
+) -> Result<SortTarget, PlanError> {
     let expr = order_by_target(order_expr, select)?;
-    if let Some(index) = aggregate_index(expr, columns, &plan.aggregates) {
-        return Ok(GroupSortTarget::Aggregate(index));
+    if let Some(index) = aggregate_index(expr, columns, &agg.aggregates) {
+        return Ok(SortTarget::Aggregate(index));
     }
     let not_grouped = PlanError::Unsupported("ORDER BY is neither a key nor an aggregate");
     let id = expr_to_col_id(expr, columns).ok_or(not_grouped)?;
-    if plan.group_by.contains(&id) {
-        Ok(GroupSortTarget::Key(id))
+    if agg.group_by.contains(&id) {
+        Ok(SortTarget::Column(id))
     } else {
         Err(not_grouped)
     }
@@ -497,7 +424,7 @@ fn aggregate_matches_expr<'a>(
     func: AggFn,
     arg: &Expr<'a>,
     distinct: bool,
-    aggregate: &Aggregate,
+    aggregate: &AggExpr,
     columns: &[Column<'a>],
 ) -> bool {
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
@@ -521,10 +448,11 @@ fn aggregate_matches_expr<'a>(
     )
 }
 
+/// `pred` as a conjunction of predicates.
 fn collect_filters<'a>(
     pred: &'a Expr<'a>,
     columns: &[Column<'a>],
-) -> Result<Vec<Filter<'a>>, PlanError> {
+) -> Result<Vec<Predicate>, PlanError> {
     let mut out = Vec::new();
     collect_filters_impl(pred, columns, &mut out)?;
     Ok(out)
@@ -533,7 +461,7 @@ fn collect_filters<'a>(
 fn collect_filters_impl<'a>(
     pred: &'a Expr<'a>,
     columns: &[Column<'a>],
-    out: &mut Vec<Filter<'a>>,
+    out: &mut Vec<Predicate>,
 ) -> Result<(), PlanError> {
     match pred {
         Expr::And(left, right) => {
@@ -544,9 +472,9 @@ fn collect_filters_impl<'a>(
             // `col op literal`, or `literal op col` with the comparison mirrored.
             let (name, value, op) = match (
                 expr_to_col_name(left),
-                expr_to_scalar(right),
+                expr_to_literal(right),
                 expr_to_col_name(right),
-                expr_to_scalar(left),
+                expr_to_literal(left),
             ) {
                 (Some(name), Some(value), _, _) => (name, value, *op),
                 (_, _, Some(name), Some(value)) => (name, value, mirror(*op)),
@@ -557,11 +485,11 @@ fn collect_filters_impl<'a>(
                 }
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
-            out.push(Filter::Compare {
+            out.push(Predicate::Compare(Compare {
                 column,
                 op,
                 value: literal_for_column(value, column, columns)?,
-            });
+            }));
         }
         Expr::In {
             left,
@@ -571,17 +499,17 @@ fn collect_filters_impl<'a>(
             let name =
                 expr_to_col_name(left).ok_or(PlanError::Unsupported("IN on an expression"))?;
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
-            let scalars = values
+            let values = values
                 .iter()
                 .map(|value| {
-                    let scalar = expr_to_scalar(value)
+                    let literal = expr_to_literal(value)
                         .ok_or(PlanError::Unsupported("IN list item is not a literal"))?;
-                    literal_for_column(scalar, column, columns)
+                    literal_for_column(literal, column, columns)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            out.push(Filter::In {
+            out.push(Predicate::In {
                 column,
-                values: scalars,
+                values,
                 negated: *negated,
             });
         }
@@ -597,9 +525,9 @@ fn collect_filters_impl<'a>(
                 ));
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
-            out.push(Filter::Like {
+            out.push(Predicate::Like {
                 column,
-                pattern,
+                pattern: pattern.to_string(),
                 negated: *negated,
             });
         }
@@ -625,18 +553,18 @@ fn mirror(op: CmpOp) -> CmpOp {
 /// storage of Parquet `DATE` (and ClickBench `EventDate`). `'NaN'` and `'inf'` pass through
 /// for float columns. Any other text against a number is refused: the executor cannot
 /// compare them, and would otherwise match nothing.
-fn literal_for_column<'a>(
-    value: Scalar<'a>,
+fn literal_for_column(
+    value: Literal,
     column: u32,
-    columns: &[Column<'a>],
-) -> Result<Scalar<'a>, PlanError> {
-    match value {
-        Scalar::Text(text) if column_kind(column, columns) == Some(ColumnKind::Number) => {
+    columns: &[Column<'_>],
+) -> Result<Literal, PlanError> {
+    match &value {
+        Literal::Text(text) if column_kind(column, columns) == Some(ColumnKind::Number) => {
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
             date_days(text)
-                .map(Scalar::Int)
+                .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
         }
         _ => Ok(value),
@@ -698,6 +626,26 @@ mod tests {
         ]
     }
 
+    fn plan(sql: &str) -> Result<WcolLogicalPlan, PlanError> {
+        let query = parse_sql_v0(sql).unwrap();
+        plan_query(&query, &columns()).map(|(logical, _)| logical)
+    }
+
+    fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {
+        Predicate::Compare(Compare { column, op, value })
+    }
+
+    fn sort_columns(plan: &WcolLogicalPlan) -> Vec<(u32, bool)> {
+        let column = |key: &SortKey| match key.target {
+            SortTarget::Column(column) => column,
+            SortTarget::Aggregate(_) => panic!("{key:?}"),
+        };
+        plan.sort
+            .iter()
+            .map(|key| (column(key), key.descending))
+            .collect()
+    }
+
     #[test]
     fn date_literals_become_days_for_numeric_columns() {
         assert_eq!(date_days("1970-01-01"), Some(0));
@@ -706,26 +654,16 @@ mod tests {
         assert_eq!(date_days("1969-12-31"), Some(-1));
         assert_eq!(date_days("2013-02-29"), None);
         assert_eq!(date_days("2013-7-1"), None);
-        let query = parse_sql_v0(
+        let plan = plan(
             "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01' AND URL = '2013-07-01'",
         )
         .unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
         assert_eq!(
-            plan.filters[0],
-            Filter::Compare {
-                column: 0,
-                op: CmpOp::GtEq,
-                value: Scalar::Int(15_887)
-            }
-        );
-        assert_eq!(
-            plan.filters[1],
-            Filter::Compare {
-                column: 2,
-                op: CmpOp::Eq,
-                value: Scalar::Text("2013-07-01")
-            }
+            plan.filter,
+            vec![
+                compare(0, CmpOp::GtEq, Literal::Int(15_887)),
+                compare(2, CmpOp::Eq, Literal::Text("2013-07-01".into())),
+            ]
         );
     }
 
@@ -736,27 +674,14 @@ mod tests {
             "SELECT COUNT(*) FROM hits WHERE CounterID <> 'x'",
             "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, 'x')",
         ] {
-            let query = parse_sql_v0(sql).unwrap();
-            assert_eq!(
-                plan_query(&query, &columns()).err(),
-                Some(PlanError::TextForNumber),
-                "{sql}"
-            );
+            assert_eq!(plan(sql).err(), Some(PlanError::TextForNumber), "{sql}");
         }
     }
 
     #[test]
     fn literal_on_the_left_mirrors_the_comparison() {
-        let query = parse_sql_v0("SELECT COUNT(*) FROM hits WHERE 5 < CounterID").unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        assert_eq!(
-            plan.filters[0],
-            Filter::Compare {
-                column: 0,
-                op: CmpOp::Gt,
-                value: Scalar::Int(5)
-            }
-        );
+        let plan = plan("SELECT COUNT(*) FROM hits WHERE 5 < CounterID").unwrap();
+        assert_eq!(plan.filter, vec![compare(0, CmpOp::Gt, Literal::Int(5))]);
     }
 
     #[test]
@@ -766,29 +691,45 @@ mod tests {
             "SELECT COUNT(*) FROM hits WHERE length(URL) > 5",
             "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, Income)",
         ] {
-            let query = parse_sql_v0(sql).unwrap();
-            assert!(
-                matches!(
-                    plan_query(&query, &columns()),
-                    Err(PlanError::Unsupported(_))
-                ),
-                "{sql}"
-            );
+            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }
     }
 
     #[test]
     fn a_row_order_by_names_the_select_alias_first() {
         // `Income AS URL`: ORDER BY URL sorts on Income, the output column named URL.
-        let query =
-            parse_sql_v0("SELECT Income AS URL, URL AS u FROM hits ORDER BY URL, u LIMIT 3")
+        let plan_of = |sql| plan(sql).unwrap();
+        let aliased = plan_of("SELECT Income AS URL, URL AS u FROM hits ORDER BY URL, u LIMIT 3");
+        assert_eq!(sort_columns(&aliased), vec![(1, false), (2, false)]);
+        let ordinal = plan_of("SELECT URL, Income FROM hits ORDER BY 2 DESC");
+        assert_eq!(sort_columns(&ordinal), vec![(1, true)]);
+        assert_eq!(ordinal.project(), Some(&[2, 1][..]));
+    }
+
+    #[test]
+    fn an_ungrouped_aggregate_ignores_its_order_by() {
+        let plan = plan("SELECT SUM(Income) FROM hits ORDER BY 1 LIMIT 5").unwrap();
+        assert!(plan.sort.is_empty());
+        assert_eq!(
+            plan.limit,
+            Some(Limit {
+                skip: 0,
+                fetch: Some(5)
+            })
+        );
+    }
+
+    #[test]
+    fn a_grouped_order_by_names_aggregates_and_keys() {
+        let plan =
+            plan("SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC, URL LIMIT 10")
                 .unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        let keys: Vec<u32> = plan.order_rows_by.iter().map(|key| key.column).collect();
-        assert_eq!(keys, vec![1, 2]);
-        let query = parse_sql_v0("SELECT URL, Income FROM hits ORDER BY 2 DESC").unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        assert_eq!(plan.order_rows_by[0].column, 1);
+        let targets: Vec<SortTarget> = plan.sort.iter().map(|key| key.target).collect();
+        assert_eq!(
+            targets,
+            vec![SortTarget::Aggregate(0), SortTarget::Column(2)]
+        );
+        assert_eq!(plan.columns, vec![2]);
     }
 
     #[test]
@@ -797,19 +738,12 @@ mod tests {
             "SELECT URL FROM hits LIMIT 4294967296",
             "SELECT URL FROM hits LIMIT 1 OFFSET 4294967296",
         ] {
-            let query = parse_sql_v0(sql).unwrap();
-            assert!(
-                matches!(
-                    plan_query(&query, &columns()),
-                    Err(PlanError::Unsupported(_))
-                ),
-                "{sql}"
-            );
+            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }
-        let query = parse_sql_v0("SELECT URL FROM hits LIMIT 4294967295").unwrap();
+        let limit = plan("SELECT URL FROM hits LIMIT 4294967295").unwrap().limit;
         assert_eq!(
-            plan_query(&query, &columns()).unwrap().limit,
-            Some(u32::MAX)
+            limit.and_then(|limit| limit.fetch),
+            Some(u64::from(u32::MAX))
         );
     }
 
@@ -818,54 +752,62 @@ mod tests {
         assert!(parse_sql_v0("SELECT COUNT(DISTINCT *) FROM hits").is_err());
     }
 
+    fn kinds(plan: &WcolLogicalPlan) -> Vec<AggKind> {
+        let aggregates = &plan.aggregate().unwrap().aggregates;
+        aggregates.iter().map(|agg| agg.kind).collect()
+    }
+
     #[test]
     fn count_distinct_is_not_planned_as_count() {
-        let query = parse_sql_v0("SELECT COUNT(DISTINCT Income), COUNT(Income) FROM hits").unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        let kinds: Vec<AggKind> = plan.aggregates.iter().map(|a| a.kind).collect();
-        assert_eq!(kinds, vec![AggKind::CountDistinct, AggKind::Count]);
+        let plan = plan("SELECT COUNT(DISTINCT Income), COUNT(Income) FROM hits").unwrap();
+        assert_eq!(kinds(&plan), vec![AggKind::CountDistinct, AggKind::Count]);
     }
 
     #[test]
     fn star_select_expands_to_every_column_in_catalog_order() {
-        let query =
-            parse_sql_v0("SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY URL LIMIT 10")
-                .unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        assert_eq!(plan.select, vec![0, 1, 2]);
-        assert_eq!(plan.order_rows_by.len(), 1);
-        assert_eq!(plan.order_rows_by[0].column, 2);
-        assert_eq!(plan.limit, Some(10));
+        let plan =
+            plan("SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY URL LIMIT 10").unwrap();
+        assert_eq!(plan.columns, vec![0, 1, 2]);
+        assert_eq!(plan.project(), None);
+        assert_eq!(sort_columns(&plan), vec![(2, false)]);
+        assert_eq!(
+            plan.limit,
+            Some(Limit {
+                skip: 0,
+                fetch: Some(10)
+            })
+        );
     }
 
     #[test]
     fn plans_a_sum_from_names_and_types() {
-        let query = parse_sql_v0("SELECT SUM(Income) FROM hits WHERE CounterID = 62").unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        assert_eq!(plan.filters.len(), 1);
+        let plan = plan("SELECT SUM(Income) FROM hits WHERE CounterID = 62").unwrap();
+        assert_eq!(plan.filter, vec![compare(0, CmpOp::Eq, Literal::Int(62))]);
+        assert_eq!(plan.columns, vec![0, 1]);
         assert_eq!(
-            plan.filters[0],
-            Filter::Compare {
-                column: 0,
-                op: CmpOp::Eq,
-                value: Scalar::Int(62),
-            }
-        );
-        assert_eq!(
-            plan.aggregates,
-            vec![Aggregate {
-                column: Some(1),
-                kind: AggKind::Sum,
-                offset: 0,
-            }]
+            plan.body,
+            Body::Aggregate(Aggregate {
+                group_by: Vec::new(),
+                aggregates: vec![AggExpr {
+                    column: Some(1),
+                    kind: AggKind::Sum,
+                    offset: 0,
+                }],
+            })
         );
     }
 
     #[test]
+    fn aggregate_offsets_are_kept() {
+        let plan = plan("SELECT SUM(Income), SUM(Income + 1), SUM(Income - 2) FROM hits").unwrap();
+        let aggregates = &plan.aggregate().unwrap().aggregates;
+        let offsets: Vec<i8> = aggregates.iter().map(|agg| agg.offset).collect();
+        assert_eq!(offsets, vec![0, 1, -2]);
+    }
+
+    #[test]
     fn keeps_text_aggregates_for_the_executor_to_judge() {
-        let query = parse_sql_v0("SELECT SUM(URL), COUNT(*) FROM hits").unwrap();
-        let plan = plan_query(&query, &columns()).unwrap();
-        let kinds: Vec<AggKind> = plan.aggregates.iter().map(|a| a.kind).collect();
-        assert_eq!(kinds, vec![AggKind::Sum, AggKind::CountStar]);
+        let plan = plan("SELECT SUM(URL), COUNT(*) FROM hits").unwrap();
+        assert_eq!(kinds(&plan), vec![AggKind::Sum, AggKind::CountStar]);
     }
 }

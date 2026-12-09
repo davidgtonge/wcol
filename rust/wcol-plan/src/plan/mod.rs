@@ -9,7 +9,6 @@ pub mod job;
 pub mod job_plan;
 pub mod late_rows;
 pub mod logical;
-pub mod logical_from_parser;
 pub mod node_fragment;
 pub mod output_plan;
 pub mod parquet_concat;
@@ -32,7 +31,7 @@ pub use execution_graph::{
     WIRE_TAG_FOOTER_ROWS,
 };
 pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
-pub use logical_from_parser::{lower_query_plan, lower_sql_v0_to_logical};
+pub use logical::{Body, Limit, WcolLogicalPlan};
 pub use node_fragment::{node_fragments, FragmentError, FragmentStep, FragmentTail, NodeFragment};
 pub use output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job,
@@ -42,13 +41,13 @@ pub use output_plan::{
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
     estimated_distinct_groups, hash_reducer_count, lower_to_physical, AggExpr, AggKind, ByteSpan,
-    ChunkMeta, CmpOp, Compare, FetchPiece, FetchRequest, Literal, LogicalOp, LogicalRead, NodeId,
-    NodeMetrics, OpKind, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
+    ChunkMeta, CmpOp, Compare, FetchPiece, FetchRequest, Literal, LogicalRead, NodeId, NodeMetrics,
+    OpKind, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
     PlanError as PhysicalPlanError, PlannerMetrics, Predicate, SinkKind, SortKey, SortTarget,
-    TableMeta, WcolLogicalPlan, WcolPhysicalPlan,
+    TableMeta, WcolPhysicalPlan,
 };
 pub use query_dispatch::{
-    catalog_from_footer, plan_query_dispatch, plan_query_dispatch_wire, plan_query_job,
+    catalog_from_footer, plan_query_dispatch, plan_query_dispatch_wire, plan_query_job, plan_sql,
     NodeProgram, QueryDispatch,
 };
 pub use run_native::{run_native, NativeError, NativeRun, Order, SinkOutput, Wait};

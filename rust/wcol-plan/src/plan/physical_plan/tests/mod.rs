@@ -79,16 +79,42 @@ pub(super) fn bounded(column: u32, row_group: u32, min: i64, max: i64) -> ChunkM
 }
 
 pub(super) fn pruned_scan(predicates: Vec<Predicate>, chunks: Vec<ChunkMeta>) -> Vec<u32> {
-    let linear = Linear {
-        table: "respondents".into(),
-        columns: vec![0, 1],
-        steps: vec![Step::Filter(predicates)],
+    let plan = WcolLogicalPlan {
+        filter: predicates,
+        ..scan(vec![0, 1])
     };
-    resolve(0, &linear, &catalog(chunks))
+    resolve(0, &plan, &catalog(chunks))
         .unwrap()
         .iter()
         .map(|unit| unit.row_group)
         .collect()
+}
+
+/// `columns` of every row of `respondents`.
+pub(super) fn scan(columns: Vec<u32>) -> WcolLogicalPlan {
+    WcolLogicalPlan {
+        table: "respondents".into(),
+        columns,
+        filter: Vec::new(),
+        body: Body::Rows { project: None },
+        sort: Vec::new(),
+        limit: None,
+    }
+}
+
+/// [`scan`] of `columns`, grouped by `group_by` into `aggregates`.
+pub(super) fn grouped(
+    columns: Vec<u32>,
+    group_by: Vec<u32>,
+    aggregates: Vec<AggExpr>,
+) -> WcolLogicalPlan {
+    WcolLogicalPlan {
+        body: Body::Aggregate(Aggregate {
+            group_by,
+            aggregates,
+        }),
+        ..scan(columns)
+    }
 }
 
 pub(super) fn compare(column: u32, op: CmpOp, value: i64) -> Predicate {
@@ -100,44 +126,24 @@ pub(super) fn compare(column: u32, op: CmpOp, value: i64) -> Predicate {
 }
 
 pub(super) fn example() -> WcolLogicalPlan {
+    let avg = AggExpr {
+        kind: AggKind::Avg,
+        column: Some(1),
+        offset: 0,
+    };
     WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: vec![0],
-            aggregates: vec![AggExpr {
-                kind: AggKind::Avg,
-                column: Some(1),
-                offset: 0,
-            }],
-            input: Box::new(LogicalOp::Filter {
-                predicates: vec![Predicate::Compare(Compare {
-                    column: 2,
-                    op: CmpOp::Gt,
-                    value: Literal::Int(30),
-                })],
-                input: Box::new(LogicalOp::Scan {
-                    table: "respondents".into(),
-                    columns: vec![0, 1, 2],
-                }),
-            }),
-        },
+        filter: vec![compare(2, CmpOp::Gt, 30)],
+        ..grouped(vec![0, 1, 2], vec![0], vec![avg])
     }
 }
 
 pub(super) fn sum_column() -> WcolLogicalPlan {
-    WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: vec![],
-            aggregates: vec![AggExpr {
-                kind: AggKind::Sum,
-                column: Some(0),
-                offset: 0,
-            }],
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![0],
-            }),
-        },
-    }
+    let sum = AggExpr {
+        kind: AggKind::Sum,
+        column: Some(0),
+        offset: 0,
+    };
+    grouped(vec![0], Vec::new(), vec![sum])
 }
 
 pub(super) fn nearby_groups() -> Vec<ChunkMeta> {
@@ -200,17 +206,8 @@ pub(super) fn brute_min_max_load(weights: &[u64], node_count: usize) -> u64 {
 
 pub(super) fn example_two_columns() -> WcolLogicalPlan {
     WcolLogicalPlan {
-        root: LogicalOp::Filter {
-            predicates: vec![Predicate::Compare(Compare {
-                column: 1,
-                op: CmpOp::Gt,
-                value: Literal::Int(0),
-            })],
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![1, 0],
-            }),
-        },
+        filter: vec![compare(1, CmpOp::Gt, 0)],
+        ..scan(vec![0, 1])
     }
 }
 
@@ -246,20 +243,12 @@ pub(super) fn chain_has(ops: &[Operator], mut id: u32, pred: impl Fn(&OpKind) ->
 }
 
 pub(super) fn grouped_count(keys: Vec<u32>) -> WcolLogicalPlan {
-    WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: keys,
-            aggregates: vec![AggExpr {
-                kind: AggKind::CountStar,
-                column: None,
-                offset: 0,
-            }],
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![0, 1],
-            }),
-        },
-    }
+    let count = AggExpr {
+        kind: AggKind::CountStar,
+        column: None,
+        offset: 0,
+    };
+    grouped(vec![0, 1], keys, vec![count])
 }
 
 pub(super) fn million_row_keys() -> ParquetMetadataCatalog {
@@ -285,16 +274,7 @@ pub(super) fn grouped_distinct(keys: Vec<u32>, extra_count: bool) -> WcolLogical
             offset: 0,
         });
     }
-    WcolLogicalPlan {
-        root: LogicalOp::Aggregate {
-            group_by: keys,
-            aggregates,
-            input: Box::new(LogicalOp::Scan {
-                table: "respondents".into(),
-                columns: vec![0, 1],
-            }),
-        },
-    }
+    grouped(vec![0, 1], keys, aggregates)
 }
 
 /// A RegionID-like group column: too few groups to keep each one on a single reducer.

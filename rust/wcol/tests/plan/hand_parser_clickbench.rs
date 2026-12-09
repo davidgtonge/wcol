@@ -3,29 +3,12 @@
 use std::fs;
 use std::path::PathBuf;
 
-use wcol::plan::sql_parser::{Column, ColumnKind};
 use wcol::plan::{
-    lower_sql_v0_to_logical, lower_to_physical, NodeId, ParquetMetadataCatalog,
-    PhysicalPlannerConfig,
+    lower_to_physical, plan_sql, NodeId, ParquetMetadataCatalog, PhysicalPlannerConfig,
 };
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn hits_columns(footer: &wcol::formats::parquet::Plan) -> Vec<Column<'static>> {
-    footer
-        .leaves
-        .iter()
-        .map(|leaf| Column {
-            name: Box::leak(leaf.name.clone().into_boxed_str()),
-            kind: if leaf.physical == 6 || leaf.physical == 7 {
-                ColumnKind::Text
-            } else {
-                ColumnKind::Number
-            },
-        })
-        .collect()
 }
 
 #[test]
@@ -37,7 +20,6 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
     }
     let tsv = root().join("scripts/clickbench-queries.tsv");
     let (_file, footer) = wcol::open_plan(&schema).unwrap();
-    let columns = hits_columns(&footer);
     let metadata = ParquetMetadataCatalog::from_footer("hits", "hits_subset_500k.parquet", &footer);
     let nodes = [NodeId(0), NodeId(1)];
     let config = PhysicalPlannerConfig::default();
@@ -52,8 +34,8 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
             continue;
         };
         let sql = sql.trim().trim_end_matches(';');
-        let logical = match lower_sql_v0_to_logical(sql, &columns, "hits") {
-            Ok(logical) => logical,
+        let logical = match plan_sql(sql, &footer) {
+            Ok((logical, _)) => logical,
             Err(_) => {
                 skipped += 1;
                 continue;

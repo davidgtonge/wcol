@@ -29,10 +29,10 @@ pub(super) struct Unit {
 
 pub(super) fn resolve(
     scan: u32,
-    linear: &Linear,
+    plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
-    let table = find_table(metadata, &linear.table)?;
+    let table = find_table(metadata, &plan.table)?;
     let mut objects = table.objects.clone();
     objects.sort_by(|left, right| left.object_id.cmp(&right.object_id));
     if let Some(pair) = objects
@@ -41,14 +41,6 @@ pub(super) fn resolve(
     {
         return Err(PlanError::DuplicateObject(pair[0].object_id.clone()));
     }
-    let predicates: Vec<&Predicate> = linear
-        .steps
-        .iter()
-        .flat_map(|step| match step {
-            Step::Filter(predicates) => predicates.as_slice(),
-            Step::Project(_) => &[],
-        })
-        .collect();
     let groups: Vec<(&ParquetObject, u32, Vec<&ChunkMeta>)> = objects
         .iter()
         .flat_map(|object| {
@@ -63,7 +55,7 @@ pub(super) fn resolve(
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
-        .filter(|(_, _, chunks)| !no_row_can_pass(&predicates, chunks))
+        .filter(|(_, _, chunks)| !no_row_can_pass(&plan.filter, chunks))
         .collect();
     if kept.is_empty() {
         // Every row group was pruned. Keep one so the plan still has a scan, and the query
@@ -73,20 +65,20 @@ pub(super) fn resolve(
     let units = kept
         .into_iter()
         .map(|(object, row_group, chunks)| {
-            row_group_unit(scan, linear, metadata, object, *row_group, chunks)
+            row_group_unit(scan, plan, metadata, object, *row_group, chunks)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if units.is_empty() && !linear.columns.is_empty() {
-        return Err(PlanError::NoRowGroups(linear.table.clone()));
+    if units.is_empty() && !plan.columns.is_empty() {
+        return Err(PlanError::NoRowGroups(plan.table.clone()));
     }
     Ok(units)
 }
 
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer
 /// bounds of the columns they test. Only integer comparisons and `IN` lists prune.
-pub(super) fn no_row_can_pass(predicates: &[&Predicate], chunks: &[&ChunkMeta]) -> bool {
+pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
     predicates.iter().any(|predicate| {
-        let column = predicate_column(predicate);
+        let column = predicate.column();
         let Some((min, max)) = chunks
             .iter()
             .find(|chunk| chunk.column == column)
@@ -126,7 +118,7 @@ pub(super) fn int_compare_may_pass(op: CmpOp, literal: i64, min: i64, max: i64) 
 
 pub(super) fn row_group_unit(
     scan: u32,
-    linear: &Linear,
+    plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
     object: &ParquetObject,
     row_group: u32,
@@ -141,7 +133,7 @@ pub(super) fn row_group_unit(
     }
     let mut origin = chunks.iter().map(|chunk| chunk.offset).min().unwrap_or(0);
     let mut drafts = Vec::new();
-    if linear.columns.is_empty() {
+    if plan.columns.is_empty() {
         for chunk in chunks {
             if let Some(page) = chunk.dictionary_page {
                 origin = origin.min(page.offset);
@@ -149,7 +141,7 @@ pub(super) fn row_group_unit(
         }
     } else {
         // The row id is decoded from the row's position: it has no chunk to read.
-        let read = linear
+        let read = plan
             .columns
             .iter()
             .filter(|&&column| Some(column) != metadata.row_id_column());
@@ -167,7 +159,7 @@ pub(super) fn row_group_unit(
             }
             let Some(chunk) = matches.first() else {
                 return Err(PlanError::MissingColumn {
-                    table: linear.table.clone(),
+                    table: plan.table.clone(),
                     object: object.object_id.clone(),
                     row_group,
                     column,
@@ -230,7 +222,7 @@ pub(super) fn row_group_unit(
         object_id: object.object_id.clone(),
         row_group,
         rows,
-        columns: linear.columns.clone(),
+        columns: plan.columns.clone(),
         drafts,
         read_ids: Vec::new(),
         origin,

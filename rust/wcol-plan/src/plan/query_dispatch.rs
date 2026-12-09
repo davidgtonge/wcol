@@ -10,15 +10,16 @@ use crate::ir::ColumnKind;
 use crate::plan::coordinator_fragment::{CoordinatorStep, ExportColumn};
 use crate::plan::host::V2Refusal;
 use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
-use crate::plan::logical_from_parser::logical_plan_and_output_from_footer;
+use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::node_fragment::{node_fragments, NodeFragment};
 use crate::plan::physical_plan::{
-    lower_to_physical, LogicalOp, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    SinkKind, WcolLogicalPlan, WcolPhysicalPlan,
+    lower_to_physical, NodeId, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
+    WcolPhysicalPlan,
 };
 use crate::plan::result::{
     encode_result_columns, export_steps, result_columns, row_frames, ResultColumn,
 };
+use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
 use crate::program::{
     fragment_footer, size_scan, Reads, Scan, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
 };
@@ -113,12 +114,31 @@ pub fn plan_query_job(
         return Err("query needs at least one node slot".to_string());
     }
     let footer = same_schema(objects)?;
-    let (logical, output) =
-        logical_plan_and_output_from_footer(sql, footer).map_err(|err| format!("sql: {err}"))?;
+    let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
     let (dispatch, plan) = dispatch_prepared(&logical, objects, node_count, batch_rows, config)?;
     let names: Vec<String> = footer.leaves.iter().map(|leaf| leaf.name.clone()).collect();
     let columns = result_columns(&plan, Some(output.as_slice()), &names)?;
     Ok((dispatch, plan, columns))
+}
+
+/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
+pub fn plan_sql(sql: &str, footer: &Plan) -> Result<(WcolLogicalPlan, Vec<OutputItem>), String> {
+    let unsupported = |err: String| format!("sql is not supported by the planner: {err}");
+    let query =
+        parse_sql_v0(sql).map_err(|err| unsupported(format!("{} at {}", err.msg, err.at)))?;
+    let columns: Vec<Column<'_>> = footer
+        .leaves
+        .iter()
+        .map(|leaf| Column {
+            name: leaf.name.as_str(),
+            kind: if crate::ops::query::physical_type::is_bytes(leaf.physical) {
+                ColumnKind::Text
+            } else {
+                ColumnKind::Number
+            },
+        })
+        .collect();
+    plan_query(&query, &columns).map_err(|err| unsupported(err.to_string()))
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.
@@ -186,7 +206,7 @@ pub(crate) fn scans_whole(
     config: &PhysicalPlannerConfig,
 ) -> Result<bool, String> {
     let catalog = catalog_from_footer(same_schema(objects)?);
-    let metadata = ParquetMetadataCatalog::from_footers(scan_table_name(&logical.root), objects);
+    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
     let plan =
         lower_to_physical(logical, &metadata, &[NodeId(0)], config).map_err(|e| e.to_string())?;
     let fragments = node_fragments(&plan, config.fetch_depth).map_err(|err| err.to_string())?;
@@ -225,8 +245,7 @@ pub(crate) fn dispatch_prepared(
 ) -> Result<(QueryDispatch, WcolPhysicalPlan), String> {
     let footer = same_schema(objects)?;
     let mut catalog = catalog_from_footer(footer);
-    let table = scan_table_name(&logical.root);
-    let metadata = ParquetMetadataCatalog::from_footers(table, objects);
+    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
     let plan =
         lower_to_physical(logical, &metadata, &nodes, config).map_err(|err| err.to_string())?;
@@ -350,17 +369,6 @@ fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
     }
     row.set_row_count(1).map_err(|err| err.to_string())?;
     Ok(row)
-}
-
-fn scan_table_name(op: &LogicalOp) -> &str {
-    match op {
-        LogicalOp::Scan { table, .. } => table.as_str(),
-        LogicalOp::Filter { input, .. }
-        | LogicalOp::Project { input, .. }
-        | LogicalOp::Aggregate { input, .. }
-        | LogicalOp::Sort { input, .. }
-        | LogicalOp::Limit { input, .. } => scan_table_name(input),
-    }
 }
 
 fn programs_write_parquet(plan: &WcolPhysicalPlan) -> bool {

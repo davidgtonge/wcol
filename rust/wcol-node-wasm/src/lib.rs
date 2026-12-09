@@ -2,6 +2,12 @@
 
 #![deny(unused, dead_code)]
 
+/// dlmalloc grows a block in place on `realloc`, so a growing buffer never holds two copies
+/// at once (about 96 KB of Wasm, which the size budget allows for).
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 #[allow(dead_code)]
 #[used]
 static KEEP_NODE_FFI: [wcol_exec::ffi::memory::FfiSymbol;

@@ -487,6 +487,7 @@ dependencies = [
 name = "wcol-coordinator-wasm"
 version = "0.1.0"
 dependencies = [
+ "dlmalloc",
  "wcol-exec",
  "wcol-plan",
 ]
@@ -513,6 +514,7 @@ dependencies = [
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
+ "dlmalloc",
  "wcol-exec",
 ]
 

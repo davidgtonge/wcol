@@ -1,0 +1,222 @@
+# Crate layout: what is left of the migration, and where each part goes
+
+Status: approved 2026-12-09 with the adjustments below, measured against `534b7d5` on
+`scanner-v2-integration`. This answers the review of the CTO update: the crates still reflect the
+migration (`wcol-engine` beside `wcol-engine-v2`, three `-v2` suffixes), not the architecture.
+
+The aim: WCOL is a set of small computational kernels, composed into stateful tasks, composed
+into a distributed execution graph. Nothing more. A milestone, not a hard target, is about 37,000
+production lines, counted correctly.
+
+## Findings
+
+- **`wcol-engine` is not a second engine any more, but it is not a library either.** Of its
+  11,370 counted lines, 414 are a test module that `loc.py` counts as production, about 940 are
+  dead, and the remaining 10,000 or so are live code that belongs to five different owners.
+- **The dead code is the old host's operator contract and the row hash exchange.** Both were
+  deleted in a copy of the tree; the workspace builds with every target and the tests pass (see
+  [Checked](#checked)).
+- **Seven concepts have two or three definitions** (table below). The worst are a second HLL, a
+  second row-frame decoder in the planner, and two predicate vocabularies.
+- **The tasks already share one structure.** Scan, reduce and finalise are each a step function
+  from an event to an action over bounded ports. What differs is the input decoding and the
+  kernel, as it should. The one inconsistency is output: Parquet is written by the task, JSON by
+  the planner after decoding the finaliser's row frames a second time.
+- **Every crate move is a move, not a rewrite.** The only code changes beyond deletions are the
+  duplicate merges, and only those touch hot paths.
+- **`loc.py` counts test modules in their own files as production**: 985 lines at `534b7d5`
+  (`range_sort_order.rs`, three `testutil`/`testing` modules, the scan fixtures). Production Rust
+  is about 38,930 lines, not 39,919. The counter gets fixed before the final recount, and the
+  baseline is recounted with it.
+
+## Target layout
+
+| Crate | From | Owns |
+|---|---|---|
+| `wcol-data` | `wcol-engine` `stream/`, `exec/operators/`, `ir/`, `formats/parquet/stream_wcs.rs` | Canonical representations: the column view, batches, dictionaries, the selection mask's layout, the WCS1 envelope, row-frame and dictionary-frame codecs, the column catalog |
+| `wcol-predicate` | as now, plus the plan's predicate types | Predicate vocabulary, compilation, SIMD kernels, and the operations that evaluate predicates into a selection mask |
+| `wcol-parquet` | `wcol-scanner-v2`, plus `wcol-engine` `formats/parquet/` | Read, decode and write: footer, page decode, dictionaries, row-group claims, the Parquet encoder (plain and `partitionBy`), the footer plan the planner reads |
+| `wcol-aggregate` | `wcol-reducer-v2`, plus count-distinct input hashing and the HLL estimate | Group table, aggregates, sketches, combiner, partial frames, spill and merge |
+| `wcol-exec` | `wcol-engine-v2`, plus `wcol-engine` `program/`, `spill.rs`, row kernels, k-means, the JSON writer | Tasks (scan, reduce, finalise, page copy, iterative), their state, events and backpressure; the kernels they call; task programs; transport; FFI. The finaliser chooses its output encoding: JSON and Parquet are siblings there |
+| `wcol-plan` | as now, minus the native runner, the frame decoder and the JSON writer | SQL → logical → physical → task graph; the output it wants, not how to encode it |
+| `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests |
+| `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
+| `wcol-reducer-server` | `wcol-reducer` | The container reducer's HTTP server and local-disk spill, driving `wcol-exec`'s stream pool. No reduction logic of its own (checked: `engine.rs` only drives the pool) |
+
+Dependencies, all one way:
+
+```text
+wcol-data        ─
+wcol-aggregate   ─
+wcol-predicate   → wcol-data
+wcol-parquet     → wcol-data, wcol-predicate
+wcol-exec        → wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
+wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data
+entry points     → wcol-exec, and wcol-plan where they plan
+```
+
+`wcol-data` has to be its own crate because the Parquet writer reads batches and `wcol-exec`
+depends on `wcol-parquet`. `wcol-aggregate` stays free of `wcol-data`: its `agg::Input` says
+what an aggregate kernel reads (every row, presence, integers, floats, dictionary ids), not how
+the engine stores columns.
+
+### Inside `wcol-exec`
+
+`wcol-exec` takes the most code, so it must not become the old engine again. One rule:
+**tasks call kernels; kernels never call tasks.** A kernel knows nothing of the stream pool, the
+graph, transport or the host, and is tested without them.
+
+```text
+wcol-exec/src/
+  tasks/      scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
+  kernels/    project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out
+  program/    the task programs and their wire
+  transport/  ports, frames on edges, the spill protocol
+  ffi/        the exports, which each Wasm build selects
+```
+
+The exact directories matter less than the rule. Output encoders follow it too: the JSON writer
+is a finaliser output beside the Parquet encoder, and only the coordinator build links it.
+
+### One column view
+
+The scanner's `Column`, the engine's `WcolColumn` and the predicate crate's `ColView` become one
+borrowed column view in `wcol-data` that passes from the scanner straight to the predicate and
+computational kernels. It is not the narrowest of the three: it keeps physical encodings where
+they are useful. No integer is widened to `i64`, no dictionary copied and no string packed just
+to fit the common type. The selection mask's layout lives in `wcol-data`; evaluating predicates
+into it lives in `wcol-predicate`.
+
+### No pipeline trait
+
+The tasks keep one shape, by how they are written and not through a shared trait:
+
+| Stage | Scan | Reduce | Finalise |
+|---|---|---|---|
+| Open | Parquet page | Partial frame | Row or partial frame |
+| Lend | Column views | Aggregate states | Rows |
+| Compute | Filter, update | Merge, fold | Sort, rank, project |
+| Encode | Partial or row frame | Partial frame | Result |
+| Emit | Output port | Output port | Output port |
+
+Each task owns the state it needs. Each computation reads borrowed inputs and writes to output
+or retained state its caller owns.
+
+## Inventory of `wcol-engine`
+
+Production lines as `loc.py` counts them. "Users" are crates that use the module in production
+code, from their `use` statements, `for_v2.rs` (the only door `wcol-engine-v2` has) and the
+re-exports in `wcol` and `wcol-plan`.
+
+| Module | Lines | Users | Goes to | Why |
+|---|---:|---|---|---|
+| `exec/operator.rs`, `exec/runtime/{stream_io,wcol_stream}` | 151 | `wcol` re-export, tests | delete | The old host's `Operator` trait, `WcolStreamItem` and its driver. No task uses them: `wcol-engine-v2` calls the kernels directly |
+| `ops/filter.rs`, `ops/limit.rs`, `SortOp` | 212 | tests | delete | Old-host operators. Filtering is the predicate kernels in the scanner; limits are the finaliser's tail and top-k |
+| `impl Operator` on project, top-k and both Parquet encoders, and their port helpers | 211 | tests | delete | The tasks use `push_rows`/`finish_file`/`take_output` and `from_columns`/`push_batch` |
+| `ops/exchange/{hash_partition,partitioning,typed_hash}` | 329 | `wcol-plan` (a version constant) | delete | Row hash exchange is never built: `HashPartitionPlan` has no production constructor. Partials reach reducers through `wcol-reducer-v2`'s `partition_of`. The planner's `HashExchange.hash_version` field is only printed |
+| `ops/exchange/range_sort_order.rs` | 414 | test | stays a test | Test-only (`#[cfg(test)]`), counted as production. It drives the encoder through `Operator`, so it is ported to direct calls, not deleted |
+| `for_v2.rs` | 81 | `wcol-engine-v2` | delete | The boundary between the two hosts. It goes when the crate does |
+| `ops/query/hll.rs` | 189 | `wcol-engine-v2` finaliser | delete | The second HLL: `wcol-reducer-v2/src/sketch.rs` already encodes and merges the same bytes. Only `estimate` is used; it moves to `sketch.rs` |
+| `stream/batch/*`, `stream/core.rs`, `ir/` | 886 | all | `wcol-data` | Batches, column views, dictionaries, selection, WCS1 sizes, catalog |
+| `stream/wcs.rs`, `stream/projection.rs`, `exec/operators/*`, `formats/parquet/stream_wcs.rs` | 2,006 | all | `wcol-data` | The row-frame wire: envelope, `WCOLpjv1` payload, dictionary frames, row egress and ingress |
+| `formats/parquet/{encode,partitioned,schema,mod}.rs`, `ops/query/physical_type.rs` | 2,133 | `wcol-engine-v2`, `wcol-plan` | `wcol-parquet` | The writer and the footer plan belong with the reader |
+| `program/*` | 1,370 | `wcol-plan`, `wcol-engine-v2` | `wcol-exec` | Task programs and their wire. Today they are split: scan and finaliser programs are already in `wcol-engine-v2`, the rest here |
+| `program/types.rs` predicate part | ~70 | `wcol-plan`, `wcol-engine-v2` | `wcol-predicate` | `Predicate`, `Compare`, `CmpOp`, `Literal` duplicate the predicate crate's spec |
+| `spill.rs` | 95 | `wcol-engine-v2`, `wcol-plan`, `wcol-reducer` | `wcol-exec` | The task↔host spill protocol, not aggregation: the runs themselves are `wcol-reducer-v2`'s |
+| `ops/{project,sort,topk}.rs`, `ops/exchange/range_partition.rs` | 1,045 | `wcol-engine-v2` | `wcol-exec` | Row kernels the scan and finaliser run |
+| `ops/iterative*`, k-means FFI in `exec/runtime/ffi.rs` | ~1,170 | `wcol-engine-v2`, coordinator Wasm | `wcol-exec` (`kmeans` module) | The resident sink and its coordinator exports. Kept, as agreed |
+| `exec/runtime/ffi.rs` rest, `error.rs` | ~160 | Wasm crates | `wcol-exec` | Allocation and last-error exports, beside the stream pool's own FFI |
+| `ops/query/mod.rs`, `ops/query/batch/` | 523 | `wcol-engine-v2` | `wcol-aggregate` (distinct hashing), `wcol-predicate` (filter adapter), `wcol-exec` (aggregate checks) | Count-distinct input hashing is shared by combiner and reducer config; the filter adapter shrinks to nothing once there is one predicate vocabulary |
+| `formats/parquet/alloc_track.rs` | 158 | `wcol` bench, `wcol-plan` native runner | `wcol` | A native-only allocator probe |
+| module glue (`lib.rs`, `mod.rs` files) | ~120 | — | rewritten | |
+
+Also out of `wcol-plan`: `run_native/` (686 lines) is the native single-thread host, not
+planning, and goes to `wcol`; `result.rs` keeps result column names, while its row-frame decoder
+goes and its JSON writer becomes a finaliser output in `wcol-exec`.
+
+## Duplicates
+
+| Concept | Definitions | Keep |
+|---|---|---|
+| HLL sketch | `wcol-engine` `ops/query/hll.rs`, `wcol-reducer-v2` `sketch.rs` (same bytes) | `sketch.rs`, with `estimate` |
+| Row-frame decoding | `RowBatchWcsIngress`; `for_each_batch` in `wcol-plan/src/plan/result.rs` (the same envelope, dictionary and projection steps) | `RowBatchWcsIngress` |
+| Predicate vocabulary | `Predicate`/`Compare`/`CmpOp`/`Literal` in `program/types.rs`; `PredicateSpec`/`CmpOp`/`ScalarSpec` in `wcol-predicate`, joined by `to_spec` | one, in `wcol-predicate` |
+| Column view | `wcol-scanner-v2` `Column`, `wcol-engine` `WcolColumn`, `wcol-predicate` `ColView`: the same borrowed slices with presence | one, in `wcol-data` |
+| Selection mask | `wcol-predicate` `mask` (the layout), `wcol-scanner-v2` `Selection` and `wcol-engine` `SelectionMask` (both wrap `u32` words) | one layout in `wcol-data`; the predicate operations in `wcol-predicate`; the scanner's carry-over kept beside it |
+| `ColumnKind` | `wcol-engine` `ir`, `wcol-predicate`, `wcol-scanner-v2` | one, in `wcol-data` |
+| Task program codecs | `wcol-engine` `program/` and `wcol-engine-v2` (`scan_task/program.rs`, `finalise`, `reducer_v2/config.rs`) | all in `wcol-exec`, each beside its task |
+
+Not duplicates, kept: `AggKind` (what SQL asked for) beside `Agg` (the state a reducer keeps);
+`SortKey` (a plan target) beside `RowSortKey` (a resolved column); `agg::Input` beside the column
+view.
+
+## Representations between the stages
+
+| Representation | Between | Copy | Why it exists |
+|---|---|---|---|
+| Parquet page bytes | R2 → scanner | read buffer | The input |
+| Scanner columns, lent per step | scanner → scan task | none | Decoded once into the scanner's arena; the scan task borrows them until its next step |
+| Column views and batches | scan task → filter, kernels | none | Today a relabelling of the scanner's columns (adds a column id and the dictionary). With one column view this step goes |
+| Dictionaries | scanner → scan task | once per column chunk | Copied into an `Arc` so that a lent batch can name them after the scanner steps (`dictionary_copy_bytes` accounts for it) |
+| Selection | filter → combiner, row kernels | none | Packed bits; the combiner walks set bits |
+| `agg::Input` | scan task → combiner, reducer | none | What each aggregate reads |
+| Canonical key bytes | combiner, reducer table | per group | One identity for a group across key types, so partitions agree |
+| Partial frame (`V2PF`) in WCS1 `FRAME_PARTIAL` | scan → reducer → finaliser | encoded | The aggregate wire. `frame::open` checks a frame once; everything after reads it in place |
+| Row frames: WCS1 `DATA_BATCH` (`WCOLpjv1`) and dictionary frames | scan or finaliser → finaliser or coordinator | encoded | The row wire |
+| Owned batch | top-k, sort, finaliser row input, Parquet writer | copied | Where rows must outlive their source |
+| Spill run | reducer ↔ R2 | encoded | Sorted runs for the merge |
+| Task program | coordinator → nodes | encoded | One opcode stream; per-task codecs |
+| Output | finaliser → client or R2 | encoded | Parquet from the task; JSON from the planner, after decoding row frames again. JSON becomes a finaliser output beside Parquet, coordinator build only |
+
+## Order of work
+
+Each step is one commit or a short run of them, and each passes the Rust and TypeScript suites,
+the 33-query bench, the Wasm builds with their size checks, ClickBench on Miniflare, and clippy
+with no new findings. The 12 tests are ported before the deletion, so every commit stays green.
+
+1. **Delete the old operator contract and the unused exchange code** (about 940 lines), with the
+   public items nothing references.
+2. **Port the 12 tests that drive live encoders** through the old trait to the direct calls.
+3. **Reconcile the uncommitted reducer work** in the main checkout (five files in
+   `wcol-reducer-v2`) with this branch.
+4. **All crate moves and renames, with no change in behaviour**: `wcol-data`; `wcol-scanner-v2`
+   → `wcol-parquet` with the encoder and footer plan; `wcol-reducer-v2` → `wcol-aggregate`;
+   `wcol-engine-v2` → `wcol-exec` with the rest of `wcol-engine`, which is deleted with
+   `for_v2.rs`; `wcol-reducer` → `wcol-reducer-server`; `run_native` and `alloc_track` to `wcol`.
+5. **A clean baseline**: the fixed line counter (and the original baseline recounted with it),
+   correctness, bench, memory and Wasm sizes.
+6. **Merge the duplicate representations, one at a time**, each measured against the baseline:
+   the HLL, the row-frame decoder and JSON as a finaliser output, the predicate vocabulary, the
+   column view and `ColumnKind`, the selection mask, the task program codecs. The HLL and the
+   row decoder change behaviour, so they stay out of the moves.
+7. **Review dictionary ownership and the remaining intermediate copies.**
+8. **Remove migration terminology, compatibility facades and obsolete documentation**, including
+   `docs/architecture.md` and `AGENTS.md`.
+
+## Definition of done
+
+- Neither `wcol-engine` nor the old `wcol-reducer` exists.
+- No implementation crate or module carries a migration `v2` suffix.
+- Every data representation has one canonical definition.
+- Kernels are independent of execution and transport.
+- The planner does no runtime query processing.
+- The execution layer has no unnecessary representations or copies.
+- Production lines, memory and Wasm size are measured the same way each time.
+- Every query supported today still returns the right answer.
+
+## Checked
+
+In a copy of `534b7d5` with step 1 applied (old trait, drivers, `FilterOp`, `LimitOp`, `SortOp`,
+`impl Operator` blocks and row hash exchange removed; two test helpers ported; the tests of
+deleted code removed):
+
+- `cargo check --workspace --all-targets --features wcol/native` builds with no warnings outside
+  `wcol-reducer-v2/examples`, which had them before;
+- `wcol-engine`'s `#![deny(unused, dead_code)]` found no further dead private code;
+- `cargo test --workspace --features wcol/native`: 765 pass, 3 ignored, none fail. The branch
+  has 804: the 39 removed are 27 tests of deleted code (row hash exchange 20, the old driver 2,
+  `FilterOp` 3, `SortOp`'s budget 1, a filter-then-project test 1) and 12 that drive live
+  encoders through the old trait (`parquet_encode_sink` 10, `row_export` 1, `range_sort_order`
+  1). Step 1 ports those 12 rather than dropping them;
+- production lines: `wcol-engine` 11,370 → 10,017 (of the 1,353, 414 are the miscounted test
+  module), `wcol-plan` −3.

@@ -47,8 +47,6 @@ use super::program::Combine;
 use super::timings::{since, tick};
 use crate::reducer_v2::{combiner_config, schema, Unsupported};
 
-mod int_plan;
-
 /// Key parts a schema holds at most.
 const MAX_PARTS: usize = 32;
 /// Packed-id hash keys this many dictionary parts; more parts use dense slots or the
@@ -160,10 +158,6 @@ pub(super) struct CombineOutput {
     update_ns: u64,
     flush_ns: u64,
     resume_ns: u64,
-    /// Keyless integer aggregates compiled onto shared [`int_plan::FoldPlan`] statistics.
-    fold: Option<int_plan::FoldPlan>,
-    /// One schema-shaped partial, filled by the fold then merged once per batch.
-    fold_row: Box<[u64]>,
 }
 
 /// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
@@ -634,11 +628,6 @@ impl CombineOutput {
         }
         let offsets = inputs.aggs.iter().map(|agg| agg.offset);
         let aggs: Vec<(Agg, i8)> = schema.aggs().iter().copied().zip(offsets).collect();
-        let fold = int_plan::compile(schema.key_parts(), &aggs, &inputs.aggs);
-        let fold_row = match fold.is_some() {
-            true => vec![0u64; schema.row_words()].into_boxed_slice(),
-            false => Box::from([]),
-        };
         let places = Places {
             keys: Vec::with_capacity(inputs.keys.len()),
             aggs: Vec::with_capacity(inputs.aggs.len()),
@@ -660,8 +649,6 @@ impl CombineOutput {
             update_ns: 0,
             flush_ns: 0,
             resume_ns: 0,
-            fold,
-            fold_row,
         })
     }
 
@@ -752,8 +739,6 @@ impl CombineOutput {
             update_ns,
             flush_ns,
             resume_ns,
-            fold,
-            fold_row,
             ..
         } = self;
         place(places, inputs, batch)?;
@@ -780,17 +765,9 @@ impl CombineOutput {
             let looked_up = segment.look_up(combiner);
             *lookup_ns += since(started);
             let started = tick();
-            let stopped = looked_up.map_err(Failed::Combiner).and_then(|()| {
-                segment.update(
-                    combiner,
-                    aggs,
-                    &inputs.aggs,
-                    columns,
-                    row..end,
-                    fold.as_ref(),
-                    fold_row,
-                )
-            });
+            let stopped = looked_up
+                .map_err(Failed::Combiner)
+                .and_then(|()| segment.update(combiner, aggs, columns, row..end));
             *update_ns += since(started);
             match stopped.map_err(|failed| failed.describe(inputs))? {
                 Some(at) => {
@@ -1189,29 +1166,15 @@ impl Keyed {
         &mut self,
         combiner: &mut Combiner,
         aggs: &[(Agg, i8)],
-        agg_inputs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-        fold: Option<&int_plan::FoldPlan>,
-        fold_row: &mut [u64],
     ) -> Result<Option<usize>, Failed> {
         let stop = self.groups_of(rows.clone());
         let taken = match stop > rows.start {
-            true => match fold {
-                Some(plan) => {
-                    let groups = &self.groups[rows.start..stop];
-                    plan.fill(aggs, agg_inputs, columns, groups, fold_row)?;
-                    if let Some(group) = groups.iter().copied().find(|&g| g != NO_GROUP) {
-                        combiner.merge_group(group, fold_row)?;
-                    }
-                    combiner.count_inputs((stop - rows.start) as u64);
-                    stop - rows.start
-                }
-                None => {
-                    let values = inputs(aggs, columns, rows.start..stop)?;
-                    combiner.update(&self.groups[rows.start..stop], &values)?
-                }
-            },
+            true => {
+                let values = inputs(aggs, columns, rows.start..stop)?;
+                combiner.update(&self.groups[rows.start..stop], &values)?
+            }
             false => 0,
         };
         let at = rows.start + taken;

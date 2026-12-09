@@ -28,8 +28,8 @@ reclassified by hand (see "Counting").
 
 ## Progress
 
-Production Rust is **40,258** lines after step 6 (2026-12-09): 40,386 after step 5, 41,894
-after step 4, 61,751 after step 3, and 61,662 after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
+Production Rust is **39,919** lines after step 6 and its follow-up (2026-12-09): 40,258 after
+step 6's own commits, 40,386 after step 5, 41,894 after step 4, 61,751 after step 3, and 61,662 after steps 1 and 2 (2026-12-08), down from 64,243. The count uses the same script and
 reclassifications as "Counting" below.
 
 **Step 1** (`c672fd6`, −197): this commit fixed the fused-predicate bug and deleted the fallback.
@@ -214,11 +214,8 @@ The node Wasm is 999,099 bytes, 372,476 gzipped (1,036,214 / 397,700 with gzip p
 coordinator Wasm is 1,665,754 bytes, 629,608 gzipped.
 
 Left as they were, and why:
-- **`int_plan` and `int_fold`** (about 680 lines with their tests). After `2a09890` they are no
-  faster overall: Q1, Q2, Q3 and Q7 on the 2M subset take 25.7 ms without them and 25.8 ms with
-  them, 10 runs each. But Q1, a filtered `COUNT(*)`, is 0.5 ms (12%) slower without them.
-  `agg::update` walks a selective filter's one-row runs, where the fold counts the selection's
-  set bits. They can go once `agg::update` counts kept rows from the selection.
+- **`int_plan` and `int_fold`**, at first: without them Q1, a filtered `COUNT(*)`, was 0.5 ms
+  (12%) slower on the 2M subset. The follow-up below deleted them.
 - **The reducer's drain onto the combiner's.** Encoding output takes at most 0.1 ms in any bench
   query, and the reducer's finalize time is the rank cut: almost every query has a `LIMIT`. A
   table drain would be a second output path beside the pass that pairs need, for no measurable
@@ -238,6 +235,51 @@ At `075d77f`, all of these pass:
 - the TypeScript suite: 157 pass, 1 skipped;
 - clippy, with no new findings;
 - `RUNS=3 npm run bench:native`: 33 of 33 matched, 471 ms in all against 482 ms at the merge;
+- `npm run clickbench:local`: 52 queries ran, none failed, and 3 are unsupported;
+- in Parquet mode, 51 exported, and only Q0 and Q6 fail, as before.
+
+**Step 6 follow-up** (the commit with this note, −339) deleted `int_plan` and `int_fold`, the
+keyless integer fold beside `agg::update`, with `Combiner::merge_group` and `count_inputs`: 695
+lines with their tests. Two changes to `agg::update` let it do the fold's work as fast:
+- a run that needs only its count counts its kept rows without a branch;
+- a batch whose kept rows are all one group's, as a keyless batch's are, is found to be one run
+  sixteen rows at a time (`sole_run`).
+
+Before, a branch per row searched a keyless batch for its run's end. That search, not a walk of
+one-row runs as the note above guessed, is what made Q1 slower. Searching every run's end sixteen
+rows at a time made grouped queries slower instead (Q32's updates, 3.5 to 14 ms). So the check is
+made once per batch, and it stops at the first sixteen rows that hold a second group.
+
+On the 2M subset, with and without the fold, alternating, 10 runs each:
+
+| Query | With the fold | Without | Update time |
+|---|---:|---:|---:|
+| Q1 | 4.11–4.25 ms | 4.12–4.19 ms | 1.06–1.09 → 1.04–1.05 ms |
+| Q2 | 11 ms | 8.8–9.1 ms | 5.8–5.9 → 4.0 ms |
+| Q3 | 7.9 ms | 6.3–6.5 ms | 3.5 → 2.0 ms |
+| Q7 | 4.3–4.4 ms | 4.1–4.2 ms | 0.96–0.97 → 0.82–0.83 ms |
+
+Grouped queries are unchanged. In alternating full bench runs against `075d77f`'s `agg.rs`,
+Q33's update takes 1.72 ms before and 1.73 ms after, and Q32's 3.7–4.0 ms and 3.8–3.9 ms. The
+bench's summed update time is 26.9 ms before and 26.5 ms after.
+
+| Crate | Step 6 | Follow-up |
+|---|---:|---:|
+| wcol-engine-v2 | 6,404 | 6,144 |
+| wcol-reducer-v2 | 5,152 | 5,073 |
+| **Total** | **40,258** | **39,919** |
+
+The node Wasm is 983,615 bytes, 366,754 gzipped (1,020,700 / 391,563 with gzip pages). The
+coordinator Wasm is 1,650,934 bytes, 624,026 gzipped.
+
+All of these pass:
+- the Rust suite (804 tests: the deleted files' 12 went, and one tests runs across the sixteen-row
+  chunks);
+- the TypeScript suite: 157 pass, 1 skipped;
+- clippy, with one finding fewer (engine-v2's eight-argument `update`);
+- `RUNS=3 npm run bench:native`: 33 of 33 matched. The machine was busy (load average 3.5 to 6),
+  and totals of identical runs differed by up to 15%, so the times above come from alternating
+  runs;
 - `npm run clickbench:local`: 52 queries ran, none failed, and 3 are unsupported;
 - in Parquet mode, 51 exported, and only Q0 and Q6 fail, as before.
 
@@ -450,8 +492,8 @@ saves 150–250 lines:
 - three raw-value-to-state paths beside `agg::update`: `encode_one`, `int_fold`, `int_plan`.
 
 (Step 6 did all but the last: one frame splitter and fit loop, `schema::key_len`, one
-`FrameStats`, and `table::group` for both. `encode_one` is the forwarding path's encoder, and
-`int_fold`/`int_plan` still win on filtered `COUNT(*)`; see "Progress".)
+`FrameStats`, and `table::group` for both. Its follow-up deleted `int_fold` and `int_plan`;
+`encode_one` is the forwarding path's encoder. See "Progress".)
 
 The structural win is the drain. A reducer that never spilled copies each group three times before
 the host copies it (`spill.rs:394-405`, `frame.rs:145-170`, `frame.rs:197`); the combiner copies

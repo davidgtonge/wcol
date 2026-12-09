@@ -90,9 +90,8 @@ Checked in `wcol-phase6`:
      planning error, never a fallback.
 3. **One pure step per batch,** for each output:
    - **Combine:**
-     - The kept rows' keys go to `Combiner::group_ids`, and their raw values to `update` (or a
-       fold's partial to `merge_group`). A short take means flush, drain, then ask again for
-       the rest.
+     - The kept rows' keys go to `Combiner::group_ids`, and their raw values to `update`. A
+       short take means flush, drain, then ask again for the rest.
      - `pass` counts the selected rows.
    - **Rows:**
      - project copies the selected rows once;

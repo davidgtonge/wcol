@@ -1264,7 +1264,6 @@ fn keyless_integer_offsets_share_one_column_fold() {
     aggregates.extend((0..90).map(|k| agg(AggKind::Sum, Some(0), k as i8)));
     let job = combine(vec![], aggregates, 4 << 20);
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
-    assert!(output.fold.is_some(), "keyless integer aggregates compile");
     let (frames, _) = run(&mut output, &batch, &selection, 1);
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     let mut merged = vec![Stat::default(); schema.aggs().len()];
@@ -1326,7 +1325,6 @@ fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
         4 << 20,
     );
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
-    assert!(output.fold.is_some());
     let selection = SelectionMask::all(n);
     let (frames, _) = run(&mut output, &batch, &selection, 1);
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
@@ -1391,7 +1389,6 @@ fn take_keyless(
     };
     let job = keyless_job(aggregates);
     let mut output = CombineOutput::open(&job, &catalog, SLOT, values.len().max(1)).unwrap();
-    assert!(output.fold.is_some());
     let (frames, _) = run(&mut output, &batch, selection, 1);
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     merge_frames(&schema, &frames)
@@ -1488,7 +1485,6 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     let right = [i64::MIN, 12];
     let nulls = [1, 1];
     let mut output = CombineOutput::open(&job, &catalog, SLOT, 2).unwrap();
-    assert!(output.fold.is_some());
     let left_cols = [WcolColumn::I64 {
         column: 0,
         values: &left,

@@ -18,7 +18,7 @@
 //! the same one. The hash is xxh3, seeded: independent of the table's own index hash, so a
 //! reducer's groups do not crowd its table's slots.
 
-use crate::agg::{merge_row, update, update_sketches, Agg, AggError, Input};
+use crate::agg::{update, update_sketches, Agg, AggError, Input};
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
 use crate::schema::Schema;
@@ -531,26 +531,6 @@ impl Combiner {
         Ok(n)
     }
 
-    /// Merge one schema-shaped partial `src` into `group`. Integer folds use this once per
-    /// batch instead of [`Self::update`] per row per aggregate.
-    pub fn merge_group(&mut self, group: u32, src: &[u64]) -> Result<(), CombineError> {
-        if self.drain.busy() {
-            return Err(CombineError::Flushing);
-        }
-        let rw = self.config.schema.row_words();
-        if src.len() != rw {
-            return Err(CombineError::Internal("a full row"));
-        }
-        let aggs = self.config.schema.aggs();
-        let (rows, arena) = self
-            .table
-            .as_mut()
-            .ok_or(CombineError::Internal("updates are for local combining"))?
-            .states_mut();
-        let dst = &mut rows[(group as usize) * rw..][..rw];
-        merge_row(aggs, dst, arena, src, &[]).map_err(CombineError::Agg)
-    }
-
     /// `KeyTooLong` unless every key fits a frame of the config's: string keys may not.
     fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
         let schema = &self.config.schema;
@@ -611,11 +591,6 @@ impl Combiner {
             partition: run_at(&self.starts, 0),
             passed,
         };
-    }
-
-    /// Rows applied through a fold: [`Self::merge_group`] does not count them.
-    pub fn count_inputs(&mut self, n: u64) {
-        self.stats.rows += n;
     }
 
     /// One-way: local combining that did not shrink over [`ADAPT_WINDOW`] rows becomes

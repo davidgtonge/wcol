@@ -347,10 +347,11 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
 
 /// The runs of `groups`: each a group and its rows, from one of the group's rows up to the next
 /// row of another. A run's other rows are [`NO_GROUP`]'s, so it folds in registers and writes
-/// its group's state once; a keyless batch is one run.
+/// its group's state once; a keyless batch is one run ([`sole_run`]).
 fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
-    let mut start = 0;
-    core::iter::from_fn(move || {
+    let sole = sole_run(groups);
+    let mut start = if sole.is_some() { groups.len() } else { 0 };
+    let each = core::iter::from_fn(move || {
         let first = start + groups[start..].iter().position(|&g| g != NO_GROUP)?;
         let g = groups[first];
         let next = groups[first + 1..]
@@ -358,7 +359,24 @@ fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
             .position(|&h| h != g && h != NO_GROUP);
         start = next.map_or(groups.len(), |p| first + 1 + p);
         Some((g as usize, first..start))
-    })
+    });
+    sole.into_iter().chain(each)
+}
+
+/// The one run of `groups` if its kept rows are all one group's, as a keyless batch's are:
+/// checked sixteen rows at a time without a branch, where a row at a time a branch decides
+/// each. A batch of many groups stops at the first sixteen with a second, so its runs, many of
+/// one or a few rows, are found a row at a time and pay nothing for this.
+fn sole_run(groups: &[u32]) -> Option<(usize, Range<usize>)> {
+    let first = groups.iter().position(|&g| g != NO_GROUP)?;
+    let g = groups[first];
+    let other = |h: u32| (h != g) & (h != NO_GROUP);
+    let (chunks, rest) = groups[first + 1..].as_chunks::<16>();
+    let mixed = chunks
+        .iter()
+        .any(|chunk| chunk.iter().fold(false, |any, &h| any | other(h)))
+        || rest.iter().any(|&h| other(h));
+    (!mixed).then_some((g as usize, first..groups.len()))
 }
 
 /// A run's present values of one input, which its COUNTs and integer SUMs, MINs and MAXes share,
@@ -400,9 +418,9 @@ fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
     use Input::*;
     let groups = &groups[rows.clone()];
     match input {
-        Rows => fold_ints::<false, false>(groups, None, |_| 0),
+        Rows => count_kept(groups, None),
         Present(present) | Float { present, .. } | FloatDict { present, .. } => {
-            fold_ints::<false, false>(groups, Some(&present[rows]), |_| 0)
+            count_kept(groups, Some(&present[rows]))
         }
         Int { values, present } => {
             let values = &values[rows.clone()];
@@ -420,42 +438,60 @@ fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
 }
 
 fn fold_needed(need: Need, groups: &[u32], present: &[u8], value: impl Fn(usize) -> i64) -> Ints {
-    let present = Some(present);
     match (need.sum, need.min_max) {
-        (false, false) => fold_ints::<false, false>(groups, present, value),
+        (false, false) => count_kept(groups, Some(present)),
         (true, false) => fold_ints::<true, false>(groups, present, value),
         (false, true) => fold_ints::<false, true>(groups, present, value),
         (true, true) => fold_ints::<true, true>(groups, present, value),
     }
 }
 
+/// No values yet: the start of every fold.
+const NO_INTS: Ints = Ints {
+    count: 0,
+    sum: 0,
+    min: i64::MAX,
+    max: i64::MIN,
+};
+
+/// The [`Ints`] of a run that needs only its count: its kept rows, those `present` says are not
+/// NULL if given. One comparison a row and no branch, so it vectorizes: a filtered `COUNT(*)`
+/// is mostly dropped rows.
+fn count_kept(groups: &[u32], present: Option<&[u8]>) -> Ints {
+    let count = match present {
+        None => groups.iter().filter(|&&g| g != NO_GROUP).count(),
+        Some(present) => groups
+            .iter()
+            .zip(present)
+            .filter(|&(&g, &p)| (g != NO_GROUP) & (p != 0))
+            .count(),
+    };
+    Ints {
+        count: count as u64,
+        ..NO_INTS
+    }
+}
+
 /// The [`Ints`] of a run, `groups` and `present` its rows' and `value(i)` its row `i`'s: the
-/// count always, the sum if `SUM`, the least and greatest if `MIN_MAX`.
+/// count, the sum if `SUM`, the least and greatest if `MIN_MAX`.
 fn fold_ints<const SUM: bool, const MIN_MAX: bool>(
     groups: &[u32],
-    present: Option<&[u8]>,
+    present: &[u8],
     value: impl Fn(usize) -> i64,
 ) -> Ints {
-    let mut f = Ints {
-        count: 0,
-        sum: 0,
-        min: i64::MAX,
-        max: i64::MIN,
-    };
+    let mut f = NO_INTS;
     // A batch has fewer than 2^64 rows, so its sum of `i64`s fits `i128`.
-    for (i, &g) in groups.iter().enumerate() {
-        let keep = (g != NO_GROUP) & present.is_none_or(|p| p[i] != 0);
+    for (i, (&g, &p)) in groups.iter().zip(present).enumerate() {
+        let keep = (g != NO_GROUP) & (p != 0);
         f.count += u64::from(keep);
-        if SUM || MIN_MAX {
-            // A NULL's value is not read: a dictionary's id for it need not be an entry's.
-            let v = if keep { value(i) } else { 0 };
-            if SUM {
-                f.sum += i128::from(v);
-            }
-            if MIN_MAX {
-                f.min = if keep { f.min.min(v) } else { f.min };
-                f.max = if keep { f.max.max(v) } else { f.max };
-            }
+        // A NULL's value is not read: a dictionary's id for it need not be an entry's.
+        let v = if keep { value(i) } else { 0 };
+        if SUM {
+            f.sum += i128::from(v);
+        }
+        if MIN_MAX {
+            f.min = if keep { f.min.min(v) } else { f.min };
+            f.max = if keep { f.max.max(v) } else { f.max };
         }
     }
     f
@@ -1604,6 +1640,23 @@ mod tests {
         ];
         for (groups, expect) in cases {
             assert_eq!(runs(&groups).collect::<Vec<_>>(), expect, "{groups:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_ends_and_the_first_begins_wherever_they_fall_in_a_long_batch() {
+        const X: u32 = NO_GROUP;
+        for len in 1..80 {
+            for p in 0..len {
+                let mut groups = vec![X; len];
+                groups[p] = 0;
+                assert_eq!(runs(&groups).collect::<Vec<_>>(), [(0, p..len)]);
+                if p > 0 {
+                    groups[0] = 1;
+                    let expect = [(1, 0..p), (0, p..len)];
+                    assert_eq!(runs(&groups).collect::<Vec<_>>(), expect, "{len} {p}");
+                }
+            }
         }
     }
 

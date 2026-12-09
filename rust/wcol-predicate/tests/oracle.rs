@@ -5,7 +5,7 @@ use wcol_predicate::batch::ColView;
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::mask::{count, for_each_set, full_mask};
-use wcol_predicate::spec::{CmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
+use wcol_predicate::spec::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
 use wcol_predicate::text::TextPred;
 use wcol_predicate::{compile, evaluate_conjunction, scratch_for};
 
@@ -41,7 +41,7 @@ fn selected(mask: &[u32]) -> Vec<usize> {
     rows
 }
 
-fn eval_int(spec: PredicateSpec, values: &[i64]) -> Vec<usize> {
+fn eval_int(spec: Predicate, values: &[i64]) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[int_meta()]).expect("compiles");
     let view = ColView::I64 {
@@ -54,7 +54,7 @@ fn eval_int(spec: PredicateSpec, values: &[i64]) -> Vec<usize> {
     selected(&mask)
 }
 
-fn eval_float(spec: PredicateSpec, values: &[f64]) -> Vec<usize> {
+fn eval_float(spec: Predicate, values: &[f64]) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[float_meta()]).expect("compiles");
     let view = ColView::F64 {
@@ -67,7 +67,7 @@ fn eval_float(spec: PredicateSpec, values: &[f64]) -> Vec<usize> {
     selected(&mask)
 }
 
-fn eval_text(spec: PredicateSpec, values: &[&str]) -> Vec<usize> {
+fn eval_text(spec: Predicate, values: &[&str]) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
@@ -91,37 +91,37 @@ fn eval_text(spec: PredicateSpec, values: &[&str]) -> Vec<usize> {
 #[test]
 fn every_int_compare_and_in_shape() {
     let values: Vec<i64> = (0..16).collect();
-    let spec = |op, v| PredicateSpec::Compare {
+    let spec = |op, v| Predicate::Compare {
         column: 0,
         op,
-        value: ScalarSpec::Int(v),
+        value: Literal::Int(v),
     };
     assert_eq!(eval_int(spec(CmpOp::Eq, 3), &values), vec![3]);
     assert_eq!(
-        eval_int(spec(CmpOp::Ne, 0), &values),
+        eval_int(spec(CmpOp::NotEq, 0), &values),
         (1..16).collect::<Vec<_>>()
     );
     assert_eq!(eval_int(spec(CmpOp::Lt, 3), &values), vec![0, 1, 2]);
-    assert_eq!(eval_int(spec(CmpOp::Le, 3), &values), vec![0, 1, 2, 3]);
+    assert_eq!(eval_int(spec(CmpOp::LtEq, 3), &values), vec![0, 1, 2, 3]);
     assert_eq!(eval_int(spec(CmpOp::Gt, 13), &values), vec![14, 15]);
-    assert_eq!(eval_int(spec(CmpOp::Ge, 14), &values), vec![14, 15]);
+    assert_eq!(eval_int(spec(CmpOp::GtEq, 14), &values), vec![14, 15]);
 
-    let small = PredicateSpec::In {
+    let small = Predicate::In {
         column: 0,
-        values: vec![ScalarSpec::Int(1), ScalarSpec::Int(4)],
+        values: vec![Literal::Int(1), Literal::Int(4)],
         negated: false,
     };
     assert_eq!(eval_int(small, &values), vec![1, 4]);
 
-    let many: Vec<ScalarSpec> = (0..12).map(ScalarSpec::Int).collect();
-    let set = PredicateSpec::In {
+    let many: Vec<Literal> = (0..12).map(Literal::Int).collect();
+    let set = Predicate::In {
         column: 0,
         values: many,
         negated: false,
     };
     assert_eq!(eval_int(set, &values), (0..12).collect::<Vec<_>>());
 
-    let empty = PredicateSpec::In {
+    let empty = Predicate::In {
         column: 0,
         values: vec![],
         negated: false,
@@ -133,10 +133,10 @@ fn every_int_compare_and_in_shape() {
 fn int_nulls_are_dropped() {
     let values = [1i64, 2, 3];
     let present = [1u8, 0, 1];
-    let spec = PredicateSpec::Compare {
+    let spec = Predicate::Compare {
         column: 0,
         op: CmpOp::Gt,
-        value: ScalarSpec::Int(0),
+        value: Literal::Int(0),
     };
     let filters = compile(&[spec], &[int_meta()]).unwrap();
     let view = ColView::I64 {
@@ -152,17 +152,17 @@ fn int_nulls_are_dropped() {
 #[test]
 fn every_float_compare_and_in_shape() {
     let values = [f64::NEG_INFINITY, -1.0, 0.0, 1.0, f64::INFINITY];
-    let spec = |op, v| PredicateSpec::Compare {
+    let spec = |op, v| Predicate::Compare {
         column: 0,
         op,
-        value: ScalarSpec::Number(v),
+        value: Literal::float(v),
     };
     assert_eq!(eval_float(spec(CmpOp::Eq, 0.0), &values), vec![2]);
     assert_eq!(eval_float(spec(CmpOp::Gt, 0.0), &values), vec![3, 4]);
     assert_eq!(eval_float(spec(CmpOp::Lt, 0.0), &values), vec![0, 1]);
-    let inn = PredicateSpec::In {
+    let inn = Predicate::In {
         column: 0,
-        values: vec![ScalarSpec::Number(-1.0), ScalarSpec::Number(1.0)],
+        values: vec![Literal::float(-1.0), Literal::float(1.0)],
         negated: false,
     };
     assert_eq!(eval_float(inn, &values), vec![1, 3]);
@@ -171,26 +171,26 @@ fn every_float_compare_and_in_shape() {
 #[test]
 fn every_text_compare_in_and_like_shape() {
     let values: &[&str] = &["", "aa", "ab", "ba", "abc", "zzz"];
-    let spec = |op, t: &str| PredicateSpec::Compare {
+    let spec = |op, t: &str| Predicate::Compare {
         column: 0,
         op,
-        value: ScalarSpec::Text(t.into()),
+        value: Literal::Text(t.into()),
     };
     assert_eq!(eval_text(spec(CmpOp::Eq, "ab"), values), vec![2]);
     assert_eq!(eval_text(spec(CmpOp::Eq, ""), values), vec![0]);
-    assert_eq!(eval_text(spec(CmpOp::Ne, ""), values), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        eval_text(spec(CmpOp::NotEq, ""), values),
+        vec![1, 2, 3, 4, 5]
+    );
 
-    let inn = PredicateSpec::In {
+    let inn = Predicate::In {
         column: 0,
-        values: vec![
-            ScalarSpec::Text("aa".into()),
-            ScalarSpec::Text("abc".into()),
-        ],
+        values: vec![Literal::Text("aa".into()), Literal::Text("abc".into())],
         negated: false,
     };
     assert_eq!(eval_text(inn, values), vec![1, 4]);
 
-    let like = |pattern: &str| PredicateSpec::Like {
+    let like = |pattern: &str| Predicate::Like {
         column: 0,
         pattern: pattern.into(),
         negated: false,
@@ -210,7 +210,7 @@ fn compiled_int_pred_variants_cover_the_enum() {
         IntPred::Range { lo: 1, hi: 1 }
     ));
     assert!(matches!(
-        wcol_predicate::integer::int_pred(CmpOp::Ne, 1),
+        wcol_predicate::integer::int_pred(CmpOp::NotEq, 1),
         IntPred::NotEq(1)
     ));
     assert!(matches!(
@@ -218,10 +218,10 @@ fn compiled_int_pred_variants_cover_the_enum() {
         IntPred::Never
     ));
     assert!(matches!(
-        wcol_predicate::integer::compile_in(&[ScalarSpec::Int(1)]),
+        wcol_predicate::integer::compile_in(&[Literal::Int(1)]),
         IntPred::InSmall(_)
     ));
-    let many: Vec<ScalarSpec> = (0..12).map(ScalarSpec::Int).collect();
+    let many: Vec<Literal> = (0..12).map(Literal::Int).collect();
     assert!(matches!(
         wcol_predicate::integer::compile_in(&many),
         IntPred::InSet(_)
@@ -230,16 +230,16 @@ fn compiled_int_pred_variants_cover_the_enum() {
 
 #[test]
 fn compiled_float_pred_variants_cover_the_enum() {
-    let eq = wcol_predicate::float::compile_compare(CmpOp::Eq, &ScalarSpec::Number(1.0)).unwrap();
+    let eq = wcol_predicate::float::compile_compare(CmpOp::Eq, &Literal::float(1.0)).unwrap();
     assert!(matches!(eq, FloatPred::Range { .. }));
-    let ne = wcol_predicate::float::compile_compare(CmpOp::Ne, &ScalarSpec::Number(1.0)).unwrap();
+    let ne = wcol_predicate::float::compile_compare(CmpOp::NotEq, &Literal::float(1.0)).unwrap();
     assert!(matches!(ne, FloatPred::NotEq(_)));
     assert!(matches!(
         wcol_predicate::float::compile_in(&[]),
         FloatPred::Never
     ));
     assert!(matches!(
-        wcol_predicate::float::compile_in(&[ScalarSpec::Number(1.0)]),
+        wcol_predicate::float::compile_in(&[Literal::float(1.0)]),
         FloatPred::In(_)
     ));
 }
@@ -252,7 +252,7 @@ fn compiled_text_pred_variants_cover_the_enum() {
         TextPred::Eq(_)
     ));
     assert!(matches!(
-        compile_text_compare(CmpOp::Ne, "x").unwrap(),
+        compile_text_compare(CmpOp::NotEq, "x").unwrap(),
         TextPred::Ne(_)
     ));
     assert!(matches!(
@@ -275,15 +275,15 @@ fn conjunction_uses_keep_row_null_semantics() {
     let values = [10i64, 20, 30];
     let present = [1u8, 0, 1];
     let specs = [
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 0,
             op: CmpOp::Gt,
-            value: ScalarSpec::Int(0),
+            value: Literal::Int(0),
         },
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 0,
             op: CmpOp::Lt,
-            value: ScalarSpec::Int(25),
+            value: Literal::Int(25),
         },
     ];
     let filters = compile(&specs, &[int_meta()]).unwrap();
@@ -301,15 +301,15 @@ fn conjunction_uses_keep_row_null_semantics() {
 #[test]
 fn same_column_integer_ranges_merge() {
     let specs = [
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 0,
             op: CmpOp::Gt,
-            value: ScalarSpec::Int(20),
+            value: Literal::Int(20),
         },
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 0,
             op: CmpOp::Lt,
-            value: ScalarSpec::Int(60),
+            value: Literal::Int(60),
         },
     ];
     let filters = compile(&specs, &[int_meta()]).unwrap();
@@ -326,9 +326,9 @@ fn same_column_integer_ranges_merge() {
 #[test]
 fn integer_in_accepts_exact_i64_near_max() {
     let near_max = 9_223_372_036_854_773_760.0;
-    let spec = PredicateSpec::In {
+    let spec = Predicate::In {
         column: 0,
-        values: vec![ScalarSpec::Number(near_max)],
+        values: vec![Literal::float(near_max)],
         negated: false,
     };
     let values = [near_max as i64, 0];
@@ -338,10 +338,10 @@ fn integer_in_accepts_exact_i64_near_max() {
 #[test]
 fn numeric_dictionary_skips_null_ids() {
     use std::sync::Arc;
-    let spec = PredicateSpec::Compare {
+    let spec = Predicate::Compare {
         column: 0,
         op: CmpOp::Eq,
-        value: ScalarSpec::Int(7),
+        value: Literal::Int(7),
     };
     let filters = compile(&[spec], &[int_meta()]).unwrap();
     let entries = Arc::new(vec![7i64, 8]);

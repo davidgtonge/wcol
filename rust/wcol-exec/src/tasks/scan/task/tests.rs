@@ -1,9 +1,7 @@
 use super::*;
 use crate::program::scan::fixtures::{catalog, two_row_groups};
 use crate::program::scan::ScanV2;
-use crate::program::types::{
-    AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
-};
+use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
@@ -11,6 +9,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::SelectionMask;
 use wcol_data::{WcolBatch, WcolColumn};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
@@ -65,11 +64,11 @@ fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
 }
 
 fn gt_zero() -> Predicate {
-    Predicate::Compare(Compare {
+    Predicate::Compare {
         column: 0,
         op: CmpOp::Gt,
         value: Literal::Int(0),
-    })
+    }
 }
 
 /// A combine writes a port per partition, its frames at most a slot: a slot too small for

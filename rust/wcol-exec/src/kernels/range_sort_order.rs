@@ -10,9 +10,10 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use super::{compare_composite, row_composite, split_owned_batch, RangePartitionPlan};
 use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
-use crate::program::types::{Literal, SortKey, SortTarget};
+use crate::program::types::{SortKey, SortTarget};
 use wcol_data::{OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig};
+use wcol_predicate::Literal;
 
 type Cell = Option<i64>;
 type Row = Vec<Cell>;

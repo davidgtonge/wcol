@@ -4,8 +4,9 @@ use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
     TableMeta,
 };
-use wcol_exec::program::types::{AggExpr, AggKind, CmpOp, Compare, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
 use wcol_exec::program::ScanV2;
+use wcol_predicate::CmpOp;
 
 fn sample_meta() -> ParquetMetadataCatalog {
     let chunk = |column, row_group, offset| ChunkMeta {
@@ -46,11 +47,11 @@ fn sample_meta() -> ParquetMetadataCatalog {
 }
 
 fn gt(column: u32, value: i64) -> Predicate {
-    Predicate::Compare(Compare {
+    Predicate::Compare {
         column,
         op: CmpOp::Gt,
         value: Literal::Int(value),
-    })
+    }
 }
 
 fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {

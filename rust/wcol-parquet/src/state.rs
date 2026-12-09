@@ -1,7 +1,7 @@
 //! Resumable page kernel: selected once when a data page opens, matched on each resume.
 
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::spec::{CmpOp, ColumnMeta, PredicateSpec, ScalarSpec};
+use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use wcol_predicate::CompiledPredicate;
 
 use crate::encoding::{Encoding, Physical};
@@ -39,7 +39,7 @@ pub struct Fusion {
     /// One role per planned column. Empty: every column materializes.
     pub roles: Vec<ColumnRole>,
     /// Predicates; `column` is the planned column index.
-    pub specs: Vec<PredicateSpec>,
+    pub specs: Vec<Predicate>,
 }
 
 /// What a scan does with one planned column, decided once when its filters are compiled: whether
@@ -64,14 +64,14 @@ impl ColumnPlan {
 /// Which predicates this scanner will evaluate, and which remain for the caller.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FusionPlan {
-    pub accepted: Vec<PredicateSpec>,
+    pub accepted: Vec<Predicate>,
     /// Indexes into the specs slice that the scanner will not evaluate.
     pub residual: Vec<usize>,
 }
 
 /// Split `specs` into those this scanner evaluates and those it leaves to the caller.
 /// `columns` is planned-column metadata; each spec's `column` is a planned index.
-pub fn plan_fusion(specs: &[PredicateSpec], columns: &[ColumnMeta]) -> FusionPlan {
+pub fn plan_fusion(specs: &[Predicate], columns: &[ColumnMeta]) -> FusionPlan {
     let mut accepted = Vec::new();
     let mut residual = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -84,7 +84,7 @@ pub fn plan_fusion(specs: &[PredicateSpec], columns: &[ColumnMeta]) -> FusionPla
     FusionPlan { accepted, residual }
 }
 
-fn fusable(spec: &PredicateSpec, columns: &[ColumnMeta]) -> bool {
+fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
     let Some(meta) = columns.get(spec.column() as usize) else {
         return false;
     };
@@ -94,21 +94,21 @@ fn fusable(spec: &PredicateSpec, columns: &[ColumnMeta]) -> bool {
 
 /// Plan-time capability: encodings are chosen per page; unsupported pages still evaluate
 /// these shapes against that page's values.
-fn can_evaluate(spec: &PredicateSpec, physical: i32) -> bool {
+fn can_evaluate(spec: &Predicate, physical: i32) -> bool {
     match physical {
         1 | 2 => matches!(
             spec,
-            PredicateSpec::Compare {
-                value: ScalarSpec::Int(_),
+            Predicate::Compare {
+                value: Literal::Int(_),
                 ..
             }
         ),
         6 => matches!(
             spec,
-            PredicateSpec::Like { .. }
-                | PredicateSpec::Compare {
-                    op: CmpOp::Eq | CmpOp::Ne,
-                    value: ScalarSpec::Text(_),
+            Predicate::Like { .. }
+                | Predicate::Compare {
+                    op: CmpOp::Eq | CmpOp::NotEq,
+                    value: Literal::Text(_),
                     ..
                 }
         ),

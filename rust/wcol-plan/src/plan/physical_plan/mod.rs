@@ -13,9 +13,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use wcol_exec::program::types::{
-    AggExpr, AggKind, ByteSpan, CmpOp, Compare, DecodeGroup, FetchPiece, FetchRequest, Literal,
-    LogicalRead, NodeId, Predicate, SortKey, SortTarget,
+    AggExpr, AggKind, ByteSpan, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId,
+    SortKey, SortTarget,
 };
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, Error, PartialEq, Eq)]

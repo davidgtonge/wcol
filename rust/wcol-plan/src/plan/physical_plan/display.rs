@@ -11,14 +11,9 @@ pub(super) fn fmt_sort_target(target: SortTarget) -> String {
 
 pub(super) fn fmt_predicate(pred: &Predicate) -> String {
     match pred {
-        Predicate::Compare(compare) => format!(
-            "{} {} {}",
-            compare.column,
-            fmt_cmp(compare.op),
-            fmt_literal(&compare.value)
-        ),
-        Predicate::IsNull { column } => format!("{column} is null"),
-        Predicate::IsNotNull { column } => format!("{column} is not null"),
+        Predicate::Compare { column, op, value } => {
+            format!("{column} {} {}", fmt_cmp(*op), fmt_literal(value))
+        }
         Predicate::Like {
             column,
             pattern,

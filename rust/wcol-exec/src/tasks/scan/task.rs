@@ -4,16 +4,16 @@
 
 use std::fmt;
 
-use crate::kernels::filter::to_spec;
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::TopKOp;
-use crate::program::types::{Predicate, SortTarget};
+use crate::program::types::SortTarget;
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
 use wcol_data::{OwnedWcolBatch, WcolBatch};
+use wcol_predicate::Predicate;
 
 use super::combine::{self, CombineOutput};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
@@ -575,7 +575,7 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
     let mut spec_from_filter = Vec::with_capacity(program.filter.len());
     let mut remaining = Vec::new();
     for (i, predicate) in program.filter.iter().enumerate() {
-        let mut spec = to_spec(predicate)?;
+        let mut spec = predicate.clone();
         let catalog_id = spec.column();
         if program.catalog.get(catalog_id as usize).is_none() {
             return Err(format!("filter column {catalog_id} is not in the catalog"));

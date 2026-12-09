@@ -1,4 +1,8 @@
-//! Engine-agnostic filter AST. Callers map their IR into these types.
+//! The predicate vocabulary: a `WHERE` conjunct as the planner writes it, a task program
+//! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter); and
+//! what compiling needs to know of a column.
+
+use crate::float_key::float_key;
 
 /// What a scan column is, for filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,35 +25,69 @@ impl ColumnMeta {
     }
 }
 
-/// Owned comparison literal. Integers stay exact; they are not rounded through `f64`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ScalarSpec {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl CmpOp {
+    /// The comparison with its sides swapped: `a < b` is `b > a`.
+    pub fn mirror(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+}
+
+/// A value: a predicate's literal, or a range split's bound. Integers stay exact, not rounded
+/// through `f64`; floats are IEEE-754 bits so that a plan stays comparable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Literal {
     Int(i64),
-    Number(f64),
+    Float(u64),
     Text(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CmpOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
+impl Literal {
+    pub fn float(value: f64) -> Self {
+        Self::Float(value.to_bits())
+    }
+
+    /// Values of one kind in sort order: floats in [`float_key`] order, text by bytes. Values
+    /// of different kinds compare equal.
+    pub fn cmp_value(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => {
+                float_key(f64::from_bits(*a)).cmp(&float_key(f64::from_bits(*b)))
+            }
+            (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
 }
 
 /// One `WHERE` predicate. A filter is the conjunction of these.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PredicateSpec {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Predicate {
     Compare {
         column: u32,
         op: CmpOp,
-        value: ScalarSpec,
+        value: Literal,
     },
     In {
         column: u32,
-        values: Vec<ScalarSpec>,
+        values: Vec<Literal>,
         negated: bool,
     },
     Like {
@@ -59,21 +97,21 @@ pub enum PredicateSpec {
     },
 }
 
-impl PredicateSpec {
+impl Predicate {
     pub fn column(&self) -> u32 {
         match self {
-            PredicateSpec::Compare { column, .. }
-            | PredicateSpec::In { column, .. }
-            | PredicateSpec::Like { column, .. } => *column,
+            Self::Compare { column, .. } | Self::In { column, .. } | Self::Like { column, .. } => {
+                *column
+            }
         }
     }
 
     /// Remap the catalog column id to a planned (scan) index.
     pub fn set_column(&mut self, column: u32) {
         match self {
-            PredicateSpec::Compare { column: c, .. }
-            | PredicateSpec::In { column: c, .. }
-            | PredicateSpec::Like { column: c, .. } => *c = column,
+            Self::Compare { column: c, .. }
+            | Self::In { column: c, .. }
+            | Self::Like { column: c, .. } => *c = column,
         }
     }
 }

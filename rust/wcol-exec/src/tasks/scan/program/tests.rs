@@ -2,7 +2,8 @@ use super::*;
 use crate::kernels::kmeans::KMeansConfig;
 use crate::program::scan::fixtures::{catalog, two_row_groups};
 use crate::program::stream_program::plan_operator;
-use crate::program::types::{AggKind, CmpOp, Compare, Literal, SortTarget};
+use crate::program::types::{AggKind, SortTarget};
+use wcol_predicate::{CmpOp, Literal};
 
 const SIZED: ScanV2 = ScanV2 {
     page_bytes: 1 << 20,
@@ -37,11 +38,11 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
 }
 
 fn gt(column: u32, value: i64) -> Predicate {
-    Predicate::Compare(Compare {
+    Predicate::Compare {
         column,
         op: CmpOp::Gt,
         value: Literal::Int(value),
-    })
+    }
 }
 
 fn count_star() -> AggExpr {

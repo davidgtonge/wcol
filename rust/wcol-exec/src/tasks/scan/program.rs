@@ -11,10 +11,11 @@ use crate::program::codec::{
 use crate::program::scan::{chunk_columns, groups_footer, ScanFooter, ScanV2, ScanV2Error};
 use crate::program::scan::{decode_scan_v2, encode_scan_v2};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN_V2};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, Literal, Predicate, SortKey};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
 use crate::program::{IngestGroup, IngestGroupChunk};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_predicate::{Literal, Predicate};
 
 const SCAN_WIRE_VERSION: u8 = 1;
 

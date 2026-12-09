@@ -3,7 +3,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::float_key::{float_key, float_text_literal};
-use crate::spec::{CmpOp, ScalarSpec};
+use crate::spec::{CmpOp, Literal};
 
 /// A predicate over `f64` values, compiled to inclusive ranges on [`float_key`].
 #[derive(Clone, Debug)]
@@ -27,22 +27,22 @@ impl FloatPred {
     }
 }
 
-fn literal_f64(value: &ScalarSpec) -> Option<f64> {
+fn literal_f64(value: &Literal) -> Option<f64> {
     match value {
-        ScalarSpec::Int(v) => Some(*v as f64),
-        ScalarSpec::Number(v) => Some(*v),
-        ScalarSpec::Text(text) => float_text_literal(text),
+        Literal::Int(v) => Some(*v as f64),
+        Literal::Float(bits) => Some(f64::from_bits(*bits)),
+        Literal::Text(text) => float_text_literal(text),
     }
 }
 
-pub fn compile_compare(op: CmpOp, value: &ScalarSpec) -> Option<FloatPred> {
+pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
     let Some(v) = literal_f64(value) else {
         return Some(FloatPred::Never);
     };
     let key = float_key(v);
     Some(match op {
         CmpOp::Eq => FloatPred::Range { lo: key, hi: key },
-        CmpOp::Ne => FloatPred::NotEq(key),
+        CmpOp::NotEq => FloatPred::NotEq(key),
         CmpOp::Lt => {
             if key == 0 {
                 FloatPred::Never
@@ -50,7 +50,7 @@ pub fn compile_compare(op: CmpOp, value: &ScalarSpec) -> Option<FloatPred> {
                 FloatPred::Range { lo: 0, hi: key - 1 }
             }
         }
-        CmpOp::Le => FloatPred::Range { lo: 0, hi: key },
+        CmpOp::LtEq => FloatPred::Range { lo: 0, hi: key },
         CmpOp::Gt => {
             if key == u64::MAX {
                 FloatPred::Never
@@ -61,14 +61,14 @@ pub fn compile_compare(op: CmpOp, value: &ScalarSpec) -> Option<FloatPred> {
                 }
             }
         }
-        CmpOp::Ge => FloatPred::Range {
+        CmpOp::GtEq => FloatPred::Range {
             lo: key,
             hi: u64::MAX,
         },
     })
 }
 
-pub fn compile_in(values: &[ScalarSpec]) -> FloatPred {
+pub fn compile_in(values: &[Literal]) -> FloatPred {
     let keys: FxHashSet<u64> = values
         .iter()
         .filter_map(literal_f64)

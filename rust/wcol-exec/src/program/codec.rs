@@ -3,7 +3,8 @@
 //! Logical-plan framing stays in the planner. Fragment codecs call these functions so a
 //! predicate has one encoding.
 
-use super::types::{AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget};
+use super::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalWireError {
@@ -193,19 +194,11 @@ pub fn decode_cmp(cur: &mut &[u8]) -> Result<CmpOp, LogicalWireError> {
 
 pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
     match predicate {
-        Predicate::Compare(compare) => {
+        Predicate::Compare { column, op, value } => {
             out.push(1);
-            push_u32(out, compare.column);
-            encode_cmp(compare.op, out);
-            encode_literal(&compare.value, out);
-        }
-        Predicate::IsNull { column } => {
-            out.push(2);
             push_u32(out, *column);
-        }
-        Predicate::IsNotNull { column } => {
-            out.push(3);
-            push_u32(out, *column);
+            encode_cmp(*op, out);
+            encode_literal(value, out);
         }
         Predicate::Like {
             column,
@@ -237,16 +230,10 @@ pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> 
     let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
     *cur = &cur[1..];
     Ok(match tag {
-        1 => Predicate::Compare(Compare {
+        1 => Predicate::Compare {
             column: read_u32(cur)?,
             op: decode_cmp(cur)?,
             value: decode_literal(cur)?,
-        }),
-        2 => Predicate::IsNull {
-            column: read_u32(cur)?,
-        },
-        3 => Predicate::IsNotNull {
-            column: read_u32(cur)?,
         },
         4 => {
             let column = read_u32(cur)?;

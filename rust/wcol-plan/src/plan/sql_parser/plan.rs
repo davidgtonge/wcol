@@ -2,10 +2,9 @@
 
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
-use wcol_exec::program::types::{
-    AggExpr, AggKind, CmpOp, Compare, Literal, Predicate, SortKey, SortTarget,
-};
+use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_predicate::float_key::float_text_literal;
+use wcol_predicate::{Literal, Predicate};
 
 use wcol_data::catalog::ColumnKind;
 
@@ -477,7 +476,7 @@ fn collect_filters_impl<'a>(
                 expr_to_literal(left),
             ) {
                 (Some(name), Some(value), _, _) => (name, value, *op),
-                (_, _, Some(name), Some(value)) => (name, value, mirror(*op)),
+                (_, _, Some(name), Some(value)) => (name, value, op.mirror()),
                 _ => {
                     return Err(PlanError::Unsupported(
                         "comparison is not column against literal",
@@ -485,11 +484,11 @@ fn collect_filters_impl<'a>(
                 }
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
-            out.push(Predicate::Compare(Compare {
+            out.push(Predicate::Compare {
                 column,
                 op,
                 value: literal_for_column(value, column, columns)?,
-            }));
+            });
         }
         Expr::In {
             left,
@@ -539,16 +538,6 @@ fn collect_filters_impl<'a>(
 }
 
 /// `a < b` is `b > a`.
-fn mirror(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::LtEq => CmpOp::GtEq,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::GtEq => CmpOp::LtEq,
-        other => other,
-    }
-}
-
 /// A `'YYYY-MM-DD'` literal against a numeric column means days since 1970-01-01, the
 /// storage of Parquet `DATE` (and ClickBench `EventDate`). `'NaN'` and `'inf'` pass through
 /// for float columns. Any other text against a number is refused: the executor cannot
@@ -608,6 +597,7 @@ fn date_days(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_predicate::CmpOp;
 
     fn columns() -> Vec<Column<'static>> {
         vec![
@@ -632,7 +622,7 @@ mod tests {
     }
 
     fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {
-        Predicate::Compare(Compare { column, op, value })
+        Predicate::Compare { column, op, value }
     }
 
     fn sort_columns(plan: &WcolLogicalPlan) -> Vec<(u32, bool)> {

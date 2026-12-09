@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 //! Typed predicates, packed selection masks, and batch filter evaluation.
 //!
-//! No plan or `WcolBatch` types. Callers adapt their catalog and predicates into
-//! [`PredicateSpec`] / [`ColumnMeta`].
+//! The planner writes [`Predicate`]s and task programs carry them; callers describe their
+//! columns as [`ColumnMeta`].
 
 pub mod batch;
 pub mod compile;
@@ -22,5 +22,5 @@ pub use batch::{
 pub use compile::compile;
 pub use float::FloatPred;
 pub use integer::IntPred;
-pub use spec::{CmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
+pub use spec::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
 pub use text::TextPred;

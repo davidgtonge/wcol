@@ -2,7 +2,8 @@
 
 use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::range_sort::SampledSortBoundaries;
-use wcol_exec::program::types::{Literal, SortKey, SortTarget};
+use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_predicate::Literal;
 
 /// Reservoir sample size per scan fragment.
 pub const DEFAULT_SAMPLE_SIZE: usize = 8192;

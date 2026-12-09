@@ -62,13 +62,13 @@ pub fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
     if bytes.is_empty() {
         return Some(match op {
             CmpOp::Eq => TextPred::Empty(true),
-            CmpOp::Ne => TextPred::Empty(false),
+            CmpOp::NotEq => TextPred::Empty(false),
             _ => return None,
         });
     }
     Some(match op {
         CmpOp::Eq => TextPred::Eq(Arc::from(bytes)),
-        CmpOp::Ne => TextPred::Ne(Arc::from(bytes)),
+        CmpOp::NotEq => TextPred::Ne(Arc::from(bytes)),
         _ => return None,
     })
 }

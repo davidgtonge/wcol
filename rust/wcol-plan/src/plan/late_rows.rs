@@ -24,9 +24,10 @@ use crate::plan::result::{i64_column_values, row_result_columns, ResultColumn};
 use crate::plan::sql_parser::OutputItem;
 use wcol_exec::program::coordinator::CoordinatorStep;
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
-use wcol_exec::program::types::{Literal, Predicate, SortKey, SortTarget};
+use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_parquet::Plan;
+use wcol_predicate::{Literal, Predicate};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
@@ -424,6 +425,7 @@ fn column_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_predicate::CmpOp;
 
     #[test]
     fn column_groups_fill_the_budget_in_order() {
@@ -443,7 +445,11 @@ mod tests {
         let scan = scan_plan(
             "t",
             &[0, 1, 2],
-            vec![Predicate::IsNotNull { column: 2 }],
+            vec![Predicate::Compare {
+                column: 2,
+                op: CmpOp::GtEq,
+                value: Literal::Int(0),
+            }],
             vec![0, 1, 2],
         );
         let sorted = WcolLogicalPlan {

@@ -7,10 +7,10 @@ use wcol_parquet::selection::Selection;
 use wcol_parquet::state::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::mask::{count, for_each_set, retain};
-use wcol_predicate::{CmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
+use wcol_predicate::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
 
 /// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
-fn plan(physical: i32, materialize: bool, specs: &[PredicateSpec]) -> ColumnPlan {
+fn plan(physical: i32, materialize: bool, specs: &[Predicate]) -> ColumnPlan {
     let meta = ColumnMeta {
         kind: match physical {
             6 | 7 => ColumnKind::Text,
@@ -26,11 +26,11 @@ fn plan(physical: i32, materialize: bool, specs: &[PredicateSpec]) -> ColumnPlan
     ColumnPlan { materialize, preds }
 }
 
-fn int(op: CmpOp, value: i64) -> PredicateSpec {
-    PredicateSpec::Compare {
+fn int(op: CmpOp, value: i64) -> Predicate {
+    Predicate::Compare {
         column: 0,
         op,
-        value: ScalarSpec::Int(value),
+        value: Literal::Int(value),
     }
 }
 
@@ -97,13 +97,13 @@ fn page_kernel_selects_eq_and_gt_for_plain_int32() {
     ));
     // `>= 8` is `> 7`, and two predicates that merge into one value are that value.
     assert!(matches!(
-        select(false, &plan(1, false, &[int(CmpOp::Ge, 8)])),
+        select(false, &plan(1, false, &[int(CmpOp::GtEq, 8)])),
         PageKernel::PlainInt32Gt { target: 7, .. }
     ));
     assert!(matches!(
         select(
             false,
-            &plan(1, false, &[int(CmpOp::Ge, 7), int(CmpOp::Le, 7)])
+            &plan(1, false, &[int(CmpOp::GtEq, 7), int(CmpOp::LtEq, 7)])
         ),
         PageKernel::PlainInt32Eq { target: 7, .. }
     ));
@@ -115,9 +115,9 @@ fn page_kernel_selects_eq_and_gt_for_plain_int32() {
 fn a_predicate_no_plain_kernel_evaluates_whole_is_read_and_evaluated() {
     for specs in [
         vec![int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)],
-        vec![int(CmpOp::Gt, 5), int(CmpOp::Ne, 8)],
+        vec![int(CmpOp::Gt, 5), int(CmpOp::NotEq, 8)],
         vec![int(CmpOp::Lt, 10)],
-        vec![int(CmpOp::Ne, 8)],
+        vec![int(CmpOp::NotEq, 8)],
     ] {
         for (physical, code) in [(Physical::Int32, 1), (Physical::Int64, 2)] {
             let kernel =
@@ -424,7 +424,7 @@ fn page_kernel_selects_plain_int64() {
 
 #[test]
 fn page_kernel_selects_plain_bytes_like() {
-    let like = [PredicateSpec::Like {
+    let like = [Predicate::Like {
         column: 0,
         pattern: "%google%".into(),
         negated: false,
@@ -516,24 +516,24 @@ fn plan_fusion_accepts_scanner_shapes_only() {
         },
     ];
     let specs = [
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 0,
             op: CmpOp::Gt,
-            value: ScalarSpec::Int(0),
+            value: Literal::Int(0),
         },
-        PredicateSpec::Compare {
+        Predicate::Compare {
             column: 1,
             op: CmpOp::Gt,
-            value: ScalarSpec::Number(0.0),
+            value: Literal::float(0.0),
         },
-        PredicateSpec::Like {
+        Predicate::Like {
             column: 2,
             pattern: "%x%".into(),
             negated: false,
         },
-        PredicateSpec::In {
+        Predicate::In {
             column: 0,
-            values: vec![ScalarSpec::Int(1)],
+            values: vec![Literal::Int(1)],
             negated: false,
         },
     ];

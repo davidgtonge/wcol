@@ -118,11 +118,11 @@ pub(super) fn grouped(
 }
 
 pub(super) fn compare(column: u32, op: CmpOp, value: i64) -> Predicate {
-    Predicate::Compare(Compare {
+    Predicate::Compare {
         column,
         op,
         value: Literal::Int(value),
-    })
+    }
 }
 
 pub(super) fn example() -> WcolLogicalPlan {

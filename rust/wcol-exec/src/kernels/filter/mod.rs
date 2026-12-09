@@ -2,16 +2,15 @@
 //! per dictionary entry, so the engine knows nothing about the source format.
 
 mod adapter;
-pub use adapter::{to_meta, to_spec};
 
 use wcol_predicate::mask;
 
 use std::sync::Arc;
 
-use crate::program::types::Predicate;
 use adapter::PredColumnFilter as ColumnFilter;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::{SelectionMask, WcolBatch, WcolColumn};
+use wcol_predicate::Predicate;
 
 /// One input column of a batch, by catalog id.
 #[derive(Clone, Copy)]
@@ -187,7 +186,7 @@ impl BatchFilter {
         catalog: &[CatalogColumn],
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
-        Ok(adapter::compile(predicates, catalog)?.map(|filters| {
+        Ok(adapter::compile(predicates, catalog).map(|filters| {
             let scratch = wcol_predicate::scratch_for(&filters);
             Self {
                 held: vec![adapter::Held::default(); filters.len()],

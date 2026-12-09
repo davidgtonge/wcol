@@ -87,11 +87,11 @@ pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -
             return false;
         };
         match predicate {
-            Predicate::Compare(Compare {
+            Predicate::Compare {
                 op,
                 value: Literal::Int(value),
                 ..
-            }) => !int_compare_may_pass(*op, *value, min, max),
+            } => !int_compare_may_pass(*op, *value, min, max),
             Predicate::In {
                 values,
                 negated: false,

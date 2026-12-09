@@ -34,7 +34,7 @@ use wcol_parquet::{
     bytes_for, footer_budgets, Action, Batch, Column, ColumnRole, Config, Error, Event, Fusion,
     Scanner, Setting,
 };
-use wcol_predicate::{CmpOp, PredicateSpec, ScalarSpec};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// The header buffer: room for every test file's page headers, the largest 70 bytes.
 const HEADER_BYTES: usize = 128;
@@ -1078,9 +1078,9 @@ fn predicates(
     column: u32,
     physical: Physical,
     truth: &[Option<Value>],
-) -> (Vec<PredicateSpec>, Passes) {
-    let compare = |op, value| PredicateSpec::Compare { column, op, value };
-    let like = |pattern: &str| PredicateSpec::Like {
+) -> (Vec<Predicate>, Passes) {
+    let compare = |op, value| Predicate::Compare { column, op, value };
+    let like = |pattern: &str| Predicate::Like {
         column,
         pattern: pattern.to_string(),
         negated: false,
@@ -1102,7 +1102,7 @@ fn predicates(
             ),
             _ => (
                 vec![
-                    compare(CmpOp::Ne, ScalarSpec::Text("v12".into())),
+                    compare(CmpOp::NotEq, Literal::Text("v12".into())),
                     like("%1%"),
                 ],
                 Box::new(move |v| bytes(v) != b"v12" && bytes(v).contains(&b'1')),
@@ -1114,18 +1114,18 @@ fn predicates(
     present.dedup();
     let at = |q: usize| present.get(present.len() * q / 4).copied().unwrap_or(0);
     let (lo, hi) = (at(1), at(3));
-    let (lo_, hi_) = (ScalarSpec::Int(lo), ScalarSpec::Int(hi));
+    let (lo_, hi_) = (Literal::Int(lo), Literal::Int(hi));
     match rng.below(4) {
         0 => (
             vec![compare(CmpOp::Gt, lo_), compare(CmpOp::Lt, hi_)],
             Box::new(move |v| int(v) > lo && int(v) < hi),
         ),
         1 => (
-            vec![compare(CmpOp::Ge, lo_), compare(CmpOp::Le, hi_)],
+            vec![compare(CmpOp::GtEq, lo_), compare(CmpOp::LtEq, hi_)],
             Box::new(move |v| int(v) >= lo && int(v) <= hi),
         ),
         2 => (
-            vec![compare(CmpOp::Gt, lo_), compare(CmpOp::Ne, hi_)],
+            vec![compare(CmpOp::Gt, lo_), compare(CmpOp::NotEq, hi_)],
             Box::new(move |v| int(v) > lo && int(v) != hi),
         ),
         _ => (

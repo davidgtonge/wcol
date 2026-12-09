@@ -2,7 +2,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::spec::{CmpOp, ScalarSpec};
+use crate::spec::{CmpOp, Literal};
 
 /// Exclusive `f64` magnitude of values that are not `i64` (`2^63`).
 pub const I64_BOUND: f64 = 9_223_372_036_854_775_808.0;
@@ -84,23 +84,23 @@ pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
     (n as f64 == v).then_some(n)
 }
 
-pub fn compile_compare(op: CmpOp, value: &ScalarSpec) -> Option<IntPred> {
+pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<IntPred> {
     match value {
-        ScalarSpec::Int(v) => Some(int_pred(op, *v)),
-        ScalarSpec::Number(v) => number_pred(op, *v),
-        ScalarSpec::Text(_) => Some(IntPred::Never),
+        Literal::Int(v) => Some(int_pred(op, *v)),
+        Literal::Float(bits) => number_pred(op, f64::from_bits(*bits)),
+        Literal::Text(_) => Some(IntPred::Never),
     }
 }
 
 pub fn int_pred(op: CmpOp, v: i64) -> IntPred {
     match op {
         CmpOp::Eq => IntPred::Range { lo: v, hi: v },
-        CmpOp::Ne => IntPred::NotEq(v),
+        CmpOp::NotEq => IntPred::NotEq(v),
         CmpOp::Lt => match v.checked_sub(1) {
             Some(hi) => IntPred::Range { lo: i64::MIN, hi },
             None => IntPred::Never,
         },
-        CmpOp::Le => IntPred::Range {
+        CmpOp::LtEq => IntPred::Range {
             lo: i64::MIN,
             hi: v,
         },
@@ -108,7 +108,7 @@ pub fn int_pred(op: CmpOp, v: i64) -> IntPred {
             Some(lo) => IntPred::Range { lo, hi: i64::MAX },
             None => IntPred::Never,
         },
-        CmpOp::Ge => IntPred::Range {
+        CmpOp::GtEq => IntPred::Range {
             lo: v,
             hi: i64::MAX,
         },
@@ -126,15 +126,15 @@ pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
         let above = v >= I64_BOUND;
         return Some(match op {
             CmpOp::Eq => IntPred::Never,
-            CmpOp::Ne => IntPred::AnyValid,
-            CmpOp::Lt | CmpOp::Le => {
+            CmpOp::NotEq => IntPred::AnyValid,
+            CmpOp::Lt | CmpOp::LtEq => {
                 if above {
                     IntPred::AnyValid
                 } else {
                     IntPred::Never
                 }
             }
-            CmpOp::Gt | CmpOp::Ge => {
+            CmpOp::Gt | CmpOp::GtEq => {
                 if above {
                     IntPred::Never
                 } else {
@@ -147,23 +147,23 @@ pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
     let ceil = v.ceil() as i64;
     Some(match op {
         CmpOp::Eq => IntPred::Never,
-        CmpOp::Ne => IntPred::AnyValid,
-        CmpOp::Lt | CmpOp::Le => IntPred::Range {
+        CmpOp::NotEq => IntPred::AnyValid,
+        CmpOp::Lt | CmpOp::LtEq => IntPred::Range {
             lo: i64::MIN,
             hi: floor,
         },
-        CmpOp::Gt | CmpOp::Ge => IntPred::Range {
+        CmpOp::Gt | CmpOp::GtEq => IntPred::Range {
             lo: ceil,
             hi: i64::MAX,
         },
     })
 }
 
-pub fn compile_in(values: &[ScalarSpec]) -> IntPred {
+pub fn compile_in(values: &[Literal]) -> IntPred {
     from_values(values.iter().filter_map(|value| match value {
-        ScalarSpec::Int(v) => Some(*v),
-        ScalarSpec::Number(v) => exact_i64_from_f64(*v),
-        ScalarSpec::Text(_) => None,
+        Literal::Int(v) => Some(*v),
+        Literal::Float(bits) => exact_i64_from_f64(f64::from_bits(*bits)),
+        Literal::Text(_) => None,
     }))
 }
 
@@ -252,7 +252,7 @@ mod tests {
     fn float_literals_fold_to_integer_bounds() {
         let lt = number_pred(CmpOp::Lt, 2.5).unwrap();
         assert!(lt.test(2) && !lt.test(3));
-        let ge = number_pred(CmpOp::Ge, -1.5).unwrap();
+        let ge = number_pred(CmpOp::GtEq, -1.5).unwrap();
         assert!(ge.test(-1) && !ge.test(-2));
         assert!(!number_pred(CmpOp::Eq, 2.5).unwrap().test(2));
         assert!(number_pred(CmpOp::Lt, 1e30).unwrap().test(i64::MAX));
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(exact_i64_from_f64(-I64_BOUND), Some(i64::MIN));
         assert_eq!(exact_i64_from_f64(I64_BOUND), None);
         assert_eq!(exact_i64_from_f64(2.5), None);
-        let pred = compile_in(&[ScalarSpec::Number(near_max)]);
+        let pred = compile_in(&[Literal::float(near_max)]);
         assert!(pred.test(9_223_372_036_854_773_760));
         assert!(number_pred(CmpOp::Eq, -I64_BOUND).unwrap().test(i64::MIN));
     }

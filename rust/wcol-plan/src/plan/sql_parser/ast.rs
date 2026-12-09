@@ -122,7 +122,7 @@ pub enum BinOp {
     Sub,
 }
 
-use wcol_exec::program::types::CmpOp;
+use wcol_predicate::CmpOp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {

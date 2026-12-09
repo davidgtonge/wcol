@@ -1,14 +1,14 @@
-//! Compile [`PredicateSpec`] into [`Filter`].
+//! Compile [`Predicate`] into [`Filter`].
 
 use crate::batch::{CompiledPredicate, Filter};
 use crate::float as float_pred;
 use crate::integer as int_pred;
 use crate::integer::IntPred;
-use crate::spec::{CmpOp, ColumnKind, ColumnMeta, PredicateSpec, ScalarSpec};
+use crate::spec::{CmpOp, ColumnKind, ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 
 /// Compile plan filters. `None` means a filter shape these kernels do not run.
-pub fn compile(predicates: &[PredicateSpec], columns: &[ColumnMeta]) -> Option<Vec<Filter>> {
+pub fn compile(predicates: &[Predicate], columns: &[ColumnMeta]) -> Option<Vec<Filter>> {
     let mut filters: Vec<Filter> = predicates
         .iter()
         .map(|predicate| compile_one(predicate, columns))
@@ -26,15 +26,15 @@ fn predicate_rank(filter: &Filter) -> u8 {
     }
 }
 
-fn compile_one(filter: &PredicateSpec, columns: &[ColumnMeta]) -> Option<Filter> {
+fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
     match filter {
-        PredicateSpec::Compare { column, op, value } => {
+        Predicate::Compare { column, op, value } => {
             let meta = *columns.get(*column as usize)?;
             if meta.kind == ColumnKind::Text {
                 let pred = match value {
-                    ScalarSpec::Text(text) => compile_text_compare(*op, text)?,
-                    ScalarSpec::Int(_) | ScalarSpec::Number(_) => match op {
-                        CmpOp::Ne => TextPred::AnyValid,
+                    Literal::Text(text) => compile_text_compare(*op, text)?,
+                    Literal::Int(_) | Literal::Float(_) => match op {
+                        CmpOp::NotEq => TextPred::AnyValid,
                         _ => TextPred::Never,
                     },
                 };
@@ -54,7 +54,7 @@ fn compile_one(filter: &PredicateSpec, columns: &[ColumnMeta]) -> Option<Filter>
                 ))
             }
         }
-        PredicateSpec::In {
+        Predicate::In {
             column,
             values,
             negated,
@@ -64,7 +64,7 @@ fn compile_one(filter: &PredicateSpec, columns: &[ColumnMeta]) -> Option<Filter>
                 let strings: Vec<&str> = values
                     .iter()
                     .filter_map(|v| match v {
-                        ScalarSpec::Text(s) => Some(s.as_str()),
+                        Literal::Text(s) => Some(s.as_str()),
                         _ => None,
                     })
                     .collect();
@@ -87,7 +87,7 @@ fn compile_one(filter: &PredicateSpec, columns: &[ColumnMeta]) -> Option<Filter>
                 ))
             }
         }
-        PredicateSpec::Like {
+        Predicate::Like {
             column,
             pattern,
             negated,

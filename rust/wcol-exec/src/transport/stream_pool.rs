@@ -42,9 +42,12 @@ pub struct PipelineStats {
     pub reduce_output_ns: u64,
     /// Bytes copied from a host's read buffer into the task's own (copy 1).
     pub read_copy_bytes: u64,
-    /// Bytes a reducer or finaliser copied from the input slots it reads in place: frames a
-    /// slot's end cuts (copy 2).
+    /// Bytes a task copied out of its input slots: frames a slot's end cuts, which a reducer
+    /// or finaliser carries (copy 2), and every row frame a row finaliser reads (copy 5).
     pub input_copy_bytes: u64,
+    /// Bytes a task encoded into its own frame buffer, then copied into an output slot: the
+    /// reducer's frames (copy 3) and row frames (copy 4).
+    pub output_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,
     /// Scan memory reserved, each part's largest across scans.
@@ -63,6 +66,7 @@ impl PipelineStats {
         self.reduce_output_ns += other.reduce_output_ns;
         self.read_copy_bytes += other.read_copy_bytes;
         self.input_copy_bytes += other.input_copy_bytes;
+        self.output_copy_bytes += other.output_copy_bytes;
         self.scanner += other.scanner;
         self.scan_memory = self.scan_memory.larger(other.scan_memory);
     }
@@ -433,9 +437,19 @@ impl StreamPoolSession {
             Driver::Finalise(f) => match &f.input {
                 Input::Merge(m) => wcol_aggregate::input_carried(&m.reduce.reducer),
                 Input::Stream(s) => stream::carried(&s.stream),
-                Input::Rows(_) => 0,
+                Input::Rows(r) => r.copied(),
             },
             Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+        }
+    }
+
+    /// Bytes the task copied from its own frame buffer into its output slots.
+    fn output_copy_bytes(&self) -> u64 {
+        match &self.driver {
+            Driver::Reduce(task) => task.output_bytes,
+            Driver::Finalise(f) => f.tail.sink.copied(),
+            Driver::Scan(scan) => scan.task.output_copied(),
+            Driver::Echo { .. } | Driver::PageCopy(_) => 0,
         }
     }
 
@@ -448,6 +462,7 @@ impl StreamPoolSession {
         let copied = PipelineStats {
             read_copy_bytes: self.read_copy_bytes,
             input_copy_bytes: self.input_copy_bytes(),
+            output_copy_bytes: self.output_copy_bytes(),
             ..PipelineStats::default()
         };
         match &self.driver {
@@ -832,6 +847,7 @@ impl StreamPoolSession {
         max_work: usize,
     ) -> (u32, bool) {
         let out = &mut outputs[0];
+        let mut copied = 0;
         let to_port = |rest: &[u8]| {
             let written = out.len;
             let Some(room) = out.room() else {
@@ -848,11 +864,13 @@ impl StreamPoolSession {
                 return Err(WcolError::from("the reducer's output slot has no room"));
             }
             room[..n].copy_from_slice(&rest[..n]);
+            copied += n as u64;
             out.len += n;
             out.full = out.len == out.cap();
             Ok(Some(n))
         };
         let stepped = Self::step_reduce(inputs, error, task, max_work, to_port);
+        task.output_bytes += copied;
         // The reducer waits on the host, so the frames it has written go now.
         outputs[0].publish();
         stepped

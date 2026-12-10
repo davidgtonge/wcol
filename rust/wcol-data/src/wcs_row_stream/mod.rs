@@ -54,6 +54,8 @@ pub struct RowBatchWcsEgress {
     /// `sparse_scope`. Cleared when the scan moves to its next row group.
     sparse_ids: HashMap<u32, HashMap<u32, u32>>,
     sparse_scope: Option<u32>,
+    /// Bytes copied from encoded frames into callers' buffers.
+    copied: u64,
 }
 
 impl Default for RowBatchWcsEgress {
@@ -74,7 +76,13 @@ impl RowBatchWcsEgress {
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
             sparse_scope: None,
+            copied: 0,
         }
+    }
+
+    /// Bytes [`Self::poll_write`] has copied out.
+    pub fn copied(&self) -> u64 {
+        self.copied
     }
 
     pub fn stream_ended(&self) -> bool {
@@ -424,6 +432,7 @@ impl RowBatchWcsEgress {
             (n, frame_len)
         };
         self.byte_off += n;
+        self.copied += n as u64;
         if self.byte_off == frame_len {
             self.current = None;
             self.byte_off = 0;
@@ -553,6 +562,11 @@ impl RowBatchWcsIngress {
 
     pub fn stream_complete(&self) -> bool {
         self.stream_complete
+    }
+
+    /// Bytes copied from the input into the decoder's own buffers.
+    pub fn copied(&self) -> u64 {
+        self.ingress.copied()
     }
 
     pub fn take_batches(&mut self) -> Vec<OwnedWcolBatch> {

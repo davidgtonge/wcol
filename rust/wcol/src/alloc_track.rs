@@ -1,6 +1,7 @@
 //! The allocator probe for native runs. Live bytes are what Rust still holds; peak is the
-//! highest live total since the process started, or since [`reset_peak`]. Both read zero
-//! unless the `alloc-track-native` feature installs the counting allocator.
+//! highest live total since the process started, or since [`reset_peak`]; allocations count
+//! every allocation and reallocation since the process started. All read zero unless the
+//! `alloc-track-native` feature installs the counting allocator.
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -12,16 +13,21 @@ mod tracking {
         0
     }
 
+    pub fn allocations() -> u64 {
+        0
+    }
+
     pub fn reset_peak() {}
 }
 
 #[cfg(feature = "alloc-track-native")]
 mod tracking {
     use std::alloc::{GlobalAlloc, Layout};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
     pub fn live() -> usize {
         LIVE.load(Ordering::Relaxed)
@@ -31,11 +37,16 @@ mod tracking {
         PEAK.load(Ordering::Relaxed)
     }
 
+    pub fn allocations() -> u64 {
+        ALLOCATIONS.load(Ordering::Relaxed)
+    }
+
     pub fn reset_peak() {
         PEAK.store(live(), Ordering::Relaxed);
     }
 
     fn add(size: usize) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         let now = LIVE.fetch_add(size, Ordering::Relaxed) + size;
         let mut seen = PEAK.load(Ordering::Relaxed);
         while now > seen {
@@ -95,6 +106,7 @@ mod tracking {
 pub struct MemorySnapshot {
     pub live_bytes: usize,
     pub peak_bytes: usize,
+    pub allocations: u64,
 }
 
 /// Start a new peak at what is live now.
@@ -106,5 +118,6 @@ pub fn snapshot() -> MemorySnapshot {
     MemorySnapshot {
         live_bytes: tracking::live(),
         peak_bytes: tracking::peak(),
+        allocations: tracking::allocations(),
     }
 }

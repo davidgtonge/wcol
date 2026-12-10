@@ -49,6 +49,8 @@ pub(crate) struct ReduceTask {
     pub(crate) input_ns: u64,
     /// Nanoseconds copying an output frame into the slot.
     pub(crate) output_ns: u64,
+    /// Bytes of output frames copied into the slot (copy 3).
+    pub(crate) output_bytes: u64,
     /// When the planner asked this producer to populate a subset of a union schema,
     /// output frames are projected onto `to` before they leave the task.
     pub(crate) emit: Option<EmitPad>,
@@ -132,6 +134,7 @@ impl ReduceTask {
             wait_ns: 0,
             input_ns: 0,
             output_ns: 0,
+            output_bytes: 0,
             emit: None,
             emitted: None,
         })

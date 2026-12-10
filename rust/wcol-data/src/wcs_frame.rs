@@ -15,6 +15,7 @@ pub struct WcsIngress {
     payload_left: usize,
     frame_type: u8,
     payload: Vec<u8>,
+    copied: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,7 +40,13 @@ impl WcsIngress {
             payload_left: 0,
             frame_type: 0,
             payload: Vec::new(),
+            copied: 0,
         }
+    }
+
+    /// Bytes copied from the input into the decoder's own buffers: every header and payload.
+    pub fn copied(&self) -> u64 {
+        self.copied
     }
 
     pub fn feed(&mut self, input: &[u8]) -> WcolResult<(usize, Vec<CompleteFrame>)> {
@@ -72,6 +79,7 @@ impl WcsIngress {
                     self.header[self.header_have..self.header_have + take]
                         .copy_from_slice(&input[consumed..consumed + take]);
                     self.header_have += take;
+                    self.copied += take as u64;
                     consumed += take;
                     if self.header_have == WCS_HEADER_BYTES {
                         self.validate_header()?;
@@ -93,6 +101,7 @@ impl WcsIngress {
                     self.payload
                         .extend_from_slice(&input[consumed..consumed + take]);
                     self.payload_left -= take;
+                    self.copied += take as u64;
                     consumed += take;
                     if self.payload_left == 0 {
                         out.push(CompleteFrame {

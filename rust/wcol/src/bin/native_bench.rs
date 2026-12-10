@@ -182,15 +182,18 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
         alloc_track::reset_peak();
-        let live = alloc_track::snapshot().live_bytes;
+        let before = alloc_track::snapshot();
         let started = Instant::now();
         let ran = match run(file, &request, &job) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };
         let wall = started.elapsed();
-        let peak = alloc_track::snapshot().peak_bytes.saturating_sub(live);
-        runs.push(timing(wall, peak, &ran.graphs));
+        let after = alloc_track::snapshot();
+        let peak = after.peak_bytes.saturating_sub(before.live_bytes);
+        let mut timed = timing(wall, peak, &ran.graphs);
+        timed["allocations"] = json!(after.allocations - before.allocations);
+        runs.push(timed);
         answer.get_or_insert(ran.json);
     }
     let mut done = Map::new();
@@ -402,6 +405,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "edge_moves": graphs.iter().map(|graph| graph.run.edge_moves).sum::<u64>(),
                 "read_bytes": pipeline.read_copy_bytes,
                 "input_bytes": pipeline.input_copy_bytes,
+                "output_bytes": pipeline.output_copy_bytes,
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "rows_decoded": scanner.rows_decoded,
                 "materialized_bytes": scanner.materialized_bytes,

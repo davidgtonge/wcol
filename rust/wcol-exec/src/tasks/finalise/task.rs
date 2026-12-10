@@ -118,6 +118,8 @@ pub(crate) struct Stream {
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     scopes: HashMap<(usize, u32), u32>,
+    /// Bytes the decoders of ended ports copied.
+    copied: u64,
 }
 
 enum RowPort {
@@ -189,6 +191,7 @@ impl FinaliseTask {
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                 scopes: HashMap::new(),
+                copied: 0,
             }),
         };
         // Rows from no producers have all arrived: a late read that picked none still writes
@@ -268,7 +271,7 @@ impl Rows {
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
-        let Self { ports, scopes } = self;
+        let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
@@ -291,13 +294,24 @@ impl Rows {
         Ok(())
     }
 
+    /// Bytes the ports' decoders copied from their input slots.
+    pub(crate) fn copied(&self) -> u64 {
+        let reading = self.ports.iter().map(|port| match port {
+            RowPort::Reading(ingress) => ingress.copied(),
+            RowPort::Waiting | RowPort::Ended => 0,
+        });
+        self.copied + reading.sum::<u64>()
+    }
+
     /// `port`'s stream has ended: after its end frame, or with nothing at all, as a range no
     /// row reaches sends. Once every stream has, so has the tail: whether it has.
     pub(crate) fn end(&mut self, port: usize, tail: &mut Tail) -> Result<bool, FinaliseError> {
         let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
         match state {
             RowPort::Waiting => {}
-            RowPort::Reading(ingress) if ingress.stream_complete() => {}
+            RowPort::Reading(ingress) if ingress.stream_complete() => {
+                self.copied += ingress.copied();
+            }
             RowPort::Reading(_) | RowPort::Ended => {
                 return Err(FinaliseError::Stream(
                     "row frames ended without their end".into(),

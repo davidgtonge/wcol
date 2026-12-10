@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{input_spare, step, Action, Config, Event, Limit, ReduceStats, Reducer};
+use wcol_aggregate::{
+    input_lend, input_reclaim, step, Action, Config, Event, Limit, ReduceStats, Reducer,
+};
 
 struct Tracking;
 
@@ -64,7 +66,6 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         sketch_bytes: sketches.max(schema.max_sketch_bytes()),
         schema,
         inputs,
-        stream_bytes: 2 * MAX_FRAME,
         frame_bytes: MAX_FRAME,
         emit: None,
         groups,
@@ -105,11 +106,15 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                     ended[i] = true;
                     Event::InputEnded { stream: i }
                 } else {
-                    let spare = input_spare(&mut r, i);
-                    let len = spare.len().min(input.len() - fed[i]);
-                    spare[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
+                    // The buffer the stream gives back, refilled: chunks cut frames, which the
+                    // reducer carries.
+                    let mut buf = input_reclaim(&mut r, i)
+                        .unwrap_or_else(|| vec![0; 2 * MAX_FRAME].into_boxed_slice());
+                    let len = buf.len().min(input.len() - fed[i]);
+                    buf[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
+                    input_lend(&mut r, i, buf, len).expect("the reducer takes the next buffer");
                     fed[i] += len;
-                    Event::Input { stream: i, len }
+                    Event::Poll
                 }
             }
             Action::Write { op, run, bytes } => {

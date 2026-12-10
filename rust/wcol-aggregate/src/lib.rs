@@ -2,13 +2,13 @@
 //! partial, spilling sorted runs whenever its resident groups run out.
 //!
 //! Sans-I/O. The host calls [`step`] with an [`Event`] and performs the [`Action`] it returns:
-//! it lends input buffers with [`input_lend`], or copies input into [`input_spare`], writes and
-//! reads spill runs, and sends output frames.
+//! it lends input buffers with [`input_lend`], writes and reads spill runs, and sends output
+//! frames.
 //! Each operation carries an [`Op`]; the completion naming it resumes the reducer, and a stale
 //! or duplicate completion is ignored.
 //!
 //! Every piece of state has one owner, [`Reducer`]:
-//! - `streams`: input, buffered or lent. A stream's read cursor is its only progress; a frame
+//! - `streams`: input, lent. A stream's read cursor is its only progress; a frame
 //!   stays in its stream, and a lent buffer holding it stays lent, until every row of it has
 //!   been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
@@ -19,7 +19,8 @@
 //!   inputs, which it moves to the front.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
-//! [`Reducer::bytes_for`] is the most a reducer holds. [`Reducer::new`] opens with less: a
+//! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
+//! allocates the first time a lent buffer cuts a frame. [`Reducer::new`] opens with less: a
 //! table of [`Config::start_groups`] groups, and no spill or merge blocks. [`step`] allocates
 //! only to grow the table's part that ran out, about doubling up to the config's size, and
 //! those blocks at the first spill; it spills only when the part is already at that size, so
@@ -60,8 +61,6 @@ use table::{upsert, Batch, Consumed, GroupTable, Part};
 pub struct Config {
     pub schema: Schema,
     pub inputs: usize,
-    /// Bytes buffered per input stream: at least [`MAX_FRAME`].
-    pub stream_bytes: usize,
     /// The longest output frame, header included: the host's output slot, which then holds
     /// whole frames. At most [`MAX_FRAME`], and at least a frame of one group of
     /// [`Config::written`] with no string values and its sketches at their largest. A group
@@ -122,11 +121,6 @@ pub struct Op(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Poll,
-    /// The host wrote `len` bytes at the start of [`input_spare`] for `stream`.
-    Input {
-        stream: usize,
-        len: usize,
-    },
     InputEnded {
         stream: usize,
     },
@@ -285,8 +279,6 @@ pub enum Invalid {
     DistinctWithoutValue,
     /// COUNT(DISTINCT)s of more than one column.
     DistinctColumns,
-    /// `stream_bytes` is below one frame.
-    StreamBytes,
     /// `fan_in` is below 2.
     FanIn,
     /// `max_runs` is below 2: merging needs two runs.
@@ -707,7 +699,9 @@ impl Config {
 
 impl Reducer {
     /// The most bytes a reducer of `config` holds: its table grown to the config's size, its
-    /// spill and merge blocks, and the old buffer a part holds while it grows. Fails exactly as
+    /// spill and merge blocks, and the old buffer a part holds while it grows. A host whose
+    /// buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a cut frame, which
+    /// one that lends whole frames never allocates ([`stream`]). Fails exactly as
     /// [`Reducer::new`] would before it allocates: a host can check a config against its
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
@@ -721,7 +715,7 @@ impl Reducer {
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
-            streams.push(StreamState::new(filled(config.stream_bytes, 0)?));
+            streams.push(StreamState::new(Box::default()));
         }
         let (groups, key_bytes, sketch_bytes) = opening(&config, s);
         let table = GroupTable::new(groups, key_bytes, sketch_bytes, rw)?;
@@ -921,10 +915,7 @@ fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
 fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     let s = &config.schema;
     let parts = [
-        (
-            config.inputs,
-            add(config.stream_bytes, size_of::<StreamState>())?,
-        ),
+        (config.inputs, size_of::<StreamState>()),
         (
             1,
             table::bytes_for(
@@ -973,9 +964,6 @@ fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError
 /// The config's checks and the sizes derived from it.
 fn dims(config: &Config) -> Result<Dims, ConfigError> {
     let invalid = ConfigError::Invalid;
-    if config.stream_bytes < MAX_FRAME {
-        return Err(invalid(Invalid::StreamBytes));
-    }
     if config.fan_in < 2 {
         return Err(invalid(Invalid::FanIn));
     }
@@ -1100,18 +1088,9 @@ fn emit_from(config: &Config) -> Result<Option<Box<[Option<u32>]>>, ConfigError>
     Ok(Some(from.into_boxed_slice()))
 }
 
-/// Where the host writes input for `stream`, then reports it with [`Event::Input`]; empty for
-/// an unknown or ended stream, or while it holds a lent buffer.
-pub fn input_spare(r: &mut Reducer, stream: usize) -> &mut [u8] {
-    match r.streams.get_mut(stream) {
-        Some(s) => stream::spare(s),
-        None => &mut [],
-    }
-}
-
 /// Lend `stream` the host's next `len` bytes, at the start of `buf`, then step with
-/// [`Event::Poll`]. The reducer reads their frames where they lie, and copies only the start
-/// of one the buffer's end cuts.
+/// [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
+/// a buffer's end cuts.
 pub fn input_lend(r: &mut Reducer, stream: usize, buf: Box<[u8]>, len: usize) -> Result<(), Error> {
     let s = r
         .streams
@@ -1148,13 +1127,6 @@ pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
 fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
     match event {
         Event::Poll => {}
-        Event::Input { stream, len } => {
-            let s = r
-                .streams
-                .get_mut(stream)
-                .ok_or(Error::NoSuchStream(stream))?;
-            stream::commit(s, len).map_err(|error| Error::Stream { stream, error })?;
-        }
         Event::InputEnded { stream } => {
             stream::end(
                 r.streams
@@ -1334,6 +1306,7 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
             }
             StreamStatus::NeedBytes => waiting = true,
             StreamStatus::Ended => {}
+            StreamStatus::Invalid(StreamError::OutOfMemory) => return Err(Error::OutOfMemory),
             StreamStatus::Invalid(error) => return Err(Error::Stream { stream, error }),
         }
     }
@@ -1606,7 +1579,6 @@ mod tests {
                         let config = Config {
                             schema: schema.clone(),
                             inputs: 1,
-                            stream_bytes: MAX_FRAME,
                             frame_bytes: MAX_FRAME,
                             emit: None,
                             groups,

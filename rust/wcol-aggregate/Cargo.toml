@@ -7,9 +7,10 @@ description = "Aggregation: the group table, aggregates and sketches, the combin
 publish = false
 
 [dependencies]
+# The WCS1 envelope only: frame headers and the carry for a cut frame (docs/crate-layout.md).
+wcol-data = { path = "../wcol-data" }
 # The sketch hash: every worker's sketches, and the recorded answers, hash values with xxh3.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
-wcol-data = { path = "../wcol-data" }
 wcol-predicate = { path = "../wcol-predicate" }

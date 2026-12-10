@@ -52,6 +52,53 @@ use crate::{
     Stage, Then,
 };
 
+/// What a reducer's spill moved, counted as each write, read and pass is issued: a failed one
+/// fails the job, so nothing counted is undone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpillStats {
+    /// Runs spilled from the table: the groups written to them and their bytes.
+    pub spilled: Volume,
+    /// Runs merge passes wrote, one a pass: the groups merged into them and their bytes.
+    pub merged: Volume,
+    /// Runs passes read, each once a pass: the records taken from them and the bytes read.
+    pub read: Volume,
+    /// Passes over runs that send output: two when a rank counts the groups first.
+    pub final_passes: u64,
+    /// Distinct keys a final pass over runs put in output frames: its groups, or its
+    /// (group, value) pairs.
+    pub output_keys: u64,
+    /// The most bytes this reducer's sealed runs held at once, before discards. Summed across
+    /// reducers, an upper bound on what they held at once.
+    pub peak_run_bytes: u64,
+}
+
+/// Runs, records and bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Volume {
+    pub runs: u64,
+    pub records: u64,
+    pub bytes: u64,
+}
+
+impl SpillStats {
+    pub fn absorb(&mut self, other: Self) {
+        self.spilled.absorb(other.spilled);
+        self.merged.absorb(other.merged);
+        self.read.absorb(other.read);
+        self.final_passes += other.final_passes;
+        self.output_keys += other.output_keys;
+        self.peak_run_bytes += other.peak_run_bytes;
+    }
+}
+
+impl Volume {
+    fn absorb(&mut self, other: Self) {
+        self.runs += other.runs;
+        self.records += other.records;
+        self.bytes += other.bytes;
+    }
+}
+
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
 /// once per record, so that comparisons need not parse records.
 #[derive(Clone, Copy, Default)]

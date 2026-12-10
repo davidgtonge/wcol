@@ -54,6 +54,7 @@ use frame::DecodeError;
 pub use key::Layout;
 use schema::{Keys, Schema};
 use sketch::Arena;
+pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
@@ -352,6 +353,7 @@ pub struct ReduceStats {
     pub step_ns: u64,
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
+    pub spill: SpillStats,
 }
 
 impl ReduceStats {
@@ -388,6 +390,7 @@ impl ReduceStats {
         self.other_ns += other.other_ns;
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
+        self.spill.absorb(other.spill);
     }
 }
 

@@ -6,15 +6,16 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after A, C, D and E merged (2026-12-10), not pushed. B and F measure against it.
+Local `main` after A, C, D and E merged (2026-12-10), not pushed. B has merged since: the rows
+below note where it moved them. F measures against `main` as it is now.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 37,619 lines (37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 793 pass |
+| Production Rust (`npm run loc`) | 37,358 lines after B (37,619 before it; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 794 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 878,873 bytes, 345,480 gzipped |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 869,552 bytes, 341,511 gzipped |
 | Native bench, 500k subset, one thread | 436 ms; DuckDB 273 ms (1.59 times) |
 | Native bench, 2M subset, one thread | 1,930 ms; DuckDB 1,252 ms (1.54 times) |
 
@@ -53,30 +54,31 @@ buffer cycle in `run_native`) is in `docs/native-host.md` §4 and stage 1.
 | # | Where | Status |
 | --- | --- | --- |
 | 1 | Scan reads: the host's read copied into the scanner's read buffer | done natively (A); Workers still copy through `complete_read` |
-| 2 | Frame input: a port's input slot copied into the reducer's or finaliser's stream buffer | done (A); only a frame cut by a buffer's end is carried, 0.38 MiB on 500k |
-| 3 | Reducer output: encoded in the reducer's frame workspace, then copied into the port slot (`Action::Output`) | B |
-| 4 | Row egress: kept rows from an owned batch into a `Vec` per frame (`encode_row_frame`, `encode_payload_frame`), then into the slot | B |
-| 5 | Row ingress: each frame's payload into a `Vec`, then into an owned batch (`RowBatchWcsIngress`) | B |
+| 2 | Frame input: a port's input slot copied into the reducer's or finaliser's stream buffer | done (A, and B's frame cutting): nothing is carried |
+| 3 | Reducer output: encoded in the reducer's frame workspace, then copied into the port slot | done (B) |
+| 4 | Row egress: kept rows from an owned batch into a `Vec` per frame, then into the slot | done (B) |
+| 5 | Row ingress: each frame's payload into a `Vec`, then into an owned batch | done (B) |
 | 6 | Finaliser merge: every final group's frame held as a `Vec` | done (D) |
 | 7 | JSON output: row frames the coordinator decoded again | done for roots on the coordinator's slot (D); a row graph with two scans still places its root on a node |
 
-Also: frames are not yet cut to their edge's size (`MAX_FRAME` is 65,568 bytes, an edge at most
-64 KiB), which is what copy 2 still carries; that is B's. Plain INT32, FLOAT and boolean values
-are still widened to 64 bits; that is deferred until B has merged, and starts at row-frame
-encoding (`wcol-data/src/projection.rs`), so B's readers keep `i64` and `f64`. Filter-first
+Frames are cut to their edge's slot (B), so every slot holds whole frames. That leaves one gap
+for F: natively an edge shrinks with its consumer's fan-in (64 KiB up to 64 inputs, 32 KiB up to
+128, 16 KiB beyond), and a reducer whose widest group no longer fits fails at open with
+`Invalid(FrameBytes)`: 65 to 128 reducers with two approximate distinct sketches, or more than
+128 with one. A reducer's output edge needs a floor of one widest group. Plain INT32, FLOAT and
+boolean values are still widened to 64 bits; that starts at row-frame encoding
+(`wcol-data/src/projection.rs`), so the row codec's readers keep `i64` and `f64`. Filter-first
 page loading (C) is on `main`.
 
 ## Who owns what
 
-A, C, D and E are merged. B and F work now, from `main`.
+A, B, C, D and E are merged. F works now; it merges `main` into its branch before it lands.
 
 | Agent | Owns | Delivers |
 | --- | --- | --- |
-| B, serialization | the reducer's output path (the reduce task's and `wcol-aggregate`'s), the WCS row codec (`wcol-data/src/wcs_row_stream/`, egress and ingress), the output side of `wcol-exec/src/transport/stream_pool.rs` (`Action::Output` and row egress into port slots) | copies 3, 4 and 5; frames cut to `edge_bytes`, so every slot holds whole frames and `input_copy_bytes` reaches 0 (native-host stage 5) |
+| B, serialization (merged) | the reducer's output path (the reduce task's and `wcol-aggregate`'s), the WCS row codec (`wcol-data/src/wcs_row_stream/`, egress and ingress), the output side of `wcol-exec/src/transport/stream_pool.rs` (`Action::Output` and row egress into port slots) | copies 3, 4 and 5; frames cut to `edge_bytes`, so every slot holds whole frames and `input_copy_bytes` reaches 0 (native-host stage 5) |
 | F, native hosts | `wcol/src/run_native/`, the rest of `wcol-exec/src/transport/` (port budgets, the read path, the four pool calls), `EdgeTransport::Thread` in the planner, a native host command in the `wcol` crate, a scaling benchmark script | threaded executor (stage 2), planning (stage 3), the scaling benchmark (stage 4), then a multiprocess host on the same contract |
 
-- `stream_pool.rs` is shared: B changes how a task's output reaches its port slots, F how slots
-  and reads move between threads. Leave each other's functions alone.
 - A change in another agent's files: stop, and put the request in your report. The
   coordinating session passes it on.
 

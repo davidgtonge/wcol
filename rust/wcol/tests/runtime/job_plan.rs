@@ -16,7 +16,7 @@ use jobs::{
     executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
     json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
-use wcol::run_native::{run_native, NativeError, Order};
+use wcol::run_native::{check_budget, run_native, NativeError, Order};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
@@ -1794,6 +1794,25 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let (request, _) = job_sources(&mars).unwrap();
     let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
     assert!(matches!(refused, Err(why) if why.contains("unknown host")));
+}
+
+/// The host sums each task's floor before it opens any, and refuses a graph over its budget
+/// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
+#[test]
+fn a_graph_over_the_budget_is_refused_with_its_floors() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(DISTINCT p) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    let floors = check_budget(&exec, u64::MAX).unwrap();
+    // Every task holds at least its slots: three scans of two ports, two reducers, a root.
+    assert!(floors > 6 * 64 * 1024, "{floors}");
+    assert_eq!(check_budget(&exec, floors).unwrap(), floors);
+    assert!(matches!(
+        check_budget(&exec, floors - 1),
+        Err(NativeError::OverBudget { floors: sum, budget }) if sum == floors && budget == floors - 1
+    ));
 }
 
 /// A threaded run whose reads fail while others are in flight fails with the read's error,

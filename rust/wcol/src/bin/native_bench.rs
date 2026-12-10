@@ -161,7 +161,7 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
         alloc_track::reset_peak();
         let live = alloc_track::snapshot().live_bytes;
         let (started, cpu) = (Instant::now(), cpu_time());
-        let ran = match run_job(&[file], &request, &job, args.executor) {
+        let ran = match run_job(&[file], &request, &job, args.executor, None) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };
@@ -208,6 +208,11 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
     let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
     let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
+    let floor_bytes: u64 = graphs
+        .iter()
+        .map(|graph| graph.floor_bytes)
+        .max()
+        .unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_open_bytes = Vec::new();
     let mut task_combine_bytes = Vec::new();
@@ -235,6 +240,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let mut out = json!({
         "ms": ms(wall),
         "peak_bytes": peak_bytes,
+        "floor_bytes": floor_bytes,
         "spilled_bytes": spilled,
         "idle_ms": ms(idle),
         "lock_wait_ms": ms(lock_wait),

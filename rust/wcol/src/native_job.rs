@@ -10,11 +10,13 @@ use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::run_native::{run_native, Executor, NativeRun};
+use crate::run_native::{check_budget, run_native, Executor, NativeRun};
 
-/// One graph's run: each task's kind, in plan order, beside what `run_native` measured.
+/// One graph's run: each task's kind, in plan order, and the tasks' floors, summed, beside
+/// what `run_native` measured.
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
+    pub floor_bytes: u64,
     pub run: NativeRun,
 }
 
@@ -71,13 +73,16 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
     )
 }
 
-/// Run `job`, which `request` planned, over `sources` on `executor`.
+/// Run `job`, which `request` planned, over `sources` on `executor`, each graph refused before
+/// it opens if its tasks' floors exceed `budget` (none: no limit).
 pub fn run_job(
     sources: &[&[u8]],
     request: &PlanRequest<'_>,
     job: &JobPlan,
     executor: Executor,
+    budget: Option<u64>,
 ) -> Result<JobRun, String> {
+    let run_graph = |exec: &ExecutionPlan| run_graph(sources, exec, executor, budget);
     match job {
         JobPlan::Json {
             exec: ExecutionPlan::Footer(rows),
@@ -94,7 +99,7 @@ pub fn run_job(
             row_cap,
             ..
         } => {
-            let graph = run_graph(sources, exec, executor)?;
+            let graph = run_graph(exec)?;
             let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
             Ok(JobRun {
                 json,
@@ -102,9 +107,9 @@ pub fn run_job(
             })
         }
         JobPlan::LateJson { exec, row_cap, .. } => {
-            let pick = run_graph(sources, exec, executor)?;
+            let pick = run_graph(exec)?;
             let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
-            let read = run_graph(sources, &exec, executor)?;
+            let read = run_graph(&exec)?;
             let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
             Ok(JobRun {
                 json,
@@ -121,13 +126,17 @@ fn run_graph(
     sources: &[&[u8]],
     exec: &ExecutionPlan,
     executor: Executor,
+    budget: Option<u64>,
 ) -> Result<GraphRun, String> {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Err("a footer answer has no graph".into());
     };
+    let floor_bytes =
+        check_budget(exec, budget.unwrap_or(u64::MAX)).map_err(|err| err.to_string())?;
     let run = run_native(exec, sources, executor).map_err(|err| err.to_string())?;
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
+        floor_bytes,
         run,
     })
 }

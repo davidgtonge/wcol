@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use crate::alloc_track;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
+use wcol_exec::tasks::{finalise, reduce, scan};
+use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
@@ -38,7 +40,7 @@ use wcol_exec::transport::spill::{
 use wcol_exec::transport::stream_pool::{
     PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
-use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask};
+use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, TaskProgram};
 
 use claims::Claims;
 use edge::{In, Out};
@@ -49,6 +51,8 @@ use wiring::{wire, TaskPorts, Wire, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
+/// Tasks sharing a group target: each task opens with its own.
+const BUDGET_SHARE: u32 = 1;
 
 /// What a task with no outgoing edge wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +106,11 @@ pub enum NativeError {
         waiting: Vec<(u32, Wait)>,
     },
     Scheduler(BadTransition),
+    /// The tasks' floors, summed, exceed the host's budget: nothing opened.
+    OverBudget {
+        floors: u64,
+        budget: u64,
+    },
 }
 
 /// What an unfinished task waits on when a run stalls. No I/O is outstanding then, so it is
@@ -124,6 +133,10 @@ impl core::fmt::Display for NativeError {
             Self::Task { task, error } => write!(f, "task {task}: {error}"),
             Self::Stalled { waiting } => write!(f, "stalled: (task, wait) {waiting:?}"),
             Self::Scheduler(bad) => write!(f, "scheduler: {bad:?}"),
+            Self::OverBudget { floors, budget } => write!(
+                f,
+                "the tasks' floors are {floors} bytes, over the host's budget of {budget}"
+            ),
         }
     }
 }
@@ -177,6 +190,46 @@ struct Waited {
     lock: Duration,
 }
 
+/// `exec`'s tasks' floors, summed, if within `budget`: what the host reserves before it opens
+/// any task (`docs/native-host.md` section 6). Each floor counts its task's slots, so an edge,
+/// its producer's output slot and its consumer's input slot, is not counted again.
+pub fn check_budget(exec: &ExecutionPlan, budget: u64) -> Result<u64, NativeError> {
+    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+        return Err(NativeError::Graph("a metadata answer runs no task".into()));
+    };
+    let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
+    let floors = tasks
+        .iter()
+        .zip(wiring.tasks.iter().zip(&wiring.slots))
+        .try_fold(0u64, |sum, (task, (ports, slots))| {
+            let floor = floor(&task.program, ports, *slots).map_err(|error| NativeError::Open {
+                task: task.id,
+                error,
+            })?;
+            Ok::<_, NativeError>(sum.saturating_add(floor as u64))
+        })?;
+    if floors > budget {
+        return Err(NativeError::OverBudget { floors, budget });
+    }
+    Ok(floors)
+}
+
+/// A task's floor, its slots included, as its kind sums it.
+fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, String> {
+    match program {
+        TaskProgram::Scan(program) => {
+            scan::task::task_bytes(program, slots, ports.outputs as usize)
+                .map_err(|e| e.to_string())
+        }
+        TaskProgram::Reducer(program) => reduce::config(program, BUDGET_SHARE)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|config| reduce::task_bytes(&config, slots).map_err(|e| format!("{e:?}"))),
+        TaskProgram::Finaliser(program) => {
+            finalise::task_bytes(program, BUDGET_SHARE, slots).map_err(|e| format!("{e:?}"))
+        }
+    }
+}
+
 /// Open every task of `exec`, each port the size of its edges, and give each edge's ends to
 /// its tasks; with its scans' claim queues, and the time opening took.
 fn open(exec: &ExecutionPlan) -> Result<(Vec<Task>, Claims, Duration), NativeError> {
@@ -199,7 +252,7 @@ fn open_tasks(plan: &[ExecutionTask], wiring: Wiring) -> Result<Vec<Task>, Nativ
             ports.outputs,
             slots.input as u32,
             slots.output as u32,
-            1,
+            BUDGET_SHARE,
         )
         .map_err(|err| NativeError::Open {
             task: task.id,

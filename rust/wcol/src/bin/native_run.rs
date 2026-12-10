@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! cargo run --release -p wcol --features native --bin native_run -- \
-//!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] [--table hits]
+//!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
+//!     [--table hits] [--memory BYTES]
 //! ```
 //! The query is planned for the native host on at most `--nodes` scans (default: one a worker)
 //! and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
-//! executor in tier order. The answer prints as the JSON a caller gets; the time goes to stderr.
+//! executor in tier order. With `--memory`, a graph whose tasks' floors exceed it is refused
+//! before any task opens. The answer prints as the JSON a caller gets; the time goes to stderr.
 
 use std::time::Instant;
 
@@ -19,8 +21,8 @@ use wcol_plan::plan::job_plan::PlanRequest;
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str =
-    "usage: native_run <file.parquet> <sql> [--threads N] [--nodes N] [--table NAME]";
+const USAGE: &str = "usage: native_run <file.parquet> <sql> [--threads N] [--nodes N] \
+                     [--table NAME] [--memory BYTES]";
 
 struct Args {
     path: String,
@@ -28,6 +30,7 @@ struct Args {
     table: String,
     threads: usize,
     nodes: u32,
+    budget: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -36,6 +39,7 @@ fn parse_args() -> Result<Args, String> {
     let mut table = "hits".to_string();
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut nodes = None;
+    let mut budget = None;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse::<usize>().ok())
@@ -46,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
             "--threads" => threads = number(args.next(), "--threads")?,
             "--nodes" => nodes = Some(number(args.next(), "--nodes")? as u32),
             "--table" => table = args.next().ok_or("--table needs a name")?,
+            "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             _ => positional.push(arg),
         }
     }
@@ -60,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
         table,
         threads,
         nodes,
+        budget,
     })
 }
 
@@ -80,7 +86,7 @@ fn run(args: &Args) -> Result<String, String> {
     };
     let started = Instant::now();
     let job = plan(&request)?;
-    let ran = run_job(&[&file], &request, &job, executor)?;
+    let ran = run_job(&[&file], &request, &job, executor, args.budget)?;
     let tasks: usize = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let on = match args.threads {
         0 => "one thread".to_string(),

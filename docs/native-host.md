@@ -4,8 +4,9 @@ Status: stages 0 to 3 approved (2026-12-06, second review), with its implementat
 folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 1 is built
 (2026-12-10): `run_native` is the single-thread executor, and its edges move their two buffers.
 Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
-Parquet output stay in memory. Stage 3 is built but for the budget check: native plans move
-cross-slot edges on `EdgeTransport::Thread`, and `native_run` runs a query. No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
+Parquet output stay in memory. Stage 3 is built: native plans move cross-slot edges on
+`EdgeTransport::Thread`, `native_run` runs a query, and a graph whose floors exceed the budget
+is refused, though today's floors overstate what tasks open with (stage 3 below). No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
 user's request, and its approach approved by review the same day. It is built after stage 4
 has priced a spill.
 
@@ -773,10 +774,16 @@ approved, with the changes below folded in.
      - a full submission queue;
      - a job that spills;
      - a job that fails with reads in flight.
-3. **Planning for the native host.** **Built 2026-12-10,** but for the budget check, which
-   needs a scan's floor before it opens (a rows output has none yet). A job body's
-   `"host": "native"` sets the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned
-   to cross Durable Objects; `wcol::native_job` and the `native_run` command run a JSON job.
+3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
+   the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
+   Objects; `wcol::native_job` and the `native_run` command run a JSON job.
+   `run_native::check_budget` sums each task's floor before any opens: a scan's new
+   `scan::task::task_bytes` (scanner, combine tables, slots; a rows output's batch and top-k
+   rows allocate on top), a reducer's and a finaliser's `task_bytes`. **Open point:** the
+   floors overstate what tasks open with, by up to 10 times on 500k at four workers (Q8: 521
+   MiB of floors, a 56 MiB measured peak), so a budget set from them refuses jobs that fit.
+   Which floor each task kind should declare (a reducer's group table at its target, or at
+   what lets it spill) is a design decision for stage 6.
    - `EdgeTransport::Thread`;
    - the edge size rule;
    - the budget check;

@@ -6,17 +6,17 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round one (A to F) and round two's B, D, F and G merged (2026-12-10), not pushed. C is still working.
+Local `main` after round one (A to F) and round two (B, C, D, F and G) merged (2026-12-10), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 38,869 lines (38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 821 pass |
+| Production Rust (`npm run loc`) | 39,169 lines (38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 833 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 880,506 bytes, 346,081 gzipped |
-| Native bench, 500k subset, one thread | 420 ms; DuckDB 276 ms (1.53 times), load 3.9 |
-| Native bench, 2M subset, one thread | 1,864 ms; DuckDB 1,225 ms (1.52 times), load 3.6; peaks summed 2,119 MiB, largest 298 |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 908,651 bytes, 352,619 gzipped: C's physical widths and run reads add 28,145 (880,506 before) |
+| Native bench, 500k subset, one thread | 438 ms; DuckDB 287 ms (1.53 times), load 3.3 |
+| Native bench, 2M subset, one thread | 1,971 ms; DuckDB 1,301 ms (1.52 times), load 3.1; peaks summed 2,113 MiB, largest 298 |
 | Scaling (`npm run bench:scaling`, F, quiet machine) | 6M: WCOL 2.41 times at 4 threads, 2.30 at 10; DuckDB 2.63 and 3.68. `docs/native-host.md` stage 4 |
 | Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run; 37.5 GiB spilled; 620 MiB peak resident; 764 grants; answers match DuckDB's cached ones (Q24 by a tie, below) |
 | 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
@@ -72,8 +72,8 @@ page loading (C) is on `main`.
 ## Round two: towards 100M rows (2026-12-10)
 
 The milestone is 100 million rows or more on the threaded native host, under a fixed memory
-budget, with spill to disk. Today the native host reads the whole file into memory, keeps spill
-runs and sink output in memory, keeps finished tasks' sessions until the graph ends, and checks
+budget, with spill to disk. When the round began, the native host read the whole file into memory, kept spill
+runs and sink output in memory, kept finished tasks' sessions until the graph ended, and checked
 only the floors tasks open with. Measure against `main` at the commit that adds this section.
 
 | Workstream | Agent | Owns | Task |
@@ -88,15 +88,21 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   them. G's grants then count what is left.
 - The scheduler's wake vector per dispatch: F measures its allocations; G changes it only if
   that measurement justifies it. No other scheduler changes until a measurement needs one.
-- **Merged:** B (`f18364c`); D (`22aa7a5`, floors `159cdec`); F (`2a3ff56`); G (steps 1 to 4
-  `53ddf03`, grants `9db18fa`). C is still working.
+- **Merged:** B (`f18364c`); C (`ab76304`); D (`22aa7a5`, floors `159cdec`); F (`2a3ff56`); G
+  (steps 1 to 4 `53ddf03`, grants `9db18fa`).
+- **Working:** G opens sessions in parallel and times runs without the counting allocator, then
+  remeasures scaling; G now owns the two bench scripts.
 - **Left from round two's findings:**
   - sessions open one after another before workers start, 19 to 30 per cent of the wall at 10
     threads (F); and `native_bench`'s counting allocator costs about 1.1 µs an allocation at 10
     threads, so timed runs understate scaling;
   - grants: merge fan-in is not built, and early grants can leave later reducers short in a
     small pool (Q32 and Q33 at 256 MiB);
-  - Q24 to Q26 allocate per row on the top-k path (F).
+  - Q24 to Q26 allocate per row on the top-k path (F);
+  - a page decompresses whole when its chunk keeps any row, and the subsets have one page a
+    chunk, so Q23's read-back is bound by decompression (C): smaller pages or page indexes;
+  - a top-k scan that fits in one pass by reading ahead less is still planned with a late
+    second pass (C; the planner's).
 - **Ties at a LIMIT.** The oracle breaks ties by every output column, assuming WCOL keeps the
   smallest output values among tied rows. WCOL's row sort keeps input order among equal keys
   (`kernels/sort/mod.rs`), so when ties straddle the cut, which rows come back can depend on
@@ -108,8 +114,7 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
 - **The milestone's data:** ClickBench's full `hits.parquet`, downloaded on 2026-12-10 (path
   below): 99,997,497 rows in 226 row groups of 151,669 to 819,200 rows, 14.8 GB, written by
   parquet-cpp 1.5.1 with PLAIN_DICTIONARY pages (the subsets were rewritten by DuckDB, so their
-  pages differ). Run WCOL on it only once scans read from the file: today's whole-file read
-  would hold 14.8 GB in memory. Checking it against DuckDB needs the user's yes.
+  pages differ). Scans read it from the file (G); WCOL never holds it whole. Checking it against DuckDB needs the user's yes.
 
 ## Working
 

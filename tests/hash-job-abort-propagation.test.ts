@@ -10,7 +10,7 @@ import { runHashJob, type HashScanDestination, type RunnableTask } from "../src/
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
-import { runWcolEngine, type WcolHost } from "../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
 import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 
@@ -84,7 +84,7 @@ describe("hash job failure propagation", () => {
                 },
                 yield: () => new Promise((r) => setTimeout(r, 0)),
               };
-              void runWcolEngine({
+              void runStreamPool({
                 wasm: node,
                 plan: task.program,
                 host,
@@ -336,7 +336,7 @@ describe("hash job failure propagation", () => {
                 yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
               };
               const reducerWasm = await instantiateNodeWasm();
-              void runWcolEngine({
+              void runStreamPool({
                 wasm: reducerWasm,
                 plan: task.program,
                 host,

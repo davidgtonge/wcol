@@ -3,9 +3,7 @@ import { describe, it } from "node:test";
 import {
   COORDINATOR_SLOT,
   decodeExecutionPlanWire,
-  hashReducerOf,
   isHashReducer,
-  planHashReducer,
   WHOLE_STREAM,
   WIRE_TAG_EXECUTION_GRAPH_V1,
   WIRE_TAG_EXECUTION_GRAPH_V2,
@@ -99,24 +97,12 @@ describe("execution graph wire errors", () => {
 });
 
 describe("hash reducer programs", () => {
-  /** A `PLAN_V2` program with one operator, `opcode`. */
-  const program = (opcode: number) => ({ program: new Uint8Array([0xff, 1, 0, 0, 0, opcode, 1, 0, 0, 0]) });
-  const scan = program(14);
-  const engine = program(16);
-  const v2 = program(18);
+  /** A program with one operator, `opcode`. */
+  const program = (opcode: number) => new Uint8Array([0xff, 1, 0, 0, 0, opcode, 1, 0, 0, 0]);
 
-  it("reads which reducer runs a program from its opcode", () => {
-    assert.equal(hashReducerOf(engine.program), "engine");
-    assert.equal(hashReducerOf(v2.program), "v2");
-    assert.equal(hashReducerOf(scan.program), undefined);
-    // Both run on the job's reducer objects, not on scan nodes.
-    assert.ok(isHashReducer(engine.program) && isHashReducer(v2.program) && !isHashReducer(scan.program));
-  });
-
-  it("a plan records the one reducer its hash reducers run", () => {
-    assert.equal(planHashReducer([scan, v2, v2]), "v2");
-    assert.equal(planHashReducer([scan, engine]), "engine");
-    assert.equal(planHashReducer([scan]), undefined);
-    assert.throws(() => planHashReducer([engine, v2]), /same reducer/);
+  it("knows a hash reducer by its opcode", () => {
+    // A hash reducer runs on the job's reducer objects; scans and finalisers do not.
+    assert.ok(isHashReducer(program(18)));
+    assert.ok(!isHashReducer(program(19)) && !isHashReducer(program(20)));
   });
 });

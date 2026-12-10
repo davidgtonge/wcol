@@ -11,7 +11,6 @@ import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/s
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { FATAL_TASK_MARK, isFatalTaskError } from "../../../src/runtime/coordinator/task-errors.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { planHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { preferHashFailure, type ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
 import { sha256Hex } from "../digest.ts";
 import { r2Bucket } from "../node/node.ts";
@@ -349,7 +348,6 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     return json({ error: "source has no etag; a recoverable job needs a pinned object" }, 400);
   }
   const digest = await sha256Hex(prepared.graphWire);
-  const hashReducer = prepared.graph ? planHashReducer(prepared.graph.tasks) : undefined;
   const now = Date.now();
   const record: GraphJobRecord = {
     jobId,
@@ -367,7 +365,6 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     ...(request.maxActiveIngress != null ? { maxActiveIngress: request.maxActiveIngress } : {}),
     ...(reducers.runtime === "container" ? { reducerRuntime: "container", reducerInstance: reducers.instance } : {}),
     reducerReason: reducers.reason,
-    ...(hashReducer ? { hashReducer } : {}),
   };
   const key = sources.idempotencyKey;
   const inserted = await ctx.transaction(async (txn) => {

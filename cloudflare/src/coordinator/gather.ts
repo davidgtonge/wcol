@@ -7,7 +7,7 @@ import { type StageTimeline } from "../../../src/runtime/coordinator/stage-timel
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { attemptKey, claimingReadAt, nextUnit } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
-import { runWcolEngine } from "../../../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
 import { attachBytesInputs } from "../../../src/runtime/host/pool-streams.ts";
 import type { SourceReadAt } from "../../../src/runtime/host/stream-pool.ts";
 import { graphNodeStub, r2Bucket } from "../node/node.ts";
@@ -161,7 +161,7 @@ export async function runParquetGatherPrepared(
     }
     const sink = exportSink(layout, (objectKey) => r2BindingSession(bucket, objectKey), key);
     try {
-      await runWcolEngine({
+      await runStreamPool({
         wasm,
         plan: program,
         layout: { inputs: inputs.length, outputs: 1 },
@@ -249,7 +249,7 @@ async function runGatherLocal(
   readAt: SourceReadAt,
 ): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
-  await runWcolEngine({
+  await runStreamPool({
     wasm,
     plan: program,
     layout: { inputs: inputs.length, outputs: 1 },

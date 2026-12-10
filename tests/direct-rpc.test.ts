@@ -14,7 +14,7 @@ import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { runHashJob, type HashScanDestination, type RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runWcolEngine, type WcolHost } from "../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import {
@@ -102,7 +102,7 @@ describe("real wasm direct RPC hash exchange", () => {
             },
             yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
           };
-          const running = runWcolEngine({
+          const running = runStreamPool({
             wasm: node,
             plan: task.program,
             host,

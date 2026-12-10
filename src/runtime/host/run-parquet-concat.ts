@@ -1,4 +1,4 @@
-import { runWcolEngine } from "./run-wcol-engine.ts";
+import { runStreamPool } from "./run-stream-pool.ts";
 import { R2RangeSource, type R2RangeBucket } from "./ports/r2-read.ts";
 import { ParquetUploadSink } from "./parquet-upload-sink.ts";
 import type { R2MultipartSession } from "./ports/r2-write.ts";
@@ -19,7 +19,7 @@ export async function runConcatProgram(options: {
   });
   const sink = new ParquetUploadSink(options.writeSession, options.outputKey);
   try {
-    await runWcolEngine({
+    await runStreamPool({
       wasm: options.wasm,
       plan: options.program,
       layout: { inputs: 0, outputs: 1 },

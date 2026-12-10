@@ -1,6 +1,6 @@
 /** Hash reducers: hold the ingress session, accept scan edges, and run the reducer program. */
 import { createReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
-import { runWcolEngine } from "../../../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
@@ -107,7 +107,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
             const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
             exportLatch.attachInput(0, readable);
             const wasm = await options.wasm.load();
-            const exportWork = runWcolEngine({
+            const exportWork = runStreamPool({
               wasm,
               plan: params.exportProgram,
               layout: { inputs: 1, outputs: 1 },

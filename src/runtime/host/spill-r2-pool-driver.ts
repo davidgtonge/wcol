@@ -99,10 +99,10 @@ export type RunRangeRead = (key: string, offset: number, length: number) => Prom
  * time waiting on R2 (about 70 sequential reads of 60-150 ms each per reducer). After
  * serving `(key, offset, length)` this starts the chunk from `offset + length`, as long as
  * the longest request that run has made. A request that lies inside the chunk ahead is served
- * from it: the engine's merge asks for equal chunks, which match it exactly, and reducer v2
- * asks for a block less the partial record it kept, which is a prefix of it. At most one
+ * from it: the reducer asks for a block less the partial record it kept, which is a prefix of
+ * it. At most one
  * chunk per run is ahead, so the extra memory is the merge's read budget. A request outside
- * the chunk ahead (the engine's chunk size grows as runs finish) reads directly, and a failed
+ * the chunk ahead reads directly, and a failed
  * read-ahead is retried as a direct read.
  */
 export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {

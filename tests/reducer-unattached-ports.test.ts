@@ -12,7 +12,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runWcolEngine, type WcolHost } from "../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { createReducerIngressSession, type ReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
@@ -120,7 +120,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     const finalizerLatch = createPoolInputLatch();
     const finalizerParts: Uint8Array[] = [];
     const root = taskOf(plan.rootTaskId);
-    const finalizerWork = runWcolEngine({
+    const finalizerWork = runStreamPool({
       wasm: coordinator,
       plan: root.program,
       layout: { inputs: reducers.length, outputs: 1 },
@@ -154,7 +154,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
             },
             yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
           };
-          const running = runWcolEngine({
+          const running = runStreamPool({
             wasm: node,
             plan: taskOf(reducer.id).program,
             host,
@@ -342,7 +342,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         session.readyToAccept();
         const pipe = createBoundedBytePipe(1024 * 1024);
         const writer = pipe.writable.getWriter();
-        const runningEngine = runWcolEngine({
+        const running = runStreamPool({
           wasm: node,
           plan: taskOf(reducer.id).program,
           layout: { inputs: scanIds.length, outputs: 1 },
@@ -352,7 +352,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
             yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
           },
         });
-        engines.push(runningEngine);
+        engines.push(running);
         aborts.push(async (error) => {
           session.abort(error);
           inputLatch.abort(error);

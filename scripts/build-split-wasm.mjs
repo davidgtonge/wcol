@@ -6,7 +6,7 @@
  *   node scripts/build-split-wasm.mjs node gzip
  *   node scripts/build-split-wasm.mjs coordinator
  *
- * `gzip` enables scanner v2's gzip page decoder. It applies to the node Wasm only: the
+ * `gzip` enables the scanner's gzip page decoder. It applies to the node Wasm only: the
  * coordinator does not scan pages. The default node build leaves it off.
  */
 import { execFileSync } from "node:child_process";
@@ -115,22 +115,22 @@ if (which === "node") {
   // Resident K-means load/round exports add a small amount of node runtime code; raised
   // from 416,000 with the combiner and from 432,000 with the partitioned sink.
   //
-  // Every ceiling was then raised by 110,000-120,000 / 40,000-47,000 for reducer v2 and its
-  // stream pool driver (`exec/reducer_v2`), which runs `OP_HASH_REDUCER_V2` programs: about
+  // Every ceiling was then raised by 110,000-120,000 / 40,000-47,000 for the reducer and its
+  // stream pool driver (`tasks/reduce`), which runs `OP_HASH_REDUCER` programs: about
   // 118,000 / 43,000 in each build.
   //
   // Optional page codecs keep their own ceilings so the default Snappy build stays at
   // 1,360,000 / 495,000 (measured 1,332,292 / 483,466). Its byte ceiling was then raised to
-  // 1,365,000 for reducer v2's approx distinct and sparse sketches (galloping sparse merges,
+  // 1,365,000 for the reducer's approx distinct and sparse sketches (galloping sparse merges,
   // sketch arenas, sketches in spill runs): measured 1,362,356 / 494,852.
   //
-  // Then the default and gzip ceilings were raised for scanner v2's fragment fields (its scan
-  // settings and chunk fields on the wire) with reducer v2's sketches merged: the default to
+  // Then the default and gzip ceilings were raised for the scanner's fragment fields (its scan
+  // settings and chunk fields on the wire) with the reducer's sketches merged: the default to
   // 1,380,000 / 501,000 (measured 1,374,696 / 498,981), gzip to 1,425,000 / 531,000 (measured
   // 1,419,750 / 528,258).
   // gzip (miniz_oxide): 1,377,343 / 512,339.
   // The engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
-  // gzip pages decode with scanner v2's decoder only, and zstd pages not at all.
+  // gzip pages decode with the scanner's decoder only, and zstd pages not at all.
   const codecKey = [...features].sort().join(",");
   const ceilings = {
     "": [1_380_000, 501_000],

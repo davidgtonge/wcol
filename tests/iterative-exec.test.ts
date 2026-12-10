@@ -94,7 +94,7 @@ test("iterative execution resumes from the last committed state and releases res
   assert.equal(released, 1);
 });
 
-test("runWcolEngine retains the planned graph through rounds and releases it explicitly", async () => {
+test("runStreamPool retains the planned graph through rounds and releases it explicitly", async () => {
   await residentRun();
 });
 
@@ -107,8 +107,8 @@ async function residentRun(): Promise<void> {
   const { planJob, readParquetFooter } = await import(
     "../src/runtime/coordinator/plan-dispatch.ts"
   );
-  const { runWcolEngine } = await import(
-    "../src/runtime/host/run-wcol-engine.ts"
+  const { runStreamPool } = await import(
+    "../src/runtime/host/run-stream-pool.ts"
   );
   const { prepareResidentKMeans } = await import(
     "../src/runtime/host/iterative-wasm.ts"
@@ -139,7 +139,7 @@ async function residentRun(): Promise<void> {
     | undefined;
   let reads = 0;
   await assert.rejects(
-    runWcolEngine({
+    runStreamPool({
       wasm: node,
       plan: task.program,
       residentMemoryLimitBytes: 0,
@@ -152,7 +152,7 @@ async function residentRun(): Promise<void> {
     }),
     /positive 32-bit byte count/,
   );
-  const stats = await runWcolEngine({
+  const stats = await runStreamPool({
     wasm: node,
     plan: task.program,
     residentMemoryLimitBytes: 2 * 1024 * 1024,

@@ -1,7 +1,7 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
-import { runWcolEngine } from "../../../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
 import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { isolateId } from "../colo.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
@@ -165,7 +165,7 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
         progressInFlight = false;
       });
   };
-  let spillDiag: Awaited<ReturnType<typeof runWcolEngine>>["spillDiag"];
+  let spillDiag: Awaited<ReturnType<typeof runStreamPool>>["spillDiag"];
   const hostBytes = options.hostBytes ?? createHostBytes();
   const leaveIsolate = joinIsolate("reducer", params.taskId, () => ({
     wasmBytes: wasm.memory.buffer.byteLength,
@@ -200,7 +200,7 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     await eventLoopYield();
   };
   try {
-    const stats = await runWcolEngine({
+    const stats = await runStreamPool({
       wasm,
       plan: params.program,
       budgetShare,

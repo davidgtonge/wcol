@@ -129,7 +129,8 @@ const POOL_EXPORTS = [
   "wcs_sp_is_resident", "wcs_sp_command", "wcs_sp_response_ptr", "wcs_sp_response_len",
 ] as const satisfies readonly (keyof PoolWasm)[];
 
-const PLANNER_EXPORTS = [
+/** The coordinator module's exports besides the pool's: the planner, JSON and K-means. */
+const COORDINATOR_EXPORTS = [
   "wcol_plan_query", "wcol_plan_output_ptr", "wcol_job_sources", "wcol_plan_job",
   "wcol_concat_program", "wcol_plan_late_read", "wcol_result_json", "wcol_result_output_ptr",
   "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
@@ -151,9 +152,9 @@ export function streamWasmExports(instance: WebAssembly.Instance): WcolStreamWas
   if (!(exports.memory instanceof WebAssembly.Memory)) throw new Error("stream wasm missing memory export");
   const missingPool = missingFunctions(exports, POOL_EXPORTS);
   if (missingPool.length > 0) throw new Error(`stream wasm missing exports: ${missingPool.join(", ")}`);
-  const missingPlanner = missingFunctions(exports, PLANNER_EXPORTS);
-  if (missingPlanner.length > 0 && missingPlanner.length < PLANNER_EXPORTS.length) {
-    throw new Error(`coordinator wasm missing planner exports: ${missingPlanner.join(", ")}`);
+  const missingCoordinator = missingFunctions(exports, COORDINATOR_EXPORTS);
+  if (missingCoordinator.length > 0 && missingCoordinator.length < COORDINATOR_EXPORTS.length) {
+    throw new Error(`coordinator wasm missing exports: ${missingCoordinator.join(", ")}`);
   }
   return exports as unknown as WcolStreamWasm;
 }

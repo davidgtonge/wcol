@@ -2,7 +2,7 @@ import type { StreamRunStats } from "./wasm-stream.ts";
 import { INPUT_RINGS, OUTPUT_SLOTS, portKiB } from "./port-budget.ts";
 import { createStreamPool, type StreamPool } from "./stream-pool.ts";
 import { readResidentMemory } from "./resident-graph.ts";
-import type { RunWcolEngineOptions, WcolHost } from "./host-types.ts";
+import type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 import {
   createPoolSpillDriver,
   deleteSpillRuns,
@@ -10,7 +10,7 @@ import {
   type PoolSpillDriver,
 } from "./spill-r2-pool-driver.ts";
 
-export type { RunWcolEngineOptions, WcolHost } from "./host-types.ts";
+export type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 
 function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Promise<void>[] {
   return Array.from({ length: outputs }, async (_, port) => {
@@ -34,8 +34,8 @@ function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Pro
   });
 }
 
-/** Run one graph program on the stream pool (only supported host path). */
-export async function runWcolEngine(options: RunWcolEngineOptions): Promise<StreamRunStats> {
+/** Run one task program that does not scan on the stream pool. */
+export async function runStreamPool(options: RunStreamPoolOptions): Promise<StreamRunStats> {
   const { host, wasm } = options;
   const spillIo = host.spillR2Bucket ? emptySpillIo() : undefined;
   let spillDriver: PoolSpillDriver | undefined;

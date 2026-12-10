@@ -4,7 +4,7 @@
  */
 
 import { COORDINATOR_SLOT, edgesInto, type ExecutionPlan } from "../../src/runtime/coordinator/execution-graph.ts";
-import { runWcolEngine } from "../../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool } from "../../src/runtime/host/run-stream-pool.ts";
 import { concatBytes } from "../../src/runtime/host/bytes.ts";
 import { attachBytesInputs } from "../../src/runtime/host/pool-streams.ts";
 import { planQueryDispatch, type ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
@@ -27,7 +27,7 @@ async function runTask(
   const parts: Uint8Array[] = [];
   // One source here; a scan with claim units asks for its next unit through the same ReadAt.
   const read = readAt ? claimingReadAt((_source, offset, length) => readAt(offset, length), next) : undefined;
-  await runWcolEngine({
+  await runStreamPool({
     wasm,
     plan: program,
     layout: { inputs: inputs.length, outputs: 1 },
@@ -136,7 +136,7 @@ export async function runNodeProgram(
   // With no other scan to steal from, a scan runs exactly its own planned units.
   const units = [...ownUnits];
   const read = claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null);
-  await runWcolEngine({
+  await runStreamPool({
     wasm,
     plan: program,
     layout: { inputs: 0, outputs: 1 },

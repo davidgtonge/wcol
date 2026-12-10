@@ -1,5 +1,5 @@
 /**
- * ClickBench on the v2 host natively, against DuckDB (`docs/native-host.md` stage 0).
+ * ClickBench natively, against DuckDB (`docs/native-host.md` stage 0).
  *
  *   npm run bench:native -- [file.parquet]      (default data/hits_subset_500k.parquet)
  *
@@ -11,8 +11,8 @@
  * through `run_native` with the file in memory, on one thread. Each answer is checked against
  * DuckDB under the ladder's oracle rules first, and only an answer that matches is timed.
  * DuckDB then runs the query itself with one thread and the memory cap, reading the same
- * file (from the page cache after its first run). Refused queries are listed with the v2
- * host's reason. The report goes to `data/native-bench/`.
+ * file (from the page cache after its first run). Refused queries are listed with
+ * the reason. The report goes to `data/native-bench/`.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -116,7 +116,7 @@ type Reported =
 type Outcome =
   | { name: string; status: "refused" | "plan failed" | "run failed"; why: string }
   | { name: string; status: "wrong"; why: string }
-  | { name: string; status: "ok"; v2: Run; v2Runs: number[]; duckdbRuns: number[] };
+  | { name: string; status: "ok"; wcol: Run; wcolRuns: number[]; duckdbRuns: number[] };
 
 /** A DuckDB run on full hits once took the machine: anything near its size needs the user's OK. */
 const MAX_FILE_BYTES = 1 << 30;
@@ -174,46 +174,46 @@ for (const query of reported) {
     duckdbRuns.push(performance.now() - started);
   }
   const fastest = query.runs.reduce((best, run) => (run.ms < best.ms ? run : best));
-  outcomes.push({ name: query.name, status: "ok", v2: fastest, v2Runs: query.runs.map((run) => run.ms), duckdbRuns });
+  outcomes.push({ name: query.name, status: "ok", wcol: fastest, wcolRuns: query.runs.map((run) => run.ms), duckdbRuns });
 }
 
 const fixed = (ms: number) => (ms < 10 ? ms.toFixed(2) : ms.toFixed(0));
 const mib = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
 const hinted = Object.keys(hints).length > 0 ? `, hints ${JSON.stringify(hints)}` : "";
 console.log(`\n${path.basename(file)}: ${runs} runs, ${nodes} scan(s), one thread${hinted}; fastest run shown`);
-console.log("query  v2 ms  duckdb ms  v2/duckdb  peak MiB  spilled MiB  tasks  split ms");
+console.log("query  wcol ms  duckdb ms  wcol/duckdb  peak MiB  spilled MiB  tasks  split ms");
 for (const outcome of outcomes) {
   if (outcome.status !== "ok") {
     console.log(`${outcome.name.padEnd(5)}  ${outcome.status}: ${outcome.why}`);
     continue;
   }
   const duckdb = Math.min(...outcome.duckdbRuns);
-  const split = Object.entries(outcome.v2.split_ms)
+  const split = Object.entries(outcome.wcol.split_ms)
     .sort(([, a], [, b]) => b - a)
     .map(([name, ms]) => `${name} ${fixed(ms)}`)
     .join(", ");
   console.log(
     [
       outcome.name.padEnd(5),
-      fixed(outcome.v2.ms).padStart(6),
+      fixed(outcome.wcol.ms).padStart(6),
       fixed(duckdb).padStart(9),
-      (outcome.v2.ms / duckdb).toFixed(2).padStart(9),
-      mib(outcome.v2.peak_bytes).padStart(8),
-      mib(outcome.v2.spilled_bytes).padStart(11),
-      String(outcome.v2.tasks).padStart(5),
+      (outcome.wcol.ms / duckdb).toFixed(2).padStart(9),
+      mib(outcome.wcol.peak_bytes).padStart(8),
+      mib(outcome.wcol.spilled_bytes).padStart(11),
+      String(outcome.wcol.tasks).padStart(5),
       ` ${split}`,
     ].join("  "),
   );
-  const kinds = outcome.v2.task_kind ?? [];
-  const open = outcome.v2.task_open_bytes ?? [];
-  const wire = outcome.v2.task_combine_bytes ?? [];
+  const kinds = outcome.wcol.task_kind ?? [];
+  const open = outcome.wcol.task_open_bytes ?? [];
+  const wire = outcome.wcol.task_combine_bytes ?? [];
   if (open.length > 0) {
     const perTask = kinds.map((kind, i) => `${kind} ${mib(open[i] ?? 0)}`).join("  ");
     const combineWire = wire.reduce((sum, n) => sum + n, 0);
     const maxOpen = open.reduce((max, n) => (n > max ? n : max), 0);
     console.log(`      task open ${perTask}  max ${mib(maxOpen)}  combine wire ${mib(combineWire)}`);
   }
-  const p = outcome.v2.pipeline;
+  const p = outcome.wcol.pipeline;
   if (p) {
     const avg = (n: number) => (n < 10 ? n.toFixed(1) : n.toFixed(0));
     console.log(

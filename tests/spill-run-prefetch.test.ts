@@ -41,7 +41,7 @@ test("a request that misses the chunk ahead reads directly", async () => {
 });
 
 test("reads of varying length inside the chunk ahead are served from it", async () => {
-  // Reducer v2 reads a 10-byte block less the partial record it kept from the last one.
+  // The reducer reads a 10-byte block less the partial record it kept from the last one.
   const runs = fakeRuns(40);
   const prefetch = createRunPrefetch(runs.read);
   const requests: [number, number][] = [[0, 10], [10, 7], [17, 9], [26, 10], [36, 4]];

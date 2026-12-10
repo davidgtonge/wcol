@@ -9,7 +9,7 @@ import { concatBytes } from "../host/bytes.ts";
 import { FINALIZER_INPUT_BYTES, finalizerInputGuard, isFatalTaskError } from "./task-errors.ts";
 import { hashShardedParquetExport, localExportProgram, rangeSortParquetExport } from "./parquet-shard-graph.ts";
 import type { ReadAt } from "./plan-dispatch.ts";
-import { runWcolEngine } from "../host/run-wcol-engine.ts";
+import { runStreamPool } from "../host/run-stream-pool.ts";
 import { createPoolInputLatch, type PoolInputLatch } from "../host/pool-streams.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
@@ -164,7 +164,7 @@ export type HashJobOptions = {
   uploadParquetRoot?: (bytes: Uint8Array, rootTaskId: number) => Promise<ObjectPart>;
   /** Stage spans for this attempt; the caller persists them. */
   timeline?: StageTimeline;
-  /** Where the coordinator finalizer spills: a v2 finaliser that merges groups spills as a reducer does. */
+  /** Where the coordinator finalizer spills: a finaliser that merges groups spills as a reducer does. */
   finalizerSpill?: { readonly bucket: R2OutputBucket; readonly keyPrefix: string };
 };
 
@@ -249,7 +249,7 @@ function startFinalizer(
 ): { work: Promise<Uint8Array>; startedAt: number } {
   const parts: Uint8Array[] = [];
   const { readAt, readSources } = options;
-  const work = runWcolEngine({
+  const work = runStreamPool({
     wasm: options.wasm.coordinator,
     plan: program,
     layout: { inputs, outputs: 1 },

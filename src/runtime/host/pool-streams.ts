@@ -1,7 +1,7 @@
 /** Streams into and out of a stream pool's ports. */
 import type { StreamPool } from "./stream-pool.ts";
 
-/** Queue attach/seal until `bind(pool)` (scan edges may arrive before `runWcolEngine` opens the pool). */
+/** Queue attach/seal until `bind(pool)` (scan edges may arrive before `runStreamPool` opens the pool). */
 export type PoolInputLatch = {
   attachInput(port: number, stream: ReadableStream<Uint8Array>): void;
   sealInput(port: number): void;

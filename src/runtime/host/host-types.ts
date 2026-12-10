@@ -18,7 +18,7 @@ export type WcolHost = {
   spillKeyPrefix?: string;
 };
 
-export type RunWcolEngineOptions = {
+export type RunStreamPoolOptions = {
   wasm: PoolWasm;
   plan: Uint8Array;
   host: WcolHost;

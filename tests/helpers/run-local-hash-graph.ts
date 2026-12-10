@@ -10,7 +10,7 @@ import {
   type HashScanDestination,
   type RunnableTask,
 } from "../../src/runtime/coordinator/run-hash-job.ts";
-import { runWcolEngine } from "../../src/runtime/host/run-wcol-engine.ts";
+import { runStreamPool } from "../../src/runtime/host/run-stream-pool.ts";
 import type { R2OutputBucket } from "../../src/runtime/host/ports/r2-bucket.ts";
 import { createSharedBytePool } from "../../src/runtime/host/shared-byte-pool.ts";
 import { concatBytes } from "../../src/runtime/host/bytes.ts";
@@ -202,7 +202,7 @@ export async function runLocalHashGraph(
           exportWriter = exportPipe.writable.getWriter();
           void exportWriter.closed.catch(() => undefined);
           const exportWasm = isolatedNodeWasm ? await instantiateNodeWasm() : wasm.node;
-          exportDone = runWcolEngine({
+          exportDone = runStreamPool({
             wasm: exportWasm,
             plan: exportProgram,
             layout: { inputs: 1, outputs: 1 },
@@ -227,7 +227,7 @@ export async function runLocalHashGraph(
             });
           }, 2000);
         }
-        const running = runWcolEngine({
+        const running = runStreamPool({
           wasm: reducerWasm,
           plan: task.program,
           layout: { inputs: expectedScans, outputs: 1 },

@@ -9,21 +9,6 @@ let nodeWasmPromise: Promise<WcolStreamWasm> | null = null;
 let coordinatorWasmPromise: Promise<WcolStreamWasm> | null = null;
 let nodeWasmModuleBytes: Uint8Array | null = null;
 let coordinatorWasmModuleBytes: Uint8Array | null = null;
-let nodeWasmInstanceSeq = 0;
-const wasmInstanceIds = new WeakMap<WcolStreamWasm, number>();
-
-/** Stable id assigned at instantiate (`instantiateNodeWasm` / `loadNodeWasm`). */
-export function wasmInstanceId(wasm: WcolStreamWasm): number {
-  return wasmInstanceIds.get(wasm) ?? 0;
-}
-
-function tagWasmInstance(wasm: WcolStreamWasm): WcolStreamWasm {
-  if (!wasmInstanceIds.has(wasm)) {
-    nodeWasmInstanceSeq += 1;
-    wasmInstanceIds.set(wasm, nodeWasmInstanceSeq);
-  }
-  return wasm;
-}
 
 async function readReleaseWasmBytes(fileName: string): Promise<Uint8Array> {
   const fs = (await import(nodeSpecifier("fs"))) as {
@@ -56,7 +41,7 @@ async function instantiateRelease(fileName: string): Promise<WcolStreamWasm> {
     fileName === "wcol_node.wasm"
       ? (nodeWasmModuleBytes ??= await readReleaseWasmBytes(fileName))
       : (coordinatorWasmModuleBytes ??= await readReleaseWasmBytes(fileName));
-  return instantiateWithTrace(bytes).then(tagWasmInstance);
+  return instantiateWithTrace(bytes);
 }
 
 /** Node fragment Wasm (`npm run build:node-wasm`). */

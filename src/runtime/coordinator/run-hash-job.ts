@@ -17,9 +17,11 @@ import type { GraphWasm } from "../host/wasm-stream.ts";
 import type { SourceReadAt } from "../host/stream-pool.ts";
 import type { R2OutputBucket } from "../host/ports/r2-bucket.ts";
 
-const DEFAULT_MAX_ACTIVE_INGRESS = 8;
-const DEFAULT_MAX_ACTIVE_SCANS = 16;
-const DEFAULT_OPENING_CONCURRENCY = 6;
+/**
+ * A job's opening and fan-in limits when nothing sets them (`WCOL_DISPATCH_CONCURRENCY`,
+ * `WCOL_MAX_ACTIVE_INGRESS`, `WCOL_MAX_ACTIVE_SCANS` on Cloudflare).
+ */
+export const DEFAULT_LIMITS = { openingConcurrency: 6, maxActiveIngress: 8, maxActiveScans: 16 } as const;
 /** How long an abort may take before the job reports its failure anyway. */
 const ABORT_BOUND_MS = 5_000;
 
@@ -297,9 +299,9 @@ export async function runHashJob(options: HashJobOptions): Promise<HashJobResult
   const { plan, hashRemote } = options;
   const timeline = options.timeline ?? createStageTimeline();
   const { scans, reducers, destinations, mode, rootProgram } = hashJobShape(plan);
-  const openLimit = createLimiter(options.openingConcurrency ?? DEFAULT_OPENING_CONCURRENCY);
-  const scanWindow = Math.max(1, options.maxActiveIngress ?? DEFAULT_MAX_ACTIVE_INGRESS);
-  const maxActiveScans = Math.max(1, options.maxActiveScans ?? DEFAULT_MAX_ACTIVE_SCANS);
+  const openLimit = createLimiter(options.openingConcurrency ?? DEFAULT_LIMITS.openingConcurrency);
+  const scanWindow = Math.max(1, options.maxActiveIngress ?? DEFAULT_LIMITS.maxActiveIngress);
+  const maxActiveScans = Math.max(1, options.maxActiveScans ?? DEFAULT_LIMITS.maxActiveScans);
   const failures = failureLatch();
   const invoked = new Set<number>();
   const finalizerLatch = createPoolInputLatch();

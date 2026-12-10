@@ -1,6 +1,6 @@
 /**
- * What one attempt used, summed from its tasks' timing records, and what that costs.
- * Pure: the coordinator reads the records, these functions only add them up.
+ * What one attempt used, summed from its tasks' timing records.
+ * Pure: the coordinator reads the records, this only adds them up.
  */
 
 export type TaskRole = "scan" | "reducer";
@@ -61,51 +61,4 @@ export function summarizeUsage(records: readonly TaskUsageInput[]): AttemptUsage
     spillReads: sum((r) => r.spillIo?.reads),
     spillReadBytes: sum((r) => r.spillIo?.readBytes),
   };
-}
-
-/** Workers Paid list prices in USD (Cloudflare pricing pages, Nov 2026). */
-export type Pricing = {
-  readonly doGbSecond: number;
-  readonly doMemoryGb: number;
-  readonly doRequest: number;
-  readonly r2ClassA: number;
-  readonly r2ClassB: number;
-};
-
-export const WORKERS_PAID_PRICING: Pricing = {
-  doGbSecond: 12.5 / 1e6,
-  // Every Durable Object is billed as 128 MB, whatever it uses.
-  doMemoryGb: 0.128,
-  doRequest: 0.15 / 1e6,
-  r2ClassA: 4.5 / 1e6,
-  r2ClassB: 0.36 / 1e6,
-};
-
-export type CostEstimate = {
-  readonly doSeconds: number;
-  readonly doDuration: number;
-  readonly doRequests: number;
-  readonly sourceReads: number;
-  readonly spill: number;
-  readonly total: number;
-};
-
-/**
- * List-price cost of one attempt, ignoring free allowances. Durable Object time counts each
- * task's busy span plus the coordinator for the job's wall time; a pooled node that stays in
- * memory after its task is not counted, so this is a lower bound on duration.
- * `rpcSessions` is the number of Durable Object RPC sessions the attempt opened.
- */
-export function estimateCost(
-  usage: AttemptUsage,
-  wallMs: number,
-  rpcSessions: number,
-  pricing: Pricing = WORKERS_PAID_PRICING,
-): CostEstimate {
-  const doSeconds = (usage.scan.busyMs + usage.reducer.busyMs + wallMs) / 1000;
-  const doDuration = doSeconds * pricing.doMemoryGb * pricing.doGbSecond;
-  const doRequests = rpcSessions * pricing.doRequest;
-  const sourceReads = usage.sourceReads * pricing.r2ClassB;
-  const spill = usage.spillPuts * pricing.r2ClassA + usage.spillReads * pricing.r2ClassB;
-  return { doSeconds, doDuration, doRequests, sourceReads, spill, total: doDuration + doRequests + sourceReads + spill };
 }

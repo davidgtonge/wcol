@@ -128,7 +128,7 @@ pub fn parse_layout_from_job(body: &str) -> Option<OutputLayout> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::PlannerMetrics;
+    use crate::plan::physical_plan::PlannerMetrics;
 
     #[test]
     fn unordered_export_defaults_partitioned() {

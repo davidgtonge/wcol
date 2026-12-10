@@ -47,10 +47,10 @@ export async function instantiateWorkerWasm(
   if (!exports.wcs_sp_open_graph) {
     throw new Error(`${role} wasm is missing wcs_sp_open_graph`);
   }
-  if (role === "node" && exports.wcol_plan_query) {
+  if (role === "node" && exports.wcol_plan_job) {
     throw new Error("node wasm must not export the planner");
   }
-  if (role === "coordinator" && !exports.wcol_plan_query) {
+  if (role === "coordinator" && !exports.wcol_plan_job) {
     throw new Error("coordinator wasm is missing the planner exports");
   }
   return exports;

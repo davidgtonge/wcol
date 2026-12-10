@@ -54,7 +54,7 @@ npm run typecheck
 npm run lint:rust      # rustfmt and clippy
 ```
 
-`npm run test:slow` runs the long spill tests. `npm run clickbench:local` runs ClickBench queries on Miniflare against a local Parquet file: `data/hits_subset_500k.parquet` by default, or a path passed after `--`. The repository includes that 500k-row sample of the ClickBench hits table.
+`npm run clickbench:local` runs ClickBench queries on Miniflare against a local Parquet file: `data/hits_subset_500k.parquet` by default, or a path passed after `--`. The repository includes that 500k-row sample of the ClickBench hits table.
 
 `npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The decoder is the `gzip` feature of `wcol-parquet`, on by default there: `cargo test -p wcol-parquet` tests it, and `--no-default-features` tests without it. Zstd pages (codec 6, Common Crawl from CC-MAIN-2026-30) do not decode yet.
 

@@ -20,7 +20,7 @@ import { createPoolInputLatch, streamFromBytes } from "../../src/runtime/host/po
 import { createReducerIngressSession } from "../../src/runtime/host/scan-edge-session.ts";
 import { type ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { claimingReadAt, localWork } from "../../src/runtime/coordinator/unit-claims.ts";
-import { instantiateNodeWasm, wasmInstanceId } from "../../src/runtime/host/wasm.ts";
+import { instantiateNodeWasm } from "../../src/runtime/host/wasm.ts";
 import type { GraphWasm, WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
 import { createMemoryR2SpillBucket } from "./memory-r2-spill-bucket.ts";
 
@@ -29,14 +29,7 @@ const LOCAL_HOST_BUDGET = 32 * 1024 * 1024;
 /** Reducer → finalizer egress pipe (finalizer consumes concurrently). */
 const DEFAULT_REDUCER_EGRESS_PIPE_BYTES = 1024 * 1024;
 
-function reducerEgressPipeBytes(hooks?: LocalHashGraphHooks): number {
-  if (hooks?.reducerEgressPipeBytes != null) return hooks.reducerEgressPipeBytes;
-  const fromEnv = Number(process.env.WCOL_REDUCER_EGRESS_PIPE_BYTES ?? 0);
-  if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
-  return DEFAULT_REDUCER_EGRESS_PIPE_BYTES;
-}
-
-/** Matches Cloudflare `WCOL_DISPATCH_CONCURRENCY` / scan caps (independent of planned scan count). */
+/** The job's opening and fan-in limits, as Cloudflare sets them (independent of planned scan count). */
 export type LocalHashScheduling = {
   openingConcurrency?: number;
   maxActiveScans?: number;
@@ -45,10 +38,6 @@ export type LocalHashScheduling = {
 
 export type LocalHashGraphHooks = {
   scheduling?: LocalHashScheduling;
-  /** Wrap one scan's reads, eg. to simulate R2 latency and bandwidth per scan node. */
-  scanReadAt?: (taskId: number, read: ReadAt) => ReadAt;
-  /** Shared fan-in byte pool (default 32 MiB). */
-  maxHostBytes?: number;
   /** Reducer → finalizer bounded pipe (default 1 MiB). Finalizer consumes concurrently. */
   reducerEgressPipeBytes?: number;
   /** Fail the coordinator finalizer when it takes its first output. */
@@ -58,42 +47,21 @@ export type LocalHashGraphHooks = {
     scanIndex: number;
     outputBytes: number;
     wasmMemoryBytes: number;
-    wasmInstanceId: number;
-    egressPendingBytes?: number;
-    egressPeakPendingBytes?: number;
-    outstandingReads?: number;
   }) => void;
   onReducerProgress?: (info: {
     taskId: number;
     wasmMemoryBytes: number;
-    wasmInstanceId: number;
     spillRuns?: number;
   }) => void;
-  /**
-   * One node Wasm instance per reducer and per scan (matches one DO isolate each).
-   * Defaults to true; pass false only for tests that intentionally share one module.
-   */
-  isolatedNodeWasm?: boolean;
   /** In-memory R2 for sorted spill runs. Default: fresh memory bucket per job. */
   spillR2Bucket?: R2OutputBucket;
-  /** Called while reducer egress is backpressured into the finalizer pipe. */
-  onReducerOutputMetrics?: (info: {
-    taskId: number;
-    pipeBufferedBytes: number;
-    pipeCapacity: number;
-    pipeBlockedWriters: number;
-  }) => void;
 };
 
 export type RunLocalHashGraphResult = {
   bytes: Uint8Array;
   timing?: HashJobTiming;
   peakSimultaneousScans: number;
-  wcsInputBytesByReducer: ReadonlyMap<number, number>;
-  ingressRetainedPeakByReducer: ReadonlyMap<number, number>;
   ledgerPeakAdapterBytes: number;
-  /** How node Wasm was wired for this run. */
-  nodeWasmScope: "shared_singleton" | "per_task_isolate";
 };
 
 /** The coordinator module, except that its first output take throws `error`. */
@@ -106,7 +74,10 @@ function failingFinalizerWasm(wasm: WcolStreamWasm, error: Error): WcolStreamWas
   };
 }
 
-/** Scanners open a pipe only for partitions that receive rows. */
+/**
+ * One node Wasm instance per reducer and per scan, as each runs in its own Durable Object.
+ * Scanners open a pipe only for partitions that receive rows.
+ */
 export async function runLocalHashGraph(
   wasm: GraphWasm,
   plan: Extract<ExecutionPlan, { kind: "graph" }>,
@@ -116,14 +87,8 @@ export async function runLocalHashGraph(
   const spillR2Bucket = hooks?.spillR2Bucket ?? createMemoryR2SpillBucket();
   const onScanProgress = hooks?.onScanProgress;
   const onReducerProgress = hooks?.onReducerProgress;
-  const onReducerOutputMetrics = hooks?.onReducerOutputMetrics;
-  const discardReducerOutput = process.env.WCOL_DISCARD_REDUCER_OUTPUT === "1";
   const scheduling = hooks?.scheduling;
-  const maxHostBytes = hooks?.maxHostBytes ?? LOCAL_HOST_BUDGET;
-  const egressPipeBytes = reducerEgressPipeBytes(hooks);
-  const isolatedNodeWasm = hooks?.isolatedNodeWasm !== false;
-  const wcsInputBytesByReducer = new Map<number, number>();
-  const ingressRetainedPeakByReducer = new Map<number, number>();
+  const egressPipeBytes = hooks?.reducerEgressPipeBytes ?? DEFAULT_REDUCER_EGRESS_PIPE_BYTES;
   // One set of work queues per run: scans of a split object balance their units here.
   const nextUnit = localWork(plan.tasks);
   const sessions = new Map<number, ReturnType<typeof createReducerIngressSession>>();
@@ -142,7 +107,7 @@ export async function runLocalHashGraph(
     }
     return entry;
   };
-  const bytePool = createSharedBytePool(maxHostBytes);
+  const bytePool = createSharedBytePool(LOCAL_HOST_BUDGET);
   const coordinator = hooks?.simulateFinalizerError
     ? failingFinalizerWasm(wasm.coordinator, hooks.simulateFinalizerError)
     : wasm.coordinator;
@@ -161,7 +126,7 @@ export async function runLocalHashGraph(
         finalizer,
         exportProgram?: Uint8Array,
       ) => {
-        const reducerWasm = isolatedNodeWasm ? await instantiateNodeWasm() : wasm.node;
+        const reducerWasm = await instantiateNodeWasm();
         const session = createReducerIngressSession({
           jobId: "local",
           executionAttempt: 1,
@@ -172,8 +137,8 @@ export async function runLocalHashGraph(
         latches.set(task.taskId, inputLatch);
         session.readyToAccept();
         readyFor(task.taskId).resolve();
-        const shardExport = exportProgram != null && !discardReducerOutput;
-        const pipe = discardReducerOutput || shardExport
+        const shardExport = exportProgram != null;
+        const pipe = shardExport
           ? null
           : createBoundedBytePipe({
               maxBufferedBytes: egressPipeBytes,
@@ -201,7 +166,7 @@ export async function runLocalHashGraph(
           exportLatch.attachInput(0, exportPipe.readable);
           exportWriter = exportPipe.writable.getWriter();
           void exportWriter.closed.catch(() => undefined);
-          const exportWasm = isolatedNodeWasm ? await instantiateNodeWasm() : wasm.node;
+          const exportWasm = await instantiateNodeWasm();
           exportDone = runStreamPool({
             wasm: exportWasm,
             plan: exportProgram,
@@ -215,18 +180,6 @@ export async function runLocalHashGraph(
             },
           });
         }
-        let metricsTimer: ReturnType<typeof setInterval> | undefined;
-        if (pipe && onReducerOutputMetrics) {
-          metricsTimer = setInterval(() => {
-            const m = pipe.metrics();
-            onReducerOutputMetrics({
-              taskId: task.taskId,
-              pipeBufferedBytes: m.bufferedBytes,
-              pipeCapacity: m.capacity,
-              pipeBlockedWriters: m.blockedWriters,
-            });
-          }, 2000);
-        }
         const running = runStreamPool({
           wasm: reducerWasm,
           plan: task.program,
@@ -237,13 +190,11 @@ export async function runLocalHashGraph(
             onReducerProgress?.({
               taskId: task.taskId,
               wasmMemoryBytes: info.wasmMemoryBytes,
-              wasmInstanceId: wasmInstanceId(reducerWasm),
               spillRuns: info.spillRuns,
             });
           },
           host: {
             writePort: async (_port, chunk) => {
-              if (discardReducerOutput) return;
               if (exportWriter) {
                 await exportWriter.write(chunk);
                 return;
@@ -264,7 +215,6 @@ export async function runLocalHashGraph(
             onReducerProgress?.({
               taskId: task.taskId,
               wasmMemoryBytes: Math.max(stats.maxWasmMemoryBytes, reducerWasm.memory.buffer.byteLength),
-              wasmInstanceId: wasmInstanceId(reducerWasm),
               spillRuns: stats.spillRuns,
             });
             if (writer) await writer.close();
@@ -309,7 +259,6 @@ export async function runLocalHashGraph(
               exportLatch?.sealInput(0);
               await exportDone;
             }
-            if (metricsTimer) clearInterval(metricsTimer);
             session.seal();
             for (let index = 0; index < expectedScans; index++) inputLatch.sealInput(index);
             if (shardExport) {
@@ -325,7 +274,6 @@ export async function runLocalHashGraph(
             }
           },
           abort: async (error: unknown) => {
-            if (metricsTimer) clearInterval(metricsTimer);
             session.abort(error);
             inputLatch.abort(error);
             if (exportWriter) await exportWriter.abort(error).catch(() => undefined);
@@ -337,9 +285,8 @@ export async function runLocalHashGraph(
         return handle;
       },
       runScan: async (task: RunnableTask, scanIndex: number, destinations: HashScanDestination[], open) => {
-        const scanRead = hooks?.scanReadAt ? hooks.scanReadAt(task.taskId, readAt) : readAt;
         // Opening a scan here is taking its isolate; it then runs outside the opening limit.
-        const scanWasm = await open(async () => (isolatedNodeWasm ? instantiateNodeWasm() : wasm.node));
+        const scanWasm = await open(instantiateNodeWasm);
         const wasmAtScanStart = scanWasm.memory.buffer.byteLength;
         const openedPartitions: number[] = [];
         const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
@@ -348,7 +295,7 @@ export async function runLocalHashGraph(
           program: task.program,
           partitionCount,
           readAt: claimingReadAt(
-            (_source, offset, length) => scanRead(offset, length),
+            (_source, offset, length) => readAt(offset, length),
             () => nextUnit(task.taskId),
           ),
           onPartitionStream: async (partition, body) => {
@@ -366,15 +313,6 @@ export async function runLocalHashGraph(
         });
         // Bytes the scan handed to its partition streams, as the pool counted them.
         const bytes = stats.profile.outputBytes;
-        for (const partition of openedPartitions) {
-          const dest = destinations.find((item) => item.partition === partition);
-          if (dest) {
-            wcsInputBytesByReducer.set(
-              dest.taskId,
-              (wcsInputBytesByReducer.get(dest.taskId) ?? 0) + bytes,
-            );
-          }
-        }
         if (onScanProgress) {
           const wasmAtScanEnd = scanWasm.memory.buffer.byteLength;
           onScanProgress({
@@ -382,8 +320,6 @@ export async function runLocalHashGraph(
             scanIndex,
             outputBytes: bytes,
             wasmMemoryBytes: Math.max(wasmAtScanStart, wasmAtScanEnd),
-            wasmInstanceId: wasmInstanceId(scanWasm),
-            egressPeakPendingBytes: 0,
           });
         }
         return { openedPartitions, bytes, invokedSlots: [task.slot] };
@@ -401,9 +337,6 @@ export async function runLocalHashGraph(
     bytes,
     timing: result.timing,
     peakSimultaneousScans: result.timing?.peakSimultaneousScans ?? 0,
-    wcsInputBytesByReducer,
-    ingressRetainedPeakByReducer,
     ledgerPeakAdapterBytes: bytePool.peakUsed,
-    nodeWasmScope: isolatedNodeWasm ? "per_task_isolate" : "shared_singleton",
   };
 }

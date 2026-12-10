@@ -62,8 +62,6 @@ export interface PoolWasm {
 
 /** Planning, result and model exports. Only the coordinator module has them. */
 export interface PlannerExports {
-  /** Plan SQL over one Parquet footer (`planQueryDispatch`). */
-  wcol_plan_query(ptr: number, len: number): number;
   wcol_plan_output_ptr(): number;
   /** `POST /jobs` body → its kind and sources (JSON at `wcol_plan_output_ptr`). */
   wcol_job_sources(ptr: number, len: number): number;
@@ -131,7 +129,7 @@ const POOL_EXPORTS = [
 
 /** The coordinator module's exports besides the pool's: the planner, JSON and K-means. */
 const COORDINATOR_EXPORTS = [
-  "wcol_plan_query", "wcol_plan_output_ptr", "wcol_job_sources", "wcol_plan_job",
+  "wcol_plan_output_ptr", "wcol_job_sources", "wcol_plan_job",
   "wcol_concat_program", "wcol_plan_late_read", "wcol_result_json", "wcol_result_output_ptr",
   "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
   "wcol_iterative_kmeans_merge", "wcol_iterative_kmeans_update", "wcol_iterative_kmeans_centroids_json",

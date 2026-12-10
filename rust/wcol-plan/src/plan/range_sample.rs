@@ -1,63 +1,47 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
 use crate::plan::physical_plan::ParquetMetadataCatalog;
-use crate::plan::range_sort::SampledSortBoundaries;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
 
-/// Reservoir sample size per scan fragment.
-pub const DEFAULT_SAMPLE_SIZE: usize = 8192;
+/// Footer samples drawn per sort key.
+const SAMPLE_SIZE: usize = 8192;
 
-/// Plan range boundaries: footer-derived quantile samples, optional node samples, then
-/// [`boundaries_from_samples`].
-pub fn boundaries_for_range_exchange(
-    keys: &[SortKey],
-    partitions: u32,
-    metadata: &ParquetMetadataCatalog,
-    node_samples: Option<Vec<Vec<Vec<Literal>>>>,
-) -> Result<SampledSortBoundaries, String> {
-    let mut batches = vec![footer_composite_samples(
-        keys,
-        metadata,
-        DEFAULT_SAMPLE_SIZE,
-    )?];
-    if let Some(nodes) = node_samples {
-        batches.extend(nodes);
-    }
-    boundaries_from_samples(keys.to_vec(), partitions, batches)
-}
-
-/// Footer-only planning (no runtime node samples yet).
+/// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
+/// order (see [`boundaries_from_samples`]).
 pub fn boundaries_from_catalog(
     keys: &[SortKey],
     partitions: u32,
     metadata: &ParquetMetadataCatalog,
-) -> Result<SampledSortBoundaries, String> {
-    boundaries_for_range_exchange(keys, partitions, metadata, None)
+) -> Result<Vec<Vec<Literal>>, String> {
+    boundaries_from_samples(
+        keys,
+        partitions,
+        footer_composite_samples(keys, metadata, SAMPLE_SIZE)?,
+    )
 }
 
-/// Merge sample batches from one or more scan nodes and derive interior split keys.
-pub fn boundaries_from_samples(
-    keys: Vec<SortKey>,
+/// Sort sampled key rows and pick `partitions - 1` interior split keys from them.
+fn boundaries_from_samples(
+    keys: &[SortKey],
     partitions: u32,
-    node_samples: Vec<Vec<Vec<Literal>>>,
-) -> Result<SampledSortBoundaries, String> {
+    mut samples: Vec<Vec<Literal>>,
+) -> Result<Vec<Vec<Literal>>, String> {
     if partitions < 2 {
         return Err("range sort requires at least two partitions".into());
     }
-    let mut merged: Vec<Vec<Literal>> = node_samples.into_iter().flatten().collect();
-    if merged.is_empty() {
+    if samples.is_empty() {
         return Err("sort-key sample is empty".into());
     }
-    merged.sort_by(|left, right| compare_composite(keys.as_slice(), left, right));
+    samples.sort_by(|left, right| compare_composite(keys, left, right));
     let splits_needed = (partitions - 1) as usize;
     let mut splits = Vec::with_capacity(splits_needed);
     for index in 1..=splits_needed {
-        let rank = index * merged.len() / (partitions as usize);
-        let pick = rank.min(merged.len().saturating_sub(1));
-        splits.push(merged[pick].clone());
+        let rank = index * samples.len() / (partitions as usize);
+        let pick = rank.min(samples.len().saturating_sub(1));
+        splits.push(samples[pick].clone());
     }
-    Ok(SampledSortBoundaries { keys, splits })
+    Ok(splits)
 }
 
 /// Approximate sort-key rows from footer min/max statistics (int, float, text).
@@ -236,14 +220,14 @@ mod tests {
             descending: false,
             nulls_first: false,
         }];
-        let samples = vec![vec![
+        let samples = vec![
             vec![Literal::Int(10)],
             vec![Literal::Int(30)],
             vec![Literal::Int(20)],
-        ]];
-        let boundaries = boundaries_from_samples(keys, 2, samples).unwrap();
-        assert_eq!(boundaries.splits.len(), 1);
-        assert_eq!(boundaries.splits[0][0], Literal::Int(20));
+        ];
+        let splits = boundaries_from_samples(&keys, 2, samples).unwrap();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0][0], Literal::Int(20));
     }
 
     #[test]
@@ -253,10 +237,10 @@ mod tests {
             descending: false,
             nulls_first: false,
         }];
-        let boundaries = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
-        assert_eq!(boundaries.splits.len(), 2);
-        assert_eq!(boundaries.splits[0][0], Literal::Int(33));
-        assert_eq!(boundaries.splits[1][0], Literal::Int(66));
+        let splits = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
+        assert_eq!(splits.len(), 2);
+        assert_eq!(splits[0][0], Literal::Int(33));
+        assert_eq!(splits[1][0], Literal::Int(66));
     }
 
     #[test]
@@ -282,7 +266,7 @@ mod tests {
             (Literal::Text(a), Literal::Text(b)) => a.as_bytes() < b.as_bytes(),
             _ => false,
         });
-        let boundaries = boundaries_from_samples(keys, 2, vec![samples]).unwrap();
-        assert_eq!(boundaries.splits.len(), 1);
+        let splits = boundaries_from_samples(&keys, 2, samples).unwrap();
+        assert_eq!(splits.len(), 1);
     }
 }

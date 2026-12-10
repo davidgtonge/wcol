@@ -1,4 +1,5 @@
-//! Text form of operators, predicates and aggregates.
+//! Text form of a physical plan, its operators, predicates and aggregates, which the planner's
+//! tests compare.
 
 use super::*;
 
@@ -197,4 +198,71 @@ pub(super) fn fmt_aggs(aggregates: &[AggExpr]) -> String {
         .map(fmt_agg)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+impl WcolPhysicalPlan {
+    pub(super) fn canonical_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("root {}\n", self.root));
+        for fetch in &self.fetches {
+            out.push_str(&format!(
+                "fetch {} node={} object={:?} offset={} length={} reads={:?}\n",
+                fetch.id,
+                fetch.node.0,
+                fetch.object_id,
+                fetch.offset,
+                fetch.length,
+                fetch.logical_reads
+            ));
+        }
+        for read in &self.logical_reads {
+            let pieces = read
+                .pieces
+                .iter()
+                .map(|piece| format!("f{}@{}+{}", piece.fetch_id, piece.read_offset, piece.length))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "read {} scan={} node={} object={:?} row_group={} column={} offset={} length={} dictionary={} codec={} fetch={} pieces=[{pieces}]\n",
+                read.id,
+                read.scan,
+                read.node.0,
+                read.object_id,
+                read.row_group,
+                read.column,
+                read.offset,
+                read.length,
+                u8::from(read.dictionary),
+                read.codec,
+                read.fetch_id
+            ));
+        }
+        for op in &self.operators {
+            let node = op
+                .node
+                .map(|id| id.0.to_string())
+                .unwrap_or_else(|| "coordinator".into());
+            out.push_str(&format!(
+                "op {} node={node} {} inputs={:?}\n",
+                op.id,
+                fmt_kind(&op.kind),
+                op.inputs
+            ));
+        }
+        for node in &self.metrics.nodes {
+            out.push_str(&format!(
+                "metric node={} logical={} fetched={} requests={}\n",
+                node.node.0, node.logical_bytes, node.fetched_bytes, node.request_count
+            ));
+        }
+        out.push_str(&format!(
+            "metric requests={} logical={} fetched={} over_read={} over_read_ppm={}\n",
+            self.metrics.request_count,
+            self.metrics.logical_bytes,
+            self.metrics.fetched_bytes,
+            self.metrics.over_read_bytes,
+            self.metrics.over_read_ppm
+        ));
+        out
+    }
 }

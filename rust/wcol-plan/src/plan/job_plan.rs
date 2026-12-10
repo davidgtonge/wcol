@@ -23,14 +23,6 @@ use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
 use wcol_parquet::Plan;
 
-/// One footer the host read, in [`job_sources`] order.
-pub struct JobFooter {
-    pub file_size: u64,
-    pub plan: Plan,
-    /// The raw `FileMetaData` thrift `plan` came from (a row-group split rewrites it).
-    pub footer: Vec<u8>,
-}
-
 pub enum JobPlan {
     /// Iterative training over a row-producing query graph. The host retains each worker's
     /// partition while the coordinator runs versioned kernel rounds.
@@ -91,7 +83,7 @@ pub fn job_sources(body: &str) -> Result<(JobRequest, Vec<ObjectLocation>), Stri
 
 pub fn plan_job(
     request: &JobRequest,
-    footers: &[JobFooter],
+    footers: &[Plan],
     max_nodes: u32,
     batch_rows: u32,
     min_bytes_per_node: Option<u64>,
@@ -241,8 +233,8 @@ pub fn plan_job(
                     });
                 }
             }
-            let rows = footers.iter().map(|footer| footer.plan.rows).sum();
-            let bytes_per_row = 16u64.saturating_mul(footer.plan.leaves.len().max(1) as u64);
+            let rows = footers.iter().map(|footer| footer.rows).sum();
+            let bytes_per_row = 16u64.saturating_mul(footer.leaves.len().max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
@@ -380,7 +372,7 @@ fn finalizer_for_single_file_layout(
 }
 
 /// Planner object ids, in job-source order. One object keeps the table's name.
-fn object_ids(table: &str, footers: &[JobFooter]) -> Result<Vec<String>, String> {
+fn object_ids(table: &str, footers: &[Plan]) -> Result<Vec<String>, String> {
     match footers.len() {
         0 => Err("the job's table has no objects".into()),
         1 => Ok(vec![table.to_string()]),
@@ -388,11 +380,8 @@ fn object_ids(table: &str, footers: &[JobFooter]) -> Result<Vec<String>, String>
     }
 }
 
-fn table_objects<'a>(ids: &'a [String], footers: &'a [JobFooter]) -> Vec<(&'a str, &'a Plan)> {
-    ids.iter()
-        .map(String::as_str)
-        .zip(footers.iter().map(|footer| &footer.plan))
-        .collect()
+fn table_objects<'a>(ids: &'a [String], footers: &'a [Plan]) -> Vec<(&'a str, &'a Plan)> {
+    ids.iter().map(String::as_str).zip(footers).collect()
 }
 
 /// `FROM` must name the table in `sources`.
@@ -480,7 +469,7 @@ fn cap_steps(steps: &mut Vec<CoordinatorStep>, want: u64) {
     }
 }
 
-/// Execution graph wire plus its result-column trailer (as `wcol_plan_query` writes it).
+/// Execution graph wire plus its result-column trailer.
 pub fn encode_graph_with_columns(exec: &ExecutionPlan, columns: &[ResultColumn]) -> Vec<u8> {
     let mut out = encode_execution_plan_wire(exec);
     let columns = encode_result_columns(columns);
@@ -575,7 +564,8 @@ pub struct PlanRequest<'a> {
     pub max_nodes: u32,
     pub batch_rows: u32,
     pub body: &'a str,
-    pub footers: Vec<JobFooter>,
+    /// One footer per [`job_sources`] entry, in that order.
+    pub footers: Vec<Plan>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
@@ -595,11 +585,7 @@ fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
         let footer = take_bytes(&mut cur)?;
         let plan = wcol_parquet::plan_footer(footer, file_size)
             .map_err(|err| format!("parquet footer: {err:?}"))?;
-        footers.push(JobFooter {
-            file_size,
-            plan,
-            footer: footer.to_vec(),
-        });
+        footers.push(plan);
     }
     let min_raw = if cur.is_empty() {
         None

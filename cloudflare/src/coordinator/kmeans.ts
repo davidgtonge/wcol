@@ -1,6 +1,7 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
 import { COORDINATOR_SLOT } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
+import { DEFAULT_LIMITS } from "../../../src/runtime/coordinator/run-hash-job.ts";
 import { graphNodeStub } from "../node/node.ts";
 import { loadWasm, type Prepared } from "./plan.ts";
 import { runIterativeExec } from "../../../src/runtime/coordinator/iterative-exec.ts";
@@ -55,8 +56,10 @@ export async function runKMeansModel(
     !Number.isFinite(checkpoint.inertia) || checkpoint.inertia < 0 || typeof checkpoint.converged !== "boolean"
   )) throw new Error("stored K-means barrier checkpoint is invalid");
   const sessionId = `a${attempt}-${crypto.randomUUID()}`;
-  const configuredConcurrency = Number(ctx.env.WCOL_DISPATCH_CONCURRENCY ?? 6);
-  const rpcConcurrency = Number.isFinite(configuredConcurrency) ? Math.max(1, Math.floor(configuredConcurrency)) : 6;
+  const configuredConcurrency = Number(ctx.env.WCOL_DISPATCH_CONCURRENCY ?? DEFAULT_LIMITS.openingConcurrency);
+  const rpcConcurrency = Number.isFinite(configuredConcurrency)
+    ? Math.max(1, Math.floor(configuredConcurrency))
+    : DEFAULT_LIMITS.openingConcurrency;
   const opening = createLimiter(rpcConcurrency);
   const common = {
     jobId: job.jobId,

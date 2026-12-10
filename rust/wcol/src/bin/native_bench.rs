@@ -21,11 +21,9 @@ use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::run_native::{run_native, NativeRun, Order};
 use wcol_exec::tasks::finalise::json::rows_json;
-use wcol_parquet::plan_footer;
+use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job_plan::{
-    job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
-};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
 /// Workers' batch rows (`plan-dispatch.ts`).
@@ -113,7 +111,7 @@ fn main() {
     }
 }
 
-fn footer(file: &[u8]) -> Result<JobFooter, String> {
+fn footer(file: &[u8]) -> Result<Plan, String> {
     let n = file.len();
     if n < 12 || &file[n - 4..] != b"PAR1" {
         return Err("not a Parquet file".into());
@@ -122,11 +120,7 @@ fn footer(file: &[u8]) -> Result<JobFooter, String> {
     let bytes = file
         .get(n.saturating_sub(8 + len)..n - 8)
         .ok_or("footer longer than the file")?;
-    Ok(JobFooter {
-        file_size: n as u64,
-        plan: plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))?,
-        footer: bytes.to_vec(),
-    })
+    plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))
 }
 
 /// A query's line. The answer goes in as the host printed it: parsed again, its floats could

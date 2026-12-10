@@ -36,10 +36,9 @@ pub(super) fn range_exchange_for(
     );
     crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
         .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
-    let boundaries =
-        crate::plan::range_sample::boundaries_from_catalog(&keys, partitions, metadata)
-            .map_err(PlanError::RangeSort)?;
-    Ok(Some((keys, partitions, boundaries.splits)))
+    let splits = crate::plan::range_sample::boundaries_from_catalog(&keys, partitions, metadata)
+        .map_err(PlanError::RangeSort)?;
+    Ok(Some((keys, partitions, splits)))
 }
 
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.

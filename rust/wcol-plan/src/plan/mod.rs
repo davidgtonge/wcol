@@ -1,45 +1,30 @@
 //! Query planning and placement (Rust-owned).
 
-pub mod coordinator_fragment;
-pub mod distributed;
+mod coordinator_fragment;
+mod distributed;
 pub mod execution_graph;
 pub mod host_ffi;
 pub mod job;
 pub mod job_plan;
 pub mod late_rows;
-pub mod logical;
+mod logical;
 pub mod output_plan;
 pub mod parquet_concat;
 pub mod physical_plan;
-pub mod query_dispatch;
-pub mod range_sample;
-pub mod range_sort;
-pub mod refusal;
+mod query_dispatch;
+mod range_sample;
+mod range_sort;
+mod refusal;
 pub mod result;
-pub mod scans;
-pub mod sql_parser;
+mod scans;
+mod sql_parser;
 
-pub use coordinator_fragment::coordinator_steps;
 pub use execution_graph::{
-    attach_output_plan, edge_transport, encode_execution_plan_wire, worker_slot, EdgeTransport,
-    ExecutionEdge, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,
-    COORDINATOR_SLOT, WIRE_TAG_EXECUTION_GRAPH_V1, WIRE_TAG_EXECUTION_GRAPH_V3,
-    WIRE_TAG_FOOTER_ROWS,
-};
-pub use job::{bind_partition_columns, parse_job_request, JobRequest, NamedObject, ObjectLocation};
-pub use logical::{Body, Limit, WcolLogicalPlan};
-pub use output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
-    plan_has_global_sort_or_limit, plan_writes_parquet_parts, OutputDestination, OutputFinalizer,
-    OutputFormat, OutputLayout, OutputPlan,
+    ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram, COORDINATOR_SLOT,
 };
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
-    estimated_distinct_groups, hash_reducer_count, lower_to_physical, ChunkMeta, NodeMetrics,
-    OpKind, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
-    PlanError as PhysicalPlanError, PlannerMetrics, SinkKind, TableMeta, WcolPhysicalPlan,
+    lower_to_physical, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
+    WcolPhysicalPlan,
 };
-pub use query_dispatch::{
-    catalog_from_footer, plan_query_dispatch_wire, plan_query_graph, plan_query_job, plan_sql,
-    NodeProgram,
-};
+pub use query_dispatch::{catalog_from_footer, plan_query_graph, plan_query_job, plan_sql};

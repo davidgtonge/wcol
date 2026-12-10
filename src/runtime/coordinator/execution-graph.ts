@@ -124,7 +124,7 @@ function resultColumnsAt(out: Uint8Array, view: DataView, at: number): Uint8Arra
   return out.subarray(at + 4, at + 4 + len);
 }
 
-/** Decode `wcol_plan_query` output. */
+/** Decode an execution graph wire: a job plan's graph, or a late read-back. */
 export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   if (out.length === 0) throw new Error("empty plan wire");
   const tag = out[0]!;

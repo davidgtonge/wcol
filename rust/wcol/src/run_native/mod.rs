@@ -60,7 +60,7 @@ pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Spill, SpillDir};
 pub use threads::Threads;
-use wiring::{wire, TaskPorts, Wire, Wiring};
+use wiring::{wire, TaskPorts, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
@@ -80,7 +80,8 @@ pub struct NativeRun<W> {
     pub sinks: Vec<SinkOutput<W>>,
     /// Bytes the tasks put in spill runs.
     pub spilled_bytes: u64,
-    /// Time opening every task's session: programs decoded, slots and tables allocated.
+    /// Time opening every task's session, summed across the threads that opened them: programs
+    /// decoded, slots and tables allocated.
     pub open_time: Duration,
     /// Time in each task's steps, in plan order.
     pub step_time: Vec<Duration>,
@@ -94,8 +95,9 @@ pub struct NativeRun<W> {
     pub lock_wait: Duration,
     /// Combiner and reducer traffic, summed across this graph's tasks.
     pub pipeline: PipelineStats,
-    /// Live heap each session added at open, in plan order: the tables and slots that
-    /// dominate a task's memory. Zero unless `alloc-track-native` is on.
+    /// Heap each session added at open, on the thread that opened it, in plan order: the
+    /// tables and slots that dominate a task's memory. Zero unless the counting allocator
+    /// counts ([`alloc_track`]).
     pub task_open_bytes: Vec<u64>,
     /// Combiner and reducer traffic of each task, in plan order.
     pub task_pipeline: Vec<PipelineStats>,
@@ -228,12 +230,11 @@ pub fn run_native<W: Write + Send>(
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
     let spill_dir = SpillDir::new();
-    let Opened {
+    let Prepared {
         tasks,
         claims,
         pool,
-        open_time,
-    } = open(exec, budget, &spill_dir, sink)?;
+    } = prepare(exec, budget, &spill_dir, sink)?;
     let (tasks, waited, memory) = match executor.into() {
         Executor::Single(order) => {
             let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
@@ -241,7 +242,7 @@ pub fn run_native<W: Write + Send>(
         }
         Executor::Threads(threads) => threads::run(tasks, claims, pool, sources, threads)?,
     };
-    let run = finish_run(tasks, open_time, waited, memory);
+    let run = finish_run(tasks, waited, memory);
     spill_dir.remove().map_err(NativeError::Graph)?;
     Ok(run)
 }
@@ -302,97 +303,61 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
     }
 }
 
-/// A graph's tasks, opened, with its scans' claim queues, the pool left once their floors are
-/// reserved, and the time opening took.
-struct Opened<W> {
-    tasks: Vec<Task<W>>,
+/// A graph's tasks, none open yet, with its scans' claim queues and the pool left once every
+/// task's floor is reserved.
+struct Prepared<W> {
+    tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
-    open_time: Duration,
 }
 
-/// Reserve every task's floor from `budget`, then open every task of `exec`, each port the size
-/// of its edges, each sink with its writer, and give each edge's ends to its tasks.
-fn open<W: Write>(
+/// Reserve every task's floor from `budget`, so a graph refused opens nothing, then make each
+/// task of `exec`, its ports the size of its edges and a sink with its writer, and give each
+/// edge's ends to its tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
+fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,
     spill_dir: &SpillDir,
-    sink: impl FnMut(u32) -> W,
-) -> Result<Opened<W>, NativeError> {
+    mut sink: impl FnMut(u32) -> W,
+) -> Result<Prepared<W>, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
     let pool = Pool::new(budget, floors(tasks, &wiring)?)?;
-    let opening = Instant::now();
-    let opened = open_tasks(tasks, wiring, spill_dir, sink)?;
-    Ok(Opened {
-        tasks: opened,
+    let mut unopened: Vec<Unopened<W>> = tasks
+        .iter()
+        .zip(wiring.tasks)
+        .zip(wiring.slots)
+        .map(|((task, ports), slots)| Unopened {
+            id: task.id,
+            program: task.program.encode(),
+            slots,
+            outs: Vec::new(),
+            ins: Vec::new(),
+            spill: spill_dir.spill(task.id),
+            sink: ports.sink.then(|| sink(task.id)),
+            ports,
+        })
+        .collect();
+    for wire in &wiring.wires {
+        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
+        unopened[wire.to].ins.push(into);
+        unopened[wire.from].outs.push(out);
+    }
+    Ok(Prepared {
+        tasks: unopened.into_iter().map(Slot::Unopened).collect(),
         claims: Claims::new(tasks),
         pool,
-        open_time: opening.elapsed(),
     })
 }
 
-fn open_tasks<W: Write>(
-    plan: &[ExecutionTask],
-    wiring: Wiring,
-    spill_dir: &SpillDir,
-    mut sink: impl FnMut(u32) -> W,
-) -> Result<Vec<Task<W>>, NativeError> {
-    let mut tasks = Vec::with_capacity(plan.len());
-    for ((task, ports), slots) in plan.iter().zip(wiring.tasks).zip(wiring.slots) {
-        let live = alloc_track::snapshot().live_bytes;
-        let session = StreamPoolSession::open_graph(
-            &task.program.encode(),
-            ports.inputs,
-            ports.outputs,
-            slots.input as u32,
-            slots.output as u32,
-            BUDGET_SHARE,
-        )
-        .map_err(|err| NativeError::Open {
-            task: task.id,
-            error: err.to_string(),
-        })?;
-        let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
-        let spill = spill_dir.spill(task.id);
-        let sink = ports.sink.then(|| sink(task.id));
-        tasks.push(Task::new(task.id, session, ports, spill, sink, open_bytes));
-    }
-    connect(&mut tasks, &wiring.wires)?;
-    Ok(tasks)
-}
-
-/// Give each wire's two ends to its tasks. The consumer's input slot starts on the edge's free
-/// queue, and the producer's output slot stays in its port.
-fn connect<W>(tasks: &mut [Task<W>], wires: &[Wire]) -> Result<(), NativeError> {
-    for wire in wires {
-        let consumer = &mut tasks[wire.to];
-        let free = consumer.session.input_take(wire.input).ok_or_else(|| {
-            task_error(
-                consumer.id,
-                format!("input port {} has no slot", wire.input),
-            )
-        })?;
-        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input, free);
-        tasks[wire.to].ins.push(into);
-        tasks[wire.from].outs.push(out);
-    }
-    Ok(())
-}
-
 /// What the run measured, from its tasks' ends in plan order, and each sink's writer.
-fn finish_run<W>(
-    tasks: Vec<Ended<W>>,
-    open_time: Duration,
-    waited: Waited,
-    memory: Memory,
-) -> NativeRun<W> {
+fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> NativeRun<W> {
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
-        open_time,
+        open_time: Duration::ZERO,
         step_time: Vec::with_capacity(tasks.len()),
         edge_time: Duration::ZERO,
         edge_moves: 0,
@@ -406,6 +371,7 @@ fn finish_run<W>(
     for task in tasks {
         run.pipeline.absorb(task.pipeline);
         run.task_pipeline.push(task.pipeline);
+        run.open_time += task.measured.open_time;
         run.step_time.push(task.measured.step_time);
         run.task_open_bytes.push(task.measured.open_bytes);
         run.edge_time += task.measured.edge_time;
@@ -423,6 +389,8 @@ fn finish_run<W>(
 /// would allocate per task.
 #[allow(clippy::large_enum_variant)]
 enum Slot<W> {
+    /// Not run yet: its session opens where it first runs.
+    Unopened(Unopened<W>),
     /// Unfinished, and no thread runs it.
     Parked(Task<W>),
     /// A worker runs it.
@@ -437,6 +405,7 @@ fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
         .into_iter()
         .map(|slot| match slot {
             Slot::Ended(ended) => Ok(ended),
+            Slot::Unopened(_) => Err(unfinished(Run::Queued, "the run's end, never run")),
             Slot::Parked(_) => Err(unfinished(Run::Idle, "the run's end, unfinished")),
             Slot::Running => Err(unfinished(
                 Run::Running,
@@ -449,11 +418,12 @@ fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
 /// What a task measured, kept past its end.
 #[derive(Clone, Copy, Debug, Default)]
 struct Measured {
+    open_time: Duration,
     step_time: Duration,
     edge_time: Duration,
     /// Buffers its input ports took.
     edge_moves: u64,
-    /// Live heap this session added when it opened.
+    /// Heap this session added when it opened.
     open_bytes: u64,
 }
 
@@ -540,30 +510,80 @@ trait Host {
     fn cancelled(&self) -> bool;
 }
 
-impl<W: Write> Task<W> {
-    fn new(
-        id: u32,
-        session: StreamPoolSession,
-        ports: TaskPorts,
-        spill: Spill,
-        sink: Option<W>,
-        open_bytes: u64,
-    ) -> Self {
-        Self {
-            id,
+/// A task before its session opens: its program, its ports and their slots, and the ends of
+/// its edges, which exist before it does (`edge.rs`).
+struct Unopened<W> {
+    id: u32,
+    program: Vec<u8>,
+    ports: TaskPorts,
+    slots: Slots,
+    outs: Vec<Out>,
+    ins: Vec<In>,
+    spill: Spill,
+    sink: Option<W>,
+}
+
+impl<W> Unopened<W> {
+    /// Open the task's session, on the thread that first runs it: tasks open in parallel, and
+    /// a worker starts on its first task as soon as that one is open. Every floor was reserved
+    /// before any task opened ([`prepare`]).
+    fn open(self) -> Result<Task<W>, NativeError> {
+        let opening = Instant::now();
+        let before = alloc_track::thread_bytes();
+        let session = StreamPoolSession::open_graph(
+            &self.program,
+            self.ports.inputs,
+            self.ports.outputs,
+            self.slots.input as u32,
+            self.slots.output as u32,
+            BUDGET_SHARE,
+        )
+        .map_err(|err| NativeError::Open {
+            task: self.id,
+            error: err.to_string(),
+        })?;
+        let open_bytes = alloc_track::thread_bytes().saturating_sub(before).max(0) as u64;
+        Ok(Task {
+            id: self.id,
             session,
-            ports,
-            outs: Vec::new(),
-            ins: Vec::new(),
-            spill,
-            sink,
+            ports: self.ports,
+            outs: self.outs,
+            ins: self.ins,
+            spill: self.spill,
+            sink: self.sink,
             measured: Measured {
+                open_time: opening.elapsed(),
                 open_bytes,
                 ..Measured::default()
             },
+        })
+    }
+}
+
+impl<W> Slot<W> {
+    /// The tier of the task in a slot an executor starts with: unopened or parked.
+    fn tier(&self) -> u32 {
+        match self {
+            Slot::Unopened(unopened) => unopened.ports.tier,
+            Slot::Parked(task) => task.ports.tier,
+            Slot::Running | Slot::Ended(_) => u32::MAX,
         }
     }
 
+    /// The task in a slot an executor has taken to run, opened here if it never ran.
+    fn into_task(self) -> Result<Task<W>, NativeError> {
+        match self {
+            Slot::Unopened(unopened) => unopened.open(),
+            Slot::Parked(task) => Ok(task),
+            Slot::Running | Slot::Ended(_) => Err(NativeError::Scheduler(BadTransition {
+                from: Run::Finished,
+                to: "start, while another thread holds it or once ended",
+            })),
+        }
+    }
+}
+
+impl<W: Write> Task<W> {
     /// End the finished task: keep what it measured and its sink's writer, flushed, and free
     /// the rest now. Nothing is in flight once a task finishes: its reads are applied, its
     /// spill ops completed, and the ends of its edges sent.

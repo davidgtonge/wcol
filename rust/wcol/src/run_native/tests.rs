@@ -11,25 +11,28 @@ fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
         sink,
         tier: 0,
     };
-    let spill = SpillDir::new().spill(id);
-    Task::new(id, session, ports, spill, sink.then(Vec::new), 0)
+    Task {
+        id,
+        session,
+        ports,
+        outs: Vec::new(),
+        ins: Vec::new(),
+        spill: SpillDir::new().spill(id),
+        sink: sink.then(Vec::new),
+        measured: Measured::default(),
+    }
 }
 
-/// Task 0 feeding task 1 on one edge.
-fn chain(producer: Task<Vec<u8>>, consumer: Task<Vec<u8>>) -> Vec<Task<Vec<u8>>> {
-    let mut tasks = vec![producer, consumer];
-    let wire = Wire {
-        from: 0,
-        output: 0,
-        to: 1,
-        input: 0,
-    };
-    connect(&mut tasks, &[wire]).unwrap();
-    tasks
+/// Task 0 feeding task 1 on one edge, both open already.
+fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<Vec<u8>>> {
+    let (out, into) = edge::edge(0, 0, 1, 0);
+    producer.outs.push(out);
+    consumer.ins.push(into);
+    vec![Slot::Parked(producer), Slot::Parked(consumer)]
 }
 
 /// An executor running a graph of tasks with no sources and no claims.
-type Executes = fn(Vec<Task<Vec<u8>>>) -> Result<(), NativeError>;
+type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 
 /// Both executors.
 fn executors() -> [(&'static str, Executes); 2] {

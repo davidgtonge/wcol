@@ -8,11 +8,12 @@ fn echo() -> StreamPoolSession {
     StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap()
 }
 
-/// A producer and a consumer on one edge, the consumer's slot on the edge's free queue.
+/// A producer and a consumer on one edge, after the consumer's first pass has given its slot
+/// to the edge's free queue.
 fn pair() -> (StreamPoolSession, StreamPoolSession, Out, In) {
     let (producer, mut consumer) = (echo(), echo());
-    let free = consumer.input_take(0).unwrap();
-    let (out, into) = edge(0, 0, 1, 0, free);
+    let (out, mut into) = edge(0, 0, 1, 0);
+    assert!(into.moves(&mut consumer).unwrap().wake);
     (producer, consumer, out, into)
 }
 
@@ -185,4 +186,26 @@ fn a_buffer_given_back_to_an_ended_producer_is_freed() {
     }
     assert!(into.moves(&mut consumer).is_ok());
     assert_eq!(got, b"last");
+}
+
+/// A consumer that opens after its producer has published, as a task first run by a busy
+/// worker may: its own slot waits in its port until its first pass gives it to the edge,
+/// which wakes the producer, and the published buffer goes to its port.
+#[test]
+fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
+    let (mut producer, mut consumer) = (echo(), echo());
+    let (mut out, mut into) = edge(0, 0, 1, 0);
+    assert_two_buffers(&out, &into);
+    feed(&mut producer, &[1; 10]);
+    producer.step(100);
+    assert!(out.moves(&mut producer).unwrap().wake);
+    assert!(out.empty, "no free buffer before the consumer's first pass");
+    assert_two_buffers(&out, &into);
+    let moved = into.moves(&mut consumer).unwrap();
+    assert!(moved.wake && moved.carried);
+    assert!(out.moves(&mut producer).unwrap().any);
+    assert!(!out.empty && !into.empty);
+    assert_two_buffers(&out, &into);
+    consumer.step(100);
+    assert_eq!(drain(&mut consumer), [1; 10]);
 }

@@ -36,7 +36,7 @@ of their day.
 
 | Section | Status |
 | --- | --- |
-| 1. One process, threads as CPUs | Implemented: `open_tasks` opens every task of the plan in one process |
+| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); multiprocess edges outstanding |
@@ -174,6 +174,10 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 
 - **The host runs a whole execution plan in one process.** It opens every task as the same
   `StreamPoolSession` Workers opens, from the same program bytes.
+- **A task opens on the thread that first runs it,** outside the scheduler's lock, so tasks
+  open in parallel and a worker starts on its first task as soon as that one is open. Every
+  task's floor is reserved before any opens, so a graph over its budget opens nothing; edges
+  are made before either of their tasks opens (section 4).
 - **Slots stay plan data.** A slot is still where the plan puts a task, and on this host every
   slot is in this process. Threads are the host's CPUs, as machines are under Durable Objects. A
   task runs on whichever worker is free, so "every task executes on its planned slot" holds.
@@ -296,9 +300,11 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
            port)                      port)
   ```
 
-  - **Both buffers start with the producer:** one in its output port, one in the edge's free
-    queue, even though the second was allocated as the consumer's input slot. The consumer's
-    input port starts empty.
+  - **Each buffer starts in its own port:** the producer's output slot in its output port,
+    the consumer's input slot in its input port. The consumer's first pass gives its slot to
+    the edge's free queue, as it gives back each buffer it has read, and wakes the producer.
+    So an edge is made before either task opens, and a producer may run, and publish its
+    first buffer, before its consumer opens.
   - **Publishing:** a published buffer goes to the edge's full queue, and the producer's port
     takes a free one. Its port holds no buffer only while both are out.
   - **Reading:** the consumer's empty input port takes the next published buffer. Once it is
@@ -825,10 +831,12 @@ implemented and tested (6 without local files); 7 is the floor check without gra
         their `V2Refusal`.
    - **The harness** (built 2026-12-06): `npm run bench:native -- <file>`.
      - `native_bench`, beside `query_bench`, plans each query on the v2 host, holds the
-       file in memory, and runs `run_native` in tier order. It reports each run's time, peak
-       engine memory (live heap above the run's start, by `alloc_track`), spilled bytes, and
-       the split: opening the sessions, steps by task kind, the host's copies on edges, and
-       the rest.
+       file in memory, and runs `run_native` in tier order. It reports each run's time,
+       spilled bytes, and the split: opening the sessions, steps by task kind, the host's
+       copies on edges, and the rest. Peak engine memory (live heap above the run's start, by
+       `alloc_track`) and allocations come from one run of the query before the timed ones;
+       the timed runs count nothing, since counting costs each allocation about a microsecond
+       on ten threads at once.
      - `scripts/native-bench.ts` checks each answer against DuckDB by the ladder's oracle rules
        (`clickbench-oracle.ts`), and times only answers that match. DuckDB (node API) runs the
        query with `SET threads = 1` and a `memory_limit`, reading the same file.
@@ -1126,11 +1134,71 @@ implemented and tested (6 without local files); 7 is the floor check without gra
        0.1 per cent. Under `native_bench`'s counting allocator each costs about 1.1 µs, about
        56 ms of CPU, 0.4 per cent of 13.9 s.
      - **So reusing the vector is not worth it for time.**
+   - **Sessions open on the workers (2026-12-10).** A task's session opens on the thread that
+     first runs it, outside the scheduler's lock (`Unopened::open`), so a worker starts on its
+     first task as soon as that one is open while other workers open theirs. Every floor is
+     still reserved before any task opens. Against its parent (fb4c56d), both built with the
+     aligned layout and run in alternating rounds with `native_bench`'s counting allocator, 2
+     rounds of 3 runs, the fastest of 6 per query, load 2.2 to 3.0. Totals over the 33
+     queries, wall ms / open ms; open is the serial open before, and summed over the threads
+     that opened after:
+
+     | T | 6M before | 6M after | 2M before | 2M after |
+     | --- | --- | --- | --- | --- |
+     | 1 | 6,359 / 92 | 6,482 / 94 | 1,849 / 59 | 1,846 / 58 |
+     | 4 | 2,471 / 208 | 2,506 / 351 | 862 / 155 | 785 / 233 |
+     | 10 | 2,355 / 445 | 2,028 / 1,514 | 1,023 / 338 | 777 / 1,044 |
+
+     At ten threads the wall falls 14 per cent on 6M and 24 on 2M, the speedup over T=1 from
+     2.70 to 3.20 and from 1.81 to 2.38; at four, 9 per cent on 2M and within the noise on 6M;
+     at one, within the noise. Every answer matched between the two, but for Q24 on 6M at T=4,
+     whose rows 5 and 6 tie on `EventTime` and swap (its order of ties already differed between
+     thread counts before). An open takes longer when ten run at once: summed open time is 3.4
+     times the serial one at T=10 on 6M. That is not yet explained; it no longer holds back the
+     workers that are not opening.
+   - **A scan's buffers are sized for one row group, not its share.** A scan reserves pages
+     and dictionaries for the row group of the file that needs the most (`footer_budgets` in
+     `wcol-parquet`), since it may claim any row group at run time, and a read window of fixed
+     size; so its reservation does not grow with the units it claims. On 6M at T=10 a scan
+     opens with 35 MiB for Q5, 46 for Q20 and 54 for Q33. Of that, the read window is 16 MiB
+     (11 to 15 used at its peak), and the pages are the read columns' uncompressed chunks in
+     the largest row group, summed: 4.5 MiB for Q5, 25 for Q20 and Q33, which read `URL`. A
+     page cannot be bounded tighter than its chunk from the footer alone. These are C's
+     (`scan/`, `wcol-parquet`), and not changed here.
+   - **After round two (2026-12-10).** Commit 46de12c: C's round two, D's floors, G's grants,
+     sessions opened on the workers, and timed runs with counting off (memory from a separate
+     counted run). `npm run bench:scaling`, 5 runs. T=1, 2 and 4 in one pass per file. In that
+     pass the load rose to 4 and 5 at T=8 and 10, and DuckDB's own totals there were 8 to 44
+     per cent over the baseline's, so T=8 and 10 were run again one block at a time, each
+     started at load under 2.5: their DuckDB totals are within 6 per cent of the baseline's.
+     All 33 queries matched at every T. Totals over the 33 queries, wall ms (speedup over
+     T=1), beside the round's baseline above:
+
+     | T | 2M, 62 groups, WCOL | baseline | 2M, 62 groups, DuckDB | 6M WCOL | baseline | 6M DuckDB |
+     | --- | --- | --- | --- | --- | --- | --- |
+     | 1 | 1,861 | 1,843 | 1,370 | 6,347 | 6,368 | 4,278 |
+     | 2 | 1,026 (1.81) | 1,106 (1.67) | 937 (1.46) | 3,445 (1.84) | 4,388 (1.45) | 2,736 (1.56) |
+     | 4 | 730 (2.55) | 870 (2.12) | 673 (2.04) | 2,375 (2.67) | 2,642 (2.41) | 1,712 (2.50) |
+     | 8 | 605 (3.08) | 919 (2.01) | 499 (2.75) | 1,822 (3.48) | 2,854 (2.23) | 1,185 (3.61) |
+     | 10 | 583 (3.19) | 948 (1.94) | 496 (2.76) | 1,708 (3.72) | 2,770 (2.30) | 1,148 (3.73) |
+     | Load | 3.0 to 3.4; 2.4 to 3.5 at T=8 and 10 | | | 1.9 to 3.5; 2.4 to 4.4 at T=8 and 10 | | |
+
+     - *Scaling no longer stops at four.* On 6M WCOL reaches 3.72 times at ten against
+       DuckDB's 3.73, and its total is 1.49 times DuckDB's (2.43 in the baseline). On 2M, 62
+       groups, 3.19 against 2.76, and 1.18 times DuckDB's (1.81).
+     - *T=1 is unchanged* (within 1 per cent), so the gain is in what grows with T: the serial
+       open and the counting allocator's shared counters. Q26 at T=10 on 6M takes 47 ms,
+       against 224 under the counting allocator in the baseline and 59 with the system
+       allocator in F's copy.
+     - *What is left, at T=10* (idle / lock wait / open, summed, ms): 6M 3,377 / 199 / 1,422,
+       against 4,518 / 114 / 528 in the baseline; 2M, 62 groups, 1,154 / 42 / 736, against
+       1,372 / 49 / 255. Open time is now summed over threads opening at once. With counting
+       off it is still 2.7 times the serial open on 6M, so the counting allocator is not why
+       parallel opens are slower. From T=4 to T=10 WCOL's CPU time still grows 43 per cent
+       for the same work (8,777 to 12,536 ms on 6M), DuckDB's 33: the slower cores remain.
    - **Next:**
-     - open sessions on the workers, or in parallel, and size a scan's buffers to its share
-       (G, round two);
+     - why sessions opening at once each take about three times as long as one alone;
      - units smaller than a row group, for cores of unequal speed;
-     - time runs without the counting allocator, and take memory in a separate run;
      - the per-row allocations of the top-k path (Q24 to Q26);
      - then partitions per worker.
      - Full hits needs the user's OK for the DuckDB oracle.

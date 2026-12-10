@@ -618,6 +618,51 @@ fn whole_group_distinct_is_ranked_on_reducers() {
 }
 
 #[test]
+fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
+    // A LIMIT's tiebreak follows the count with every result column. Reducers keep the groups
+    // tied at their threshold in their own key order, so they rank only when the group keys
+    // order those ties before any other aggregate or a descending key does.
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let footer = open_plan(&path).unwrap().1;
+    let mut config = PhysicalPlannerConfig::for_coordinator(32);
+    config.hash_aggregate.reducers = Some(4);
+    let rank = |sql: &str| {
+        let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        builders::rank_count_aggregate(&plan)
+    };
+    for (sql, count) in [
+        (
+            "SELECT SearchPhrase, COUNT(*) AS c FROM hits GROUP BY SearchPhrase \
+              ORDER BY c DESC LIMIT 10",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) AS c, SearchPhrase FROM hits GROUP BY SearchPhrase \
+              ORDER BY c DESC, SearchPhrase LIMIT 10",
+            0,
+        ),
+        (
+            "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c FROM hits GROUP BY RegionID \
+              ORDER BY c DESC LIMIT 10",
+            1,
+        ),
+    ] {
+        assert_eq!(rank(sql), Some(count), "{sql}");
+    }
+    for sql in [
+        "SELECT SearchPhrase, COUNT(*) AS c FROM hits GROUP BY SearchPhrase \
+          ORDER BY c DESC, SearchPhrase DESC LIMIT 10",
+        "SELECT SUM(AdvEngineID), COUNT(*) AS c FROM hits GROUP BY RegionID \
+          ORDER BY c DESC LIMIT 10",
+        "SELECT SUM(AdvEngineID), RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID \
+          ORDER BY c DESC LIMIT 10",
+    ] {
+        assert_eq!(rank(sql), None, "{sql}");
+    }
+}
+
+#[test]
 fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::default();

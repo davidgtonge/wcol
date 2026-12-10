@@ -2,7 +2,7 @@
 //! No dependencies, so it stays small in Wasm; strict about what it accepts.
 
 mod plan;
-pub use plan::{plan_query, Column, OutputItem, OutputSource};
+pub use plan::{break_ties_at_limit, plan_query, Column, OutputItem, OutputSource};
 
 mod ast;
 mod lexer;

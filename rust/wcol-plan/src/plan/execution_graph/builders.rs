@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan::refusal::Refusal;
-use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -426,8 +426,9 @@ pub(crate) fn build_row_graph(
 
 /// The count aggregate a final top-k orders by.
 ///
-/// Only a single descending `Count` or `CountStar`, with a limit, and no `COUNT(DISTINCT)`
-/// hiding in the same aggregate. Anything else still emits every group.
+/// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by the group
+/// keys ([`ties_by_group_keys`]), and no `COUNT(DISTINCT)` hiding in the same aggregate.
+/// Anything else still emits every group.
 pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
     let mut sort_keys = None;
     let mut fetch = None;
@@ -452,11 +453,11 @@ pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
         && plan.operators.iter().any(|op| {
             matches!(&op.kind, OpKind::HashExchange { keys, .. } if keys.as_slice() == group_by)
         });
-    let keys = sort_keys?;
-    if fetch.flatten().is_none() || keys.len() != 1 || !keys[0].descending {
+    let (first, ties) = sort_keys?.split_first()?;
+    if fetch.flatten().is_none() || !first.descending || !ties_by_group_keys(ties, group_by) {
         return None;
     }
-    let SortTarget::Aggregate(index) = keys[0].target else {
+    let SortTarget::Aggregate(index) = first.target else {
         return None;
     };
     let aggregates = aggregates?;
@@ -470,6 +471,27 @@ pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
         matches!(agg.kind, AggKind::Count | AggKind::CountStar)
     };
     rankable.then_some(index)
+}
+
+/// Whether `ties`, the keys after a ranked count, order its tied groups by their group-by
+/// columns, ascending, before any other key. A reducer keeps the groups tied at its threshold
+/// in its own key order, so a later key never changes which group it keeps, and an earlier
+/// aggregate or descending key would be ignored. A LIMIT's tiebreak over a `SELECT` list that
+/// names its keys before its other aggregates has this form.
+fn ties_by_group_keys(ties: &[SortKey], group_by: &[u32]) -> bool {
+    let mut unordered = group_by.to_vec();
+    for key in ties {
+        if unordered.is_empty() {
+            return true;
+        }
+        match key.target {
+            SortTarget::Column(column) if !key.descending => {
+                unordered.retain(|&group| group != column)
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> Result<ExecutionPlan, String> {

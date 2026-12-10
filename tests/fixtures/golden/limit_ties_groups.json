@@ -1,0 +1,48 @@
+{
+  "SELECT MIN(n) AS m, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 3": [
+    [
+      4700,
+      500
+    ],
+    [
+      50,
+      100
+    ],
+    [
+      60,
+      100
+    ]
+  ],
+  "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 3 OFFSET 2": [
+    [
+      "ab",
+      100
+    ],
+    [
+      "b",
+      100
+    ],
+    [
+      "c",
+      100
+    ]
+  ],
+  "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 4": [
+    [
+      "top",
+      500
+    ],
+    [
+      "",
+      100
+    ],
+    [
+      "ab",
+      100
+    ],
+    [
+      "b",
+      100
+    ]
+  ]
+}

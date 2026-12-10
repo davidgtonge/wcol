@@ -11,7 +11,9 @@ use jobs::{native, run_finaliser};
 use wcol::run_native::Order;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::open_plan;
-use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind};
+use wcol_plan::plan::{
+    plan_query_job, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind,
+};
 
 fn fixture() -> PathBuf {
     fixture_named("duckdb_nulls.parquet")
@@ -29,6 +31,7 @@ fn job_json(sql: &str, nodes: u32) -> String {
     // The fixture is small: drop the per-node byte floor so `nodes > 1` really fans out.
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
+        cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::for_coordinator(nodes)
     };
     let (exec, _, columns) = plan_query_job(sql, &[("t", &footer)], nodes, 1024, &config).unwrap();
@@ -131,6 +134,7 @@ fn finaliser_fails_when_a_producer_never_finishes() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
+        cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, COUNT(*) FROM t GROUP BY d";

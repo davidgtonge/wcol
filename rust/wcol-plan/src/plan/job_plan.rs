@@ -15,7 +15,7 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig};
+use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -694,6 +694,13 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(());
     };
+    // A job planned for the native host moves its cross-slot edges between threads. Workers
+    // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
+    match value.get("host") {
+        None => {}
+        Some(host) if host.as_str() == Some("native") => config.cross_slot = CrossSlot::Thread,
+        Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
+    }
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;

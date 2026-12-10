@@ -57,9 +57,10 @@ mod tracking {
         }
     }
 
+    /// One atomic step, as `add`: threads free at once under the threaded executor, and a
+    /// load then a store would lose one of two frees.
     fn sub(size: usize) {
-        let now = LIVE.load(Ordering::Relaxed);
-        LIVE.store(now.saturating_sub(size), Ordering::Relaxed);
+        LIVE.fetch_sub(size, Ordering::Relaxed);
     }
 
     struct Track;

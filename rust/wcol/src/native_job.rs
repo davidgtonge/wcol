@@ -1,0 +1,158 @@
+//! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
+//! plan, so edges between slots move between threads; its graphs run through `run_native`,
+//! a late job's read-back after its pick; and its answer is the JSON a caller gets. The bench
+//! and the `native_run` command share it.
+
+use serde_json::{json, Map, Value};
+use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_parquet::{plan_footer, Plan};
+use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
+use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+
+use crate::run_native::{check_budget, run_native, Executor, NativeRun};
+
+/// One graph's run: each task's kind, in plan order, and the tasks' floors, summed, beside
+/// what `run_native` measured.
+pub struct GraphRun {
+    pub kinds: Vec<&'static str>,
+    pub floor_bytes: u64,
+    pub run: NativeRun,
+}
+
+/// A job's answer, as the JSON a caller gets, and the graphs run for it: none for an answer
+/// from the footer, two for rows read late.
+pub struct JobRun {
+    pub json: String,
+    pub graphs: Vec<GraphRun>,
+}
+
+/// The body of a JSON job of `sql` over one Parquet `table`, of at most `row_cap` rows, planned
+/// for the native host, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...).
+pub fn json_body(table: &str, sql: &str, row_cap: u32, hints: &Map<String, Value>) -> String {
+    let mut body = hints.clone();
+    body.extend([
+        ("host".into(), json!("native")),
+        (
+            "sources".into(),
+            json!({ table: {"key": format!("http://x/{table}.parquet")} }),
+        ),
+        ("sql".into(), json!(sql)),
+        (
+            "output".into(),
+            json!({"format": "json", "rowCap": row_cap}),
+        ),
+    ]);
+    Value::Object(body).to_string()
+}
+
+/// The footer of a whole Parquet file in memory.
+pub fn footer(file: &[u8]) -> Result<Plan, String> {
+    let n = file.len();
+    if n < 12 || &file[n - 4..] != b"PAR1" {
+        return Err("not a Parquet file".into());
+    }
+    let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().expect("4 bytes")) as usize;
+    let bytes = file
+        .get(n.saturating_sub(8 + len)..n - 8)
+        .ok_or("footer longer than the file")?;
+    plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))
+}
+
+/// Plan `request`'s job.
+pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
+    let (job, _) = job_sources(request.body)?;
+    plan_job(
+        &job,
+        &request.footers,
+        request.max_nodes,
+        request.batch_rows,
+        request.min_bytes_per_node,
+        request.hash_reducers,
+        request.body,
+    )
+}
+
+/// Run `job`, which `request` planned, over `sources` on `executor`, each graph refused before
+/// it opens if its tasks' floors exceed `budget` (none: no limit).
+pub fn run_job(
+    sources: &[&[u8]],
+    request: &PlanRequest<'_>,
+    job: &JobPlan,
+    executor: Executor,
+    budget: Option<u64>,
+) -> Result<JobRun, String> {
+    let run_graph = |exec: &ExecutionPlan| run_graph(sources, exec, executor, budget);
+    match job {
+        JobPlan::Json {
+            exec: ExecutionPlan::Footer(rows),
+            columns,
+            row_cap,
+            ..
+        } => Ok(JobRun {
+            json: rows_json(columns, rows, *row_cap)?,
+            graphs: Vec::new(),
+        }),
+        JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } => {
+            let graph = run_graph(exec)?;
+            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
+            Ok(JobRun {
+                json,
+                graphs: vec![graph],
+            })
+        }
+        JobPlan::LateJson { exec, row_cap, .. } => {
+            let pick = run_graph(exec)?;
+            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
+            let read = run_graph(&exec)?;
+            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
+            Ok(JobRun {
+                json,
+                graphs: vec![pick, read],
+            })
+        }
+        JobPlan::Parquet { .. } | JobPlan::LateParquet { .. } | JobPlan::CreateModel { .. } => {
+            Err("not a JSON job".into())
+        }
+    }
+}
+
+fn run_graph(
+    sources: &[&[u8]],
+    exec: &ExecutionPlan,
+    executor: Executor,
+    budget: Option<u64>,
+) -> Result<GraphRun, String> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Err("a footer answer has no graph".into());
+    };
+    let floor_bytes =
+        check_budget(exec, budget.unwrap_or(u64::MAX)).map_err(|err| err.to_string())?;
+    let run = run_native(exec, sources, executor).map_err(|err| err.to_string())?;
+    Ok(GraphRun {
+        kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
+        floor_bytes,
+        run,
+    })
+}
+
+/// A JSON graph's one sink: its root.
+fn sink(graph: &GraphRun) -> Result<&[u8], String> {
+    match graph.run.sinks.as_slice() {
+        [root] => Ok(&root.bytes),
+        sinks => Err(format!("{} sinks where the root is one", sinks.len())),
+    }
+}
+
+pub fn task_kind(program: &TaskProgram) -> &'static str {
+    match program {
+        TaskProgram::Scan(_) => "scan",
+        TaskProgram::Reducer(_) => "reducer",
+        TaskProgram::Finaliser(_) => "finaliser",
+    }
+}

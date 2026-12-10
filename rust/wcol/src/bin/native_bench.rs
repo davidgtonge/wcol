@@ -1,14 +1,18 @@
-//! ClickBench natively (`docs/native-host.md` stage 0): each query planned
-//! and run through `run_native` in tier order, with the file in memory.
+//! ClickBench natively (`docs/native-host.md` stages 0 and 4): each query planned for the
+//! native host and run through `run_native` (`wcol::native_job`), with the file in memory, on
+//! one thread in tier order or on a pool of workers.
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--hints '{"hashReducers": 4}']
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}']
 //! ```
-//! `--hints` adds planner hints to each job's body, as a job request would carry them.
+//! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
+//! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
+//! request would carry them.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
-//! its answer, the refusal, or the error that stopped it; with each run's time,
-//! peak engine memory (live heap above the run's start), spilled bytes, and where the time
+//! its answer, the refusal, or the error that stopped it; with each run's time, the
+//! process's CPU time, peak engine memory (live heap above the run's start), spilled bytes,
+//! workers' idle time, and where the time
 //! went: opening the sessions, steps by task kind, the host's copies on edges, and the rest
 //! (scheduling, reads, spill, sinks). `scripts/native-bench.ts` checks the answers against
 //! DuckDB and times it.
@@ -19,12 +23,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
-use wcol::run_native::{run_native, NativeRun, Order};
-use wcol_exec::tasks::finalise::json::rows_json;
-use wcol_parquet::{plan_footer, Plan};
-use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
+use wcol::run_native::{Executor, Order, Threads};
+use wcol_plan::plan::job_plan::PlanRequest;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -43,6 +44,7 @@ struct Args {
     path: String,
     runs: usize,
     nodes: u32,
+    executor: Executor,
     hints: Map<String, Value>,
 }
 
@@ -51,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
     let mut path = None;
     let mut runs = 3;
     let mut nodes = 1;
+    let mut executor = Executor::Single(Order::Tiers);
     let mut hints = Map::new();
     let number = |value: Option<String>, flag: &str| {
         value
@@ -61,6 +64,12 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--runs" => runs = number(args.next(), "--runs")?,
             "--nodes" => nodes = number(args.next(), "--nodes")? as u32,
+            "--threads" => {
+                executor = match number(args.next(), "--threads")? {
+                    0 => Executor::Single(Order::Tiers),
+                    workers => Executor::Threads(Threads::new(workers)),
+                }
+            }
             "--hints" => {
                 hints = args
                     .next()
@@ -74,12 +83,14 @@ fn parse_args() -> Result<Args, String> {
     if runs == 0 || nodes == 0 {
         return Err("--runs and --nodes must be positive".into());
     }
-    let path =
-        path.ok_or("usage: native_bench <file.parquet> [--runs N] [--nodes N] [--hints JSON]")?;
+    let path = path.ok_or(
+        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON]",
+    )?;
     Ok(Args {
         path,
         runs,
         nodes,
+        executor,
         hints,
     })
 }
@@ -111,18 +122,6 @@ fn main() {
     }
 }
 
-fn footer(file: &[u8]) -> Result<Plan, String> {
-    let n = file.len();
-    if n < 12 || &file[n - 4..] != b"PAR1" {
-        return Err("not a Parquet file".into());
-    }
-    let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().expect("4 bytes")) as usize;
-    let bytes = file
-        .get(n.saturating_sub(8 + len)..n - 8)
-        .ok_or("footer longer than the file")?;
-    plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))
-}
-
 /// A query's line. The answer goes in as the host printed it: parsed again, its floats could
 /// round differently (serde_json's default parser is not exact), and the check is of the
 /// host's own text.
@@ -136,19 +135,7 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
 
 /// Plan `sql` and run it `args.runs` times: the report, and the answer's JSON.
 fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<String>) {
-    let mut body = args.hints.clone();
-    body.extend([
-        (
-            "sources".into(),
-            json!({"hits": {"key": "http://x/hits.parquet"}}),
-        ),
-        ("sql".into(), json!(sql)),
-        (
-            "output".into(),
-            json!({"format": "json", "rowCap": ROW_CAP}),
-        ),
-    ]);
-    let body = Value::Object(body).to_string();
+    let body = json_body("hits", sql, ROW_CAP, &args.hints);
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
@@ -161,17 +148,7 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
         hash_reducers: None,
     };
     let planning = Instant::now();
-    let planned = job_sources(&body).and_then(|(job, _)| {
-        plan_job(
-            &job,
-            &request.footers,
-            args.nodes,
-            BATCH_ROWS,
-            None,
-            None,
-            &body,
-        )
-    });
+    let planned = plan(&request);
     let plan_ms = ms(planning.elapsed());
     let job = match planned {
         Ok(job) => job,
@@ -183,15 +160,16 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
     for _ in 0..args.runs {
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
-        let started = Instant::now();
-        let ran = match run(file, &request, &job) {
+        let (started, cpu) = (Instant::now(), cpu_time());
+        let ran = match run_job(&[file], &request, &job, args.executor, None) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };
-        let wall = started.elapsed();
+        let (wall, cpu) = (started.elapsed(), cpu_time().saturating_sub(cpu));
         let after = alloc_track::snapshot();
         let peak = after.peak_bytes.saturating_sub(before.live_bytes);
         let mut timed = timing(wall, peak, &ran.graphs);
+        timed["cpu_ms"] = json!(ms(cpu));
         timed["allocations"] = json!(after.allocations - before.allocations);
         runs.push(timed);
         answer.get_or_insert(ran.json);
@@ -210,88 +188,9 @@ fn report(status: &str, why: String) -> Map<String, Value> {
     map
 }
 
-/// One graph's run: each task's op, in plan order, beside what `run_native` measured.
-struct Graph {
-    ops: Vec<&'static str>,
-    run: NativeRun,
-}
-
-/// A job's answer, as the JSON a caller gets, and the graphs run for it.
-struct Ran {
-    json: String,
-    graphs: Vec<Graph>,
-}
-
-fn run(file: &[u8], request: &PlanRequest<'_>, job: &JobPlan) -> Result<Ran, String> {
-    match job {
-        JobPlan::Json {
-            exec: ExecutionPlan::Footer(rows),
-            columns,
-            row_cap,
-            ..
-        } => Ok(Ran {
-            json: rows_json(columns, rows, *row_cap)?,
-            graphs: Vec::new(),
-        }),
-        JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } => {
-            let graph = run_graph(file, exec)?;
-            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
-            Ok(Ran {
-                json,
-                graphs: vec![graph],
-            })
-        }
-        JobPlan::LateJson { exec, row_cap, .. } => {
-            let pick = run_graph(file, exec)?;
-            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
-            let read = run_graph(file, &exec)?;
-            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
-            Ok(Ran {
-                json,
-                graphs: vec![pick, read],
-            })
-        }
-        JobPlan::Parquet { .. } | JobPlan::LateParquet { .. } | JobPlan::CreateModel { .. } => {
-            Err("not a JSON job".into())
-        }
-    }
-}
-
-fn run_graph(file: &[u8], exec: &ExecutionPlan) -> Result<Graph, String> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Err("a footer answer has no graph".into());
-    };
-    let run = run_native(exec, &[file], Order::Tiers).map_err(|err| err.to_string())?;
-    Ok(Graph {
-        ops: tasks.iter().map(|task| kind(&task.program)).collect(),
-        run,
-    })
-}
-
-/// A JSON graph's one sink: its root.
-fn sink(graph: &Graph) -> Result<&[u8], String> {
-    match graph.run.sinks.as_slice() {
-        [root] => Ok(&root.bytes),
-        sinks => Err(format!("{} sinks where the root is one", sinks.len())),
-    }
-}
-
-fn kind(program: &TaskProgram) -> &'static str {
-    match program {
-        TaskProgram::Scan(_) => "scan",
-        TaskProgram::Reducer(_) => "reducer",
-        TaskProgram::Finaliser(_) => "finaliser",
-    }
-}
-
 /// A run's time, peak engine memory, spill, and split: opening the sessions, each task
 /// kind's steps, the host's copies on edges, and the rest of the wall time.
-fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
+fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
     let mut add = |name: String, time: Duration| {
@@ -300,15 +199,22 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
         *at = json!(at.as_f64().unwrap_or(0.0) + ms(time));
     };
     for graph in graphs {
-        for (op, time) in graph.ops.iter().zip(&graph.run.step_time) {
+        for (op, time) in graph.kinds.iter().zip(&graph.run.step_time) {
             add(op.to_string(), *time);
         }
         add("open".into(), graph.run.open_time);
         add("edges".into(), graph.run.edge_time);
     }
     split.insert("other".into(), json!(ms(wall.saturating_sub(counted))));
-    let tasks: usize = graphs.iter().map(|graph| graph.ops.len()).sum();
+    let tasks: usize = graphs.iter().map(|graph| graph.kinds.len()).sum();
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
+    let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
+    let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
+    let floor_bytes: u64 = graphs
+        .iter()
+        .map(|graph| graph.floor_bytes)
+        .max()
+        .unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_open_bytes = Vec::new();
     let mut task_combine_bytes = Vec::new();
@@ -316,7 +222,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     let mut task_kind = Vec::new();
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
-        for (op, bytes) in graph.ops.iter().zip(&graph.run.task_open_bytes) {
+        for (op, bytes) in graph.kinds.iter().zip(&graph.run.task_open_bytes) {
             task_kind.push(op.to_string());
             task_open_bytes.push(*bytes);
         }
@@ -336,7 +242,10 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
     let mut out = json!({
         "ms": ms(wall),
         "peak_bytes": peak_bytes,
+        "floor_bytes": floor_bytes,
         "spilled_bytes": spilled,
+        "idle_ms": ms(idle),
+        "lock_wait_ms": ms(lock_wait),
         "tasks": tasks,
         "split_ms": split,
         "pipeline": {
@@ -440,6 +349,20 @@ fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::C
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),
     })
+}
+
+/// CPU time this process has used, every thread's, in user and system mode.
+fn cpu_time() -> Duration {
+    // SAFETY: `getrusage` only writes the struct it is given, and zeroes are a valid `rusage`.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
 }
 
 fn ms(time: Duration) -> f64 {

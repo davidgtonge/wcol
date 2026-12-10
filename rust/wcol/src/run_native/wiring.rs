@@ -3,14 +3,22 @@
 //! consumer on the port of its place among the consumer's edges, in plan order. A task with
 //! no outgoing edge is a sink: the run's output is what it writes on port 0.
 //!
+//! Each edge declares how it moves (`docs/native-host.md` decision 5): between threads, or in
+//! process on one slot or beside the coordinator. An edge planned to cross Durable Objects is
+//! refused, since the job was planned for Workers.
+//!
 //! Each edge's two buffers move between its producer's output port and its consumer's input
-//! port, so they are one size, [`edge_bytes`]. A task's ports of a kind share one size, so all
-//! its edges of a kind must agree; a sink's port keeps its share.
+//! port, so they are one size, [`edge_bytes`], at least the producer's [`least_frame`]. A
+//! task's ports of a kind share one size, so all its edges of a kind must agree; a sink's port
+//! keeps its share.
 
 use std::collections::HashMap;
 
+use wcol_exec::tasks::reduce;
 use wcol_exec::transport::port_budget::{edge_bytes, Slots};
-use wcol_plan::plan::execution_graph::{ExecutionEdge, ExecutionTask, WHOLE_STREAM};
+use wcol_plan::plan::execution_graph::{
+    EdgeTransport, ExecutionEdge, ExecutionTask, TaskProgram, WHOLE_STREAM,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TaskPorts {
@@ -61,6 +69,15 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
         if from == to {
             return Err(format!("task {} feeds itself", edge.from));
         }
+        match edge.transport {
+            EdgeTransport::Thread | EdgeTransport::InProcess | EdgeTransport::Colocated => {}
+            EdgeTransport::DoRpcWcs | EdgeTransport::DoFetchWcs => {
+                return Err(format!(
+                    "edge {} to {} is planned for Workers ({:?}): plan the job for the native host",
+                    edge.from, edge.to, edge.transport
+                ))
+            }
+        }
         let output = if edge.partition == WHOLE_STREAM {
             0
         } else {
@@ -84,8 +101,12 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
             tier: tiers[at],
         })
         .collect();
-    let slots =
-        slots(&ports, &wires).map_err(|(at, why)| format!("task {}: {why}", tasks[at].id))?;
+    let least_frames = tasks
+        .iter()
+        .map(least_frame)
+        .collect::<Result<Vec<_>, _>>()?;
+    let slots = slots(&ports, &wires, &least_frames)
+        .map_err(|(at, why)| format!("task {}: {why}", tasks[at].id))?;
     Ok(Wiring {
         tasks: ports,
         wires,
@@ -93,14 +114,34 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
     })
 }
 
+/// The longest frame `task` cannot cut: a reducer's frame of one widest group, as its
+/// config computes it. A scan's combine frames are checked against its output share when the
+/// job is planned; rows and finalisers' frames are cut to any slot.
+fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
+    match &task.program {
+        // A frame of one group does not depend on how long the others may be.
+        TaskProgram::Reducer(program) => {
+            reduce::config(program, 1, reduce::frame_bytes(usize::MAX))
+                .map(|config| config.least_frame_bytes())
+                .map_err(|why| format!("task {}: the reducer cannot run: {why:?}", task.id))
+        }
+        TaskProgram::Scan(_) | TaskProgram::Finaliser(_) => Ok(0),
+    }
+}
+
 /// Each task's slot sizes: its edges' [`edge_bytes`], which must agree across its ports of a
 /// kind, or its own share where it has no edge of that kind. An error names the task's index.
-fn slots(tasks: &[TaskPorts], wires: &[Wire]) -> Result<Vec<Slots>, (usize, String)> {
+fn slots(
+    tasks: &[TaskPorts],
+    wires: &[Wire],
+    least_frames: &[usize],
+) -> Result<Vec<Slots>, (usize, String)> {
     let (mut inputs, mut outputs) = (vec![None; tasks.len()], vec![None; tasks.len()]);
     for wire in wires {
         let bytes = edge_bytes(
             tasks[wire.from].outputs as usize,
             tasks[wire.to].inputs as usize,
+            least_frames[wire.from],
         );
         let ends = [
             (wire.from, &mut outputs[wire.from]),

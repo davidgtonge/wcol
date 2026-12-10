@@ -115,9 +115,54 @@ fn a_tier_is_the_longest_path_from_a_scan() {
     }
 }
 
+/// A native plan's edges each move one size of buffer: the producer's output slot is the
+/// consumer's input slot, on every transport the native host runs.
+#[test]
+fn each_edges_two_ends_are_one_size() {
+    let moving = |transport, edge: ExecutionEdge| ExecutionEdge { transport, ..edge };
+    // Three scans, two reducers, a root: scan 1 shares reducer 4's slot, and the root shares
+    // the coordinator with reducer 5.
+    let tasks = [task(1), task(2), task(3), task(4), task(5), task(6)];
+    let mut edges = Vec::new();
+    for scan in 1..=3 {
+        for (partition, reducer) in [(0, 4), (1, 5)] {
+            let transport = match (scan, reducer) {
+                (1, 4) => EdgeTransport::InProcess,
+                _ => EdgeTransport::Thread,
+            };
+            edges.push(moving(transport, edge(scan, reducer, partition)));
+        }
+    }
+    edges.push(moving(EdgeTransport::Thread, edge(4, 6, WHOLE_STREAM)));
+    edges.push(moving(EdgeTransport::Colocated, edge(5, 6, WHOLE_STREAM)));
+    let wiring = wire(&tasks, &edges).unwrap();
+    for wire in &wiring.wires {
+        let (output, input) = (wiring.slots[wire.from].output, wiring.slots[wire.to].input);
+        assert_eq!(output, input, "{wire:?}");
+        assert_eq!(
+            output,
+            edge_bytes(
+                wiring.tasks[wire.from].outputs as usize,
+                wiring.tasks[wire.to].inputs as usize,
+                0
+            )
+        );
+    }
+}
+
 #[test]
 fn graphs_the_ports_cannot_carry_are_refused() {
-    let cases: [(&[ExecutionTask], &[ExecutionEdge], &str); 6] = [
+    let workers = |transport| ExecutionEdge {
+        transport,
+        ..edge(1, 2, WHOLE_STREAM)
+    };
+    let (rpc, fetch) = (
+        workers(EdgeTransport::DoRpcWcs),
+        workers(EdgeTransport::DoFetchWcs),
+    );
+    let cases: [(&[ExecutionTask], &[ExecutionEdge], &str); 8] = [
+        (&[task(1), task(2)], &[rpc], "planned for Workers"),
+        (&[task(1), task(2)], &[fetch], "planned for Workers"),
         (&[task(1), task(1)], &[], "repeats a task id"),
         (&[task(1)], &[edge(1, 9, WHOLE_STREAM)], "does not have"),
         (&[task(1)], &[edge(1, 1, WHOLE_STREAM)], "feeds itself"),

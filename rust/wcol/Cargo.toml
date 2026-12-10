@@ -13,6 +13,8 @@ wcol-plan = { path = "../wcol-plan" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
+# `native_bench` reads the process's CPU time (`getrusage`).
+libc = "0.2"
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -69,6 +71,11 @@ required-features = ["native"]
 [[bin]]
 name = "scan_sizes"
 path = "src/bin/scan_sizes.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "native_run"
+path = "src/bin/native_run.rs"
 required-features = ["native"]
 
 [[bin]]

@@ -21,7 +21,9 @@ use super::source::{Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
-use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
+use crate::tasks::scan::program::scanner::{scan_bytes, Unscannable};
+use crate::transport::port_budget::{port_bytes, Slots, OUTPUT_SLOTS};
+use wcol_aggregate::combine::Combiner;
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,15 +248,20 @@ impl ScanTask {
             .map_err(ScanTaskError::Scan)
     }
 
-    /// The rest of read `ticket`'s buffer, where the host reads its next bytes directly.
-    pub fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], ScanTaskError> {
-        self.source.read_buffer(ticket).map_err(ScanTaskError::Scan)
+    /// Lend read `ticket`'s buffer, for the host to read the whole read into its start.
+    pub fn lend_read(&mut self, ticket: u32) -> Result<Box<[u8]>, ScanTaskError> {
+        self.source.lend(ticket).map_err(ScanTaskError::Scan)
     }
 
-    /// The host wrote the next `len` of `ticket`'s bytes into [`Self::read_buffer`].
-    pub fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), ScanTaskError> {
+    /// The host read `len` of `ticket`'s bytes into the buffer [`Self::lend_read`] lent.
+    pub fn give_back_read(
+        &mut self,
+        ticket: u32,
+        buf: Box<[u8]>,
+        len: usize,
+    ) -> Result<(), ScanTaskError> {
         self.source
-            .read_filled(ticket, len)
+            .give_back(ticket, buf, len)
             .map_err(ScanTaskError::Scan)
     }
 
@@ -381,6 +388,47 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
             Ok(())
         }
     }
+}
+
+/// Everything a scan of `program` holds before it runs, the floor a host reserves, with its
+/// pool's `outputs` slots: the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
+/// strings, and a rows output's dictionary copy and row ids), and each combine's table
+/// ([`Combiner::bytes_for`]). A rows output's batch, and a top-k's rows, allocate on top, as
+/// a finaliser's rows do.
+pub fn task_bytes(
+    program: &ScanProgram,
+    slots: Slots,
+    outputs: usize,
+) -> Result<usize, ScanTaskError> {
+    let too_large = || ScanTaskError::Open("the scan's floor is larger than memory".into());
+    let unscannable = |err: Unscannable| ScanTaskError::Open(err.to_string());
+    let footer = program
+        .source
+        .footer(&program.catalog)
+        .map_err(unscannable)?;
+    let scanner = scan_bytes(
+        &footer,
+        &program.source.scan,
+        program.batch_rows as usize,
+        program.output.dictionaries(),
+    )
+    .map_err(unscannable)?;
+    let tables = program
+        .output
+        .combines()
+        .iter()
+        .try_fold(0usize, |sum, combine| {
+            let config = combine::config(combine, &program.catalog, slots.output)
+                .map_err(ScanTaskError::Combine)?;
+            let table = Combiner::bytes_for(&config)
+                .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
+            sum.checked_add(table).ok_or_else(too_large)
+        })?;
+    slots
+        .output
+        .checked_mul(outputs)
+        .and_then(|slots| slots.checked_add(scanner)?.checked_add(tables))
+        .ok_or_else(too_large)
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a

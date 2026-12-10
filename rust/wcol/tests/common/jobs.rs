@@ -6,7 +6,9 @@
 
 use std::path::PathBuf;
 
-use wcol::run_native::{run_native, Order};
+use std::time::Duration;
+
+use wcol::run_native::{run_native, Executor, Order, Threads};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
 use wcol_parquet::{plan_footer, Plan};
@@ -38,8 +40,17 @@ pub fn footer(file: &[u8]) -> Plan {
     plan_footer(footer_bytes(file), file.len() as u64).unwrap()
 }
 
-/// `body`'s plan over `files`, one per source, on at most `nodes` scans of `batch_rows` rows.
+/// `body` planned for the native host, whose edges between slots move between threads.
+pub fn for_native(body: &str) -> String {
+    let mut job: serde_json::Value = serde_json::from_str(body).expect("a JSON job body");
+    job["host"] = "native".into();
+    job.to_string()
+}
+
+/// `body`'s plan over `files` for the native host, one file per source, on at most `nodes`
+/// scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> Result<JobPlan, String> {
+    let body = &for_native(body);
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();
@@ -63,17 +74,18 @@ pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
 }
 
 /// Every sink's bytes, in plan order, as `run_native` writes them.
-pub fn native(file: &[u8], exec: &ExecutionPlan, order: Order) -> Vec<Vec<u8>> {
-    run_native(exec, &[file], order)
-        .unwrap_or_else(|err| panic!("{order:?}: {err}"))
+pub fn native(file: &[u8], exec: &ExecutionPlan, executor: impl Into<Executor>) -> Vec<Vec<u8>> {
+    let executor = executor.into();
+    run_native(exec, &[file], executor)
+        .unwrap_or_else(|err| panic!("{executor:?}: {err}"))
         .sinks
         .into_iter()
         .map(|sink| sink.bytes)
         .collect()
 }
 
-/// A JSON job's answer over `file`, its tasks run natively in `order`.
-pub fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
+/// A JSON job's answer over `file`, its tasks run natively on `executor`.
+pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>) -> String {
     let JobPlan::Json {
         exec,
         columns,
@@ -85,7 +97,7 @@ pub fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
     };
     match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
-        exec => result_json(exec, columns, &native(file, exec, order)[0], *row_cap).unwrap(),
+        exec => result_json(exec, columns, &native(file, exec, executor)[0], *row_cap).unwrap(),
     }
 }
 
@@ -97,6 +109,29 @@ pub fn query(file: &[u8], sql: &str, nodes: u32) -> String {
 /// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.
 pub fn native_orders() -> impl Iterator<Item = Order> {
     std::iter::once(Order::Tiers).chain((0..20).map(Order::Seeded))
+}
+
+/// The threaded executor's runs every job agrees with: 1, 2, 4 and 8 workers; storage that
+/// answers late and out of order; and a submission queue of one place, so reads wait for room.
+pub fn thread_counts() -> impl Iterator<Item = Threads> {
+    [1, 2, 4, 8].into_iter().map(Threads::new).chain([
+        Threads {
+            io_jitter: Some((7, Duration::from_micros(300))),
+            ..Threads::new(4)
+        },
+        Threads {
+            io: 1,
+            io_places: 1,
+            ..Threads::new(3)
+        },
+    ])
+}
+
+/// Every executor: the single-thread executor in each of its orders, then the threaded runs.
+pub fn executors() -> impl Iterator<Item = Executor> {
+    native_orders()
+        .map(Executor::from)
+        .chain(thread_counts().map(Executor::from))
 }
 
 /// A JSON answer's rows, sorted when `sorted`: an unordered query promises a multiset.

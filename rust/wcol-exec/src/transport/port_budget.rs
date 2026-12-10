@@ -57,9 +57,14 @@ impl Slots {
 
 /// The size of both buffers of a native edge (`docs/native-host.md` §4). They move between
 /// the producer's output port and the consumer's input port, so they are one size: the smaller
-/// of the producer's output share and the consumer's input share.
-pub fn edge_bytes(producer_outputs: usize, consumer_inputs: usize) -> usize {
-    port_bytes(OUTPUT_SLOTS, producer_outputs).min(port_bytes(INPUT_SLOTS, consumer_inputs))
+/// of the producer's output share and the consumer's input share, but at least `least_frame`,
+/// the producer's longest indivisible frame. Frames are cut to their slot, so an edge under it
+/// could carry none: a reducer's group with two approximate distinct sketches needs over 32
+/// KiB, which a share at more than 64 inputs is not.
+pub fn edge_bytes(producer_outputs: usize, consumer_inputs: usize, least_frame: usize) -> usize {
+    let share =
+        port_bytes(OUTPUT_SLOTS, producer_outputs).min(port_bytes(INPUT_SLOTS, consumer_inputs));
+    share.max(least_frame)
 }
 
 #[cfg(test)]
@@ -93,20 +98,23 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_is_the_smaller_of_its_two_shares() {
-        // (producer outputs, consumer inputs, edge KiB)
+    fn an_edge_is_the_smaller_of_its_two_shares_but_holds_its_least_frame() {
+        // (producer outputs, consumer inputs, least frame KiB, edge KiB)
         let cases = [
-            (1, 1, 64),
-            (64, 16, 64),
-            (65, 16, 64),
-            (129, 16, 32),
-            (1, 129, 16),
+            (1, 1, 0, 64),
+            (64, 16, 0, 64),
+            (65, 16, 0, 64),
+            (129, 16, 0, 32),
+            (1, 129, 0, 16),
+            (1, 129, 16, 16),
+            (1, 129, 33, 33),
+            (1, 1, 33, 64),
         ];
-        for (outputs, inputs, edge) in cases {
+        for (outputs, inputs, least, edge) in cases {
             assert_eq!(
-                edge_bytes(outputs, inputs) / KIB,
+                edge_bytes(outputs, inputs, least * KIB) / KIB,
                 edge,
-                "{outputs} → {inputs}"
+                "{outputs} → {inputs}, {least} KiB"
             );
         }
     }

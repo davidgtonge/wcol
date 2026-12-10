@@ -13,10 +13,10 @@ use std::path::PathBuf;
 
 use duckdb::duckdb_answers;
 use jobs::{
-    fixture_path, footer, footer_bytes, hits_subset_path, job, json_body, json_job, json_rows,
-    native, native_answer, native_orders, query, same_answer,
+    executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
+    json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
-use wcol::run_native::{run_native, NativeError, Order};
+use wcol::run_native::{check_budget, run_native, NativeError, Order};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
@@ -24,7 +24,7 @@ use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
 use wcol_parquet::plan_footer;
-use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
@@ -162,6 +162,7 @@ fn export_plan(
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let footers = [footer(file)];
     let plan = plan_job(
@@ -376,6 +377,7 @@ fn finaliser_concat_copies_every_input_into_one_file() {
 fn distinct_group_job_plans_hash_reducers() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(DISTINCT p) AS c FROM t GROUP BY d","output":{"format":"json"},"hashReducers":2,"groupSpill":true}"#;
+    let body = &for_native(body);
     let (request, _) = job_sources(body).unwrap();
     let footers = vec![footer(&file)];
     let JobPlan::Json { exec, .. } =
@@ -963,7 +965,7 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));
 }
 
-/// Row jobs give DuckDB's rows in every order of `run_native`, on one node and on three that
+/// Row jobs give DuckDB's rows on every executor of `run_native`, on one node and on three that
 /// claim their units: their scans are scan tasks, run in a stream pool, through filters,
 /// projections and top-k with offsets. An ordered answer has them in order.
 #[test]
@@ -998,7 +1000,7 @@ fn row_jobs_give_duckdbs_rows_in_every_order() {
         for nodes in [1, 3] {
             let plan = json_job(&file, sql, nodes, "");
             assert!(scan_programs(&plan) > 0, "{sql}: no scan task");
-            for order in native_orders() {
+            for order in executors() {
                 let rows = json_rows(&native_answer(&file, &plan, order), !ordered);
                 assert_eq!(rows, expected, "{sql} on {nodes}, {order:?}");
             }
@@ -1009,12 +1011,13 @@ fn row_jobs_give_duckdbs_rows_in_every_order() {
 /// What two runs of a job must agree on.
 type Same = Box<dyn Fn(&[Vec<u8>]) -> Vec<String>>;
 
-/// Every order of `run_native` writes what tier order does: json aggregates, rows and top-k,
+/// Every executor of `run_native` writes what tier order does: json aggregates, rows and top-k,
 /// a scan export's parts, an ordered file and an aggregate one. An ordered answer has the
 /// same rows in the same order; an unordered one the same rows. Bytes can differ: producers'
-/// streams interleave, so frames are cut, and scans claim units, in the order the tasks run.
+/// streams interleave, so frames are cut, and scans claim units, in the order the tasks run:
+/// on threads, whichever worker gets there first.
 #[test]
-fn run_native_writes_the_same_rows_in_every_order() {
+fn run_native_writes_the_same_rows_on_every_executor() {
     let file = fixture();
     let parts = |sorted: bool| -> Same {
         Box::new(move |parts| {
@@ -1073,7 +1076,7 @@ fn run_native_writes_the_same_rows_in_every_order() {
     }
     for (name, exec, same) in &cases {
         let expected = same(&native(&file, exec, Order::Tiers));
-        for order in native_orders().skip(1) {
+        for order in executors().skip(1) {
             assert!(
                 same(&native(&file, exec, order)) == expected,
                 "{name}, {order:?}"
@@ -1109,7 +1112,7 @@ fn answer_of(rows: &[String]) -> String {
 }
 
 /// Exports write DuckDB's rows: each scan's file, and ordered files, sorted at the root on one
-/// node and by range workers on two and three, in every order of `run_native`. Partitioned
+/// node and by range workers on two and three, on every executor of `run_native`. Partitioned
 /// exports write their frames (`tests/parquet-partition-by.test.ts` reads them back).
 #[test]
 fn exports_write_duckdbs_rows() {
@@ -1153,7 +1156,7 @@ fn exports_write_duckdbs_rows() {
             let sent = scan_sends(&exec);
             assert_eq!(sent.len(), nodes as usize, "{name}: {sent:?}");
             assert!(sent.iter().all(sends), "{name}: {sent:?}");
-            for order in native_orders() {
+            for order in executors() {
                 let parts = native(&file, &exec, order);
                 assert!(parts.iter().any(|bytes| !bytes.is_empty()), "{name}");
                 if !output.is_empty() {
@@ -1321,6 +1324,7 @@ fn late_answer(
     nodes: u32,
     run: &dyn Fn(&ExecutionPlan) -> Vec<u8>,
 ) -> String {
+    let body = &for_native(body);
     let request = late_request(file, body, nodes);
     let (job, _) = job_sources(body).unwrap();
     let JobPlan::LateJson { exec, row_cap, .. } = plan_job(
@@ -1427,6 +1431,7 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096}}}}"#
     );
+    let body = for_native(&body);
     let request = late_request(file, &body, 4);
     let (job, _) = job_sources(&body).unwrap();
     let plan = plan_job(
@@ -1503,7 +1508,7 @@ fn combines_in(exec: &ExecutionPlan) -> usize {
         .count()
 }
 
-/// Aggregate jobs, their scans combining, give DuckDB's rows in every order of `run_native`:
+/// Aggregate jobs, their scans combining, give DuckDB's rows on every executor of `run_native`:
 /// on one node and three, through hash reducers or straight to the finaliser, with NULL keys
 /// and inputs, offsets, COUNT(DISTINCT) pairs and filters. An approximate distinct count is
 /// the same sketch however its rows are split.
@@ -1538,7 +1543,7 @@ fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
                     panic!("expected json");
                 };
                 assert!(combines_in(exec) > 0, "{sql}: no scan combines");
-                for order in native_orders() {
+                for order in executors() {
                     let answer = native_answer(&file, &plan, order);
                     assert!(
                         same_answer(&answer, &reference, ordered),
@@ -1634,7 +1639,7 @@ fn clickbench_fused_filters_give_duckdbs_answers() {
     }
 }
 
-/// A hash job's scans, reducers and finaliser give the rows its gather does, in every order,
+/// A hash job's scans, reducers and finaliser give the rows its gather does, on every executor,
 /// spilling or not. `run_graph` runs two tiers, so it cannot run this graph.
 #[test]
 fn run_native_runs_a_hash_job_to_its_gathers_rows() {
@@ -1653,6 +1658,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
+        let body = for_native(&body);
         let (request, _) = job_sources(&body).unwrap();
         let JobPlan::Json {
             exec,
@@ -1667,7 +1673,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
             panic!("expected a graph");
         };
         assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
-        for order in native_orders() {
+        for order in executors() {
             let run = run_native(&exec, &[&file], order).unwrap();
             assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
             let [root] = run.sinks.as_slice() else {
@@ -1691,6 +1697,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let JobPlan::Json { mut exec, .. } =
         plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
@@ -1709,13 +1716,150 @@ fn run_native_fails_a_graph_missing_a_producer() {
         .map(|task| task.id)
         .collect();
     assert_eq!(reducers.len(), 2);
-    for order in native_orders() {
+    for order in executors() {
         match run_native(&exec, &[&file], order) {
             Err(NativeError::Open { task, error }) => {
                 assert!(reducers.contains(&task), "{order:?}: task {task}");
                 assert!(error.contains("input ports"), "{order:?}: {error}");
             }
             other => panic!("{order:?}: {other:?}"),
+        }
+    }
+}
+
+/// A job planned for the native host moves each edge between slots on threads, and keeps
+/// each edge within a slot in process (`docs/native-host.md` decision 5). Planned for Workers,
+/// the same job crosses Durable Objects, and the native host refuses it rather than run edges
+/// other than as they are declared.
+#[test]
+fn a_native_plan_moves_edges_between_slots_on_threads() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
+    );
+    let planned = |body: &str| {
+        let (request, _) = job_sources(body).unwrap();
+        let JobPlan::Json { exec, .. } =
+            plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, body).unwrap()
+        else {
+            panic!("expected json");
+        };
+        exec
+    };
+    let transports = |exec: &ExecutionPlan| {
+        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+            panic!("expected a graph");
+        };
+        let slot = |id: u32| tasks.iter().find(|task| task.id == id).unwrap().slot;
+        edges
+            .iter()
+            .map(|edge| (slot(edge.from) == slot(edge.to), edge.transport))
+            .collect::<Vec<_>>()
+    };
+    let native = planned(&for_native(&body));
+    let edges = transports(&native);
+    assert!(edges.contains(&(false, EdgeTransport::Thread)), "{edges:?}");
+    for (same_slot, transport) in edges {
+        let expected = if same_slot {
+            EdgeTransport::InProcess
+        } else {
+            EdgeTransport::Thread
+        };
+        assert!(
+            transport == expected || transport == EdgeTransport::Colocated,
+            "{transport:?}"
+        );
+    }
+    let workers = planned(&body);
+    assert!(transports(&workers).contains(&(false, EdgeTransport::DoRpcWcs)));
+    for executor in executors() {
+        match run_native(&workers, &[&file], executor) {
+            Err(NativeError::Graph(why)) => {
+                assert!(why.contains("planned for Workers"), "{executor:?}: {why}")
+            }
+            other => panic!("{executor:?}: {other:?}"),
+        }
+    }
+    let mars = body.replacen('{', r#"{"host":"mars","#, 1);
+    let (request, _) = job_sources(&mars).unwrap();
+    let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
+    assert!(matches!(refused, Err(why) if why.contains("unknown host")));
+}
+
+/// A reducer's frames are cut to its output edge, which narrows with the finaliser's fan-in:
+/// past 64 reducers to 32 KiB, under one group with two approximate distinct sketches. The
+/// edge holds one widest group, so 128 reducers (counts are powers of two) answer as two do,
+/// and the finaliser's input slots, which share one size, are counted in the budget at it.
+#[test]
+fn many_reducers_carry_their_widest_group() {
+    let file = fixture();
+    let sql = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a, APPROX_COUNT_DISTINCT(d) AS b \
+               FROM t GROUP BY d";
+    let plan = |reducers: u32| json_job(&file, sql, 3, &format!(r#","hashReducers":{reducers}"#));
+    let expected = native_answer(&file, &plan(2), Order::Tiers);
+    for reducers in [64, 128] {
+        let plan = plan(reducers);
+        let JobPlan::Json { exec, .. } = &plan else {
+            panic!("expected json");
+        };
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            panic!("a graph");
+        };
+        assert_eq!(
+            tasks.iter().filter(|task| is_reducer(task)).count(),
+            reducers as usize
+        );
+        assert_eq!(
+            native_answer(&file, &plan, Order::Tiers),
+            expected,
+            "{reducers}"
+        );
+        let floors = check_budget(exec, u64::MAX).unwrap();
+        // The root alone holds a slot of at least 32 KiB for each reducer.
+        assert!(
+            floors > u64::from(reducers) * (32 << 10),
+            "{reducers}: {floors}"
+        );
+    }
+}
+
+/// The host sums each task's floor before it opens any, and refuses a graph over its budget
+/// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
+#[test]
+fn a_graph_over_the_budget_is_refused_with_its_floors() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(DISTINCT p) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    let floors = check_budget(&exec, u64::MAX).unwrap();
+    // Every task holds at least its slots: three scans of two ports, two reducers, a root.
+    assert!(floors > 6 * 64 * 1024, "{floors}");
+    assert_eq!(check_budget(&exec, floors).unwrap(), floors);
+    assert!(matches!(
+        check_budget(&exec, floors - 1),
+        Err(NativeError::OverBudget { floors: sum, budget }) if sum == floors && budget == floors - 1
+    ));
+}
+
+/// A threaded run whose reads fail while others are in flight fails with the read's error,
+/// rather than hanging, and drops no buffer an I/O thread still fills: the scope joins every
+/// thread before a task goes. Here the source is cut short, so reads past its end fail.
+#[test]
+fn a_threaded_run_fails_with_reads_in_flight() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    let cut = &file[..file.len() / 2];
+    for threads in thread_counts() {
+        match run_native(&exec, &[cut], threads) {
+            Err(NativeError::Task { error, .. }) => {
+                assert!(error.contains("out of range"), "{threads:?}: {error}")
+            }
+            other => panic!("{threads:?}: {other:?}"),
         }
     }
 }
@@ -1796,6 +1940,7 @@ fn run_native_reads_long_spill_runs_back() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576,"hardGroupBytes":2097152}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,

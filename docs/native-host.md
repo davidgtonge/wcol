@@ -3,8 +3,11 @@
 Status: stages 0 to 3 approved (2026-12-06, second review), with its implementation-level fixes
 folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 1 is built
 (2026-12-10): `run_native` is the single-thread executor, and its edges move their two buffers.
-Stage 2, the threaded executor, no longer waits: cut-over deleted the old host on 2026-12-09
-(decision 9). No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
+Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
+Parquet output stay in memory. Stage 3 is built: native plans move cross-slot edges on
+`EdgeTransport::Thread`, `native_run` runs a query, and a graph whose floors exceed the budget
+is refused, though today's floors overstate what tasks open with (stage 3 below). Stage 4's
+first setting, workers, is measured (stage 4 below): scaling stops at four workers. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
 user's request, and its approach approved by review the same day. It is built after stage 4
 has priced a spill.
 
@@ -95,8 +98,8 @@ Checked on `reducer-v2`:
   its combiner's `bytes_for` (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
-  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`) and a
-    partition;
+  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`, and
+    `Thread` since stage 3) and a partition;
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
     the root has the slot after them.
@@ -265,12 +268,14 @@ fn park(run: Run) -> Run
   native edge uses the smaller of the two port-budget shares:
 
   ```text
-  edge_bytes = min(OUTPUT_SLOTS share of the producer, INPUT_SLOTS share of the consumer)
+  edge_bytes = max(min(OUTPUT_SLOTS share of the producer, INPUT_SLOTS share of the consumer),
+                   the producer's least frame)
   ```
 
-  An edge's bytes are a stream that a slot may cut anywhere, as RPC chunks cut it on Workers.
-  So whatever a producer's slot holds fits the consumer's, because they are the same size.
-  Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
+  Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
+  consumer's, because they are the same size. A reducer's least frame is one widest group
+  (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
+  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
   refuses a task whose edges of a kind disagree, as a bad graph.
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most
@@ -529,12 +534,12 @@ approved, with the changes below folded in.
   ```
 
   - **Producer side:** done. `Combiner::next_frame_into` writes each frame straight into the
-    slot, and the combiner's own frame buffer is gone (2026-12-08). The scan task's `Rows` output goes through the WCS egress, which
-    also allocates two `Vec`s for each frame (the egress work deferred on 2026-12-05).
+    slot, and the combiner's own frame buffer is gone (2026-12-08). Reducer frames and row
+    frames are encoded straight into their output slots too (B, 2026-12-10, copies 3 and 4).
   - **Consumer side:** done (2026-12-10). The reducer is lent each input slot, and decodes
-    from it in place, borrowing keys and sketches there (`native-frames.md`). Only a frame a
-    slot's end cuts is copied, into the stream's own buffer: on the 500k subset 0.38 MiB of the
-    66.6 MiB the reducers and finalisers read. Cutting frames to the edge (below) removes it.
+    from it in place, borrowing keys and sketches there (`native-frames.md`), and row frames
+    are decoded where they lie (B, copy 5). Frames are cut to the edge (below), so no frame is
+    carried across slots.
   - **The target needs slots that hold whole frames,** and a frame never split across two
     slots. Today `MAX_FRAME` is 65,568 bytes (64 KiB of payload and a 32-byte header), and
     edge buffers are 16 to 64 KiB, so no edge holds the largest frame.
@@ -544,7 +549,9 @@ approved, with the changes below folded in.
       size, so its payload is at most `edge_bytes − 32`. This is plan data, set where the edge
       size is.
     - Stage 5 checks that every frame kind can be cut that small, such as string parts and
-      sketches, and sets a minimum edge size if one cannot.
+      sketches, and sets a minimum edge size if one cannot. **Done:** B cut every frame to its
+      edge (2026-12-10); a reducer's group cannot be cut, so its output edge has a floor of one
+      widest group (`edge_bytes` above).
     - The cut belongs in the combiner, as a frame cap it takes at open, with the scan task
       passing its edge's size (the scanner session, 2026-12-06). The scan task copies whole
       frames into slots and refuses at open a slot smaller than its largest frame
@@ -760,7 +767,9 @@ approved, with the changes below folded in.
    - Tests:
      - exhaustive checks of the invariants on small state spaces;
      - every ClickBench query equal across tier priority and 50 seeds.
-2. **Threaded executor, after cut-over** (decision 9), which is done:
+2. **Threaded executor, after cut-over** (decision 9). **Built 2026-12-10,** but for local
+   files: spill stays in each task's memory, and reads come from sources in memory, lent the
+   scan's own read buffer (no host copy).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones;
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
@@ -770,7 +779,16 @@ approved, with the changes below folded in.
      - a full submission queue;
      - a job that spills;
      - a job that fails with reads in flight.
-3. **Planning for the native host:**
+3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
+   the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
+   Objects; `wcol::native_job` and the `native_run` command run a JSON job.
+   `run_native::check_budget` sums each task's floor before any opens: a scan's new
+   `scan::task::task_bytes` (scanner, combine tables, slots; a rows output's batch and top-k
+   rows allocate on top), a reducer's and a finaliser's `task_bytes`. **Open point:** the
+   floors overstate what tasks open with, by up to 10 times on 500k at four workers (Q8: 521
+   MiB of floors, a 56 MiB measured peak), so a budget set from them refuses jobs that fit.
+   Which floor each task kind should declare (a reducer's group table at its target, or at
+   what lets it spill) is a design decision for stage 6.
    - `EdgeTransport::Thread`;
    - the edge size rule;
    - the budget check;
@@ -779,7 +797,48 @@ approved, with the changes below folded in.
      - the plan round-trips;
      - an over-budget plan is refused with its sum;
      - edge sizes match on both ends.
-4. **Measure, one setting at a time from the baseline.**
+4. **Measure, one setting at a time from the baseline.** **Workers measured 2026-12-10,** on
+   the merged tree (B's copies in), with `npm run bench:scaling` (`scripts/native-scaling.ts`):
+   T workers and T scans against DuckDB with `SET threads = T`, fastest of 5, every answer
+   checked against DuckDB's, load 1.35 at the start (an idle machine; the rise to 3 during
+   T=4 and T=8 is the run itself). All 33 queries matched at every T on both files. Totals
+   over the 33 queries, wall ms (speedup):
+
+   | T | 500k WCOL | 500k DuckDB | 2M WCOL | 2M DuckDB | 2M WCOL CPU ms | 2M idle ms | 2M lock ms |
+   | --- | --- | --- | --- | --- | --- | --- | --- |
+   | 1 | 403 | 261 | 1,843 | 1,256 | 1,861 | 0.4 | 0.1 |
+   | 2 | 326 (1.24) | 182 (1.43) | 1,189 (1.55) | 810 (1.55) | 2,058 | 99 | 0.6 |
+   | 4 | 353 (1.14) | 123 (2.11) | 963 (1.92) | 569 (2.21) | 2,358 | 464 | 4.4 |
+   | 8 | 408 (0.99) | 128 (2.03) | 1,076 (1.71) | 436 (2.88) | 2,986 | 2,151 | 25 |
+
+   Q32 on 2M: 243, 139, 105, 92 ms against DuckDB's 108, 91, 47, 32; peak 306 to 504 MiB,
+   no spill, 4,287 to 4,729 edge moves. Q33: 269, 154, 100, 95 against 172, 106, 64, 43; peak
+   284 to 644 MiB. Both scale better than the total (2.6 and 2.8 times at T=8), since their
+   time is in sixteen reducers; peak grows with scans, each holding its own combine tables.
+
+   **Where scaling stops, and why:**
+   - **On 500k, at two workers: too few row groups.** Scans claim whole row groups, and 500k
+     has five (four of 122,880 rows), so no more than four scans do useful work, and queries
+     of a few milliseconds are dominated by work that does not divide. Idle time is 54 per
+     cent of worker time at T=8.
+   - **On 2M, at four:**
+     - *Slower kernels per row past four cores.* For the same work, summed over the 33
+       queries from T=1 to T=8: scan steps 1,968 to 2,359 ms (+20%), the hash lookups and
+       updates +48%, reducer steps 326 to 692 ms (2.1 times, upserts 182 to 388). The machine
+       has four performance cores sharing a 16 MiB L2, then six efficiency cores sharing 4
+       MiB: past four, workers run on slower cores with less cache, and the hash kernels are
+       memory-bound.
+     - *Uneven division.* 17 row groups over 8 scans: a query waits for the scan that takes a
+       third. Idle is 25 per cent of worker time at T=8, 12 at T=4.
+     - *Serial open.* Sessions open on one thread before the workers start: Q32's open goes
+       from 2.7 to 11 ms, Q33's from 3.4 to 18, as scans are added.
+   - **Not the scheduler or the data plane:** time waiting for the scheduler's lock is 25 ms
+     against 2,742 ms of steps at T=8 (under 1 per cent), and frames cross edges without a
+     copy (host read and edge input copies are 0 bytes).
+   - **Next, by the stage's order:** smaller scan units than a row group (or more row groups),
+     opening sessions on the workers, and partitions per worker. The 1 GB `hits_subset` (49
+     row groups) is the next file; it was not run. Full hits needs the user's OK for the
+     DuckDB oracle.
    - **Data:**
      - `hits_subset_500k` for correctness and per-kernel profiles;
      - `hits_subset_2m` and the 1 GB `hits_subset` for scaling;
@@ -805,15 +864,18 @@ approved, with the changes below folded in.
      - spill bytes;
      - cache misses.
      - Hardware counters where the platform gives them (`perf` on Linux).
-5. **Copies:**
-   - frames encoded straight into output slots;
+5. **Copies:** **done 2026-12-10** but for the scan's read on Workers.
+   - frames encoded straight into output slots: **done** for combiner frames (2026-12-08) and
+     reducer and row frames (B, copies 3 and 4);
    - the reducer decoding from its input slot: **done 2026-12-10,** with the streaming
      finaliser. The pool lends each a full input slot, and its stream reads frames where they
      lie. It copies only a frame a slot's end cuts, carried into its own buffer until the next
      slot completes it;
    - the native host reading straight into the scan's read buffer: **done 2026-12-10;**
-   - the WCS egress building row frames in place;
-   - frames cut to each edge's buffer size, so every slot holds whole frames.
+   - the WCS egress building row frames in place, and its ingress decoding them in place:
+     **done** (B, copies 4 and 5);
+   - frames cut to each edge's buffer size, so every slot holds whole frames: **done** (B),
+     with a reducer's output edge floored at one widest group (F).
    - Re-measure stage 4's baseline settings.
 6. **More memory on demand, after stage 4 has priced a spill** (section 6):
    - in reducer v2: `Grow { op, extra_bytes, temporary_bytes }`, a full table that says

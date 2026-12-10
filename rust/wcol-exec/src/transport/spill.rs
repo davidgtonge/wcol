@@ -1,9 +1,52 @@
-//! The reducer's spill wire: the op codes a task asks its host for, and the run-open payloads
-//! of a run's put and read. The runs themselves are the reducer's (`wcol-aggregate/src/spill.rs`).
+//! The reducer's host wire: the op codes a task asks its host for, the run-open payloads of a
+//! run's put and read, and a growth's bytes. The runs themselves are the reducer's
+//! (`wcol-aggregate/src/spill.rs`).
 
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;
 pub const SPILL_OP_RUN_READ: u8 = 7;
+/// Memory for the reducer's table to grow past its floor (`docs/native-host.md` section 6),
+/// [`GrowPlan`]'s bytes: completed `ok`, it is granted and the table grows; not `ok`, it is
+/// refused and the reducer spills instead.
+pub const SPILL_OP_GROW: u8 = 8;
+
+/// What a growth asks for: `extra_bytes` kept by the task until it ends, and
+/// `temporary_bytes` held only while the growth runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrowPlan {
+    pub extra_bytes: u64,
+    pub temporary_bytes: u64,
+}
+
+impl GrowPlan {
+    /// Both, as one reservation.
+    pub fn bytes(self) -> u64 {
+        self.extra_bytes.saturating_add(self.temporary_bytes)
+    }
+}
+
+pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
+    [plan.extra_bytes, plan.temporary_bytes]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .collect()
+}
+
+pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
+    let word = |at: usize| {
+        payload
+            .get(at..at + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    match (word(0), word(8), payload.len()) {
+        (Some(extra_bytes), Some(temporary_bytes), 16) => Ok(GrowPlan {
+            extra_bytes,
+            temporary_bytes,
+        }),
+        _ => Err(format!("a growth plan of {} bytes, not 16", payload.len())),
+    }
+}
 
 /// Bytes in every part of a run but its last. R2 needs at least 5 MiB per non-final part and
 /// equal sizes for all of them; the smallest legal part keeps the least run in Wasm memory.

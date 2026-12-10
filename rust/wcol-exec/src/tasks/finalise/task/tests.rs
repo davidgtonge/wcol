@@ -816,7 +816,7 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let slots = Slots::for_ports(INPUTS, 1);
         let p = program(q);
         let c = config(&p, TARGET, 1).unwrap();
-        let reducer = Reducer::bytes_for(&c).unwrap();
+        let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots).unwrap();
         let pool = INPUTS * slots.input + slots.output;
         assert_eq!(floor, reducer + RUN_PART_BYTES + pool);

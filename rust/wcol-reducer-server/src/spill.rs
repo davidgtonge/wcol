@@ -7,7 +7,9 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 
-use wcol_exec::transport::spill::{SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ};
+use wcol_exec::transport::spill::{
+    SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+};
 use wcol_exec::transport::stream_pool::StreamPoolSession;
 
 const MAX_OPEN_RUNS: usize = 64;
@@ -42,6 +44,8 @@ impl LocalSpill {
                 Ok(())
             }
             SPILL_OP_RUN_READ => self.read(session),
+            // The server budgets no memory: every growth up to the planned size goes ahead.
+            SPILL_OP_GROW => Ok(()),
             op => Err(format!("unsupported spill op {op}")),
         };
         session

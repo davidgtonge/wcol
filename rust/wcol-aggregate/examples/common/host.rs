@@ -124,6 +124,8 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                 Event::Done(op)
             }
             Action::Seal { op, .. } => Event::Done(op),
+            // An example has no budget: every growth up to the config's size goes ahead.
+            Action::Grow { op, .. } => Event::Done(op),
             Action::Read {
                 op,
                 run,

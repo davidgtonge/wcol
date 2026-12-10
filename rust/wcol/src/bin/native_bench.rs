@@ -9,12 +9,13 @@
 //! ```
 //! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
-//! request would carry them. With `--memory`, a graph whose tasks' floors exceed it is refused
-//! before any task opens.
+//! request would carry them. With `--memory`, a graph runs within it: refused before any task
+//! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it; with each run's time, the
-//! process's CPU time, peak engine memory (live heap above the run's start), spilled bytes,
-//! workers' idle time, and where the time
+//! process's CPU time, peak engine memory (live heap above the run's start), floors, the most
+//! the host reserved, growths granted and refused, spilled bytes, workers' idle time, and
+//! where the time
 //! went: opening the sessions, steps by task kind, the host's copies on edges, and the rest
 //! (scheduling, reads, spill, sinks). `scripts/native-bench.ts` checks the answers against
 //! DuckDB and times it.
@@ -27,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
-use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol::run_native::{Executor, Memory, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 
@@ -228,11 +229,10 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
     let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
     let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
-    let floor_bytes: u64 = graphs
-        .iter()
-        .map(|graph| graph.floor_bytes)
-        .max()
-        .unwrap_or(0);
+    let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
+    let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
+    let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
+    let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_open_bytes = Vec::new();
     let mut task_combine_bytes = Vec::new();
@@ -344,6 +344,10 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
             "scan_memory": scan_memory(&pipeline.scan_memory, scanner),
         },
     });
+    out["reserved_peak_bytes"] = json!(reserved_peak);
+    out["grants"] = json!(sum(|memory| memory.grants));
+    out["refusals"] = json!(sum(|memory| memory.refusals));
+    out["granted_bytes"] = json!(sum(|memory| memory.granted_bytes));
     out["task_kind"] = json!(task_kind);
     out["task_open_bytes"] = json!(task_open_bytes);
     out["task_combine_bytes"] = json!(task_combine_bytes);

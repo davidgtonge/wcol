@@ -1,4 +1,5 @@
-//! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time.
+//! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time,
+//! and its growths as the host's grants (`SPILL_OP_GROW`).
 //!
 //! The reducer writes a run in pieces of its `io_bytes`. R2 takes a run as one put, or as multipart
 //! parts that are all equal and at least [`RUN_PART_BYTES`] but the last. So writes collect in one
@@ -8,8 +9,9 @@
 //! ends (hosting decision 3).
 
 use crate::transport::spill::{
-    encode_run_put_open, encode_run_read_open, run_object_key, RunPutPlan, RunReadPlan,
-    RUN_PART_BYTES, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, RunPutPlan,
+    RunReadPlan, RUN_PART_BYTES, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
+    SPILL_OP_RUN_READ,
 };
 use wcol_data::error::{WcolError, WcolResult};
 
@@ -47,6 +49,8 @@ pub(crate) enum Next {
     Continue,
     /// The reducer's operation is done.
     Done,
+    /// The host refused the reducer's growth: it spills instead.
+    Refused,
     /// Another host operation follows.
     Host,
 }
@@ -62,6 +66,8 @@ enum Then {
     Sealed,
     /// The read is filled: the reducer's read is done.
     Filled,
+    /// The growth is granted: the reducer grows.
+    Grown,
 }
 
 impl Spill {
@@ -159,6 +165,11 @@ impl Spill {
         Ok(())
     }
 
+    /// Ask the host for `plan`'s bytes, for the reducer's table to grow.
+    pub(crate) fn grow(&mut self, plan: GrowPlan) {
+        self.expose(SPILL_OP_GROW, encode_grow(plan), Then::Grown);
+    }
+
     /// The reducer never reads `run` again. Its object stays until the host sweeps the task's runs.
     pub(crate) fn discard(&mut self, run: u64) {
         self.sealed.retain(|(sealed, _)| *sealed != run);
@@ -171,7 +182,10 @@ impl Spill {
             .take()
             .ok_or_else(|| WcolError::from("spill complete with no pending op"))?;
         if !ok {
-            return Ok(Next::Failed);
+            return Ok(match then {
+                Then::Grown => Next::Refused,
+                _ => Next::Failed,
+            });
         }
         match then {
             Then::Write | Then::Commit => {
@@ -193,7 +207,7 @@ impl Spill {
                 self.sealed.push((w.run, w.bytes));
                 Ok(Next::Done)
             }
-            Then::Filled => Ok(Next::Done),
+            Then::Filled | Then::Grown => Ok(Next::Done),
         }
     }
 

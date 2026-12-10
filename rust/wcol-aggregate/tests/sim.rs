@@ -497,6 +497,9 @@ struct Stats {
     peak: isize,
     /// The bytes it held at the end.
     held: isize,
+    /// Growths the host granted, and refused.
+    grows: usize,
+    refused: usize,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -525,6 +528,11 @@ enum Request {
         op: Op,
         run: u64,
     },
+    Grow {
+        op: Op,
+        extra: usize,
+        temporary: usize,
+    },
 }
 
 impl Request {
@@ -552,6 +560,15 @@ impl Request {
             },
             Action::Seal { op, run } => Request::Seal { op, run },
             Action::Discard { op, run } => Request::Discard { op, run },
+            Action::Grow {
+                op,
+                extra_bytes,
+                temporary_bytes,
+            } => Request::Grow {
+                op,
+                extra: extra_bytes,
+                temporary: temporary_bytes,
+            },
             Action::NeedInput | Action::Finished | Action::Failed(_) => return None,
         })
     }
@@ -562,7 +579,8 @@ impl Request {
             | Request::Read { op, .. }
             | Request::Output { op, .. }
             | Request::Seal { op, .. }
-            | Request::Discard { op, .. } => op,
+            | Request::Discard { op, .. }
+            | Request::Grow { op, .. } => op,
         }
     }
 }
@@ -686,10 +704,6 @@ fn run(
 
 /// [`run`], with `tamper` applied to every run as it is sealed, and reads served from the
 /// offset `read_at` gives.
-///
-/// The host runs on its own thread with a deadline: a reducer that loops inside one `step`
-/// never returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
-/// raised again here.
 fn run_tampered(
     c: Config,
     inputs: Vec<Vec<u8>>,
@@ -699,7 +713,38 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(move || host_run(c, inputs, seed, max_chunk, fail, tamper, read_at));
+    on_host_thread(move || {
+        host_run(
+            c,
+            inputs,
+            seed,
+            max_chunk,
+            (fail, tamper, read_at),
+            isize::MAX,
+        )
+    })
+}
+
+/// [`run`], the host granting growths from a pool of `pool` bytes past the reducer's floor and
+/// refusing the rest, failing nothing.
+fn run_granting(
+    c: Config,
+    inputs: Vec<Vec<u8>>,
+    seed: u64,
+    max_chunk: usize,
+    pool: isize,
+) -> (Vec<u8>, Stats) {
+    let store = (NEVER, INTACT, AS_ASKED);
+    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, pool)).unwrap()
+}
+
+/// Run `host` on its own thread with a deadline: a reducer that loops inside one `step` never
+/// returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
+/// raised again here.
+fn on_host_thread(
+    host: impl FnOnce() -> Result<(Vec<u8>, Stats), Error> + Send + 'static,
+) -> Result<(Vec<u8>, Stats), Error> {
+    let host = thread::spawn(host);
     let deadline = Instant::now() + WATCHDOG;
     while !host.is_finished() {
         assert!(
@@ -725,6 +770,8 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
         let spills = Stats {
             peak: 0,
             held: 0,
+            grows: 0,
+            refused: 0,
             ..*stats
         };
         (out.clone(), spills)
@@ -740,18 +787,27 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
 /// Far longer than any simulated run takes, even unoptimised.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
+/// The host's store: which requests it fails, what it does to a run it seals, and where it
+/// reads a run from.
+type Store = (FailWhen, Tamper, ReadAt);
+
+/// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
+/// granted from `pool`, and a carry an input when the host cuts frames; and, within the step a
+/// growth is granted to, its temporary bytes too, which are free again once that step returns.
 fn host_run(
     c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
-    fail: FailWhen,
-    tamper: Tamper,
-    read_at: ReadAt,
+    (fail, tamper, read_at): Store,
+    pool: isize,
 ) -> Result<(Vec<u8>, Stats), Error> {
     let cut = seed & 2 != 0;
-    let carries = if cut { c.inputs * MAX_FRAME } else { 0 };
-    let most = (Reducer::bytes_for(&c).unwrap() + carries) as isize;
+    let carries = if cut { c.inputs * MAX_FRAME } else { 0 } as isize;
+    let most = Reducer::bytes_for(&c).unwrap() as isize + carries;
+    let floor = Reducer::floor_bytes(&c).unwrap() as isize + carries;
+    // Bytes granted that the reducer keeps, and those it holds only in the step it grows in.
+    let (mut granted, mut lent) = (0isize, 0isize);
     let before = live_bytes();
     let mut r = Reducer::new(c).unwrap();
     // What the reducer holds: what it opened with, and what each step grew it by. The host
@@ -772,6 +828,7 @@ fn host_run(
     let mut sealed = HashSet::new();
     let mut completed: Vec<Op> = Vec::new();
     let mut unanswered: Option<Request> = None;
+    let (mut grow_rng, mut grows) = (Rng(seed.rotate_left(32) | 1), Vec::new());
     let mut event = Event::Poll;
     for _ in 0..MAX_STEPS {
         held += std::mem::take(&mut host.carries);
@@ -780,7 +837,17 @@ fn host_run(
         let action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
         assert!(peak <= most, "the reducer held {peak} bytes, past {most}");
+        let budget = floor + granted + std::mem::take(&mut lent);
+        assert!(
+            peak <= budget,
+            "the reducer held {peak} bytes, past {budget} granted"
+        );
         held += live_bytes() - before;
+        assert!(
+            held <= floor + granted,
+            "the reducer kept {held} bytes, past {} granted",
+            floor + granted
+        );
         (stats.peak, stats.held) = (stats.peak.max(peak), held);
         let Some(request) = Request::of(&action) else {
             assert!(
@@ -813,6 +880,38 @@ fn host_run(
         }
         if fail(&request) {
             event = Event::IoFailed(request.op());
+            continue;
+        }
+        if let Action::Grow {
+            op,
+            extra_bytes,
+            temporary_bytes,
+        } = action
+        {
+            // Never deferred behind input, drawn from a source of its own and kept apart from
+            // `completed`: the input a grown reducer gets is the same as one opened at full
+            // size gets, so the two spill alike ([`run_grown`]).
+            let answered: Vec<Op> = completed.iter().chain(&grows).copied().collect();
+            if grow_rng.below(8) == 0 && !answered.is_empty() {
+                let old = answered[grow_rng.below(answered.len())];
+                unanswered = Some(request);
+                event = match grow_rng.below(3) {
+                    0 => Event::Done(old),
+                    1 => Event::IoFailed(old),
+                    _ => Event::Refused(old),
+                };
+                continue;
+            }
+            let (extra, temporary) = (extra_bytes as isize, temporary_bytes as isize);
+            grows.push(op);
+            event = if extra + temporary <= pool - granted {
+                (granted, lent) = (granted + extra, temporary);
+                stats.grows += 1;
+                Event::Done(op)
+            } else {
+                stats.refused += 1;
+                Event::Refused(op)
+            };
             continue;
         }
         if host.rng.below(4) == 0 {
@@ -856,7 +955,9 @@ fn host_run(
                 assert!(runs.remove(&run).is_some(), "run {run} discarded twice");
                 stats.discards += 1;
             }
-            Action::NeedInput | Action::Finished | Action::Failed(_) => unreachable!(),
+            Action::Grow { .. } | Action::NeedInput | Action::Finished | Action::Failed(_) => {
+                unreachable!()
+            }
         }
         completed.push(request.op());
         event = Event::Done(request.op());
@@ -2303,6 +2404,87 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
 }
 
 #[test]
+fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
+    let mut rng = Rng(11);
+    let streams: Vec<_> = (0..3)
+        .map(|_| input(&mut rng, Keys::Numeric, 4, 150, 120))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let c = config(grouped_schema(), 3, 100_000, 16, 4);
+    // `run_granting` checks every step against the floor and what was granted.
+    let run = |pool: isize| {
+        let (out, stats) = run_granting(c.clone(), bytes.clone(), 3, 1_000, pool);
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        assert_same(&got, &expect, &format!("a pool of {pool}"));
+        assert_eq!(passed, expect_passed, "a pool of {pool}");
+        stats
+    };
+    let all = run(isize::MAX);
+    let used = all.held - Reducer::floor_bytes(&c).unwrap() as isize;
+    let (some, none) = (run(used / 2), run(0));
+    assert!(all.grows > 0 && all.refused == 0, "{all:?}");
+    assert!(some.grows > 0 && some.refused > 0, "{some:?}");
+    assert!(none.grows == 0 && none.refused > 0, "{none:?}");
+    // Where a growth was refused, the reducer spilled instead.
+    assert_eq!(all.writes, 0, "{all:?}");
+    assert!(
+        some.writes > 0 && none.writes >= some.writes,
+        "{some:?} {none:?}"
+    );
+}
+
+#[test]
+fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns() {
+    let mut rng = Rng(5);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
+    let mut r = Reducer::new(config(grouped_schema(), 1, 500, 16, 4)).unwrap();
+    let mut host = Host {
+        fed: vec![0],
+        ended: vec![false],
+        inputs: vec![bytes],
+        rng: Rng(1),
+        max_chunk: 1_000,
+        cut: false,
+        carries: 0,
+    };
+    let (mut event, mut granted) = (Event::Poll, None);
+    let (mut growths, mut held_old) = (0, 0);
+    while growths < 6 {
+        let before = live_bytes();
+        reset_peak();
+        let action = step(&mut r, event);
+        let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
+        if let Some((extra, temporary)) = granted.take() {
+            assert!(kept <= extra, "kept {kept} bytes of {extra} granted");
+            assert!(
+                peak <= extra + temporary,
+                "held {peak} of {extra} + {temporary}"
+            );
+            // The old buffer is held beside the new one only within the step.
+            held_old += usize::from(peak > extra);
+        } else {
+            assert!(peak <= 0, "allocated {peak} bytes with nothing granted");
+        }
+        event = match action {
+            Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
+            Action::Grow {
+                op,
+                extra_bytes,
+                temporary_bytes,
+            } => {
+                granted = Some((extra_bytes as isize, temporary_bytes as isize));
+                growths += 1;
+                Event::Done(op)
+            }
+            other => panic!("the table grows before anything else: {other:?}"),
+        };
+    }
+    assert!(held_old > 0, "no growth held an old buffer");
+}
+
+#[test]
 fn a_refused_growth_fails_the_reducer_out_of_memory() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
@@ -2324,6 +2506,8 @@ fn a_refused_growth_fails_the_reducer_out_of_memory() {
         LIMIT.with(|limit| limit.set(isize::MAX));
         match action {
             Action::NeedInput => event = host.feed(&mut r).expect("input for the reducer"),
+            // Granted: the allocation the growth makes is what fails.
+            Action::Grow { op, .. } => event = Event::Done(op),
             Action::Failed(error) => break error,
             other => panic!("the table grows before anything else: {other:?}"),
         }

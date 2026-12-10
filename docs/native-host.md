@@ -835,13 +835,32 @@ approved, with the changes below folded in.
    - **Not the scheduler or the data plane:** time waiting for the scheduler's lock is 25 ms
      against 2,742 ms of steps at T=8 (under 1 per cent), and frames cross edges without a
      copy (host read and edge input copies are 0 bytes).
-   - **Next, by the stage's order:** smaller scan units than a row group (or more row groups),
-     opening sessions on the workers, and partitions per worker. The 1 GB `hits_subset` (49
-     row groups) is the next file; it was not run. Full hits needs the user's OK for the
-     DuckDB oracle.
+   - **More row groups (2026-12-10).** `hits_subset_2m_rg32k` is `hits_subset_2m` rewritten by
+     the same DuckDB with `ROW_GROUP_SIZE` 32,768: the same rows (equal row-hash sums), codec,
+     encodings and types, in 62 row groups instead of 17. Both files in one run, 5 runs each,
+     load 1.7 to 3.2, totals over the 33 queries (speedup over T=1):
+
+     | T | WCOL, 17 groups | WCOL, 62 groups | DuckDB, 17 groups | DuckDB, 62 groups |
+     | --- | --- | --- | --- | --- |
+     | 1 | 1,815 | 1,827 | 1,197 | 1,360 |
+     | 2 | 1,111 (1.63) | 1,094 (1.67) | 787 (1.52) | 913 (1.49) |
+     | 4 | 921 (1.97) | 838 (2.18) | 514 (2.33) | 617 (2.20) |
+     | 8 | 996 (1.82) | 870 (2.10) | 431 (2.78) | 525 (2.59) |
+
+     Worker idle at T=8 falls from 2,255 to 814 ms, so uneven division was most of the idle
+     time. Scaling still stops at four: from T=4 to T=8, CPU time grows from 2,340 to 3,427 ms
+     for the same work, the slower cores above. DuckDB is slower on the smaller groups at every
+     T, so part of WCOL's gain against it (2.31 to 1.66 times at T=8) is DuckDB's loss. Q32 is
+     unchanged (its time is in reducers); Q33 at T=8 goes from 97 to 86 ms and its peak from
+     644 to 548 MiB.
+   - **Next, by the stage's order:** opening sessions on the workers, and partitions per
+     worker; smaller scan units than a row group matter less now that more row groups have
+     been measured. The 1 GB `hits_subset` (49 row groups) was not run. Full hits needs the
+     user's OK for the DuckDB oracle.
    - **Data:**
      - `hits_subset_500k` for correctness and per-kernel profiles;
-     - `hits_subset_2m` and the 1 GB `hits_subset` for scaling;
+     - `hits_subset_2m`, `hits_subset_2m_rg32k` (62 row groups) and the 1 GB `hits_subset` for
+       scaling;
      - synthetic data skewed on purpose: one heavy key, a few heavy partitions;
      - all under the same memory budgets.
      - Full hits only with the user's OK.

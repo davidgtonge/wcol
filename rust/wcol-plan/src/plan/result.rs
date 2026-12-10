@@ -144,7 +144,7 @@ fn aggregate_name(agg: &AggExpr, name: &impl Fn(u32) -> String) -> String {
 pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorStep>, String>> {
     let (group_by, _) = plan_aggregate(plan)?;
     let keys = group_by.len() as u32;
-    let steps = crate::plan::coordinator_steps(plan)
+    let steps = crate::plan::coordinator_fragment::coordinator_steps(plan)
         .into_iter()
         .filter_map(|step| match step {
             CoordinatorStep::Sort(sort) => Some(

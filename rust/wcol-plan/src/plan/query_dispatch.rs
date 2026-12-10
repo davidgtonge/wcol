@@ -260,7 +260,7 @@ fn graph(
         .map_or(&[][..], |scan| scan.program.catalog.as_slice());
     if let Some((keys, partitions)) = plan_range_exchange(plan) {
         // Each range worker sorts the rows its range holds, then writes them.
-        let mut steps = crate::plan::coordinator_steps(plan);
+        let mut steps = crate::plan::coordinator_fragment::coordinator_steps(plan);
         if !steps
             .iter()
             .any(|step| matches!(step, CoordinatorStep::Sort { .. }))
@@ -295,7 +295,7 @@ fn graph(
         )
     });
     if row_sink || coordinator_parquet_rows(plan).is_some() {
-        let mut steps = crate::plan::coordinator_steps(plan);
+        let mut steps = crate::plan::coordinator_fragment::coordinator_steps(plan);
         steps.extend(parquet_step(plan, catalog)?);
         let root = row_root_program(programs.len() as u32, steps);
         return build_row_graph(programs, root, config);

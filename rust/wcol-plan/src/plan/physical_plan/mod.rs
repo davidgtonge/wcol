@@ -87,7 +87,7 @@ use fetch::*;
 pub use operators::*;
 use ops::*;
 use shape::*;
-pub use units::*;
+use units::*;
 
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,

@@ -16,7 +16,7 @@ mod values;
 pub(crate) use tail::Tail;
 pub use task::{config, task_bytes, FinaliseError};
 pub(crate) use task::{keep_partials, FinaliseTask, Input, Rows, Streamed};
-pub use values::{final_values, ValuesError};
+pub use values::ValuesError;
 
 use crate::program::codec::{decode_schema_inputs, encode_schema_inputs};
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};

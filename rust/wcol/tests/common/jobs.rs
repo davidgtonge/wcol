@@ -10,6 +10,7 @@ use wcol::run_native::{run_native, Order};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
 use wcol_parquet::plan_footer;
+use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -88,7 +89,7 @@ pub fn native_answer(file: &[u8], plan: &JobPlan, order: Order) -> String {
     };
     match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
-        exec => rows_json(columns, &native(file, exec, order)[0], *row_cap).unwrap(),
+        exec => result_json(exec, columns, &native(file, exec, order)[0], *row_cap).unwrap(),
     }
 }
 

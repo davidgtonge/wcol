@@ -7,6 +7,7 @@ use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, WcolPhysicalPlan
 use crate::plan::query_dispatch::NodeProgram;
 use wcol_exec::program::types::SortKey;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use wcol_exec::tasks::reduce::program::HashReducerProgram;
 use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
@@ -130,6 +131,8 @@ pub enum RootOutputKind {
     /// Root task emits a Parquet file (ordered export). Unordered export has no edges:
     /// every task writes its own file.
     Parquet,
+    /// Root task, on the coordinator's slot, writes the client JSON ([`write_json_at_root`]).
+    Json,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +190,71 @@ pub fn attach_output_plan(
         output: Some(output),
         finalizer,
     })
+}
+
+/// A JSON job's root writes the client JSON when it runs on the coordinator's slot, so its rows
+/// are never encoded as frames for the coordinator to decode again. A root on a node keeps
+/// sending row frames, which the host prints ([`result_json`]): node builds do not link the
+/// JSON writer. `row_cap` (0: none) bounds the rows printed, after the steps that fetch at most
+/// one more.
+pub fn write_json_at_root(
+    exec: &mut ExecutionPlan,
+    columns: &[ResultColumn],
+    row_cap: u32,
+) -> Result<(), String> {
+    let ExecutionPlan::Graph {
+        tasks,
+        root_task_id,
+        root_output,
+        ..
+    } = exec
+    else {
+        return Ok(());
+    };
+    let root = tasks
+        .iter_mut()
+        .find(|task| task.id == *root_task_id)
+        .ok_or("json graph has no root task")?;
+    if root.slot != COORDINATOR_SLOT {
+        return Ok(());
+    }
+    let TaskProgram::Finaliser(finaliser) = &mut root.program else {
+        return Err("json root is not a finaliser".into());
+    };
+    if *root_output != RootOutputKind::Rows {
+        return Err(format!("a json root that writes {root_output:?}"));
+    }
+    finaliser.steps.push(CoordinatorStep::Json {
+        columns: columns.to_vec(),
+        row_cap,
+    });
+    *root_output = RootOutputKind::Json;
+    Ok(())
+}
+
+/// The client JSON of a JSON job, from its root's bytes: as the root wrote it, or printed from
+/// its row frames (a root on a node, or the footer's row for a footer answer).
+pub fn result_json(
+    exec: &ExecutionPlan,
+    columns: &[ResultColumn],
+    root: &[u8],
+    row_cap: u32,
+) -> Result<String, String> {
+    match exec {
+        ExecutionPlan::Graph {
+            root_output: RootOutputKind::Json,
+            ..
+        } => String::from_utf8(root.to_vec()).map_err(|err| err.to_string()),
+        ExecutionPlan::Graph {
+            root_output: RootOutputKind::Rows,
+            ..
+        }
+        | ExecutionPlan::Footer(_) => rows_json(columns, root, row_cap),
+        ExecutionPlan::Graph {
+            root_output: RootOutputKind::Parquet,
+            ..
+        } => Err("a parquet root has no client json".into()),
+    }
 }
 
 pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) -> EdgeTransport {

@@ -81,8 +81,9 @@ export function planQueryDispatch(
 }
 
 /**
- * Client JSON for a finished query: the root task's row frames, named by the plan's result
- * columns. Serialization only; the graph already sorted and limited.
+ * Client JSON for a finished query: the root task's text when it wrote the JSON itself, else
+ * its row frames named by the plan's result columns. Serialization only; the graph already
+ * sorted and limited.
  */
 export function resultJson(
   module: WcolStreamWasm,
@@ -90,6 +91,7 @@ export function resultJson(
   bytes: Uint8Array,
   rowCap = 0,
 ): string {
+  if (plan.kind === "graph" && plan.rootOutput === "json") return new TextDecoder().decode(bytes);
   const wasm = plannerWasm(module, "wcol_result_json");
   if (plan.resultColumns.byteLength === 0) throw new Error("plan has no result columns");
   const total = plan.resultColumns.byteLength + bytes.byteLength;

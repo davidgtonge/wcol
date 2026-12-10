@@ -1,6 +1,7 @@
 //! Coordinator fragment wire format. The planner chooses the steps; this module encodes them.
 
-//! Coordinator operators for a row query: sort, limit, and project after the exchange.
+//! Coordinator operators for a row query: sort, limit, and project after the exchange, then the
+//! sink: Parquet, or client JSON on the coordinator's slot.
 //!
 //! The program carries no SQL. Node row frames are merged in node order on one ingress.
 
@@ -9,6 +10,8 @@ use crate::program::codec::{
     read_u64, read_u8, LogicalWireError,
 };
 use crate::program::types::SortKey;
+#[cfg(feature = "coordinator")]
+use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
 const COORDINATOR_WIRE_VERSION: u8 = 1;
 
@@ -52,6 +55,14 @@ pub enum CoordinatorStep {
     RowsById {
         row_id: u32,
         ids: Vec<i64>,
+    },
+    /// Client JSON of `columns`, at most `row_cap` rows (0: no cap), from a root on the
+    /// coordinator's slot (`finalise::json`). Only the coordinator build links the writer, so a
+    /// node refuses the step as an unknown tag.
+    #[cfg(feature = "coordinator")]
+    Json {
+        columns: Vec<ResultColumn>,
+        row_cap: u32,
     },
 }
 
@@ -108,6 +119,12 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     push_u64(&mut out, *id as u64);
                 }
             }
+            #[cfg(feature = "coordinator")]
+            CoordinatorStep::Json { columns, row_cap } => {
+                out.push(6);
+                push_result_columns(&mut out, columns);
+                push_u32(&mut out, *row_cap);
+            }
         }
     }
     out
@@ -163,6 +180,11 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             row_id: read_u32(bytes)?,
             ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
         },
+        #[cfg(feature = "coordinator")]
+        6 => CoordinatorStep::Json {
+            columns: read_result_columns(bytes)?,
+            row_cap: read_u32(bytes)?,
+        },
         _ => return Err(LogicalWireError::UnknownTag),
     })
 }
@@ -177,5 +199,28 @@ mod tests {
         let mut steps = vec![1];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_coordinator_steps(&steps).is_err());
+    }
+
+    #[cfg(feature = "coordinator")]
+    #[test]
+    fn a_json_step_round_trips() {
+        let columns = vec![ResultColumn {
+            name: "count_star()".into(),
+            column: 3,
+        }];
+        let steps = vec![
+            CoordinatorStep::Limit {
+                skip: 0,
+                fetch: Some(11),
+            },
+            CoordinatorStep::Json {
+                columns,
+                row_cap: 10,
+            },
+        ];
+        assert_eq!(
+            decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),
+            steps
+        );
     }
 }

@@ -1,8 +1,11 @@
 //! Where a task's rows go: row frames for the coordinator, row frames by range, Parquet
-//! bytes, or a resident k-means. The scan task's row output and the finaliser's row tail both
-//! write through it, so both write the same bytes for the same rows.
+//! bytes, client JSON (a root on the coordinator's slot), or a resident k-means. The scan
+//! task's row output and the finaliser's row tail both write through it, so both write the
+//! same bytes for the same rows.
 
 use crate::kernels::range::{split_owned_batch, RangePartitionPlan};
+#[cfg(feature = "coordinator")]
+use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::iterative::ResidentExec;
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
@@ -28,6 +31,10 @@ pub(crate) enum RowSink {
         bytes: Vec<u8>,
         sent: usize,
     },
+    /// Client JSON on port 0, printed as the port drains. Only the coordinator build links the
+    /// writer: a root on a node sends row frames.
+    #[cfg(feature = "coordinator")]
+    Json(JsonSink),
     /// A resident k-means, as the host loads it: the rows' features, then the
     /// moments once they end. It writes no port; the host sends it commands instead.
     Resident(Box<ResidentExec>),
@@ -96,6 +103,12 @@ impl RowSink {
         })
     }
 
+    /// Client JSON of `columns` on port 0, at most `row_cap` rows (0: no cap).
+    #[cfg(feature = "coordinator")]
+    pub(crate) fn json(columns: Vec<ResultColumn>, row_cap: u32) -> Self {
+        Self::Json(JsonSink::new(columns, row_cap))
+    }
+
     /// The sink for `send`, writing catalog `columns`: the program's, in order.
     pub(crate) fn open(
         send: &RowSend,
@@ -152,6 +165,8 @@ impl RowSink {
         match self {
             Self::Ranges { ports, .. } => ports.len() as u32,
             Self::Coordinator(_) | Self::Parquet { .. } => 1,
+            #[cfg(feature = "coordinator")]
+            Self::Json(_) => 1,
             Self::Resident(_) => 0,
         }
     }
@@ -161,6 +176,8 @@ impl RowSink {
         match self {
             Self::Resident(resident) => Some(resident),
             Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            #[cfg(feature = "coordinator")]
+            Self::Json(_) => None,
         }
     }
 
@@ -168,6 +185,8 @@ impl RowSink {
         match self {
             Self::Resident(resident) => Some(resident),
             Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            #[cfg(feature = "coordinator")]
+            Self::Json(_) => None,
         }
     }
 
@@ -195,6 +214,11 @@ impl RowSink {
                 file.take_output(bytes);
                 Ok(())
             }
+            #[cfg(feature = "coordinator")]
+            Self::Json(json) => {
+                json.push(batch);
+                Ok(())
+            }
             Self::Resident(resident) => resident.load_batch(&batch),
         }
     }
@@ -217,6 +241,11 @@ impl RowSink {
                 file.take_output(bytes);
                 Ok(())
             }
+            #[cfg(feature = "coordinator")]
+            Self::Json(json) => {
+                json.end();
+                Ok(())
+            }
             Self::Resident(resident) => resident.finish_load(),
         }
     }
@@ -230,6 +259,8 @@ impl RowSink {
                 .position(|port| port.egress.has_pending_output())
                 .map(|port| port as u32),
             Self::Parquet { bytes, sent, .. } => (*sent < bytes.len()).then_some(0),
+            #[cfg(feature = "coordinator")]
+            Self::Json(json) => json.pending().then_some(0),
             Self::Resident(_) => None,
         }
     }
@@ -253,6 +284,8 @@ impl RowSink {
                 }
                 Ok(n)
             }
+            #[cfg(feature = "coordinator")]
+            Self::Json(json) if port == 0 => json.write(out),
             _ => Err(format!("the scan sends no port {port}")),
         }
     }

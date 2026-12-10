@@ -22,6 +22,7 @@ use wcol::alloc_track;
 use wcol::run_native::{run_native, NativeRun, Order};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::plan_footer;
+use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{
     job_sources, plan_job, plan_job_late_read, JobFooter, JobPlan, PlanRequest,
 };
@@ -242,7 +243,7 @@ fn run(file: &[u8], request: &PlanRequest<'_>, job: &JobPlan) -> Result<Ran, Str
             ..
         } => {
             let graph = run_graph(file, exec)?;
-            let json = rows_json(columns, sink(&graph)?, *row_cap)?;
+            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
             Ok(Ran {
                 json,
                 graphs: vec![graph],
@@ -252,7 +253,7 @@ fn run(file: &[u8], request: &PlanRequest<'_>, job: &JobPlan) -> Result<Ran, Str
             let pick = run_graph(file, exec)?;
             let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
             let read = run_graph(file, &exec)?;
-            let json = rows_json(&columns, sink(&read)?, *row_cap)?;
+            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
             Ok(Ran {
                 json,
                 graphs: vec![pick, read],

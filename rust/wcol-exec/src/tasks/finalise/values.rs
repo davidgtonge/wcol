@@ -1,6 +1,8 @@
 //! Final values: the merged groups of a finaliser's reducer, partial frames of its output schema,
-//! as the rows the row tail reads, one per group, by these rules (the goldens, recorded from the
-//! old engine's finaliser, hold them):
+//! as the rows the row tail reads, one per group. Each frame's groups are written into plain
+//! columns as the frame lands, borrowed where it lies, so a group is held once, in the form the
+//! rows take, and no frame is kept. The rules (the goldens, recorded from the old engine's
+//! finaliser, hold them):
 //!
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
 //! - rows in group-key order (NULL first, then by value), so the result does not depend on how
@@ -8,15 +10,13 @@
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
-//!   float aggregates are `f64`; any of these over no rows is NULL. A column whose every group
-//!   is empty is typed as an integer, as the recorded answers have it;
+//!   float aggregates are `f64`; any of these over no rows is NULL. A float SUM, MIN or MAX
+//!   column whose every group is empty is typed as an integer, as the recorded answers have it;
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
-//!   schema when there are no rows.
+//!   schema when there are no rows (which no step or sink sees: the tail drops empty batches).
 //!
 //! A query without GROUP BY always has one row, its counts 0 and the rest NULL: the reducer
 //! outputs it.
-
-use std::cmp::Ordering;
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
@@ -24,15 +24,18 @@ use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::sketch;
 
-use crate::kernels::sort::push_wide_integer_column;
+use crate::kernels::sort::{
+    cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
+    RowSortKey,
+};
 use wcol_data::OwnedWcolBatch;
 
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
-const AVG: u8 = 3;
 const MIN: u8 = 4;
 const MAX: u8 = 5;
+const AVG: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValuesError {
@@ -42,173 +45,172 @@ pub enum ValuesError {
     Batch(String),
 }
 
-/// A row: its frame, its index there, and its key's parts.
-struct Row<'p> {
-    frame: usize,
-    index: usize,
-    key: Vec<Part<'p>>,
+/// The groups of the frames pushed so far, as final values: a plain column per key part, then
+/// one per aggregate, in the sort kernel's form, which orders and writes them.
+pub(crate) struct FinalValues {
+    schema: Schema,
+    /// Each column's type, and whether it is an integer one when its every row is NULL: typed
+    /// by its first non-NULL value (a key part), or as the recorded answers have it (a float
+    /// SUM, MIN or MAX).
+    kinds: Vec<(Resolved, bool)>,
+    columns: Vec<PlainCol>,
+    rows: usize,
 }
 
-/// The rows of `payloads`, frames of `schema` (the reducer's output schema).
-pub fn final_values(schema: &Schema, payloads: &[&[u8]]) -> Result<OwnedWcolBatch, ValuesError> {
-    let frames = payloads
-        .iter()
-        .map(|payload| frames::decode(schema, payload).map_err(ValuesError::Frame))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut rows: Vec<Row> = frames
-        .iter()
-        .enumerate()
-        .flat_map(|(f, d)| {
-            (0..d.len()).map(move |index| Row {
-                frame: f,
-                index,
-                key: read_key(schema, d.key(index)).collect(),
-            })
-        })
-        .collect();
-    rows.sort_unstable_by(|a, b| cmp_key(&a.key, &b.key));
-    let mut batch = OwnedWcolBatch::empty();
-    let k = schema.key_parts();
-    for part in 0..k {
-        push_key_column(&mut batch, schema, part, rows.iter().map(|r| r.key[part]));
-    }
-    for (i, ((g, span), spec)) in agg::spans(schema.aggs()).zip(schema.specs()).enumerate() {
-        let column = (k + i) as u32;
-        let cells = rows.iter().map(|r| {
-            let d = &frames[r.frame];
-            let w = &d.row(r.index)[span.clone()];
-            (agg::read(g, w), w, d.sketches())
+impl FinalValues {
+    /// No groups yet, of frames of `schema`, the reducer's output schema.
+    pub(crate) fn new(schema: Schema) -> Self {
+        let keys = (0..schema.key_parts()).map(|part| {
+            let bit = 1 << part;
+            let kind = if schema.string_keys() & bit != 0 {
+                Resolved::Bytes
+            } else if schema.float_keys() & bit != 0 {
+                Resolved::F64
+            } else {
+                Resolved::I64
+            };
+            (kind, true)
         });
-        push_aggregate_column(&mut batch, column, g, spec.kind, cells)?;
-    }
-    batch
-        .set_row_count(rows.len())
-        .map_err(|e| ValuesError::Batch(e.to_string()))?;
-    Ok(batch)
-}
-
-/// The key order: part by part, NULL first, then by value. A part has one type.
-fn cmp_key(a: &[Part], b: &[Part]) -> Ordering {
-    let part = |a: &Part, b: &Part| match (a, b) {
-        (Part::Null, Part::Null) => Ordering::Equal,
-        (Part::Null, _) => Ordering::Less,
-        (_, Part::Null) => Ordering::Greater,
-        (Part::Int(a), Part::Int(b)) => a.cmp(b),
-        (Part::Float(a), Part::Float(b)) => a.total_cmp(b),
-        (Part::Bytes(a), Part::Bytes(b)) => a.cmp(b),
-        _ => Ordering::Equal,
-    };
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| part(a, b))
-        .find(|o| o.is_ne())
-        .unwrap_or(Ordering::Equal)
-}
-
-fn push_key_column<'p>(
-    batch: &mut OwnedWcolBatch,
-    schema: &Schema,
-    part: usize,
-    parts: impl Iterator<Item = Part<'p>> + Clone,
-) {
-    let column = part as u32;
-    let valid = |parts: &mut dyn Iterator<Item = Part<'p>>| {
-        parts.map(|p| u8::from(p != Part::Null)).collect::<Vec<_>>()
-    };
-    let bit = 1 << part;
-    let first = parts.clone().find(|p| *p != Part::Null);
-    match first {
-        Some(Part::Bytes(_)) => {
-            let (mut offsets, mut bytes) = (vec![0], Vec::new());
-            for p in parts.clone() {
-                if let Part::Bytes(b) = p {
-                    bytes.extend_from_slice(b);
-                }
-                offsets.push(bytes.len() as u32);
+        let aggregates = schema.aggs().iter().zip(schema.specs()).map(|(&g, spec)| {
+            let extreme = matches!(spec.kind, SUM | MIN | MAX);
+            match g {
+                Agg::Count | Agg::Sketch => (Resolved::I64, false),
+                Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
+                _ => (Resolved::F64, extreme),
             }
-            batch.push_utf8_column(column, offsets, bytes, valid(&mut parts.clone()));
+        });
+        let kinds: Vec<(Resolved, bool)> = keys.chain(aggregates).collect();
+        Self {
+            columns: empty(&kinds),
+            kinds,
+            schema,
+            rows: 0,
         }
-        Some(Part::Float(_)) => {
-            let values = parts.clone().map(|p| match p {
-                Part::Float(v) => v,
-                _ => 0.0,
-            });
-            batch.push_f64_column(column, values.collect(), valid(&mut parts.clone()));
-        }
-        Some(Part::Int(_)) => {
-            let values = parts.clone().map(|p| match p {
-                Part::Int(v) => v,
-                _ => 0,
-            });
-            batch.push_i64_column(column, values.collect(), valid(&mut parts.clone()));
-        }
-        // All NULL: an integer column. No rows: the schema's type.
-        None | Some(Part::Null) => match parts.clone().next() {
-            None if schema.string_keys() & bit != 0 => {
-                batch.push_utf8_column(column, vec![0], Vec::new(), Vec::new());
-            }
-            None if schema.float_keys() & bit != 0 => {
-                batch.push_f64_column(column, Vec::new(), Vec::new());
-            }
-            _ => {
-                let n = parts.count();
-                batch.push_i64_column(column, vec![0; n], vec![0; n]);
-            }
-        },
     }
-}
 
-/// One aggregate's column: each row's state, its words and its frame's sketches.
-fn push_aggregate_column<'a>(
-    batch: &mut OwnedWcolBatch,
-    column: u32,
-    g: Agg,
-    kind: u8,
-    cells: impl Iterator<Item = (State, &'a [u64], &'a [u8])> + Clone,
-) -> Result<(), ValuesError> {
-    let count = |s: &State| match *s {
-        State::Count(c) | State::Int { count: c, .. } | State::Float { count: c, .. } => c,
-    };
-    let valid: Vec<u8> = cells
-        .clone()
-        .map(|(s, ..)| u8::from(count(&s) > 0))
-        .collect();
-    if matches!(g, Agg::Count | Agg::Sketch) {
-        let values = cells
-            .map(|(s, w, sketches)| match (g, count(&s)) {
-                (_, 0) => Ok(0),
-                (Agg::Sketch, _) => {
-                    Ok(sketch::estimate(agg::sketch_in(w, sketches)).round() as i64)
-                }
-                (_, c) => Ok(c as i64),
-            })
-            .collect::<Result<_, _>>()?;
-        batch.push_i64_column(column, values, vec![1; valid.len()]);
-        return Ok(());
+    /// Write the groups of `payload`, a partial frame, onto the columns. Nothing of it is kept:
+    /// a sketch is read to its estimate here.
+    pub(crate) fn push(&mut self, payload: &[u8]) -> Result<(), ValuesError> {
+        let schema = &self.schema;
+        let frame = frames::decode(schema, payload).map_err(ValuesError::Frame)?;
+        let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
+        for row in 0..frame.len() {
+            for (part, column) in read_key(schema, frame.key(row)).zip(keys.iter_mut()) {
+                push_part(column, part)?;
+            }
+            let words = frame.row(row);
+            let cells = agg::spans(schema.aggs()).zip(schema.specs());
+            for (((g, span), spec), column) in cells.zip(aggregates.iter_mut()) {
+                push_state(column, g, spec.kind, &words[span], frame.sketches())?;
+            }
+        }
+        self.rows += frame.len();
+        Ok(())
     }
-    let int = matches!(g, Agg::SumInt | Agg::MinInt | Agg::MaxInt);
-    // A column is typed by its first non-empty state: an all-empty one is an integer.
-    let integer = int || valid.iter().all(|&v| v == 0);
-    if integer && matches!(kind, SUM | MIN | MAX) {
-        let wide: Vec<i128> = cells
-            .map(|(s, ..)| match s {
-                State::Int { count: 1.., value } => value,
-                _ => 0,
+
+    /// The rows pushed so far, in group-key order; the columns start again empty.
+    pub(crate) fn take(&mut self) -> Result<OwnedWcolBatch, ValuesError> {
+        let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
+        let rows = std::mem::take(&mut self.rows);
+        for (column, &(_, null_integer)) in columns.iter_mut().zip(&self.kinds) {
+            if null_integer && rows > 0 && column.nulls.iter().all(|&v| v == 0) {
+                column.data = ColData::I64(vec![0; rows]);
+            }
+        }
+        let keys: Vec<(usize, RowSortKey)> = (0..self.schema.key_parts())
+            .map(|part| {
+                let key = RowSortKey {
+                    column: part as u32,
+                    descending: false,
+                    nulls_first: true,
+                };
+                (part, key)
             })
             .collect();
-        return push_wide_integer_column(batch, column, &wide, valid).map_err(ValuesError::Batch);
+        let mut order: Vec<usize> = (0..rows).collect();
+        order.sort_unstable_by(|&a, &b| cmp_rows(&columns, &keys, a, b));
+        let mut batch = OwnedWcolBatch::empty();
+        push_ordered(&mut batch, &columns, &order).map_err(ValuesError::Batch)?;
+        batch
+            .set_row_count(rows)
+            .map_err(|e| ValuesError::Batch(e.to_string()))?;
+        Ok(batch)
     }
-    let values = cells
-        .map(|(s, ..)| match (s, kind) {
-            (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
-            (State::Int { count, value }, AVG) => value as f64 / count as f64,
-            (State::Float { count, value }, AVG) => value / count as f64,
-            (State::Float { value, .. }, _) => value,
-            (State::Int { value, .. }, _) => value as f64,
-            (State::Count(_), _) => 0.0,
-        })
-        .collect();
-    batch.push_f64_column(column, values, valid);
+}
+
+fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(id, &(kind, _))| plain_col(id as u32, kind))
+        .collect()
+}
+
+/// A key part onto its column, of the part's type (the schema's).
+fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), ValuesError> {
+    let pushed = match (part, &mut column.data) {
+        (Part::Null, _) => push_resolved_null(column),
+        (Part::Bytes(bytes), ColData::Bytes { .. }) => push_bytes(column, bytes, 1),
+        (Part::Int(value), ColData::I64(values)) => {
+            values.push(value);
+            column.nulls.push(1);
+            Ok(())
+        }
+        (Part::Float(value), ColData::F64(values)) => {
+            values.push(value);
+            column.nulls.push(1);
+            Ok(())
+        }
+        _ => Err("a key part is not its schema's type".to_string()),
+    };
+    pushed.map_err(ValuesError::Batch)
+}
+
+/// An aggregate's SQL value onto its column: its state in `words`, a sketch's bytes in
+/// `sketches`.
+fn push_state(
+    column: &mut PlainCol,
+    g: Agg,
+    kind: u8,
+    words: &[u64],
+    sketches: &[u8],
+) -> Result<(), ValuesError> {
+    let state = agg::read(g, words);
+    let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
+    let present = u8::from(count > 0);
+    match &mut column.data {
+        ColData::I64(values) => {
+            values.push(match (g, count) {
+                (_, 0) => 0,
+                (Agg::Sketch, _) => {
+                    sketch::estimate(agg::sketch_in(words, sketches)).round() as i64
+                }
+                (_, count) => count as i64,
+            });
+            column.nulls.push(1);
+        }
+        ColData::Wide(values) => {
+            values.push(match state {
+                State::Int { count: 1.., value } => value,
+                _ => 0,
+            });
+            column.nulls.push(present);
+        }
+        ColData::F64(values) => {
+            values.push(match (state, kind) {
+                (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
+                (State::Int { count, value }, AVG) => value as f64 / count as f64,
+                (State::Float { count, value }, AVG) => value / count as f64,
+                (State::Float { value, .. }, _) => value,
+                (State::Int { value, .. }, _) => value as f64,
+                (State::Count(_), _) => 0.0,
+            });
+            column.nulls.push(present);
+        }
+        ColData::Bytes { .. } => {
+            return Err(ValuesError::Batch("an aggregate's column is text".into()));
+        }
+    }
     Ok(())
 }
 

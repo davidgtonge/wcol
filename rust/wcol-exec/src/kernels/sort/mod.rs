@@ -36,7 +36,7 @@ impl RowSortKey {
     }
 }
 
-enum ColData {
+pub(crate) enum ColData {
     I64(Vec<i64>),
     F64(Vec<f64>),
     Bytes {
@@ -47,10 +47,10 @@ enum ColData {
     Wide(Vec<i128>),
 }
 
-struct PlainCol {
-    id: u32,
-    data: ColData,
-    nulls: Vec<u8>,
+pub(crate) struct PlainCol {
+    pub(crate) id: u32,
+    pub(crate) data: ColData,
+    pub(crate) nulls: Vec<u8>,
 }
 
 /// Order every row of `batches` by `keys`.
@@ -181,7 +181,7 @@ fn batch_scope(batch: &OwnedWcolBatch) -> u32 {
     batch.view_with(&mut buf).dict_scope
 }
 
-fn plain_col(id: u32, kind: Resolved) -> PlainCol {
+pub(crate) fn plain_col(id: u32, kind: Resolved) -> PlainCol {
     let data = match kind {
         Resolved::I64 => ColData::I64(Vec::new()),
         Resolved::F64 => ColData::F64(Vec::new()),
@@ -199,7 +199,7 @@ fn plain_col(id: u32, kind: Resolved) -> PlainCol {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Resolved {
+pub(crate) enum Resolved {
     I64,
     F64,
     Bytes,
@@ -425,7 +425,7 @@ fn matches_resolved(data: &ColData, resolved: Resolved) -> bool {
     )
 }
 
-fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
+pub(crate) fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
     match &mut col.data {
         ColData::I64(values) => values.push(0),
         ColData::Wide(values) => values.push(0),
@@ -436,7 +436,7 @@ fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
     Ok(())
 }
 
-fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> Result<(), String> {
+pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> Result<(), String> {
     let ColData::Bytes { offsets, bytes } = &mut col.data else {
         return Err("sort column changed type".to_string());
     };
@@ -446,7 +446,7 @@ fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> Result<(), Strin
     Ok(())
 }
 
-fn cmp_rows(
+pub(crate) fn cmp_rows(
     columns: &[PlainCol],
     keys: &[(usize, RowSortKey)],
     a: usize,
@@ -539,7 +539,7 @@ fn emit_ordered(
 }
 
 /// `columns`' rows in `order`, each a column of `out`.
-fn push_ordered<'a>(
+pub(crate) fn push_ordered<'a>(
     out: &mut OwnedWcolBatch,
     columns: impl IntoIterator<Item = &'a PlainCol>,
     order: &[usize],

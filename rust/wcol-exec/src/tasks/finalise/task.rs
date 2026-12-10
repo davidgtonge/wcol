@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 
-use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{StreamState, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::{Config, ConfigError, Limit};
@@ -24,7 +23,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;
 
 use super::tail::Tail;
-use super::values::{final_values, ValuesError};
+use super::values::{FinalValues, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
 use crate::tasks::reduce::{schema, sized_config, ReduceTask, Unsupported};
@@ -99,17 +98,16 @@ pub fn task_bytes(
     }
 }
 
-/// A merging finaliser: its reducer, and its output frames' payloads until it finishes.
+/// A merging finaliser: its reducer, and its output's groups until it finishes.
 pub(crate) struct Merge {
     pub(crate) reduce: ReduceTask,
-    /// The reducer's output schema: what its frames hold.
-    output: Schema,
-    pub(crate) payloads: Vec<Vec<u8>>,
+    /// The groups of the reducer's output frames so far, as final values.
+    pub(crate) payloads: FinalValues,
 }
 
-/// A streaming finaliser: its one producer's frames.
+/// A streaming finaliser: its one producer's frames, and each frame's final values.
 pub(crate) struct Stream {
-    schema: Schema,
+    values: FinalValues,
     pub(crate) stream: StreamState,
 }
 
@@ -173,13 +171,9 @@ impl FinaliseTask {
                 partition,
             } => {
                 let config = config(program, spill_target, budget_share)?;
-                let output = config.schema.output().clone();
+                let payloads = FinalValues::new(config.schema.output().clone());
                 let reduce = ReduceTask::new(config, partition)?;
-                Input::Merge(Box::new(Merge {
-                    reduce,
-                    output,
-                    payloads: Vec::new(),
-                }))
+                Input::Merge(Box::new(Merge { reduce, payloads }))
             }
             FinaliseInput::Stream => {
                 let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
@@ -188,7 +182,7 @@ impl FinaliseTask {
                     return Err(FinaliseError::StreamOfPairs.into());
                 }
                 Input::Stream(Stream {
-                    schema,
+                    values: FinalValues::new(schema),
                     stream: StreamState::new(vec![0; MAX_FRAME].into_boxed_slice()),
                 })
             }
@@ -212,17 +206,16 @@ impl FinaliseTask {
     }
 }
 
-/// Keep in `payloads` the partial frames' payloads of `bytes`, whole WCS1 frames a merge's
-/// reducer output.
-pub(crate) fn keep_partials(
-    payloads: &mut Vec<Vec<u8>>,
-    bytes: &[u8],
-) -> Result<(), FinaliseError> {
+/// Write into `values` the groups of the partial frames of `bytes`, whole WCS1 frames a merge's
+/// reducer output, read where they lie.
+pub(crate) fn keep_partials(values: &mut FinalValues, bytes: &[u8]) -> Result<(), FinaliseError> {
     for frame in stream::split(bytes) {
         let (frame, whole) =
             frame.map_err(|e| FinaliseError::Reducer(format!("a reducer's frames: {e:?}")))?;
         if frame.kind == stream::FrameKind::Partial {
-            payloads.push(whole[HEADER_BYTES..].to_vec());
+            values
+                .push(&whole[HEADER_BYTES..])
+                .map_err(FinaliseError::Values)?;
         }
     }
     Ok(())
@@ -231,9 +224,7 @@ pub(crate) fn keep_partials(
 impl Merge {
     /// The reducer has finished: its groups' final values, and the end, go to `tail`.
     pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<(), FinaliseError> {
-        let payloads: Vec<&[u8]> = self.payloads.iter().map(Vec::as_slice).collect();
-        let batch = final_values(&self.output, &payloads).map_err(FinaliseError::Values)?;
-        self.payloads = Vec::new();
+        let batch = self.payloads.take().map_err(FinaliseError::Values)?;
         tail.push(batch)?;
         tail.end()
     }
@@ -256,9 +247,8 @@ impl Stream {
             stream::StreamStatus::FrameReady(frame) => {
                 if frame.kind == stream::FrameKind::Partial {
                     let payload = stream::payload(&self.stream, frame);
-                    let batch =
-                        final_values(&self.schema, &[payload]).map_err(FinaliseError::Values)?;
-                    tail.push(batch)?;
+                    self.values.push(payload).map_err(FinaliseError::Values)?;
+                    tail.push(self.values.take().map_err(FinaliseError::Values)?)?;
                 }
                 stream::consume(&mut self.stream, frame);
                 Ok(Streamed::Frame)

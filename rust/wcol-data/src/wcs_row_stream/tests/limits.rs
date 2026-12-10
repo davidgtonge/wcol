@@ -191,7 +191,7 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     let mut host_held = 0usize;
     for egress in &mut egresses {
         let mut ingress = RowBatchWcsIngress::new();
-        let mut chunk = [0u8; 4096];
+        let mut chunk = vec![0u8; frame_cap];
         while egress.has_pending_output() {
             peak_one = peak_one.max(egress.pending_bytes());
             host_held = host_held.max(egress.pending_bytes());

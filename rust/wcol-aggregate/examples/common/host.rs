@@ -65,6 +65,8 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         schema,
         inputs,
         stream_bytes: 2 * MAX_FRAME,
+        frame_bytes: MAX_FRAME,
+        emit: None,
         groups,
         // Opened at full size, as the reducer was measured before tables grew.
         start_groups: groups,

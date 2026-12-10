@@ -85,9 +85,9 @@ fn config(row_group_rows: u32) -> ParquetEncodeConfig {
 }
 
 impl RowSink {
-    /// Row frames on port 0, for the coordinator.
-    pub(crate) fn rows() -> Self {
-        Self::Coordinator(RowBatchWcsEgress::new())
+    /// Row frames on port 0, for the coordinator, each at most a `slot_bytes` slot.
+    pub(crate) fn rows(slot_bytes: usize) -> Self {
+        Self::Coordinator(RowBatchWcsEgress::with_frame_bytes(slot_bytes))
     }
 
     /// One Parquet file of `columns` on port 0, its row groups at most `row_group_rows`.
@@ -109,14 +109,16 @@ impl RowSink {
         Self::Json(JsonSink::new(columns, row_cap))
     }
 
-    /// The sink for `send`, writing catalog `columns`: the program's, in order.
+    /// The sink for `send`, writing catalog `columns`: the program's, in order, its row
+    /// frames each at most a `slot_bytes` slot.
     pub(crate) fn open(
         send: &RowSend,
         columns: &[u32],
         catalog: &[CatalogColumn],
+        slot_bytes: usize,
     ) -> Result<Self, String> {
         Ok(match send {
-            RowSend::Coordinator => Self::rows(),
+            RowSend::Coordinator => Self::rows(slot_bytes),
             RowSend::Ranges { keys, splits } => {
                 let partitions = u32::try_from(splits.len() + 1)
                     .map_err(|_| format!("{} range splits do not fit", splits.len()))?;
@@ -129,7 +131,7 @@ impl RowSink {
                     plan,
                     ports: (0..partitions)
                         .map(|_| RangePort {
-                            egress: RowBatchWcsEgress::new(),
+                            egress: RowBatchWcsEgress::with_frame_bytes(slot_bytes),
                             opened: false,
                         })
                         .collect(),

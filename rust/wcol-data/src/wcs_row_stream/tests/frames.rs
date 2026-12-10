@@ -1,15 +1,33 @@
 use super::*;
 
+/// Frames are cut to the slot and written whole: a slot short of the next frame takes none of
+/// it. The egress holds that one frame, not the batches still to send.
 #[test]
-fn wcs_egress_releases_completed_frames() {
+fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
     const PARTITIONS: usize = 16;
     const BATCHES: usize = 12;
     const ROWS: usize = 64;
-    let mut egresses: Vec<RowBatchWcsEgress> =
-        (0..PARTITIONS).map(|_| RowBatchWcsEgress::new()).collect();
+    const SLOT: usize = 200;
+    let mut egresses: Vec<RowBatchWcsEgress> = (0..PARTITIONS)
+        .map(|_| RowBatchWcsEgress::with_frame_bytes(SLOT))
+        .collect();
     let mut wires = vec![Vec::new(); PARTITIONS];
     let mut peak_pending = 0usize;
     let mut delivered = 0usize;
+    let mut slot = [0u8; SLOT];
+    let mut drain = |egress: &mut RowBatchWcsEgress, wire: &mut Vec<u8>| {
+        while egress.has_pending_output() {
+            assert_eq!(egress.poll_write(&mut []).unwrap(), 0);
+            let frame = egress.pending_bytes();
+            assert!(frame > 0 && frame <= SLOT, "a frame of {frame} bytes");
+            peak_pending = peak_pending.max(frame);
+            assert_eq!(egress.poll_write(&mut slot[..frame - 1]).unwrap(), 0);
+            assert_eq!(egress.poll_write(&mut slot).unwrap(), frame);
+            assert_eq!(egress.pending_bytes(), 0);
+            wire.extend_from_slice(&slot[..frame]);
+            delivered += frame;
+        }
+    };
     for batch in 0..BATCHES {
         for (part, egress) in egresses.iter_mut().enumerate() {
             let mut rows = Vec::with_capacity(ROWS);
@@ -20,44 +38,16 @@ fn wcs_egress_releases_completed_frames() {
             owned.push_i64_column(0, rows, vec![1; ROWS]);
             owned.set_row_count(ROWS).unwrap();
             egress.push_batch_partition(owned, part as u32).unwrap();
-            let staged = egress.pending_bytes();
-            assert!(staged > 0, "a pushed batch must be retained until copied");
-            peak_pending = peak_pending.max(staged);
-            let mut buf = [0u8; 5];
-            let mut saw_partial = false;
-            while egress.has_pending_output() {
-                let before = egress.pending_bytes();
-                let n = egress.poll_write(&mut buf).unwrap();
-                assert!(n > 0 && n <= buf.len());
-                wires[part].extend_from_slice(&buf[..n]);
-                delivered += n;
-                if egress.mid_frame() {
-                    saw_partial = true;
-                    assert!(egress.has_pending_output());
-                    assert!(egress.pending_bytes() < before);
-                    assert_eq!(egress.pending_bytes(), before - n);
-                } else {
-                    assert_eq!(egress.pending_bytes(), 0);
-                }
-            }
-            assert!(saw_partial, "a 5-byte buffer must split a frame");
-            assert_eq!(egress.pending_bytes(), 0);
-            assert!(!egress.has_pending_output());
+            drain(egress, &mut wires[part]);
         }
     }
     for (part, egress) in egresses.iter_mut().enumerate() {
         egress.push_end_partition(part as u32).unwrap();
-        let mut buf = [0u8; 5];
-        while egress.has_pending_output() {
-            let n = egress.poll_write(&mut buf).unwrap();
-            wires[part].extend_from_slice(&buf[..n]);
-            delivered += n;
-        }
-        assert_eq!(egress.pending_bytes(), 0);
+        drain(egress, &mut wires[part]);
     }
     assert!(
-        delivered > peak_pending * 4,
-        "peak pending {peak_pending} tracked the current batch, delivered {delivered}"
+        delivered > peak_pending * 4 * PARTITIONS,
+        "peak pending {peak_pending} tracked one frame, delivered {delivered}"
     );
     for wire in &wires {
         let mut at = 0usize;

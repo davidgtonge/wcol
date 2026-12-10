@@ -45,13 +45,18 @@ enum Step {
 }
 
 impl Tail {
-    /// The tail of `steps`. A `streamed` tail refuses a sort or a join, which would hold its
-    /// whole input, and a limit, which a shard export never takes.
-    pub(crate) fn open(steps: &[CoordinatorStep], streamed: bool) -> Result<Self, FinaliseError> {
+    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot. A `streamed` tail
+    /// refuses a sort or a join, which would hold its whole input, and a limit, which a shard
+    /// export never takes.
+    pub(crate) fn open(
+        steps: &[CoordinatorStep],
+        streamed: bool,
+        slot_bytes: usize,
+    ) -> Result<Self, FinaliseError> {
         let failed = FinaliseError::Tail;
         let mut tail = Self {
             steps: Vec::with_capacity(steps.len()),
-            sink: RowSink::rows(),
+            sink: RowSink::rows(slot_bytes),
         };
         for step in steps {
             match step {

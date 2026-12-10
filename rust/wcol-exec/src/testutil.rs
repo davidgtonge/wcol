@@ -30,8 +30,9 @@ pub(crate) const PRICE: u32 = 3;
 pub(crate) const INPUTS: usize = 4;
 /// The host's input slots for a reducer.
 pub(crate) const SLOT_BYTES: u32 = 64 * 1024;
-/// Smaller than a frame, so a task's outputs span slots.
-pub(crate) const OUTPUT_SLOT_BYTES: u32 = 20_000;
+/// Shorter than the longest frame, so a task's frames are cut to it and its outputs span
+/// slots, yet a frame of one group of two sketches at their largest fits.
+pub(crate) const OUTPUT_SLOT_BYTES: u32 = 40_000;
 pub(crate) const STEP_WORK: u32 = 64;
 /// Rows per scan batch: one partial each.
 pub(crate) const BATCH_ROWS: usize = 2000;

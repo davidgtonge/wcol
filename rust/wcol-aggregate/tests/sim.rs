@@ -342,15 +342,15 @@ fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<Part
     (bytes, snaps.into_iter().map(canonical_keys).collect())
 }
 
-/// How many frames `stream` holds, End included.
-fn frame_count(stream: &[u8]) -> usize {
+/// The length of each frame `stream` holds, header included, End included.
+fn frame_lens(stream: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut at = 0;
-    std::iter::from_fn(|| {
+    std::iter::from_fn(move || {
         let header = stream.get(at..at + HEADER_BYTES)?;
-        at += HEADER_BYTES + u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        Some(())
+        let len = HEADER_BYTES + u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        at += len;
+        Some(len)
     })
-    .count()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -847,6 +847,8 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
     Config {
         inputs,
         stream_bytes: MAX_FRAME + 100,
+        frame_bytes: MAX_FRAME,
+        emit: None,
         groups,
         // The smallest table, so every test grows it as far as it can.
         start_groups: 1,
@@ -1101,6 +1103,117 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
         }
     };
     assert_eq!(attempt(replay).err(), Some(Error::CorruptRun(0)));
+}
+
+#[test]
+fn output_frames_are_at_most_the_frame_bytes_resident_or_spilled() {
+    // String groups, some of 3,000-byte keys, sent in frames of 4 KiB, a slot's: every group
+    // arrives, and no frame is longer.
+    let mut rng = Rng(23);
+    let keys = Keys::Strings;
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, keys, 2, 1_000, 5_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    const FRAME: usize = 4 << 10;
+    for groups in [100_000, 200] {
+        let c = Config {
+            frame_bytes: FRAME,
+            ..config(keys.schema(), 2, groups, 999, 4)
+        };
+        let (out, _) = run(c, bytes.clone(), 6, 50_000, NEVER).unwrap();
+        let (got, passed, frames) = read_output(&keys.schema(), &out);
+        assert_same(&got, &expect, &format!("groups {groups}"));
+        assert_eq!(passed, expect_passed);
+        assert!(frames > 1);
+        assert!(frame_lens(&out).all(|len| len <= FRAME), "groups {groups}");
+    }
+}
+
+#[test]
+fn an_output_padded_to_a_union_holds_empty_states_for_the_aggregates_it_lacks() {
+    // As Q9's families do: each reducer pads its output to the union of their aggregates, so
+    // one reducer later merges their streams. An aggregate an output lacks is empty in it.
+    let mut rng = Rng(8);
+    let (stream, payloads) = input(&mut rng, Keys::Numeric, 3, 200, 300);
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let schema = grouped_schema();
+    let lacked = AggSpec {
+        kind: 2,
+        column: 9,
+        agg: Agg::SumInt,
+    };
+    let specs = [vec![lacked], schema.specs().to_vec()].concat();
+    let union = Schema::new(2, 0b10, 0, specs).unwrap();
+    let at = union.specs().iter().position(|s| *s == lacked).unwrap();
+    for groups in [100_000, 20] {
+        let c = Config {
+            emit: Some(union.clone()),
+            ..config(schema.clone(), 1, groups, 64, 2)
+        };
+        let (out, _) = run(c, vec![stream.clone()], 3, 1_000, NEVER).unwrap();
+        let (got, passed, _) = read_output(&union, &out);
+        let padded: Summary = expect
+            .iter()
+            .map(|(key, stats)| {
+                let mut stats = stats.clone();
+                stats.insert(at, (0, None));
+                (key.clone(), stats)
+            })
+            .collect();
+        assert_same(&got, &padded, &format!("groups {groups}"));
+        assert_eq!(passed, expect_passed);
+    }
+}
+
+#[test]
+fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
+    // A frame of 2 KiB holds any row, but not a group of a 3,000-byte key.
+    let mut rng = Rng(31);
+    let keys = Keys::Strings;
+    let (stream, _) = input(&mut rng, keys, 1, 300, 300);
+    for groups in [100_000, 20] {
+        let c = Config {
+            frame_bytes: 2 << 10,
+            ..config(keys.schema(), 1, groups, 999, 4)
+        };
+        let got = run(c, vec![stream.clone()], 2, 1_000, NEVER).err();
+        assert_eq!(got, Some(Error::KeyTooLong), "groups {groups}");
+    }
+}
+
+#[test]
+fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_is_invalid() {
+    let sketched = config(Approx::A4.schema(), 1, 4, 0, 2);
+    let schema = &sketched.schema;
+    let smallest =
+        HEADER_BYTES + frame::bytes(schema, 1, schema.key_fixed(), schema.max_sketch_bytes());
+    let fits = Config {
+        frame_bytes: smallest,
+        ..sketched.clone()
+    };
+    assert!(Reducer::bytes_for(&fits).is_ok());
+    let dropped = Schema::new(1, 0, 0, schema.specs()[1..].to_vec()).unwrap();
+    let rekeyed = Schema::new(2, 0, 0, schema.specs().to_vec()).unwrap();
+    let cases = [
+        (smallest - 1, None, Invalid::FrameBytes),
+        (MAX_FRAME + 1, None, Invalid::FrameBytes),
+        (MAX_FRAME, Some(dropped), Invalid::Emit),
+        (MAX_FRAME, Some(rekeyed), Invalid::Emit),
+    ];
+    for (frame_bytes, emit, why) in cases {
+        let c = Config {
+            frame_bytes,
+            emit,
+            ..sketched.clone()
+        };
+        assert_eq!(
+            Reducer::bytes_for(&c).map(drop),
+            Err(ConfigError::Invalid(why))
+        );
+    }
 }
 
 #[test]
@@ -1364,7 +1477,7 @@ fn large_partials_split_into_many_frames_are_decoded() {
         .map(|_| input(&mut rng, Keys::Numeric, 2, 3_000, 5_000))
         .collect();
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-    let frames: usize = streams.iter().map(|(b, _)| frame_count(b)).sum();
+    let frames: usize = streams.iter().map(|(b, _)| frame_lens(b).count()).sum();
     assert!(
         frames > 2 * payloads.len(),
         "{frames} frames: expected split partials"

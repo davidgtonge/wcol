@@ -46,7 +46,6 @@ use crate::key;
 use crate::rank;
 use crate::run::{self, Next};
 use crate::schema::Keys;
-use crate::stream::MAX_PAYLOAD;
 use crate::table::{clear, GroupTable};
 use crate::{
     encode_output, issue, lengthen, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink,
@@ -646,6 +645,13 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             if !rank::admit(&mut after, count) {
                 return Ok(true);
             }
+            let row = match &r.emit_from {
+                Some(from) => {
+                    pad(from, row, &mut ws.padded);
+                    &ws.padded[..]
+                }
+                None => row,
+            };
             // The workspace holds a frame's groups: at most `frame_rows` of them, their string
             // values and sketches within a payload.
             let mut frame = frame::Staged {
@@ -655,8 +661,8 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
                 sketches: &mut ws.sink,
             };
             let fits = frame::stage(
-                r.config.schema.output(),
-                MAX_PAYLOAD,
+                r.config.written(),
+                d.payload,
                 &mut frame,
                 n,
                 key,
@@ -673,12 +679,23 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     if put {
         m.buffered += 1;
     } else if n == 0 {
-        // An empty buffer takes a longest group, so sending it could not make room.
-        return Err(Error::Internal("a group does not fit an empty sink"));
+        // An empty spill block takes a longest record, and an empty frame a group's row and
+        // sketches at their largest: only a key longer than a frame holds fits neither.
+        return Err(match m.sink {
+            Sink::Output { .. } => Error::KeyTooLong,
+            Sink::Run { .. } => Error::Internal("a record does not fit an empty spill block"),
+        });
     } else {
         flush(r, m)?;
     }
     Ok(put)
+}
+
+/// `row`, an output row, padded to [`crate::Config::emit`] in `out`, as `from` maps its words.
+fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
+    for (word, from) in out.iter_mut().zip(from) {
+        *word = from.map_or(0, |at| row[at as usize]);
+    }
 }
 
 fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {

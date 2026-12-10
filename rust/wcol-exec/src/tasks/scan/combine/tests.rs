@@ -5,11 +5,11 @@ use wcol_data::SelectionMask;
 
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::schema::{put_key, read_key, Part};
+use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::{DictEntries, DictRef, DictionaryValues};
 
 use crate::tasks::reduce::frames::decode;
-use crate::tasks::reduce::frames::project_frames;
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use crate::testutil::{self, groups_of, KeyPart};
 
@@ -1588,7 +1588,7 @@ fn reduce_counts(schema: &Schema, streams: &[&[u8]]) -> BTreeMap<Vec<u8>, Vec<u6
         end_stream(frames);
     }
     let refs: Vec<&[u8]> = owned.iter().map(|s| s.as_slice()).collect();
-    let reduced = reduce(schema.clone(), &refs, 4 << 20, 0, None, None).unwrap();
+    let reduced = reduce(schema.clone(), None, &refs, 4 << 20, 0, None, None).unwrap();
     let mut counts = BTreeMap::new();
     for (key, row) in group_rows(schema, &reduced.bytes).unwrap() {
         counts.insert(key, row);
@@ -1728,21 +1728,17 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     let (dist_frames, _) = run_tiny(&mut dist, &batch, &selection, 1);
     let ord_schema = config(&ordinary, &catalog, SLOT).unwrap().schema;
     let dist_schema = config(&distinct, &catalog, SLOT).unwrap().schema;
-    let ord_reduced = {
-        let mut frames = ord_frames.clone();
+    // Each family's reducer pads its output to the union, and ends its stream.
+    let to_union = |schema: Schema, mut frames: Vec<u8>| {
         end_stream(&mut frames);
-        reduce(ord_schema.clone(), &[&frames], 4 << 20, 0, None, None).unwrap()
+        let emit = Some(union.clone());
+        reduce(schema, emit, &[&frames], 4 << 20, 0, None, None).unwrap()
     };
-    let dist_reduced = {
-        let mut frames = dist_frames.clone();
-        end_stream(&mut frames);
-        reduce(dist_schema.clone(), &[&frames], 4 << 20, 0, None, None).unwrap()
-    };
-    // Projection keeps each stream's End frame.
-    let ord_union = project_frames(&ord_schema, &union, &ord_reduced.bytes).unwrap();
-    let dist_union = project_frames(&dist_schema, &union, &dist_reduced.bytes).unwrap();
+    let ord_union = to_union(ord_schema, ord_frames).bytes;
+    let dist_union = to_union(dist_schema, dist_frames).bytes;
     let merged = reduce(
         union.clone(),
+        None,
         &[&ord_union, &dist_union],
         4 << 20,
         0,

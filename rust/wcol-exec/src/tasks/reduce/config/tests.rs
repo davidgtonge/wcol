@@ -168,7 +168,7 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
         ),
     ];
     for program in &shapes {
-        let config = config(program, 1).unwrap();
+        let config = config(program, 1, MAX_FRAME).unwrap();
         // Each frame a scan sends is one the reducer's schema opens, and together they hold
         // groups and every row the scan passed.
         let (mut passed, mut groups) = (0, 0);
@@ -188,7 +188,7 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
 fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans_hash_it() {
     let distinct = |group_by: &[u32], column| {
         let program = program(group_by, vec![agg(Kind::CountDistinct, Some(column))]);
-        config(&program, 1).unwrap().schema
+        config(&program, 1, MAX_FRAME).unwrap().schema
     };
     // Q5 and S2: the scans key a global text distinct by 64-bit hashes.
     let hashed = distinct(&[], URL);
@@ -219,7 +219,7 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
     for (group_by, share, aggregates) in cases {
         let program = program(group_by, aggregates);
         let target = (16 << 20) / share as usize;
-        let c = config(&program, share).unwrap();
+        let c = config(&program, share, MAX_FRAME).unwrap();
         let s = &c.schema;
         let table = |groups, keys, sketches| {
             table::bytes_for(groups, keys, sketches, s.row_words()).unwrap()
@@ -243,7 +243,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
     let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
     for (inputs, input_kib) in [(1, 64), (2, 64), (64, 64), (100, 32), (128, 32)] {
         program.producer_count = inputs as u32;
-        let c = config(&program, 1).unwrap();
+        let c = config(&program, 1, MAX_FRAME).unwrap();
         let slots = Slots::for_ports(inputs, 1);
         assert_eq!(
             slots,
@@ -262,7 +262,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
 fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
     program.spill = Some((1, 0));
-    let c = config(&program, 8).unwrap();
+    let c = config(&program, 8, MAX_FRAME).unwrap();
     assert!(c.groups >= 1);
     assert!(c.key_bytes >= c.schema.max_key_bytes());
     assert!(c.sketch_bytes >= c.schema.max_sketch_bytes());
@@ -277,7 +277,7 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
 fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_top() {
     let mut program = program(&[REGION, URL], vec![agg(Kind::CountStar, None)]);
     program.spill = Some((1, 0));
-    let c = config(&program, 8).unwrap();
+    let c = config(&program, 8, MAX_FRAME).unwrap();
     let s = &c.schema;
     assert!(s.max_key_bytes() > (MIN_TARGET / 2) as usize);
     assert!(c.groups >= MIN_STRING_GROUPS, "{} groups", c.groups);
@@ -298,7 +298,7 @@ fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_to
 fn the_limit_and_sizes_come_from_the_program() {
     let mut program = program(&[REGION], vec![agg(Kind::CountStar, None)]);
     (program.skip, program.fetch, program.rank) = (5, Some(10), Some(0));
-    let c = config(&program, 1).unwrap();
+    let c = config(&program, 1, MAX_FRAME).unwrap();
     assert_eq!(
         c.limit,
         Limit {
@@ -314,7 +314,7 @@ fn the_limit_and_sizes_come_from_the_program() {
 
 #[test]
 fn programs_the_reducer_cannot_run_are_rejected() {
-    let reject = |program: HashReducerProgram| config(&program, 1).unwrap_err();
+    let reject = |program: HashReducerProgram| config(&program, 1, MAX_FRAME).unwrap_err();
     assert!(matches!(
         reject(program(
             &[REGION],
@@ -437,7 +437,7 @@ fn a_reducer_and_a_scan_derive_the_same_schema() {
     let program = program(&[USER, URL], vec![agg(Kind::Sum, Some(PRICE))]);
     let s = schema(&program.group_by, &program.aggregates, &program.catalog).unwrap();
     assert_eq!(
-        format!("{:?}", config(&program, 1).unwrap().schema),
+        format!("{:?}", config(&program, 1, MAX_FRAME).unwrap().schema),
         format!("{s:?}")
     );
 }

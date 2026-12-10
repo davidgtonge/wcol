@@ -47,7 +47,7 @@ fn reducer_config(query: Query) -> wcol_aggregate::Config {
     let program = program(Run { query, ..SPILLED });
     let (_, mut body) = plan_operator(&program).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
-    super::config(&decoded, 1).unwrap()
+    super::config(&decoded, 1, wcol_aggregate::stream::MAX_FRAME).unwrap()
 }
 
 /// Run `program` over `inputs`, `host` serving its spill and keeping its slots.

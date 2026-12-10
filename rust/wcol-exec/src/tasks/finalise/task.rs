@@ -26,7 +26,7 @@ use super::tail::Tail;
 use super::values::{FinalValues, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
-use crate::tasks::reduce::{schema, sized_config, ReduceTask, Unsupported};
+use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::transport::port_budget::Slots;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +65,16 @@ pub fn config(
     let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
         .map_err(FinaliseError::Unsupported)?;
     let inputs = program.producer_count as usize;
-    sized_config(schema, inputs, Limit::default(), spill_target, budget_share)
-        .map_err(FinaliseError::Unsupported)
+    let limit = Limit::default();
+    sized_config(
+        schema,
+        inputs,
+        limit,
+        spill_target,
+        budget_share,
+        Output::WHOLE,
+    )
+    .map_err(FinaliseError::Unsupported)
 }
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
@@ -153,11 +161,12 @@ const _: () = {
 
 impl FinaliseTask {
     /// Open `program`, a finaliser of one input port per producer, on a host whose group
-    /// target is shared by `budget_share` tasks.
+    /// target is shared by `budget_share` tasks, its output slots `slot_bytes` each.
     pub(crate) fn open(
         program: &FinaliseProgram,
         input_ports: u32,
         budget_share: u32,
+        slot_bytes: usize,
     ) -> WcolResult<Self> {
         if program.producer_count != input_ports {
             return Err(WcolError::msg(format!(
@@ -166,7 +175,7 @@ impl FinaliseTask {
             )));
         }
         let streamed = program.input == FinaliseInput::Stream;
-        let mut tail = Tail::open(&program.steps, streamed)?;
+        let mut tail = Tail::open(&program.steps, streamed, slot_bytes)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,

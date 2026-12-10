@@ -74,12 +74,7 @@ fn pick_every_row_group(footer: &Plan, column: u32) -> Vec<u8> {
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).expect("a frame");
     egress.push_end().expect("the end");
-    let (mut frames, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
-    while egress.has_pending_output() {
-        let n = egress.poll_write(&mut buf).expect("frames");
-        frames.extend_from_slice(&buf[..n]);
-    }
-    frames
+    egress.drain_to_vec().expect("frames")
 }
 
 /// The node programs `sql` runs as a JSON job (`plan_job`): a wide row top-k's pick and

@@ -302,7 +302,8 @@ impl StreamPoolSession {
             if output_ports == 0 {
                 return Err(WcolError::from("the reducer needs an output port"));
             }
-            let reducer = ReduceTask::open(&mut body, input_ports, budget_share)?;
+            let reducer =
+                ReduceTask::open(&mut body, input_ports, budget_share, output_bytes as usize)?;
             return Self::open(
                 input_ports,
                 output_ports,
@@ -319,6 +320,7 @@ impl StreamPoolSession {
                 &decode_finalise_program(program)?,
                 input_ports,
                 budget_share,
+                output_bytes as usize,
             )?;
             return Self::open(
                 input_ports,
@@ -848,26 +850,27 @@ impl StreamPoolSession {
     ) -> (u32, bool) {
         let out = &mut outputs[0];
         let mut copied = 0;
-        let to_port = |rest: &[u8]| {
+        let to_port = |frame: &[u8]| {
             let written = out.len;
             let Some(room) = out.room() else {
                 return Ok(None);
             };
-            // A frame that does not fit what is left starts the next slot; one larger than
-            // an empty slot is split across slots.
-            if rest.len() > room.len() && written > 0 {
+            // Each output is one frame, at most the slot (`Config::frame_bytes`): one that
+            // does not fit what is left starts the next slot, so every slot holds whole frames.
+            let Some(to) = room.get_mut(..frame.len()) else {
+                if written == 0 {
+                    return Err(WcolError::from(
+                        "a reducer frame larger than its output slot",
+                    ));
+                }
                 out.full = true;
                 return Ok(None);
-            }
-            let n = rest.len().min(room.len());
-            if n == 0 {
-                return Err(WcolError::from("the reducer's output slot has no room"));
-            }
-            room[..n].copy_from_slice(&rest[..n]);
-            copied += n as u64;
-            out.len += n;
+            };
+            to.copy_from_slice(frame);
+            copied += frame.len() as u64;
+            out.len += frame.len();
             out.full = out.len == out.cap();
-            Ok(Some(n))
+            Ok(Some(frame.len()))
         };
         let stepped = Self::step_reduce(inputs, error, task, max_work, to_port);
         task.output_bytes += copied;
@@ -913,33 +916,19 @@ impl StreamPoolSession {
                         }
                     })
                 }
-                Action::Output { op, bytes } => (|| {
+                Action::Output { op, bytes } => {
                     let started = tick();
-                    if let (Some(pad), 0) = (task.emit.as_ref(), task.moved) {
-                        task.emitted = Some(
-                            crate::tasks::reduce::frames::project_frames(&pad.from, &pad.to, bytes)
-                                .map_err(WcolError::msg)?,
-                        );
-                    }
-                    let bytes_len = task
-                        .emitted
-                        .as_ref()
-                        .map(|emitted| emitted.len())
-                        .unwrap_or(bytes.len());
-                    let took = {
-                        let bytes = task.emitted.as_deref().unwrap_or(bytes);
-                        output(&bytes[task.moved..])?
-                    };
+                    let took = output(&bytes[task.moved..]);
                     task.output_ns += since(started);
-                    Ok(took
-                        .inspect(|&n| {
-                            if let Some(event) = done(&mut task.moved, n, bytes_len, op) {
+                    took.map(|took| {
+                        took.inspect(|&n| {
+                            if let Some(event) = done(&mut task.moved, n, bytes.len(), op) {
                                 task.next = event;
-                                task.emitted = None;
                             }
                         })
-                        .is_some())
-                })(),
+                        .is_some()
+                    })
+                }
                 Action::Write { op, run, bytes } => {
                     task.waiting = Some(op);
                     task.spill.write(run, &bytes[task.moved..]).map(|n| {
@@ -1049,6 +1038,7 @@ impl StreamPoolSession {
 
     /// Write the tail's queued bytes into port 0's slot: whether any went.
     fn write_tail(out: &mut OutPort, sink: &mut RowSink) -> Result<bool, FinaliseError> {
+        let written = out.len;
         let Some(room) = out.room() else {
             return Ok(false);
         };
@@ -1057,8 +1047,14 @@ impl StreamPoolSession {
             return Ok(false);
         }
         let n = sink.write(0, room).map_err(FinaliseError::Tail)?;
+        // A frame that does not fit what is left goes in the next slot.
+        if n == 0 && written == 0 {
+            return Err(FinaliseError::Tail(
+                "a row frame larger than its slot".into(),
+            ));
+        }
         out.len += n;
-        out.full = out.len == out.cap();
+        out.full = n == 0 || out.len == out.cap();
         Ok(n > 0)
     }
 

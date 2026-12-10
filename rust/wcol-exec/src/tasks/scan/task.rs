@@ -117,13 +117,15 @@ const _: fn() = || {
 };
 
 impl ScanTask {
-    /// Open `program`, its output ports' slots `slot_bytes` each: a combine's frames are at
-    /// most a slot.
+    /// Open `program`, its output ports' slots `slot_bytes` each: its frames are at most a
+    /// slot.
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
         let output = match &program.output {
-            ScanOutput::Rows(rows) => Output::Rows(Box::new(RowOutput::open(rows, catalog)?)),
+            ScanOutput::Rows(rows) => {
+                Output::Rows(Box::new(RowOutput::open(rows, catalog, slot_bytes)?))
+            }
             ScanOutput::Combine(combines) => Output::Combine(Box::new(
                 Combines::open(combines, catalog, slot_bytes, batch_rows)
                     .map_err(ScanTaskError::Combine)?,
@@ -679,7 +681,11 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
 }
 
 impl RowOutput {
-    fn open(rows: &Rows, catalog: &[CatalogColumn]) -> Result<Self, ScanTaskError> {
+    fn open(
+        rows: &Rows,
+        catalog: &[CatalogColumn],
+        slot_bytes: usize,
+    ) -> Result<Self, ScanTaskError> {
         let columns = ProjectOp::from_columns(rows.columns.clone()).map_err(ScanTaskError::Open)?;
         let top_k = rows
             .top_k
@@ -696,8 +702,8 @@ impl RowOutput {
             })
             .transpose()
             .map_err(ScanTaskError::Open)?;
-        let sink =
-            RowSink::open(&rows.send, &rows.columns, catalog).map_err(ScanTaskError::Open)?;
+        let sink = RowSink::open(&rows.send, &rows.columns, catalog, slot_bytes)
+            .map_err(ScanTaskError::Open)?;
         Ok(Self {
             columns,
             top_k,

@@ -18,10 +18,12 @@ pub struct Reduced {
     pub ns: u64,
 }
 
-/// Reduce `streams` of the same schema with production table sizing. `rank` is an aggregate
-/// index of a COUNT, as Q9's ORDER BY c LIMIT 10.
+/// Reduce `streams` of the same schema with production table sizing, writing whole frames
+/// of `emit` when given (a union schema the output pads to). `rank` is an aggregate index of a
+/// COUNT, as Q9's ORDER BY c LIMIT 10.
 pub fn reduce(
     schema: Schema,
+    emit: Option<Schema>,
     streams: &[&[u8]],
     spill_target: u64,
     skip: u64,
@@ -32,7 +34,11 @@ pub fn reduce(
         return Err("a reducer needs a stream".into());
     }
     let limit = Limit { skip, fetch, rank };
-    let config = reduce::sized_config(schema, streams.len(), limit, spill_target, 1)
+    let output = reduce::Output {
+        emit,
+        ..reduce::Output::WHOLE
+    };
+    let config = reduce::sized_config(schema, streams.len(), limit, spill_target, 1, output)
         .map_err(|e| format!("{e:?}"))?;
     let mut r = Reducer::new(config).map_err(|e| format!("{e:?}"))?;
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();

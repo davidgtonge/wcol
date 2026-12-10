@@ -207,7 +207,9 @@ pub(super) fn hash_reducer(
             .filter(|_| rank_fits(reducer.skip, reducer.fetch)),
         ..reducer
     };
-    wcol_exec::tasks::reduce::config(&reducer, 1).map_err(Refusal::Reducer)?;
+    // Its frames' cap is its host's output slot, known when the task opens.
+    let frame_bytes = wcol_aggregate::stream::MAX_FRAME;
+    wcol_exec::tasks::reduce::config(&reducer, 1, frame_bytes).map_err(Refusal::Reducer)?;
     Ok(reducer)
 }
 

@@ -55,6 +55,13 @@ impl Slots {
     }
 }
 
+/// The size of both buffers of a native edge (`docs/native-host.md` §4). They move between
+/// the producer's output port and the consumer's input port, so they are one size: the smaller
+/// of the producer's output share and the consumer's input share.
+pub fn edge_bytes(producer_outputs: usize, consumer_inputs: usize) -> usize {
+    port_bytes(OUTPUT_SLOTS, producer_outputs).min(port_bytes(INPUT_SLOTS, consumer_inputs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +88,25 @@ mod tests {
                 (slots.input / KIB, slots.output / KIB),
                 (input, output),
                 "{ports} ports"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edge_is_the_smaller_of_its_two_shares() {
+        // (producer outputs, consumer inputs, edge KiB)
+        let cases = [
+            (1, 1, 64),
+            (64, 16, 64),
+            (65, 16, 64),
+            (129, 16, 32),
+            (1, 129, 16),
+        ];
+        for (outputs, inputs, edge) in cases {
+            assert_eq!(
+                edge_bytes(outputs, inputs) / KIB,
+                edge,
+                "{outputs} → {inputs}"
             );
         }
     }

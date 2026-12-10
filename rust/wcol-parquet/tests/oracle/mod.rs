@@ -2,7 +2,7 @@
 //! compared row by row with what a test wrote, and whole-file decodes against DuckDB's cached
 //! answers and recorded digests ([`Goldens`]).
 
-pub mod engine;
+pub mod planned;
 
 use std::collections::HashSet;
 
@@ -85,7 +85,7 @@ pub fn fingerprint(column: &Column) -> String {
 
 /// A file's goldens, which the scanner's whole-file decodes are checked against column by
 /// column: DuckDB's fingerprints (`answers/`, see `duckdb_answers.py`), and a digest of every row
-/// (`digests/`). The digests were recorded from the scanner where it matched the engine's scanner
+/// (`digests/`). The digests were recorded from the scanner where it matched the old engine's
 /// row for row; `WCOL_UPDATE_GOLDEN=1` records them again from the scanner.
 pub struct Goldens {
     stem: String,

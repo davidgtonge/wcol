@@ -7,8 +7,8 @@
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
-#[path = "oracle/engine.rs"]
-mod engine;
+#[path = "oracle/planned.rs"]
+mod planned;
 #[allow(dead_code)]
 mod support;
 
@@ -131,7 +131,7 @@ fn decoding_pages_allocates_nothing() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "parquet") {
-                let file = engine::open(&path).unwrap();
+                let file = planned::open(&path).unwrap();
                 for chunk in &file.plan.chunks {
                     chunks.push((file.column_type(chunk), file.chunk_bytes(chunk).to_vec()));
                 }

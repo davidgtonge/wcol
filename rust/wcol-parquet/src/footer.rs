@@ -51,7 +51,7 @@ impl From<Thrift> for FooterError {
 pub enum Unsupported {
     /// Repeated, or with more than one optional level: the scanner reads flat columns only.
     Nested,
-    /// INT96 (3), which the engine rejects too, or a code the format does not define.
+    /// INT96 (3), which nothing in WCOL reads, or a code the format does not define.
     Physical(i32),
     /// A codec the scanner does not decompress, by its Thrift code.
     Codec(i32),
@@ -60,7 +60,7 @@ pub enum Unsupported {
 /// A leaf column, as the schema declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaf {
-    /// The leaf's own name, as the engine names it.
+    /// The leaf's own name, not its path.
     pub name: String,
     /// Its physical type's Thrift code.
     pub physical: i32,

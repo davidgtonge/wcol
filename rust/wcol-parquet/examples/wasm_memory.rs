@@ -4,7 +4,7 @@
 //! grew for each file's scan of every column, against `bytes_for`: past what earlier files
 //! left, so a scan that reuses memory they freed grows it less, or not at all.
 //!
-//! The engine is not used, so this builds for Wasm, where the integration tests cannot.
+//! It uses only `support`, so it builds for Wasm, where the integration tests cannot.
 //!
 //! ```text
 //! cargo +stable build --release --example wasm_memory --target wasm32-wasip1

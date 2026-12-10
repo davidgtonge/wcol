@@ -306,7 +306,7 @@ pub(crate) fn assert_golden(name: &str, bytes: &[u8]) {
     );
 }
 
-/// A key part as a frame holds it, ordered as the engine ordered its keys: NULL, then
+/// A key part as a frame holds it, in key order: NULL, then
 /// integers, floats and bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeyPart {

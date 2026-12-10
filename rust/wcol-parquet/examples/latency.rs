@@ -3,7 +3,7 @@
 //! The clock is virtual. Each read takes `latency + len / BANDWIDTH`, and reads in flight run
 //! at once, independently. Decoding is single-threaded: each step costs the real time it took.
 //! When the scan waits, the clock moves to the next completion. Reads are of up to 2 MiB,
-//! bridging gaps of up to 128 KiB, as the engine's fetch plan; read-ahead may hold
+//! bridging gaps of up to 128 KiB, as the planner's fetch plan; read-ahead may hold
 //! `window - 1` buffers.
 //!
 //! ```text

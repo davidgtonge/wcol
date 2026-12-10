@@ -1,7 +1,7 @@
 //! The stream pool running the reducer, driven as the TypeScript host drives it. Each run is
 //! checked against every group of its scans, as an unranked resident reducer sends them; those
 //! summaries are recorded (`testutil::assert_golden`). Where a test runs its input unranked, the
-//! summary was the engine hash reducer's, group for group.
+//! summary was recorded from the old engine's hash reducer, group for group.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -65,7 +65,7 @@ type Summary = BTreeMap<Vec<KeyPart>, Vec<(u64, Value)>>;
 enum Value {
     /// An integer, a float's bits, or 0 where nothing is read.
     Word(i128),
-    /// A sketch, as the engine encodes it.
+    /// A sketch's bytes.
     Sketch(Vec<u8>),
 }
 

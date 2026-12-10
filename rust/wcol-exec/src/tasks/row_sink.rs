@@ -1,6 +1,6 @@
 //! Where a task's rows go: row frames for the coordinator, row frames by range, Parquet
 //! bytes, or a resident k-means. The scan task's row output and the finaliser's row tail both
-//! write through it, so each writes the bytes the engine's host writes for the same rows.
+//! write through it, so both write the same bytes for the same rows.
 
 use crate::kernels::range::{split_owned_batch, RangePartitionPlan};
 use crate::tasks::iterative::ResidentExec;
@@ -12,9 +12,7 @@ use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSink
 
 use crate::tasks::scan::program::RowSend;
 
-/// Where rows go (`RowSend`), each holding what waits for its ports. Each writes the bytes
-/// the engine's host writes for the same fragment, so the tasks downstream read them as they
-/// do today.
+/// Where rows go (`RowSend`), each holding what waits for its ports.
 pub(crate) enum RowSink {
     /// Row frames on port 0.
     Coordinator(RowBatchWcsEgress),
@@ -30,7 +28,7 @@ pub(crate) enum RowSink {
         bytes: Vec<u8>,
         sent: usize,
     },
-    /// The engine's resident k-means, as its host loads it: the rows' features, then the
+    /// A resident k-means, as the host loads it: the rows' features, then the
     /// moments once they end. It writes no port; the host sends it commands instead.
     Resident(Box<ResidentExec>),
 }
@@ -68,7 +66,7 @@ impl ParquetFile {
     }
 }
 
-/// The engine's sink's limit, which a task would reach only past 8,192 row groups.
+/// The most row groups one Parquet output holds; a task reaches it only past 8,192 row groups.
 const MAX_ROW_GROUPS: usize = 8_192;
 
 /// The encoder's config: row groups of at most `row_group_rows`.

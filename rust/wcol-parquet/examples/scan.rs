@@ -11,8 +11,8 @@
 //! ```
 
 #[allow(dead_code)]
-#[path = "../tests/oracle/engine.rs"]
-mod engine;
+#[path = "../tests/oracle/planned.rs"]
+mod planned;
 #[allow(dead_code)]
 mod support;
 
@@ -133,7 +133,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(support::hits);
     let (bytes, footer) = support::read(&path);
-    let file = engine::open(&path).expect("a readable parquet file");
+    let file = planned::open(&path).expect("a readable parquet file");
     println!(
         "{}: {} rows, {} columns, {} row groups; best of {RUNS}, {}-row batches; \
          reads of {} MiB, {WINDOW} in flight, excluded from memory",

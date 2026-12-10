@@ -4,7 +4,7 @@
 //! COUNT(DISTINCT) shapes send (group, value) pairs, as the scans' combiners do. Approx
 //! distinct shapes send HLL sketches, now and then one dense enough to make its group's sketch
 //! dense. Spilling shapes keep spill runs in memory. Inputs are built before timing.
-//! `tests/sim.rs` checks the outputs against the engine's merge.
+//! `tests/sim.rs` checks the outputs against the oracle's merge (`tests/common/partials.rs`).
 //!
 //! `cargo run --release --example bench [scale] [shape]`; `scale` multiplies every shape's
 //! group counts (default 1), and `shape` runs only the shapes whose name contains it. With

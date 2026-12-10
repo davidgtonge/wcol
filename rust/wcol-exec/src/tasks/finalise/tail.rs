@@ -99,8 +99,8 @@ impl Tail {
         self.push_from(0, batch)
     }
 
-    /// Run `batch` through the steps from `first` into the sink, until a sort holds it. No rows
-    /// reach a step or the sink as nothing, as the engine's operators pass on no empty batch.
+    /// Run `batch` through the steps from `first` into the sink, until a sort holds it. No step
+    /// or sink is given an empty batch.
     fn push_from(&mut self, first: usize, mut batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
         for step in &mut self.steps[first..] {
             if batch.row_count() == 0 {

@@ -14,8 +14,8 @@
 //! sketches   the non-empty sketches, row by row, end to end
 //! ```
 //!
-//! Nothing is compressed: in process a frame is copied once, and between Durable Objects the
-//! engine's stream edge compresses whole frames. [`open`] checks a frame whole, once, so that
+//! Nothing is compressed, in process or between Durable Objects: in process a frame is copied
+//! once. [`open`] checks a frame whole, once, so that
 //! everything after reads it without checks: every key is canonical, every state one the
 //! reducer can hold, and every sketch valid and in its place.
 
@@ -35,8 +35,8 @@ const RANKED: u8 = 1;
 pub const HEADER: usize = 48;
 
 /// A frame's LIMIT (`u32::MAX` for none), OFFSET, and whether its groups were ranked by a
-/// count: what the engine's finalizer applies. Reducers ignore their inputs' labels and stamp
-/// their own.
+/// count: what the reducer that wrote it was given. Reducers ignore their inputs' labels and
+/// stamp their own, and the finaliser applies the query's LIMIT from its own program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label {
     pub limit: u32,

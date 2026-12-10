@@ -1,5 +1,5 @@
 //! `WHERE` predicates as packed row masks over [`WcolBatch`] columns: predicates evaluated once
-//! per dictionary entry, so the engine knows nothing about the source format.
+//! per dictionary entry, so the filter knows nothing about the source format.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::mask::{clear_tail, full_mask, words_for};

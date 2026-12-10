@@ -202,7 +202,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(
         text.specs()[0].kind,
         wcol_aggregate::schema::COUNT_DISTINCT,
-        "the engine's kind tag"
+        "COUNT(DISTINCT)'s kind tag"
     );
 }
 
@@ -259,7 +259,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
 }
 
 #[test]
-fn a_tiny_target_gets_the_engines_floor_which_holds_a_longest_key() {
+fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
     program.spill = Some((1, 0));
     let c = config(&program, 8).unwrap();
@@ -325,7 +325,7 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         )),
         Unsupported::Invalid(_)
     ));
-    // Four sketches do not fit a frame; the engine keeps them.
+    // Four sketches do not fit a frame.
     assert_eq!(
         reject(program(
             &[REGION],

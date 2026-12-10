@@ -10,8 +10,8 @@
 //! - **Stream**: one reducer's final groups, each frame's values sent as it lands. No table, so
 //!   no bound on the input.
 //! - **Rows**: each producer's row frames, decoded with that producer's dictionaries, each
-//!   slot's rows sent as it lands. A sort holds them all, as the engine's coordinator does,
-//!   and so does a late read's join. With no producers the tail ends as the task opens.
+//!   slot's rows sent as it lands. A sort holds them all, and so does a late read's
+//!   join. With no producers the tail ends as the task opens.
 
 use std::collections::HashMap;
 
@@ -73,7 +73,7 @@ pub fn config(
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's
 /// ([`reduce::task_bytes`]), a stream's one frame buffer, or rows' part of a frame a port.
-/// The final values and the row tail allocate as the engine's tail does: a merge's bounded by
+/// The final values and the row tail allocate on top of this: a merge's bounded by
 /// its output, a stream's by a frame, rows' by a slot unless a sort holds them all.
 pub fn task_bytes(
     program: &FinaliseProgram,
@@ -116,7 +116,7 @@ pub(crate) struct Stream {
 /// A row finaliser: each producer's stream, and the scope its rows leave in for each
 /// (port, scope) they arrive in. Producers number their scopes from their own row groups, so
 /// two can send the same scope with different dictionaries; one output stream keeps them
-/// apart, as the engine's coordinator does.
+/// apart.
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     scopes: HashMap<(usize, u32), u32>,

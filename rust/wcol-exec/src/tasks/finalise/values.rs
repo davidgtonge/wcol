@@ -1,6 +1,6 @@
 //! Final values: the merged groups of a finaliser's reducer, partial frames of its output schema,
-//! as the rows the row tail reads, one per group. The engine's finaliser
-//! (`finalized_groups_batch`) is the reference, rule for rule:
+//! as the rows the row tail reads, one per group, by these rules (the goldens, recorded from the
+//! old engine's finaliser, hold them):
 //!
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
 //! - rows in group-key order (NULL first, then by value), so the result does not depend on how
@@ -9,7 +9,7 @@
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
 //!   float aggregates are `f64`; any of these over no rows is NULL. A column whose every group
-//!   is empty is typed as an integer, as the engine has no flag to tell it otherwise;
+//!   is empty is typed as an integer, as the recorded answers have it;
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
 //!   schema when there are no rows.
 //!
@@ -87,7 +87,7 @@ pub fn final_values(schema: &Schema, payloads: &[&[u8]]) -> Result<OwnedWcolBatc
     Ok(batch)
 }
 
-/// The engine's key order: part by part, NULL first, then by value. A part has one type.
+/// The key order: part by part, NULL first, then by value. A part has one type.
 fn cmp_key(a: &[Part], b: &[Part]) -> Ordering {
     let part = |a: &Part, b: &Part| match (a, b) {
         (Part::Null, Part::Null) => Ordering::Equal,
@@ -187,7 +187,7 @@ fn push_aggregate_column<'a>(
         return Ok(());
     }
     let int = matches!(g, Agg::SumInt | Agg::MinInt | Agg::MaxInt);
-    // The engine types a column by its first non-empty state: an all-empty one is an integer.
+    // A column is typed by its first non-empty state: an all-empty one is an integer.
     let integer = int || valid.iter().all(|&v| v == 0);
     if integer && matches!(kind, SUM | MIN | MAX) {
         let wide: Vec<i128> = cells

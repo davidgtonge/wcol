@@ -72,7 +72,7 @@ impl PartialOrd for PartialKeyPart {
     }
 }
 
-/// One aggregate's state: every field the engine kept, flag bit 1 marking an integer.
+/// One aggregate's state as the oracle holds it: every field, flag bit 1 marking an integer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartialStat {
     pub count: u64,

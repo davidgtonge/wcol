@@ -1,7 +1,6 @@
 //! The finaliser in the stream pool, driven as the TypeScript host drives it. A merge's row
-//! frames and every Parquet file are checked against recorded outputs, which were the engine
-//! finaliser's, byte for byte (`testutil::assert_golden`); row inputs against rows worked out
-//! here.
+//! frames and every Parquet file are checked byte for byte against outputs recorded from the
+//! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::Reducer;
@@ -74,24 +73,24 @@ fn query(group_by: &'static [u32], aggregates: fn() -> Vec<AggExpr>) -> Query {
 }
 
 #[test]
-fn grouped_rows_equal_the_engines() {
+fn grouped_rows_equal_their_golden() {
     assert_rows("finalise_grouped", GROUPS, &scans(GROUPS, 3, 5000));
 }
 
 #[test]
-fn rows_without_group_by_equal_the_engines() {
+fn rows_without_group_by_equal_their_golden() {
     let q = query(&[], crate::testutil::aggregates);
     assert_rows("finalise_ungrouped", q, &scans(q, 2, 5000));
 }
 
 #[test]
-fn a_float_key_orders_as_the_engines() {
+fn a_float_key_orders_as_its_golden() {
     let q = query(&[PRICE], || vec![agg(AggKind::CountStar, None)]);
     assert_rows("finalise_float_key", q, &scans(q, 2, 5000));
 }
 
 #[test]
-fn count_distinct_pairs_fold_as_the_engines() {
+fn count_distinct_pairs_fold_as_their_goldens() {
     let grouped = query(&[REGION], || {
         vec![
             agg(AggKind::CountDistinct, Some(USER)),
@@ -105,7 +104,7 @@ fn count_distinct_pairs_fold_as_the_engines() {
 }
 
 #[test]
-fn approx_distinct_estimates_as_the_engines() {
+fn approx_distinct_estimates_as_its_golden() {
     let q = query(&[REGION], || {
         vec![
             agg(AggKind::ApproxDistinct, Some(USER)),
@@ -174,7 +173,7 @@ fn edge_query(group_by: &'static [u32]) -> Query {
 }
 
 #[test]
-fn a_sum_past_i64_is_text_and_an_all_null_float_column_an_integer_one_as_the_engines() {
+fn a_sum_past_i64_is_text_and_an_all_null_float_column_an_integer_one() {
     // About 100 rows of 1e17 a group in each input: sums past i64 in every group.
     let q = edge_query(&[REGION]);
     let past_i64 = batches_of(q, |_| Some(100_000_000_000_000_000));
@@ -185,7 +184,7 @@ fn a_sum_past_i64_is_text_and_an_all_null_float_column_an_integer_one_as_the_eng
 }
 
 #[test]
-fn a_key_column_of_only_nulls_is_an_integer_one_as_the_engines() {
+fn a_key_column_of_only_nulls_is_an_integer_one() {
     // URL, a text key, is NULL in every row.
     let q = edge_query(&[URL, REGION]);
     assert_rows("finalise_null_key", q, &batches_of(q, |r| Some(r as i64)));
@@ -231,7 +230,7 @@ fn sort(column: u32, descending: bool) -> SortKey {
 }
 
 #[test]
-fn a_projection_sort_and_limit_equal_the_engines() {
+fn a_projection_sort_and_limit_equal_their_golden() {
     // GROUP BY URL, REGION: keys at 0 and 1, COUNT(*) at 2, MAX(PRICE) at 5.
     let inputs = scans(GROUPS, 3, 5000);
     let limits = [(3, Some(10)), (0, None), (0, Some(0)), (1 << 40, Some(5))];
@@ -267,7 +266,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
 }
 
 #[test]
-fn parquet_bytes_equal_the_engines_with_rows_and_without() {
+fn parquet_bytes_equal_their_goldens_with_rows_and_without() {
     let (q, parquet) = parquet_query();
     let steps = vec![
         CoordinatorStep::Sort(vec![sort(1, true)]),
@@ -286,7 +285,7 @@ fn parquet_bytes_equal_the_engines_with_rows_and_without() {
 }
 
 #[test]
-fn a_streamed_shard_export_equals_the_engines() {
+fn a_streamed_shard_export_equals_its_golden() {
     // One reducer's final groups: each USER once, a batch of 300 per frame.
     let q = query(&[USER], || {
         vec![
@@ -353,7 +352,7 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
 }
 
 #[test]
-fn a_merge_past_its_table_spills_natively_and_matches_the_engine() {
+fn a_merge_past_its_table_spills_natively_and_matches_its_golden() {
     let (p, inputs) = past_the_table();
     let mut host = SpillHost::default();
     let rows = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
@@ -363,7 +362,7 @@ fn a_merge_past_its_table_spills_natively_and_matches_the_engine() {
         host.runs.keys().all(|k| k.starts_with(&session)),
         "its partition's runs"
     );
-    // The engine's rows, merged in one table.
+    // The recorded rows, as one table merges them.
     assert_golden("finalise_past_table", &rows);
 }
 
@@ -616,7 +615,7 @@ fn each_producers_dictionaries_stay_its_own() {
 }
 
 #[test]
-fn row_parquet_bytes_equal_the_engines() {
+fn row_parquet_bytes_equal_their_golden() {
     let input = vec![row_batches(|b, r| (b * 300 + r) as i64)];
     let column = |name: &str| ExportColumn {
         name: name.into(),

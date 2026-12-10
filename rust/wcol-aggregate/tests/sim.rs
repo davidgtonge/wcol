@@ -1,6 +1,6 @@
 //! A simulated host drives the reducer through arbitrary fragmentation, stream interleaving,
 //! spill boundaries, deferred and stale completions and failures. Inputs are nodes' partials as
-//! partial frames, and the engine's partial merge, kept in `common/partials.rs`, is the oracle.
+//! partial frames, and the old engine's partial merge, kept in `common/partials.rs`, is the oracle.
 //!
 //! Float sums use whole numbers so they are exact in any order: the reducer and the oracle
 //! merge in different orders, and only rounding could tell them apart. MIN and MAX of floats
@@ -356,7 +356,7 @@ fn frame_count(stream: &[u8]) -> usize {
 enum Value {
     Int(i128),
     FloatBits(u64),
-    /// A sketch's bytes, as the engine encodes it.
+    /// A sketch's bytes, as the oracle encodes it.
     Sketch(Vec<u8>),
 }
 
@@ -420,7 +420,7 @@ fn oracle(aggs: &[Agg], payloads: &[PartialSnapshot]) -> (Summary, u64) {
     (summary, merged.passed_rows)
 }
 
-/// The groups of `all` a reducer under `limit` outputs, restated from the engine: with a rank
+/// The groups of `all` a reducer under `limit` outputs: with a rank
 /// and a limit below `u32::MAX`, the `offset + limit` (each clamped to `u32`) with the highest
 /// count, ties going to the smaller canonical key; every group when that is 0 or covers them.
 fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
@@ -444,7 +444,7 @@ fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
         .collect()
 }
 
-/// The output of a reducer of `schema`: Partial frames, read as the engine reads them, then
+/// The output of a reducer of `schema`: Partial frames, read as the oracle reads them, then
 /// exactly one End frame.
 fn output_snapshots(schema: &Schema, bytes: &[u8]) -> Vec<PartialSnapshot> {
     let mut snaps = Vec::new();
@@ -839,7 +839,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
 // --- Tests -------------------------------------------------------------------------------------
 
 #[test]
-fn matches_the_engine_across_fragmentation_interleaving_and_spills() {
+fn matches_the_oracle_across_fragmentation_interleaving_and_spills() {
     let mut rng = Rng(42);
     let streams: Vec<_> = (0..3)
         .map(|_| input(&mut rng, Keys::Numeric, 4, 150, 120))
@@ -914,7 +914,7 @@ fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
 }
 
 #[test]
-fn string_keys_match_the_engine_through_spills_and_small_arenas() {
+fn string_keys_match_the_oracle_through_spills_and_small_arenas() {
     let mut rng = Rng(77);
     let keys = Keys::Strings;
     let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 4, 150, 400)).collect();
@@ -1132,7 +1132,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
         (Limit::default(), NO_LABEL),
         (limit(1000, Some(10), Some(0)), (10, 1000, true)),
         (limit(0, None, Some(0)), (u32::MAX, 0, true)),
-        // As the engine's: counts past `u32` saturate.
+        // Counts past `u32` saturate.
         (
             limit(1 << 32, Some(1 << 32), None),
             (u32::MAX, u32::MAX, false),
@@ -1183,7 +1183,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         limit(0, Some(1 << 32)),
         limit(5, None),
     ];
-    // Where the engine never cuts (`keep` 0, a limit past `u32`, or none), nothing is held for
+    // Where nothing is cut (`keep` 0, a limit past `u32`, or none), nothing is held for
     // the cut.
     let unranked = config(grouped_schema(), 3, 100, 64, 8);
     for limit in [limits[4], limits[6], limits[7]] {
@@ -1623,7 +1623,7 @@ fn distinct_snapshot(
     }
 }
 
-/// The groups the engine's reducer outputs for these pair partials: it merges them, then folds
+/// The groups the oracle outputs for these pair partials: it merges them, then folds
 /// each group's pairs. Also how many pairs there are.
 fn distinct_oracle(payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
     let mut snaps = payloads.iter().cloned();
@@ -1636,7 +1636,7 @@ fn distinct_oracle(payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
 }
 
 #[test]
-fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
+fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     let unranked = Limit::default();
     let top = Limit {
         skip: 3,
@@ -1677,7 +1677,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
                 assert_same(&got, &expect, &case);
                 assert_eq!(passed, expect_passed, "{case}");
                 assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
-                // Stamped as the engine stamps folded counts: no limit, no offset.
+                // Folded counts are stamped with no limit and no offset.
                 let label = (u32::MAX, 0, limit.rank.is_some());
                 assert!(
                     output_labels(&pairs.schema(), &out)
@@ -1691,7 +1691,7 @@ fn count_distinct_matches_the_engine_resident_spilled_and_ranked() {
 }
 
 #[test]
-fn a_count_distinct_over_no_rows_outputs_what_the_engine_does() {
+fn a_count_distinct_over_no_rows_outputs_what_the_oracle_does() {
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None); 4])]);
@@ -1850,8 +1850,8 @@ fn sketch_snapshot(rng: &mut Rng, shape: Approx, rows: usize, groups: usize) -> 
 /// What the reducer must output for these partials, their passed rows, and the rows the reducer
 /// holds: groups, or pairs.
 ///
-/// A2 to A4: the engine's merge, its sketches byte for byte. Pairs: the engine's final answer
-/// (`finalize_groups`), as the reducer's output must finalize to it. Not the engine's reducer,
+/// A2 to A4: the oracle's merge, its sketches byte for byte. Pairs: the oracle's final answer
+/// (`finalize_groups`), as the reducer's output must finalize to it. Not the oracle's reducer,
 /// whose fold (`distinct_counts_snapshot`) replaces a sketch with its estimate and drops it, so
 /// the finalizer then estimates an empty sketch.
 fn approx_oracle(shape: Approx, payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
@@ -1941,7 +1941,7 @@ fn small_sketches_fill_output_frames() {
 }
 
 #[test]
-fn approx_distinct_matches_the_engine_resident_and_spilled() {
+fn approx_distinct_matches_the_oracle_resident_and_spilled() {
     let shapes = [Approx::A2, Approx::A3, Approx::A4, Approx::Pairs];
     for (seed, shape) in shapes.into_iter().enumerate() {
         let mut rng = Rng(90 + seed as u64);

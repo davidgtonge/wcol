@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::page_header;
-use oracle::{engine, Column, Values};
+use oracle::{planned, Column, Values};
 use support::{compress, uleb, v1_header, v2_header, Rng};
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
@@ -125,7 +125,7 @@ fn read(
 /// Leaf `leaf` of `file`, every row group, as `page.rs` decodes it; with `rewritten`, after
 /// rewriting its pages (see [`rewrite`]).
 fn decode(
-    file: &engine::File,
+    file: &planned::File,
     leaf: usize,
     rng: &mut Rng,
     rewritten: Option<&mut Rewritten>,
@@ -238,7 +238,7 @@ fn decode(
 }
 
 fn check_file(path: &Path, rng: &mut Rng, mut rewritten: Option<&mut Rewritten>) {
-    let file = engine::open(path).unwrap();
+    let file = planned::open(path).unwrap();
     let mut goldens = oracle::Goldens::of(path);
     for leaf in 0..file.plan.leaves.len() {
         let ours = decode(&file, leaf, rng, rewritten.as_deref_mut());

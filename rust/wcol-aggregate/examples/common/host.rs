@@ -53,7 +53,7 @@ pub struct RunStats {
 /// The config every example runs the reducer with.
 pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
     // Each group's fixed key bytes, and 64 bytes of string values on average; never less than
-    // one longest key. Sketches as the engine plans them: 256 bytes each, never less than one
+    // one longest key. Sketches as the reduce task plans them: 256 bytes each, never less than one
     // row's longest.
     let strings = if schema.string_parts() > 0 { 64 } else { 0 };
     let per_group = schema.key_fixed() + strings;

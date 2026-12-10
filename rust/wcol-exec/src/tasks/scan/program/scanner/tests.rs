@@ -111,12 +111,12 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
 }
 
 #[test]
-fn a_scan_holds_the_scanner_the_engines_dictionaries_and_its_row_ids() {
+fn a_scan_holds_the_scanner_a_dictionary_copy_and_its_row_ids() {
     let mut footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
     let scanner = bytes_for(&footer.footer, &scan_config(&scan, 2, 1024)).unwrap();
-    // `url`, the one column with a dictionary, holds byte arrays, which the engine copies as
-    // the scanner charged them, in two `Arc` blocks.
+    // `url`, the one column with a dictionary, holds byte arrays, which a copy holds as the
+    // scanner charged them, in two `Arc` blocks.
     let arc = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
     let dictionaries = scan.dictionary_bytes as usize + 2 * arc;
     assert!(scan.dictionary_bytes > 0);

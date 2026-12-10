@@ -1,4 +1,5 @@
-//! Node Wasm. The relocations below keep the engine's allocation, error and telemetry FFI.
+//! Node Wasm. The statics below keep `wcol-exec`'s exports linked: allocation, errors and
+//! telemetry, and the stream pool.
 
 #![deny(unused, dead_code)]
 

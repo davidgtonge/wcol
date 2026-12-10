@@ -88,10 +88,10 @@ pub struct Config {
 
 /// The query's LIMIT as the planner gives the reducer: rows to skip, rows to fetch, and the
 /// aggregate whose count ranks the groups (`ORDER BY count DESC`). Every output partial is
-/// labelled with it as the engine labels them; inputs' own labels are ignored.
+/// labelled with it; inputs' own labels are ignored.
 ///
-/// A rank under a limit keeps only the `skip + fetch` groups with the highest count, as the
-/// engine's reducer does, and holds that many 8-byte counts to find them, which
+/// A rank under a limit keeps only the `skip + fetch` groups with the highest count, and holds
+/// that many 8-byte counts to find them, which
 /// [`Reducer::bytes_for`] counts. A host whose budget that exceeds plans the reducer without the
 /// rank: the finalizer cuts the same groups, from more of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -910,7 +910,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     let frame_rows = frame::max_rows(s, MAX_PAYLOAD).max(frame::max_rows(out, MAX_PAYLOAD));
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
-    // As the engine stamps it: counts past `u32` saturate.
+    // Counts past `u32` saturate.
     let label = frame::Label {
         limit: limit
             .fetch
@@ -918,7 +918,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         offset: u32::try_from(limit.skip).unwrap_or(u32::MAX),
         ranked: limit.rank.is_some(),
     };
-    // As the engine cuts: only under a limit below `u32::MAX`, to the label's `offset + limit`
+    // A cut only under a limit below `u32::MAX`, to the label's `offset + limit`
     // groups, and not at all when that is 0.
     let rank = match limit.rank {
         Some(agg) if label.limit != u32::MAX => {
@@ -931,7 +931,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     };
     let (label, folded_key) = match s.keys() {
         Keys::Groups(_) => (label, None),
-        // The engine stamps folded COUNT(DISTINCT)s with no limit or offset: a group's values
+        // Folded COUNT(DISTINCT)s are stamped with no limit or offset: a group's values
         // may be spread over reducers, each sending its own count for the finalizer to sum.
         Keys::Pairs { output, .. } => {
             let label = frame::Label {

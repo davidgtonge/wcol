@@ -1,4 +1,4 @@
-//! Native batch clocks for source split, and for the engine's tasks. Wasm has no clock here,
+//! Native batch clocks for source split, and for the tasks that scan. Wasm has no clock here,
 //! where `Instant::now` panics, so the counters stay 0.
 
 #[cfg(not(target_arch = "wasm32"))]

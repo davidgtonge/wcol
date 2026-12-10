@@ -8,8 +8,8 @@
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
-#[path = "../tests/oracle/engine.rs"]
-mod engine;
+#[path = "../tests/oracle/planned.rs"]
+mod planned;
 
 use std::path::PathBuf;
 
@@ -35,7 +35,7 @@ fn main() {
     let batch: u64 = args
         .next()
         .map_or(32_768, |b| b.parse().expect("batch rows"));
-    let file = engine::open(&path).expect("a readable parquet file");
+    let file = planned::open(&path).expect("a readable parquet file");
     // Each column's data pages in row order, and its largest dictionary page.
     let columns = file.plan.leaves.len();
     let mut pages: Vec<Vec<Page>> = (0..columns).map(|_| Vec::new()).collect();

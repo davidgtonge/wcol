@@ -6,9 +6,9 @@ license = "MIT"
 description = "Parquet read and write: the sans-I/O scanner, the footer plan, and the encoder"
 publish = false
 
-# gzip pages, on by default so that the crate's own tests cover them. The engine turns the
-# default off and asks for gzip with its own `gzip` feature, so its default Wasm stays Snappy
-# only; without it, gzip chunks are unsupported, an error when a scan opens.
+# gzip pages, on by default so that the crate's own tests cover them. `wcol-exec` turns the
+# default off and asks for gzip with its own `gzip` feature, so the default node Wasm stays
+# Snappy only; without it, gzip chunks are unsupported, an error when a scan opens.
 [features]
 default = ["gzip"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
@@ -21,11 +21,9 @@ simd = ["wcol-predicate/simd"]
 miniz_oxide = { version = "0.8.9", default-features = false, optional = true }
 # The gzip trailer's CRC-32, with the CPU's CRC instructions where it has them (30 GB/s against
 # 1.2 GB/s for a safe table method, measured on 236 MB). Its `unsafe` is confined to those
-# instruction paths; elsewhere, Wasm included, it uses a table. The engine already depends on it
-# through `flate2`.
+# instruction paths; elsewhere, Wasm included, it uses a table.
 crc32fast = { version = "1.5", optional = true }
-# Page headers (and, later, the footer): an allocation-free Thrift Compact reader. The engine
-# reads its headers with it too.
+# Page headers and the footer: an allocation-free Thrift Compact reader.
 compact-parquet-thrift = "0.4.0"
 wcol-predicate = { path = "../wcol-predicate" }
 # The encoder writes batches.

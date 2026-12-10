@@ -14,8 +14,8 @@
 //!
 //! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one shape
 //! per instance gives that shape's own high-water mark. Inputs are encoded by the reducer itself,
-//! so nothing from the engine (which installs its own Wasm allocator) is linked. Natively it runs
-//! too, without the linear-memory figures.
+//! so nothing from `wcol-exec` (whose Wasm builds install their own allocator) is linked.
+//! Natively it runs too, without the linear-memory figures.
 
 #[path = "common/host.rs"]
 mod host;

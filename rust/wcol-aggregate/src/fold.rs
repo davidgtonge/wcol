@@ -2,8 +2,7 @@
 //!
 //! Each pair contributes to its group: 1 to each COUNT(DISTINCT) when its value is present and
 //! it counted a row, else 0, and its other aggregates as they are. Merging the contributions of
-//! a group's pairs with [`crate::agg::merge_row`] gives the group, as the engine's
-//! `finalize_groups` folds them.
+//! a group's pairs with [`crate::agg::merge_row`] gives the group.
 //!
 //! A pair must be complete before it contributes: the same pair in two spill runs is one value,
 //! but its two records would contribute twice. So only a final pass folds.

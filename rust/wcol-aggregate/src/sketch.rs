@@ -6,8 +6,8 @@
 //! A sketch is sparse (tag [`SPARSE`], a `u32` count, then 3-byte `(register u16, rank u8)`
 //! entries sorted by register, at most [`SPARSE_MAX`]) or dense (tag [`DENSE`], then
 //! [`REGISTERS`] register bytes). It is dense exactly when more than [`SPARSE_MAX`] registers
-//! are set: the engine densifies only then, and so does [`merge`]. Stored bytes are therefore
-//! the bytes the engine would send.
+//! are set, and [`merge`] densifies only then. So a sketch's bytes depend only on its
+//! registers, however it was built (the test model, `tests/common/hll.rs`, agrees).
 //!
 //! Sketches here are valid: decoding checks what arrives (every rank at most [`MAX_RANK`](crate::agg::MAX_RANK)),
 //! and [`merge`] keeps them so.
@@ -26,7 +26,7 @@ use crate::{filled, ConfigError};
 
 pub const SPARSE: u8 = 0;
 pub const DENSE: u8 = 1;
-/// The most entries a sparse sketch has; the engine densifies one that would have more.
+/// The most entries a sparse sketch has; one that would have more is dense.
 pub const SPARSE_MAX: usize = REGISTERS / 3;
 /// A sparse sketch's tag and count: the bytes its length follows from.
 pub const HEAD: usize = 1 + 4;
@@ -179,8 +179,8 @@ pub fn get(bytes: &[u8], slot: Slot) -> &[u8] {
 }
 
 /// The distinct count `sketch` estimates: the standard estimator, with the small-range
-/// correction while registers are still empty. It sums in register order, as the engine did, so
-/// the estimate is the same to the bit.
+/// correction while registers are still empty. It sums in register order, so
+/// the estimate is the same to the bit wherever it is taken.
 pub fn estimate(sketch: &[u8]) -> f64 {
     let m = REGISTERS as f64;
     let alpha = 0.7213 / (1.0 + 1.079 / m);
@@ -509,7 +509,7 @@ mod tests {
     use crate::testutil::Rng;
 
     /// A valid sketch of `set` registers at random ranks: sparse up to [`SPARSE_MAX`], else
-    /// dense, as the engine would hold it.
+    /// dense, as the test model holds it.
     fn sketch(rng: &mut Rng, set: usize) -> Vec<u8> {
         let mut registers = BTreeMap::new();
         while registers.len() < set {
@@ -534,8 +534,8 @@ mod tests {
         out
     }
 
-    /// The engine's merge of `a` and `b`, as its encoding.
-    fn engine(a: &[u8], b: &[u8]) -> Vec<u8> {
+    /// The test model's merge of `a` and `b`, as its encoding.
+    fn model(a: &[u8], b: &[u8]) -> Vec<u8> {
         let (mut a, _) = Hll::decode(a).unwrap();
         a.merge(&Hll::decode(b).unwrap().0);
         let mut out = Vec::new();
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn an_estimate_is_the_engines_to_the_bit() {
+    fn an_estimate_is_the_models_to_the_bit() {
         let mut rng = Rng::new(11);
         for set in [
             0,
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_sketches_as_the_engine_inserts_it() {
+    fn a_value_sketches_as_the_model_inserts_it() {
         let mut rng = Rng::new(7);
         let edges = [0, 1, -1, i64::MIN, i64::MAX, 1 << 40];
         let values: Vec<i64> = edges
@@ -615,7 +615,7 @@ mod tests {
             slot = Some(merge(&mut arena, slot, &of_value(v)).unwrap());
             all.insert_i64(v);
         }
-        // Merged, they are the engine's sketch of them all: dense, past `SPARSE_MAX` registers.
+        // Merged, they are the model's sketch of them all: dense, past `SPARSE_MAX` registers.
         let mut expect = Vec::new();
         all.encode(&mut expect);
         assert_eq!(get(arena.bytes(), slot.unwrap()), &expect[..]);
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_hash_with_nothing_past_its_register_ranks_highest() {
-        // No real value is known to hash so; the engine gives it `MAX_RANK`.
+        // No real value is known to hash so; it ranks `MAX_RANK`.
         assert_eq!(
             of_hash(0x2abc << 50),
             [SPARSE, 1, 0, 0, 0, 0xbc, 0x2a, MAX_RANK]
@@ -634,14 +634,14 @@ mod tests {
     }
 
     /// Merge each of `sketches` in turn into one slot, checking every step against the
-    /// engine's merge and the bytes it allocates against [`growth`].
+    /// model's merge and the bytes it allocates against [`growth`].
     fn fold(arena: &mut Arena, sketches: &[Vec<u8>]) -> Option<Slot> {
         let mut slot = None;
         let mut expect = EMPTY.to_vec();
         for src in sketches {
             let (before, growth) = (arena.used(), growth(arena, slot, src));
             slot = Some(merge(arena, slot, src).unwrap());
-            expect = engine(&expect, src);
+            expect = model(&expect, src);
             let got = get(arena.bytes(), slot.unwrap());
             assert_eq!(got, &expect[..], "{} and {} bytes", got.len(), src.len());
             assert_eq!(arena.used() - before, growth);
@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_match_the_engines_pair_by_pair() {
+    fn merges_match_the_models_pair_by_pair() {
         let mut rng = Rng::new(1);
         let sizes = [0, 1, 3, 40, 1_000, 5_460, 5_461, 5_462, 9_000, REGISTERS];
         for &a in &sizes {
@@ -662,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn a_growing_sketch_matches_the_engines_at_every_step() {
+    fn a_growing_sketch_matches_the_models_at_every_step() {
         let mut rng = Rng::new(2);
         // Mostly small partials, now and then a large or dense one: in place, growing through
         // every capacity, densifying, then raised in place.
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sparse_boundary_is_the_engines() {
+    fn the_sparse_boundary_is_the_models() {
         let mut rng = Rng::new(3);
         let mut registers: BTreeMap<usize, u8> = BTreeMap::new();
         while registers.len() < SPARSE_MAX + 1 {

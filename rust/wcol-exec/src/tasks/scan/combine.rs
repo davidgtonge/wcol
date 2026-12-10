@@ -7,7 +7,7 @@
 //! the same key, and with one dictionary column as the key, a row points at its entry's key, so
 //! only new keys are written. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
-//! the engine's rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
+//! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
 //! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
 //! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx distinct
 //! sketches a number, a float by its order key.
@@ -1355,7 +1355,7 @@ fn input<'c>(
     })
 }
 
-/// One row's value of a column, in the engine's shapes.
+/// One row's value of a column: integers as `i64`, floats as `f64`, byte arrays as slices.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Value<'a> {
     Null,

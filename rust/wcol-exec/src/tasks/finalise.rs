@@ -35,7 +35,7 @@ pub struct FinaliseProgram {
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
     /// The row tail over one row per group, keys at columns `0..k` and aggregate values at
-    /// `k + i`, as the engine's finaliser sees them.
+    /// `k + i`.
     pub steps: Vec<CoordinatorStep>,
 }
 

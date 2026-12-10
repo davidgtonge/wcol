@@ -1,5 +1,5 @@
-//! A Parquet file in memory with the engine's footer plan of it, which the planner uses: the
-//! test files' column chunks, and the column types the scanner is given for them.
+//! A Parquet file in memory with its footer plan (`wcol_parquet::footer_plan`), as the planner
+//! reads it: the test files' column chunks, and the column types the scanner is given for them.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -38,7 +38,7 @@ impl File {
         &self.bytes[start..start + chunk.pages.len as usize]
     }
 
-    /// What the scanner needs to know of `chunk`'s column, from the engine's footer plan.
+    /// What the scanner needs to know of `chunk`'s column, from the footer plan.
     pub fn column_type(&self, chunk: &Chunk) -> ColumnType {
         let leaf = &self.plan.leaves[chunk.leaf as usize];
         let physical = match leaf.physical {

@@ -9,8 +9,8 @@ columns are FIXED_LEN_BYTE_ARRAY(16): u_low dictionary-encoded, u_high PLAIN.
     nulls_v2.parquet   Parquet 2 encodings, uncompressed: DELTA_BINARY_PACKED,
                        DELTA_LENGTH_BYTE_ARRAY and dictionary. DuckDB still writes V1 page
                        headers; the only V2 pages are in the repository's shared fixtures. No
-                       DOUBLE: DuckDB writes it as BYTE_STREAM_SPLIT, which the engine (the
-                       oracle) does not decode.
+                       DOUBLE: DuckDB writes it as BYTE_STREAM_SPLIT, which the scanner
+                       does not decode.
     nulls_gzip.parquet data pages V1, gzip.
 Then refresh the oracle's answers with tests/oracle/duckdb_answers.py.
 """

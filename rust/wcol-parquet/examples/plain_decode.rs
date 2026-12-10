@@ -8,8 +8,8 @@
 //! ```
 
 #[allow(dead_code)]
-#[path = "../tests/oracle/engine.rs"]
-mod engine;
+#[path = "../tests/oracle/planned.rs"]
+mod planned;
 
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ fn main() {
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_2m.parquet")
         });
-    let file = engine::open(&path).expect("a readable parquet file");
+    let file = planned::open(&path).expect("a readable parquet file");
     let leaf = file
         .plan
         .leaves

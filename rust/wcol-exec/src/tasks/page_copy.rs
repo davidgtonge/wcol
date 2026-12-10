@@ -236,7 +236,7 @@ fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
 }
 
 /// No values, typed as the column, so the footer declares each column's physical type. The
-/// catalog carries no converted types: byte arrays are UTF-8, as the engine writes them.
+/// catalog carries no converted types, so byte arrays are written as UTF-8.
 fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
     Ok(match column.physical {
         0 => ColumnValues::Bool(&[]),

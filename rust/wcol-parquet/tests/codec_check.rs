@@ -4,8 +4,8 @@
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
-#[path = "oracle/engine.rs"]
-mod engine;
+#[path = "oracle/planned.rs"]
+mod planned;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
         (rng % n as u64) as usize
     };
     for path in files {
-        let file = engine::open(&path).unwrap();
+        let file = planned::open(&path).unwrap();
         for chunk in file
             .plan
             .chunks

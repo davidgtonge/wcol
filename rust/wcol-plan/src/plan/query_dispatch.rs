@@ -40,7 +40,7 @@ pub struct NodeProgram {
     pub work: Option<TaskWork>,
 }
 
-/// Parquet leaves as the batch engine's catalog: BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY are text.
+/// Parquet leaves as the tasks' catalog: BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY are text.
 pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
     footer
         .leaves

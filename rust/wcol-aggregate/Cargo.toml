@@ -7,7 +7,7 @@ description = "Aggregation: the group table, aggregates and sketches, the combin
 publish = false
 
 [dependencies]
-# The engine's sketch hash, so a sketch built here equals the engine's bit for bit.
+# The sketch hash: every worker's sketches, and the recorded answers, hash values with xxh3.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]

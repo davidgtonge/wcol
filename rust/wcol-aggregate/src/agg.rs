@@ -11,10 +11,10 @@
 //! decided when the result is written, not here.
 //!
 //! `approx_count_distinct` keeps a [`Agg::Sketch`]: its count, and the [`Slot`] where its
-//! sketch, the engine's encoding, lies in the bytes of the row's holder: a frame's payload, a
-//! run record, or the [`Arena`] of a table or a group. Rows stay a fixed number of words;
-//! sketches cost what they encode in ([sparse sketches](../docs/sparse-sketches.md)). A row
-//! whose sketch merges needs its holder's arena, and the source's bytes.
+//! sketch, in the encoding `sketch.rs` defines, lies in the bytes of the row's holder: a frame's
+//! payload, a run record, or the [`Arena`] of a table or a group. Rows stay a fixed number of
+//! words; sketches cost what they encode in ([sparse sketches](../docs/sparse-sketches.md)). A
+//! row whose sketch merges needs its holder's arena, and the source's bytes.
 
 use core::ops::Range;
 
@@ -47,7 +47,7 @@ impl Agg {
     }
 }
 
-/// A sketch's registers: the engine's precision of 14 bits.
+/// A sketch's registers: a precision of 14 bits, the same in every worker so that sketches merge.
 pub const REGISTERS: usize = 1 << 14;
 
 /// The highest rank a register holds: one more than the 50 hash bits left after the 14 that
@@ -284,7 +284,7 @@ fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
-        // In arrival order, as the engine's reducer adds: the last bits can differ between runs
+        // In arrival order: the last bits can differ between runs
         // (`docs/hosting.md`, known properties).
         Agg::SumFloat => d[1] = (f64::from_bits(d[1]) + f64::from_bits(s[1])).to_bits(),
         Agg::MinFloat => d[1] = d[1].min(s[1]),
@@ -766,7 +766,7 @@ fn floats(
 }
 
 /// Row `i`'s value of `input` as a sketch hashes it, `None` when NULL: an integer as it is, a
-/// float by its order key, as the engine sketches it. `Mismatch` for an input with no values.
+/// float by its order key. `Mismatch` for an input with no values.
 fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
     use Input::*;
     let (present, value) = match input {
@@ -1166,8 +1166,8 @@ mod tests {
         );
     }
 
-    /// The engine's sketch of `values`, encoded.
-    fn engine_sketch(values: impl IntoIterator<Item = i64>) -> (Hll, Vec<u8>) {
+    /// The test model's sketch of `values`, encoded.
+    fn model_sketch(values: impl IntoIterator<Item = i64>) -> (Hll, Vec<u8>) {
         let mut hll = Hll::new();
         for v in values {
             hll.insert_i64(v);
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn sketches_merge_as_the_engines_do() {
+    fn sketches_merge_as_the_model_does() {
         let mut rng = Rng::new(11);
         // Empty, sparse and dense sketches, overlapping or not, and ranks up to the highest.
         let sizes = [0, 1, 40, 3_000, 5_461, 5_462, 20_000, 200_000];
@@ -1208,18 +1208,18 @@ mod tests {
         for &a in &sizes {
             for &b in &sizes {
                 let start = rng.below(100_000) as i64;
-                let (mut engine, ours) = engine_sketch(0..a);
-                let (theirs, other) = engine_sketch(start..start + b);
+                let (mut model, ours) = model_sketch(0..a);
+                let (theirs, other) = model_sketch(start..start + b);
                 arena.clear();
                 let mut row = vec![0; 2];
                 let (first, bytes) = sketch_row(&[Agg::Sketch], &[a as u64 + 1], &[&ours]);
                 merge_row(&[Agg::Sketch], &mut row, &mut arena, &first, &bytes).unwrap();
                 let (src, bytes) = sketch_row(&[Agg::Sketch], &[b as u64 + 1], &[&other]);
                 merge_row(&[Agg::Sketch], &mut row, &mut arena, &src, &bytes).unwrap();
-                engine.merge(&theirs);
+                model.merge(&theirs);
                 assert_eq!(
                     sketch_in(&row, arena.bytes()),
-                    encoded(&engine),
+                    encoded(&model),
                     "{a} and {b}"
                 );
                 assert_eq!(row[0], (a + b + 2) as u64);
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn an_empty_sketch_state_takes_the_other_and_its_stale_slot_is_ignored() {
-        let (_, sketch) = engine_sketch(0..9_000);
+        let (_, sketch) = model_sketch(0..9_000);
         let aggs = [Agg::Sketch];
         let (full, bytes) = sketch_row(&aggs, &[9_000], &[&sketch]);
         // A stale slot reaching past any holder's bytes.
@@ -1253,8 +1253,8 @@ mod tests {
     #[test]
     fn a_full_arena_leaves_the_row_and_the_arena_unchanged() {
         let aggs = [Agg::Count, Agg::Sketch, Agg::Sketch];
-        let (_, small) = engine_sketch(0..3);
-        let (_, dense) = engine_sketch(0..20_000);
+        let (_, small) = model_sketch(0..3);
+        let (_, dense) = model_sketch(0..20_000);
         let (first, bytes) = sketch_row(&aggs, &[1, 1, 1], &[&small, &small]);
         let place = |arena: &mut Arena| {
             let mut row = vec![0; row_words(&aggs)];
@@ -1287,8 +1287,8 @@ mod tests {
     #[test]
     fn a_sketch_beside_other_aggregates_merges_and_overflows_as_they_do() {
         let aggs = [Agg::Count, Agg::Sketch, Agg::SumInt];
-        let (_, a) = engine_sketch(0..10);
-        let (_, b) = engine_sketch(5..50);
+        let (_, a) = model_sketch(0..10);
+        let (_, b) = model_sketch(5..50);
         let build = |count: u64, sketch: &[u8]| {
             let (mut row, bytes) = sketch_row(&aggs[..2], &[count, count], &[sketch]);
             row.extend([0; 3]);
@@ -1301,7 +1301,7 @@ mod tests {
         merge_row(&aggs, &mut dst, &mut arena, &src, &bytes).unwrap();
         let (src, bytes) = build(45, &b);
         merge_row(&aggs, &mut dst, &mut arena, &src, &bytes).unwrap();
-        let (_, union) = engine_sketch(0..50);
+        let (_, union) = model_sketch(0..50);
         let sketch = spans(&aggs).nth(1).unwrap().1;
         assert_eq!(sketch_in(&dst[sketch], arena.bytes()), &union[..]);
         assert_eq!(read_at(&aggs, &dst, 0), State::Count(55));
@@ -1802,8 +1802,8 @@ mod tests {
     }
 
     #[test]
-    fn floats_are_sketched_by_the_engines_order_key() {
-        use wcol_predicate::float_key::float_key as engines;
+    fn floats_are_sketched_by_the_predicates_order_key() {
+        use wcol_predicate::float_key::float_key as predicates;
         let specials = [
             f64::NAN,
             -f64::NAN,
@@ -1818,7 +1818,7 @@ mod tests {
             .into_iter()
             .chain((0..1000).map(|i| (i as f64 - 500.0) / 3.0))
         {
-            assert_eq!(float_key(v), engines(v), "{v}");
+            assert_eq!(float_key(v), predicates(v), "{v}");
         }
     }
 }

@@ -2,16 +2,15 @@
 //! 32,768-row reads, best of 3; totals are printed by physical type and encoding.
 //!
 //! Dictionary-encoded numbers are resolved to their values and byte arrays kept as dictionary
-//! ids, as the engine's scanner did when this was its baseline, numbers widened to `i64` and
-//! `f64` as a batch has them.
+//! ids, numbers widened to `i64` and `f64` as a batch has them.
 //!
 //! ```text
 //! cargo run --release --example decode [-- file.parquet]
 //! ```
 
 #[allow(dead_code)]
-#[path = "../tests/oracle/engine.rs"]
-mod engine;
+#[path = "../tests/oracle/planned.rs"]
+mod planned;
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -161,7 +160,7 @@ fn main() {
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet")
         });
-    let file = engine::open(&path).expect("a readable parquet file");
+    let file = planned::open(&path).expect("a readable parquet file");
     let largest = file
         .plan
         .chunks

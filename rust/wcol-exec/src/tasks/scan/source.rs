@@ -376,9 +376,9 @@ impl ParquetScan {
     }
 
     /// The host read the next of `ticket`'s bytes: all of them, or a part, as a host whose
-    /// input ring is smaller than the read gives them. They are copied into the scanner's
-    /// buffer until reads land there directly (integration step 7); the read is done once the
-    /// buffer is full.
+    /// input ring is smaller than the read gives them. They are copied from the host's input
+    /// ring into the scanner's buffer, until the host writes reads there directly; the read is
+    /// done once the buffer is full.
     pub fn complete_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
         if CLAIM_TICKETS.contains(&ticket) {
             return self.complete_claim(ticket, bytes);

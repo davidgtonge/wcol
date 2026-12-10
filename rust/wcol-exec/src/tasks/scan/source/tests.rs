@@ -77,10 +77,10 @@ fn dictionaries_are_copied_at_their_width() {
 }
 
 /// A dictionary that fills the scanner's room, charged as the scanner charges it, takes no
-/// more than `dictionary_copy_bytes` once the engine has copied it, whatever its type; and
+/// more than `dictionary_copy_bytes` once copied, whatever its type; and
 /// only fixed-length arrays, whose copy adds their ends, are charged twice over.
 #[test]
-fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
+fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
     use wcol_parquet::codec::Codec;
     use wcol_parquet::encoding::{Encoding, Physical};
     use wcol_parquet::footer;

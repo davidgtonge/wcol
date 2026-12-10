@@ -1134,7 +1134,7 @@ fn predicates(
     }
 }
 
-/// A short string column beside a long one, sized by `footer_budgets` as the engine sizes a
+/// A short string column beside a long one, sized by `footer_budgets` as the scan task sizes a
 /// scan: the short column's region still holds its longest value, however the buffer splits.
 #[test]
 fn footer_budgets_hold_a_short_column_beside_a_long_one() {

@@ -37,7 +37,7 @@ pub enum Encoding {
 
 impl Encoding {
     /// `None` for a code that names no data-page encoding the scanner decodes: BIT_PACKED (4) is
-    /// for levels only, and BYTE_STREAM_SPLIT (9) is not supported, as the engine does not.
+    /// for levels only, and BYTE_STREAM_SPLIT (9) is not supported.
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
             0 => Self::Plain,
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn each_physical_type_takes_its_encodings() {
-        // The codes the engine's scanner took, with the chunk's dictionary.
+        // The codes each physical type takes, with the chunk's dictionary.
         let table: [(Physical, &[i32]); 7] = [
             (Physical::Boolean, &[0, 2, 3, 8]),
             (Physical::Int32, &[0, 2, 5, 8]),

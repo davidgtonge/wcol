@@ -290,7 +290,7 @@ pub enum IdRoom {
     Rows,
 }
 
-/// A batch column's values, in values mode, in the engine's shapes: numbers widened, and byte
+/// A batch column's values, in values mode: numbers widened to `i64` or `f64`, and byte
 /// arrays as offsets. NULL rows hold zero, or an empty byte array.
 enum Values {
     /// Booleans, INT32 and INT64.

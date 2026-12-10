@@ -773,7 +773,7 @@ mod tests {
 
     /// A group taking two small sketches of new values at a time, each growing from empty to
     /// dense, abandons a slot at every doubling and fills its arena: the sketches move to the
-    /// spare and the merge goes on. At every step they are the engine's sketches of their values.
+    /// spare and the merge goes on. At every step they are the model's sketches of their values.
     #[test]
     fn a_group_whose_arena_fills_moves_its_sketches_to_the_spare_and_merges_on() {
         let spec = |column| crate::schema::AggSpec {

@@ -44,8 +44,9 @@ pub(super) fn range_exchange_for(
 
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.
 ///
-/// `Err` is more than one distinct column. The engine folds a single hidden key, so a plan
-/// that pretended otherwise would trap instead of reporting the limit.
+/// `Err` is more than one distinct column. The scans and reducers key pairs by a single hidden
+/// column (the key's last part), so a plan that pretended otherwise would trap instead of
+/// reporting the limit.
 pub(super) fn single_distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, ()> {
     let mut column = None;
     for aggregate in aggregates {

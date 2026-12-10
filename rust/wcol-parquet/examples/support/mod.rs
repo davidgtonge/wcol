@@ -1,6 +1,6 @@
 //! What the scanner examples share: a file and its footer, budgets sized as a planner would size
-//! them, and a host that answers reads from memory. Nothing here uses the engine, so the Wasm
-//! example can use it too.
+//! them, and a host that answers reads from memory. Nothing here needs more than the crate
+//! and `std`, so the Wasm example can use it too.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use wcol_parquet::{footer_budgets, Action, Batch, Config, Error, Event};
 
 /// Rows per batch, as the baseline reads them.
 pub const BATCH_ROWS: usize = 32_768;
-/// The engine's fetch plan: reads of up to 2 MiB, bridging gaps of up to 128 KiB, 8 in flight.
+/// The planner's fetch plan: reads of up to 2 MiB, bridging gaps of up to 128 KiB, 8 in flight.
 pub const READ_BYTES: usize = 2 << 20;
 pub const GAP_BYTES: u64 = 128 << 10;
 pub const WINDOW: usize = 8;

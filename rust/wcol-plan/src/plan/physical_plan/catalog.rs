@@ -26,7 +26,7 @@ pub struct ChunkMeta {
     pub int_range: Option<(i64, i64)>,
 }
 
-/// A chunk's integer bounds, read as signed like the engine reads INT32 and INT64. A writer
+/// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64. A writer
 /// that orders an unsigned column unsigned gives a max below the min when the chunk mixes
 /// values either side of the sign bit; such bounds are dropped. Otherwise the two orders
 /// agree on the chunk's values.

@@ -18,7 +18,7 @@ use crate::transport::spill::RUN_PART_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_parquet::physical_type::is_float;
 
-/// Bytes per spill write and per merge read: the engine's smallest run read.
+/// Bytes per spill write and per merge read.
 const IO_BYTES: usize = 256 * 1024;
 const FAN_IN: usize = 16;
 const MAX_RUNS: usize = 64;
@@ -31,11 +31,11 @@ const STRING_KEY_BYTES: usize = 64;
 const MIN_STRING_GROUPS: usize = 64;
 /// Sketch bytes planned per group for each approx distinct: about 80 sparse entries. A group's
 /// sketch costs its encoding, up to 16 KiB, and up to about twice that while it grows. Larger
-/// sketches only fill the arena before the groups, near the target as the engine's reducer
-/// spills; a larger constant would leave the arena unused when sketches are small, holding
-/// fewer groups than the engine's reducer (`wcol-aggregate/docs/sparse-sketches.md`, stage 4).
+/// sketches only fill the arena before the groups, and the reducer spills near its target; a
+/// larger constant would leave the arena unused when sketches are small, holding fewer groups
+/// (`wcol-aggregate/docs/sparse-sketches.md`, stage 4).
 const SKETCH_BYTES: usize = 256;
-/// The least group target, as the engine's reducer's.
+/// The least group target, whatever the host plans.
 const MIN_TARGET: u64 = 64 * 1024;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
@@ -59,7 +59,7 @@ pub enum Unsupported {
     NotANumber(u32),
     /// The reducer only runs with spill on (hosting decision 6).
     SpillOff,
-    /// An aggregate the engine's reducer rejects too.
+    /// An aggregate list the reducer cannot run (`check_aggregates`, `distinct_column`).
     Invalid(String),
     /// A schema, limit or size the reducer rejects, such as more than 32 key parts.
     Config(ConfigError),
@@ -177,7 +177,7 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
         .collect()
 }
 
-/// The partials' schema, typed as the engine's partial aggregate types them: a text key part
+/// The partials' schema: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
 /// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.
 /// An approx distinct is a sketch of a number column, as the scans only sketch numbers.

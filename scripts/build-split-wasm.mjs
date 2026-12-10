@@ -129,7 +129,7 @@ if (which === "node") {
   // 1,380,000 / 501,000 (measured 1,374,696 / 498,981), gzip to 1,425,000 / 531,000 (measured
   // 1,419,750 / 528,258).
   // gzip (miniz_oxide): 1,377,343 / 512,339.
-  // The engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
+  // The old engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
   // gzip pages decode with the scanner's decoder only, and zstd pages not at all.
   const codecKey = [...features].sort().join(",");
   const ceilings = {

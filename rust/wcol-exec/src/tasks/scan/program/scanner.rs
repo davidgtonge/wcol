@@ -278,8 +278,8 @@ fn largest(
 }
 
 /// The memory a scan of every column of `footer` with `scan` holds: the scanner's
-/// ([`bytes_for`]), the engine's copy of a row group's dictionaries
-/// ([`dictionary_copy_bytes`]), and the row-id column.
+/// ([`bytes_for`]), a copy of a row group's dictionaries ([`dictionary_copy_bytes`]: only a rows
+/// scan makes one, but every scan is charged it), and the row-id column.
 pub fn scan_bytes(
     footer: &ScanFooter,
     scan: &ScannerSettings,
@@ -295,12 +295,12 @@ pub fn scan_bytes(
     Ok(scanner.saturating_add(dictionaries).saturating_add(row_ids))
 }
 
-/// The most the engine's copy of a row group's dictionaries takes, when the scanner's take at
-/// most `dictionary_bytes` of its room: each dictionary's share of the room times how much
-/// larger the engine's form of its type is, at most, plus a few bytes for each column.
+/// The most a rows scan's copy of a row group's dictionaries (`DictEntries`) takes, when the
+/// scanner's take at most `dictionary_bytes` of its room: each dictionary's share of the room
+/// times how much larger the copy's form of its type is, at most, plus a few bytes for each column.
 ///
 /// The scanner charges a dictionary of `n` entries the larger of its page and `4n` bytes. The
-/// engine's copy keeps each entry's width: numbers and booleans are at most their page, byte
+/// copy keeps each entry's width: numbers and booleans are at most their page, byte
 /// arrays their bytes and `n` ends, which is their PLAIN page (a length an entry), and
 /// fixed-length arrays of `w` bytes `wn + 4n`, at most twice the larger of `4n` and `wn`. The
 /// room is shared, so the type that grows most bounds it. Each column's copy also holds up to

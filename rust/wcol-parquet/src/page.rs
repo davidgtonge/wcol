@@ -94,8 +94,8 @@ pub fn header(bytes: &[u8], column: ColumnType) -> Result<Option<(Header, usize)
     }
 }
 
-/// Check a parsed header against its column: the same rules the engine applies, so that only
-/// pages this module decodes get past it.
+/// Check a parsed header against its column, so that only pages this module decodes get past
+/// it.
 fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
     let count = |v: Option<i32>| {
         v.and_then(|v| u32::try_from(v).ok())
@@ -131,7 +131,7 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
             let levels = match (column.optional, h.data_v1_definition_encoding) {
                 (false, _) => Levels::None,
                 (true, Some(3)) => Levels::V1,
-                // Only RLE levels: BIT_PACKED (4) is deprecated, and the engine refuses it.
+                // Only RLE levels: BIT_PACKED (4) is deprecated, and refused.
                 (true, code) => return Err(Malformed::Encoding(code.ok_or(Malformed::Header)?)),
             };
             let rows = count(h.data_v1_num_values)?;
@@ -230,7 +230,7 @@ impl Header {
 }
 
 /// Where a read puts its rows' values: each slice holds at least the rows asked for. Numbers
-/// are widened as they are decoded, to the engine's two numeric kinds: booleans, INT32 and
+/// are widened as they are decoded, to the batch's two numeric kinds: booleans, INT32 and
 /// INT64 to `i64`, FLOAT and DOUBLE to `f64`.
 pub enum Out<'a> {
     Int64(&'a mut [i64]),

@@ -139,6 +139,60 @@ fn dictionary_is_sent_once_and_scopes_do_not_mix() {
     }
 }
 
+/// A scope the stream leaves is forgotten at both ends: the egress keeps only the current
+/// scope's bookkeeping and the ingress only its dictionaries. The next row group decodes, and
+/// so does a scope that returns, as a finaliser forwarding several producers' rows makes one:
+/// its dictionary goes again, on a single stream and on a partition's.
+#[test]
+fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
+    let batch = |scope: u32, entries: &[&[u8]], ids: Vec<u32>| {
+        let rows = ids.len();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.set_scope(scope);
+        batch.push_dict_id_column(0, ids, vec![1; rows], dict_bytes(scope, 0, entries));
+        batch.set_row_count(rows).unwrap();
+        batch
+    };
+    // As many rows as entries, so each run of a scope sends its dictionary.
+    let sent = [
+        batch(1, &[b"a", b"bb"], vec![1, 0]),
+        batch(2, &[b"ccc", b"d"], vec![0, 1]),
+        batch(1, &[b"a", b"bb"], vec![1, 1]),
+    ];
+    let mut egress = RowBatchWcsEgress::new();
+    for batch in &sent {
+        egress.push_batch(batch.clone()).unwrap();
+    }
+    assert_eq!(egress.scope, Some(1));
+    assert_eq!(egress.sent_dict_entries, HashMap::from([(0, 2)]));
+    egress.push_end().unwrap();
+    let wire = egress.drain_to_vec().unwrap();
+    let mut dictionaries = 0;
+    crate::wcs_frame::feed(&mut Default::default(), &wire, |frame_type, _| {
+        dictionaries += usize::from(frame_type == FRAME_DICTIONARY);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(dictionaries, 3, "scope 1's again when it returns");
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(&wire).unwrap();
+    ingress.finish_feed().unwrap();
+    assert_eq!(ingress.dicts.keys().collect::<Vec<_>>(), [&(1, 0)]);
+    for (sent, back) in sent.iter().zip(&ingress.take_batches()) {
+        assert_same_batch(sent, back);
+    }
+
+    let mut egress = RowBatchWcsEgress::new();
+    for batch in &sent {
+        egress.push_batch_partition(batch.clone(), 0).unwrap();
+    }
+    egress.push_end_partition(0).unwrap();
+    let back = decode_partition(&egress.drain_to_vec().unwrap());
+    for (sent, back) in sent.iter().zip(&back) {
+        assert_eq!(dict_values(back), dict_values(sent));
+    }
+}
+
 /// Rows go as plain values until they would number as many as the dictionary's
 /// entries; then the dictionary goes once and later rows send ids.
 #[test]

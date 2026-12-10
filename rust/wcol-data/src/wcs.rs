@@ -4,6 +4,7 @@ pub const WCS_HEADER_BYTES: usize = 32;
 /// Largest WCS1 payload. Producers split logical batches so each frame fits.
 pub const WCS_MAX_PAYLOAD: usize = 64 * 1024;
 pub const WCS_MAGIC: u32 = 0x3153_4357; // WCS1 little-endian
+pub const WCS_VERSION: u8 = 1;
 
 pub const MAX_WCS_PAYLOAD: usize = WCS_MAX_PAYLOAD;
 
@@ -42,14 +43,14 @@ pub fn write_header(
     payload_len: usize,
 ) {
     debug_assert!(payload_len <= MAX_WCS_PAYLOAD);
-    out[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
-    out[4] = 1;
-    out[5] = frame_type;
-    out[6..8].fill(0);
-    out[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&partition.to_le_bytes());
-    out[16..WCS_HEADER_BYTES].fill(0);
-    out[24..28].copy_from_slice(&sequence.to_le_bytes());
+    let header = &mut out[..WCS_HEADER_BYTES];
+    header.fill(0);
+    header[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
+    header[4] = WCS_VERSION;
+    header[5] = frame_type;
+    header[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&partition.to_le_bytes());
+    header[24..28].copy_from_slice(&sequence.to_le_bytes());
 }
 
 /// Write a `DATA_BATCH` payload's prefix, for a projection body of `body_len` bytes in chunk 0,

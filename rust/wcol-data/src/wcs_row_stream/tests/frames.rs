@@ -69,6 +69,32 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
     }
 }
 
+/// Every frame's column views are built in the egress's one room for them, allocated once.
+#[test]
+fn frames_build_their_column_views_in_one_room() {
+    const ROWS: usize = 4096;
+    const SLOT: usize = 1024;
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, (0..ROWS as i64).collect(), vec![1; ROWS]);
+    batch.push_i64_column(
+        1,
+        (0..ROWS as i64).map(|v| v << 20).collect(),
+        vec![1; ROWS],
+    );
+    batch.set_row_count(ROWS).unwrap();
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT);
+    egress.push_batch(batch).unwrap();
+    let room = (egress.views.as_ptr(), egress.views.capacity());
+    assert!(room.1 >= 2, "the push built two views there");
+    let mut slot = [0u8; SLOT];
+    let mut frames = 0;
+    while egress.poll_write(&mut slot).unwrap() > 0 {
+        assert_eq!((egress.views.as_ptr(), egress.views.capacity()), room);
+        frames += 1;
+    }
+    assert!(frames > 8, "{frames} frames");
+}
+
 #[test]
 fn direct_feed_includes_end() {
     let mut batch = OwnedWcolBatch::empty();

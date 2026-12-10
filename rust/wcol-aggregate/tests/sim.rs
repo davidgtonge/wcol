@@ -27,10 +27,11 @@ use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema;
 use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
-    input_lend, input_reclaim, input_spare, step, Action, Config, ConfigError, Error, Event,
+    input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
     Invalid, Limit, Op, OutputFrame, Reducer,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
@@ -598,8 +599,12 @@ struct Host {
     ended: Vec<bool>,
     rng: Rng,
     max_chunk: usize,
-    /// The host lends each chunk in a buffer of its own, rather than copying it.
-    lend: bool,
+    /// The host's buffers end anywhere, cutting frames, as Workers' RPC streams do, rather than
+    /// holding whole frames, as the native host's slots do.
+    cut: bool,
+    /// Bytes the reducer's streams allocated, carries for cut frames, since the host last
+    /// counted them.
+    carries: isize,
 }
 
 impl Host {
@@ -618,45 +623,57 @@ impl Host {
                 return Some(Event::InputEnded { stream: s });
             }
             let chunk = 1 + self.rng.below(self.max_chunk);
-            if self.lend {
-                // The host takes back the buffer the stream is done with, then lends the next.
-                drop(input_reclaim(r, s));
-                let len = chunk.min(left);
-                let buf = self.inputs[s][self.fed[s]..self.fed[s] + len].into();
-                let before = allocs();
-                let lent = input_lend(r, s, buf, len);
-                assert_eq!(allocs(), before, "input_lend allocated");
-                match lent {
-                    Ok(()) => {
-                        self.fed[s] += len;
-                        return Some(Event::Poll);
-                    }
-                    // Input first, before the reducer asked: it still reads the last buffer.
-                    Err(Error::Stream {
-                        error: StreamError::StillLent,
-                        ..
-                    }) => continue,
-                    Err(error) => panic!("the reducer refused a lent buffer: {error:?}"),
-                }
-            }
+            let rest = &self.inputs[s][self.fed[s]..];
+            let len = match self.cut {
+                true => chunk.min(left),
+                false => whole_frames(rest, chunk),
+            };
+            let buf = rest[..len].into();
+            // The host takes back the buffer the stream is done with, then lends the next.
+            let before = live_bytes();
+            let reclaimed = input_reclaim(r, s);
+            self.carries += live_bytes() - before;
+            drop(reclaimed);
             let before = allocs();
-            let spare = input_spare(r, s);
-            assert_eq!(allocs(), before, "input_spare allocated");
-            let len = chunk.min(left).min(spare.len());
-            if len > 0 {
-                spare[..len].copy_from_slice(&self.inputs[s][self.fed[s]..self.fed[s] + len]);
-                self.fed[s] += len;
-                return Some(Event::Input { stream: s, len });
+            let lent = input_lend(r, s, buf, len);
+            assert_eq!(allocs(), before, "input_lend allocated");
+            match lent {
+                Ok(()) => {
+                    self.fed[s] += len;
+                    return Some(Event::Poll);
+                }
+                // Input first, before the reducer asked: it still reads the last buffer.
+                Err(Error::Stream {
+                    error: StreamError::StillLent,
+                    ..
+                }) => continue,
+                Err(error) => panic!("the reducer refused a lent buffer: {error:?}"),
             }
         }
         None
     }
 }
 
+/// The length of the whole frames that start `bytes`, as many as `max` bytes hold, and at least
+/// one; or all of `bytes` from a frame it cuts or a bad header, which the reducer refuses.
+fn whole_frames(bytes: &[u8], max: usize) -> usize {
+    let mut len = 0;
+    for frame in stream::split(bytes) {
+        match frame {
+            Ok((_, whole)) if len == 0 || len + whole.len() <= max => len += whole.len(),
+            Ok(_) => break,
+            Err(_) => return bytes.len(),
+        }
+    }
+    len
+}
+
 /// Drive a reducer of `c` to the end, failing the requests `fail` picks. Other requests are
 /// sometimes deferred (input first) or answered with a stale completion or failure of an
 /// earlier operation; either way the reducer must ask for exactly the same operation again.
-/// Asserts that it never holds more than `Reducer::bytes_for` and that a failure is terminal.
+/// Asserts that it never holds more than `Reducer::bytes_for`, and one carry an input more
+/// when the host cuts frames, that a host of whole frames has nothing carried, and that a
+/// failure is terminal.
 fn run(
     c: Config,
     inputs: Vec<Vec<u8>>,
@@ -732,7 +749,9 @@ fn host_run(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    let most = Reducer::bytes_for(&c).unwrap() as isize;
+    let cut = seed & 2 != 0;
+    let carries = if cut { c.inputs * MAX_FRAME } else { 0 };
+    let most = (Reducer::bytes_for(&c).unwrap() + carries) as isize;
     let before = live_bytes();
     let mut r = Reducer::new(c).unwrap();
     // What the reducer holds: what it opened with, and what each step grew it by. The host
@@ -745,7 +764,8 @@ fn host_run(
         inputs,
         rng: Rng(seed | 1),
         max_chunk,
-        lend: seed & 2 != 0,
+        cut,
+        carries: 0,
     };
     let (mut runs, mut out, mut stats) =
         (HashMap::<u64, Vec<u8>>::new(), Vec::new(), Stats::default());
@@ -754,6 +774,7 @@ fn host_run(
     let mut unanswered: Option<Request> = None;
     let mut event = Event::Poll;
     for _ in 0..MAX_STEPS {
+        held += std::mem::take(&mut host.carries);
         let before = live_bytes();
         reset_peak();
         let action = step(&mut r, event);
@@ -769,6 +790,7 @@ fn host_run(
             match action {
                 Action::Finished => {
                     assert!(runs.is_empty(), "runs never discarded: {:?}", runs.keys());
+                    assert!(cut || input_carried(&r) == 0, "whole frames were carried");
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -853,7 +875,6 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
     let record = Config::min_io_bytes(&schema);
     Config {
         inputs,
-        stream_bytes: MAX_FRAME + 100,
         frame_bytes: MAX_FRAME,
         emit: None,
         groups,
@@ -2292,7 +2313,8 @@ fn a_refused_growth_fails_the_reducer_out_of_memory() {
         inputs: vec![bytes],
         rng: Rng(1),
         max_chunk: 1_000,
-        lend: false,
+        cut: false,
+        carries: 0,
     };
     let mut event = Event::Poll;
     let error = loop {
@@ -2307,6 +2329,26 @@ fn a_refused_growth_fails_the_reducer_out_of_memory() {
         }
     };
     assert_eq!(error, Error::OutOfMemory);
+    assert!(matches!(
+        step(&mut r, Event::Poll),
+        Action::Failed(Error::OutOfMemory)
+    ));
+}
+
+#[test]
+fn a_refused_carry_fails_the_reducer_out_of_memory() {
+    let mut rng = Rng(5);
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
+    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16, 4)).unwrap();
+    assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
+    // A buffer that ends just past the first frame's header.
+    let cut = HEADER_BYTES + 1;
+    input_lend(&mut r, 0, bytes[..cut].into(), cut).unwrap();
+    assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
+    LIMIT.with(|limit| limit.set(live_bytes()));
+    let reclaimed = input_reclaim(&mut r, 0);
+    LIMIT.with(|limit| limit.set(isize::MAX));
+    assert!(reclaimed.is_some(), "the host gets its buffer back");
     assert!(matches!(
         step(&mut r, Event::Poll),
         Action::Failed(Error::OutOfMemory)

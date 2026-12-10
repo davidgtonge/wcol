@@ -11,7 +11,7 @@ pub mod error;
 pub mod mask;
 pub mod projection;
 pub mod wcs;
-mod wcs_frame;
+pub mod wcs_frame;
 mod wcs_projection;
 mod wcs_row_stream;
 

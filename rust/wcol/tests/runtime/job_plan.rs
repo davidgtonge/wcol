@@ -16,10 +16,11 @@ use jobs::{
     executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
     json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
-use wcol::run_native::{check_budget, run_native, NativeError, Order};
+use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Threads};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
+use wcol_exec::transport::port_budget::edge_bytes;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -1822,6 +1823,115 @@ fn many_reducers_carry_their_widest_group() {
             "{reducers}: {floors}"
         );
     }
+}
+
+/// One row group of a PLAIN string column `s`.
+fn strings_fixture(values: &[&[u8]]) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+    };
+    let bytes: usize = values.iter().map(|value| value.len() + 4).sum();
+    let column = Column {
+        name: "s",
+        rows: values.len(),
+        codec: UNCOMPRESSED,
+        present: None,
+        values: ColumnValues::Bytes(values),
+    };
+    let mut places = [ChunkPlace::default()];
+    let mut scratch = vec![0u8; scratch_len(values.len(), bytes).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut file = vec![0u8; 2 * bytes + (1 << 20)];
+    let n = write_file(
+        &mut file,
+        values.len() as i64,
+        std::slice::from_ref(&column),
+        &mut places,
+        &mut scratch,
+        &mut table,
+    )
+    .unwrap();
+    file.truncate(n);
+    file
+}
+
+/// The longest string value a group of `GROUP BY s` with `COUNT(*)` holds on an edge of `edge`
+/// bytes. A frame is at most the edge, its stream header 32 bytes of it; one group needs the
+/// frame's 48-byte header, its one row word and two key offsets; and its key is a NULL mask and
+/// the value's length, 8 bytes, then the value.
+fn longest_key_value(edge: usize) -> usize {
+    edge - 32 - (48 + 8 + 2 * 4) - 8
+}
+
+/// `GROUP BY s` over "a", "b", "a" and one value of `len` bytes, planned with `hints`: each
+/// group's value length and count, sorted.
+fn group_long_key(
+    len: usize,
+    hints: &str,
+    executor: Executor,
+) -> Result<Vec<(usize, u64)>, NativeError> {
+    let long = vec![b'k'; len];
+    let file = strings_fixture(&[b"a", &long, b"a", b"b"]);
+    let sql = "SELECT s, COUNT(*) AS c FROM t GROUP BY s";
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = json_job(&file, sql, 1, hints)
+    else {
+        panic!("expected json");
+    };
+    let run = run_native(&exec, &[&file], executor)?;
+    let json = result_json(&exec, &columns, &run.sinks[0].bytes, row_cap).unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut groups: Vec<(usize, u64)> = answer["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap().len(), row[1].as_u64().unwrap()))
+        .collect();
+    groups.sort_unstable();
+    Ok(groups)
+}
+
+/// A group key's size is not known when its tasks open: a string value can be any length. A
+/// frame is never split across buffers, so a key that just fits its edge arrives whole, and
+/// one a byte longer fails the run with a typed error naming it, rather than being cut or
+/// carried in pieces. `limit` is the edge whose frames hold it; `refused` what the task's
+/// error says.
+fn assert_long_keys(limit: usize, hints: &str, refused: &str) {
+    let fits = longest_key_value(limit);
+    for executor in [Executor::from(Order::Tiers), Threads::new(4).into()] {
+        assert_eq!(
+            group_long_key(fits, hints, executor),
+            Ok(vec![(1, 1), (1, 2), (fits, 1)]),
+            "{executor:?}"
+        );
+        match group_long_key(fits + 1, hints, executor) {
+            Err(NativeError::Task { error, .. }) => {
+                assert!(error.contains(refused), "{executor:?}: {error}")
+            }
+            other => panic!("{executor:?}: a key over the edge gave {other:?}"),
+        }
+    }
+}
+
+/// On a gather plan the scan's combiner writes groups to the root: its edge is 64 KiB, and the
+/// combiner refuses a longer key (`CombineError::KeyTooLong`).
+#[test]
+fn a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole() {
+    assert_long_keys(edge_bytes(1, 1, 0), "", "longer than a frame holds");
+}
+
+/// At 128 reducers the reducers' edges to the root are 32 KiB, half the scan's to its reducer:
+/// the combiner passes a key the reducer's output cannot hold, and the reducer refuses it
+/// (`Error::KeyTooLong`).
+#[test]
+fn a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole() {
+    let (scan_edge, reducer_edge) = (edge_bytes(128, 1, 0), edge_bytes(1, 128, 0));
+    assert!(longest_key_value(reducer_edge) < longest_key_value(scan_edge));
+    assert_long_keys(reducer_edge, r#","hashReducers":128"#, "KeyTooLong");
 }
 
 /// The host sums each task's floor before it opens any, and refuses a graph over its budget

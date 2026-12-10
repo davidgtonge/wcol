@@ -1,9 +1,10 @@
 # A native multi-core host: design
 
 Status: stages 0 to 3 approved (2026-12-06, second review), with its implementation-level fixes
-folded in. Stage 2, the threaded executor, waits for cut-over (decision 9). Decision 2's shape of
-`run_native` was approved on 2026-12-06. Nothing is built. No further design round before stage
-4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
+folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 1 is built
+(2026-12-10): `run_native` is the single-thread executor, and its edges move their two buffers.
+Stage 2, the threaded executor, no longer waits: cut-over deleted the old host on 2026-12-09
+(decision 9). No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
 user's request, and its approach approved by review the same day. It is built after stage 4
 has priced a spill.
 
@@ -244,7 +245,8 @@ fn park(run: Run) -> Run
   when its port is empty, which `input_end` already insists on. So a reducer reads every byte
   before it sees the end.
 - **The queues:** two per edge, as `sync_channel`s as in proposal §7. They are used only with
-  `try_send` and `try_recv`, so a worker never blocks on one.
+  `try_send` and `try_recv`, so a worker never blocks on one. The single-thread executor keeps
+  them as plain queues (`run_native::Edge`).
   - **Full queue: capacity 3.** Both data buffers can be published with `End` behind them.
   - **Free queue: capacity 2.**
   - Still only two data buffers per edge.
@@ -255,7 +257,9 @@ fn park(run: Run) -> Run
   - take a consumed input buffer.
 
   The node Wasm, about 173 KB over its ceiling after sync 1 (1,553,055 bytes against
-  1,380,000), does not grow.
+  1,380,000), does not grow. Built (2026-12-10): the calls are not in it. What Workers shares
+  with them grew it 3.1 KB, to 878,379 bytes: ports that say what they hold, streams that read
+  a lent slot in place, and the scan's read calls.
 - **One buffer size per edge.** Workers sizes a scan's output slots and a reducer's input slots
   separately, because it streams bytes between them. Moved buffers must be the same size, so a
   native edge uses the smaller of the two port-budget shares:
@@ -266,6 +270,8 @@ fn park(run: Run) -> Run
 
   An edge's bytes are a stream that a slot may cut anywhere, as RPC chunks cut it on Workers.
   So whatever a producer's slot holds fits the consumer's, because they are the same size.
+  Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
+  refuses a task whose edges of a kind disagree, as a bad graph.
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most
     min(16 × scans, 8 × reducers) MiB.
@@ -463,9 +469,9 @@ approved, with the changes below folded in.
 
 ### 7. Moving a session between threads
 
-- **A `StreamPoolSession` cannot move between threads today, and a bound will not fix it.**
-  `Driver::Graph` holds the old host, and one variant that is not `Send` makes the whole session
-  not `Send`. The old host is not `Send` in several places:
+- **A `StreamPoolSession` could not move between threads before cut-over, and a bound would not
+  have fixed it.** `Driver::Graph` held the old host, and one variant that is not `Send` made the
+  whole session not `Send`. The old host was not `Send` in several places:
   - its operators are `Box<dyn Operator>`, and `Operator: Any` has no `Send` bound
     (`wcol-engine/src/exec/operator.rs:114`, `exec/graph_scheduler.rs:65`);
   - `GraphHost` shares its spill bridge as `Rc<RefCell<HostSpillBridge>>`
@@ -488,7 +494,8 @@ approved, with the changes below folded in.
     and the old driver is the only blocker left.
   - **The threaded executor waits for cut-over** (one-host.md stage 6), which deletes
     `Driver::Graph`. Cut-over adds `assert_send::<StreamPoolSession>()`, and stage 2 starts
-    after it.
+    after it. **Done:** cut-over deleted `Driver::Graph` on 2026-12-09, and the session's
+    `assert_send` holds (2026-12-10).
   - Never `unsafe impl Send`, and no second session type for threads.
   - The single-thread executor needs none of this, so stages 1 and 3 do not wait.
 
@@ -524,8 +531,10 @@ approved, with the changes below folded in.
   - **Producer side:** done. `Combiner::next_frame_into` writes each frame straight into the
     slot, and the combiner's own frame buffer is gone (2026-12-08). The scan task's `Rows` output goes through the WCS egress, which
     also allocates two `Vec`s for each frame (the egress work deferred on 2026-12-05).
-  - **Consumer side:** the reducer copies each input slot into its stream buffer, then borrows
-    keys and sketches from there (`native-frames.md`). The target decodes from the slot.
+  - **Consumer side:** done (2026-12-10). The reducer is lent each input slot, and decodes
+    from it in place, borrowing keys and sketches there (`native-frames.md`). Only a frame a
+    slot's end cuts is copied, into the stream's own buffer: on the 500k subset 0.38 MiB of the
+    66.6 MiB the reducers and finalisers read. Cutting frames to the edge (below) removes it.
   - **The target needs slots that hold whole frames,** and a frame never split across two
     slots. Today `MAX_FRAME` is 65,568 bytes (64 KiB of payload and a 32-byte header), and
     edge buffers are 16 to 64 KiB, so no edge holds the largest frame.
@@ -586,13 +595,15 @@ approved, with the changes below folded in.
    asks for more before it spills (`Grow`, with extra and temporary bytes, stage 6). The
    first policy grants whatever the pool holds, and a refusal spills.
 8. **Placement:**
-   - The core and executors go in `wcol-plan` (`native_host/`, beside `run_native`), behind
-     `native`.
-   - The four pool calls go in `wcol-engine-v2`, behind `native`.
+   - The core and executors go beside `run_native`, in the `wcol` crate
+     (`rust/wcol/src/run_native/`), behind its `native` feature.
+   - The four pool calls go in `wcol-exec`, behind its `native` feature, which the Wasm builds
+     leave off.
    - The CLI (`rust/wcol`) gets a command to run a job on it.
 9. **Sessions must be `Send` without `unsafe`.** v2 drivers get `assert_send` checks in
    stage 1. The old host is not `Send` (`Rc<RefCell<…>>` spill bridge, `Box<dyn SpillStore>`),
-   so the threaded executor waits for cut-over to delete it.
+   so the threaded executor waits for cut-over to delete it. **The wait is over:** cut-over
+   deleted it on 2026-12-09, and `assert_send::<StreamPoolSession>()` holds.
 10. **The task-side copies come out before any scheduler tuning** (stage 5).
 
 ## Stages
@@ -738,7 +749,9 @@ approved, with the changes below folded in.
        not wasm"). That means no Wasm builds, ceiling changes, Miniflare or Workers TS tests;
        checks are Rust only, plus a TS typecheck where TS changes. The node Wasm budget check
        fails meanwhile.
-1. **Core and single-thread executor:**
+1. **Core and single-thread executor.** **Built 2026-12-10,** but for two items: the
+   single-thread executor has no mutex, which the threaded one adds, and queries are compared
+   across tier priority and one or two seeds, not 50.
    - the run states, `wake` and `park` behind one mutex;
    - the park rule and the `Stalled` error;
    - the buffer cycle, the four pool calls, and end of stream in order;
@@ -747,8 +760,8 @@ approved, with the changes below folded in.
    - Tests:
      - exhaustive checks of the invariants on small state spaces;
      - every ClickBench query equal across tier priority and 50 seeds.
-2. **Threaded executor, after cut-over** (decision 9):
-   - `assert_send::<StreamPoolSession>()`;
+2. **Threaded executor, after cut-over** (decision 9), which is done:
+   - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones;
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
    - Tests:
@@ -794,7 +807,11 @@ approved, with the changes below folded in.
      - Hardware counters where the platform gives them (`perf` on Linux).
 5. **Copies:**
    - frames encoded straight into output slots;
-   - the reducer decoding from its input slot;
+   - the reducer decoding from its input slot: **done 2026-12-10,** with the streaming
+     finaliser. The pool lends each a full input slot, and its stream reads frames where they
+     lie. It copies only a frame a slot's end cuts, carried into its own buffer until the next
+     slot completes it;
+   - the native host reading straight into the scan's read buffer: **done 2026-12-10;**
    - the WCS egress building row frames in place;
    - frames cut to each edge's buffer size, so every slot holds whole frames.
    - Re-measure stage 4's baseline settings.

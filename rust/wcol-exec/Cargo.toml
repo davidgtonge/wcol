@@ -23,3 +23,6 @@ gzip = ["wcol-parquet/gzip"]
 coordinator = []
 # Portable SIMD in wcol-parquet / wcol-predicate. Requires nightly-2026-05-01.
 simd = ["wcol-parquet/simd"]
+# The Rust-only stream pool calls a native host moves edge buffers with
+# (`docs/native-host.md` §4). The Wasm builds leave this off.
+native = []

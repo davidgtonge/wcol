@@ -62,7 +62,9 @@ read-ahead learns to serve reads of varying length (decision 7).
      ([count-distinct.md](count-distinct.md), [approx-distinct.md](approx-distinct.md)).
 3. **Driver** (engine): `Driver::ReducerV2` in `stream_pool.rs`, a translator between the pool's
    ports and v2's `Action`s and `Event`s, owning nothing v2 already owns:
-   - Input slot bytes are copied into `input_spare` (`Event::Input`); an ended port is
+   - A full input slot's buffer is lent to its stream (`input_lend`, then `Event::Poll`), which
+     reads its frames in place; on `NeedInput` the driver reclaims it (`input_reclaim`), the
+     start of a frame the slot's end cuts carried into the stream's own buffer. An ended port is
      `Event::InputEnded`. An absent port is `Event::InputAbsent`: a scan with no rows for a
      partition never opens that edge, and sealing the reducer marks its port absent. v2 takes
      such a stream as ended with nothing in it, and rejects one that had input

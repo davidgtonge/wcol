@@ -2,13 +2,15 @@
 //! partial, spilling sorted runs whenever its resident groups run out.
 //!
 //! Sans-I/O. The host calls [`step`] with an [`Event`] and performs the [`Action`] it returns:
-//! it feeds input through [`input_spare`], writes and reads spill runs, and sends output frames.
+//! it lends input buffers with [`input_lend`], or copies input into [`input_spare`], writes and
+//! reads spill runs, and sends output frames.
 //! Each operation carries an [`Op`]; the completion naming it resumes the reducer, and a stale
 //! or duplicate completion is ignored.
 //!
 //! Every piece of state has one owner, [`Reducer`]:
-//! - `streams`: buffered input. A stream's read cursor is its only progress; a frame stays in
-//!   its stream until every row of it has been applied.
+//! - `streams`: input, buffered or lent. A stream's read cursor is its only progress; a frame
+//!   stays in its stream, and a lent buffer holding it stays lent, until every row of it has
+//!   been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
 //!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
@@ -956,12 +958,36 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     })
 }
 
-/// Where the host writes input for `stream`; empty for an unknown or ended stream.
+/// Where the host writes input for `stream`, then reports it with [`Event::Input`]; empty for
+/// an unknown or ended stream, or while it holds a lent buffer.
 pub fn input_spare(r: &mut Reducer, stream: usize) -> &mut [u8] {
     match r.streams.get_mut(stream) {
         Some(s) => stream::spare(s),
         None => &mut [],
     }
+}
+
+/// Lend `stream` the host's next `len` bytes, at the start of `buf`, then step with
+/// [`Event::Poll`]. The reducer reads their frames where they lie, and copies only the start
+/// of one the buffer's end cuts.
+pub fn input_lend(r: &mut Reducer, stream: usize, buf: Box<[u8]>, len: usize) -> Result<(), Error> {
+    let s = r
+        .streams
+        .get_mut(stream)
+        .ok_or(Error::NoSuchStream(stream))?;
+    stream::lend(s, buf, len).map_err(|error| Error::Stream { stream, error })
+}
+
+/// `stream`'s lent buffer back, once the reducer has read every whole frame in it. The
+/// reducer asks for input only then, so a host reclaims each stream's buffer on
+/// [`Action::NeedInput`].
+pub fn input_reclaim(r: &mut Reducer, stream: usize) -> Option<Box<[u8]>> {
+    r.streams.get_mut(stream).and_then(stream::reclaim)
+}
+
+/// Bytes the reducer copied from lent buffers: frames their ends cut.
+pub fn input_carried(r: &Reducer) -> u64 {
+    r.streams.iter().map(stream::carried).sum()
 }
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.

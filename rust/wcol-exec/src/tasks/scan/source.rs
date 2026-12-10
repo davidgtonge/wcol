@@ -378,35 +378,50 @@ impl ParquetScan {
         })
     }
 
-    /// The host read the next of `ticket`'s bytes: all of them, or a part, as a host whose
-    /// input ring is smaller than the read gives them. They are copied from the host's input
-    /// ring into the scanner's buffer, until the host writes reads there directly; the read is
-    /// done once the buffer is full.
+    /// The host read the next of `ticket`'s bytes, into a buffer of its own: all of them, or a
+    /// part, as a host whose input ring is smaller than the read gives them. They are copied
+    /// into [`Self::read_buffer`]; a claim's are its answer.
     pub fn complete_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
         if CLAIM_TICKETS.contains(&ticket) {
             return self.complete_claim(ticket, bytes);
         }
-        let at = self.read_at(ticket)?;
-        let (op, filled) = self.reads[at];
+        if let Some(room) = self.read_buffer(ticket)?.get_mut(..bytes.len()) {
+            room.copy_from_slice(bytes);
+        }
+        self.read_filled(ticket, bytes.len())
+    }
+
+    /// The rest of read `ticket`'s buffer in the scanner, where a host reads its next bytes
+    /// directly, then reports them with [`Self::read_filled`]. The buffer stays put until the
+    /// read is done.
+    pub fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+        let (op, filled) = self.reads[self.read_at(ticket)?];
         let buffer = self
             .scanner
             .read_buffer(op)
             .ok_or_else(|| format!("the scanner has no buffer for read ticket {ticket}"))?;
-        let len = buffer.len();
-        let part = buffer
-            .get_mut(filled..filled + bytes.len())
-            .ok_or_else(|| {
-                format!(
-                    "read ticket {ticket} gave {} bytes past {filled} of a {len}-byte read",
-                    bytes.len()
-                )
-            })?;
-        part.copy_from_slice(bytes);
-        if filled + bytes.len() == len {
+        Ok(&mut buffer[filled..])
+    }
+
+    /// The host wrote the next `len` of `ticket`'s bytes at the start of
+    /// [`Self::read_buffer`]. The read is done once its buffer is full.
+    pub fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+        let at = self.read_at(ticket)?;
+        let (op, filled) = self.reads[at];
+        let size = self
+            .scanner
+            .read_buffer(op)
+            .map_or(0, |buffer| buffer.len());
+        if filled + len > size {
+            return Err(format!(
+                "read ticket {ticket} gave {len} bytes past {filled} of a {size}-byte read"
+            ));
+        }
+        if filled + len == size {
             self.reads.swap_remove(at);
             self.finished.push_back(Finished::Done(op));
         } else {
-            self.reads[at].1 += bytes.len();
+            self.reads[at].1 += len;
         }
         Ok(())
     }

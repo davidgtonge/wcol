@@ -1824,6 +1824,90 @@ fn many_reducers_carry_their_widest_group() {
     }
 }
 
+/// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
+/// `p` through 7, so that the plan has a scan for each group.
+fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
+        RowGroupFooter, SNAPPY,
+    };
+    let cycle = |n: i64| (0..rows as i64).map(|i| i % n).collect::<Vec<_>>();
+    let (d, p) = (cycle(4), cycle(7));
+    let column = |name, values| Column {
+        name,
+        rows,
+        codec: SNAPPY,
+        present: None,
+        values: ColumnValues::I64(values),
+    };
+    let columns = [column("d", &d), column("p", &p)];
+    let mut file = vec![0u8; groups * rows * 32 + (1 << 20)];
+    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut places = vec![[ChunkPlace::default(); 2]; groups];
+    let mut at = write_magic(&mut file).unwrap();
+    for group in &mut places {
+        let rows = rows as i64;
+        let n = write_row_group(
+            &mut file[at..],
+            rows,
+            &columns,
+            group,
+            &mut scratch,
+            &mut table,
+        )
+        .unwrap();
+        // Row groups place their chunks from their own start; the footer wants the file's.
+        for place in group.iter_mut() {
+            place.offset += at as u64;
+            place.data_page_offset += at as u64;
+            place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
+        }
+        at += n;
+    }
+    let footers: Vec<RowGroupFooter<'_>> = places
+        .iter()
+        .map(|places| RowGroupFooter {
+            num_rows: rows as i64,
+            columns: &columns,
+            places,
+        })
+        .collect();
+    at += write_footer(&mut file[at..], &columns, &footers).unwrap();
+    file.truncate(at);
+    file
+}
+
+/// A combine's frames are cut to its output edge, which narrows with the reducer's fan-in:
+/// past 64 scans to 32 KiB, under one group with two approximate distinct sketches. The edge
+/// holds one widest group, so 65 and 128 scans answer as two do, and each reducer's input
+/// slots, which share one size, are counted in the budget at it.
+#[test]
+fn many_scans_carry_their_widest_group() {
+    let sql = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a, APPROX_COUNT_DISTINCT(d) AS b \
+               FROM t GROUP BY d ORDER BY d";
+    let expected = r#"{"columns":["d","a","b"],"rows":[[0,7,1],[1,7,1],[2,7,1],[3,7,1]]}"#;
+    for scans in [65, 128] {
+        // A row group a scan: the planner spreads row groups evenly over its scans.
+        let file = many_groups_fixture(scans, 64);
+        let plan = |nodes: u32| json_job(&file, sql, nodes, r#","hashReducers":2"#);
+        assert_eq!(native_answer(&file, &plan(2), Order::Tiers), expected);
+        let plan = plan(scans as u32);
+        assert_eq!(scan_programs(&plan), scans);
+        assert_eq!(
+            native_answer(&file, &plan, Order::Tiers),
+            expected,
+            "{scans}"
+        );
+        let JobPlan::Json { exec, .. } = &plan else {
+            panic!("expected json");
+        };
+        let floors = check_budget(exec, u64::MAX).unwrap();
+        // Each of the two reducers holds a slot of more than 32 KiB for each scan.
+        assert!(floors > 2 * scans as u64 * (32 << 10), "{scans}: {floors}");
+    }
+}
+
 /// The host sums each task's floor before it opens any, and refuses a graph over its budget
 /// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
 #[test]

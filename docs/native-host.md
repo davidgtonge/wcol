@@ -275,7 +275,9 @@ fn park(run: Run) -> Run
   Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
   consumer's, because they are the same size. A reducer's least frame is one widest group
   (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
-  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
+  the 32 KiB share at 65 to 128 reducers would not hold. A combining scan's is its widest
+  combine's one group (`scan::task::least_frame_bytes`), which the 32 KiB share of a reducer
+  fed by 65 to 128 scans would not hold either. Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
   refuses a task whose edges of a kind disagree, as a bad graph.
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most

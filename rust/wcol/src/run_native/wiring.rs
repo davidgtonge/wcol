@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use wcol_exec::tasks::reduce;
+use wcol_exec::tasks::{reduce, scan};
 use wcol_exec::transport::port_budget::{edge_bytes, Slots};
 use wcol_plan::plan::execution_graph::{
     EdgeTransport, ExecutionEdge, ExecutionTask, TaskProgram, WHOLE_STREAM,
@@ -115,8 +115,8 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
 }
 
 /// The longest frame `task` cannot cut: a reducer's frame of one widest group, as its
-/// config computes it. A scan's combine frames are checked against its output share when the
-/// job is planned; rows and finalisers' frames are cut to any slot.
+/// config computes it, and a combining scan's, as its combiners do. Rows and finalisers'
+/// frames are cut to any slot.
 fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
     match &task.program {
         // A frame of one group does not depend on how long the others may be.
@@ -125,7 +125,9 @@ fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
                 .map(|config| config.least_frame_bytes())
                 .map_err(|why| format!("task {}: the reducer cannot run: {why:?}", task.id))
         }
-        TaskProgram::Scan(_) | TaskProgram::Finaliser(_) => Ok(0),
+        TaskProgram::Scan(program) => scan::task::least_frame_bytes(program)
+            .map_err(|why| format!("task {}: the scan cannot run: {why}", task.id)),
+        TaskProgram::Finaliser(_) => Ok(0),
     }
 }
 

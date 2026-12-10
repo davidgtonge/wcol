@@ -139,6 +139,13 @@ pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize
     HEADER + rows * 8 * schema.row_words() + 4 * (rows + 1) + key_bytes + sketch_bytes
 }
 
+/// The least frame bytes, header included, of any writer of `schema`: one group with no string
+/// values and its sketches at their largest, which no writer can cut. A host sizes the slots
+/// frames are written into from it.
+pub fn least_bytes(schema: &Schema) -> usize {
+    HEADER_BYTES + bytes(schema, 1, schema.key_fixed(), schema.max_sketch_bytes())
+}
+
 /// Whether such a frame fits a payload of `payload` bytes, at most [`MAX_PAYLOAD`].
 pub fn fits(
     schema: &Schema,

@@ -571,6 +571,16 @@ pub fn config(
     )
 }
 
+/// The least slot `combine`'s frames need, as its combiner checks it: one group, its sketches
+/// at their largest ([`frame::least_bytes`]).
+pub fn least_frame_bytes(
+    combine: &Combine,
+    catalog: &[CatalogColumn],
+) -> Result<usize, Unsupported> {
+    let schema = schema(&combine.group_by, &combine.aggregates, catalog)?;
+    Ok(wcol_aggregate::frame::least_bytes(&schema))
+}
+
 impl Inputs {
     /// The key parts are the schema's: the GROUP BY, then a COUNT(DISTINCT)'s column.
     fn of(combine: &Combine, catalog: &[CatalogColumn]) -> Result<Self, Unsupported> {

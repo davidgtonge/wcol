@@ -393,6 +393,21 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
     }
 }
 
+/// The longest frame a scan of `program` cannot cut, which its output slots must hold: its
+/// widest combine's frame of one group ([`combine::least_frame_bytes`]). Row frames are cut to
+/// any slot.
+pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
+    program
+        .output
+        .combines()
+        .iter()
+        .try_fold(0, |most, combine| {
+            let least = combine::least_frame_bytes(combine, &program.catalog)
+                .map_err(ScanTaskError::Combine)?;
+            Ok(most.max(least))
+        })
+}
+
 /// Everything a scan of `program` holds before it runs, the floor a host reserves, with its
 /// pool's `outputs` slots: the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
 /// strings, and a rows output's dictionary copy and row ids), and each combine's table

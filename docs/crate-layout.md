@@ -282,7 +282,7 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
     - The scanner's `Column` is not yet the same view as `WcolColumn`. Merging them means the
       kernels read the scanner's physical dictionary entries, so it moves to step 7. Until
       then the scan task copies each dictionary (`dictionary_entries`), relabels columns
-      (`column_view`) and copies the fused selection per batch.
+      (`column_view`) and copies the fused selection per batch. Step 7 did this.
     - `wcol-aggregate` keeps its private `float_key`, because it depends on nothing. A test
       holds it equal to `wcol_predicate::float_key`.
   - Measured against the [baseline](baseline.md):
@@ -298,6 +298,47 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
       large. Parquet: 51 exported, Q0 and Q6 refused.
     - Production lines: 37,983 → 37,310 (−673): `wcol-plan` −296, `wcol-exec` −185,
       `wcol-aggregate` −165, `wcol-predicate` −77, `wcol-data` +42.
+- **Step 7, 2026-12-10: dictionary ownership and copies** (`cf08ac8`..`42f38ba`, three
+  commits).
+  - One dictionary type: `Entries`, moved from the scanner to `wcol-data`, holds entries as
+    their page does, and `DictEntries` owns a copy. Nothing widens booleans, INT32 or FLOAT, or
+    puts a 0 before byte arrays' ends. Dictionary frames send numbers at their width, booleans
+    under a new tag. `wcol-aggregate` reads them in place (`IntEntries`, `FloatEntries`) and
+    still depends on nothing.
+  - One column view: the scanner lends `WcolColumn` (`Batch::column(k, column, scope)`). Its
+    `Column`, and the scan task's `column_view` and `dictionary_entries`, are gone. A dictionary
+    column carries a `DictRef`: `Lent`, the scanner's until its next step, or `Shared`.
+  - The predicate's and the combiner's tables know a dictionary by `DictionaryId` (scope,
+    column, entry count), not by an `Arc`'s address.
+  - A combine scan reads dictionaries in place. A rows scan copies each row group's once, at
+    their width, for the rows it keeps. Row outputs read the scanner's selection words instead
+    of a copy.
+  - Still copied or widened, by need or for later:
+    - A rows scan's dictionaries, since kept rows outlive the scanner's arena.
+    - Plain numbers, widened as the scanner decodes them into its own buffers: no second
+      copy, but the layout's "no integer widened" holds for dictionaries only.
+    - Kept rows' strings, packed; row frames, decoded into a frame and then an owned batch;
+      the egress's frame allocations (deferred).
+    - `size_scan` still charges combine scans a dictionary copy they no longer make. That is
+      safe, but their dictionaries could have the room.
+  - Measured against step 6:
+    - Rust tests: 775 → 778, all passing. Added: dictionary widths read in place, every width
+      through dictionary frames, only rows scans reserving copies, rows selected by words.
+      Removed: the view mapping's test, with the mapping.
+    - Clippy: 27 findings. `npm test`: 157 pass, 1 skipped.
+    - Native bench: 33 of 33 matched. Single runs drifted by about 2% over the session, so each
+      commit ran against its parent's binary in four alternating rounds. Best of all rounds:
+      458.9 vs 461.3, 460.6 vs 461.3, 454.7 vs 454.4 ms, all within noise.
+    - Memory: peak sum 886,947,223 → 886,388,243 bytes (−559 KB). Dictionary copies, summed
+      over the queries: peak 3.06 → 1.34 MB, reserved 11.03 → 3.27 MB, bytes copied 10.96 →
+      5.05 MB.
+    - Wasm: node 876,463 → 874,692 bytes (gzipped 343,872 → 344,529), node with gzip pages
+      913,186 → 911,362 (368,781 → 369,325), coordinator 1,480,777 → 1,478,624 (589,343 →
+      590,042). Smaller, but about 0.2% larger gzipped: entry reads dispatch on width.
+    - ClickBench as in the baseline.
+    - Production lines: 37,310 → 37,328 (+18): `wcol-data` +122 (`Entries`, `DictRef`,
+      `DictionaryId`), `wcol-aggregate` +53 (its entry readers), `wcol-exec` −113,
+      `wcol-parquet` −23, `wcol-predicate` −21.
 
 ## Definition of done
 

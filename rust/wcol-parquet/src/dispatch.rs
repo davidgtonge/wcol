@@ -17,7 +17,7 @@ pub fn consume_plain_i32(
     kernel: PageKernel,
     row_base: usize,
     mut mask: Option<&mut Selection>,
-    mut values: Option<&mut [i64]>,
+    mut values: Option<&mut [i32]>,
     counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
     match kernel {
@@ -30,7 +30,7 @@ pub fn consume_plain_i32(
                         predicate::retain_eq(mask, row_base + row, value, target);
                     }
                     if let Some(out) = values.as_mut() {
-                        out[row] = value.map(i64::from).unwrap_or(0);
+                        out[row] = value.unwrap_or(0);
                     }
                 })
             } else {
@@ -39,10 +39,9 @@ pub fn consume_plain_i32(
                         predicate::and_eq_i32_plain(mask, row_base + row, chunk, target);
                     }
                     if let Some(out) = values.as_mut() {
-                        for (i, b) in chunk.chunks_exact(4).enumerate() {
-                            let mut le = [0u8; 4];
-                            le.copy_from_slice(b);
-                            out[row + i] = i64::from(i32::from_le_bytes(le));
+                        let (le, _) = chunk.as_chunks::<4>();
+                        for (o, &b) in out[row..].iter_mut().zip(le) {
+                            *o = i32::from_le_bytes(b);
                         }
                     }
                 })?;
@@ -61,7 +60,7 @@ pub fn consume_plain_i32(
                         predicate::retain_gt(mask, row_base + row, value, target);
                     }
                     if let Some(out) = values.as_mut() {
-                        out[row] = value.map(i64::from).unwrap_or(0);
+                        out[row] = value.unwrap_or(0);
                     }
                 })
             } else {
@@ -70,10 +69,9 @@ pub fn consume_plain_i32(
                         predicate::and_gt_i32_plain(mask, row_base + row, chunk, target);
                     }
                     if let Some(out) = values.as_mut() {
-                        for (i, b) in chunk.chunks_exact(4).enumerate() {
-                            let mut le = [0u8; 4];
-                            le.copy_from_slice(b);
-                            out[row + i] = i64::from(i32::from_le_bytes(le));
+                        let (le, _) = chunk.as_chunks::<4>();
+                        for (o, &b) in out[row..].iter_mut().zip(le) {
+                            *o = i32::from_le_bytes(b);
                         }
                     }
                 })?;

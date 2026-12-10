@@ -354,7 +354,11 @@ impl ParquetEncode {
         match col {
             WcolColumn::I64 { values, nulls, .. } => {
                 let present = nulls.get(row).copied().unwrap_or(1);
-                let value = values.get(row).copied().unwrap_or(0);
+                let value = if row < values.len() {
+                    values.get(row)
+                } else {
+                    0
+                };
                 Ok((present, value))
             }
             WcolColumn::DictId {
@@ -1475,7 +1479,7 @@ fn cell_payload(
             if present == 0 {
                 return Ok((0, Payload::Missing));
             }
-            let value = values[row];
+            let value = values.get(row);
             let payload = match schema.physical {
                 0 => match value {
                     0 => Payload::Bool(false),
@@ -1496,7 +1500,7 @@ fn cell_payload(
             if present == 0 {
                 return Ok((0, Payload::Missing));
             }
-            let value = values[row];
+            let value = values.get(row);
             let payload = match schema.physical {
                 4 => Payload::F32(value as f32),
                 5 => Payload::F64(value),

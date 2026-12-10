@@ -118,7 +118,8 @@ pub enum Setting {
     /// No room for a page header.
     HeaderBytes,
     QueuedRowGroups,
-    /// Fused predicates did not compile.
+    /// Fused predicates did not compile, or the rows to keep are not a list of rows ascending
+    /// within each of the footer's row groups.
     Fusion,
 }
 
@@ -287,6 +288,8 @@ pub struct Scanner {
     failed: Option<Error>,
     /// Each planned column's plan, as its filters compiled.
     plans: Vec<state::ColumnPlan>,
+    /// The rows to keep ([`state::Fusion::rows`]).
+    rows: Option<Vec<Vec<u64>>>,
     selection: selection::Selection,
     counters: Counters,
     source_ns: clock::SourceNs,
@@ -735,6 +738,7 @@ impl Scanner {
             drops: 0,
             failed: None,
             plans: vec![state::ColumnPlan::keep(); n],
+            rows: None,
             selection: selection::Selection::all(config.batch_rows),
             counters: Counters::default(),
             source_ns: clock::SourceNs::default(),
@@ -766,6 +770,16 @@ impl Scanner {
         let Some(compiled) = wcol_predicate::compile(&fusion.specs, &meta) else {
             return Err(Error::Config(Setting::Fusion));
         };
+        let listed = |(rows, &total): (&Vec<u64>, &u64)| {
+            rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&last| last < total)
+        };
+        if let Some(rows) = &fusion.rows {
+            let groups = &self.footer.row_groups;
+            if rows.len() != groups.len() || !rows.iter().zip(groups).all(listed) {
+                return Err(Error::Config(Setting::Fusion));
+            }
+        }
+        self.rows = fusion.rows;
         for (slot, plan) in self.plans.iter_mut().enumerate() {
             plan.materialize = fusion.roles.get(slot).is_none_or(|role| role.materialize());
             plan.preds = compiled
@@ -789,9 +803,10 @@ impl Scanner {
         }
     }
 
-    /// Whether any column is filtered, so that batches carry a selection.
+    /// Whether any column is filtered, or only some rows are kept, so that batches carry a
+    /// selection.
     fn filters(&self) -> bool {
-        self.plans.iter().any(|plan| !plan.preds.is_empty())
+        self.rows.is_some() || self.plans.iter().any(|plan| !plan.preds.is_empty())
     }
 
     /// Encoding-level kernel coverage for this scan so far.
@@ -1013,13 +1028,17 @@ impl Scanner {
         }
     }
 
-    /// Begin the next batch of a row group of `rows` rows, every row selected. Only here: a
-    /// batch's first column may stop at a page and go on when it arrives, and its rows read
-    /// before then are already filtered.
+    /// Begin the next batch of a row group of `rows` rows, every row selected but those the
+    /// rows to keep leave out. Only here: a batch's first column may stop at a page and go on
+    /// when it arrives, and its rows read before then are already filtered.
     fn fill(&mut self, rows: u64) {
         let left = rows - self.done;
         let rows = left.min(self.config.batch_rows as u64) as usize;
         self.selection.reset(rows);
+        if let Some(kept) = &self.rows {
+            self.selection
+                .keep_only(&kept[self.row_groups[0]], self.done);
+        }
         self.progress = Progress::Filling { at: 0, rows };
     }
 

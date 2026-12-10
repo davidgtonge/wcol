@@ -31,6 +31,7 @@ use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
 use wcol_parquet::schedule::Op;
+use wcol_parquet::selection::GAP_WORDS;
 use wcol_parquet::{
     bytes_for, footer_budgets, Action, Batch, ColumnRole, Config, Counters, Error, Event, Fusion,
     Scanner, Setting,
@@ -1045,7 +1046,11 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             &file.bytes,
             file.footer.clone(),
             config,
-            Fusion { roles, specs },
+            Fusion {
+                roles,
+                specs,
+                rows: None,
+            },
             &[0],
             &mut rng,
             &mut Seen::default(),
@@ -1069,7 +1074,8 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
 
 /// Columns filled after a batch's filters read only the rows those keep: each kept row of every
 /// type and encoding holds what was written, rows dropped outside a kept span are passed over
-/// unread, and pages wholly within them are never decompressed. A filter that keeps no row
+/// unread, and pages wholly within them are never decompressed, as are gaps between the runs
+/// of rows it keeps that hold `GAP_WORDS` words of dropped rows. A filter that keeps no row
 /// leaves the other columns untouched: the scan decodes and decompresses what a scan of the
 /// filtered column alone does. Row groups end with pages passed over in part, and the next
 /// ones' pages still fit.
@@ -1080,10 +1086,14 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
     for seed in 1..=300u64 {
         let mut rng = Rng(seed);
         let rows = 1 + rng.below(1500) as usize;
-        // The filtered column runs through its values in order, so a range keeps a run of rows.
-        let run = 1 + rng.below(60) as usize;
-        let value = |row: usize| (row / run) as i64;
-        let top = value(rows - 1) as u64;
+        // The filtered column runs through its values in order, so a range keeps a run of rows;
+        // or, for a third of the seeds, through them again and again, so it keeps runs apart.
+        let (run, period) = match seed % 3 {
+            0 => (1 + rng.below(200) as usize, 2 + rng.below(5) as i64),
+            _ => (1 + rng.below(60) as usize, i64::MAX),
+        };
+        let value = |row: usize| (row / run) as i64 % period;
+        let top = (0..rows).map(value).max().unwrap_or(0) as u64;
         let (lo, hi) = match seed % 4 {
             0 => (top as i64 + 1, top as i64 + 2),
             _ => {
@@ -1149,8 +1159,17 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let fusion = Fusion {
                 roles,
                 specs: specs.clone(),
+                rows: None,
             };
             let config = config(rng, columns, budgets);
+            // Runs kept apart need batches long enough to hold a gap of `GAP_WORDS` words.
+            let config = match period {
+                i64::MAX => config,
+                _ => Config {
+                    batch_rows: 600 + 4 * config.batch_rows,
+                    ..config
+                },
+            };
             let mut seen = Seen::default();
             scan_fused(
                 &file.bytes,
@@ -1193,6 +1212,21 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             assert_eq!(counters.rows_decoded, rows as u64, "seed {seed}");
             none += 1;
         }
+        // The filtered column reads every row; the others, the kept rows and at most the gaps
+        // between them too short to hold `GAP_WORDS` whole words of dropped rows.
+        let kept_rows = keep.iter().filter(|&&k| k).count();
+        let kept_at: Vec<usize> = (0..rows).filter(|&r| keep[r]).collect();
+        let short_gaps: usize = kept_at
+            .windows(2)
+            .map(|w| w[1] - w[0] - 1)
+            .filter(|&gap| gap <= (GAP_WORDS + 1) * 32 - 2)
+            .sum();
+        let bound = rows + (layouts.len() - 1) * (kept_rows + short_gaps);
+        assert!(
+            counters.rows_decoded <= bound as u64,
+            "seed {seed}: {} rows decoded, at most {bound}",
+            counters.rows_decoded
+        );
         decoded += counters.rows_decoded;
         every += (rows * layouts.len()) as u64;
     }
@@ -1200,6 +1234,126 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         none > 50 && decoded < every * 3 / 4,
         "{none}, {decoded} of {every}"
     );
+}
+
+/// A scan told which rows to keep drops the rest before any column reads them: each kept row
+/// of every type and encoding holds what was written, every column decodes the kept rows and
+/// at most the gaps between them too short to hold `GAP_WORDS` words of dropped rows, and a
+/// scan keeping none decompresses nothing.
+#[test]
+fn a_scan_keeps_only_the_rows_it_is_given() {
+    let _watchdog = watchdog();
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed);
+        let rows = 1 + rng.below(3000) as usize;
+        let mut layouts = Vec::new();
+        let mut truths: Vec<Vec<Option<Value>>> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let (physical, optional) = (file::physical(&mut rng), rng.one_in(2));
+            let distinct = 1 + rng.below(100);
+            layouts.push((physical, optional));
+            truths.push(
+                (0..rows)
+                    .map(|_| match optional && rng.one_in(4) {
+                        true => None,
+                        false => Some(support::value(&mut rng, physical, distinct)),
+                    })
+                    .collect(),
+            );
+        }
+        // A few rows apart, runs of rows, or none.
+        let keep: Vec<bool> = match seed % 3 {
+            0 => (0..rows).map(|_| rng.one_in(200)).collect(),
+            1 => {
+                let run = 1 + rng.below(300) as usize;
+                (0..rows).map(|r| (r / run).is_multiple_of(3)).collect()
+            }
+            _ => vec![false; rows],
+        };
+        let mut cuts: Vec<usize> = (0..rng.below(3))
+            .map(|_| rng.below(rows as u64) as usize)
+            .collect();
+        cuts.extend([0, rows]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let groups = cuts
+            .windows(2)
+            .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let kept_by_group: Vec<Vec<u64>> = cuts
+            .windows(2)
+            .map(|cut| {
+                (cut[0]..cut[1])
+                    .filter(|&r| keep[r])
+                    .map(|r| (r - cut[0]) as u64)
+                    .collect()
+            })
+            .collect();
+        let order: Vec<usize> = (0..cuts.len() - 1).collect();
+        let columns: Vec<usize> = (0..layouts.len()).collect();
+        let budgets = footer_budgets(&file.footer, &columns).unwrap();
+        let budgets = (
+            file.group_page_bytes(&columns),
+            budgets.dictionary_bytes,
+            budgets.string_bytes,
+        );
+        let config = config(&mut rng, columns, budgets);
+        let config = Config {
+            batch_rows: 300 + 4 * config.batch_rows,
+            ..config
+        };
+        let fusion = Fusion {
+            roles: Vec::new(),
+            specs: Vec::new(),
+            rows: Some(kept_by_group),
+        };
+        let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
+        let mut kept = Vec::with_capacity(rows);
+        let counters = scan_fused(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            fusion,
+            &order,
+            &mut rng,
+            &mut Seen::default(),
+            false,
+            |batch| {
+                let words = batch.selection().expect("a scan keeping some rows selects");
+                kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
+                for (k, ours) in got.iter_mut().enumerate() {
+                    rows::append(ours, batch.column(k, k as u32, 0));
+                }
+            },
+        )
+        .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        assert_eq!(kept, keep, "seed {seed}");
+        for (k, &(physical, _)) in layouts.iter().enumerate() {
+            let truth: Vec<Option<Value>> = (0..rows)
+                .filter(|&r| keep[r])
+                .map(|r| truths[k][r].clone())
+                .collect();
+            let want = rows::expected(physical, &truth);
+            if let Some(diff) = first_difference(&kept_rows(&got[k], &keep), &want) {
+                panic!("seed {seed}, column {k} {physical:?}: {diff}");
+            }
+        }
+        let kept_at: Vec<usize> = (0..rows).filter(|&r| keep[r]).collect();
+        let short_gaps: usize = kept_at
+            .windows(2)
+            .map(|w| w[1] - w[0] - 1)
+            .filter(|&gap| gap <= (GAP_WORDS + 1) * 32 - 2)
+            .sum();
+        let bound = layouts.len() * (kept_at.len() + short_gaps);
+        assert!(
+            counters.rows_decoded <= bound as u64,
+            "seed {seed}: {} rows decoded, at most {bound}",
+            counters.rows_decoded
+        );
+        if kept_at.is_empty() {
+            assert_eq!(counters.decompressed_bytes, 0, "seed {seed}");
+        }
+    }
 }
 
 /// The rows of `column` that `keep` keeps.

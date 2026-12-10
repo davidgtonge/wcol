@@ -30,7 +30,7 @@
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_aggregate::agg::{Agg, FloatEntries, Input, IntEntries, NO_GROUP};
+use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
@@ -38,7 +38,9 @@ use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, text_hash};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{utf8_span, DictRef, DictionaryId, Entries, Entry, WcolBatch, WcolColumn};
+use wcol_data::{
+    utf8_span, DictRef, DictionaryId, Entries, Entry, FloatValues, IntValues, WcolBatch, WcolColumn,
+};
 
 use super::program::Combine;
 use super::timings::{since, tick};
@@ -567,6 +569,16 @@ pub fn config(
         route(&combine.group_by),
         frame_bytes(slot_bytes),
     )
+}
+
+/// The least slot `combine`'s frames need, as its combiner checks it: one group, its sketches
+/// at their largest ([`frame::least_bytes`]).
+pub fn least_frame_bytes(
+    combine: &Combine,
+    catalog: &[CatalogColumn],
+) -> Result<usize, Unsupported> {
+    let schema = schema(&combine.group_by, &combine.aggregates, catalog)?;
+    Ok(wcol_aggregate::frame::least_bytes(&schema))
 }
 
 impl Inputs {
@@ -1303,11 +1315,18 @@ fn input<'c>(
             Input::Present(&nulls[rows])
         }
         WcolColumn::I64 { values, nulls, .. } => Input::Int {
-            values: &values[rows.clone()],
+            values: match values.slice(rows.clone()) {
+                IntValues::I64(v) => IntRows::I64(v),
+                IntValues::I32(v) => IntRows::I32(v),
+                IntValues::Bools(v) => IntRows::Bools(v),
+            },
             present: &nulls[rows],
         },
         WcolColumn::F64 { values, nulls, .. } => Input::Float {
-            values: &values[rows.clone()],
+            values: match values.slice(rows.clone()) {
+                FloatValues::F64(v) => FloatRows::F64(v),
+                FloatValues::F32(v) => FloatRows::F32(v),
+            },
             present: &nulls[rows],
         },
         WcolColumn::DictId {
@@ -1369,8 +1388,8 @@ fn value<'a>(column: &WcolColumn<'a>, row: usize) -> Value<'a> {
         {
             Value::Null
         }
-        WcolColumn::I64 { values, .. } => Value::Int(values[row]),
-        WcolColumn::F64 { values, .. } => Value::Float(values[row]),
+        WcolColumn::I64 { values, .. } => Value::Int(values.get(row)),
+        WcolColumn::F64 { values, .. } => Value::Float(values.get(row)),
         WcolColumn::Utf8 {
             offsets,
             lengths,

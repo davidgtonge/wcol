@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use super::values::{FloatValues, IntValues};
+
 /// A dictionary's entries as their Parquet page holds them, which dictionary ids index:
 /// numbers little-endian at their type's width, booleans a byte each (0 or 1), and byte
 /// arrays back to back after each entry's end. The scanner lends its own; [`DictEntries`]
@@ -324,15 +326,16 @@ impl<'a> DictRef<'a> {
 /// Borrowed column in a batch. No expansion: dict ids index their dictionary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WcolColumn<'a> {
+    /// Integers, at their physical width ([`IntValues`]).
     I64 {
         column: u32,
-        values: &'a [i64],
+        values: IntValues<'a>,
         nulls: &'a [u8],
     },
-    /// FLOAT widened to DOUBLE, and DOUBLE, as real `f64` values.
+    /// Floats, at their physical width ([`FloatValues`]).
     F64 {
         column: u32,
-        values: &'a [f64],
+        values: FloatValues<'a>,
         nulls: &'a [u8],
     },
     DictId {

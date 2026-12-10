@@ -15,12 +15,12 @@ use wcol_parquet::{reservation, Action, Batch, Error, Event, Scanner};
 
 use super::scan_memory::ScanMemory;
 
-use crate::program::row_id::{row_id, RowPosition};
+use crate::program::row_id::{row_id, row_position, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{DictRef, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::ScanSource;
 
@@ -230,7 +230,7 @@ impl ParquetScan {
     /// Compile fused filters. `specs` use planned column indexes (footer order).
     pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> Result<(), String> {
         let roles = fusion.roles.clone();
-        let fused = !fusion.specs.is_empty();
+        let fused = !fusion.specs.is_empty() || fusion.rows.is_some();
         self.scanner
             .set_fusion(fusion)
             .map_err(|error| describe(error, &self.names, &self.lending.row_groups))?;
@@ -264,6 +264,16 @@ impl ParquetScan {
     /// Footer-order catalog ids, so a program filter column can be mapped to a planned index.
     pub fn planned_columns(&self) -> &[u32] {
         &self.lending.columns
+    }
+
+    /// The column the scan fills with row ids, if any.
+    pub fn row_id_column(&self) -> Option<u32> {
+        self.lending.row_ids.as_ref().map(|ids| ids.column)
+    }
+
+    /// The rows of each of the scan's row groups that `ids` names ([`rows_named`]).
+    pub fn rows_named(&self, ids: &[i64]) -> Vec<Vec<u64>> {
+        rows_named(ids, self.lending.source, &self.lending.row_groups)
     }
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
@@ -620,7 +630,7 @@ fn lend<'s>(
     if let Some(ids) = row_ids {
         views.push(WcolColumn::I64 {
             column: ids.column,
-            values: &ids.ids[..batch.rows],
+            values: IntValues::I64(&ids.ids[..batch.rows]),
             nulls: &ids.present[..batch.rows],
         });
     }
@@ -630,6 +640,25 @@ fn lend<'s>(
         dict_scope: file_row_group,
         columns: views,
     })
+}
+
+/// The rows `ids` names in each of the scan's row groups, ascending, `row_groups` being the
+/// file row group of each in object `source`: what a filter on the row-id column keeps, for
+/// the scanner to keep ([`wcol_parquet::Fusion::rows`]). Ids of other objects and row groups
+/// name none of them.
+fn rows_named(ids: &[i64], source: u16, row_groups: &[u32]) -> Vec<Vec<u64>> {
+    let mut rows = vec![Vec::new(); row_groups.len()];
+    for position in ids.iter().filter_map(|&id| row_position(id)) {
+        let at = row_groups.iter().position(|&g| g == position.row_group);
+        if let (true, Some(at)) = (position.source == source, at) {
+            rows[at].push(position.row);
+        }
+    }
+    for group in &mut rows {
+        group.sort_unstable();
+        group.dedup();
+    }
+    rows
 }
 
 fn fill_row_ids(

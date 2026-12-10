@@ -86,15 +86,33 @@ fn read(
             rows
         }
     };
+    // Numbers decode at their physical width, widened here to the oracle's form.
     let read = match (physical, values) {
-        // Numbers widen as they are decoded, as the oracle widens them.
-        (Physical::Boolean | Physical::Int32 | Physical::Int64, Values::Int(v)) => {
+        (Physical::Boolean, Values::Int(v)) => {
+            let mut out = vec![9u8; rows];
+            let read = run(Out::Bools(&mut out));
+            v.extend(out[..read].iter().map(|&b| i64::from(b)));
+            read
+        }
+        (Physical::Int32, Values::Int(v)) => {
+            let mut out = vec![9i32; rows];
+            let read = run(Out::Int32(&mut out));
+            v.extend(out[..read].iter().map(|&n| i64::from(n)));
+            read
+        }
+        (Physical::Int64, Values::Int(v)) => {
             let mut out = vec![9; rows];
             let read = run(Out::Int64(&mut out));
             v.extend(&out[..read]);
             read
         }
-        (Physical::Float | Physical::Double, Values::Float(v)) => {
+        (Physical::Float, Values::Float(v)) => {
+            let mut out = vec![9.0f32; rows];
+            let read = run(Out::Float(&mut out));
+            v.extend(out[..read].iter().map(|&f| f64::from(f)));
+            read
+        }
+        (Physical::Double, Values::Float(v)) => {
             let mut out = vec![9.0; rows];
             let read = run(Out::Double(&mut out));
             v.extend(&out[..read]);

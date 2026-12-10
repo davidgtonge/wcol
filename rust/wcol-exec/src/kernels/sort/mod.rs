@@ -338,7 +338,7 @@ fn resolved_data(col: &WcolColumn<'_>) -> Result<Resolved, String> {
 fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(), String> {
     if let ColData::Wide(dest) = &mut col.data {
         let (value, present) = match src {
-            WcolColumn::I64 { values, nulls, .. } => (i128::from(values[row]), nulls[row]),
+            WcolColumn::I64 { values, nulls, .. } => (i128::from(values.get(row)), nulls[row]),
             WcolColumn::Utf8 { nulls, .. } if nulls[row] == 0 => (0, 0),
             WcolColumn::Utf8 {
                 offsets,
@@ -365,14 +365,14 @@ fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(),
             let ColData::I64(dest) = &mut col.data else {
                 return Err("sort column changed type".to_string());
             };
-            dest.push(values[row]);
+            dest.push(values.get(row));
             col.nulls.push(nulls[row]);
         }
         WcolColumn::F64 { values, nulls, .. } => {
             let ColData::F64(dest) = &mut col.data else {
                 return Err("sort column changed type".to_string());
             };
-            dest.push(values[row]);
+            dest.push(values.get(row));
             col.nulls.push(nulls[row]);
         }
         WcolColumn::Utf8 {

@@ -3,7 +3,9 @@
 
 use wcol_data::catalog::ColumnKind;
 use wcol_data::mask::{count, for_each_set, full_mask};
-use wcol_data::{DictEntries, DictRef, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{
+    DictEntries, DictRef, DictionaryValues, FloatValues, IntValues, WcolBatch, WcolColumn,
+};
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
@@ -54,7 +56,22 @@ fn selected(mask: &[u32]) -> Vec<usize> {
     rows
 }
 
+/// The rows of `values` that pass `spec`. A narrower column holding the same values, INT32 or
+/// booleans where they fit, passes the same rows.
 fn eval_int(spec: Predicate, values: &[i64]) -> Vec<usize> {
+    let wide = eval_int_at(spec.clone(), IntValues::I64(values));
+    let narrow: Result<Vec<i32>, _> = values.iter().map(|&v| i32::try_from(v)).collect();
+    if let Ok(narrow) = narrow {
+        assert_eq!(eval_int_at(spec.clone(), IntValues::I32(&narrow)), wide);
+    }
+    let bools: Result<Vec<u8>, _> = values.iter().map(|&v| u8::try_from(v)).collect();
+    if let Some(bools) = bools.ok().filter(|b| b.iter().all(|&b| b <= 1)) {
+        assert_eq!(eval_int_at(spec, IntValues::Bools(&bools)), wide);
+    }
+    wide
+}
+
+fn eval_int_at(spec: Predicate, values: IntValues<'_>) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[int_meta()]).expect("compiles");
     let view = WcolColumn::I64 {
@@ -67,7 +84,21 @@ fn eval_int(spec: Predicate, values: &[i64]) -> Vec<usize> {
     selected(&mask)
 }
 
+/// The rows of `values` that pass `spec`; FLOAT values that hold them exactly pass the same.
 fn eval_float(spec: Predicate, values: &[f64]) -> Vec<usize> {
+    let wide = eval_float_at(spec.clone(), FloatValues::F64(values));
+    let narrow: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+    let exact = values.iter().zip(&narrow);
+    if exact
+        .into_iter()
+        .all(|(&v, &n)| f64::from(n).total_cmp(&v).is_eq())
+    {
+        assert_eq!(eval_float_at(spec, FloatValues::F32(&narrow)), wide);
+    }
+    wide
+}
+
+fn eval_float_at(spec: Predicate, values: FloatValues<'_>) -> Vec<usize> {
     let present = vec![1u8; values.len()];
     let filters = compile(&[spec], &[float_meta()]).expect("compiles");
     let view = WcolColumn::F64 {
@@ -154,7 +185,7 @@ fn int_nulls_are_dropped() {
     let filters = compile(&[spec], &[int_meta()]).unwrap();
     let view = WcolColumn::I64 {
         column: 0,
-        values: &values,
+        values: IntValues::I64(&values),
         nulls: &present,
     };
     let mut mask = full_mask(3);
@@ -302,7 +333,7 @@ fn conjunction_uses_keep_row_null_semantics() {
     let filters = compile(&specs, &[int_meta()]).unwrap();
     let view = WcolColumn::I64 {
         column: 0,
-        values: &values,
+        values: IntValues::I64(&values),
         nulls: &present,
     };
     let mut mask = full_mask(3);

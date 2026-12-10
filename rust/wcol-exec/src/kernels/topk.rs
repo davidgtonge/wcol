@@ -254,14 +254,14 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
             if nulls[row] == 0 {
                 Ok(Part::Null)
             } else {
-                Ok(Part::Int(values[row]))
+                Ok(Part::Int(values.get(row)))
             }
         }
         WcolColumn::F64 { values, nulls, .. } => {
             if nulls[row] == 0 {
                 Ok(Part::Null)
             } else {
-                Ok(Part::Float(float_key(values[row])))
+                Ok(Part::Float(float_key(values.get(row))))
             }
         }
         WcolColumn::Utf8 {

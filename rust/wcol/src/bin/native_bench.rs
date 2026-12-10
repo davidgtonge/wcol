@@ -335,6 +335,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "rows_decoded": scanner.rows_decoded,
                 "materialized_bytes": scanner.materialized_bytes,
+                "value_bytes": scanner.value_bytes,
                 "key_bytes_constructed": pipeline.keying.key_bytes_constructed,
                 "frame_bytes_emitted": sent.bytes,
                 "batches": scanner.batches,

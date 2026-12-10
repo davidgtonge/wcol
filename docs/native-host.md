@@ -337,15 +337,14 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
   consumer's, because they are the same size. A reducer's least frame is one widest group
   (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
-  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`,
-  with each task's least frame from `wiring::least_frame`. A task's ports of a kind share one
-  size, so `run_native` refuses a task whose edges of a kind disagree, as a bad graph
+  the 32 KiB share at 65 to 128 reducers would not hold. A combining scan's is its widest
+  combine's one group (`scan::task::least_frame_bytes`), which the 32 KiB share of a reducer
+  fed by 65 to 128 scans would not hold either. Built as `port_budget::edge_bytes`, with each
+  task's least frame from `wiring::least_frame`. A task's ports of a kind share one size, so
+  `run_native` refuses a task whose edges of a kind disagree, as a bad graph
   (`each_edges_two_ends_are_one_size`), and the floor raises all of a root's input slots
-  together; the budget counts them (`many_reducers_carry_their_widest_group`).
-  - **Outstanding:** a scan's combine frames are checked against its output share when the job
-    is planned (`scan::task::check`), not against a narrower native edge. Past 64 scans feeding
-    one reducer the edge is 32 KiB, and a combine with two approximate distinct sketches
-    would fail at open, as reducers did before their floor.
+  together; the budget counts them (`many_reducers_carry_their_widest_group`,
+  `many_scans_carry_their_widest_group`).
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most
     min(16 × scans, 8 × reducers) MiB.

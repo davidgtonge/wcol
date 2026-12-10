@@ -1,7 +1,9 @@
 //! Evaluate compiled filters on a batch's columns.
 
 use wcol_data::mask::is_zero;
-use wcol_data::{utf8_span, DictRef, DictionaryId, EntryKind, WcolBatch, WcolColumn};
+use wcol_data::{
+    utf8_span, DictRef, DictionaryId, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn,
+};
 
 use crate::float::FloatPred;
 use crate::integer::IntPred;
@@ -112,6 +114,20 @@ fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
     valid && if negated { !pass } else { pass }
 }
 
+/// Clear the rows of `mask` whose value of `values`, widened to `W`, fails `test`, or that
+/// `nulls` says are NULL. Generic over the width, so each width's loop is its own.
+fn retain_values<T: Copy + Into<W>, W>(
+    mask: &mut [u32],
+    values: &[T],
+    nulls: &[u8],
+    negated: bool,
+    test: impl Fn(W) -> bool,
+) {
+    mask::retain(mask, |row| {
+        keep_row(test(values[row].into()), negated, nulls[row] != 0)
+    });
+}
+
 fn retain_int(
     pred: &IntPred,
     negated: bool,
@@ -121,9 +137,12 @@ fn retain_int(
 ) -> Result<(), String> {
     match *col {
         WcolColumn::I64 { values, nulls, .. } => {
-            mask::retain(mask, |row| {
-                keep_row(pred.test(values[row]), negated, nulls[row] != 0)
-            });
+            let test = |v: i64| pred.test(v);
+            match values {
+                IntValues::I64(v) => retain_values(mask, v, nulls, negated, test),
+                IntValues::I32(v) => retain_values(mask, v, nulls, negated, test),
+                IntValues::Bools(v) => retain_values(mask, v, nulls, negated, test),
+            }
         }
         WcolColumn::DictId {
             ids,
@@ -160,9 +179,11 @@ fn retain_float(
 ) -> Result<(), String> {
     match *col {
         WcolColumn::F64 { values, nulls, .. } => {
-            mask::retain(mask, |row| {
-                keep_row(pred.test(values[row]), negated, nulls[row] != 0)
-            });
+            let test = |v: f64| pred.test(v);
+            match values {
+                FloatValues::F64(v) => retain_values(mask, v, nulls, negated, test),
+                FloatValues::F32(v) => retain_values(mask, v, nulls, negated, test),
+            }
         }
         WcolColumn::DictId {
             ids,

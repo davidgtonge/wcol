@@ -22,7 +22,7 @@ use partials::{
     snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
     INT_FLAGS,
 };
-use wcol_aggregate::agg::{Agg, AggError};
+use wcol_aggregate::agg::{Agg, AggError, IntRows};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema;
@@ -2666,7 +2666,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     while at < 3000 {
         let n = c.group_ids(&offsets[at..], &keys, &mut ids).unwrap();
         let sketched = Input::Int {
-            values: &values[at..at + n],
+            values: IntRows::I64(&values[at..at + n]),
             present: &present[at..at + n],
         };
         at += c

@@ -82,7 +82,7 @@ fn values_are_read_in_every_column_shape() {
         (
             WcolColumn::I64 {
                 column: 0,
-                values: &[-3, 4],
+                values: IntValues::I64(&[-3, 4]),
                 nulls: &nulls,
             },
             Value::Int(-3),
@@ -90,7 +90,7 @@ fn values_are_read_in_every_column_shape() {
         (
             WcolColumn::F64 {
                 column: 0,
-                values: &[1.5, 2.0],
+                values: FloatValues::F64(&[1.5, 2.0]),
                 nulls: &nulls,
             },
             Value::Float(1.5),
@@ -155,7 +155,7 @@ fn unique_keys_switch_to_forward_from_the_scan() {
     let nulls = vec![1u8; n];
     let columns = [WcolColumn::I64 {
         column: 0,
-        values: &ints,
+        values: IntValues::I64(&ints),
         nulls: &nulls,
     }];
     let batch = WcolBatch {
@@ -216,12 +216,12 @@ impl Rows {
         [
             WcolColumn::I64 {
                 column: 0,
-                values: &self.ints,
+                values: IntValues::I64(&self.ints),
                 nulls: &self.nulls,
             },
             WcolColumn::F64 {
                 column: 1,
-                values: &self.floats,
+                values: FloatValues::F64(&self.floats),
                 nulls: &self.nulls,
             },
             WcolColumn::Utf8 {
@@ -257,12 +257,12 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
     let present = [1, 0, 1];
     let ints = WcolColumn::I64 {
         column: 0,
-        values: &[1, 2, 3],
+        values: IntValues::I64(&[1, 2, 3]),
         nulls: &present,
     };
     let floats = WcolColumn::F64 {
         column: 1,
-        values: &[0.5, 1.5, 2.5],
+        values: FloatValues::F64(&[0.5, 1.5, 2.5]),
         nulls: &present,
     };
     let text = WcolColumn::Utf8 {
@@ -315,14 +315,14 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
     assert_eq!(
         shown(Agg::SumInt, Some(&ints)),
         show(Input::Int {
-            values: &[2, 3],
+            values: IntRows::I64(&[2, 3]),
             present
         })
     );
     assert_eq!(
         shown(Agg::MaxFloat, Some(&floats)),
         show(Input::Float {
-            values: &[1.5, 2.5],
+            values: FloatRows::F64(&[1.5, 2.5]),
             present
         })
     );
@@ -453,7 +453,7 @@ fn a_float_keys_by_its_value_and_a_nan_starts_a_key() {
     let (schema, inputs, mut keyed) = keying(vec![1], 6);
     let column = [WcolColumn::F64 {
         column: 1,
-        values: &[0.0, -0.0, f64::NAN, f64::NAN, 1.0, 1.0],
+        values: FloatValues::F64(&[0.0, -0.0, f64::NAN, f64::NAN, 1.0, 1.0]),
         nulls: &[1; 6],
     }];
     keyed.keep_words(None, 6);
@@ -803,7 +803,7 @@ fn mixed_encodings_keep_the_canonical_key_path() {
         },
         WcolColumn::I64 {
             column: 3,
-            values: &ints,
+            values: IntValues::I64(&ints),
             nulls: &present,
         },
     ];
@@ -1249,7 +1249,7 @@ fn keyless_integer_offsets_share_one_column_fold() {
     let nulls: Vec<u8> = (0..n).map(|r| u8::from(r % 5 != 4)).collect();
     let columns = [WcolColumn::I64 {
         column: 0,
-        values: &values,
+        values: IntValues::I64(&values),
         nulls: &nulls,
     }];
     let batch = WcolBatch {
@@ -1309,7 +1309,7 @@ fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
     let nulls = vec![0u8; n];
     let columns = [WcolColumn::I64 {
         column: 0,
-        values: &values,
+        values: IntValues::I64(&values),
         nulls: &nulls,
     }];
     let batch = WcolBatch {
@@ -1381,7 +1381,7 @@ fn take_keyless(
     let catalog = catalog();
     let column = WcolColumn::I64 {
         column: 0,
-        values,
+        values: IntValues::I64(values),
         nulls,
     };
     let columns = [column];
@@ -1490,7 +1490,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     let mut output = CombineOutput::open(&job, &catalog, SLOT, 2).unwrap();
     let left_cols = [WcolColumn::I64 {
         column: 0,
-        values: &left,
+        values: IntValues::I64(&left),
         nulls: &nulls,
     }];
     output
@@ -1506,7 +1506,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
         .unwrap();
     let right_cols = [WcolColumn::I64 {
         column: 0,
-        values: &right,
+        values: IntValues::I64(&right),
         nulls: &nulls,
     }];
     output
@@ -1611,12 +1611,12 @@ fn distinct_values_are_counted_once_across_scans_flushes_and_reducers() {
         columns: &[
             WcolColumn::I64 {
                 column: 0,
-                values: &g,
+                values: IntValues::I64(&g),
                 nulls: &present,
             },
             WcolColumn::I64 {
                 column: 3,
-                values: &v,
+                values: IntValues::I64(&v),
                 nulls: &present,
             },
         ],
@@ -1695,12 +1695,12 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     let columns = [
         WcolColumn::I64 {
             column: 0,
-            values: &g,
+            values: IntValues::I64(&g),
             nulls: &g_nulls,
         },
         WcolColumn::I64 {
             column: 3,
-            values: &v,
+            values: IntValues::I64(&v),
             nulls: &v_nulls,
         },
     ];

@@ -8,10 +8,7 @@ use crate::error::{WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
-use crate::projection::{
-    max_rows_for_body_budget, projection_body_byte_len, projection_columns_for_range,
-    write_projection,
-};
+use crate::projection::{max_rows_for_body_budget, projection_body_byte_len, write_projection};
 use crate::wcs;
 use crate::wcs::{
     DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
@@ -427,10 +424,7 @@ fn lay_out_rows(
     let mut columns = mem::take(views);
     let view = batch.view_with(&mut columns);
     let (rows, body) = match view.row_count {
-        0 => (
-            0,
-            projection_body_byte_len(&projection_columns_for_range(view, 0, 0)?)?,
-        ),
+        0 => (0, projection_body_byte_len(view, 0..0)?),
         _ => row_span(view, start, max_payload)?,
     };
     *views = emptied(columns);
@@ -457,8 +451,7 @@ fn write_rows(
     let view = batch.view_with(&mut columns);
     let (prefix, body) = payload.split_at_mut(DATA_BATCH_PREFIX);
     wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
-    let projected = projection_columns_for_range(view, rows.start, rows.end)?;
-    let written = write_projection(&projected, body)?;
+    let written = write_projection(view, rows, body)?;
     debug_assert_eq!(written, body.len());
     *views = emptied(columns);
     Ok(())
@@ -491,7 +484,7 @@ fn row_span(view: WcolBatch<'_>, start: usize, max_payload: usize) -> WcolResult
 }
 
 fn single_row_body_len(view: WcolBatch<'_>, row: usize) -> WcolResult<usize> {
-    projection_body_byte_len(&projection_columns_for_range(view, row, row + 1)?)
+    projection_body_byte_len(view, row..row + 1)
 }
 
 /// Decode one WCS1 row-batch stream.

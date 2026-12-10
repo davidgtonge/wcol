@@ -185,7 +185,7 @@ fn main() {
         black_box(&i32s);
     });
     report("PLAIN int32", N, ints.len(), time);
-    // As a batch takes them: widened to 64 bits as they are decoded.
+    // Widened to 64 bits as they are decoded, as batches took them before physical widths.
     let mut wide = vec![0i64; SLICE];
     let time = best(|| {
         let mut at = 0;

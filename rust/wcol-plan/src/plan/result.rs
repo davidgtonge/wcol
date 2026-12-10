@@ -273,7 +273,7 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
         values.extend(
             (0..view.row_count)
                 .filter(|&row| mask.is_selected(row))
-                .map(|row| ids[row]),
+                .map(|row| ids.get(row)),
         );
     }
     Ok(values)

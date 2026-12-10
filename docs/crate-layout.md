@@ -320,7 +320,9 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
   - Still copied or widened, by need or for later:
     - A rows scan's dictionaries, since kept rows outlive the scanner's arena.
     - Plain numbers, widened as the scanner decodes them into its own buffers: no second
-      copy, but the layout's "no integer widened" holds for dictionaries only.
+      copy, but the layout's "no integer widened" holds for dictionaries only. (Since
+      workstream C's physical widths, 2026-12-10, they stay at their width until row frames
+      are encoded.)
     - Kept rows' strings, packed; row frames, decoded into a frame and then an owned batch;
       the egress's frame allocations (deferred).
     - `size_scan` still charges combine scans a dictionary copy they no longer make. That is

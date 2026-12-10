@@ -705,11 +705,10 @@ impl Config {
         self.emit.as_ref().unwrap_or(self.schema.output())
     }
 
-    /// The least `frame_bytes`: a frame of one widest group, as written. A host sizes the slot
-    /// the reducer writes into from it.
+    /// The least `frame_bytes`: a frame of one widest group, as written
+    /// ([`frame::least_bytes`]).
     pub fn least_frame_bytes(&self) -> usize {
-        let written = self.written();
-        HEADER_BYTES + frame::bytes(written, 1, written.key_fixed(), written.max_sketch_bytes())
+        frame::least_bytes(self.written())
     }
 
     /// The least `io_bytes` for `schema`: one longest run record.

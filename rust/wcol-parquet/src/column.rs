@@ -21,6 +21,7 @@
 //! resolved in place, and ids pages in a batch of values are resolved as they are read.
 
 use std::collections::TryReserveError;
+use std::ops::Range;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
@@ -30,7 +31,7 @@ use crate::page::{self, ColumnType, DataPage, Kind, Out};
 use crate::selection::Selection;
 use crate::state::ColumnPlan;
 use crate::{filled, Malformed};
-use wcol_data::{DictRef, Entries, WcolColumn};
+use wcol_data::{DictRef, Entries, FloatVec, IntVec, WcolColumn};
 
 /// Why a column chunk cannot be decoded, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,13 +295,13 @@ pub enum IdRoom {
     Rows,
 }
 
-/// A batch column's values, in values mode: numbers widened to `i64` or `f64`, and byte
-/// arrays as offsets. NULL rows hold zero, or an empty byte array.
+/// A batch column's values, in values mode: numbers at their physical width, and byte arrays
+/// as offsets. NULL rows hold zero, or an empty byte array.
 enum Values {
     /// Booleans, INT32 and INT64.
-    Int64(Vec<i64>),
+    Ints(IntVec),
     /// FLOAT and DOUBLE.
-    Double(Vec<f64>),
+    Floats(FloatVec),
     Bytes {
         /// Packed: row `r` is `strings[offsets[r]..offsets[r + 1]]`.
         /// Lent: `offsets[r]` is the start in the pinned page and `lengths[r]` is the size.
@@ -319,10 +320,11 @@ impl Output {
     /// output's.
     pub fn new(physical: Physical, rows: usize, ids: IdRoom) -> Result<Self, TryReserveError> {
         let values = match physical {
-            Physical::Boolean | Physical::Int32 | Physical::Int64 => {
-                Values::Int64(filled(rows, 0)?)
-            }
-            Physical::Float | Physical::Double => Values::Double(filled(rows, 0.0)?),
+            Physical::Boolean => Values::Ints(IntVec::Bools(filled(rows, 0)?)),
+            Physical::Int32 => Values::Ints(IntVec::I32(filled(rows, 0)?)),
+            Physical::Int64 => Values::Ints(IntVec::I64(filled(rows, 0)?)),
+            Physical::Float => Values::Floats(FloatVec::F32(filled(rows, 0.0)?)),
+            Physical::Double => Values::Floats(FloatVec::F64(filled(rows, 0.0)?)),
             Physical::ByteArray | Physical::FixedLenByteArray(_) => Values::Bytes {
                 offsets: filled(rows.saturating_add(1), 0)?,
                 used: 0,
@@ -343,12 +345,10 @@ impl Output {
     /// What [`Self::new`] allocates.
     pub fn bytes_for(physical: Physical, rows: usize, ids: IdRoom) -> usize {
         let values = match physical {
-            // An `i64` or `f64` a row.
-            Physical::Boolean
-            | Physical::Int32
-            | Physical::Int64
-            | Physical::Float
-            | Physical::Double => rows.saturating_mul(8),
+            // A value a row, at its physical width; a boolean a byte.
+            Physical::Boolean => rows,
+            Physical::Int32 | Physical::Float => rows.saturating_mul(4),
+            Physical::Int64 | Physical::Double => rows.saturating_mul(8),
             // An offset a row, and the leading 0.
             Physical::ByteArray | Physical::FixedLenByteArray(_) => rows
                 .saturating_add(1)
@@ -400,14 +400,14 @@ impl Output {
                 nulls,
                 dictionary: dictionary.expect("ids index a dictionary"),
             },
-            (Mode::Values, Values::Int64(v)) => WcolColumn::I64 {
+            (Mode::Values, Values::Ints(v)) => WcolColumn::I64 {
                 column,
-                values: &v[..rows],
+                values: v.view().slice(0..rows),
                 nulls,
             },
-            (Mode::Values, Values::Double(v)) => WcolColumn::F64 {
+            (Mode::Values, Values::Floats(v)) => WcolColumn::F64 {
                 column,
-                values: &v[..rows],
+                values: v.view().slice(0..rows),
                 nulls,
             },
             (
@@ -468,8 +468,8 @@ impl Output {
             ids.fill(0);
         }
         match &mut self.values {
-            Values::Int64(v) => v[from..to].fill(0),
-            Values::Double(v) => v[from..to].fill(0.0),
+            Values::Ints(v) => v.zero(from..to),
+            Values::Floats(v) => v.zero(from..to),
             // Packed, a NULL ends where the row before it does, at `used`; lent, `used` is 0,
             // and any start holds a value of no bytes.
             Values::Bytes {
@@ -491,8 +491,9 @@ impl Output {
     /// the output is emptied.
     pub fn keep_from(&mut self, row: usize, strings: &mut [u8]) {
         let (rows, kept) = (self.rows, self.rows - row);
-        // A batch ends short only after a row its cutting column read, which every column
-        // filled before it read too: no run of rows passed over reaches the rows kept.
+        // A batch ends short only after a row its cutting column read, at or after the first
+        // row every column filled before it read: no column's leading rows passed over reach
+        // the rows kept. Rows passed over between runs may: their bits are 0, so none is read.
         debug_assert!(
             self.passed <= row,
             "{} rows passed over, kept from {row}",
@@ -502,8 +503,8 @@ impl Output {
         self.present.copy_within(row..rows, 0);
         match (self.mode, &mut self.values) {
             (Mode::Ids, _) => self.ids.copy_within(row..rows, 0),
-            (Mode::Values, Values::Int64(v)) => v.copy_within(row..rows, 0),
-            (Mode::Values, Values::Double(v)) => v.copy_within(row..rows, 0),
+            (Mode::Values, Values::Ints(v)) => v.copy_within(row..rows, 0),
+            (Mode::Values, Values::Floats(v)) => v.copy_within(row..rows, 0),
             (
                 Mode::Values,
                 Values::Bytes {
@@ -835,8 +836,8 @@ impl ChunkReader {
 
     /// Read rows from the loaded page into `out` until it holds `rows`, or say the page has
     /// run out. Rows the batch's selection has already dropped are passed over, not read: a
-    /// column filled after its batch's filters reads only from the first row they keep to the
-    /// last, and needs no page for rows past those.
+    /// column filled after its batch's filters reads only the runs of rows they keep
+    /// ([`Selection::run`]), and needs no page for rows past those.
     pub fn fill(
         &mut self,
         rows: usize,
@@ -845,9 +846,9 @@ impl ChunkReader {
     ) -> Result<Fill, ColumnError> {
         loop {
             let to = match selected(cx.selection.as_deref(), out.rows, rows) {
-                Some((first, last)) if first == out.rows => last + 1,
-                Some((first, _)) => {
-                    self.pass(out, first - out.rows);
+                Some(run) if run.start == out.rows => run.end,
+                Some(run) => {
+                    self.pass(out, run.start - out.rows);
                     continue;
                 }
                 None if out.rows < rows => {
@@ -971,6 +972,9 @@ impl ChunkReader {
                 let read = (&ids[..filled], &present[..filled]);
                 resolve(read, entries(), values, 0);
                 *mode = Mode::Values;
+                if let Some(c) = cx.counters.as_mut() {
+                    c.value_bytes += number_bytes(values, filled);
+                }
             }
             // A page of ids in a batch of values is resolved as it is read.
             (Mode::Values, ..) => {}
@@ -983,10 +987,7 @@ impl ChunkReader {
         let (bytes, previous) = room.split_at_mut(page.size);
         let present = &mut present[filled..filled + rows];
         if !matches!(page.kernel, crate::state::PageKernel::Materialize) {
-            let values_out = match values {
-                Values::Int64(v) if page.kernel.materialize() => Some(&mut v[filled..]),
-                _ => None,
-            };
+            let materialize = page.kernel.materialize();
             let ids_out = if cx.plan.materialize {
                 Some(&mut ids[filled..])
             } else {
@@ -1002,7 +1003,10 @@ impl ChunkReader {
                         page.kernel,
                         filled,
                         cx.selection.as_deref_mut(),
-                        values_out,
+                        match values {
+                            Values::Ints(IntVec::I64(v)) if materialize => Some(&mut v[filled..]),
+                            _ => None,
+                        },
                         cx.counters.as_deref_mut(),
                     )?
                 }
@@ -1048,11 +1052,23 @@ impl ChunkReader {
                     page.kernel,
                     filled,
                     cx.selection.as_deref_mut(),
-                    values_out,
+                    match values {
+                        Values::Ints(IntVec::I32(v)) if materialize => Some(&mut v[filled..]),
+                        _ => None,
+                    },
                     cx.counters.as_deref_mut(),
                 )?,
             };
             self.phase = Phase::Reading(page);
+            // Only the PLAIN integer kernels write values, and only when they are kept.
+            let plain = !matches!(
+                page.kernel,
+                crate::state::PageKernel::DictFilter { .. }
+                    | crate::state::PageKernel::PlainBytes { .. }
+            );
+            if let Some(c) = cx.counters.as_mut().filter(|_| plain && materialize) {
+                c.value_bytes += number_bytes(values, read);
+            }
             return match read {
                 0 if filled == 0 => Err(Problem::ValueTooLong),
                 read => Ok(read),
@@ -1117,13 +1133,20 @@ impl ChunkReader {
                     read
                 }
             }
-            (Mode::Values, Values::Int64(v)) => {
-                page.reader
-                    .read(bytes, present, Out::Int64(&mut v[filled..]))
+            (Mode::Values, Values::Ints(v)) => {
+                let out = match v {
+                    IntVec::I64(v) => Out::Int64(&mut v[filled..]),
+                    IntVec::I32(v) => Out::Int32(&mut v[filled..]),
+                    IntVec::Bools(v) => Out::Bools(&mut v[filled..]),
+                };
+                page.reader.read(bytes, present, out)
             }
-            (Mode::Values, Values::Double(v)) => {
-                page.reader
-                    .read(bytes, present, Out::Double(&mut v[filled..]))
+            (Mode::Values, Values::Floats(v)) => {
+                let out = match v {
+                    FloatVec::F64(v) => Out::Double(&mut v[filled..]),
+                    FloatVec::F32(v) => Out::Float(&mut v[filled..]),
+                };
+                page.reader.read(bytes, present, out)
             }
         };
         self.phase = Phase::Reading(page);
@@ -1133,20 +1156,23 @@ impl ChunkReader {
             0 if filled == 0 => return Err(Problem::ValueTooLong),
             read => read,
         };
+        if let Some(c) = cx.counters.as_mut().filter(|_| *mode == Mode::Values) {
+            c.value_bytes += number_bytes(values, read);
+        }
         if !cx.plan.preds.is_empty() {
             if let Some(mask) = cx.selection.as_mut() {
                 match values {
-                    Values::Int64(v) => crate::predicate::and_preds_i64(
+                    Values::Ints(v) => crate::predicate::and_preds_ints(
                         mask,
                         filled,
-                        &v[filled..filled + read],
+                        v.view().slice(filled..filled + read),
                         &present[..read],
                         &cx.plan.preds,
                     ),
-                    Values::Double(v) => crate::predicate::and_preds_f64(
+                    Values::Floats(v) => crate::predicate::and_preds_floats(
                         mask,
                         filled,
-                        &v[filled..filled + read],
+                        v.view().slice(filled..filled + read),
                         &present[..read],
                         &cx.plan.preds,
                     ),
@@ -1192,17 +1218,29 @@ impl ChunkReader {
     }
 }
 
-/// The first and last rows of `from..to` that `selection` keeps; all of them without one.
-fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<(usize, usize)> {
+/// The run of rows of `from..to` to read next ([`Selection::run`]); all of them without a
+/// selection.
+fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<Range<usize>> {
     match selection {
-        Some(selection) => selection.span(from, to),
-        None => (from < to).then(|| (from, to - 1)),
+        Some(selection) => selection.run(from, to),
+        None => (from < to).then_some(from..to),
     }
+}
+
+/// Bytes `rows` rows of `values` take if they are numbers, at their width; none for byte arrays.
+fn number_bytes(values: &Values, rows: usize) -> u64 {
+    let width = match values {
+        Values::Ints(IntVec::I64(_)) | Values::Floats(FloatVec::F64(_)) => 8,
+        Values::Ints(IntVec::I32(_)) | Values::Floats(FloatVec::F32(_)) => 4,
+        Values::Ints(IntVec::Bools(_)) => 1,
+        Values::Bytes { .. } => 0,
+    };
+    width * rows as u64
 }
 
 fn value_bytes(values: &Values, filled: usize, read: usize) -> u64 {
     match values {
-        Values::Int64(_) | Values::Double(_) => (read as u64).saturating_mul(8),
+        Values::Ints(_) | Values::Floats(_) => number_bytes(values, read),
         Values::Bytes {
             offsets,
             lengths,
@@ -1279,22 +1317,22 @@ fn and_each<T>(accept: &mut [u8], values: impl Iterator<Item = T>, pass: impl Fn
 }
 
 /// Write the values of the rows' dictionary ids, given whether each is present, to `values`
-/// from row `at`, widened as values are read. A NULL row gets zero, as when values are read.
+/// from row `at`, at their width. A NULL row gets zero, as when values are read.
 fn resolve((ids, present): (&[u32], &[u8]), entries: Entries<'_>, values: &mut Values, at: usize) {
     match (entries, values) {
-        (Entries::Bools(e), Values::Int64(v)) => {
-            gather(ids, present, e, &mut v[at..], |[b]| i64::from(b))
+        (Entries::Bools(e), Values::Ints(IntVec::Bools(v))) => {
+            gather(ids, present, e, &mut v[at..], |[b]| b)
         }
-        (Entries::Int32(e), Values::Int64(v)) => gather(ids, present, e, &mut v[at..], |b| {
-            i64::from(i32::from_le_bytes(b))
-        }),
-        (Entries::Int64(e), Values::Int64(v)) => {
+        (Entries::Int32(e), Values::Ints(IntVec::I32(v))) => {
+            gather(ids, present, e, &mut v[at..], i32::from_le_bytes)
+        }
+        (Entries::Int64(e), Values::Ints(IntVec::I64(v))) => {
             gather(ids, present, e, &mut v[at..], i64::from_le_bytes)
         }
-        (Entries::Float(e), Values::Double(v)) => gather(ids, present, e, &mut v[at..], |b| {
-            f64::from(f32::from_le_bytes(b))
-        }),
-        (Entries::Double(e), Values::Double(v)) => {
+        (Entries::Float(e), Values::Floats(FloatVec::F32(v))) => {
+            gather(ids, present, e, &mut v[at..], f32::from_le_bytes)
+        }
+        (Entries::Double(e), Values::Floats(FloatVec::F64(v))) => {
             gather(ids, present, e, &mut v[at..], f64::from_le_bytes)
         }
         _ => unreachable!("byte-array ids are kept as ids, and numbers' entries are their type's"),
@@ -1321,6 +1359,7 @@ fn gather<T: Copy + Default, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::{FloatValues, IntValues};
 
     /// An output holding `present` rows, as a batch cut short leaves it.
     fn holding(physical: Physical, ids: IdRoom, present: &[u8]) -> Output {
@@ -1330,10 +1369,44 @@ mod tests {
         out
     }
 
+    /// Numbers are held at their physical width, a boolean a byte, and their room is what
+    /// that width takes: nothing is widened before the rows leave the scan.
+    #[test]
+    fn numbers_are_held_at_their_physical_width() {
+        let width = |view: &WcolColumn<'_>| match *view {
+            WcolColumn::I64 {
+                values: IntValues::Bools(_),
+                ..
+            } => 1,
+            WcolColumn::I64 {
+                values: IntValues::I32(_),
+                ..
+            }
+            | WcolColumn::F64 {
+                values: FloatValues::F32(_),
+                ..
+            } => 4,
+            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => 8,
+            other => panic!("{other:?}"),
+        };
+        for physical in [
+            Physical::Boolean,
+            Physical::Int32,
+            Physical::Int64,
+            Physical::Float,
+            Physical::Double,
+        ] {
+            let out = holding(physical, IdRoom::None, &[1, 0, 1]);
+            let held = width(&out.view(0, out.rows(), &[], None, None));
+            let room = Output::bytes_for(physical, 8, IdRoom::None);
+            assert_eq!(room, 8 + 8 * held, "{physical:?}");
+        }
+    }
+
     #[test]
     fn keep_from_moves_numbers_from_a_middle_row() {
         let mut out = holding(Physical::Int64, IdRoom::None, &[1, 0, 1, 1, 0]);
-        let Values::Int64(v) = &mut out.values else {
+        let Values::Ints(IntVec::I64(v)) = &mut out.values else {
             unreachable!()
         };
         v[..5].copy_from_slice(&[10, 0, 30, 40, 0]);
@@ -1342,13 +1415,13 @@ mod tests {
             out.view(0, out.rows(), &[], None, None),
             WcolColumn::I64 {
                 column: 0,
-                values: &[30, 40, 0],
+                values: IntValues::I64(&[30, 40, 0]),
                 nulls: &[1, 1, 0]
             }
         );
 
         let mut out = holding(Physical::Double, IdRoom::None, &[1, 1, 0]);
-        let Values::Double(v) = &mut out.values else {
+        let Values::Floats(FloatVec::F64(v)) = &mut out.values else {
             unreachable!()
         };
         v[..3].copy_from_slice(&[1.5, 2.5, 0.0]);
@@ -1357,7 +1430,7 @@ mod tests {
             out.view(0, out.rows(), &[], None, None),
             WcolColumn::F64 {
                 column: 0,
-                values: &[2.5, 0.0],
+                values: FloatValues::F64(&[2.5, 0.0]),
                 nulls: &[1, 0]
             }
         );

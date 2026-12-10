@@ -18,6 +18,11 @@
  * workers' idle time and time waiting for the scheduler's lock. The machine's load average is
  * recorded before and after each block, since other builds may share the machine. The report
  * goes to `data/native-scaling/`.
+ *
+ * Each query's time comes from the fastest of `RUNS` runs made with `native_bench`'s counting
+ * allocator off; its peak memory, allocations and each task's heap at open from one run before
+ * those, counting every allocation (counting costs about a microsecond an allocation on ten
+ * threads at once). The report's `fields` says which run each of WCOL's fields comes from.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -27,10 +32,13 @@ import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
 import { duckSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
 
+/** What `native_bench`'s counted run measured. */
+type Counted = { peak_bytes: number; allocations: number; task_open_bytes: number[] };
+
+/** A timed run. */
 type WcolRun = {
   ms: number;
   cpu_ms: number;
-  peak_bytes: number;
   spilled_bytes: number;
   idle_ms: number;
   lock_wait_ms: number;
@@ -39,16 +47,22 @@ type WcolRun = {
 };
 
 type Reported =
-  | { name: string; status: "ok"; runs: WcolRun[]; answer: { rows: unknown[][]; truncated?: boolean } }
+  | { name: string; status: "ok"; counted: Counted; runs: WcolRun[]; answer: { rows: unknown[][]; truncated?: boolean } }
   | { name: string; status: "refused" | "plan failed" | "run failed"; why: string };
 
 type Timed = { ms: number; cpuMs: number };
 
 type Cell =
   | { name: string; threads: number; status: "refused" | "plan failed" | "run failed" | "wrong"; why: string }
-  | { name: string; threads: number; status: "ok"; wcol: WcolRun; duckdb: Timed };
+  | { name: string; threads: number; status: "ok"; wcol: WcolRun & Counted; duckdb: Timed };
 
 type Block = { file: string; threads: number; load: { before: number[]; after: number[] }; cells: Cell[] };
+
+/** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
+const FIELDS = {
+  counted: "peak_bytes, allocations and task_open_bytes: one run before the timed ones, counting every allocation",
+  timed: "every other field: the fastest of the timed runs, with counting off",
+};
 
 /** A DuckDB run on full hits once took the machine: anything near its size needs the user's OK. */
 const MAX_FILE_BYTES = 1 << 30;
@@ -127,7 +141,8 @@ async function block(file: string, threads: number): Promise<Block> {
       continue;
     }
     const fastest = query.runs.reduce((best, run) => (run.ms < best.ms ? run : best));
-    cells.push({ name: query.name, threads, status: "ok", wcol: fastest, duckdb: await duckdbTimed(duck, duckSql(sql)) });
+    const wcol = { ...fastest, ...query.counted };
+    cells.push({ name: query.name, threads, status: "ok", wcol, duckdb: await duckdbTimed(duck, duckSql(sql)) });
   }
   return { file, threads, load: { before, after: os.loadavg() }, cells };
 }
@@ -219,6 +234,6 @@ for (const file of files) {
   for (const threads of threadCounts) blocks.push(await block(file, threads));
   print(file, blocks);
   const report = path.join(out, `${path.basename(file, ".parquet")}-${new Date().toISOString().replaceAll(":", "-")}.json`);
-  fs.writeFileSync(report, JSON.stringify({ file, runs, cpus: os.cpus().length, blocks }, null, 2));
+  fs.writeFileSync(report, JSON.stringify({ file, runs, cpus: os.cpus().length, fields: FIELDS, blocks }, null, 2));
   console.log(`report: ${report}`);
 }

@@ -2167,7 +2167,8 @@ fn run_native_carries_streams_longer_than_a_slot() {
 
 /// A reducer whose table fills grows from the pool, what the floors leave of the budget, and
 /// spills where the pool refuses (`docs/native-host.md` section 6): the same rows either way,
-/// and never more reserved than the budget.
+/// and never more reserved than the budget. A budget under the floors opens nothing, not even
+/// a sink's writer, though tasks open on the workers that first run them.
 #[test]
 fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
     let file = big_fixture(200_000);
@@ -2204,6 +2205,22 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
             assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
             run
         };
+        let mut asked = false;
+        let refused = run_native(
+            &exec,
+            &[Source::Memory(&file)],
+            executor,
+            floors - 1,
+            |_| {
+                asked = true;
+                Vec::new()
+            },
+        );
+        assert!(
+            matches!(refused, Err(NativeError::OverBudget { floors: sum, .. }) if sum == floors),
+            "{executor:?}"
+        );
+        assert!(!asked, "{executor:?}: a refused graph opened a sink");
         let all = run(u64::MAX);
         let memory = all.memory;
         assert!(memory.grants > 0 && memory.refusals == 0, "{memory:?}");

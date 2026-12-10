@@ -6,8 +6,8 @@
 //!   it again instead of idling it.
 //! - A finished task never runs again: nothing leaves `Finished`.
 //!
-//! A failed task ends the whole run, so there is no failed state here. The threaded executor,
-//! which must cancel other workers' tasks, adds one.
+//! A failed task ends the whole run, so there is no failed state here. The threaded executor
+//! keeps the failure beside the run states and cancels the other workers' tasks.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {

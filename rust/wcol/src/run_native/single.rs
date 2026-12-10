@@ -12,8 +12,8 @@ use super::claims::Claims;
 use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, Enqueue};
 use super::{
-    earliest_tier, ended, read, BadTransition, Completion, Ended, Host, NativeError, Read, Run,
-    Slot, Source, SplitMix, Task, Wait,
+    earliest_tier, ended, read, Completion, Ended, Host, NativeError, Read, Run, Slot, Source,
+    SplitMix, Wait,
 };
 
 /// The most steps a seeded run delays a read or spill op.
@@ -27,19 +27,19 @@ pub enum Order {
     Seeded(u64),
 }
 
-/// Run `tasks` to their end, each ended as it finishes, and its memory credited to `pool`
-/// then: the tasks, and what the pool did.
+/// Run the tasks in `slots`, each unopened or parked, to their end, each ended as it finishes,
+/// and its memory credited to `pool` then: the tasks, and what the pool did.
 pub(super) fn run<W: Write>(
-    tasks: Vec<Task<W>>,
+    mut slots: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
     sources: &[Source],
     order: Order,
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
     let mut sched = Sched {
-        run: vec![Run::Idle; tasks.len()],
-        tiers: tasks.iter().map(|task| task.ports.tier).collect(),
-        completions: tasks.iter().map(|_| VecDeque::new()).collect(),
+        run: vec![Run::Idle; slots.len()],
+        tiers: slots.iter().map(Slot::tier).collect(),
+        completions: slots.iter().map(|_| VecDeque::new()).collect(),
         sources,
         claims,
         pool,
@@ -51,8 +51,7 @@ pub(super) fn run<W: Write>(
             Order::Seeded(seed) => Some(SplitMix(seed)),
         },
     };
-    sched.wake(&(0..tasks.len()).collect::<Vec<_>>());
-    let mut slots: Vec<Slot<W>> = tasks.into_iter().map(Slot::Parked).collect();
+    sched.wake(&(0..slots.len()).collect::<Vec<_>>());
     loop {
         sched.deliver_due();
         let Some(at) = sched.next_ready() else {
@@ -64,7 +63,8 @@ pub(super) fn run<W: Write>(
                 .iter()
                 .filter_map(|slot| match slot {
                     Slot::Parked(task) => Some((task.id, task.wait())),
-                    Slot::Running | Slot::Ended(_) => None,
+                    // Queued until it first runs, so never what a stall waits on.
+                    Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
                 })
                 .collect();
             if waiting.is_empty() {
@@ -74,13 +74,7 @@ pub(super) fn run<W: Write>(
         };
         sched.clock += 1;
         sched.run[at] = start(sched.run[at])?;
-        let Slot::Parked(mut task) = std::mem::replace(&mut slots[at], Slot::Running) else {
-            let bad = BadTransition {
-                from: Run::Finished,
-                to: "start, once ended",
-            };
-            return Err(bad.into());
-        };
+        let mut task = std::mem::replace(&mut slots[at], Slot::Running).into_task()?;
         loop {
             let finished = task.run_until_blocked(at, &mut sched)?;
             let run = sched.run[at];

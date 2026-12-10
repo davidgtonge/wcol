@@ -6,9 +6,10 @@
 //!   change and its queue insertion happen under it together. It is never held while a task
 //!   steps or a read runs.
 //! - **A worker owns the task it runs.** Dispatch takes the task out of the table and parking
-//!   puts it back, so no lock guards a session, and kernels take none. A task that finishes is
-//!   ended by its worker, outside the lock, and only its end goes back: its memory is freed
-//!   before it counts as finished.
+//!   puts it back, so no lock guards a session, and kernels take none. A task's first dispatch
+//!   opens its session, outside the lock, so tasks open in parallel and a worker starts as soon
+//!   as its first task is open. A task that finishes is ended by its worker, outside the lock,
+//!   and only its end goes back: its memory is freed before it counts as finished.
 //! - **A place in the submission queue is reserved before a read is taken.** A task that finds
 //!   none is not given the read, waits for room and parks; a freed place wakes every waiting
 //!   task. The read's buffer, the scan's own, is lent with the read and comes back with its
@@ -64,10 +65,10 @@ impl Threads {
     }
 }
 
-/// Run `tasks` to their end, granting growths from `pool`: the tasks, the time threads waited,
-/// and what the pool did.
+/// Run `tasks`, each unopened or parked, to their end, granting growths from `pool`: the tasks,
+/// the time threads waited, and what the pool did.
 pub(super) fn run<W: Write + Send>(
-    tasks: Vec<Task<W>>,
+    tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
     sources: &[Source],
@@ -76,10 +77,10 @@ pub(super) fn run<W: Write + Send>(
     let count = tasks.len();
     let places = threads.io_places.max(1);
     let shared = Shared {
-        tiers: tasks.iter().map(|task| task.ports.tier).collect(),
+        tiers: tasks.iter().map(Slot::tier).collect(),
         state: Mutex::new(State {
             run: vec![Run::Queued; count],
-            tasks: tasks.into_iter().map(Slot::Parked).collect(),
+            tasks,
             ready: (0..count).collect(),
             completions: (0..count).map(|_| VecDeque::new()).collect(),
             claims,
@@ -226,7 +227,8 @@ fn work<W: Write>(shared: &Shared<W>) {
                     .iter()
                     .filter_map(|slot| match slot {
                         Slot::Parked(task) => Some((task.id, task.wait())),
-                        Slot::Running | Slot::Ended(_) => None,
+                        // Queued until it first runs, so never what a stall waits on.
+                        Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
                     })
                     .collect();
                 shared.fail(&mut state, NativeError::Stalled { waiting });
@@ -245,8 +247,8 @@ fn work<W: Write>(shared: &Shared<W>) {
             state.run[at] = run;
             std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
-        let mut task = match held {
-            Ok(Slot::Parked(task)) => task,
+        let slot = match held {
+            Ok(slot @ (Slot::Unopened(_) | Slot::Parked(_))) => slot,
             Ok(other) => {
                 state.tasks[at] = other;
                 let bad = BadTransition {
@@ -263,6 +265,15 @@ fn work<W: Write>(shared: &Shared<W>) {
         };
         state.running += 1;
         drop(state);
+        let mut task = match slot.into_task() {
+            Ok(task) => task,
+            Err(error) => {
+                state = shared.lock();
+                shared.fail(&mut state, error);
+                state.running -= 1;
+                continue;
+            }
+        };
         state = run_task(shared, at, &mut task);
         if state.run[at] == Run::Finished {
             drop(state);

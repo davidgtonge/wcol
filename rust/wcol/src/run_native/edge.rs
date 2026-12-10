@@ -2,8 +2,10 @@
 //! worker that runs a task moves only that task's ends, and no lock guards either.
 //!
 //! - **Both buffers go round Free → Writing → Published → Reading → Free** through the pool's
-//!   four native calls, and both start with the producer: one in its output port, the other,
-//!   the consumer's own input slot, on the free queue. The host never copies their bytes.
+//!   four native calls. One starts in the producer's output port, the other, the consumer's own
+//!   input slot, in the consumer's input port: the consumer's first pass gives it back, as it
+//!   gives back each buffer it has read. So an edge is made before either task opens, and a
+//!   producer may run before its consumer opens. The host never copies their bytes.
 //! - **The full queue** carries published buffers, then the stream's end, first in, first out,
 //!   so the end never passes a buffer: an edge that carried none ends `Absent`, as an unopened
 //!   stream does on Workers.
@@ -67,14 +69,11 @@ pub(super) struct Moved {
     pub carried: bool,
 }
 
-/// An edge from `output` of task `from` to `input` of task `to`, whose consumer gave up `free`,
-/// its own input slot; the producer's port holds the other buffer.
-pub(super) fn edge(from: usize, output: u32, to: usize, input: u32, free: Box<[u8]>) -> (Out, In) {
+/// An edge from `output` of task `from` to `input` of task `to`: each port holds one of its
+/// buffers, and both queues are empty.
+pub(super) fn edge(from: usize, output: u32, to: usize, input: u32) -> (Out, In) {
     let (full_tx, full_rx) = sync_channel(3);
     let (free_tx, free_rx) = sync_channel(2);
-    free_tx
-        .try_send(free)
-        .unwrap_or_else(|_| unreachable!("a new free queue has room and a receiver"));
     let out = Out {
         port: output,
         to,
@@ -89,7 +88,7 @@ pub(super) fn edge(from: usize, output: u32, to: usize, input: u32, free: Box<[u
         from,
         full: full_rx,
         free: free_tx,
-        empty: true,
+        empty: false,
         closed: false,
     };
     (out, into)

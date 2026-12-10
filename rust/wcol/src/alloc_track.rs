@@ -1,7 +1,9 @@
 //! The allocator probe for native runs. Live bytes are what Rust still holds; peak is the
 //! highest live total since the process started, or since [`reset_peak`]; allocations count
-//! every allocation and reallocation since the process started. All read zero unless the
-//! `alloc-track-native` feature installs the counting allocator.
+//! every allocation and reallocation since the process started; [`thread_bytes`] is what the
+//! calling thread has allocated less what it has freed, so a thread can measure its own work
+//! while others allocate. All read zero unless the `alloc-track-native` feature installs the
+//! counting allocator.
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -17,17 +19,27 @@ mod tracking {
         0
     }
 
+    pub fn thread_bytes() -> isize {
+        0
+    }
+
     pub fn reset_peak() {}
 }
 
 #[cfg(feature = "alloc-track-native")]
 mod tracking {
     use std::alloc::{GlobalAlloc, Layout};
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        // Constant, with nothing to drop: reading it never allocates, so the allocator may.
+        static THREAD: Cell<isize> = const { Cell::new(0) };
+    }
 
     pub fn live() -> usize {
         LIVE.load(Ordering::Relaxed)
@@ -41,11 +53,22 @@ mod tracking {
         ALLOCATIONS.load(Ordering::Relaxed)
     }
 
+    pub fn thread_bytes() -> isize {
+        THREAD.with(Cell::get)
+    }
+
     pub fn reset_peak() {
         PEAK.store(live(), Ordering::Relaxed);
     }
 
+    fn on_thread(size: isize) {
+        // `try_with` cannot fail for a constant with nothing to drop, and an allocator must not
+        // panic.
+        let _ = THREAD.try_with(|bytes| bytes.set(bytes.get().wrapping_add(size)));
+    }
+
     fn add(size: usize) {
+        on_thread(size as isize);
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         let now = LIVE.fetch_add(size, Ordering::Relaxed) + size;
         let mut seen = PEAK.load(Ordering::Relaxed);
@@ -60,6 +83,7 @@ mod tracking {
     /// One atomic step, as `add`: threads free at once under the threaded executor, and a
     /// load then a store would lose one of two frees.
     fn sub(size: usize) {
+        on_thread(-(size as isize));
         LIVE.fetch_sub(size, Ordering::Relaxed);
     }
 
@@ -113,6 +137,11 @@ pub struct MemorySnapshot {
 /// Start a new peak at what is live now.
 pub fn reset_peak() {
     tracking::reset_peak();
+}
+
+/// What the calling thread has allocated less what it has freed, since it started.
+pub fn thread_bytes() -> isize {
+    tracking::thread_bytes()
 }
 
 pub fn snapshot() -> MemorySnapshot {

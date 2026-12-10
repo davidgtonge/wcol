@@ -36,7 +36,7 @@ of their day.
 
 | Section | Status |
 | --- | --- |
-| 1. One process, threads as CPUs | Implemented: `open_tasks` opens every task of the plan in one process |
+| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); multiprocess edges outstanding |
@@ -174,6 +174,10 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 
 - **The host runs a whole execution plan in one process.** It opens every task as the same
   `StreamPoolSession` Workers opens, from the same program bytes.
+- **A task opens on the thread that first runs it,** outside the scheduler's lock, so tasks
+  open in parallel and a worker starts on its first task as soon as that one is open. Every
+  task's floor is reserved before any opens, so a graph over its budget opens nothing; edges
+  are made before either of their tasks opens (section 4).
 - **Slots stay plan data.** A slot is still where the plan puts a task, and on this host every
   slot is in this process. Threads are the host's CPUs, as machines are under Durable Objects. A
   task runs on whichever worker is free, so "every task executes on its planned slot" holds.
@@ -296,9 +300,11 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
            port)                      port)
   ```
 
-  - **Both buffers start with the producer:** one in its output port, one in the edge's free
-    queue, even though the second was allocated as the consumer's input slot. The consumer's
-    input port starts empty.
+  - **Each buffer starts in its own port:** the producer's output slot in its output port,
+    the consumer's input slot in its input port. The consumer's first pass gives its slot to
+    the edge's free queue, as it gives back each buffer it has read, and wakes the producer.
+    So an edge is made before either task opens, and a producer may run, and publish its
+    first buffer, before its consumer opens.
   - **Publishing:** a published buffer goes to the edge's full queue, and the producer's port
     takes a free one. Its port holds no buffer only while both are out.
   - **Reading:** the consumer's empty input port takes the next published buffer. Once it is
@@ -1126,9 +1132,38 @@ implemented and tested (6 without local files); 7 is the floor check without gra
        0.1 per cent. Under `native_bench`'s counting allocator each costs about 1.1 µs, about
        56 ms of CPU, 0.4 per cent of 13.9 s.
      - **So reusing the vector is not worth it for time.**
+   - **Sessions open on the workers (2026-12-10).** A task's session opens on the thread that
+     first runs it, outside the scheduler's lock (`Unopened::open`), so a worker starts on its
+     first task as soon as that one is open while other workers open theirs. Every floor is
+     still reserved before any task opens. Against its parent (fb4c56d), both built with the
+     aligned layout and run in alternating rounds with `native_bench`'s counting allocator, 2
+     rounds of 3 runs, the fastest of 6 per query, load 2.2 to 3.0. Totals over the 33
+     queries, wall ms / open ms; open is the serial open before, and summed over the threads
+     that opened after:
+
+     | T | 6M before | 6M after | 2M before | 2M after |
+     | --- | --- | --- | --- | --- |
+     | 1 | 6,359 / 92 | 6,482 / 94 | 1,849 / 59 | 1,846 / 58 |
+     | 4 | 2,471 / 208 | 2,506 / 351 | 862 / 155 | 785 / 233 |
+     | 10 | 2,355 / 445 | 2,028 / 1,514 | 1,023 / 338 | 777 / 1,044 |
+
+     At ten threads the wall falls 14 per cent on 6M and 24 on 2M, the speedup over T=1 from
+     2.70 to 3.20 and from 1.81 to 2.38; at four, 9 per cent on 2M and within the noise on 6M;
+     at one, within the noise. Every answer matched between the two, but for Q24 on 6M at T=4,
+     whose rows 5 and 6 tie on `EventTime` and swap (its order of ties already differed between
+     thread counts before). An open takes longer when ten run at once: summed open time is 3.4
+     times the serial one at T=10 on 6M. That is not yet explained; it no longer holds back the
+     workers that are not opening.
+   - **A scan's buffers are sized for one row group, not its share.** A scan reserves pages
+     and dictionaries for the row group of the file that needs the most (`footer_budgets` in
+     `wcol-parquet`), since it may claim any row group at run time, and a read window of fixed
+     size; so its reservation does not grow with the units it claims. On 6M at T=10 a scan
+     opens with 35 MiB for Q5, 46 for Q20 and 54 for Q33. Of that, the read window is 16 MiB
+     (11 to 15 used at its peak), and the pages are the read columns' uncompressed chunks in
+     the largest row group, summed: 4.5 MiB for Q5, 25 for Q20 and Q33, which read `URL`. A
+     page cannot be bounded tighter than its chunk from the footer alone. These are C's
+     (`scan/`, `wcol-parquet`), and not changed here.
    - **Next:**
-     - open sessions on the workers, or in parallel, and size a scan's buffers to its share
-       (G, round two);
      - units smaller than a row group, for cores of unequal speed;
      - time runs without the counting allocator, and take memory in a separate run;
      - the per-row allocations of the top-k path (Q24 to Q26);

@@ -13,7 +13,7 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
         .unwrap()
     };
     // The scan reads row groups 7 and 2 of object 1, in that order.
-    let ids = [
+    let ids = vec![
         id(1, 2, 40),
         id(1, 7, 3),
         id(1, 2, 5),
@@ -22,8 +22,8 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
         id(1, 2, 40),
         -1,
     ];
-    assert_eq!(rows_named(&ids, 1, &[7, 2]), [vec![3], vec![5, 40]]);
-    assert_eq!(rows_named(&[], 1, &[7, 2]), [Vec::<u64>::new(), vec![]]);
+    assert_eq!(rows_named(ids, 1, &[7, 2]), [vec![3], vec![5, 40]]);
+    assert_eq!(rows_named(vec![], 1, &[7, 2]), [Vec::<u64>::new(), vec![]]);
 }
 
 #[test]

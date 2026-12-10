@@ -272,7 +272,7 @@ impl ParquetScan {
     }
 
     /// The rows of each of the scan's row groups that `ids` names ([`rows_named`]).
-    pub fn rows_named(&self, ids: &[i64]) -> Vec<Vec<u64>> {
+    pub fn rows_named(&self, ids: Vec<i64>) -> Vec<Vec<u64>> {
         rows_named(ids, self.lending.source, &self.lending.row_groups)
     }
 
@@ -635,17 +635,18 @@ fn lend<'s>(
 /// file row group of each in object `source`: what a filter on the row-id column keeps, for
 /// the scanner to keep ([`wcol_parquet::Fusion::rows`]). Ids of other objects and row groups
 /// name none of them.
-fn rows_named(ids: &[i64], source: u16, row_groups: &[u32]) -> Vec<Vec<u64>> {
+fn rows_named(mut ids: Vec<i64>, source: u16, row_groups: &[u32]) -> Vec<Vec<u64>> {
+    // An id packs a row under its row group: in id order, each group's rows come ascending.
+    // Sorting the ids is the integer sort a filter's `IN` list already has, where sorting
+    // each group's rows would be one more in the Wasm.
+    ids.sort_unstable();
+    ids.dedup();
     let mut rows = vec![Vec::new(); row_groups.len()];
-    for position in ids.iter().filter_map(|&id| row_position(id)) {
+    for position in ids.into_iter().filter_map(row_position) {
         let at = row_groups.iter().position(|&g| g == position.row_group);
         if let (true, Some(at)) = (position.source == source, at) {
             rows[at].push(position.row);
         }
-    }
-    for group in &mut rows {
-        group.sort_unstable();
-        group.dedup();
     }
     rows
 }

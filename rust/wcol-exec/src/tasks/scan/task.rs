@@ -144,7 +144,7 @@ impl ScanTask {
             let split = split_fusion(program, planned, source.row_id_column())
                 .map_err(ScanTaskError::Open)?;
             let fused = wcol_parquet::Fusion {
-                rows: split.row_ids.map(|ids| source.rows_named(&ids)),
+                rows: split.row_ids.map(|ids| source.rows_named(ids)),
                 ..split.fused
             };
             if !fused.specs.is_empty() || fused.rows.is_some() {

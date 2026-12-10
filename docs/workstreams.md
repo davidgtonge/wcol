@@ -20,6 +20,7 @@ Local `main` after round one (A to F) and round two (B, C, D, F and G) merged (2
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
 | Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run; 37.5 GiB spilled; 620 MiB peak resident; 764 grants; answers match DuckDB's cached ones (Q24 by a tie, below) |
 | 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
+| Full hits against DuckDB 1.3.2, both at 2 GiB and 4 threads, planner defaults (2026-12-10, load 2 to 5.5) | 33/33 in both; WCOL 55.3 s, DuckDB 25.3 s; WCOL spilled on 14 queries (28.1 GiB written), DuckDB on 3 (6.9 GiB peak temporary files); largest resident 2,281 and 2,750 MiB. Q32 and Q33 are half of WCOL's time. Driver: one process per engine and query, killed past 6 GiB resident |
 
 Timings are sums of per-query medians of three runs, timed with allocation counting off;
 peaks come from one counted run. At one thread a task opens when it first runs, after earlier

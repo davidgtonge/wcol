@@ -938,7 +938,7 @@ fn set_int(w: &mut [u64], value: i128) {
 /// the greatest key, so MIN skips NaN unless it is the only value and MAX returns it. The
 /// kernels' copy is `wcol_predicate::float_key`; this crate depends on nothing, so it keeps its
 /// own, and a test holds the two equal.
-fn float_key(v: f64) -> u64 {
+pub(crate) fn float_key(v: f64) -> u64 {
     let bits = canonical(v).to_bits();
     if bits >> 63 == 1 {
         !bits

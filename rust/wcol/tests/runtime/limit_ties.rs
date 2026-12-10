@@ -13,6 +13,11 @@
 //! - Four share the largest `e` (99 999), one with a NULL `s`.
 //! - Six groups of `g` ('', 'ab', 'b', 'c', 'Ålpha' and NULL) tie at `SUM(x) = 100` behind
 //!   'top' (500), each group's rows in one or two row groups, their `MIN(n)` in another order.
+//! - `k` BIGINT and `v` VARCHAR count ties where a group key's canonical bytes sort otherwise:
+//!   `k` -3, 2 and 7 three times each (negative integers after positive ones in bytes), `v`
+//!   'abc', 'b' and 'zz' (shorter strings first in bytes), and (`k`, `v`) pairs (-9, 'w'),
+//!   (1, 'x'), (1, NULL) and (NULL, 'x') twice each (bytes put the NULL `k` before the NULL
+//!   `v`). The other rows' `k` and `v` are distinct, so a reducer of a small target spills.
 
 #[path = "../common/duckdb.rs"]
 mod duckdb;
@@ -21,6 +26,7 @@ mod jobs;
 
 use duckdb::duckdb_answers;
 use jobs::{executors, fixture_path, json_job, json_rows, native_answer};
+use wcol::run_native::{run_native, Source};
 use wcol_plan::plan::job_plan::JobPlan;
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -73,6 +79,42 @@ const GROUPS: [(&str, &str); 3] = [
         "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 3 OFFSET 2",
     ),
 ];
+
+/// GROUP BY top-k by a count, which every reducer ranks: it sends only its first groups in rank
+/// order, the count's ties going by the group keys in select order. Each query cuts through
+/// groups that canonical key bytes would order otherwise.
+const RANKED: [(&str, &str); 6] = [
+    (
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 3",
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC LIMIT 4",
+        "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC, 1, 2, 3 LIMIT 4",
+    ),
+    // Ties go by `v`, then `k`: the select list's order, not the GROUP BY's.
+    (
+        "SELECT v, k, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC LIMIT 4",
+        "SELECT v, k, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC, 1, 2, 3 LIMIT 4",
+    ),
+    (
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 2 OFFSET 2",
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, 1, 2 LIMIT 2 OFFSET 2",
+    ),
+    // The NULL group ties with 'w' at the cut: NULLs last leaves it out.
+    (
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 3 OFFSET 3",
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 3 OFFSET 3",
+    ),
+];
+
+/// Two reducers whose group target is the least, so that each spills.
+const SPILLED: &str =
+    r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#;
 
 /// How many of `plan`'s tasks run `program`.
 fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
@@ -132,4 +174,42 @@ fn a_group_topk_keeps_the_same_tied_groups_on_every_executor() {
         &GROUPS,
         &[(1, ""), (3, ""), (3, r#","hashReducers":2"#)],
     );
+}
+
+#[test]
+fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let ties: [&[u32]; 6] = [&[0], &[0], &[0, 1], &[1, 0], &[0], &[0]];
+    for ((sql, _), ties) in RANKED.iter().zip(ties) {
+        let ranks = |plan: &JobPlan| {
+            let JobPlan::Json {
+                exec: ExecutionPlan::Graph { tasks, .. },
+                ..
+            } = plan
+            else {
+                panic!("expected a json graph");
+            };
+            let ranks = tasks.iter().filter_map(|task| match &task.program {
+                TaskProgram::Reducer(reducer) => Some((reducer.rank, reducer.ties.clone())),
+                _ => None,
+            });
+            ranks.collect::<Vec<_>>()
+        };
+        let ranked = vec![(Some(0), ties.to_vec()); 2];
+        assert_eq!(ranks(&json_job(&file, sql, 3, SPILLED)), ranked, "{sql}");
+    }
+    let resident = r#","hashReducers":2"#;
+    for (hints, spills) in [(resident, false), (SPILLED, true)] {
+        let JobPlan::Json { exec, .. } = json_job(&file, RANKED[0].0, 3, hints) else {
+            panic!("expected a json plan");
+        };
+        for executor in executors() {
+            let run = run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
+                Vec::new()
+            })
+            .unwrap();
+            assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {executor:?}");
+        }
+    }
+    check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
 }

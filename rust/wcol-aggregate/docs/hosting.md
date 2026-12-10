@@ -134,8 +134,8 @@ read-ahead learns to serve reads of varying length (decision 7).
    nothing of its own until a slot cuts a frame; then one frame, at most 8 MiB with 128 inputs
    on Workers. Every task reports v2's `bytes_for`.
 5. **A rank whose buffer is large is dropped by the planner.** As decision 3 of
-   `limit-and-rank.md` says: when `(skip + fetch) × 8` exceeds 1 MiB (131,072 groups), the
-   planner gives v2 no rank; the finalizer cuts the same rows from more groups.
+   `limit-and-rank.md` says: when the rank's counts and keys (`Reducer::rank_bytes`) exceed
+   1 MiB, the planner gives v2 no rank; the finalizer cuts the same rows from more groups.
 6. **v2 needs spill on.** With `groupSpill: false` the engine fails at its hard budget; v2
    would need a "never spill" mode. The default is spill on, so the planner simply keeps the
    engine's reducer when spill is off.

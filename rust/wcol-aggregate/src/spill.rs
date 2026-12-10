@@ -32,6 +32,10 @@
 //! When nothing spilled, the final pass reads the resident table instead of runs: pairs sorted
 //! as a spill sorts them, groups in table order.
 //!
+//! A ranked output that goes through the final pass takes it more than once: first offering
+//! each group to the rank ([`rank::offer`]), in rounds while long keys outgrow its arena, then
+//! sending the groups its cut admits ([`rank::admits`]).
+//!
 //! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
 //! match, or a run that ends partway through a record) fails the job before it is used, and so
 //! does a record out of merge order, which a block read from the wrong place gives.
@@ -177,6 +181,7 @@ pub(crate) fn output_table(r: &mut Reducer) {
                 rank::cut_table(
                     &mut r.table,
                     rank.word,
+                    r.config.ties(),
                     &mut ws.top,
                     &mut ws.order,
                     &mut ws.held.key,
@@ -198,7 +203,9 @@ pub(crate) fn output_table(r: &mut Reducer) {
 /// when the query ranks.
 fn output_sink(r: &Reducer) -> Sink {
     let stage = match r.dims.rank {
-        Some(_) => Stage::Counts { len: 0 },
+        Some(_) => Stage::Counts {
+            round: rank::Round::default(),
+        },
         None => Stage::Frames {
             cut: rank::Cut::All,
         },
@@ -484,13 +491,21 @@ fn end_pass(r: &mut Reducer, m: Merge) {
             run,
             after: AfterSeal::Pass { inputs, then },
         },
-        // Pass B takes the same groups again, now knowing which to output.
+        // Pass B takes the same groups again, now knowing which to output; or pass A takes them
+        // again, for the groups after those it kept.
         Sink::Output {
-            stage: Stage::Counts { len },
+            stage: Stage::Counts { mut round },
             ..
         } => {
-            let stage = Stage::Frames {
-                cut: rank::cut(&r.ws.top, len),
+            let ws = &mut r.ws;
+            let mut top = rank::Top {
+                kept: &mut ws.kept,
+                arena: &mut ws.arena,
+                ties: r.config.ties(),
+            };
+            let stage = match rank::end_round(&mut top, &mut round) {
+                Some(cut) => Stage::Frames { cut },
+                None => Stage::Counts { round },
             };
             let sink = Sink::Output {
                 stage,
@@ -629,20 +644,22 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             }
         }
         Sink::Output {
-            stage: Stage::Counts { len },
+            stage: Stage::Counts { round },
             ..
         } => {
-            *len = rank::observe(&mut ws.top, *len, count);
+            let mut top = rank::Top {
+                kept: &mut ws.kept,
+                arena: &mut ws.arena,
+                ties: r.config.ties(),
+            };
+            rank::offer(&mut top, round, count, key);
             return Ok(true);
         }
         Sink::Output {
             stage: Stage::Frames { cut },
             ..
         } => {
-            // Admitted only once the group is put: a group that waits for a flush is admitted
-            // again. A group not admitted leaves the cut as it was.
-            let mut after = *cut;
-            if !rank::admit(&mut after, count) {
+            if !rank::admits(*cut, r.config.ties(), &ws.arena, count, key) {
                 return Ok(true);
             }
             let row = match &r.emit_from {
@@ -670,9 +687,6 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
                 sketches,
             )
             .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?;
-            if fits {
-                *cut = after;
-            }
             fits
         }
     };

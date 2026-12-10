@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 
 use super::claims::Claims;
 use super::run::{finish, park, start, wake, Enqueue};
-use super::{earliest_tier, read, Completion, Host, NativeError, Read, Run, SplitMix, Task, Wait};
+use super::{
+    earliest_tier, read, Completion, Host, NativeError, Read, Run, Source, SplitMix, Task, Wait,
+};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -24,7 +26,7 @@ pub enum Order {
 pub(super) fn run(
     mut tasks: Vec<Task>,
     claims: Claims,
-    sources: &[&[u8]],
+    sources: &[Source],
     order: Order,
 ) -> Result<Vec<Task>, NativeError> {
     let mut sched = Sched {
@@ -77,7 +79,7 @@ struct Sched<'a> {
     run: Vec<Run>,
     tiers: Vec<u32>,
     completions: Vec<VecDeque<Completion>>,
-    sources: &'a [&'a [u8]],
+    sources: &'a [Source<'a>],
     claims: Claims,
     ready: Vec<usize>,
     pending: Vec<Pending>,

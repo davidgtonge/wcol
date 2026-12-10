@@ -3,6 +3,9 @@
 //! a late job's read-back after its pick; and its answer is the JSON a caller gets. The bench
 //! and the `native_run` command share it.
 
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
 use serde_json::{json, Map, Value};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::{plan_footer, Plan};
@@ -10,7 +13,7 @@ use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::run_native::{check_budget, run_native, Executor, NativeRun};
+use crate::run_native::{check_budget, run_native, Executor, NativeRun, Source};
 
 /// One graph's run: each task's kind, in plan order, and the tasks' floors, summed, beside
 /// what `run_native` measured.
@@ -46,17 +49,26 @@ pub fn json_body(table: &str, sql: &str, row_cap: u32, hints: &Map<String, Value
     Value::Object(body).to_string()
 }
 
-/// The footer of a whole Parquet file in memory.
-pub fn footer(file: &[u8]) -> Result<Plan, String> {
-    let n = file.len();
-    if n < 12 || &file[n - 4..] != b"PAR1" {
+/// A Parquet file's footer, read from its tail: its length and magic, then the footer itself.
+pub fn footer(file: &File) -> Result<Plan, String> {
+    let read =
+        |buf: &mut [u8], offset: u64| file.read_exact_at(buf, offset).map_err(|e| e.to_string());
+    let n = file.metadata().map_err(|err| err.to_string())?.len();
+    let mut tail = [0u8; 8];
+    if n < 12 {
         return Err("not a Parquet file".into());
     }
-    let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().expect("4 bytes")) as usize;
-    let bytes = file
-        .get(n.saturating_sub(8 + len)..n - 8)
+    read(&mut tail, n - 8)?;
+    if &tail[4..] != b"PAR1" {
+        return Err("not a Parquet file".into());
+    }
+    let len = u32::from_le_bytes(tail[..4].try_into().expect("4 bytes"));
+    let start = n
+        .checked_sub(8 + u64::from(len))
         .ok_or("footer longer than the file")?;
-    plan_footer(bytes, n as u64).map_err(|err| format!("{err:?}"))
+    let mut bytes = vec![0; len as usize];
+    read(&mut bytes, start)?;
+    plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))
 }
 
 /// Plan `request`'s job.
@@ -76,7 +88,7 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
 /// Run `job`, which `request` planned, over `sources` on `executor`, each graph refused before
 /// it opens if its tasks' floors exceed `budget` (none: no limit).
 pub fn run_job(
-    sources: &[&[u8]],
+    sources: &[Source],
     request: &PlanRequest<'_>,
     job: &JobPlan,
     executor: Executor,
@@ -123,7 +135,7 @@ pub fn run_job(
 }
 
 fn run_graph(
-    sources: &[&[u8]],
+    sources: &[Source],
     exec: &ExecutionPlan,
     executor: Executor,
     budget: Option<u64>,

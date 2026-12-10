@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use super::claims::Claims;
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
 use super::{
-    earliest_tier, read, task_error, Completion, Host, NativeError, Read, Run, SplitMix, Task,
-    Wait, Waited,
+    earliest_tier, read, task_error, Completion, Host, NativeError, Read, Run, Source, SplitMix,
+    Task, Wait, Waited,
 };
 
 /// The threaded executor's settings.
@@ -59,7 +59,7 @@ impl Threads {
 pub(super) fn run(
     tasks: Vec<Task>,
     claims: Claims,
-    sources: &[&[u8]],
+    sources: &[Source],
     threads: Threads,
 ) -> Result<(Vec<Task>, Waited), NativeError> {
     let count = tasks.len();
@@ -141,7 +141,7 @@ struct Shared<'a> {
     lock_wait: AtomicU64,
     tiers: Vec<u32>,
     places: usize,
-    sources: &'a [&'a [u8]],
+    sources: &'a [Source<'a>],
 }
 
 /// Everything the mutex guards.

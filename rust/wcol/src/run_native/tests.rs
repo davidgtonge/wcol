@@ -76,3 +76,21 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
         );
     }
 }
+
+/// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
+/// read past the end fails as out of range from either.
+#[test]
+fn a_file_reads_as_its_bytes_in_memory() {
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+    let path = std::env::temp_dir().join(format!("wcol-source-{}.bin", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for source in [Source::File(&file), Source::Memory(&bytes)] {
+        let mut buf = [0u8; 300];
+        source.read_exact_at(&mut buf, 9_000).unwrap();
+        assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
+        let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
+        assert!(past.contains("out of range"), "{source:?}: {past}");
+    }
+}

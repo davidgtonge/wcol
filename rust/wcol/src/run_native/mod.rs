@@ -12,9 +12,10 @@
 //!   task waits on.
 //! - **Edges move buffers; the host copies no frame byte** (native-host.md §4). Each task owns
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
-//! - **Reads** land in the scan's own buffer, lent out and given back as edge buffers are
-//!   (copy 1 stays gone off the worker's thread); claims are answered inline from
-//!   [`claims`]; spill runs are kept in memory, by task.
+//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`), landing in the
+//!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
+//!   worker's thread); claims are answered inline from [`claims`]; spill runs are kept in
+//!   memory, by task.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
@@ -26,7 +27,9 @@ mod threads;
 mod wiring;
 
 use std::collections::{HashMap, VecDeque};
-use std::ops::Range;
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
@@ -167,10 +170,45 @@ impl From<Threads> for Executor {
     }
 }
 
+/// Where a source's reads come from. Each read is a byte range, read into the scan's own
+/// buffer, so no source is ever held whole.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// A file, read in place by any thread (`pread`).
+    File(&'a File),
+    /// Bytes already in memory: the tests' fixtures.
+    Memory(&'a [u8]),
+}
+
+impl Source<'_> {
+    /// Fill `buf` with the source's bytes from `offset`.
+    fn read_exact_at(self, buf: &mut [u8], offset: u64) -> Result<(), String> {
+        let len = buf.len();
+        let out_of_range = || format!("read at {offset}+{len} is out of range");
+        match self {
+            Source::File(file) => file.read_exact_at(buf, offset).map_err(|err| {
+                if err.kind() == ErrorKind::UnexpectedEof {
+                    out_of_range()
+                } else {
+                    format!("read at {offset}+{len}: {err}")
+                }
+            }),
+            Source::Memory(bytes) => {
+                let bytes = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| bytes.get(start..start.checked_add(len)?))
+                    .ok_or_else(out_of_range)?;
+                buf.copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Run `exec`'s graph on `executor`. `sources[i]` answers reads of source `i`.
 pub fn run_native(
     exec: &ExecutionPlan,
-    sources: &[&[u8]],
+    sources: &[Source<'_>],
     executor: impl Into<Executor>,
 ) -> Result<NativeRun, NativeError> {
     let (tasks, claims, open_time) = open(exec)?;
@@ -352,7 +390,8 @@ struct Spill {
 struct Read {
     ticket: u32,
     source: usize,
-    range: Range<usize>,
+    offset: u64,
+    len: usize,
     into: Landing,
 }
 
@@ -535,11 +574,11 @@ impl Task {
             Ok(None) => Landing::Owned,
             Err(err) => return Err(fail(err.to_string())),
         };
-        let start = offset as usize;
         let read = Read {
             ticket,
             source: source as usize,
-            range: start..start + len as usize,
+            offset,
+            len: len as usize,
             into,
         };
         host.submit(at, read);
@@ -619,35 +658,37 @@ impl Task {
 }
 
 /// Do `read` from `sources`: the I/O itself, on whichever thread runs it.
-fn read(sources: &[&[u8]], read: Read) -> Completion {
+fn read(sources: &[Source], read: Read) -> Completion {
     let Read {
         ticket,
         source,
-        range,
+        offset,
+        len,
         into,
     } = read;
-    let (start, len) = (range.start, range.len());
-    let Some(bytes) = sources.get(source).and_then(|file| file.get(range)) else {
-        return Completion::Failed(format!(
-            "read of source {source} at {start}+{len} is out of range"
-        ));
+    let Some(&from) = sources.get(source) else {
+        return Completion::Failed(format!("read of source {source}, which the run lacks"));
     };
     let landed = match into {
         Landing::Lent(mut buf) => match buf.get_mut(..len) {
-            Some(room) => {
-                room.copy_from_slice(bytes);
-                Landed::Lent(buf, len)
-            }
-            None => {
-                return Completion::Failed(format!(
-                    "a {len}-byte read into a {}-byte buffer",
-                    buf.len()
-                ))
-            }
+            Some(room) => from
+                .read_exact_at(room, offset)
+                .map(|()| Landed::Lent(buf, len)),
+            None => Err(format!(
+                "a {len}-byte read into a {}-byte buffer",
+                buf.len()
+            )),
         },
-        Landing::Owned => Landed::Owned(bytes.to_vec()),
+        Landing::Owned => {
+            let mut bytes = vec![0; len];
+            from.read_exact_at(&mut bytes, offset)
+                .map(|()| Landed::Owned(bytes))
+        }
     };
-    Completion::Read { ticket, landed }
+    match landed {
+        Ok(landed) => Completion::Read { ticket, landed },
+        Err(why) => Completion::Failed(format!("source {source}: {why}")),
+    }
 }
 
 fn task_error(task: u32, err: impl core::fmt::Display) -> NativeError {

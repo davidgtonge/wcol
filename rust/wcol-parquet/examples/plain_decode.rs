@@ -122,13 +122,13 @@ fn main() {
         for &(n, ref page) in &pages {
             let mut at = 0;
             let mut used = 0;
-            for i in 0..n as usize {
+            for end in &mut ends[..n as usize] {
                 let len = u32::from_le_bytes(page[at..at + 4].try_into().unwrap()) as usize;
                 at += 4;
                 dest[used..used + len].copy_from_slice(&page[at..at + len]);
                 used += len;
                 at += len;
-                ends[i] = used as u32;
+                *end = used as u32;
             }
             black_box((&ends, &dest[..used]));
         }

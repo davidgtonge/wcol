@@ -164,6 +164,10 @@ fn read_ticket(op: Op) -> u32 {
     READ_TICKETS.start + (op.0 % span) as u32
 }
 
+/// A lent batch and its fused selection: the scanner's selection words, still pinned with the
+/// batch, or `None` when the scan fuses no filter.
+pub type Lent<'s> = (WcolBatch<'s>, Option<&'s [u32]>);
+
 impl ParquetScan {
     /// Open a scan of `source` with the settings its planner sized: its claim units if it has
     /// any, else its row groups in order.
@@ -340,12 +344,11 @@ impl ParquetScan {
     }
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to
-    /// [`ParquetScan::next`]; `None` if that call lent none. The fused selection is the
-    /// scanner's, still pinned with the batch.
+    /// [`ParquetScan::next`]; `None` if that call lent none.
     pub fn lent<'s>(
         &'s self,
         views: &'s mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<(WcolBatch<'s>, Option<&'s [u32]>)>, String> {
+    ) -> Result<Option<Lent<'s>>, String> {
         let Some(batch) = self.scanner.lent() else {
             return Ok(None);
         };

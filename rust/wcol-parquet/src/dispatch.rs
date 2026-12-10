@@ -8,6 +8,8 @@ use crate::Counters;
 use crate::Malformed;
 
 /// Consume the next rows of a PLAIN INT32 page. The `match` on `kernel` is outside the decode loop.
+// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn consume_plain_i32(
     page: &mut DataPage,
     bytes: &[u8],
@@ -86,6 +88,8 @@ pub fn consume_plain_i32(
 }
 
 /// Consume the next rows of a PLAIN INT64 page.
+// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn consume_plain_i64(
     page: &mut DataPage,
     bytes: &[u8],
@@ -148,6 +152,8 @@ pub fn consume_plain_i64(
 }
 
 /// Dictionary ids → acceptance lookup → mask. Repeat runs update a range; packed ids a word.
+// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn consume_dict(
     page: &mut DataPage,
     bytes: &[u8],

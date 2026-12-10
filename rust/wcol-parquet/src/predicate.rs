@@ -127,6 +127,8 @@ pub fn and_preds_f64(
     }
 }
 
+// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn and_preds_bytes(
     mask: &mut Selection,
     start: usize,

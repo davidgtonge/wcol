@@ -164,8 +164,8 @@ mod tests {
         retain_row(&mut mask, 2, false);
         retain_row(&mut mask, 2, false);
         retain_row(&mut mask, 3, true);
-        assert!(!((mask[0] >> 2) & 1 == 1));
-        assert!((mask[0] >> 3) & 1 == 1);
+        assert_eq!((mask[0] >> 2) & 1, 0);
+        assert_eq!((mask[0] >> 3) & 1, 1);
         assert_eq!(count(&mask), 7);
     }
 

@@ -10,6 +10,8 @@
 //! `ROWS` (default 200000) scales every case. Hash-on-wire and borrowed decode are not
 //! options yet: every case recomputes `hash_key` and materializes state words.
 
+// Shared with bench and wasm_mem, which use the rest of it.
+#[allow(dead_code)]
 #[path = "common/host.rs"]
 mod host;
 

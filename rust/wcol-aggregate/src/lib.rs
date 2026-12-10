@@ -718,6 +718,8 @@ impl Reducer {
 }
 
 impl ReduceStats {
+    // Only the timed charge writes a bucket, and Wasm has no clock.
+    #[cfg(not(target_arch = "wasm32"))]
     fn bucket_mut(&mut self, charge: Charge) -> &mut u64 {
         match charge {
             Charge::Apply => &mut self.apply_ns,

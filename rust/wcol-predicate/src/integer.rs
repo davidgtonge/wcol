@@ -63,7 +63,7 @@ impl IntPred {
                 from_values(values.into_iter().filter(|v| (LO..=HI).contains(v)))
             }
             IntPred::InSet(values) => {
-                from_values(values.into_iter().filter(|v| (LO..=HI).contains(&v)))
+                from_values(values.into_iter().filter(|v| (LO..=HI).contains(v)))
             }
         }
     }
@@ -74,7 +74,7 @@ pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
     if !v.is_finite() || v.fract() != 0.0 {
         return None;
     }
-    if v >= I64_BOUND || v < -I64_BOUND {
+    if !(-I64_BOUND..I64_BOUND).contains(&v) {
         return None;
     }
     if v == -I64_BOUND {

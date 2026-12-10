@@ -158,7 +158,7 @@ fn every_int_pred_variant_on_materialized_i64() {
     use wcol_predicate::mask::retain;
 
     let values: Vec<i64> = (0..64).map(i64::from).collect();
-    let present = vec![1u8; 64];
+    let present = [1u8; 64];
     let cases: Vec<(IntPred, Vec<usize>)> = vec![
         (IntPred::Range { lo: 10, hi: 10 }, vec![10]),
         (IntPred::NotEq(0), (1..64).collect()),

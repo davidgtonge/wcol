@@ -95,8 +95,11 @@ pub fn reduce(
     }
 }
 
+/// A group's canonical key and its row's words.
+pub type GroupRow = (Vec<u8>, Vec<u64>);
+
 /// Groups in reducer output frames, keyed by the output schema (folded, for pairs).
-pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u64>)>, String> {
+pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, String> {
     let schema = schema.output();
     let mut groups = Vec::new();
     for frame in stream::split(frames) {

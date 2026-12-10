@@ -608,7 +608,7 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
     }
     let mut roles = vec![wcol_parquet::ColumnRole::Materialize; planned.len()];
     for (i, &catalog_id) in planned.iter().enumerate() {
-        let materialize = needed.iter().any(|&id| id == catalog_id) || residual_slots[i];
+        let materialize = needed.contains(&catalog_id) || residual_slots[i];
         roles[i] = wcol_parquet::ColumnRole::from_usage(materialize, fused_slots[i]);
     }
     Ok(FusionSplit {

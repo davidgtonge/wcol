@@ -872,7 +872,7 @@ fn forward_frames_merge_to_the_same_groups_as_local() {
             ),
         ) {
             for i in 0..g.len() {
-                assert_eq!(*owner.get(&g.key(i).to_vec()).unwrap(), p);
+                assert_eq!(*owner.get(g.key(i)).unwrap(), p);
             }
         }
     }

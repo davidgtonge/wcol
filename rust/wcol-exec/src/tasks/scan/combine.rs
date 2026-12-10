@@ -293,11 +293,11 @@ impl DictCache {
 
     fn probe(&self, dicts: &DictKeys<'_>, row: usize) -> Option<Probe> {
         let mut ids = [0u32; MAX_PARTS];
-        for k in 0..dicts.n {
+        for (k, id) in ids.iter_mut().enumerate().take(dicts.n) {
             if dicts.nulls[k][row] == 0 {
                 return None;
             }
-            ids[k] = dicts.ids[k][row];
+            *id = dicts.ids[k][row];
         }
         match &self.kind {
             DictKind::Off => None,
@@ -339,7 +339,7 @@ impl DictCache {
                 occupied,
             } => {
                 if matches!(slots[at], Slot::Empty) {
-                    if *occupied + 1 > (*mask + 1) / 2 {
+                    if *occupied + 1 > (*mask).div_ceil(2) {
                         return None;
                     }
                     *occupied += 1;
@@ -354,7 +354,7 @@ impl DictCache {
     /// Grow a half-full hash, before a segment's first probe.
     fn grow_between_segments(&mut self) {
         if let DictKind::Hash { occupied, mask, .. } = &self.kind {
-            if *occupied + 1 > (*mask + 1) / 2 {
+            if *occupied + 1 > (*mask).div_ceil(2) {
                 self.grow_hash();
             }
         }
@@ -449,7 +449,7 @@ fn dict_keys<'c>(n: usize, columns: Columns<'_, 'c>) -> Option<DictKeys<'c>> {
 }
 
 fn dict_kind(cards: [u32; MAX_PARTS], n: usize) -> DictKind {
-    if n == 0 || cards[..n].iter().any(|&c| c == 0) {
+    if n == 0 || cards[..n].contains(&0) {
         return DictKind::Off;
     }
     if let Some(len) = dense_len(&cards, n) {
@@ -502,8 +502,8 @@ fn dense_index(cards: &[u32; MAX_PARTS], n: usize, ids: &[u32; MAX_PARTS]) -> Op
 
 fn pack_ids(ids: &[u32; MAX_PARTS], n: usize) -> u128 {
     let mut packed = 0u128;
-    for i in 0..n.min(MAX_PACKED_PARTS) {
-        packed |= (ids[i] as u128) << (32 * i);
+    for (i, &id) in ids.iter().enumerate().take(n.min(MAX_PACKED_PARTS)) {
+        packed |= (id as u128) << (32 * i);
     }
     packed
 }

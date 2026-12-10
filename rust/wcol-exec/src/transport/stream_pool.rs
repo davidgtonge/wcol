@@ -753,8 +753,7 @@ impl StreamPoolSession {
                 }
                 Action::Output { op, bytes } => (|| {
                     let started = tick();
-                    if task.emit.is_some() && task.moved == 0 {
-                        let pad = task.emit.as_ref().unwrap();
+                    if let (Some(pad), 0) = (task.emit.as_ref(), task.moved) {
                         task.emitted = Some(
                             crate::tasks::reduce::frames::project_frames(&pad.from, &pad.to, bytes)
                                 .map_err(WcolError::msg)?,

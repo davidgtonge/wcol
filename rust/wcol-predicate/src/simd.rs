@@ -266,7 +266,7 @@ pub fn i32_gt_plain(bytes: &[u8], target: i32) -> u32 {
 
 #[inline]
 fn i32_plain_scalar(bytes: &[u8], pred: impl Fn(i32) -> bool) -> u32 {
-    debug_assert!(bytes.len() <= 128 && bytes.len() % 4 == 0);
+    debug_assert!(bytes.len() <= 128 && bytes.len().is_multiple_of(4));
     let mut bits = 0u32;
     for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         let mut le = [0u8; 4];

@@ -387,8 +387,8 @@ impl<W> Host for Worker<'_, '_, W> {
         self.shared.io.notify_one();
     }
 
-    /// Spill runs are in the task's memory, so the op is done: its task, running, applies the
-    /// completion at its next pass, which the op's progress guarantees.
+    /// The worker served the op from the task's spill file, so it is done: its task, running,
+    /// applies the completion at its next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
         self.shared.lock().completions[at].push_back(Completion::Spill);
         self.shared.pending[at].store(true, Ordering::Release);

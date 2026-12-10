@@ -302,8 +302,10 @@ fn park(run: Run) -> Run
 
 ### 5. Reads, claims and spill: I/O ownership
 
-- **Workers never block on I/O.** Reads and spill ops go to a small pool of I/O threads through
-  a bounded submission queue.
+- **Workers never block on reads.** Reads go to a small pool of I/O threads through a bounded
+  submission queue. Spill ops are served by the worker that steps the task, from the task's
+  spill file (below): a write usually lands in the OS page cache. Moving them to the I/O
+  threads would need the session to lend its part buffer and merge block across threads.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
   fills the place. No other worker can take the place in between.
@@ -322,22 +324,35 @@ fn park(run: Run) -> Run
   cancellation is confirmed.**
   - A failed or cancelled job waits for its outstanding I/O before dropping any session or
     buffer.
-  - This is what will later let reads land in a task's own buffers, without any other part of
-    the task being touched by another thread.
-- **Reads:** `pread` on local files. The scanner's read window bounds how many are in flight,
-  as on Workers.
-  - Until scanner integration step 7 lets a read land in the scanner's own buffer, each
-    completed read is a `Vec`. That memory is counted by the host (section 6).
+  - This is what lets reads land in a scan's own buffers, without any other part of the task
+    being touched by another thread.
+- **Reads:** `pread` on the job's file (`Source::File`), on an I/O thread, or inline on the
+  single-thread executor. The scanner's read window bounds how many are in flight, as on
+  Workers.
+  - A scan's read lands in its own read buffer, lent with `read_lend` and given back with
+    `read_give_back`. A page copy's read allocates a `Vec` of the read's length.
+  - The bins open the file and read its footer once, from its tail. Nothing reads the whole
+    file. `Source::Memory`, bytes already in memory, is a test fake.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units`. A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.
-- **Sinks:** a task with no outgoing edge writes the run's output on port 0, as `run_native`'s
-  `SinkOutput` collects it: the finaliser's rows, a row scan's rows to the coordinator, or a
-  Parquet export's bytes. The single-thread executor keeps it in memory. The threaded executor
-  hands Parquet bytes to the I/O threads to write local files, and collects rows.
-- **Spill:** reducer v2's three spill ops (run put, commit, read) go to files in a temporary
-  directory. They use the same op codes and part size as the R2 pool driver, so v2 sees no
-  difference.
+- **Sinks:** a task with no outgoing edge writes the run's output on port 0 (the finaliser's
+  rows, a row scan's rows, or a Parquet export's bytes) to a writer the caller gives
+  `run_native` for it (`sink: impl FnMut(u32) -> W`, `W: Write + Send`).
+  - Each published output buffer is written and released at once, so no sink grows a buffer of
+    its own. The writer moves with its task, is flushed when the task ends, and comes back in
+    `SinkOutput { task, out }`.
+  - It writes on the worker, as spill does. `native_job` gives a `Vec`, since a JSON root is
+    decoded whole.
+- **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
+  same op codes and part size as the R2 pool driver, so v2 sees no difference.
+  - A run has one temporary directory, `wcol-native-spill-<pid>-<n>` under `TMPDIR`.
+  - Each task that spills appends its runs to one file there. A task writes one run at a
+    time, so a run is one extent, read back by offset.
+  - A put writes the reducer's part where it lies, and a read lands in the reducer's merge
+    block: no copy.
+  - The task's file goes when the task ends, and the directory when the run ends, or, by
+    `Drop`, when it fails. A task that never spills creates nothing.
 
 ### 6. Memory: a floor reserved at open, more on demand, each byte counted once
 
@@ -350,8 +365,8 @@ fn park(run: Run) -> Run
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. Spill part buffers are already in
   `task_bytes`.
-- **The host adds only what no task owns:** completed reads in flight (each a `Vec` until
-  scanner integration step 7) and its queues.
+- **The host adds only what no task owns:** a page copy's completed reads in flight (each a
+  `Vec`; a scan's read lands in its own buffer) and its queues. These are not counted yet.
 - **A plan over budget is a typed error.** Nothing falls back, and nothing shrinks to fit.
 - **Two measurements, reported apart:**
   - **engine memory:** floors plus grants, which the host checks and must never exceed;
@@ -359,8 +374,11 @@ fn park(run: Run) -> Run
     and everything else the process holds, as the OS reports it.
 
   They differ, and both are reported. Only engine memory is a budget.
-- **The single-thread executor's in-memory spill is not execution memory.** It stands in for
-  disk or R2, so it is reported on its own and kept out of the budget.
+- **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
+  budget.
+- **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and
+  only its measurements and its flushed sink writer stay. A buffer given back to an ended
+  producer is freed.
 #### More memory on demand; spill when refused
 
 What a task opens with is its floor, not its ceiling. A reducer whose table fills asks the host
@@ -767,9 +785,10 @@ approved, with the changes below folded in.
    - Tests:
      - exhaustive checks of the invariants on small state spaces;
      - every ClickBench query equal across tier priority and 50 seeds.
-2. **Threaded executor, after cut-over** (decision 9). **Built 2026-12-10,** but for local
-   files: spill stays in each task's memory, and reads come from sources in memory, lent the
-   scan's own read buffer (no host copy).
+2. **Threaded executor, after cut-over** (decision 9). **Built 2026-12-10.** Local files came
+   in round two (G, 53ddf03): reads `pread` the file into the scan's own read buffer, spill
+   goes to temporary files, sinks write to a writer the caller gives, and a finished task's
+   memory goes when it ends (section 5).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones;
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.

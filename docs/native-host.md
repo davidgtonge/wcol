@@ -1,27 +1,68 @@
 # A native multi-core host: design
 
-Status: stages 0 to 3 approved (2026-12-06, second review), with its implementation-level fixes
-folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 1 is built
-(2026-12-10): `run_native` is the single-thread executor, and its edges move their two buffers.
-Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
-Parquet output stay in memory. Stage 3 is built: native plans move cross-slot edges on
-`EdgeTransport::Thread`, `native_run` runs a query, and a graph whose floors exceed the budget
-is refused, though today's floors overstate what tasks open with (stage 3 below). Stage 4's
-first setting, workers, is measured (stage 4 below): scaling stops at four workers. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
-user's request, and its approach approved by review the same day. It is built after stage 4
-has priced a spill.
+Status (2026-12-10, local `main` after workstreams A to F): the architecture stands, and no
+design round is open. Stages 0 to 3 are built and tested. Stage 4 has measured its first
+setting, workers. Stage 5's copies are out, but for Workers' scan reads. Outstanding: local files
+for reads, spill and Parquet output; stage 6, more memory on demand; stage 7, scheduler
+follow-ups only where measured; and a multiprocess host on the same edge contract (section 4).
+[Status](#status) says what is implemented, tested and outstanding, by decision, section and
+stage, with today's code.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
 on top of the v2 host ([one-host.md](../rust/wcol-aggregate/docs/one-host.md)), and changes it
-where the code already answers a question differently. Code references are to `reducer-v2` as
-of 2026-12-06, unless they name the scanner fork's branch.
+where the code already answers a question differently. Code references are to local `main` on
+2026-12-10. The v2 crates have since become `wcol-exec` (tasks and the stream pool),
+`wcol-aggregate` (combiner and reducer) and `wcol-parquet` (scanner); dated notes keep the names
+of their day.
+
+## Status
+
+**Implemented** means built and in `main`; **tested** names the tests that hold it;
+**outstanding** is not built. Paths are under `rust/` unless they start with `src/` or `scripts/`.
+
+| Decision | Status | Code and tests |
+| --- | --- | --- |
+| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/mod.rs`); every job test runs whole tasks |
+| 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
+| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
+| 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/transport/stream_pool.rs`); `edge/tests.rs` |
+| 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
+| 6. I/O threads | Implemented for sources in memory, tested; local files outstanding | `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
+| 7. Floors at open, each byte once | Partly | `run_native::check_budget`, `NativeError::OverBudget`; `a_graph_over_the_budget_is_refused_with_its_floors`. Outstanding: floors overstate by up to ten times; peak engine memory is measured (`alloc_track`) but not checked against the budget; process memory is not reported; grants (stage 6) |
+| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `native_run` command (`wcol/src/bin/native_run.rs`) |
+| 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
+| 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
+
+| Section | Status |
+| --- | --- |
+| 1. One process, threads as CPUs | Implemented: `open_tasks` opens every task of the plan in one process |
+| 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
+| 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
+| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); multiprocess edges outstanding |
+| 5. I/O ownership | Implemented with sources and spill in memory; local files outstanding |
+| 6. Memory | The floor check is implemented; grants outstanding (stage 6) |
+| 7. Moving a session between threads | Implemented: cut-over removed the blocker |
+| 8. One runner, two executors | Implemented, tested |
+
+| Stage | Status |
+| --- | --- |
+| 0. Baseline | Done 2026-12-06 |
+| 1. Core and single-thread executor | Implemented, tested: tier order and 20 seeds (not 50) on the fixture jobs; ClickBench queries in tier order |
+| 2. Threaded executor | Implemented, tested, but for local files |
+| 3. Planning | Implemented, tested; floors overstate |
+| 4. Measure | Workers measured (17 and 62 row groups); the other settings outstanding |
+| 5. Copies | Implemented, but for Workers' scan reads |
+| 6. More memory on demand | Outstanding, but for reducers opening small and growing what ran out (a1f6236) |
+| 7. Scheduler follow-ups | Outstanding; nothing measured needs one (lock wait under 1 per cent) |
+| 8. Multiprocess host | Outstanding |
 
 ## Why
 
-WCOL runs a query natively on one thread today: `query_bench` drives `GraphHost`, and the v2
-host's `run_native` (stage 1 of one-host.md, being built) steps every task in turn. The goal is
-the same plan, unchanged, on every core of one machine. It should be as fast as DuckDB or faster
-on the queries WCOL supports, with bounded memory.
+When this design began (2026-12-06), WCOL ran a query natively on one thread: `query_bench`
+drove the old engine's `GraphHost`, and the v2 host's `run_native` was being built to step every
+task in turn. Cut-over deleted the old engine on 2026-12-09, and `run_native` is now both
+executors (section 8). The goal is the same plan, unchanged, on every core of one machine. It
+should be as fast as DuckDB or faster on the queries WCOL supports, with bounded memory.
 
 The v2 host makes that small:
 - **Every task is a `StreamPoolSession`.** That is a scan task, a reducer task or a finaliser,
@@ -44,58 +85,61 @@ The v2 host makes that small:
 | §3 execution units: owned, resumable, Sans-I/O | **Kept.** The unit is the stream-pool task, not an operator (section 1). |
 | §4 fixed worker pool, run until blocked, no time budget | **Kept** (sections 2 and 3). Affinity is deferred. |
 | §5 task status, ready queue, safe notifications | **Kept,** as a pure core behind one mutex (section 3). |
-| §6 scanner reservation | **Deferred** until stage 4 shows scans starving. |
+| §6 scanner reservation | **Deferred:** stage 4 found idle time from uneven row groups, not starving scans. |
 | §7 double-buffered edges, ownership moved, std channels | **Kept** (section 4), using the two slot buffers each edge already has. |
 | §8 backpressure through bounded edges | **Kept.** It is how the ports already work. It does not by itself give fairness (section 2). |
 | §9 frame, port and I/O sizes as separate settings | **Kept,** with port budgets for communication memory (section 4). |
 | §10 fixed-width frames | **Done:** `native-frames.md` stage 1. |
 | §11 no compression in process, LZ4 between DOs | **Done or approved:** `native-frames.md`, v2 host stage 5. |
 | §12 memory redistribution | **First form planned:** a reducer asks for more before it spills (section 6, stage 6). The rest is deferred. |
-| §13 cache locality | **Measured** in stage 4: combiner table size, partitions per worker. |
+| §13 cache locality | **Outstanding:** stage 4 settings, combiner table size and partitions per worker, not yet measured. |
 | §14 one model, two runtimes | **Kept.** The same sessions, programs and plan. |
 | §15 deterministic simulation | **Kept:** the single-thread executor with a seeded order (section 8). |
 | §16 benchmark matrix | **Changed:** one setting at a time from a baseline, on larger data (stage 4). |
 | §17 roadmap | **Changed:** builds on the v2 host, and removes copies before tuning the scheduler (Stages). |
 
-## What exists to build on
+## What it builds on
 
-Checked on `reducer-v2`:
+Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-12-06):
 
-- **`StreamPoolSession`** (`rust/wcol-exec/src/transport/stream_pool.rs`):
-  - **Ports:** up to 128 input and 128 output, each holding one buffer (`SlotBuf`).
-  - **Input:** `input_free`, `input_commit`, `input_end` and `input_absent`.
-  - **Output:** `output_len`, `output_ptr`, `output_release` and `output_done`.
+- **`StreamPoolSession`** (`wcol-exec/src/transport/stream_pool.rs`):
+  - **Ports:** up to 128 input and 128 output (`MAX_STREAM_INPUT_PORTS`,
+    `MAX_STREAM_OUTPUT_PORTS`). An input port's slot is `Empty`, `Free`, `Full` or `Lent`.
+  - **Input on Workers:** `input_ptr`, `input_free`, `input_commit`, `input_end` and
+    `input_absent`.
+  - **Output on Workers:** `output_len`, `output_ptr`, `output_release` and `output_done`.
+  - **Native only** (`native` feature): `output_take`, `output_give`, `input_give` and
+    `input_take` (section 4), and `read_lend` and `read_give_back` (section 5).
   - **Stepping:** `step(max_work)` returns `STEP_PROGRESS`, `STEP_RUNNABLE`, `STEP_FINISHED`,
-    `STEP_FAILED` or `STEP_SPILL_EXEC`.
-  - **Reads:** `read_at`, `take_read_at` and `complete_read_at(ticket, Vec<u8>)`. Claims are
-    reads at `CLAIM_TICKETS`.
+    `STEP_FAILED`, `STEP_SPILL_EXEC` or `STEP_RESIDENT_READY`.
+  - **Reads:** `read_at`, `take_read_at` and, on Workers, `complete_read_at(ticket, Vec<u8>)`.
+    Claims are reads at `CLAIM_TICKETS`.
   - **Spill:** `spill_op` and its buffers, then `complete_spill`.
-- **The Workers loop** (`stream-pool.ts`, `runAdvance`):
-  - up to 64 steps of `wcs_sp_step(handle, 100)`;
+- **The Workers loop** (`src/runtime/host/stream-pool.ts`, `runAdvance`):
+  - up to `STEPS_PER_ADVANCE` (64) steps of `wcs_sp_step(handle, 100)`;
   - a read the session offers is taken, started, and stepping goes on;
   - a spill op is run;
   - on no progress, the session goes idle until `requestAdvance`, which an arriving input, a
     drained output, a finished read or a finished spill calls.
-- **How bytes fill a slot** (reducer v2's driver, `stream_pool.rs:614-700`):
-  - Frames are packed into the output slot while they fit.
-  - A frame larger than an empty slot is split across slots.
-  - Whatever the slot holds is published at the end of every step.
-  - The consumer may receive a frame in pieces. The reducer copies each piece into v2's stream
-    buffer (`stream_pool.rs:722`).
-  - A frame is at most `MAX_FRAME`: 64 KiB of payload and a 32-byte header
-    (`wcol-aggregate/src/stream.rs`).
-- **End of input cannot overtake data.** `input_end` refuses a slot that still holds bytes, and
-  the driver reports a stream's end only once its slot is empty (`next_reducer_v2_input`).
-- **Port budgets** (`port_budget.rs`, `port-budget.ts`): each kind of buffer has a fixed total
-  per task, split across its ports as a power of two between a floor and a ceiling:
+- **Every frame is cut to its slot,** so a slot holds whole frames and no frame is split across
+  two (B, 2026-12-10). A frame is at most its slot and at most `MAX_FRAME`: 64 KiB of payload
+  and a 32-byte header (`wcol-aggregate/src/stream.rs`). Each task encodes straight into its
+  slot: the combiner (`Combiner::next_frame_into`), the reducer (`step_reduce_ports`, which
+  refuses a frame larger than an empty slot) and the row egress
+  (`RowBatchWcsEgress::poll_write`).
+- **End of input cannot overtake data.** `input_end` refuses a slot that still holds bytes.
+- **Port budgets** (`wcol-exec/src/transport/port_budget.rs`, `src/runtime/host/port-budget.ts`):
+  each kind of buffer has a fixed total per task, split across its ports as a power of two
+  between a floor and a ceiling (`port_bytes`, `Slots::for_ports`):
   - inputs: 4 MiB, 16 to 64 KiB each;
   - outputs: 8 MiB, 32 to 128 KiB each.
-- **Task memory** ([task-memory.md](../rust/wcol-aggregate/docs/task-memory.md), proposed): one
-  pure sum per reducer task, `task_bytes`. It is v2's `bytes_for`, the spill part buffer and the
-  task's own port slots.
-- **Scan sizing**, on the scanner fork's branch (`scanner-v2-integration`,
-  `program/scan_v2.rs`): `scan_bytes` against `SCAN_BYTES_LIMIT` (60 MiB). The scan task adds
-  its combiner's `bytes_for` (`wcol-aggregate/src/combine.rs`).
+- **Task memory** ([task-memory.md](../rust/wcol-aggregate/docs/task-memory.md)): one pure sum
+  per task kind, each with its port slots: `reduce::task_bytes`
+  (`wcol-exec/src/tasks/reduce/config.rs`: `Reducer::bytes_for`, the spill part buffer, the
+  slots), `finalise::task_bytes`, and the scan's `scan::task::task_bytes` (stage 3).
+- **Scan sizing:** `scan_bytes` against `SCAN_BYTES_LIMIT` (60 MiB)
+  (`wcol-exec/src/tasks/scan/program/scanner.rs`), and each combine's `Combiner::bytes_for`
+  (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
   - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`, and
@@ -103,10 +147,10 @@ Checked on `reducer-v2`:
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
     the root has the slot after them.
-- **Prior art:** the container reducer (`rust/wcol-reducer-server/src/main.rs`) feeds its inputs
+- **Prior art:** the container reducer (`wcol-reducer-server/src/main.rs`) feeds its inputs
   through `std::sync::mpsc::sync_channel`.
-- **Features:** `wcol-plan` and `wcol-engine-v2` both have a `native` feature. The coordinator
-  Wasm depends on `wcol-plan`, so threads must stay behind it.
+- **Features:** `wcol-exec`, `wcol-plan` and `wcol` each have a `native` feature, which the
+  Wasm builds leave off.
 
 ## The host
 
@@ -163,12 +207,16 @@ Checked on `reducer-v2`:
 - **A stalled graph is an error, not a hang.** If every unfinished task is idle, the ready queue
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
-- **`STEP_WORK` starts at Workers' 100.**
+- **`STEP_WORK` starts at Workers' 100** (`run_native::STEP_WORK`).
+- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/mod.rs`) for both executors:
+  the wait reasons are `Wait`, and the stall check is `NativeError::Stalled`, tested by
+  `a_stalled_graph_fails_with_each_tasks_wait` and `run_native_fails_a_graph_missing_a_producer`.
 - **Fairness is measured, not assumed.** Bounded ports give backpressure, not fairness. A scan
   and a reducer on two threads can keep feeding each other, both runnable, while other tasks
   wait in the queue.
   - The first host has no time slices.
-  - Stage 4 measures each task's time in the ready queue.
+  - Stage 4 measures each task's time in the ready queue. **Outstanding:** stage 4 measured
+    worker idle time and lock wait, not time per task in the queue.
   - If that shows starvation, the worker can put a task back on the queue after a number of
     steps. The `step` boundary already allows it, so the tasks themselves do not change.
 
@@ -177,17 +225,28 @@ Checked on `reducer-v2`:
 Each task has a run state, separate from its session:
 
 ```rust
-enum Run { Idle, Queued, Running, Notified, Finished, Failed }
+enum Run { Idle, Queued, Running, Notified, Finished }
 
 /// An event for the task: put it on the ready queue if it is idle.
 fn wake(run: Run) -> (Run, Enqueue)
 //   Idle → Queued, enqueue          Running → Notified
-//   Queued, Notified, Finished, Failed → unchanged
+//   Queued, Notified, Finished → unchanged
+
+/// A worker took the task from the ready queue.
+fn start(run: Run) -> Result<Run, BadTransition>     //   Queued → Running
 
 /// A worker found the task blocked: park it, unless an event came while it ran.
-fn park(run: Run) -> Run
+fn park(run: Run) -> Result<Run, BadTransition>
 //   Running → Idle                  Notified → Running (run it again)
+
+fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → Finished
 ```
+
+**Built** as `wcol/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
+whole run. The threaded executor records the first error (`State::failed`), sets
+`Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
+I/O in flight, before any task or lent buffer drops. Any other transition is a
+`BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
 
 - **`wake` and `park` are pure,** and stay so whatever synchronises them.
 - **One mutex guards all scheduling state together,** with a `Condvar` for idle workers:
@@ -199,8 +258,8 @@ fn park(run: Run) -> Run
   A state change and its queue insertion happen under the same lock, so they cannot be seen
   apart. The lock is held only for these transitions, never while a task computes. Atomic run
   states, or a lock-free queue, come only if stage 4 measures contention on it.
-- **A worker owns the session it runs.** Each task's session sits in the scheduler's table as
-  `Option<Box<StreamPoolSession>>`.
+- **A worker owns the session it runs.** Each task, its session and its edge ends, sits in the
+  scheduler's table as `Option<Box<Task>>` (`threads.rs`, `State::tasks`).
   - Dispatch takes it out under the lock (Queued becomes Running).
   - Parking puts it back (Running becomes Idle).
   - While it is out, no other thread can reach it, so no lock guards a session during a step.
@@ -210,7 +269,9 @@ fn park(run: Run) -> Run
   - a wakeup is never lost;
   - a finished task never runs again.
 
-  These are properties of `wake` and `park`, tested exhaustively on small state spaces.
+  These are properties of `wake` and `park`, tested exhaustively on small state spaces:
+  `no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task` in
+  `run/tests.rs` checks every sequence of up to ten wakes, starts, parks and finishes.
 - **Spurious wakeups are allowed:** the task steps, makes no progress, and parks. So an event
   need not check whether the task can use it.
 - **Wake sources:**
@@ -248,8 +309,10 @@ fn park(run: Run) -> Run
   when its port is empty, which `input_end` already insists on. So a reducer reads every byte
   before it sees the end.
 - **The queues:** two per edge, as `sync_channel`s as in proposal §7. They are used only with
-  `try_send` and `try_recv`, so a worker never blocks on one. The single-thread executor keeps
-  them as plain queues (`run_native::Edge`).
+  `try_send` and `try_recv`, so a worker never blocks on one. Both executors use the same edges
+  (`wcol/src/run_native/edge.rs`: `edge`, `Out::moves`, `In::moves`, `Item::{Published, End,
+  Absent}`), tested in `edge/tests.rs`: a stream round both buffers, `End` never passing a
+  published buffer, an empty stream ending `Absent`, a returned buffer waking the producer.
   - **Full queue: capacity 3.** Both data buffers can be published with `End` behind them.
   - **Free queue: capacity 2.**
   - Still only two data buffers per edge.
@@ -259,10 +322,8 @@ fn park(run: Run) -> Run
   - give an empty input port a published buffer and its length;
   - take a consumed input buffer.
 
-  The node Wasm, about 173 KB over its ceiling after sync 1 (1,553,055 bytes against
-  1,380,000), does not grow. Built (2026-12-10): the calls are not in it. What Workers shares
-  with them grew it 3.1 KB, to 878,379 bytes: ports that say what they hold, streams that read
-  a lent slot in place, and the scan's read calls.
+  Built (2026-12-10): the calls are not in the node Wasm, which is 870,385 bytes (341,890
+  gzipped) after B's serialization work.
 - **One buffer size per edge.** Workers sizes a scan's output slots and a reducer's input slots
   separately, because it streams bytes between them. Moved buffers must be the same size, so a
   native edge uses the smaller of the two port-budget shares:
@@ -275,8 +336,15 @@ fn park(run: Run) -> Run
   Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
   consumer's, because they are the same size. A reducer's least frame is one widest group
   (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
-  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
-  refuses a task whose edges of a kind disagree, as a bad graph.
+  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`,
+  with each task's least frame from `wiring::least_frame`. A task's ports of a kind share one
+  size, so `run_native` refuses a task whose edges of a kind disagree, as a bad graph
+  (`each_edges_two_ends_are_one_size`), and the floor raises all of a root's input slots
+  together; the budget counts them (`many_reducers_carry_their_widest_group`).
+  - **Outstanding:** a scan's combine frames are checked against its output share when the job
+    is planned (`scan::task::check`), not against a narrower native edge. Past 64 scans feeding
+    one reducer the edge is 32 KiB, and a combine with two approximate distinct sketches
+    would fail at open, as reducers did before their floor.
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most
     min(16 × scans, 8 × reducers) MiB.
@@ -287,7 +355,7 @@ fn park(run: Run) -> Run
 
   | Setting | Controls | Where it is set |
   | --- | --- | --- |
-  | Frame size | encoding and decoding granularity | at most `MAX_FRAME`; from stage 5, at most the edge's buffer |
+  | Frame size | encoding and decoding granularity | at most the edge's buffer, and at most `MAX_FRAME` |
   | Port buffer size | communication capacity, buffer moves per byte | port budgets: totals and ceilings |
   | Batch size | cache locality, SIMD | the scan program's batch rows |
   | Read size | storage throughput | the scanner's `read_bytes` |
@@ -298,10 +366,46 @@ fn park(run: Run) -> Run
     buffers need higher ceilings too.
   - **Each step publishes what its slots hold,** so a larger buffer fills only when a task
     writes more than a buffer's worth in one step. Stage 4 measures port size separately from
-    everything else, by counting buffer moves per frame.
+    everything else, by counting buffer moves per frame. **Outstanding:** buffer moves are
+    counted (`edge_moves`), but port size has not been varied yet.
+- **Decided (2026-12-10), restating the rules above as the contract every host keeps:**
+  - **Each edge has exactly two buffers.** The edge's queues and the two tasks' ports hold
+    ownership of them, never copies.
+  - **Capacity is not fixed at 64 KiB.** It comes from both ends' budgets: `edge_bytes` is the
+    smaller of the producer's output share and the consumer's input share, and at least the
+    producer's widest indivisible frame.
+  - **Four settings stay separate:** frame size (serialization granularity), buffer size
+    (communication capacity), batch size (locality and SIMD) and read size (storage
+    throughput). A buffer may hold several frames, but each whole frame fits in one buffer, so
+    the frame cap follows the edge.
+  - **A value whose size is not known at open fails typed when it cannot fit,** never cut or
+    split: a group key one byte longer than its edge's frame fails the run with the combiner's
+    or the reducer's `KeyTooLong`, and one that just fits arrives whole
+    (`a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole`,
+    `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`). Sketch states
+    have a bound known at open (`MAX_SKETCH` each), so they are sized then: a reducer's edge
+    floor holds its widest group, and a slot too small for a combine's is refused at open
+    (`Invalid(FrameBytes)`). A row longer than a slot's payload is the row codec's
+    `single_row_too_large`.
+- **How each host implements an edge,** all with the Free → Writing → Published → Reading →
+  Free cycle and the same pool contract:
+
+  | Host | An edge is | Status |
+  | --- | --- | --- |
+  | Single-threaded (`Order`) | its two buffers, whose ownership moves between the ports and the edge's queues | Implemented, tested |
+  | Threaded (`Threads`) | the same, through two bounded queues (`sync_channel`, `try_send` and `try_recv` only) | Implemented, tested |
+  | Multiprocess | first bounded IPC carrying WCS frames; later the two buffers in shared memory, with buffer ids and lengths sent instead of bytes | Outstanding |
+  | Durable Objects | a bounded stream, over RPC (`DoRpcWcs`) or fetch (`DoFetchWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
+
+  The multiprocess host shares the task and edge contract, not the scheduler: it must not add
+  complexity to the threaded host.
 
 ### 5. Reads, claims and spill: I/O ownership
 
+- **Status:** built for reads from sources held in memory, in `threads.rs` (`io`, the
+  submission queue in `State::submitted`, `Threads::io_places`) and `Task::run_until_blocked`
+  (`Host::reserve`, then the read taken, then `Host::submit`). Spill and sinks stay in memory;
+  local files are outstanding (below).
 - **Workers never block on I/O.** Reads and spill ops go to a small pool of I/O threads through
   a bounded submission queue.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
@@ -326,32 +430,51 @@ fn park(run: Run) -> Run
     the task being touched by another thread.
 - **Reads:** `pread` on local files. The scanner's read window bounds how many are in flight,
   as on Workers.
-  - Until scanner integration step 7 lets a read land in the scanner's own buffer, each
-    completed read is a `Vec`. That memory is counted by the host (section 6).
+  - **Built:** a read lands in the scanner's own buffer. The session lends it with the read
+    (`StreamPoolSession::read_lend`, `Landing::Lent`), the I/O thread fills it, and the
+    completion gives it back (`read_give_back`), so the host copies nothing (copy 1). A
+    Parquet concat's page copy keeps the buffer the host reads into (`Landing::Owned`).
+  - **Outstanding:** `pread`. Sources are byte slices in memory (`run_native`'s `sources`),
+    which `native_bench` and `native_run` read whole before the run.
+  - An I/O thread that panics fails the run as a failed read: its place comes back and its
+    task wakes (`threads.rs`, `io`).
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
-  each scan's `own_units`. A scan that runs out takes another scan's units in its group, as the
+  each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.
 - **Sinks:** a task with no outgoing edge writes the run's output on port 0, as `run_native`'s
   `SinkOutput` collects it: the finaliser's rows, a row scan's rows to the coordinator, or a
   Parquet export's bytes. The single-thread executor keeps it in memory. The threaded executor
   hands Parquet bytes to the I/O threads to write local files, and collects rows.
+  **Outstanding:** both executors keep every sink in memory.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files in a temporary
   directory. They use the same op codes and part size as the R2 pool driver, so v2 sees no
-  difference.
+  difference. **Outstanding:** each task's spill runs stay in its memory (`run_native::Spill`),
+  on both executors, served inline between steps; tested by
+  `run_native_runs_a_hash_job_to_its_gathers_rows` and `run_native_reads_long_spill_runs_back`.
 
 ### 6. Memory: a floor reserved at open, more on demand, each byte counted once
 
+- **Status:** the floor check is built: `run_native::check_budget(exec, budget)` sums every
+  task's floor before any task opens, and refuses a graph over the budget with
+  `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
+  `native_run --memory`). Grants are outstanding (stage 6, below). Engine memory is measured as
+  the allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), but
+  no test checks it against a budget; process memory is not reported yet. **Open point:** the
+  floors overstate what tasks open with, by up to ten times on 500k at four workers (Q8: 521
+  MiB of floors, a 56 MiB peak), because a reducer's floor counts its group table at its
+  planned target. Which floor each kind declares is decided with stage 6.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
-  floor once, as the task's own sum gives it:
-  - a reducer: `task_bytes`, which already includes its port slots and spill part buffer;
-  - a scan task: `scan_bytes`, its combiner's `bytes_for` or its row output's buffers, and its
-    output slots;
-  - the finaliser: its size from the 8 MiB input cap, and its slots.
+  floor once, as the task's own sum gives it (`run_native::floor`):
+  - a reducer: `reduce::task_bytes`, which already includes its port slots and spill part
+    buffer;
+  - a scan task: `scan::task::task_bytes`: `scan_bytes`, each combine's `Combiner::bytes_for`,
+    and its output slots. A rows output's batch and a top-k's rows allocate on top;
+  - the finaliser: `finalise::task_bytes`, with its slots.
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. Spill part buffers are already in
   `task_bytes`.
-- **The host adds only what no task owns:** completed reads in flight (each a `Vec` until
-  scanner integration step 7) and its queues.
+- **The host adds only what no task owns:** its queues. Reads land in the scan's own buffers,
+  which `scan_bytes` counts; a page copy's read buffer is not counted yet.
 - **A plan over budget is a typed error.** Nothing falls back, and nothing shrinks to fit.
 - **Two measurements, reported apart:**
   - **engine memory:** floors plus grants, which the host checks and must never exceed;
@@ -367,6 +490,12 @@ What a task opens with is its floor, not its ceiling. A reducer whose table fill
 for more before it spills, and spills only if the host refuses. This is the first form of the
 proposal's redistribution (§12), built in stage 6. Reviewed on 2026-12-06: the approach is
 approved, with the changes below folded in.
+
+**Decided, outstanding (2026-12-10):** stage 6 keeps the three terms, floor, grant and budget,
+and keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
+(`temporary_bytes`). A reducer asks for more memory before it spills, including memory that
+finished scans have released. None of the pool, `Grow` or credits is built. Q32 (a group per
+row on the subsets, the worst spiller) is the case to measure first.
 
 - **Three terms:**
   - **floor:** what a task needs to make progress, spilling included. Reserved at open, never
@@ -493,10 +622,16 @@ approved, with the changes below folded in.
   uses, writes to them. A task that moves between threads would scatter its counts. They must be
   kept per task before the threaded executor reports them. (Since deleted with the engine
   host's telemetry, 2026-12-09: no thread-local counters remain.)
+- **Status: done.** The paths above are the old host's, deleted at cut-over (2026-12-09). No
+  thread-local counters remain on a task's path; the Wasm FFI's handle tables
+  (`wcol-exec/src/ffi`, `wcol-plan/src/plan/host_ffi.rs`) are thread-local, and native runs do
+  not use them.
 - **What to do** (decision 9):
   - **Stage 1 adds compile-time `assert_send` checks** for each v2 driver as it lands
     (`ReducerV2` now, then the finaliser and the scan task). They stay `Send` from the start,
-    and the old driver is the only blocker left.
+    and the old driver is the only blocker left. **Done:** `assert_send` holds for
+    `ReduceTask` (`wcol-exec/src/tasks/reduce/mod.rs`), `ScanTask` (`scan/task.rs`),
+    `FinaliseTask` (`finalise/task.rs`) and `StreamPoolSession` (`stream_pool.rs`).
   - **The threaded executor waits for cut-over** (one-host.md stage 6), which deletes
     `Driver::Graph`. Cut-over adds `assert_send::<StreamPoolSession>()`, and stage 2 starts
     after it. **Done:** cut-over deleted `Driver::Graph` on 2026-12-09, and the session's
@@ -520,56 +655,62 @@ approved, with the changes below folded in.
   - Approved for `run_native` on 2026-12-06, and sent to the reducer session.
 - **Equivalence:** the same results on every executor, every seed and every worker count. Float
   sums are the exception: they depend on the order they add in (one-host.md decision 6).
+- **Built:** `run_native(exec, sources, executor)` takes `Executor::Single(Order::Tiers)`,
+  `Executor::Single(Order::Seeded(seed))` (reads and spill complete after a seeded delay of up
+  to `MAX_IO_DELAY` steps), or `Executor::Threads(Threads { workers, io, io_places,
+  io_jitter })`.
+- **Tested:** `executors()` (`wcol/tests/common/jobs.rs`) is tier order, 20 seeds, and the
+  threaded executor at 1, 2, 4 and 8 workers, with read jitter, and with a one-place
+  submission queue. Row, aggregate, hash, export and failure jobs run on all of them
+  (`wcol/tests/runtime/job_plan.rs`). ClickBench queries are checked in tier order at 1, 2 and
+  4 nodes (`clickbench_rows.rs`, `clickbench_aggregates_agree_on_one_two_and_four_nodes`), and
+  all 33 against DuckDB at 1, 2, 4 and 8 threads by `npm run bench:scaling`, a benchmark rather
+  than a test.
 
-## The copies, and why they come before scheduler work
+## Zero copy, hop by hop
 
-- **The host moves buffers without copying, but the tasks still copy into and out of them:**
+**Decided (2026-12-10):** each hop moves data once, natively and on Workers. A task encodes
+straight into the buffer it sends, the host moves the buffer (or, between isolates, streams its
+bytes), and the next task reads it where it lies. What a task keeps (aggregate state, a
+dictionary kept past its row group, spill runs) is storage, not transport: it is the task's
+memory, counted in its floor, not a copy.
 
-  ```text
-  first host:  combiner table ─encode─► combiner's frame buffer ─copy─► output slot
-               ═move═► input slot ─copy─► v2's stream buffer ─► reducer (borrows keys, sketches)
+| Hop | Natively | On Workers | Code |
+| --- | --- | --- | --- |
+| Storage to scan | into the scan's own read buffer, lent to the I/O thread | **copied twice:** into the Wasm heap, then into the scan's read buffer (counted as `read_copy_bytes`) | `read_lend`, `read_give_back`; `completeRead` in `stream-pool.ts`, `complete_read_at` |
+| Combiner to its slot | encoded in place | the same | `Combiner::next_frame_into` |
+| Reducer to its slot | encoded in place | the same | `step_reduce_ports`, `OutputFrame::write` |
+| Row egress to its slot | encoded in place | the same | `RowSink::write`, `RowBatchWcsEgress::poll_write` |
+| The edge | the buffer moves | the bytes cross the isolate on an RPC stream, copied out of the producer's slot and into the consumer's | `edge.rs`; `stream-pool.ts` |
+| Slot to reducer or finaliser | the slot is lent, and frames are read in place | the same, once the host has written the slot | `InPort::lend`, `Slot::Lent` |
+| Slot to row ingress | each frame decoded where it lies, into its batch | the same | `RowBatchWcsIngress::feed` |
+| Finaliser merge | final groups read in place (D, copy 6) | the same | `wcol-exec/src/tasks/finalise` |
+| JSON output | written once at the root on the coordinator's slot (D, copy 7) | the same | `finalise/json.rs` |
 
-  target:      combiner table ─encode─► output slot
-               ═move═► input slot ─► reducer decodes in place
-  ```
+- **Measured natively** (stage 4): host read copies and edge input copies are 0 bytes on 500k
+  and 2M at every thread count, while 409 to 411 MiB of frames cross 14,417 to 22,877 buffer
+  moves on 2M.
+- **Still copied:** Workers' scan reads (above), which a lent read would remove as natively;
+  Workers' edges, which cross isolates and so are transport; a Parquet concat's page copy,
+  which reads into a buffer it keeps.
+- **Still wider than stored:** row frames widen INT32, FLOAT and boolean values to 64 bits at
+  encoding (`wcol-data/src/projection.rs`). Outstanding.
+- **A row graph with two scans** still places its root on a node, so its JSON is decoded
+  again there. Outstanding.
+- **How it got here:** the first host copied on both sides of every edge. The combiner wrote
+  into its own frame buffer, and the reducer reassembled frames split across slots in its
+  stream buffer. Cutting each frame to its edge's buffer removed both. The cap went into the
+  combiner as a frame cap taken at open, chosen by the user on 2026-12-06 over shrinking
+  `MAX_PAYLOAD`. B cut every frame kind on 2026-12-10. A reducer's group cannot be cut, so its
+  output edge has a floor of one widest group (section 4). Raising every edge to 128 KiB
+  instead would have doubled edge memory at high partition counts (2 GiB at 128 × 128).
+- **Natively these copies were a larger share of the time than on Workers, where RPC
+  dominates.** So they came out (stage 5) before any scheduler work.
 
-  - **Producer side:** done. `Combiner::next_frame_into` writes each frame straight into the
-    slot, and the combiner's own frame buffer is gone (2026-12-08). Reducer frames and row
-    frames are encoded straight into their output slots too (B, 2026-12-10, copies 3 and 4).
-  - **Consumer side:** done (2026-12-10). The reducer is lent each input slot, and decodes
-    from it in place, borrowing keys and sketches there (`native-frames.md`), and row frames
-    are decoded where they lie (B, copy 5). Frames are cut to the edge (below), so no frame is
-    carried across slots.
-  - **The target needs slots that hold whole frames,** and a frame never split across two
-    slots. Today `MAX_FRAME` is 65,568 bytes (64 KiB of payload and a 32-byte header), and
-    edge buffers are 16 to 64 KiB, so no edge holds the largest frame.
-    - Raising every edge to 128 KiB would double edge memory at high partition counts
-      (2 GiB at 128 × 128).
-    - So the producer cuts frames to the edge: each output's largest frame is its buffer
-      size, so its payload is at most `edge_bytes − 32`. This is plan data, set where the edge
-      size is.
-    - Stage 5 checks that every frame kind can be cut that small, such as string parts and
-      sketches, and sets a minimum edge size if one cannot. **Done:** B cut every frame to its
-      edge (2026-12-10); a reducer's group cannot be cut, so its output edge has a floor of one
-      widest group (`edge_bytes` above).
-    - The cut belongs in the combiner, as a frame cap it takes at open, with the scan task
-      passing its edge's size (the scanner session, 2026-12-06). The scan task copies whole
-      frames into slots and refuses at open a slot smaller than its largest frame
-      (`scan-task.md` decision 4). Chosen by the user on 2026-12-06, over shrinking
-      `MAX_PAYLOAD` by 32 bytes, and requested from the reducer session: a `CombinerConfig`
-      frame cap, with buffers and `bytes_for` sized from it, and a cap too small for one group
-      refused at open. On Workers the cap is the scan's output slot; natively, `edge_bytes`.
-    - **This already matters on Workers.** At 65 to 128 output ports a scan's output slots are
-      64 KiB, 32 bytes short of `MAX_FRAME`, so without a cap the scan task refuses every plan
-      with more than 64 reducers. The reducer's own driver splits frames across slots instead,
-      so it is unaffected.
-    - The first host does not need this: the driver splits frames across slots, and the
-      reducer reassembles them in its stream buffer.
-- **Natively these copies are a larger share of the time than on Workers, where RPC
-  dominates.** So once stage 4 has its first numbers, removing them (stage 5) comes before any
-  scheduler work: affinity, reservation, time slices or lock-free queues.
+## Decisions (approved 2026-12-06)
 
-## Decisions to approve
+Each decision's status and code are in [Status](#status). In short: 1 to 6, 8, 9 and 10 are
+implemented and tested (6 without local files); 7 is the floor check without grants.
 
 1. **Schedule stream-pool tasks, not operators.** Slots stay plan data, and threads are the
    host's CPUs.
@@ -615,8 +756,8 @@ approved, with the changes below folded in.
 
 ## Stages
 
-0. **Baseline, with no new host code.** Once `run_native` runs v2 jobs (one-host.md stages 3
-   and 4):
+0. **Baseline, with no new host code.** **Done 2026-12-06;** what follows is its record, with
+   the names of its day. Once `run_native` runs v2 jobs (one-host.md stages 3 and 4):
    - per-query time and peak memory on one thread, against DuckDB with `SET threads = 1` and a
      memory limit, on `hits_subset_500k`;
    - the per-task split: scan, combiner per row, frame encode and decode, reducer, finaliser;
@@ -755,10 +896,13 @@ approved, with the changes below folded in.
      - **Workers and the node Wasm,** as the user set on 2026-12-06 ("focussing on native now,
        not wasm"). That means no Wasm builds, ceiling changes, Miniflare or Workers TS tests;
        checks are Rust only, plus a TS typecheck where TS changes. The node Wasm budget check
-       fails meanwhile.
-1. **Core and single-thread executor.** **Built 2026-12-10,** but for two items: the
-   single-thread executor has no mutex, which the threaded one adds, and queries are compared
-   across tier priority and one or two seeds, not 50.
+       fails meanwhile. **No longer in force:** `docs/workstreams.md`'s checks build both
+       Wasm targets again.
+1. **Core and single-thread executor.** **Implemented and tested 2026-12-10.** The
+   single-thread executor has no mutex: it needs none, and the threaded one has it. Tests:
+   `run/tests.rs` (every sequence of ten events), `edge/tests.rs`,
+   `a_stalled_graph_fails_with_each_tasks_wait`, and every fixture job equal across tier order
+   and 20 seeds, not 50. ClickBench queries run in tier order only.
    - the run states, `wake` and `park` behind one mutex;
    - the park rule and the `Stalled` error;
    - the buffer cycle, the four pool calls, and end of stream in order;
@@ -771,14 +915,17 @@ approved, with the changes below folded in.
    files: spill stays in each task's memory, and reads come from sources in memory, lent the
    scan's own read buffer (no host copy).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
-   - per-task counters in place of the thread-local ones;
+   - per-task counters in place of the thread-local ones (done: none remain, and each task's
+     counters are `NativeRun::task_pipeline`);
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
-   - Tests:
-     - every query equal to the single-thread executor at 1, 2, 4 and N workers;
-     - random I/O delays;
-     - a full submission queue;
-     - a job that spills;
-     - a job that fails with reads in flight.
+   - Tests, all in place (`thread_counts()` and `executors()` in `wcol/tests/common/jobs.rs`):
+     - every query equal to the single-thread executor at 1, 2, 4 and N workers: the fixture
+       jobs that loop over `executors()`, at 1, 2, 4 and 8 workers;
+     - random I/O delays: `io_jitter`;
+     - a full submission queue: one place, one I/O thread;
+     - a job that spills: `run_native_runs_a_hash_job_to_its_gathers_rows`, on every
+       executor;
+     - a job that fails with reads in flight: `a_threaded_run_fails_with_reads_in_flight`.
 3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
    the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
    Objects; `wcol::native_job` and the `native_run` command run a JSON job.
@@ -794,9 +941,11 @@ approved, with the changes below folded in.
    - the budget check;
    - a CLI command.
    - Tests:
-     - the plan round-trips;
-     - an over-budget plan is refused with its sum;
-     - edge sizes match on both ends.
+     - the plan round-trips: not needed natively, where the graph never leaves memory; each
+       transport's wire byte is checked (`cross_slot_edges_take_the_configs_transport`);
+     - an over-budget plan is refused with its sum: `a_graph_over_the_budget_is_refused_with_its_floors`;
+     - edge sizes match on both ends: `each_edges_two_ends_are_one_size`, and the floor,
+       `many_reducers_carry_their_widest_group`.
 4. **Measure, one setting at a time from the baseline.** **Workers measured 2026-12-10,** on
    the merged tree (B's copies in), with `npm run bench:scaling` (`scripts/native-scaling.ts`):
    T workers and T scans against DuckDB with `SET threads = T`, fastest of 5, every answer
@@ -864,15 +1013,19 @@ approved, with the changes below folded in.
      - synthetic data skewed on purpose: one heavy key, a few heavy partitions;
      - all under the same memory budgets.
      - Full hits only with the user's OK.
-   - **Settings, varied in this order:**
-     - workers: 1, 2, 4, 8, and every core;
+   - **Settings, varied in this order** (only workers is measured; the rest are outstanding):
+     - workers: 1, 2, 4, 8, and every core (1 to 8 measured; every core, 10, not);
      - partitions per worker: 1, 2, 4;
      - port buffer size: ceilings and totals ×1, ×4;
      - combiner table size, cache-sized against today's;
      - reducer table size: Q32 at 16 MiB, at 256 MiB and with no spill, to price a spill.
      - Only if the numbers show a need: scanner reservation, affinity, time slices.
-   - **Each run against DuckDB** with the same threads and memory limit.
-   - **Metrics:**
+   - **Each run against DuckDB** with the same threads and memory limit. Threads match; DuckDB
+     runs under a 4 GB `memory_limit` (`ORACLE_MEMORY`), and WCOL under none, since its floors
+     overstate (stage 3).
+   - **Metrics** (measured: time, CPU time, peak memory, worker idle time, buffer moves and
+     spill bytes; outstanding: cycles per row, memory bandwidth, time in the ready queue, cache
+     misses and hardware counters):
      - time and CPU time;
      - CPU cycles per row;
      - memory bandwidth;
@@ -895,8 +1048,10 @@ approved, with the changes below folded in.
      **done** (B, copies 4 and 5);
    - frames cut to each edge's buffer size, so every slot holds whole frames: **done** (B),
      with a reducer's output edge floored at one widest group (F).
-   - Re-measure stage 4's baseline settings.
-6. **More memory on demand, after stage 4 has priced a spill** (section 6):
+   - Re-measure stage 4's baseline settings: done, the workers numbers above include B's
+     copies.
+6. **More memory on demand, after stage 4 has priced a spill** (section 6). **Outstanding,**
+   but for the reducer half done on 2026-12-06 (below); Q32 is the case to measure:
    - in reducer v2: `Grow { op, extra_bytes, temporary_bytes }`, a full table that says
      which part ran out, and growing only that part, by doubling;
    - a larger merge fan-in through the same request;
@@ -926,22 +1081,48 @@ approved, with the changes below folded in.
      - whether early grants leave later reducers short. A soft policy follows only if they
        do.
 7. **Scheduler follow-ups, only where stage 4, 5 or 6 shows a need:** time slices,
-   reservation, affinity, atomic run states.
+   reservation, affinity, atomic run states. **Outstanding, and none needed yet:** the
+   scheduler's lock is under 1 per cent of step time at eight workers.
+8. **Multiprocess host,** after stage 4 (section 4's edge table). **Outstanding.** Child
+   processes run tasks with the same pool contract; edges are bounded IPC carrying WCS frames
+   first, and later the two buffers in shared memory with buffer ids and lengths sent instead
+   of bytes. It shares the task and edge contract, not the scheduler, and must not add
+   complexity to the threaded host.
 
 ## Tests
 
-- **Core:** `wake` and `park` over every interleaving of two events and one park.
+Status as of 2026-12-10, after each item:
+
+- **Core:** `wake` and `park` over every interleaving of two events and one park. **In place,**
+  wider: every sequence of ten wakes, starts, parks and finishes (`run/tests.rs`).
 - **Buffers:** no buffer is ever in two places, and `End` never passes a published buffer.
+  **In place:** `edge/tests.rs`.
 - **Equivalence:** every executor, seed and worker count gives the same rows. The single-thread
-  executor also matches Miniflare (one-host.md stage 5), and DuckDB on subsets.
+  executor also matches Miniflare (one-host.md stage 5), and DuckDB on subsets. **In place**
+  for the fixture jobs on every executor and DuckDB's answers; ClickBench in tier order, and
+  at 1 to 8 threads by `bench:scaling`. Miniflare is not compared here.
 - **Bounds:** engine memory's measured peak is at most the budget: floors plus grants. No step
   allocates where it does not on Workers, except a granted `Grow`. Process memory is reported
-  beside it, not checked.
+  beside it, not checked. **Outstanding:** the floors overstate, so no test holds a peak to
+  them; there are no grants.
 - **Races at park:** room in the submission queue frees, a buffer arrives, or a completion
-  lands just before a task parks. Each must leave the task Queued, never Idle.
+  lands just before a task parks. Each must leave the task Queued, never Idle. **In place** as
+  the run-state model (a wake while Running makes it Notified, and `park` runs it again), and
+  exercised by the threaded runs with a one-place queue and read jitter; no test forces each
+  race's timing.
 - **Stall:** a graph built to deadlock (a consumer waiting on an input no producer feeds)
-  fails with `Stalled` and each task's wait reason, rather than hanging.
-- **Deliberate breaks** each of these tests must catch:
+  fails with `Stalled` and each task's wait reason, rather than hanging. **In place:**
+  `a_stalled_graph_fails_with_each_tasks_wait`, `run_native_fails_a_graph_missing_a_producer`.
+- **Values whose size is not known at open:** a group key one byte over its edge's frame fails
+  with `KeyTooLong`, and one that just fits arrives whole, on the scan's edge and on a
+  reducer's (`a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole`,
+  `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`); a reducer's
+  widest sketch group fits its floored edge (`many_reducers_carry_their_widest_group`). Unit
+  tests hold the same limit: `KeyTooLong` in the combiner (`wcol-aggregate/src/combine/tests.rs`)
+  and the reducer (`wcol-aggregate/tests/sim.rs`).
+- **Deliberate breaks** each of these tests must catch. **Not run as a set:** only the edge
+  floor was broken on purpose (removing it makes 128 reducers fail with `Invalid(FrameBytes)`).
+  The breaks that touch grants, credits and `Grow` wait for stage 6:
   - a lost `Notified`, so a task parks with work waiting;
   - a task queued twice;
   - a run state changed outside the lock;
@@ -978,6 +1159,9 @@ approved, with the changes below folded in.
 - **The old host natively,** beyond what `run_native` already runs for equivalence tests.
 
 ## Coordination
+
+Historical (2026-12-06): every item below is closed. Cut-over, the scan task and stages 1 to 3
+have landed; stage 6's request to the reducer side is not sent yet.
 
 - **v2 host, stage 1** (the reducer session): told on 2026-12-06 to build `run_native` as the
   single-thread executor (decision 2). Its reply: nothing conflicts, since `run_native` was not

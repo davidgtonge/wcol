@@ -90,9 +90,11 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   that measurement justifies it. No other scheduler changes until a measurement needs one.
 - Not this round: the multiprocess host (after F's measurements); JSON at the root for row
   graphs with two scans; Workers' copy of scan reads.
-- **Data for the milestone does not exist yet.** `wcol/data/hits-advengine-zero.parquet` has 99.4
-  million rows but three columns. A 100M-row hits file (ClickBench's, or the 6M subset repeated)
-  takes about 15 GB of disk, and checking it against DuckDB needs the user's yes.
+- **The milestone's data:** ClickBench's full `hits.parquet`, downloaded on 2026-12-10 (path
+  below): 99,997,497 rows in 226 row groups of 151,669 to 819,200 rows, 14.8 GB, written by
+  parquet-cpp 1.5.1 with PLAIN_DICTIONARY pages (the subsets were rewritten by DuckDB, so their
+  pages differ). Run WCOL on it only once scans read from the file: today's whole-file read
+  would hold 14.8 GB in memory. Checking it against DuckDB needs the user's yes.
 
 ## Working
 
@@ -115,7 +117,9 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset_2m.parquet` (17 row groups);
   - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_2m_rg32k.parquet` (the same 2M
     rows in 62 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups).
+  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups);
+  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits-full/hits.parquet` (full hits, 100M rows;
+    see round two before using it).
 - `node_modules` is untracked too. For npm scripts, link it:
   `ln -s /Users/addmaple/sites/dtonge/wcol-phase6/node_modules node_modules`.
 - Never run the DuckDB oracle on the full hits dataset without asking the user: it has crashed

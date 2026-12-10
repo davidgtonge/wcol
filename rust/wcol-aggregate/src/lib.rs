@@ -352,6 +352,8 @@ pub struct ReduceStats {
     pub step_ns: u64,
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
+    /// The group table at its fullest, and the ids its spills and output sort, one a group.
+    pub table: table::TableMemory,
 }
 
 impl ReduceStats {
@@ -388,6 +390,7 @@ impl ReduceStats {
         self.other_ns += other.other_ns;
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
+        self.table.absorb(other.table);
     }
 }
 
@@ -792,7 +795,16 @@ impl Reducer {
     }
 
     pub fn stats(&self) -> ReduceStats {
-        self.stats
+        let s = &self.config.schema;
+        let mut table = table::memory(&self.table, s.aggs(), s.key_fixed());
+        table.order = table::Bytes {
+            allocated: 4 * self.ws.order.len() as u64,
+            live: 4 * table.groups,
+        };
+        ReduceStats {
+            table,
+            ..self.stats
+        }
     }
 
     fn begin_step(&mut self) {

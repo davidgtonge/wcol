@@ -85,7 +85,8 @@ fn groups_without_a_footer_are_errors() {
 fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     // The limit leaves this small scan room for everything the footer bounds.
     let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
-    let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
+    let scan = size_scan_holding(&footer, reads(), 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT);
+    let scan = scan.unwrap();
     let columns = [0, 1];
     let budgets = footer_budgets(&footer.footer, &columns).unwrap();
     assert_eq!(
@@ -111,9 +112,17 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
 }
 
 #[test]
-fn a_scan_holds_the_scanner_a_dictionary_copy_and_its_row_ids() {
+fn a_scan_holds_the_scanner_its_dictionary_copy_if_it_makes_one_and_its_row_ids() {
     let mut footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
-    let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
+    let scan = size_scan_holding(
+        &footer,
+        reads(),
+        1024,
+        Dictionaries::Copied,
+        SCAN_BYTES_LIMIT,
+    );
+    let scan = scan.unwrap();
+    let bytes = |footer: &ScanFooter, held| scan_bytes_holding(footer, &scan, 1024, held).unwrap();
     let scanner = bytes_for(&footer.footer, &scan_config(&scan, 2, 1024)).unwrap();
     // `url`, the one column with a dictionary, holds byte arrays, which a copy holds as the
     // scanner charged them, in two `Arc` blocks.
@@ -121,26 +130,61 @@ fn a_scan_holds_the_scanner_a_dictionary_copy_and_its_row_ids() {
     let dictionaries = scan.dictionary_bytes as usize + 2 * arc;
     assert!(scan.dictionary_bytes > 0);
     assert_eq!(
-        dictionary_copy_bytes(&footer.footer, scan.dictionary_bytes as usize),
+        Dictionaries::Copied.copy_bytes(&footer.footer, scan.dictionary_bytes as usize),
         dictionaries
     );
-    assert_eq!(
-        scan_bytes(&footer, &scan, 1024).unwrap(),
-        scanner + dictionaries
-    );
+    assert_eq!(bytes(&footer, Dictionaries::Copied), scanner + dictionaries);
+    assert_eq!(bytes(&footer, Dictionaries::Lent), scanner);
     footer.row_id = Some(3);
     assert_eq!(
-        scan_bytes(&footer, &scan, 1024).unwrap(),
+        bytes(&footer, Dictionaries::Copied),
         scanner + dictionaries + 1024 * 9
+    );
+    assert_eq!(bytes(&footer, Dictionaries::Lent), scanner + 1024 * 9);
+}
+
+#[test]
+fn a_scan_that_lends_its_dictionaries_gives_them_the_room_a_copy_takes() {
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
+    let sized = |held, limit| size_scan_holding(&footer, reads(), 1024, held, limit).unwrap();
+    let bytes = |held, scan: &ScannerSettings| scan_bytes_holding(&footer, scan, 1024, held);
+    let full = sized(Dictionaries::Copied, SCAN_BYTES_LIMIT);
+    let fixed = bytes(
+        Dictionaries::Lent,
+        &ScannerSettings {
+            dictionary_bytes: 0,
+            ..full
+        },
+    );
+    let mut more = 0;
+    for limit in fixed.unwrap() + 1..=bytes(Dictionaries::Copied, &full).unwrap() {
+        let (lent, copied) = (
+            sized(Dictionaries::Lent, limit),
+            sized(Dictionaries::Copied, limit),
+        );
+        assert!(bytes(Dictionaries::Lent, &lent).unwrap() <= limit);
+        assert!(lent.dictionary_bytes >= copied.dictionary_bytes);
+        assert!(lent.page_bytes >= copied.page_bytes);
+        more += usize::from(lent.dictionary_bytes > copied.dictionary_bytes);
+    }
+    assert!(
+        more > 0,
+        "some limits give a lent scan's dictionaries more room"
     );
 }
 
 #[test]
 fn pages_and_dictionaries_share_what_the_limit_leaves() {
+    for held in [Dictionaries::Lent, Dictionaries::Copied] {
+        share_what_the_limit_leaves(held);
+    }
+}
+
+fn share_what_the_limit_leaves(held: Dictionaries) {
     let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
-    let sized = |limit| size_scan(&footer, reads(), 1024, limit);
+    let sized = |limit| size_scan_holding(&footer, reads(), 1024, held, limit);
     let full = sized(SCAN_BYTES_LIMIT).unwrap();
-    let bytes = |scan: &ScannerSettings| scan_bytes(&footer, scan, 1024).unwrap();
+    let bytes = |scan: &ScannerSettings| scan_bytes_holding(&footer, scan, 1024, held).unwrap();
     let fixed = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
@@ -201,7 +245,7 @@ fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
     zstd[1].chunks[0].codec = ZSTD;
     let footer = groups_footer(&zstd, None, &catalog()).unwrap();
     assert!(matches!(
-        size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT),
+        size_scan_holding(&footer, reads(), 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT),
         Err(Unscannable::Scanner(Error::Unsupported {
             column: 1,
             row_group: Some(1),

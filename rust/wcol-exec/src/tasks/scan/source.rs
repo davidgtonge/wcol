@@ -18,7 +18,7 @@ use super::scan_memory::ScanMemory;
 use crate::program::row_id::{row_id, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
-use crate::tasks::scan::program::scanner::{dictionary_copy_bytes, scan_config};
+use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::{DictRef, DictionaryValues, WcolBatch, WcolColumn};
 
@@ -45,15 +45,6 @@ pub enum Next<'s> {
     /// Reads or a claim are in flight, and nothing else can be done.
     Wait,
     Done,
-}
-
-/// How a scan lends its rows' dictionaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dictionaries {
-    /// As the scanner holds them, for an output done with each batch before the next step.
-    Lent,
-    /// Copied once a row group, for an output that keeps rows: they share the copy.
-    Copied,
 }
 
 /// A scan of one [`ScanSource`]'s chunks.
@@ -198,12 +189,8 @@ impl ParquetScan {
         let reserved = ScanMemory {
             reserved: reservation(&footer.footer, &config)
                 .map_err(|error| describe(error, &names, &footer.row_groups))?,
-            dictionary_copy_reserved: match dictionaries {
-                Dictionaries::Lent => 0,
-                Dictionaries::Copied => {
-                    dictionary_copy_bytes(&footer.footer, config.dictionary_bytes)
-                }
-            },
+            dictionary_copy_reserved: dictionaries
+                .copy_bytes(&footer.footer, config.dictionary_bytes),
             row_ids_reserved: row_ids.as_ref().map_or(0, |ids| {
                 ids.ids.len() * size_of::<i64>() + ids.present.len()
             }),

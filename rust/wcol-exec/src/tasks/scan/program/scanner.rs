@@ -229,7 +229,7 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 ///
 /// The scan is charged a copy of its dictionaries only if it makes one (`dictionaries`), so a
 /// combine scan's dictionaries get the room a rows scan's copy takes.
-pub fn size_scan_holding(
+pub fn size_scan(
     footer: &ScanFooter,
     reads: Reads,
     batch_rows: usize,
@@ -257,7 +257,7 @@ pub fn size_scan_holding(
         read_bytes: wide(read_bytes),
         gap_bytes: reads.gap_bytes,
     };
-    let bytes = scan_bytes_holding(footer, &fixed, batch_rows, dictionaries)?;
+    let bytes = scan_bytes(footer, &fixed, batch_rows, dictionaries)?;
     if bytes >= limit {
         return Err(Unscannable::TooLarge { bytes, limit });
     }
@@ -269,7 +269,7 @@ pub fn size_scan_holding(
             dictionary_bytes: wide(dictionary_bytes),
             ..fixed
         };
-        Ok(scan_bytes_holding(footer, &scan, batch_rows, dictionaries)? - bytes)
+        Ok(scan_bytes(footer, &scan, batch_rows, dictionaries)? - bytes)
     };
     let dictionary_room = room - budgets.page_bytes.min(room / 2);
     let dictionary_bytes = largest(budgets.dictionary_bytes, |dictionary_bytes| {
@@ -303,33 +303,10 @@ fn largest(
     Ok(low)
 }
 
-/// [`size_scan_holding`] for a scan that copies its dictionaries, as every scan was charged
-/// before planners passed [`ScanOutput::dictionaries`]. It goes once the planner's callers
-/// (`wcol-plan`'s `query_dispatch`, `wcol`'s `scan_sizes`) pass it.
-///
-/// [`ScanOutput::dictionaries`]: crate::tasks::scan::program::ScanOutput::dictionaries
-pub fn size_scan(
-    footer: &ScanFooter,
-    reads: Reads,
-    batch_rows: usize,
-    limit: usize,
-) -> Result<ScannerSettings, Unscannable> {
-    size_scan_holding(footer, reads, batch_rows, Dictionaries::Copied, limit)
-}
-
-/// [`scan_bytes_holding`] for a scan that copies its dictionaries; it goes with [`size_scan`].
-pub fn scan_bytes(
-    footer: &ScanFooter,
-    scan: &ScannerSettings,
-    batch_rows: usize,
-) -> Result<usize, Unscannable> {
-    scan_bytes_holding(footer, scan, batch_rows, Dictionaries::Copied)
-}
-
 /// The memory a scan of every column of `footer` with `scan` holds: the scanner's
 /// ([`bytes_for`]), its copy of a row group's dictionaries if it makes one
 /// ([`Dictionaries::copy_bytes`]), and the row-id column.
-pub fn scan_bytes_holding(
+pub fn scan_bytes(
     footer: &ScanFooter,
     scan: &ScannerSettings,
     batch_rows: usize,

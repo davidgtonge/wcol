@@ -7,9 +7,9 @@
 //! ([`plan_late_pick`]): its scans are its pick's and its read-back's, the read-back sized for
 //! a pick in every row group, the most any pick can make it read. For the scan with least room
 //! it prints what it needs before its pages and dictionaries, and the page and dictionary
-//! budgets dispatch gave it ([`size_scan`]) against the footer's bounds. A query "fits" when
-//! every scan has both bounds, and is "limited" when one has less: a page or dictionary over
-//! its budget would fail it.
+//! budgets dispatch gave it ([`size_scan`]) against the footer's bounds. A query
+//! "fits" when every scan has both bounds, and is "limited" when one has less: a page or
+//! dictionary over its budget would fail it.
 
 use std::path::Path;
 
@@ -116,13 +116,15 @@ fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
         .footer(&scan.catalog)
         .map_err(|err| err.to_string())?;
     let batch_rows = scan.batch_rows as usize;
-    let bounds = size_scan(&footer, reads, batch_rows, usize::MAX).map_err(|e| e.to_string())?;
+    let held = scan.output.dictionaries();
+    let bounds =
+        size_scan(&footer, reads, batch_rows, held, usize::MAX).map_err(|e| e.to_string())?;
     let nothing = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
         ..bounds
     };
-    let fixed = scan_bytes(&footer, &nothing, batch_rows).map_err(|err| err.to_string())?;
+    let fixed = scan_bytes(&footer, &nothing, batch_rows, held).map_err(|err| err.to_string())?;
     let name = |&id: &u32| scan.catalog[id as usize].name.clone();
     Ok(NodeScan {
         columns: footer.columns.iter().map(name).collect(),

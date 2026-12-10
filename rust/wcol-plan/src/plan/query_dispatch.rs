@@ -24,7 +24,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    groups_footer, size_scan, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
+    groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
 use wcol_parquet::Plan;
@@ -164,17 +164,19 @@ fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
     })
 }
 
-/// The scan of `groups`, sized from their chunks in at most `limit` bytes.
+/// The scan of `groups`, holding its dictionaries as `held`, sized from their chunks in at
+/// most `limit` bytes.
 fn size_groups(
     groups: &[IngestGroup],
     row_id: Option<u32>,
     catalog: &[CatalogColumn],
     reads: Reads,
     batch_rows: u32,
+    held: Dictionaries,
     limit: usize,
 ) -> Result<ScannerSettings, Unscannable> {
     let footer = groups_footer(groups, row_id, catalog)?;
-    size_scan(&footer, reads, batch_rows as usize, limit)
+    size_scan(&footer, reads, batch_rows as usize, held, limit)
 }
 
 /// Whether the scanner scans `logical` in one pass with room for each page and dictionary
@@ -191,8 +193,10 @@ pub(crate) fn scans_whole(
     let catalog = catalog_from_footer(same_schema(objects)?);
     let plan = lower(logical, objects, 1, config)?;
     let reads = scan_reads(config)?;
+    // One pass returns rows, and a rows scan copies its dictionaries.
+    let held = Dictionaries::Copied;
     Ok(node_groups(&plan)?.iter().all(|groups| {
-        let sized = |limit| size_groups(groups, None, &catalog, reads, batch_rows, limit);
+        let sized = |limit| size_groups(groups, None, &catalog, reads, batch_rows, held, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
     }))
 }
@@ -203,15 +207,28 @@ pub(crate) fn scans_whole(
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
-/// A job it cannot run fails here, before its graph is built.
+/// A job it cannot run fails here, before its graph is built. The source is sized here: its
+/// output says how it holds its dictionaries, and the output reads the source's columns.
 fn scan_program(
     plan: &WcolPhysicalPlan,
     node: NodeId,
-    source: ScanSource,
+    mut source: ScanSource,
     catalog: &[CatalogColumn],
     batch_rows: u32,
-) -> Result<ScanProgram, Refusal> {
-    let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)?;
+    reads: Reads,
+) -> Result<ScanProgram, String> {
+    let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)
+        .map_err(|refusal| refusal.to_string())?;
+    source.scan = size_groups(
+        &source.groups,
+        source.row_id,
+        catalog,
+        reads,
+        batch_rows,
+        output.dictionaries(),
+        SCAN_BYTES_LIMIT,
+    )
+    .map_err(|err| format!("node {}: {err}", node.0))?;
     let program = ScanProgram {
         batch_rows,
         catalog: catalog.to_vec(),
@@ -219,7 +236,8 @@ fn scan_program(
         filter,
         output,
     };
-    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
+    wcol_exec::tasks::scan::task::check(&program)
+        .map_err(|err| Refusal::ScanTask(err).to_string())?;
     Ok(program)
 }
 
@@ -357,15 +375,6 @@ pub(crate) fn node_programs(
         .into_iter()
         .map(|scan| {
             let node = scan.node;
-            let sized = size_groups(
-                &scan.groups,
-                row_id,
-                &catalog,
-                reads,
-                batch_rows,
-                SCAN_BYTES_LIMIT,
-            )
-            .map_err(|err| format!("node {}: {err}", node.0))?;
             let work = (!scan.own_units.is_empty()).then(|| TaskWork {
                 group: u32::from(scan.source),
                 own_units: scan.own_units,
@@ -374,11 +383,18 @@ pub(crate) fn node_programs(
                 source: scan.source,
                 groups: scan.groups,
                 row_id,
-                scan: sized,
+                // Unsized until `scan_program` decides the scan's output.
+                scan: ScannerSettings {
+                    page_bytes: 0,
+                    dictionary_bytes: 0,
+                    string_bytes: 0,
+                    window: 0,
+                    read_bytes: 0,
+                    gap_bytes: 0,
+                },
                 claim_units: scan.claim_units,
             };
-            let program = scan_program(plan, node, source, &catalog, batch_rows)
-                .map_err(|refusal| refusal.to_string())?;
+            let program = scan_program(plan, node, source, &catalog, batch_rows, reads)?;
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
                 node,

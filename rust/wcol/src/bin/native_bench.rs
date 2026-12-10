@@ -403,6 +403,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "read_bytes": pipeline.read_copy_bytes,
                 "input_bytes": pipeline.input_copy_bytes,
                 "decompressed_bytes": scanner.decompressed_bytes,
+                "rows_decoded": scanner.rows_decoded,
                 "materialized_bytes": scanner.materialized_bytes,
                 "key_bytes_constructed": pipeline.keying.key_bytes_constructed,
                 "frame_bytes_emitted": sent.bytes,

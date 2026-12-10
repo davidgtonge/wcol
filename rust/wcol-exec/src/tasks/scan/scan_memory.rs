@@ -7,7 +7,7 @@ use wcol_parquet::Reservation;
 pub struct ScanMemory {
     /// The scanner's allocation, by part.
     pub reserved: Reservation,
-    /// A rows scan's copy of a row group's dictionaries, as `scan_bytes_holding` charges it
+    /// A rows scan's copy of a row group's dictionaries, as `scan_bytes` charges it
     /// (`Dictionaries::copy_bytes`).
     pub dictionary_copy_reserved: usize,
     /// The row-id column.

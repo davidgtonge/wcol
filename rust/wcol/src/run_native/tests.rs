@@ -58,7 +58,7 @@ fn an_edge_carries_a_slot_larger_than_its_consumers_in_pieces() {
     let mut state = EdgeState::default();
     let (mut pieces, mut producer_ended) = (Vec::new(), false);
     for _ in 0..16 {
-        move_edge(wire, &mut state, &mut producer, &mut consumer).unwrap();
+        move_edge(wire, &mut state, &mut producer, &mut consumer, &mut 0).unwrap();
         consumer.session.step(STEP_WORK);
         pieces.extend(drain(&mut consumer));
         if !producer_ended && producer.session.input_free(0) == 1 {
@@ -91,7 +91,7 @@ fn an_edge_that_carried_nothing_ends_absent() {
         input: 0,
     };
     let mut state = EdgeState::default();
-    assert!(move_edge(wire, &mut state, &mut producer, &mut consumer).unwrap());
+    assert!(move_edge(wire, &mut state, &mut producer, &mut consumer, &mut 0).unwrap());
     assert!(state.closed && !state.sent);
     // Marking it absent again is a no-op only on an absent port: an ended one refuses it.
     assert!(consumer.session.input_absent(0).is_ok());

@@ -4,6 +4,7 @@
 use crate::program::stream_program::{
     plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
 };
+use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
     decode_finalise_program, keep_partials, FinaliseError, FinaliseTask, Input, Rows, Streamed,
     Tail,
@@ -39,6 +40,10 @@ pub struct PipelineStats {
     pub reduce_input_ns: u64,
     /// Nanoseconds copying reducer output into the slot.
     pub reduce_output_ns: u64,
+    /// Bytes copied from a host's read buffer into the task's own (copy 1).
+    pub read_copy_bytes: u64,
+    /// Bytes copied from input slots into a reducer's or finaliser's stream (copy 2).
+    pub input_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,
     /// Scan memory reserved, each part's largest across scans.
@@ -55,6 +60,8 @@ impl PipelineStats {
         self.reduce_wait_ns += other.reduce_wait_ns;
         self.reduce_input_ns += other.reduce_input_ns;
         self.reduce_output_ns += other.reduce_output_ns;
+        self.read_copy_bytes += other.read_copy_bytes;
+        self.input_copy_bytes += other.input_copy_bytes;
         self.scanner += other.scanner;
         self.scan_memory = self.scan_memory.larger(other.scan_memory);
     }
@@ -95,6 +102,8 @@ struct InPort {
     absent: bool,
     writer_free: bool,
     end_notified: bool,
+    /// Bytes copied out of this slot into the task's stream.
+    copied: u64,
 }
 
 struct OutPort {
@@ -177,6 +186,8 @@ pub struct StreamPoolSession {
     outputs: Vec<OutPort>,
     driver: Driver,
     error: Option<WcolError>,
+    /// Bytes copied from host read buffers into a scan's: [`PipelineStats`].
+    read_copy_bytes: u64,
 }
 
 impl StreamPoolSession {
@@ -294,6 +305,7 @@ impl StreamPoolSession {
                     absent: false,
                     writer_free: true,
                     end_notified: false,
+                    copied: 0,
                 })
                 .collect(),
             outputs: (0..output_ports as usize)
@@ -305,6 +317,7 @@ impl StreamPoolSession {
                 .collect(),
             driver,
             error: None,
+            read_copy_bytes: 0,
         })
     }
 
@@ -355,6 +368,11 @@ impl StreamPoolSession {
 
     /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
     pub fn pipeline_stats(&self) -> PipelineStats {
+        let copied = PipelineStats {
+            read_copy_bytes: self.read_copy_bytes,
+            input_copy_bytes: self.inputs.iter().map(|p| p.copied).sum(),
+            ..PipelineStats::default()
+        };
         match &self.driver {
             Driver::Scan(scan) => PipelineStats {
                 combine: scan.task.combine_stats(),
@@ -362,7 +380,7 @@ impl StreamPoolSession {
                 scan: scan.task.timings(),
                 scanner: scan.task.counters(),
                 scan_memory: scan.task.memory(),
-                ..PipelineStats::default()
+                ..copied
             },
             Driver::Reduce(task) => PipelineStats {
                 reduce: task.reducer.stats(),
@@ -370,9 +388,9 @@ impl StreamPoolSession {
                 reduce_wait_ns: task.wait_ns,
                 reduce_input_ns: task.input_ns,
                 reduce_output_ns: task.output_ns,
-                ..PipelineStats::default()
+                ..copied
             },
-            _ => PipelineStats::default(),
+            _ => copied,
         }
     }
 
@@ -985,6 +1003,7 @@ impl StreamPoolSession {
             ));
         }
         spare[..len].copy_from_slice(&input.buf.data[..len]);
+        input.copied += len as u64;
         if len == input.buf.len {
             Self::release_input_slot(inputs, port);
         } else {
@@ -1078,7 +1097,12 @@ impl StreamPoolSession {
         // Completion is by ticket and leaves the exposed slot alone: it may already
         // hold a newer request, which the host claims with `take_read_at`.
         let reading: Option<&mut dyn HostReader> = match &mut self.driver {
-            Driver::Scan(scan) => Some(&mut scan.task),
+            Driver::Scan(scan) => {
+                if !CLAIM_TICKETS.contains(&ticket) {
+                    self.read_copy_bytes += bytes.len() as u64;
+                }
+                Some(&mut scan.task)
+            }
             Driver::PageCopy(copy) => Some(&mut copy.task),
             _ => None,
         };

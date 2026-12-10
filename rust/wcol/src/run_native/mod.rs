@@ -77,6 +77,8 @@ pub struct NativeRun {
     pub step_time: Vec<Duration>,
     /// Time the host spent moving bytes on edges: the copies stage 1 removes.
     pub edge_time: Duration,
+    /// Bytes the host copied on edges.
+    pub edge_copy_bytes: u64,
     /// Combiner and reducer traffic, summed across this graph's tasks.
     pub pipeline: PipelineStats,
     /// Live heap each session added at open, in plan order: the tables and slots that
@@ -211,6 +213,7 @@ struct Executor<'a> {
     runs: HashMap<(usize, String), Vec<u8>>,
     spilled_bytes: u64,
     edge_time: Duration,
+    edge_copy_bytes: u64,
 }
 
 impl<'a> Executor<'a> {
@@ -273,6 +276,7 @@ impl<'a> Executor<'a> {
             runs: HashMap::new(),
             spilled_bytes: 0,
             edge_time: Duration::ZERO,
+            edge_copy_bytes: 0,
         })
     }
 
@@ -458,7 +462,13 @@ impl<'a> Executor<'a> {
         let moving = Instant::now();
         let ends = self.wires[wire];
         let (producer, consumer) = pair_mut(&mut self.tasks, ends.from, ends.to);
-        let moved = move_edge(ends, &mut self.edges[wire], producer, consumer);
+        let moved = move_edge(
+            ends,
+            &mut self.edges[wire],
+            producer,
+            consumer,
+            &mut self.edge_copy_bytes,
+        );
         self.edge_time += moving.elapsed();
         moved
     }
@@ -575,6 +585,7 @@ impl<'a> Executor<'a> {
             open_time,
             step_time,
             edge_time: self.edge_time,
+            edge_copy_bytes: self.edge_copy_bytes,
             pipeline,
             task_open_bytes,
             task_pipeline,
@@ -589,6 +600,7 @@ fn move_edge(
     state: &mut EdgeState,
     producer: &mut Task,
     consumer: &mut Task,
+    copied: &mut u64,
 ) -> Result<bool, NativeError> {
     let Wire { output, input, .. } = wire;
     if state.closed {
@@ -611,6 +623,7 @@ fn move_edge(
             .input_commit(input, n as u32)
             .map_err(|err| task_error(consumer.id, err))?;
         state.copied += n;
+        *copied += n as u64;
         state.sent = true;
         if state.copied == len {
             state.copied = 0;

@@ -404,6 +404,9 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "port_output_ms": ns(pipeline.reduce_output_ns),
             },
             "copy": {
+                "edge_bytes": graphs.iter().map(|graph| graph.run.edge_copy_bytes).sum::<u64>(),
+                "read_bytes": pipeline.read_copy_bytes,
+                "input_bytes": pipeline.input_copy_bytes,
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "materialized_bytes": scanner.materialized_bytes,
                 "key_bytes_constructed": pipeline.keying.key_bytes_constructed,

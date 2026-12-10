@@ -36,13 +36,14 @@ pub struct PipelineStats {
     pub reduce_wait_polls: u64,
     /// Nanoseconds of those empty polls, included in the reducer's `step_time`.
     pub reduce_wait_ns: u64,
-    /// Nanoseconds copying full input slots into the reducer.
+    /// Nanoseconds lending full input slots to the reducer, and taking them back.
     pub reduce_input_ns: u64,
     /// Nanoseconds copying reducer output into the slot.
     pub reduce_output_ns: u64,
     /// Bytes copied from a host's read buffer into the task's own (copy 1).
     pub read_copy_bytes: u64,
-    /// Bytes copied from input slots into a reducer's or finaliser's stream (copy 2).
+    /// Bytes a reducer or finaliser copied from the input slots it reads in place: frames a
+    /// slot's end cuts (copy 2).
     pub input_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,
@@ -91,6 +92,9 @@ enum Slot {
     Free(Box<[u8]>),
     /// A buffer holding `len` bytes for the task.
     Full(Box<[u8]>, usize),
+    /// The buffer is lent to the task's stream, which reads its frames in place and gives it
+    /// back, `Free`, once it has read every whole frame in it.
+    Lent,
 }
 
 struct InPort {
@@ -98,8 +102,6 @@ struct InPort {
     ended: bool,
     absent: bool,
     end_notified: bool,
-    /// Bytes copied out of this slot into the task's stream.
-    copied: u64,
 }
 
 impl InPort {
@@ -109,12 +111,23 @@ impl InPort {
             ended: false,
             absent: false,
             end_notified: false,
-            copied: 0,
         }
     }
 
     fn full(&self) -> bool {
         matches!(self.slot, Slot::Full(..))
+    }
+
+    /// A full slot's buffer and length, to lend to the task's stream: the slot is `Lent` until
+    /// the stream gives the buffer back.
+    fn lend(&mut self) -> Option<(Box<[u8]>, usize)> {
+        match std::mem::replace(&mut self.slot, Slot::Lent) {
+            Slot::Full(buf, len) => Some((buf, len)),
+            other => {
+                self.slot = other;
+                None
+            }
+        }
     }
 
     /// The task has consumed the slot's bytes: the host may write or take it again.
@@ -406,6 +419,19 @@ impl StreamPoolSession {
         true
     }
 
+    /// Bytes the task's streams copied from the input slots they read in place.
+    fn input_copy_bytes(&self) -> u64 {
+        match &self.driver {
+            Driver::Reduce(task) => wcol_aggregate::input_carried(&task.reducer),
+            Driver::Finalise(f) => match &f.input {
+                Input::Merge(m) => wcol_aggregate::input_carried(&m.reduce.reducer),
+                Input::Stream(s) => stream::carried(&s.stream),
+                Input::Rows(_) => 0,
+            },
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+        }
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_ref().map(WcolError::as_str)
     }
@@ -414,7 +440,7 @@ impl StreamPoolSession {
     pub fn pipeline_stats(&self) -> PipelineStats {
         let copied = PipelineStats {
             read_copy_bytes: self.read_copy_bytes,
-            input_copy_bytes: self.inputs.iter().map(|p| p.copied).sum(),
+            input_copy_bytes: self.input_copy_bytes(),
             ..PipelineStats::default()
         };
         match &self.driver {
@@ -1011,16 +1037,21 @@ impl StreamPoolSession {
         Ok(n > 0)
     }
 
-    /// A streaming finaliser's one port's bytes, or end, into its stream: whether there were
-    /// any.
+    /// A streaming finaliser's one port's bytes lent to its stream, or its end: whether there
+    /// were any. The stream needs bytes, so it gives back the buffer it was lent first.
     fn feed_stream(inputs: &mut [InPort], stream: &mut StreamState) -> Result<bool, FinaliseError> {
         let failed = |e| FinaliseError::Stream(format!("{e:?}"));
-        if inputs[0].full() {
-            let len = Self::take_input(inputs, 0, stream::spare(stream))
-                .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
-            return stream::commit(stream, len).map(|()| true).map_err(failed);
-        }
         let input = &mut inputs[0];
+        if matches!(input.slot, Slot::Lent) {
+            if let Some(buf) = stream::reclaim(stream) {
+                input.slot = Slot::Free(buf);
+            }
+        }
+        if let Some((buf, len)) = input.lend() {
+            return stream::lend(stream, buf, len)
+                .map(|()| true)
+                .map_err(failed);
+        }
         if input.ended && !input.end_notified {
             input.end_notified = true;
             match input.absent {
@@ -1059,20 +1090,26 @@ impl StreamPoolSession {
         Ok(true)
     }
 
-    /// The reducer asks only once every open stream waits, so any port's bytes, or end, will do. An
-    /// absent port is a producer that never opened its stream: it sent this reducer nothing.
-    /// `None` when every port is waiting on the host.
+    /// The reducer asks only once every open stream waits, so any port's bytes, lent, or end
+    /// will do; and each stream has read every whole frame in the buffer it was lent, so it
+    /// gives it back. An absent port is a producer that never opened its stream: it sent this
+    /// reducer nothing. `None` when every port is waiting on the host.
     fn next_reduce_input(
         inputs: &mut [InPort],
         reducer: &mut wcol_aggregate::Reducer,
     ) -> WcolResult<Option<wcol_aggregate::Event>> {
-        use wcol_aggregate::{input_spare, Event};
-        for port in 0..inputs.len() {
-            if inputs[port].full() {
-                let len = Self::take_input(inputs, port, input_spare(reducer, port))?;
-                return Ok(Some(Event::Input { stream: port, len }));
+        use wcol_aggregate::{input_lend, input_reclaim, Event};
+        let failed = |err| WcolError::msg(format!("reducer input: {err:?}"));
+        for (port, input) in inputs.iter_mut().enumerate() {
+            if matches!(input.slot, Slot::Lent) {
+                if let Some(buf) = input_reclaim(reducer, port) {
+                    input.slot = Slot::Free(buf);
+                }
             }
-            let input = &mut inputs[port];
+            if let Some((buf, len)) = input.lend() {
+                input_lend(reducer, port, buf, len).map_err(failed)?;
+                return Ok(Some(Event::Poll));
+            }
             if input.ended && !input.end_notified {
                 input.end_notified = true;
                 let stream = port;
@@ -1084,30 +1121,6 @@ impl StreamPoolSession {
             }
         }
         Ok(None)
-    }
-
-    /// Copy what fits of `port`'s full slot into `spare`, releasing the slot once it is all
-    /// taken: the bytes copied.
-    fn take_input(inputs: &mut [InPort], port: usize, spare: &mut [u8]) -> WcolResult<usize> {
-        let input = &mut inputs[port];
-        let Slot::Full(buf, full) = &mut input.slot else {
-            return Ok(0);
-        };
-        let len = spare.len().min(*full);
-        if len == 0 {
-            return Err(WcolError::from(
-                "the reducer has no room on a waiting stream",
-            ));
-        }
-        spare[..len].copy_from_slice(&buf[..len]);
-        input.copied += len as u64;
-        if len == *full {
-            input.release();
-        } else {
-            buf.copy_within(len..*full, 0);
-            *full -= len;
-        }
-        Ok(len)
     }
 
     /// Step the scan task until it waits on the host: for a read it offers, one in flight, or

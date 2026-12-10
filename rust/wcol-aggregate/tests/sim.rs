@@ -30,7 +30,8 @@ use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
-    input_spare, step, Action, Config, ConfigError, Error, Event, Invalid, Limit, Op, Reducer,
+    input_lend, input_reclaim, input_spare, step, Action, Config, ConfigError, Error, Event,
+    Invalid, Limit, Op, Reducer,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -590,6 +591,8 @@ struct Host {
     ended: Vec<bool>,
     rng: Rng,
     max_chunk: usize,
+    /// The host lends each chunk in a buffer of its own, rather than copying it.
+    lend: bool,
 }
 
 impl Host {
@@ -608,6 +611,27 @@ impl Host {
                 return Some(Event::InputEnded { stream: s });
             }
             let chunk = 1 + self.rng.below(self.max_chunk);
+            if self.lend {
+                // The host takes back the buffer the stream is done with, then lends the next.
+                drop(input_reclaim(r, s));
+                let len = chunk.min(left);
+                let buf = self.inputs[s][self.fed[s]..self.fed[s] + len].into();
+                let before = allocs();
+                let lent = input_lend(r, s, buf, len);
+                assert_eq!(allocs(), before, "input_lend allocated");
+                match lent {
+                    Ok(()) => {
+                        self.fed[s] += len;
+                        return Some(Event::Poll);
+                    }
+                    // Input first, before the reducer asked: it still reads the last buffer.
+                    Err(Error::Stream {
+                        error: StreamError::StillLent,
+                        ..
+                    }) => continue,
+                    Err(error) => panic!("the reducer refused a lent buffer: {error:?}"),
+                }
+            }
             let before = allocs();
             let spare = input_spare(r, s);
             assert_eq!(allocs(), before, "input_spare allocated");
@@ -714,6 +738,7 @@ fn host_run(
         inputs,
         rng: Rng(seed | 1),
         max_chunk,
+        lend: seed & 2 != 0,
     };
     let (mut runs, mut out, mut stats) =
         (HashMap::<u64, Vec<u8>>::new(), Vec::new(), Stats::default());
@@ -2147,6 +2172,7 @@ fn a_refused_growth_fails_the_reducer_out_of_memory() {
         inputs: vec![bytes],
         rng: Rng(1),
         max_chunk: 1_000,
+        lend: false,
     };
     let mut event = Event::Poll;
     let error = loop {

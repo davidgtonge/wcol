@@ -304,9 +304,9 @@ pub unsafe extern "C" fn wcs_sp_take_read_at(p: *mut StreamPoolHandle) {
     }
 }
 
-/// Complete a ReadAt with `len` bytes at `buf`, which must come from `wcs_alloc(len)`. The
-/// pool takes the allocation over (the host must not free it), so a fetch is kept without
-/// a second copy.
+/// Complete a claim's or a page copy's ReadAt with `len` bytes at `buf`, which must come from
+/// `wcs_alloc(len)`. The pool takes the allocation over (the host must not free it), so a
+/// fetch is kept without a second copy. A scan's read goes to `wcs_sp_read_room`.
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_complete_read_at(
     p: *mut StreamPoolHandle,
@@ -325,6 +325,54 @@ pub unsafe extern "C" fn wcs_sp_complete_read_at(
         return 0;
     }
     match (*p).0.complete_read_at(ticket, bytes) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(err) => {
+            set_last_error(err);
+            0
+        }
+    }
+}
+
+/// Where the host writes ReadAt `ticket`'s `len` bytes: the scan's own read buffer, so nothing
+/// is copied after the host's write (copy 1). Write them, then say so with
+/// `wcs_sp_read_landed`; the room stays the read's until then. Null with no error for a read
+/// that has no room (a claim, a page copy), whose bytes go to `wcs_sp_complete_read_at`; null
+/// with an error when the read has fewer than `len` bytes left.
+#[no_mangle]
+pub unsafe extern "C" fn wcs_sp_read_room(
+    p: *mut StreamPoolHandle,
+    ticket: u32,
+    len: u32,
+) -> *mut u8 {
+    if p.is_null() {
+        return ptr::null_mut();
+    }
+    match (*p).0.read_room(ticket, len as usize) {
+        Ok(room) => {
+            clear_last_error();
+            room.map_or(ptr::null_mut(), <[u8]>::as_mut_ptr)
+        }
+        Err(err) => {
+            set_last_error(err);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// The host wrote `len` of ReadAt `ticket`'s bytes where `wcs_sp_read_room` said.
+#[no_mangle]
+pub unsafe extern "C" fn wcs_sp_read_landed(
+    p: *mut StreamPoolHandle,
+    ticket: u32,
+    len: u32,
+) -> i32 {
+    if p.is_null() {
+        return 0;
+    }
+    match (*p).0.read_landed(ticket, len as usize) {
         Ok(()) => {
             clear_last_error();
             1
@@ -441,7 +489,7 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const STREAM_POOL_FFI_LEN: usize = 32;
+pub const STREAM_POOL_FFI_LEN: usize = 34;
 
 /// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
 /// `crate::ffi::memory::NODE_EXPORTED_FFI`.
@@ -468,6 +516,8 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
     FfiSymbol::of(wcs_sp_read_at_offset as *const ()),
     FfiSymbol::of(wcs_sp_read_at_len as *const ()),
     FfiSymbol::of(wcs_sp_complete_read_at as *const ()),
+    FfiSymbol::of(wcs_sp_read_room as *const ()),
+    FfiSymbol::of(wcs_sp_read_landed as *const ()),
     FfiSymbol::of(wcs_sp_take_read_at as *const ()),
     FfiSymbol::of(wcs_sp_error_ptr as *const ()),
     FfiSymbol::of(wcs_sp_error_len as *const ()),

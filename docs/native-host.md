@@ -113,8 +113,10 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     `input_take` (section 4), and `read_lend` and `read_give_back` (section 5).
   - **Stepping:** `step(max_work)` returns `STEP_PROGRESS`, `STEP_RUNNABLE`, `STEP_FINISHED`,
     `STEP_FAILED`, `STEP_SPILL_EXEC` or `STEP_RESIDENT_READY`.
-  - **Reads:** `read_at`, `take_read_at` and, on Workers, `complete_read_at(ticket, Vec<u8>)`.
-    Claims are reads at `CLAIM_TICKETS`.
+  - **Reads:** `read_at` and `take_read_at`. A scan's read lands in its own read buffer: lent
+    natively (`read_lend`, `read_give_back`), written in place on Workers (`read_room`,
+    `read_landed`). A claim's answer and a page copy's read go in with
+    `complete_read_at(ticket, Vec<u8>)`. Claims are reads at `CLAIM_TICKETS`.
   - **Spill:** `spill_op` and its buffers, then `complete_spill`.
 - **The Workers loop** (`src/runtime/host/stream-pool.ts`, `runAdvance`):
   - up to `STEPS_PER_ADVANCE` (64) steps of `wcs_sp_step(handle, 100)`;
@@ -726,7 +728,7 @@ memory, counted in its floor, not a copy.
 
 | Hop | Natively | On Workers | Code |
 | --- | --- | --- | --- |
-| Storage to scan | into the scan's own read buffer, lent to the I/O thread | **copied twice:** into the Wasm heap, then into the scan's read buffer (counted as `read_copy_bytes`) | `read_lend`, `read_give_back`; `completeRead` in `stream-pool.ts`, `complete_read_at` |
+| Storage to scan | into the scan's own read buffer, lent to the I/O thread | copied once, from the JS heap into the scan's own read buffer in the Wasm heap (counted as `read_copy_bytes`) | `read_lend`, `read_give_back`; `completeRead` in `stream-pool.ts`, `read_room`, `read_landed` |
 | Combiner to its slot | encoded in place | the same | `Combiner::next_frame_into` |
 | Reducer to its slot | encoded in place | the same | `step_reduce_ports`, `OutputFrame::write` |
 | Row egress to its slot | encoded in place | the same | `RowSink::write`, `RowBatchWcsEgress::poll_write` |

@@ -161,11 +161,14 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
                 offset,
                 length,
             } => {
-                let bytes = match source == CLAIM_SOURCE {
-                    true => units.pop_front().unwrap_or(NO_UNIT).to_le_bytes().to_vec(),
-                    false => file[offset as usize..][..length as usize].to_vec(),
-                };
-                task.complete_read(ticket, &bytes).unwrap();
+                if source == CLAIM_SOURCE {
+                    let unit = units.pop_front().unwrap_or(NO_UNIT);
+                    task.answer_claim(ticket, &unit.to_le_bytes()).unwrap();
+                } else {
+                    let bytes = &file[offset as usize..][..length as usize];
+                    task.read_room(ticket).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                    task.read_landed(ticket, bytes.len()).unwrap();
+                }
             }
             Action::Write { port } => {
                 let n = task.write(port, &mut slot).unwrap();

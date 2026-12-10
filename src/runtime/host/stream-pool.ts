@@ -307,6 +307,26 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     if (closed || sessionDone || !handle) return;
     const started = performance.now();
     const length = bytes.byteLength;
+    // A scan's read is written straight into the scan's own read buffer (copy 1).
+    const room = wasm.wcs_sp_read_room(handle, ticket, length);
+    if (!room && wasm.wcs_last_error_len()) {
+      throw new Error(readWasmLastError(wasm, `ReadAt ticket ${ticket} has no room`));
+    }
+    let ok: number;
+    if (room) {
+      viewAt(wasm.memory, room, length).set(bytes);
+      ok = wasm.wcs_sp_read_landed(handle, ticket, length);
+    } else {
+      ok = giveRead(ticket, bytes);
+    }
+    profile.completeMs += performance.now() - started;
+    if (!ok) throw new Error(readWasmLastError(wasm, `ReadAt ticket ${ticket} rejected`));
+    requestAdvance();
+  };
+
+  /** A claim's answer or a page copy's read, in a Wasm buffer the pool keeps. */
+  const giveRead = (ticket: number, bytes: Uint8Array): number => {
+    const length = bytes.byteLength;
     const ptr = length ? wasm.wcs_alloc(length) : 0;
     if (length && !ptr) throw new Error(`wcs_alloc failed for a ${length}-byte read`);
     try {
@@ -316,10 +336,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
       throw error;
     }
     // The pool owns `ptr` from here, whether it accepts the read or not.
-    const ok = wasm.wcs_sp_complete_read_at(handle, ticket, ptr, length);
-    profile.completeMs += performance.now() - started;
-    if (!ok) throw new Error(readWasmLastError(wasm, `ReadAt ticket ${ticket} rejected`));
-    requestAdvance();
+    return wasm.wcs_sp_complete_read_at(handle, ticket, ptr, length);
   };
 
   /** One host read; completes into Wasm by ticket and wakes the step loop. */

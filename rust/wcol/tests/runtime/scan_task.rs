@@ -133,7 +133,7 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
                     continue;
                 }
                 let unit = units.pop_front().unwrap_or(NO_UNIT);
-                task.complete_read(ticket, &unit.to_le_bytes())
+                task.answer_claim(ticket, &unit.to_le_bytes())
                     .map_err(|err| err.to_string())?;
             }
             Action::Read {
@@ -163,7 +163,9 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
             Action::Wait => {
                 let (ticket, bytes) = reads.pop().ok_or("waits with no read")?;
                 for part in bytes.chunks(host.part) {
-                    task.complete_read(ticket, part)
+                    let room = task.read_room(ticket).map_err(|err| err.to_string())?;
+                    room[..part.len()].copy_from_slice(part);
+                    task.read_landed(ticket, part.len())
                         .map_err(|err| err.to_string())?;
                 }
             }

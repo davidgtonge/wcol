@@ -375,22 +375,10 @@ impl ParquetScan {
         })
     }
 
-    /// The host read the next of `ticket`'s bytes, into a buffer of its own: all of them, or a
-    /// part, as a host whose input ring is smaller than the read gives them. They are copied
-    /// into [`Self::read_buffer`]; a claim's are its answer.
-    pub fn complete_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
-        if CLAIM_TICKETS.contains(&ticket) {
-            return self.complete_claim(ticket, bytes);
-        }
-        if let Some(room) = self.read_buffer(ticket)?.get_mut(..bytes.len()) {
-            room.copy_from_slice(bytes);
-        }
-        self.read_filled(ticket, bytes.len())
-    }
-
-    /// The rest of read `ticket`'s buffer in the scanner, where [`Self::complete_read`] copies
-    /// a host's bytes.
-    fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+    /// Where the host writes read `ticket`'s next bytes: the rest of the read's own buffer, so
+    /// nothing is copied after the host's write (copy 1). [`Self::landed`] says how many it
+    /// wrote. The buffer stays the read's until then, so the host may step in between.
+    pub fn room(&mut self, ticket: u32) -> Result<&mut [u8], String> {
         let (op, filled) = self.reads[self.read_at(ticket)?];
         let buffer = self
             .scanner
@@ -420,12 +408,12 @@ impl ParquetScan {
         self.scanner
             .give_back(op, buf)
             .map_err(|_| format!("read ticket {ticket} lent no buffer of that size"))?;
-        self.read_filled(ticket, len)
+        self.landed(ticket, len)
     }
 
-    /// The host wrote the next `len` of `ticket`'s bytes at the start of
-    /// [`Self::read_buffer`]. The read is done once its buffer is full.
-    fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+    /// The host wrote the next `len` of `ticket`'s bytes at the start of [`Self::room`]. The
+    /// read is done once its buffer is full.
+    pub fn landed(&mut self, ticket: u32, len: usize) -> Result<(), String> {
         let at = self.read_at(ticket)?;
         let (op, filled) = self.reads[at];
         let size = self
@@ -472,7 +460,8 @@ impl ParquetScan {
             .ok_or_else(|| format!("unknown read ticket {ticket}"))
     }
 
-    fn complete_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
+    /// The host's answer to claim `ticket`: a unit's id, or [`NO_UNIT`], in 4 bytes.
+    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
         let claims = self
             .claims
             .as_mut()

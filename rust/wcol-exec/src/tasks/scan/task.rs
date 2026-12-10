@@ -28,8 +28,9 @@ use wcol_aggregate::combine::Combiner;
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Read `length` bytes of `source` at `offset`, or a claim from `CLAIM_SOURCE`, and give
-    /// them back with [`ScanTask::complete_read`]. The task offers each read once.
+    /// Read `length` bytes of `source` at `offset` into the read's own buffer
+    /// ([`ScanTask::read_room`] or [`ScanTask::lend_read`]), or answer a claim from
+    /// `CLAIM_SOURCE` with [`ScanTask::answer_claim`]. The task offers each read once.
     Read {
         ticket: u32,
         source: u16,
@@ -243,12 +244,22 @@ impl ScanTask {
         }
     }
 
-    /// The host read the next of `ticket`'s bytes, into a buffer of its own: all of them, or a
-    /// part.
-    pub fn complete_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), ScanTaskError> {
+    /// The host's answer to claim `ticket`: a unit's id, or `NO_UNIT`, in 4 bytes.
+    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), ScanTaskError> {
         self.source
-            .complete_read(ticket, bytes)
+            .answer_claim(ticket, bytes)
             .map_err(ScanTaskError::Scan)
+    }
+
+    /// Where the host writes read `ticket`'s next bytes on the task's own thread: the rest of
+    /// the read's buffer. [`Self::read_landed`] says how many it wrote.
+    pub fn read_room(&mut self, ticket: u32) -> Result<&mut [u8], ScanTaskError> {
+        self.source.room(ticket).map_err(ScanTaskError::Scan)
+    }
+
+    /// The host wrote the next `len` of `ticket`'s bytes at the start of [`Self::read_room`].
+    pub fn read_landed(&mut self, ticket: u32, len: usize) -> Result<(), ScanTaskError> {
+        self.source.landed(ticket, len).map_err(ScanTaskError::Scan)
     }
 
     /// Lend read `ticket`'s buffer, for the host to read the whole read into its start.

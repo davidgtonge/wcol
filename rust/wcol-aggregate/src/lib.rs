@@ -21,11 +21,13 @@
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
 //! allocates the first time a lent buffer cuts a frame. [`Reducer::new`] opens with less: a
-//! table of [`Config::start_groups`] groups, and no spill or merge blocks. [`step`] allocates
-//! only to grow the table's part that ran out, about doubling up to the config's size, and
-//! those blocks at the first spill; it spills only when the part is already at that size, so
-//! the spills are the ones a reducer that opened at full size makes. `bytes_for` counts the
-//! old buffer a growing part holds beside its new one.
+//! table of [`Config::start_groups`] groups, and no spill or merge blocks.
+//! [`Reducer::floor_bytes`] counts that table, and the blocks a spill needs. When the table's
+//! part runs out, [`step`] asks the host for the bytes to grow it, about doubling up to the
+//! config's size ([`Action::Grow`]). It grows only when the host grants them, and spills when
+//! the host refuses or the part is already at that size. A host that grants every growth sees
+//! the spills of a reducer opened at full size. Those blocks are allocated at the first spill.
+//! `bytes_for` counts the old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
 pub mod agg;
@@ -75,7 +77,7 @@ pub struct Config {
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
     /// `groups`. Its arenas open at the same share. A full part grows by [`growth_factor`], up
-    /// to the config's size, before the table spills.
+    /// to the config's size, as the host grants it ([`Action::Grow`]), before the table spills.
     pub start_groups: usize,
     /// How many times a full part grows: 2 doubles. Values below 2 are treated as 2.
     pub growth_factor: u8,
@@ -130,6 +132,8 @@ pub enum Event {
     },
     Done(Op),
     IoFailed(Op),
+    /// The host refused [`Action::Grow`] `op`: the reducer spills instead.
+    Refused(Op),
 }
 
 #[derive(Debug)]
@@ -164,6 +168,16 @@ pub enum Action<'a> {
     Discard {
         op: Op,
         run: u64,
+    },
+    /// Grant the bytes to grow the table's part that ran out, before it grows
+    /// (`docs/native-host.md` section 6). `extra_bytes` stay with the reducer until it is
+    /// dropped. `temporary_bytes`, the old buffer a growth holds beside its new one, are free
+    /// again once the step that grows returns: the one [`Event::Done`] `op` is given to.
+    /// [`Event::Refused`] spills instead.
+    Grow {
+        op: Op,
+        extra_bytes: usize,
+        temporary_bytes: usize,
     },
     Finished,
     Failed(Error),
@@ -610,6 +624,14 @@ enum Io {
     Discard {
         run: u64,
     },
+    /// The table's `part` grows to `to`, keeping `extra` more bytes and holding `temporary`
+    /// while it grows.
+    Grow {
+        part: Part,
+        to: usize,
+        extra: usize,
+        temporary: usize,
+    },
 }
 
 /// A group a pass holds while it takes contributions: its key, its row, and its sketches.
@@ -705,13 +727,24 @@ impl Reducer {
     /// [`Reducer::new`] would before it allocates: a host can check a config against its
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
-        bytes(config, &dims(config)?)
+        let d = dims(config)?;
+        bytes(config, &d, full(config), growth_bytes(config, &d)?)
+    }
+
+    /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
+    /// buffers, but its table at the size it opens with. Each growth past it is granted
+    /// ([`Action::Grow`]), so a host that grants every one holds at most [`bytes_for`].
+    ///
+    /// [`bytes_for`]: Reducer::bytes_for
+    pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
+        let d = dims(config)?;
+        bytes(config, &d, opening(config, &config.schema), 0)
     }
 
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
-        bytes(&config, &dims)?;
+        bytes(&config, &dims, full(&config), growth_bytes(&config, &dims)?)?;
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
@@ -846,6 +879,11 @@ fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
     )
 }
 
+/// The table at the config's size: groups, key bytes and sketch bytes.
+fn full(config: &Config) -> (usize, usize, usize) {
+    (config.groups, config.key_bytes, config.sketch_bytes)
+}
+
 /// The config's size of `part`: groups, key bytes or sketch bytes.
 fn most(config: &Config, part: Part) -> usize {
     match part {
@@ -867,15 +905,58 @@ fn next_size(have: usize, most: usize, factor: usize) -> usize {
     to
 }
 
-/// Grow the table's `part` to its [`next_size`], with `ws.order`, which holds an id per group.
-/// False when it is at the config's size already, and only a spill makes room.
-fn grow(r: &mut Reducer, part: Part) -> Result<bool, Error> {
-    r.charge(Charge::Grow);
+/// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`];
+/// spill when it is at the config's size already, and only a spill makes room.
+fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     if have >= most {
-        return Ok(false);
+        return spill::start_spill(r, Then::Receive);
     }
     let to = next_size(have, most, r.config.growth_factor as usize);
+    let (extra, temporary) = growth(r, part, to).map_err(|_| Error::Internal("a growth's size"))?;
+    issue(
+        r,
+        Io::Grow {
+            part,
+            to,
+            extra,
+            temporary,
+        },
+    );
+    Ok(())
+}
+
+/// The bytes growing the table's `part` to `to` keeps, its buffers and `ws.order` counted as
+/// [`bytes`] counts them, and the old buffer it holds beside its new one while it moves
+/// ([`table::largest_buffer`]). `ws.order` grows first, alone, and is smaller than the key
+/// offsets; the index is freed before its new one is allocated.
+fn growth(r: &Reducer, part: Part, to: usize) -> Result<(usize, usize), ConfigError> {
+    let t = &r.table;
+    let now = (
+        t.capacity(Part::Groups),
+        t.capacity(Part::Keys),
+        t.capacity(Part::Sketches),
+    );
+    let grown = match part {
+        Part::Groups => (to, now.1, now.2),
+        Part::Keys => (now.0, to, now.2),
+        Part::Sketches => (now.0, now.1, to),
+    };
+    let held = |(groups, keys, sketches)| {
+        let table = table::bytes_for(groups, keys, sketches, r.dims.row_words)?;
+        add(table, mul(groups, size_of::<u32>())?)
+    };
+    let extra = held(grown)?
+        .checked_sub(held(now)?)
+        .ok_or(ConfigError::TooLarge)?;
+    let temporary = table::largest_buffer(part, t.capacity(part), r.dims.row_words)?;
+    Ok((extra, temporary))
+}
+
+/// Grow the table's `part` to `to`, as the host granted, with `ws.order`, which holds an id
+/// per group.
+fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
+    r.charge(Charge::Grow);
     let oom = |_| Error::OutOfMemory;
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
@@ -886,7 +967,7 @@ fn grow(r: &mut Reducer, part: Part) -> Result<bool, Error> {
     r.stats.grow_reserve_ns += ns.reserve;
     r.stats.grow_slots_ns += ns.slots;
     r.stats.grow_reindex_ns += ns.reindex;
-    Ok(true)
+    Ok(())
 }
 
 /// The old buffer a growth holds beside its new one, at its largest. Buffers grow one at a
@@ -909,21 +990,22 @@ fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     })
 }
 
-/// The most bytes a reducer of `config`, whose derived sizes are `d`, holds: the total of every
-/// buffer at its largest, each counted where it is allocated, and the old buffer a growing
-/// part holds at most ([`growth_bytes`]).
-fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
+/// The bytes a reducer of `config`, whose derived sizes are `d`, holds with its table at
+/// `table` (groups, key bytes, sketch bytes) and `growth` bytes of a growing part's old buffer:
+/// the total of every buffer at its largest, each counted where it is allocated.
+fn bytes(
+    config: &Config,
+    d: &Dims,
+    table: (usize, usize, usize),
+    growth: usize,
+) -> Result<usize, ConfigError> {
     let s = &config.schema;
+    let (groups, key_bytes, sketch_bytes) = table;
     let parts = [
         (config.inputs, size_of::<StreamState>()),
         (
             1,
-            table::bytes_for(
-                config.groups,
-                config.key_bytes,
-                config.sketch_bytes,
-                d.row_words,
-            )?,
+            table::bytes_for(groups, key_bytes, sketch_bytes, d.row_words)?,
         ),
         // A decoded slice's key offsets and rows, and an output frame's keys and sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
@@ -935,7 +1017,8 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
         (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(d.max_key), s)?),
         (1, group_bytes(d.folded_key, s)?),
-        (config.groups, size_of::<u32>()),
+        // `ws.order`, an id a group.
+        (groups, size_of::<u32>()),
         // The merge blocks and the spill block.
         (add(config.fan_in, 1)?, config.io_bytes),
         (add(config.max_runs, 1)?, size_of::<Run>()),
@@ -944,7 +1027,7 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
             size_of::<run::Cursor>() + size_of::<spill::Entry>(),
         ),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
-        (1, growth_bytes(config, d)?),
+        (1, growth),
     ];
     let total = parts
         .iter()
@@ -1152,6 +1235,15 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 return Err(Error::Io(op));
             }
         }
+        Event::Refused(op) => match r.pending {
+            Some((pending, Io::Grow { .. })) if pending == op => {
+                r.pending = None;
+                spill::start_spill(r, Then::Receive)?;
+            }
+            // Only a growth may be refused: a refused write or read failed.
+            Some((pending, _)) if pending == op => return Err(Error::Io(op)),
+            _ => {}
+        },
     }
     Ok(())
 }
@@ -1197,6 +1289,7 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.runs.remove(0);
             *left -= 1;
         }
+        (Phase::Receiving, Io::Grow { part, to, .. }) => grow(r, part, to)?,
         (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
         (Phase::Closing, Io::End) => r.phase = Phase::Finished,
         _ => return Err(Error::Internal("an operation completed in another phase")),
@@ -1269,6 +1362,19 @@ fn action(r: &mut Reducer) -> Action<'_> {
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
         (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
+        (
+            _,
+            Some((
+                op,
+                Io::Grow {
+                    extra, temporary, ..
+                },
+            )),
+        ) => Action::Grow {
+            op,
+            extra_bytes: extra,
+            temporary_bytes: temporary,
+        },
         (_, Some((op, Io::Output { groups, bytes }))) => Action::Output {
             op,
             frame: OutputFrame {
@@ -1405,10 +1511,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     });
     match full {
         // An empty table takes any row, so a spill lets the frame advance.
-        Some(part) => match grow(r, part)? {
-            false => spill::start_spill(r, Then::Receive),
-            true => Ok(()),
-        },
+        Some(part) => ask_to_grow(r, part),
         None => Ok(()),
     }
 }

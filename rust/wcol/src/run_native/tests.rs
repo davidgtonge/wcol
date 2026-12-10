@@ -35,12 +35,19 @@ type Executes = fn(Vec<Task<Vec<u8>>>) -> Result<(), NativeError>;
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            single::run(tasks, Claims::new(&[]), &[], Order::Tiers).map(drop)
+            let pool = unbounded(tasks.len());
+            single::run(tasks, Claims::new(&[]), pool, &[], Order::Tiers).map(drop)
         }),
         ("threads", |tasks| {
-            threads::run(tasks, Claims::new(&[]), &[], Threads::new(3)).map(drop)
+            let pool = unbounded(tasks.len());
+            threads::run(tasks, Claims::new(&[]), pool, &[], Threads::new(3)).map(drop)
         }),
     ]
+}
+
+/// A pool for `tasks` tasks that grants every growth.
+fn unbounded(tasks: usize) -> Pool {
+    Pool::new(u64::MAX, vec![Floor::default(); tasks]).unwrap()
 }
 
 /// A graph that cannot finish fails with what each task waits on, rather than hanging, on

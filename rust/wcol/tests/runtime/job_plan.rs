@@ -1674,7 +1674,10 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         };
         assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
         for order in executors() {
-            let run = run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()).unwrap();
+            let run = run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+                Vec::new()
+            })
+            .unwrap();
             assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
             let [root] = run.sinks.as_slice() else {
                 panic!("one root");
@@ -1717,7 +1720,9 @@ fn run_native_fails_a_graph_missing_a_producer() {
         .collect();
     assert_eq!(reducers.len(), 2);
     for order in executors() {
-        match run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()) {
+        match run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+            Vec::new()
+        }) {
             Err(NativeError::Open { task, error }) => {
                 assert!(reducers.contains(&task), "{order:?}: task {task}");
                 assert!(error.contains("input ports"), "{order:?}: {error}");
@@ -1774,7 +1779,13 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let workers = planned(&body);
     assert!(transports(&workers).contains(&(false, EdgeTransport::DoRpcWcs)));
     for executor in executors() {
-        match run_native(&workers, &[Source::Memory(&file)], executor, |_| Vec::new()) {
+        match run_native(
+            &workers,
+            &[Source::Memory(&file)],
+            executor,
+            u64::MAX,
+            |_| Vec::new(),
+        ) {
             Err(NativeError::Graph(why)) => {
                 assert!(why.contains("planned for Workers"), "{executor:?}: {why}")
             }
@@ -1855,7 +1866,9 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     };
     let cut = &file[..file.len() / 2];
     for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(cut)], threads, |_| Vec::new()) {
+        match run_native(&exec, &[Source::Memory(cut)], threads, u64::MAX, |_| {
+            Vec::new()
+        }) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(error.contains("out of range"), "{threads:?}: {error}")
             }
@@ -1928,6 +1941,58 @@ fn run_native_carries_streams_longer_than_a_slot() {
     }
 }
 
+/// A reducer whose table fills grows from the pool, what the floors leave of the budget, and
+/// spills where the pool refuses (`docs/native-host.md` section 6): the same rows either way,
+/// and never more reserved than the budget.
+#[test]
+fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
+    let file = big_fixture(200_000);
+    let sql = "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY v LIMIT 5 OFFSET 123456";
+    let expected =
+        r#"{"columns":["v","c"],"rows":[[123456,1],[123457,1],[123458,1],[123459,1],[123460,1]]}"#;
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":16777216}}"#
+    );
+    let body = for_native(&body);
+    let (request, _) = job_sources(&body).unwrap();
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_job(&request, &[footer(&file)], 1, 1024, Some(1), None, &body).unwrap()
+    else {
+        panic!("expected json");
+    };
+    let floors = check_budget(&exec, u64::MAX).unwrap();
+    for executor in executors() {
+        let run = |budget: u64| {
+            let run = run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
+                Vec::new()
+            })
+            .unwrap();
+            let [root] = run.sinks.as_slice() else {
+                panic!("one root");
+            };
+            let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
+            assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
+            assert_eq!(run.memory.floors, floors);
+            assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
+            run
+        };
+        let all = run(u64::MAX);
+        let memory = all.memory;
+        assert!(memory.grants > 0 && memory.refusals == 0, "{memory:?}");
+        assert_eq!(all.spilled_bytes, 0, "{executor:?}");
+        // Half of what the growths took at most, and none: some are refused, and spill.
+        for budget in [floors + (memory.peak - floors) / 2, floors] {
+            let some = run(budget);
+            assert!(some.memory.refusals > 0, "{executor:?}: {:?}", some.memory);
+            assert!(some.spilled_bytes > 0, "{executor:?}, a budget of {budget}");
+        }
+    }
+}
+
 /// A hash job whose reducers spill runs longer than one run read gives the right rows.
 #[test]
 fn run_native_reads_long_spill_runs_back() {
@@ -1952,7 +2017,10 @@ fn run_native_reads_long_spill_runs_back() {
         panic!("expected json");
     };
     for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
-        let run = run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()).unwrap();
+        let run = run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+            Vec::new()
+        })
+        .unwrap();
         assert!(
             run.spilled_bytes > 1 << 20,
             "{order:?}: {}",

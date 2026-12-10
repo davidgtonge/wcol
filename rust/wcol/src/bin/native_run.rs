@@ -7,8 +7,8 @@
 //! ```
 //! The query is planned for the native host on at most `--nodes` scans (default: one a worker)
 //! and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
-//! executor in tier order. With `--memory`, a graph whose tasks' floors exceed it is refused
-//! before any task opens. The answer prints as the JSON a caller gets; the time goes to stderr.
+//! executor in tier order. With `--memory`, a graph runs within it: refused before any task
+//! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill. The answer prints as the JSON a caller gets; the time goes to stderr.
 
 use std::fs::File;
 use std::time::Instant;

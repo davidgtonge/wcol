@@ -69,6 +69,7 @@ impl ReduceTask {
             Next::Failed => Event::IoFailed(op()?),
             Next::Continue => Event::Poll,
             Next::Done => Event::Done(op()?),
+            Next::Refused => Event::Refused(op()?),
             Next::Host => return Ok(()),
         };
         Ok(())

@@ -14,8 +14,8 @@ use crate::program::types::{AggExpr, AggKind};
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::spill::{
-    decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-    SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT,
+    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use crate::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
@@ -197,7 +197,14 @@ pub(crate) fn run_pool(
             }
         }
         if status & STEP_SPILL_EXEC != 0 {
-            serve(&mut s);
+            // A growth is granted, as Workers' stream pool grants every one; `serve` serves the
+            // rest.
+            if s.spill_op() == SPILL_OP_GROW {
+                decode_grow(s.spill_append_bytes()).unwrap();
+                s.complete_spill(true).unwrap();
+            } else {
+                serve(&mut s);
+            }
             continue;
         }
         let len = s.output_len(0) as usize;

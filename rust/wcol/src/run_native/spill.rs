@@ -46,6 +46,7 @@ impl SpillDir {
             runs: HashMap::new(),
             bytes: 0,
             pending: false,
+            growing: false,
         }
     }
 
@@ -90,6 +91,8 @@ pub(super) struct Spill {
     pub bytes: u64,
     /// An op is served, and waits for its completion.
     pub pending: bool,
+    /// A growth was granted, and its temporary bytes are held until the task has grown.
+    pub growing: bool,
 }
 
 impl Spill {

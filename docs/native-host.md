@@ -6,10 +6,11 @@ folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 
 Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
 Parquet output stay in memory. Stage 3 is built: native plans move cross-slot edges on
 `EdgeTransport::Thread`, `native_run` runs a query, and a graph whose floors exceed the budget
-is refused, though today's floors overstate what tasks open with (stage 3 below). Stage 4's
-first setting, workers, is measured (stage 4 below): scaling stops at four workers. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
-user's request, and its approach approved by review the same day. It is built after stage 4
-has priced a spill.
+is refused. Stage 4's first setting, workers, is measured (stage 4 below): scaling stops at
+four workers. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the user's
+request, and its approach approved by review the same day. It is built (2026-12-10), but for
+merge fan-in: a reducer's floor is its table at its opening size, and each growth past it is
+granted from the budget or spilled for.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
 on top of the v2 host ([one-host.md](../rust/wcol-aggregate/docs/one-host.md)), and changes it
@@ -358,10 +359,13 @@ fn park(run: Run) -> Run
 
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it:
-  - a reducer: `task_bytes`, which already includes its port slots and spill part buffer;
+  - a reducer: `task_bytes`, its buffers with its table at its opening size
+    (`Reducer::floor_bytes`), its port slots and its spill part buffer. Each growth of its
+    table past that is granted (below), up to `Reducer::bytes_for`;
   - a scan task: `scan_bytes`, its combiner's `bytes_for` or its row output's buffers, and its
     output slots;
-  - the finaliser: its size from the 8 MiB input cap, and its slots.
+  - the finaliser: `finalise::task_bytes`, a merging one's reducer floored as a reducer's, and
+    its slots.
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. Spill part buffers are already in
   `task_bytes`.
@@ -383,8 +387,8 @@ fn park(run: Run) -> Run
 
 What a task opens with is its floor, not its ceiling. A reducer whose table fills asks the host
 for more before it spills, and spills only if the host refuses. This is the first form of the
-proposal's redistribution (§12), built in stage 6. Reviewed on 2026-12-06: the approach is
-approved, with the changes below folded in.
+proposal's redistribution (§12). Reviewed on 2026-12-06: the approach is approved, with the
+changes below folded in. **Built 2026-12-10** (stage 6), but for merge fan-in.
 
 - **Three terms:**
   - **floor:** what a task needs to make progress, spilling included. Reserved at open, never
@@ -405,21 +409,30 @@ approved, with the changes below folded in.
   - `temporary_bytes` is needed only while it grows, and goes back to the pool at once. For
     example, a table growing from 16 to 32 MiB with a peak of 40 MiB asks for 16 extra and 8
     temporary. The host reserves 24 and gets 8 back when the growth is done.
-  - A pure function in reducer v2 computes both from the table and what ran out.
+  - `wcol-aggregate` computes both from the table and what ran out (`growth`): extra is what
+    the table and its group order hold at the new size beyond the old, and temporary is the
+    largest old buffer the doubling moves.
+  - It travels as one more reducer host op, `SPILL_OP_GROW` (`transport/spill.rs`), beside a
+    spill run's put, commit and read: no new channel, accessor or Wasm export. Its payload is
+    the two sizes. The host completes it ok, granted, or not, refused, which reaches the
+    reducer as `Event::Refused`. Permanent and temporary bytes stay separate throughout.
 - **How it runs:**
   1. **Floors are reserved at open,** as above. A plan whose floors exceed the budget is a
      typed error. The rest of the budget is the pool.
   2. **A reducer whose table fills sends `Grow` before it spills,** beside `Write`, `Read` and
-     `Seal`.
-  3. **The host answers under the scheduler's lock,** with a pure function of the pool. The
-     answer is applied before the task's next step, as completions are.
+     `Seal`. A table at its planned size spills without asking.
+  3. **The host answers under the scheduler's lock,** with a pure function of the pool
+     (`run_native/memory.rs`). The answer is applied before the task's next step, as
+     completions are.
   4. **Granted: the reducer grows during that step, outside the lock,** on the worker that owns
      its session (section 3). When the step returns, the worker gives `temporary_bytes` back to
-     the pool under the lock.
-  5. **Refused: it spills exactly as it does today.** Floors are reserved, so a refusal never
-     deadlocks.
-  6. **On Workers the host always refuses.** The code path is the same, so there is no second
-     implementation. A Durable Object host could later grant from the isolate's free memory.
+     the pool under the lock (`Task::run_until_blocked`).
+  5. **Refused: it spills exactly as it did before grants.** Floors are reserved, so a refusal
+     never deadlocks.
+  6. **On Workers every growth is granted,** because a Durable Object reserves its task's
+     planned size at open: nothing grows past it. The stream pool answers it (`stream-pool.ts`,
+     `runAdvance`), so a pool with no spill bucket grows too. The code path is the same, so
+     there is no second implementation.
 - **The first policy is the simplest:**
 
   ```rust
@@ -448,13 +461,12 @@ approved, with the changes below folded in.
   - The arrays are contiguous (`Box<[T]>`), so a growing array is copied into a larger one.
     That copy is the cost, and the old array is the temporary peak. Arrays grow one at a time,
     so `temporary_bytes` is the largest old array moved, or the old index while it is rebuilt.
-  - Today the table reports only that it is full (`Consumed::Full` in `table.rs:73`). It must
-    also say which of the three ran out.
+  - A full table says which of the three ran out (`Consumed::Full(rows, part)` in
+    `table.rs`).
 - **An allocation that fails after a grant fails the task,** with a typed out-of-memory error.
   v2's allocations are already fallible (`vec_with`, `try_reserve_exact`). The budget was
   supposed to fit the machine, so a failure inside it is a wrong budget, not something to work
-  around. Dropping the failed session returns its floor and grants to the pool, so nothing is
-  leaked.
+  around. A failed task fails the run, so nothing is left reserved.
 - **Merge fan-in.** This is likely the most valuable use of a grant.
   - Before a merge pass, a reducer with more runs than its fan-in asks to grow its merge blocks
     (`fan_in` × `io_bytes`).
@@ -463,27 +475,46 @@ approved, with the changes below folded in.
     saves a whole pass of reading and writing.
   - It reclaims nothing from a running reducer, so it is the smallest change. It works only
     while every run is still there to merge.
+  - **Not built yet.** The request it would send is the same `Grow`.
 - **Where the pool comes from:**
-  - **What no task reserved at open.** Reducers open small, at a table size stage 4 picks for
-    the cache, and the rest of the budget stays in the pool. A query with few groups then
-    keeps a small table that stays in cache.
-  - **Scans that finish while others still run.** Claimed units balance the scans' work, but
+  - **What no task reserved at open.** Reducers open small, at 4,096 groups (`START_GROUPS`),
+    and the rest of the budget stays in the pool. A query with few groups then keeps a small
+    table that stays in cache.
+  - **Tasks that finish while others still run.** Claimed units balance the scans' work, but
     they do not finish together, so their memory can reach reducers before input ends.
-  - **Each allocation is credited back only when it is freed:**
-    - a scan task's own memory, when its session drops, which waits for its outstanding I/O
-      (section 5);
-    - its output buffers, when each edge has carried `End` and its buffers are back;
-    - a completed read, when it is applied.
+  - **Each allocation is credited back only when it is freed:** a task's floor, grants and any
+    temporary bytes when it ends and its session is dropped, but for its output slots. Its
+    consumers may still hold those, and give them back to be freed only later, so they stay
+    counted until the run ends. A completed read is not counted yet (above).
 - **Limits:**
   - **A table much bigger than the CPU cache makes every lookup slower.** Growth is for
     avoiding a spill, not a goal of its own.
   - **When the hash spreads groups evenly, an even split at open does about as well.** Grants
     win when the group estimate is wrong or partitions are uneven.
-- **Measured before and after:**
-  - stage 4 prices a spill natively: Q32 (unique keys, the worst spiller) with tables of 16 MiB
-    and 256 MiB, and with no spill. Spill files may stay in the OS page cache, so a spill
-    costs less than on Workers.
-  - stage 6 compares grants with an even split at open, on uniform and skewed group counts.
+- **Measured 2026-12-10,** on the 6M subset at four threads, with
+  `{"hashReducers":4,"targetGroupBytes":16777216}` and every answer checked against DuckDB:
+  - **At a 256 MiB budget, all 33 queries run and match,** where 10 were refused before: their
+    floors summed 257 to 336 MiB. They now sum 149 to 232 MiB, and those queries' engine
+    memory peaks at 148 to 250 MiB (Q33). No query's engine memory passed the budget. 703
+    growths were granted and 74 refused, all in Q33, which spilled for them.
+  - **Floors fall by a third, and peaks stay:** over the 23 queries that ran before, floors
+    summed 3,089 → 2,044 MiB, the largest 244 → 191. Engine peaks summed 1,853 → 1,878 MiB, the
+    largest 185 → 186, and they spilled the same 561 MiB.
+  - **Q32, grant against spill,** with its reducers' tables planned at 256 MiB, so that the
+    budget alone decides. At 2 GiB, 80 growths are granted (1,057 MiB) and nothing spills:
+    429 to 520 ms, engine 1,111 MiB, resident 1,331 MiB. At 256 MiB, 20 of 80 are refused and
+    it spills 480 MiB: 1,285 to 1,451 ms, engine 232 MiB, resident 473 MiB. Same answer.
+    Planned at 16 MiB, it spills 481 MiB at either budget, in 0.9 to 1.1 s.
+  - **Early grants leave later reducers short** where the pool is small, as in Q32 at 256 MiB
+    and Q33: the first reducers to fill take the pool. Whether a soft policy pays is not
+    measured yet.
+  - **Full hits at 2 GiB** (WCOL only; answers checked against DuckDB's cached ones): 33/33
+    run, 32 match and Q24 is a valid pick of its tie at the `LIMIT`, as before grants. Floors
+    summed 9,215 → 7,053 MiB; engine peaks, the largest 501 MiB, and the 37.5 GiB spilled are
+    unchanged. 764 growths granted, none refused. Query time 181 → 98 s, but the first run was
+    on a machine loaded by other builds, so that is not grants' doing.
+  - Still to measure: grants against an even split at open, on skewed group counts. Spill
+    files may stay in the OS page cache, so a spill costs less natively than on Workers.
 - **Still deferred:**
   - taking memory back from a running task;
   - lending I/O memory to tasks (section 5);
@@ -803,11 +834,11 @@ approved, with the changes below folded in.
    Objects; `wcol::native_job` and the `native_run` command run a JSON job.
    `run_native::check_budget` sums each task's floor before any opens: a scan's new
    `scan::task::task_bytes` (scanner, combine tables, slots; a rows output's batch and top-k
-   rows allocate on top), a reducer's and a finaliser's `task_bytes`. **Open point:** the
-   floors overstate what tasks open with, by up to 10 times on 500k at four workers (Q8: 521
-   MiB of floors, a 56 MiB measured peak), so a budget set from them refuses jobs that fit.
-   Which floor each task kind should declare (a reducer's group table at its target, or at
-   what lets it spill) is a design decision for stage 6.
+   rows allocate on top), a reducer's and a finaliser's `task_bytes`. The floors overstated
+   what tasks open with, by up to 10 times on 500k at four workers (Q8: 521 MiB of floors, a
+   56 MiB measured peak), so a budget set from them refused jobs that fit. **Settled in stage
+   6:** a reducer's floor is its table at its opening size, what lets it spill, and its table
+   grows past that only as the host grants.
    - `EdgeTransport::Thread`;
    - the edge size rule;
    - the budget check;
@@ -928,22 +959,27 @@ approved, with the changes below folded in.
      - the old index is freed before the new one is built;
      - `bytes_for` counts the one old buffer a doubling holds;
      - spill points are unchanged.
-
-     The pool, grants and credits are still to build. Until they are, a reducer cannot grow
-     past its planned size into memory finished scans have freed.
-   - Tests:
+   - **Built 2026-12-10, but for merge fan-in:** `Grow` as one more reducer host op, the pool
+     (`run_native/memory.rs`), temporary bytes returned after the growing step, and an ended
+     task's floor and grants credited back once its session is dropped. A reducer's floor is
+     now its table at 4,096 groups (`Reducer::floor_bytes`). Workers grants every growth.
+   - Tests and measures, all **done** (section 6 has the numbers):
      - `grant` and the pool on small cases: refusals, temporary bytes returned, credits only
-       on release;
+       on release (`run_native/memory.rs`);
      - each part of the table grown alone, with results equal to a table opened at that size;
-     - an allocation failure after a grant fails the task, and the pool gets back its floor and
-       grants;
-     - every query equal with grants on and off;
-     - engine memory never above the budget;
+     - an allocation failure after a grant fails the task, out of memory; the run fails with
+       it, so nothing stays reserved;
+     - every query equal with grants on and off: the reducer simulator with every growth
+       granted, some, and none (`wcol-aggregate/tests/sim.rs`), a native job at three budgets
+       on every executor, and the 6M subset at 256 MiB against DuckDB;
+     - engine memory never above the budget: counted in each simulated step, a reducer holds at
+       most its floor, what it was granted, and, within the growing step, the temporary
+       bytes; the 6M subset's engine peaks stay under 256 MiB;
+     - Q32 spills less, or not at all, with the same budget: not at all at 2 GiB;
      - grants against an even split at open, on uniform and skewed group counts. Skewed
        means synthetic keys chosen so one partition gets most of the unique groups;
-     - Q32 spills less, or not at all, with the same budget;
-     - whether early grants leave later reducers short. A soft policy follows only if they
-       do.
+     - whether early grants leave later reducers short. They do where the pool is small (Q32
+       at 256 MiB, Q33); a soft policy follows only if that costs more than it saves.
 7. **Scheduler follow-ups, only where stage 4, 5 or 6 shows a need:** time slices,
    reservation, affinity, atomic run states.
 
@@ -1017,7 +1053,7 @@ approved, with the changes below folded in.
   - Sent on 2026-12-06, with the read-offer and park rules (sections 2 and 5), the
     thread-local counters, and a request for `assert_send` on the scan driver.
 - **More memory on demand** (stage 6): `Grow`, the full table naming what ran out, and
-  growing one part at a time are reducer v2's API. The reducer session builds that half when
-  stage 6 starts. Not sent yet; it waits for stage 4's numbers.
+  growing one part at a time are reducer v2's API. Built with the host's half, in one change,
+  on 2026-12-10.
 - **Order:** stage 0 needs one-host.md stages 3 and 4. Stages 1 and 3 do not need cut-over.
   Stage 2 starts after cut-over (decision 9). Benchmarks are of v2 jobs only.

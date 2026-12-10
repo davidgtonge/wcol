@@ -12,6 +12,8 @@ const STEP_FINISHED = 4;
 const STEP_FAILED = 8;
 const STEP_RESIDENT_READY = 32;
 const STEP_SPILL_EXEC = 16;
+/** A reducer asks to grow its table (`docs/native-host.md` section 6): a memory op, not a spill. */
+const SPILL_OP_GROW = 8;
 
 /**
  * The one host read a graph asks for: `length` bytes of source `source` at `offset`. It may
@@ -403,6 +405,13 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
           return;
         }
 
+        // Granted: a Durable Object reserves its task's planned size at open, and nothing grows
+        // past it. Answered here, so growing needs no spill bucket.
+        if (status & STEP_SPILL_EXEC && wasm.wcs_sp_spill_op(handle) === SPILL_OP_GROW) {
+          if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw new Error("wcs_sp_spill_complete failed");
+          madeProgress = true;
+          continue;
+        }
         if (status & STEP_SPILL_EXEC && options.onSpillExec) {
           noteSync();
           await options.onSpillExec(handle);

@@ -17,6 +17,7 @@ use crate::tasks::scan::program::decode_scan_program;
 use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
 use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
+use crate::transport::spill::GrowPlan;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::{CombineStats, OutputFrame, ReduceStats};
@@ -934,6 +935,18 @@ impl StreamPoolSession {
                 Action::Discard { op, run } => {
                     task.spill.discard(run);
                     task.next = Event::Done(op);
+                    Ok(true)
+                }
+                Action::Grow {
+                    op,
+                    extra_bytes,
+                    temporary_bytes,
+                } => {
+                    task.waiting = Some(op);
+                    task.spill.grow(GrowPlan {
+                        extra_bytes: extra_bytes as u64,
+                        temporary_bytes: temporary_bytes as u64,
+                    });
                     Ok(true)
                 }
                 Action::Finished => {

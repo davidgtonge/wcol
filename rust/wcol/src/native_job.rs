@@ -13,14 +13,12 @@ use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::run_native::{check_budget, run_native, Executor, NativeRun, Source};
+use crate::run_native::{run_native, Executor, NativeRun, Source};
 
-/// One graph's run: each task's kind, in plan order, and the tasks' floors, summed, beside
-/// what `run_native` measured. A JSON job's root writes into memory, as its answer is decoded
-/// whole.
+/// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
+/// job's root writes into memory, as its answer is decoded whole.
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
-    pub floor_bytes: u64,
     pub run: NativeRun<Vec<u8>>,
 }
 
@@ -86,8 +84,8 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
     )
 }
 
-/// Run `job`, which `request` planned, over `sources` on `executor`, each graph refused before
-/// it opens if its tasks' floors exceed `budget` (none: no limit).
+/// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
+/// (none: no limit), and refused before it opens if its tasks' floors exceed it.
 pub fn run_job(
     sources: &[Source],
     request: &PlanRequest<'_>,
@@ -144,12 +142,11 @@ fn run_graph(
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Err("a footer answer has no graph".into());
     };
-    let floor_bytes =
-        check_budget(exec, budget.unwrap_or(u64::MAX)).map_err(|err| err.to_string())?;
-    let run = run_native(exec, sources, executor, |_| Vec::new()).map_err(|err| err.to_string())?;
+    let budget = budget.unwrap_or(u64::MAX);
+    let run = run_native(exec, sources, executor, budget, |_| Vec::new())
+        .map_err(|err| err.to_string())?;
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
-        floor_bytes,
         run,
     })
 }

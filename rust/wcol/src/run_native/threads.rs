@@ -14,6 +14,9 @@
 //!   task. The read's buffer, the scan's own, is lent with the read and comes back with its
 //!   completion, which the worker that next runs the task applies. An I/O thread never touches
 //!   a session.
+//! - **The pool answers growths under the mutex** ([`super::memory`]); the task grows in its
+//!   next step, outside it, and its temporary bytes go back under it once that step returns.
+//!   An ended task's memory is credited once its worker has freed it.
 //! - **A failed or stalled run stops every thread,** and the scope joins them all, with the
 //!   I/O in flight, before any task or lent buffer is dropped.
 
@@ -24,7 +27,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use wcol_exec::transport::spill::GrowPlan;
+
 use super::claims::Claims;
+use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
 use super::{
     earliest_tier, ended, read, task_error, Completion, Ended, Host, NativeError, Read, Run, Slot,
@@ -58,13 +64,15 @@ impl Threads {
     }
 }
 
-/// Run `tasks` to their end: the tasks, and the time threads waited.
+/// Run `tasks` to their end, granting growths from `pool`: the tasks, the time threads waited,
+/// and what the pool did.
 pub(super) fn run<W: Write + Send>(
     tasks: Vec<Task<W>>,
     claims: Claims,
+    pool: Pool,
     sources: &[Source],
     threads: Threads,
-) -> Result<(Vec<Ended<W>>, Waited), NativeError> {
+) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
     let shared = Shared {
@@ -75,6 +83,7 @@ pub(super) fn run<W: Write + Send>(
             ready: (0..count).collect(),
             completions: (0..count).map(|_| VecDeque::new()).collect(),
             claims,
+            pool,
             submitted: VecDeque::new(),
             free_places: places,
             waiting_for_room: Vec::new(),
@@ -117,7 +126,7 @@ pub(super) fn run<W: Write + Send>(
         idle: state.idle,
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
-    Ok((ended(state.tasks)?, waited))
+    Ok((ended(state.tasks)?, waited, state.pool.memory()))
 }
 
 struct Shared<'a, W> {
@@ -146,6 +155,7 @@ struct State<W> {
     ready: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     claims: Claims,
+    pool: Pool,
     /// Reads submitted, which no I/O thread has taken yet.
     submitted: VecDeque<(usize, Read)>,
     /// Free places in the submission queue: reads reserved, queued or in flight hold the rest.
@@ -259,7 +269,10 @@ fn work<W: Write>(shared: &Shared<W>) {
             let end = task.end();
             state = shared.lock();
             match end {
-                Ok(end) => state.tasks[at] = Slot::Ended(end),
+                Ok(end) => {
+                    state.tasks[at] = Slot::Ended(end);
+                    state.pool.ended(at);
+                }
                 Err(error) => shared.fail(&mut state, error),
             }
             state.unfinished -= 1;
@@ -390,8 +403,20 @@ impl<W> Host for Worker<'_, '_, W> {
     /// The worker served the op from the task's spill file, so it is done: its task, running,
     /// applies the completion at its next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
-        self.shared.lock().completions[at].push_back(Completion::Spill);
+        self.shared.lock().completions[at].push_back(Completion::Spill { ok: true });
         self.shared.pending[at].store(true, Ordering::Release);
+    }
+
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool {
+        let mut state = self.shared.lock();
+        let ok = state.pool.grant(at, plan);
+        state.completions[at].push_back(Completion::Spill { ok });
+        self.shared.pending[at].store(true, Ordering::Release);
+        ok
+    }
+
+    fn grown(&mut self, at: usize) {
+        self.shared.lock().pool.grown(at);
     }
 
     fn cancelled(&self) -> bool {

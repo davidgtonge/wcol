@@ -74,6 +74,8 @@ pub fn reduce(
                 Event::Done(op)
             }
             Action::Seal { op, .. } => Event::Done(op),
+            // Its memory is not budgeted: every growth up to the config's size goes ahead.
+            Action::Grow { op, .. } => Event::Done(op),
             Action::Read {
                 op,
                 run,

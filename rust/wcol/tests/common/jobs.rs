@@ -40,8 +40,17 @@ pub fn footer(file: &[u8]) -> Plan {
     plan_footer(footer_bytes(file), file.len() as u64).unwrap()
 }
 
-/// `body`'s plan over `files`, one per source, on at most `nodes` scans of `batch_rows` rows.
+/// `body` planned for the native host, whose edges between slots move between threads.
+pub fn for_native(body: &str) -> String {
+    let mut job: serde_json::Value = serde_json::from_str(body).expect("a JSON job body");
+    job["host"] = "native".into();
+    job.to_string()
+}
+
+/// `body`'s plan over `files` for the native host, one file per source, on at most `nodes`
+/// scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> Result<JobPlan, String> {
+    let body = &for_native(body);
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();

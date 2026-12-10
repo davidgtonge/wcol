@@ -18,7 +18,8 @@ use wcol_exec::program::types::SortTarget;
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{
-    plan_query_graph, ExecutionPlan, OpKind, PhysicalPlannerConfig, SinkKind, WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, ExecutionPlan, OpKind, PhysicalPlannerConfig, SinkKind,
+    WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -152,7 +153,10 @@ struct Ran {
 fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     let file = std::fs::read(path).unwrap();
     let (_file, footer) = open_plan(path).unwrap();
-    let config = PhysicalPlannerConfig::default();
+    let config = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        ..PhysicalPlannerConfig::default()
+    };
     let (exec, plan) = plan_query_graph(
         sql,
         "hits_subset_500k.parquet",

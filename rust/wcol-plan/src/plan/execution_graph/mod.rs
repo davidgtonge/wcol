@@ -3,7 +3,7 @@
 //! The host runs this graph; it does not re-derive placement or HTTP vs RPC.
 
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
-use crate::plan::physical_plan::{OpKind, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::NodeProgram;
 use wcol_exec::program::types::SortKey;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -61,6 +61,8 @@ pub enum EdgeTransport {
     DoFetchWcs,
     /// One worker fragment shares the coordinator isolate. No node Durable Object.
     Colocated,
+    /// Different slots of the native host: the edge's two buffers move between threads.
+    Thread,
 }
 
 impl EdgeTransport {
@@ -70,6 +72,7 @@ impl EdgeTransport {
             Self::DoRpcWcs => 1,
             Self::DoFetchWcs => 2,
             Self::Colocated => 3,
+            Self::Thread => 4,
         }
     }
 }
@@ -261,10 +264,10 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     if from == to {
         return EdgeTransport::InProcess;
     }
-    if config.inter_do_fetch_wcs {
-        EdgeTransport::DoFetchWcs
-    } else {
-        EdgeTransport::DoRpcWcs
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs => EdgeTransport::DoRpcWcs,
+        CrossSlot::DoFetchWcs => EdgeTransport::DoFetchWcs,
+        CrossSlot::Thread => EdgeTransport::Thread,
     }
 }
 

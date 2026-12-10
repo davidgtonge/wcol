@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::refusal::Refusal;
-use crate::plan::{plan_query_graph, PhysicalPlannerConfig};
+use crate::plan::{plan_query_graph, CrossSlot, PhysicalPlannerConfig};
 use std::path::PathBuf;
 use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
 use wcol_exec::program::types::NodeId;
@@ -223,6 +223,29 @@ fn same_slot_uses_in_process_transport() {
         edge_transport(from, to, &PhysicalPlannerConfig::default()),
         EdgeTransport::InProcess
     );
+}
+
+/// Edges between slots move as the planner config says, the native host's on threads, and
+/// each transport has its own wire byte.
+#[test]
+fn cross_slot_edges_take_the_configs_transport() {
+    let cases = [
+        (CrossSlot::DoRpcWcs, EdgeTransport::DoRpcWcs, 1),
+        (CrossSlot::DoFetchWcs, EdgeTransport::DoFetchWcs, 2),
+        (CrossSlot::Thread, EdgeTransport::Thread, 4),
+    ];
+    for (cross_slot, transport, byte) in cases {
+        let config = PhysicalPlannerConfig {
+            cross_slot,
+            ..PhysicalPlannerConfig::default()
+        };
+        assert_eq!(edge_transport(SlotId(0), SlotId(1), &config), transport);
+        assert_eq!(
+            edge_transport(SlotId(1), SlotId(1), &config),
+            EdgeTransport::InProcess
+        );
+        assert_eq!(transport.wire_byte(), byte);
+    }
 }
 
 /// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes

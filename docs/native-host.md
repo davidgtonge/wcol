@@ -3,8 +3,9 @@
 Status: stages 0 to 3 approved (2026-12-06, second review), with its implementation-level fixes
 folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 1 is built
 (2026-12-10): `run_native` is the single-thread executor, and its edges move their two buffers.
-Stage 2, the threaded executor, no longer waits: cut-over deleted the old host on 2026-12-09
-(decision 9). No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
+Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
+Parquet output stay in memory. Stage 3 is built but for the budget check: native plans move
+cross-slot edges on `EdgeTransport::Thread`, and `native_run` runs a query. No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
 user's request, and its approach approved by review the same day. It is built after stage 4
 has priced a spill.
 
@@ -95,8 +96,8 @@ Checked on `reducer-v2`:
   its combiner's `bytes_for` (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
-  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`) and a
-    partition;
+  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`, and
+    `Thread` since stage 3) and a partition;
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
     the root has the slot after them.
@@ -760,7 +761,9 @@ approved, with the changes below folded in.
    - Tests:
      - exhaustive checks of the invariants on small state spaces;
      - every ClickBench query equal across tier priority and 50 seeds.
-2. **Threaded executor, after cut-over** (decision 9), which is done:
+2. **Threaded executor, after cut-over** (decision 9). **Built 2026-12-10,** but for local
+   files: spill stays in each task's memory, and reads come from sources in memory, lent the
+   scan's own read buffer (no host copy).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones;
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
@@ -770,7 +773,10 @@ approved, with the changes below folded in.
      - a full submission queue;
      - a job that spills;
      - a job that fails with reads in flight.
-3. **Planning for the native host:**
+3. **Planning for the native host.** **Built 2026-12-10,** but for the budget check, which
+   needs a scan's floor before it opens (a rows output has none yet). A job body's
+   `"host": "native"` sets the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned
+   to cross Durable Objects; `wcol::native_job` and the `native_run` command run a JSON job.
    - `EdgeTransport::Thread`;
    - the edge size rule;
    - the budget check;

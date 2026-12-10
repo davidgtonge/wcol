@@ -10,8 +10,8 @@ pub struct PhysicalPlannerConfig {
     pub max_request_bytes: u64,
     /// Max whole-fetch ReadAt requests in flight per node (matches runtime [`FetchStage`]).
     pub fetch_depth: usize,
-    /// When true, cross-slot edges use HTTP fetch egress instead of Workers RPC.
-    pub inter_do_fetch_wcs: bool,
+    /// How edges between different slots move.
+    pub cross_slot: CrossSlot,
     /// Estimated merged partial bytes above which a reduction tree may be inserted (phase 6+).
     pub reduction_tree_threshold_bytes: u64,
     /// When set, the plan ends in a Parquet sink with this many rows per row group.
@@ -33,6 +33,18 @@ pub struct PhysicalPlannerConfig {
     pub hash_aggregate: HashAggregateConfig,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
+}
+
+/// How the planner's edges between different slots move: between Durable Objects on Workers,
+/// or between threads of the native host (`docs/native-host.md` decision 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossSlot {
+    /// Workers RPC native WCS stream: the default.
+    DoRpcWcs,
+    /// Workers HTTP `fetch` egress.
+    DoFetchWcs,
+    /// The native host: the edge's buffers move between its tasks' threads.
+    Thread,
 }
 
 /// Memory budget for a hash-partitioned `GROUP BY`. The planner picks a power-of-two
@@ -69,7 +81,7 @@ impl Default for PhysicalPlannerConfig {
             // flight, and in flight plus resident at most sixteen, cap a node's read
             // buffering at 32 MiB (FetchStage::poll_host_fetch).
             fetch_depth: 8,
-            inter_do_fetch_wcs: false,
+            cross_slot: CrossSlot::DoRpcWcs,
             reduction_tree_threshold_bytes: u64::MAX,
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),

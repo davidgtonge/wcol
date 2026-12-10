@@ -24,7 +24,7 @@ pub use execution_graph::{
 };
 pub use parquet_concat::concat_program_from_footers;
 pub use physical_plan::{
-    lower_to_physical, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
+    lower_to_physical, CrossSlot, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
     WcolPhysicalPlan,
 };
 pub use query_dispatch::{catalog_from_footer, plan_query_graph, plan_query_job, plan_sql};

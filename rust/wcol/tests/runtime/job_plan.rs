@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use duckdb::duckdb_answers;
 use jobs::{
-    executors, fixture_path, footer, footer_bytes, hits_subset_path, job, json_body, json_job,
-    json_rows, native, native_answer, query, same_answer, thread_counts,
+    executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
+    json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
 use wcol::run_native::{run_native, NativeError, Order};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -24,7 +24,7 @@ use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
 use wcol_parquet::plan_footer;
-use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
@@ -162,6 +162,7 @@ fn export_plan(
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let footers = [footer(file)];
     let plan = plan_job(
@@ -376,6 +377,7 @@ fn finaliser_concat_copies_every_input_into_one_file() {
 fn distinct_group_job_plans_hash_reducers() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(DISTINCT p) AS c FROM t GROUP BY d","output":{"format":"json"},"hashReducers":2,"groupSpill":true}"#;
+    let body = &for_native(body);
     let (request, _) = job_sources(body).unwrap();
     let footers = vec![footer(&file)];
     let JobPlan::Json { exec, .. } =
@@ -1331,6 +1333,7 @@ fn late_answer(
     nodes: u32,
     run: &dyn Fn(&ExecutionPlan) -> Vec<u8>,
 ) -> String {
+    let body = &for_native(body);
     let request = late_request(file, body, nodes);
     let (job, _) = job_sources(body).unwrap();
     let JobPlan::LateJson { exec, row_cap, .. } = plan_job(
@@ -1437,6 +1440,7 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096}}}}"#
     );
+    let body = for_native(&body);
     let request = late_request(file, &body, 4);
     let (job, _) = job_sources(&body).unwrap();
     let plan = plan_job(
@@ -1663,6 +1667,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
+        let body = for_native(&body);
         let (request, _) = job_sources(&body).unwrap();
         let JobPlan::Json {
             exec,
@@ -1701,6 +1706,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let JobPlan::Json { mut exec, .. } =
         plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
@@ -1728,6 +1734,66 @@ fn run_native_fails_a_graph_missing_a_producer() {
             other => panic!("{order:?}: {other:?}"),
         }
     }
+}
+
+/// A job planned for the native host moves each edge between slots on threads, and keeps
+/// each edge within a slot in process (`docs/native-host.md` decision 5). Planned for Workers,
+/// the same job crosses Durable Objects, and the native host refuses it rather than run edges
+/// other than as they are declared.
+#[test]
+fn a_native_plan_moves_edges_between_slots_on_threads() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
+    );
+    let planned = |body: &str| {
+        let (request, _) = job_sources(body).unwrap();
+        let JobPlan::Json { exec, .. } =
+            plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, body).unwrap()
+        else {
+            panic!("expected json");
+        };
+        exec
+    };
+    let transports = |exec: &ExecutionPlan| {
+        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+            panic!("expected a graph");
+        };
+        let slot = |id: u32| tasks.iter().find(|task| task.id == id).unwrap().slot;
+        edges
+            .iter()
+            .map(|edge| (slot(edge.from) == slot(edge.to), edge.transport))
+            .collect::<Vec<_>>()
+    };
+    let native = planned(&for_native(&body));
+    let edges = transports(&native);
+    assert!(edges.contains(&(false, EdgeTransport::Thread)), "{edges:?}");
+    for (same_slot, transport) in edges {
+        let expected = if same_slot {
+            EdgeTransport::InProcess
+        } else {
+            EdgeTransport::Thread
+        };
+        assert!(
+            transport == expected || transport == EdgeTransport::Colocated,
+            "{transport:?}"
+        );
+    }
+    let workers = planned(&body);
+    assert!(transports(&workers).contains(&(false, EdgeTransport::DoRpcWcs)));
+    for executor in executors() {
+        match run_native(&workers, &[&file], executor) {
+            Err(NativeError::Graph(why)) => {
+                assert!(why.contains("planned for Workers"), "{executor:?}: {why}")
+            }
+            other => panic!("{executor:?}: {other:?}"),
+        }
+    }
+    let mars = body.replacen('{', r#"{"host":"mars","#, 1);
+    let (request, _) = job_sources(&mars).unwrap();
+    let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
+    assert!(matches!(refused, Err(why) if why.contains("unknown host")));
 }
 
 /// A threaded run whose reads fail while others are in flight fails with the read's error,
@@ -1827,6 +1893,7 @@ fn run_native_reads_long_spill_runs_back() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576,"hardGroupBytes":2097152}}"#
     );
+    let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,

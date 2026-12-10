@@ -3,6 +3,10 @@
 //! consumer on the port of its place among the consumer's edges, in plan order. A task with
 //! no outgoing edge is a sink: the run's output is what it writes on port 0.
 //!
+//! Each edge declares how it moves (`docs/native-host.md` decision 5): between threads, or in
+//! process on one slot or beside the coordinator. An edge planned to cross Durable Objects is
+//! refused, since the job was planned for Workers.
+//!
 //! Each edge's two buffers move between its producer's output port and its consumer's input
 //! port, so they are one size, [`edge_bytes`]. A task's ports of a kind share one size, so all
 //! its edges of a kind must agree; a sink's port keeps its share.
@@ -10,7 +14,7 @@
 use std::collections::HashMap;
 
 use wcol_exec::transport::port_budget::{edge_bytes, Slots};
-use wcol_plan::plan::execution_graph::{ExecutionEdge, ExecutionTask, WHOLE_STREAM};
+use wcol_plan::plan::execution_graph::{EdgeTransport, ExecutionEdge, ExecutionTask, WHOLE_STREAM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TaskPorts {
@@ -60,6 +64,15 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
         let (from, to) = (at(edge.from)?, at(edge.to)?);
         if from == to {
             return Err(format!("task {} feeds itself", edge.from));
+        }
+        match edge.transport {
+            EdgeTransport::Thread | EdgeTransport::InProcess | EdgeTransport::Colocated => {}
+            EdgeTransport::DoRpcWcs | EdgeTransport::DoFetchWcs => {
+                return Err(format!(
+                    "edge {} to {} is planned for Workers ({:?}): plan the job for the native host",
+                    edge.from, edge.to, edge.transport
+                ))
+            }
         }
         let output = if edge.partition == WHOLE_STREAM {
             0

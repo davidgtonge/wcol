@@ -912,6 +912,7 @@ fn next_size(have: usize, most: usize, factor: usize) -> usize {
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     if have >= most {
+        r.stats.spill.at_size += 1;
         return spill::start_spill(r, Then::Receive);
     }
     let to = next_size(have, most, r.config.growth_factor as usize);
@@ -1240,6 +1241,7 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
         Event::Refused(op) => match r.pending {
             Some((pending, Io::Grow { .. })) if pending == op => {
                 r.pending = None;
+                r.stats.spill.refused += 1;
                 spill::start_spill(r, Then::Receive)?;
             }
             // Only a growth may be refused: a refused write or read failed.

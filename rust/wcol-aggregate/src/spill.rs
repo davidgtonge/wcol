@@ -62,6 +62,11 @@ pub struct SpillStats {
     pub merged: Volume,
     /// Runs passes read, each once a pass: the records taken from them and the bytes read.
     pub read: Volume,
+    /// Spills started while receiving because the host refused to grow the table.
+    pub refused: u64,
+    /// Spills started while receiving because the table was already at its planned size.
+    /// The rest of `spilled.runs` are the resident groups spilled once the streams end.
+    pub at_size: u64,
     /// Passes over runs that send output: two when a rank counts the groups first.
     pub final_passes: u64,
     /// Distinct keys a final pass over runs put in output frames: its groups, or its
@@ -85,6 +90,8 @@ impl SpillStats {
         self.spilled.absorb(other.spilled);
         self.merged.absorb(other.merged);
         self.read.absorb(other.read);
+        self.refused += other.refused;
+        self.at_size += other.at_size;
         self.final_passes += other.final_passes;
         self.output_keys += other.output_keys;
         self.peak_run_bytes += other.peak_run_bytes;

@@ -282,6 +282,8 @@ macro_rules! spill {
             "spilled": volume(s.spilled.runs, s.spilled.records, s.spilled.bytes),
             "merged": volume(s.merged.runs, s.merged.records, s.merged.bytes),
             "read": volume(s.read.runs, s.read.records, s.read.bytes),
+            "refused": s.refused,
+            "at_size": s.at_size,
             "final_passes": s.final_passes,
             "output_keys": s.output_keys,
             "peak_run_bytes": s.peak_run_bytes,

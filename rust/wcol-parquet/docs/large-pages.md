@@ -1,7 +1,7 @@
 # Large pages: design
 
-Status: proposed. Nothing is built yet. Code references are to scanner v2 on the
-`scanner-v2-integration` branch (the `wcol-phase6` checkout). This work follows phase 6.
+Status: proposed. Nothing is built yet. Code references are to the scanner,
+`rust/wcol-parquet`.
 
 ## Why
 
@@ -19,7 +19,7 @@ Some writers make that sum large:
   `data/hits_subset_500k.parquet`, `Title`'s pages decompress to 27 MB from 5.3 MB of Snappy,
   `Referer`'s to 10 MB and `URL`'s to 9 MB. All 105 columns' pages at once take 59 MiB, against
   a scan limit of 60 MiB.
-- **On that subset, every query except Q23 fits today** ([docs/scanner-v2-integration.md](../../../docs/scanner-v2-integration.md)).
+- **On that subset, every query except Q23 fits**, as measured when the scanner joined the engine.
   The footer sizes one-page chunks exactly. Q23 is over before its pages are counted.
 - **Other DuckDB files fail.** Longer strings, or larger row groups (DuckDB's `ROW_GROUP_SIZE`),
   make pages larger than the room left after reads, strings and dictionaries. A string column

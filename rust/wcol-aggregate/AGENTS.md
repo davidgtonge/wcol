@@ -1,4 +1,4 @@
-# Reducer v2: agent guidelines
+# wcol-aggregate: agent guidelines
 
 These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 
@@ -25,13 +25,13 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - A reducer never holds more than `Reducer::bytes_for(&config)`: its table at the config's size, its spill and merge blocks, and the one old buffer a growing part holds beside its new one, bounded by arithmetic (each part grows from at most half its size; the index is freed before its new one is allocated). One opened at full size that spills holds exactly that. `Reducer::new` opens with less: a table of `start_groups`, and no spill or merge blocks. `step` allocates only to grow the part of the table that ran out, to about double and at most the config's size, and those blocks at the first spill.
 - A table that grows spills exactly where one opened at full size does: the same runs, spilled bytes and output.
 - Allocation is fallible: an oversized config returns `ConfigError::TooLarge` before allocating, and allocator refusal returns `ConfigError::OutOfMemory` from `new`, or fails the reducer with `Error::OutOfMemory` from `step`, after which nothing reads its table.
-- Output matches the engine's own partial merge (`merge_partial_snapshots`) under fragmentation, interleaving, tiny tables, spills, stale completions and I/O failures.
+- Output matches the oracle's partial merge (`merge_partial_snapshots` in `tests/common/partials.rs`, the merge the old engine ran) under fragmentation, interleaving, tiny tables, spills, stale completions and I/O failures.
 - A spill run counts only once sealed; merged runs are discarded; no run outlives the job.
-- Every encoded frame fits the payload limit in the worst case (`frame::fits`). `frame::open` checks a whole frame once, and no frame it accepts makes decoding panic; the engine reads and writes frames through `wcol_exec::tasks::reduce::frames`.
-- Every key is canonical bytes (numeric parts, then string parts), at most `Schema::max_key_bytes` long: a longer one fails decoding, so every group fits a frame of its own. String keys match the engine's merge under the same fragmentation, small arenas and spills as numeric keys.
-- Every output partial carries the label `Config::limit` implies, stamped as the engine's reducer stamps it; inputs' labels are ignored, as the engine ignores them.
-- COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the engine's reducer outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the engine stamps it: no limit, offset 0.
-- A ranked query outputs exactly the groups the engine's reducer keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go to the smaller canonical key; nothing is cut when the engine cuts nothing.
+- Every encoded frame fits the payload limit in the worst case (`frame::fits`). `frame::open` checks a whole frame once, and no frame it accepts makes decoding panic; the reduce task reads and writes frames through `wcol_exec::tasks::reduce::frames`.
+- Every key is canonical bytes (numeric parts, then string parts), at most `Schema::max_key_bytes` long: a longer one fails decoding, so every group fits a frame of its own. String keys match the oracle's merge under the same fragmentation, small arenas and spills as numeric keys.
+- Every output partial carries the label `Config::limit` implies, stamped as the oracle stamps it; inputs' labels are ignored, as the oracle ignores them.
+- COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the oracle outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the oracle stamps it: no limit, offset 0.
+- A ranked query outputs exactly the groups the oracle keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go to the smaller canonical key; nothing is cut when the oracle cuts nothing.
 - A spill run read back with a key too long for any group, a record whose check does not match, a record it ends partway through, or a record out of merge order (a block read from the wrong place) fails the job with `Error::CorruptRun` before that record is used.
 
 ## Working on this crate
@@ -41,7 +41,7 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - Read-ahead (several outstanding operations) is deferred to phase 4.
 - Commands, from this directory:
   - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
-  - Native benchmark against the engine reducer: `cargo run --release --example bench --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1' -- 4`
+  - Native benchmark: `cargo run --release --example bench --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1' -- 4`
   - Wasm: `cargo +stable build --release --example wasm_mem --target wasm32-wasip1` (the pinned toolchain has no `wasm32-wasip1`), then run it under Node's WASI (V8, as in Workers) or `wasmtime -W max-memory-size=134217728 … oom`.
   - Unit tests as 32-bit Wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo +stable test --lib --target wasm32-wasip1`
 - Benchmarks on battery or in Low Power Mode run about half speed; a sleeping laptop stalls them.

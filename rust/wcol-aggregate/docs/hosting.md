@@ -24,7 +24,7 @@ Checked in `wcol-engine`, `wcol-plan` and the TypeScript host:
   aggregates, `skip`, `fetch`, `rank`, the hard group budget, and, with spill on, the spill
   target and the partition. Planner hints come from the job body (`apply_planner_hints`), which
   the coordinator passes through unchanged.
-- **The node DO** runs it with `runProgram` → `runWcolEngine` on the engine's stream pool
+- **The node DO** runs it with `runProgram` → `runStreamPool` on the engine's stream pool
   (`wcs_sp_open_graph`, `wcol-engine-v2/src/stream_pool.rs`). The pool owns fixed input slots (one per scan
   edge, 16–64 KiB) and output slots; its `Driver` is `Echo` or `Graph(GraphHost)`.
 - **`GraphHost::open_hash_reducer`** (`exec/graph_host/hash.rs`) decodes the spec and builds an

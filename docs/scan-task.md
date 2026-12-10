@@ -4,7 +4,7 @@ Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 buil
 2026-12-06. Step 5 built for rows to the coordinator, ahead of steps 3 and 4, so the native host
 can run v2 row jobs first; committed 2026-12-06. Step 3 built and committed 2026-12-06, with the range-sort fix. Step 4 built
 2026-12-06, uncommitted. Stage 3 of
-[one-host.md](../rust/wcol-reducer-v2/docs/one-host.md) (on `reducer-v2`), built by the scanner
+[one-host.md](../rust/wcol-aggregate/docs/one-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
 
@@ -135,8 +135,8 @@ Checked in `wcol-phase6`:
    - `open_fragment_graph` refuses `Scan::V2` with `SCANNER_V2_ON_OLD_HOST`, and `job_plan`'s
      scanner v2 test checks it.
    - The removed tests (`scanner_v2_source.rs` and the v2 cases in `finalize_job.rs` and
-     `plan_execution_equivalence.rs`, and the export test in `job_plan.rs`) are kept in
-     [scan-task-tests/](scan-task-tests/README.md), to rebuild them on the scan task.
+     `plan_execution_equivalence.rs`, and the export test in `job_plan.rs`) were kept to be
+     rebuilt on the scan task: step 2 of [crate-layout.md](crate-layout.md) ported them.
 
 ## Steps
 
@@ -627,7 +627,7 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     `scan_split` source time, 1 node, in ms: S1 222–228 → 123–127, S9 461–467 → 279–280,
     Q20 222–226 → 125–127, Q33 221–230 → 127–129. Q20's LIKE filter is 106–110 ms of what
     remains.
-  - `docs/large-pages.md`'s streaming plan, a 64 KiB history window, would need the piece's
+  - `rust/wcol-parquet/docs/large-pages.md`'s streaming plan, a 64 KiB history window, would need the piece's
     overrun to stay within its window.
   - **`snap` was measured and not taken.**
     - The review session's harness ran `snap` 1.1.2's raw decoder on the same pages, at load
@@ -872,7 +872,7 @@ builds, the workspace tests and the `run_native` tests. Deferred:
 
 ## Scanner v2 review, deferred until after the first v2 benchmark (2026-12-06)
 
-A review of `rust/wcol-scanner-v2` scored it 7.4 of 10. Its one bug, footer-sized string
+A review of the scanner (`rust/wcol-parquet`) scored it 7.4 of 10. Its one bug, footer-sized string
 regions too small for a short column beside a long one, is being fixed now. The rest waits
 until the v2 host's first benchmark against DuckDB, unless an item blocks that path or is a
 one-line fix. Line numbers are as of the review.
@@ -890,7 +890,7 @@ one-line fix. Line numbers are as of the review.
    `footer`, `codec::Codec`, `column::{ColumnError, Entries, Problem}`, `schedule::Op`,
    `encoding::Physical` and root items. Some items are `pub` only for tests:
    `ChunkReader::rows_left` and `Arena::page`, plus `Header::decompress` and
-   `Decompressor::decompress`, the whole-slice path `docs/scanner.md` says goes.
+   `Decompressor::decompress`, the whole-slice path `rust/wcol-parquet/docs/scanner.md` says goes.
 6. State: `Scanner`'s fields are flat (lib.rs:253-285).
    - The row-group-major chunk layout is relied on, but never stated or asserted.
    - `Progress::Idle` repeats `row_groups.is_empty()`.

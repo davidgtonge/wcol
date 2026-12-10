@@ -8,7 +8,7 @@ user's request, and its approach approved by review the same day. It is built af
 has priced a spill.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
-on top of the v2 host ([one-host.md](../rust/wcol-reducer-v2/docs/one-host.md)), and changes it
+on top of the v2 host ([one-host.md](../rust/wcol-aggregate/docs/one-host.md)), and changes it
 where the code already answers a question differently. Code references are to `reducer-v2` as
 of 2026-12-06, unless they name the scanner fork's branch.
 
@@ -57,7 +57,7 @@ The v2 host makes that small:
 
 Checked on `reducer-v2`:
 
-- **`StreamPoolSession`** (`rust/wcol-engine-v2/src/stream_pool.rs`):
+- **`StreamPoolSession`** (`rust/wcol-exec/src/transport/stream_pool.rs`):
   - **Ports:** up to 128 input and 128 output, each holding one buffer (`SlotBuf`).
   - **Input:** `input_free`, `input_commit`, `input_end` and `input_absent`.
   - **Output:** `output_len`, `output_ptr`, `output_release` and `output_done`.
@@ -79,19 +79,19 @@ Checked on `reducer-v2`:
   - The consumer may receive a frame in pieces. The reducer copies each piece into v2's stream
     buffer (`stream_pool.rs:722`).
   - A frame is at most `MAX_FRAME`: 64 KiB of payload and a 32-byte header
-    (`wcol-reducer-v2/src/stream.rs`).
+    (`wcol-aggregate/src/stream.rs`).
 - **End of input cannot overtake data.** `input_end` refuses a slot that still holds bytes, and
   the driver reports a stream's end only once its slot is empty (`next_reducer_v2_input`).
 - **Port budgets** (`port_budget.rs`, `port-budget.ts`): each kind of buffer has a fixed total
   per task, split across its ports as a power of two between a floor and a ceiling:
   - inputs: 4 MiB, 16 to 64 KiB each;
   - outputs: 8 MiB, 32 to 128 KiB each.
-- **Task memory** ([task-memory.md](../rust/wcol-reducer-v2/docs/task-memory.md), proposed): one
+- **Task memory** ([task-memory.md](../rust/wcol-aggregate/docs/task-memory.md), proposed): one
   pure sum per reducer task, `task_bytes`. It is v2's `bytes_for`, the spill part buffer and the
   task's own port slots.
 - **Scan sizing**, on the scanner fork's branch (`scanner-v2-integration`,
   `program/scan_v2.rs`): `scan_bytes` against `SCAN_BYTES_LIMIT` (60 MiB). The scan task adds
-  its combiner's `bytes_for` (`wcol-reducer-v2/src/combine.rs`).
+  its combiner's `bytes_for` (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
   - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`) and a
@@ -99,7 +99,7 @@ Checked on `reducer-v2`:
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
     the root has the slot after them.
-- **Prior art:** the container reducer (`rust/wcol-reducer/src/main.rs`) feeds its inputs
+- **Prior art:** the container reducer (`rust/wcol-reducer-server/src/main.rs`) feeds its inputs
   through `std::sync::mpsc::sync_channel`.
 - **Features:** `wcol-plan` and `wcol-engine-v2` both have a `native` feature. The coordinator
   Wasm depends on `wcol-plan`, so threads must stay behind it.

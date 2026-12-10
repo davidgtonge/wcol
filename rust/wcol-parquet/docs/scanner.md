@@ -277,7 +277,7 @@ not change it.
 
 ## Changed for integration (phase 6, step 1)
 
-What `docs/scanner-v2-integration.md` at the repository root asks of the crate, built
+What joining the engine asked of the crate, built
 2026-12-05:
 
 - **Reads land in place.** `Action::Read { op, offset, len }` lends nothing; the host fills
@@ -330,7 +330,7 @@ all, column by column      105      738.1       197.9    0.27          211.7    
   whoever reads the rows; the reducer can group by the ids without it.
 - **Every column in one scan** takes 209 to 211 ms, against 227 to 242 ms, still in 49 batches.
 
-## Changed for lending (step 1 of `docs/scanner-v2-lending.md`)
+## Changed for lending (2026-12-05)
 
 Built and signed off 2026-12-05, so that the engine can read a batch where the scanner decoded it. The
 `Output::data()`, `Data` and `Lookup` of step 1 above are gone.

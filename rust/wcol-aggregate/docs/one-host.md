@@ -208,17 +208,17 @@ source → filter → project → top-k / limit ══════════�
 
 ## Who builds what
 
-- **This crate's session** (`rust/wcol-reducer-v2` and `rust/wcol-engine-v2`): the combiner
+- **This crate's session** (`rust/wcol-aggregate` and `rust/wcol-exec`): the combiner
   (stage 2, done), the finaliser's program, and the finaliser task (stage 4).
 - **The scanner v2 fork** (`wcol-phase6`): the scan task (stage 3), both outputs, and the scan
   program with `ScanOutput`, in `wcol-engine-v2`. It codes against the combiner's API as built: `bytes_for`, `new`,
   `pass`, `add`, `is_empty`, `flush` and `next_frame` (see stage 2 detail). It does not touch
-  `rust/wcol-reducer-v2`.
+  `rust/wcol-aggregate`.
 - The stage 1 planner emits both programs; who builds it is still to be decided.
 
 ## Crate layout
 
-Everything the v2 host adds to the engine goes in `rust/wcol-engine-v2`, so it can be read on
+Everything the v2 host adds to the engine goes in `rust/wcol-exec`, so it can be read on
 its own, and cut-over deletes the old host from `wcol-engine` without touching it.
 
 - **`wcol-engine-v2` reaches the engine only through `wcol_engine::for_v2`** (`for_v2.rs`): one

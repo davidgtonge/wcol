@@ -65,7 +65,7 @@ Nothing is rejected on this number yet: there is no isolate ceiling to check aga
 - `wcol-engine-v2` (stream pool sizing): `slot_kib(ports)`, the rule `port-budget.ts` has today.
 - `wcol-plan` execution graph: each reducer task's slot KiB and planned bytes; the
   builder computes them where it calls `config`.
-- `cloudflare/src/node/program.ts`, `src/runtime/host/run-wcol-engine.ts`: open the pool with
+- `cloudflare/src/node/program.ts`, `src/runtime/host/run-stream-pool.ts`: open the pool with
   the plan's slot sizes; report planned bytes in `task_profile`.
 - `src/runtime/host/port-budget.ts`: input and output slot rules removed.
 

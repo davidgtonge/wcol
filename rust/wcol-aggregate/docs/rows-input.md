@@ -121,8 +121,7 @@ plan change.
   - `pass_through(view, selection, aggs, route)`: one-row partials per partition, per batch.
   - It reads the batch as `AggregateOp` does (`ops/aggregate/mod.rs:202`): a `WcolBatch<'a>`
     view and the filter's selection. That is `item.view(..)` and `item.selection()` of a
-    `WcolStreamItem`, whether the rows are owned or lent by scanner v2
-    (`docs/scanner-v2-lending.md` on that branch).
+    `WcolStreamItem`, whether the rows are owned or lent by the scanner.
   - It encodes its partials at once and keeps no rows. So it needs no `into_owned()` and adds
     no copy under either scanner.
   - No table, no spill, and no flush budget: memory is one batch's partials.

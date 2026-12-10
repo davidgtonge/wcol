@@ -19,12 +19,16 @@ POST /jobs ─► coordinator DO ─► plans the SQL into a graph of tasks
 
 | Path | What it is |
 |---|---|
-| `rust/wcol-engine` | Execution engine: Parquet decode, columnar batches, operators, the graph host that runs a task's fragment, spill |
+| `rust/wcol-data` | Batches, column views, dictionaries, the catalog and the WCS wire between tasks |
+| `rust/wcol-predicate` | Predicate compile and filter kernels |
+| `rust/wcol-parquet` | The Sans-I/O Parquet scanner, the footer plan and the Parquet writer |
+| `rust/wcol-aggregate` | The group table, aggregates and sketches, the combiner, partial frames, spill and merge |
+| `rust/wcol-exec` | The stream pool and its tasks (scan, reduce, finalise), their programs and kernels, and the Wasm exports |
 | `rust/wcol-plan` | SQL parser, logical and physical planner, job planning. Runs in the coordinator |
-| `rust/wcol` | Facade over the two, and the Rust test suite |
+| `rust/wcol` | Native entry points (`run_native`, the benchmark), and the end-to-end Rust tests |
 | `rust/wcol-node-wasm` | Wasm for scan and reducer Durable Objects (no planner) |
 | `rust/wcol-coordinator-wasm` | Wasm for the coordinator: planning and the finalizer |
-| `rust/wcol-reducer` | Native hash reducer served over HTTP, for container reducers |
+| `rust/wcol-reducer-server` | Native hash reducer served over HTTP, for container reducers |
 | `src/runtime` | TypeScript host: feeds bytes and streams to the Wasm and runs the task graph. No SQL or column logic |
 | `cloudflare/src` | The Workers: the coordinator and node Durable Objects, the container reducer class, the HTTP API |
 | `cloudflare/console` | A browser console: submit queries, watch the graph run, see bytes and cost |
@@ -52,7 +56,7 @@ npm run lint:rust      # rustfmt and clippy
 
 `npm run test:slow` runs the long spill tests. `npm run clickbench:local` runs ClickBench queries on Miniflare against a local Parquet file: `data/hits_subset_500k.parquet` by default, or a path passed after `--`. The repository includes that 500k-row sample of the ClickBench hits table.
 
-`npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). `npm run build:node-wasm:zstd` builds it with Parquet zstd pages (codec 6, from CC-MAIN-2026-30). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The same decoders are `wcol-engine` features: `cargo test -p wcol-engine --features gzip` and `--features zstd`. Pass `gzip,zstd` to the build script for both.
+`npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The decoder is the `gzip` feature of `wcol-parquet`, on by default there: `cargo test -p wcol-parquet` tests it, and `--no-default-features` tests without it. Zstd pages (codec 6, Common Crawl from CC-MAIN-2026-30) do not decode yet.
 
 ## Deploy to Cloudflare
 

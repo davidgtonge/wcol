@@ -177,7 +177,7 @@ Do not introduce:
 
 Use plain functions, data structures and narrow interfaces.
 
-Reuse existing WCOL primitives, particularly `GraphHost`, `LinearColocatedGraph`, WCS and the executable physical graph.
+Reuse existing WCOL primitives, particularly the stream pool (`StreamPoolSession`) and its task programs, WCS frames and the executable physical graph.
 
 Before adding an abstraction, check whether an existing concept already handles the responsibility.
 

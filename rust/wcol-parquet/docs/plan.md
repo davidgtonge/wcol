@@ -1,15 +1,15 @@
 # Scanner v2: plan
 
 Status: approved 2026-12-04. Phases 1 to 5 are built and signed off; phase 5's measurements
-are in `rust/wcol-scanner-v2/docs/baseline.md`. Zstd pages do not decode yet. Where the build departs from this plan,
-`rust/wcol-scanner-v2/docs/scanner.md` says so.
+are in `docs/baseline.md`. Zstd pages do not decode yet. Where the build departs from this plan,
+`docs/scanner.md` says so.
 
 Scanner v2 replaces the Parquet decode path in `wcol-engine/src/formats/parquet` (about 8,800
 lines) and the decode half of `ops/parquet_source.rs`. It is built the way reducer v2 was: a
-standalone, Sans-I/O crate (`rust/wcol-scanner-v2`), file by file with sign-off, tested against
+standalone, Sans-I/O crate (`rust/wcol-parquet`), file by file with sign-off, tested against
 the current scanner as an oracle, then integrated behind the existing source operator, and the
 superseded code deleted. The principles are the repository's `AGENTS.md` and reducer v2's
-`rust/wcol-reducer-v2/AGENTS.md`.
+`rust/wcol-aggregate/AGENTS.md`.
 
 ## What is wrong with the current scanner
 
@@ -110,7 +110,7 @@ For `C` columns in the scan:
   compacted in place when its end is reached. Batches never cross row groups. Sized by the
   planner from the largest row group's uncompressed size (59 MiB for the hits subset, whose
   chunks are single pages), or from page sizes when the file has a page index. See
-  `rust/wcol-scanner-v2/docs/pages-and-codecs.md` (approved 2026-12-03).
+  `docs/pages-and-codecs.md` (approved 2026-12-03).
 - **Dictionaries:** one dictionary arena for the scan, `dictionary_bytes` in all, shared by
   every column. A row group whose dictionaries don't fit is an explicit error. Spilling a
   dictionary is out of scope.
@@ -131,7 +131,7 @@ the start.
   buffers in range order.
 - The scanner plans its own reads from the footer, in the order its pages are needed, with
   the planner's request size and gap as its `Config` (decided 2026-12-04, see
-  `rust/wcol-scanner-v2/docs/scanner.md`). The planner keeps counting requests for placing
+  `docs/scanner.md`). The planner keeps counting requests for placing
   work.
 - Pages stream into the page arena, decompressed as their bytes arrive, so no compressed page
   is held whole and a read buffer is freed once its bytes are used. Reading ahead may hold at

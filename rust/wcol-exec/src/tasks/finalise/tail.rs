@@ -4,10 +4,10 @@
 //! coordinator's slot, client JSON.
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
-//! sort holds them all until the end. So does a late read's
-//! join, which puts its column groups' rows back together by row id. A merge pushes every group
-//! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
-//! tail may only project.
+//! sort holds them all until the end. So does a late read's join, which puts its column groups'
+//! rows back together by row id. A merge's final values take its leading sort and limit
+//! ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one batch; rows come a
+//! slot's batches at a time. A stream holds no more than a frame, so its tail may only project.
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
@@ -49,7 +49,7 @@ impl Tail {
     /// refuses a sort or a join, which would hold its whole input, and a limit, which a shard
     /// export never takes.
     pub(crate) fn open(
-        steps: &[CoordinatorStep],
+        steps: &[&CoordinatorStep],
         streamed: bool,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {

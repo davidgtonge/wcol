@@ -3,10 +3,11 @@
 //! [row tail](super::tail), whose rows or Parquet bytes leave on output port 0. Its input
 //! ([`FinaliseInput`]) is one of two:
 //!
-//! - **Merge**: a reducer merges the producers' frames, then its output's values go to the
-//!   tail. Its table is sized to the planned group target as a reducer's is, and past it the
-//!   task spills as a reducer does, the coordinator serving the runs. A host that cannot
-//!   serve spill refuses the first operation, which fails the task.
+//! - **Merge**: a reducer merges the producers' frames, then its output's values, in the
+//!   plan's order and no more than its limit keeps, go to the tail. Its table is sized to the
+//!   planned group target as a reducer's is, and past it the task spills as a reducer does,
+//!   the coordinator serving the runs. A host that cannot serve spill refuses the first
+//!   operation, which fails the task.
 //! - **Stream**: one reducer's final groups, each frame's values sent as it lands. No table, so
 //!   no bound on the input.
 //! - **Rows**: each producer's row frames, decoded with that producer's dictionaries, each
@@ -17,13 +18,14 @@ use std::collections::HashMap;
 
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{StreamState, MAX_FRAME};
+use wcol_aggregate::table::Batch;
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;
 
 use super::tail::Tail;
-use super::values::{FinalValues, ValuesError};
+use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
@@ -56,7 +58,7 @@ impl From<FinaliseError> for WcolError {
 
 /// The reducer config of a merging finaliser of `program` and `spill_target`, on a host whose group
 /// target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with no LIMIT or
-/// rank, as the tail sorts and limits.
+/// rank, as its final values sort and limit.
 pub fn config(
     program: &FinaliseProgram,
     spill_target: u64,
@@ -80,8 +82,9 @@ pub fn config(
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's
 /// ([`reduce::task_bytes`]), a stream's one frame buffer, or rows' part of a frame a port.
-/// The final values and the row tail allocate on top of this: a merge's bounded by
-/// its output, a stream's by a frame, rows' by a slot unless a sort holds them all.
+/// The final values and the row tail allocate on top of this: a merge's bounded by a frame
+/// when it streams, by its limit and a frame, or by its output when it sorts every group; a
+/// stream's by a frame; rows' by a slot unless a sort holds them all.
 pub fn task_bytes(
     program: &FinaliseProgram,
     budget_share: u32,
@@ -106,11 +109,11 @@ pub fn task_bytes(
     }
 }
 
-/// A merging finaliser: its reducer, and its output's groups until it finishes.
+/// A merging finaliser: its reducer, and the groups of its output its order keeps.
 pub(crate) struct Merge {
     pub(crate) reduce: ReduceTask,
     /// The groups of the reducer's output frames so far, as final values.
-    pub(crate) payloads: FinalValues,
+    pub(crate) values: FinalValues,
 }
 
 /// A streaming finaliser: its one producer's frames, and each frame's final values.
@@ -142,7 +145,8 @@ enum RowPort {
 pub(crate) enum Input {
     /// Boxed: a reducer is many times a stream's state.
     Merge(Box<Merge>),
-    Stream(Stream),
+    /// Boxed: its final values and stream state are many times a row finaliser's.
+    Stream(Box<Stream>),
     Rows(Rows),
 }
 
@@ -174,17 +178,27 @@ impl FinaliseTask {
                 program.producer_count
             )));
         }
+        // A merge's final values take its leading sort and limit; the tail runs the rest.
+        let (order, steps) = match program.input {
+            FinaliseInput::Merge { .. } => {
+                GroupOrder::split(&program.steps).map_err(FinaliseError::Tail)?
+            }
+            FinaliseInput::Stream | FinaliseInput::Rows => {
+                (GroupOrder::KEYS, program.steps.iter().collect())
+            }
+        };
         let streamed = program.input == FinaliseInput::Stream;
-        let mut tail = Tail::open(&program.steps, streamed, slot_bytes)?;
+        let mut tail = Tail::open(&steps, streamed, slot_bytes)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,
                 partition,
             } => {
                 let config = config(program, spill_target, budget_share)?;
-                let payloads = FinalValues::new(config.schema.output().clone());
+                let values = FinalValues::new(config.schema.output().clone(), order)
+                    .map_err(FinaliseError::Tail)?;
                 let reduce = ReduceTask::new(config, partition)?;
-                Input::Merge(Box::new(Merge { reduce, payloads }))
+                Input::Merge(Box::new(Merge { reduce, values }))
             }
             FinaliseInput::Stream => {
                 let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
@@ -192,10 +206,10 @@ impl FinaliseTask {
                 if schema.pairs() {
                     return Err(FinaliseError::StreamOfPairs.into());
                 }
-                Input::Stream(Stream {
-                    values: FinalValues::new(schema),
+                Input::Stream(Box::new(Stream {
+                    values: FinalValues::new(schema, order).map_err(FinaliseError::Tail)?,
                     stream: StreamState::new(vec![0; MAX_FRAME].into_boxed_slice()),
-                })
+                }))
             }
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
@@ -219,12 +233,40 @@ impl FinaliseTask {
 }
 
 impl Merge {
-    /// The reducer has finished: its groups' final values, and the end, go to `tail`.
-    pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<(), FinaliseError> {
-        let batch = self.payloads.take().map_err(FinaliseError::Values)?;
-        tail.push(batch)?;
-        tail.end()
+    /// Offer `groups`, the reducer's next output frame, to `values`: whether they took it,
+    /// which they do whole or not at all. Not while `tail` holds rows the host has yet to
+    /// write, so the tail holds no more than one take's rows.
+    pub(crate) fn offer(
+        values: &mut FinalValues,
+        tail: &mut Tail,
+        groups: Batch<'_>,
+    ) -> Result<bool, FinaliseError> {
+        if tail.sink.pending_port().is_some() {
+            return Ok(false);
+        }
+        values.push_groups(groups).map_err(FinaliseError::Values)?;
+        send_streamed(values, tail)?;
+        Ok(true)
     }
+
+    /// The reducer has finished: the rows its order keeps, and the end, go to `tail`.
+    pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<(), FinaliseError> {
+        send_rest(&mut self.values, tail)
+    }
+}
+
+/// An order that streams sends each frame's rows to `tail` as the frame lands.
+fn send_streamed(values: &mut FinalValues, tail: &mut Tail) -> Result<(), FinaliseError> {
+    if values.streams() {
+        tail.push(values.take().map_err(FinaliseError::Values)?)?;
+    }
+    Ok(())
+}
+
+/// The last frame has landed: the rows `values` still hold, and the end, go to `tail`.
+fn send_rest(values: &mut FinalValues, tail: &mut Tail) -> Result<(), FinaliseError> {
+    tail.push(values.take().map_err(FinaliseError::Values)?)?;
+    tail.end()
 }
 
 /// What a streaming finaliser did with its stream.
@@ -245,13 +287,15 @@ impl Stream {
                 if frame.kind == stream::FrameKind::Partial {
                     let payload = stream::payload(&self.stream, frame);
                     self.values.push(payload).map_err(FinaliseError::Values)?;
-                    tail.push(self.values.take().map_err(FinaliseError::Values)?)?;
+                    send_streamed(&mut self.values, tail)?;
                 }
                 stream::consume(&mut self.stream, frame);
                 Ok(Streamed::Frame)
             }
             stream::StreamStatus::NeedBytes => Ok(Streamed::NeedBytes),
-            stream::StreamStatus::Ended => tail.end().map(|()| Streamed::Ended),
+            stream::StreamStatus::Ended => {
+                send_rest(&mut self.values, tail).map(|()| Streamed::Ended)
+            }
             stream::StreamStatus::Invalid(e) => Err(FinaliseError::Stream(format!("{e:?}"))),
         }
     }

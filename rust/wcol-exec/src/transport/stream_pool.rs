@@ -44,9 +44,6 @@ pub struct PipelineStats {
     /// Bytes a task copied out of its input slots: frames a slot's end cuts, which a reducer
     /// or finaliser carries (copy 2), and every row frame a row finaliser reads (copy 5).
     pub input_copy_bytes: u64,
-    /// Bytes a task encoded into its own frame buffer, then copied into an output slot: row
-    /// frames (copy 4). A reducer encodes its frames straight into the slot.
-    pub output_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,
     /// Scan memory reserved, each part's largest across scans.
@@ -65,7 +62,6 @@ impl PipelineStats {
         self.reduce_output_ns += other.reduce_output_ns;
         self.read_copy_bytes += other.read_copy_bytes;
         self.input_copy_bytes += other.input_copy_bytes;
-        self.output_copy_bytes += other.output_copy_bytes;
         self.scanner += other.scanner;
         self.scan_memory = self.scan_memory.larger(other.scan_memory);
     }
@@ -444,15 +440,6 @@ impl StreamPoolSession {
         }
     }
 
-    /// Bytes the task copied from its own frame buffer into its output slots.
-    fn output_copy_bytes(&self) -> u64 {
-        match &self.driver {
-            Driver::Finalise(f) => f.tail.sink.copied(),
-            Driver::Scan(scan) => scan.task.output_copied(),
-            Driver::Reduce(_) | Driver::Echo { .. } | Driver::PageCopy(_) => 0,
-        }
-    }
-
     pub fn error(&self) -> Option<&str> {
         self.error.as_ref().map(WcolError::as_str)
     }
@@ -462,7 +449,6 @@ impl StreamPoolSession {
         let copied = PipelineStats {
             read_copy_bytes: self.read_copy_bytes,
             input_copy_bytes: self.input_copy_bytes(),
-            output_copy_bytes: self.output_copy_bytes(),
             ..PipelineStats::default()
         };
         match &self.driver {

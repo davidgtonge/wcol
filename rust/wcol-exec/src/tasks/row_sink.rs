@@ -252,17 +252,6 @@ impl RowSink {
         }
     }
 
-    /// Bytes of row frames copied from the egress' own buffers into the ports' slots.
-    pub(crate) fn copied(&self) -> u64 {
-        match self {
-            Self::Coordinator(egress) => egress.copied(),
-            Self::Ranges { ports, .. } => ports.iter().map(|port| port.egress.copied()).sum(),
-            Self::Parquet { .. } | Self::Resident(_) => 0,
-            #[cfg(feature = "coordinator")]
-            Self::Json(_) => 0,
-        }
-    }
-
     /// The first port with bytes waiting.
     pub(crate) fn pending_port(&self) -> Option<u32> {
         match self {

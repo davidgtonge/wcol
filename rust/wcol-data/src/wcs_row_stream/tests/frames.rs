@@ -1,7 +1,7 @@
 use super::*;
 
-/// Frames are cut to the slot and written whole: a slot short of the next frame takes none of
-/// it. The egress holds that one frame, not the batches still to send.
+/// Frames are cut to the slot and written whole, straight into it: a slot short of the next
+/// frame takes none of it.
 #[test]
 fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
     const PARTITIONS: usize = 16;
@@ -12,20 +12,21 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
         .map(|_| RowBatchWcsEgress::with_frame_bytes(SLOT))
         .collect();
     let mut wires = vec![Vec::new(); PARTITIONS];
-    let mut peak_pending = 0usize;
-    let mut delivered = 0usize;
+    let mut frames = 0usize;
     let mut slot = [0u8; SLOT];
     let mut drain = |egress: &mut RowBatchWcsEgress, wire: &mut Vec<u8>| {
         while egress.has_pending_output() {
-            assert_eq!(egress.poll_write(&mut []).unwrap(), 0);
-            let frame = egress.pending_bytes();
-            assert!(frame > 0 && frame <= SLOT, "a frame of {frame} bytes");
-            peak_pending = peak_pending.max(frame);
-            assert_eq!(egress.poll_write(&mut slot[..frame - 1]).unwrap(), 0);
-            assert_eq!(egress.poll_write(&mut slot).unwrap(), frame);
-            assert_eq!(egress.pending_bytes(), 0);
+            // The shortest slot that takes the next frame is exactly that frame long.
+            let mut written = 0;
+            let frame = (0..=SLOT)
+                .find(|&len| {
+                    written = egress.poll_write(&mut slot[..len]).unwrap();
+                    written > 0
+                })
+                .expect("every frame fits the slot");
+            assert_eq!(written, frame);
             wire.extend_from_slice(&slot[..frame]);
-            delivered += frame;
+            frames += 1;
         }
     };
     for batch in 0..BATCHES {
@@ -45,10 +46,7 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
         egress.push_end_partition(part as u32).unwrap();
         drain(egress, &mut wires[part]);
     }
-    assert!(
-        delivered > peak_pending * 4 * PARTITIONS,
-        "peak pending {peak_pending} tracked one frame, delivered {delivered}"
-    );
+    assert!(frames > 4 * PARTITIONS, "{frames} frames");
     for wire in &wires {
         let mut at = 0usize;
         let mut sequence = 0u32;

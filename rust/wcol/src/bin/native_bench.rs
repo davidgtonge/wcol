@@ -405,7 +405,6 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[Graph]) -> Value {
                 "edge_moves": graphs.iter().map(|graph| graph.run.edge_moves).sum::<u64>(),
                 "read_bytes": pipeline.read_copy_bytes,
                 "input_bytes": pipeline.input_copy_bytes,
-                "output_bytes": pipeline.output_copy_bytes,
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "rows_decoded": scanner.rows_decoded,
                 "materialized_bytes": scanner.materialized_bytes,

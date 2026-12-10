@@ -308,14 +308,6 @@ impl ScanTask {
         }
     }
 
-    /// Bytes of row frames copied from the egress' own buffer into the output slots.
-    pub fn output_copied(&self) -> u64 {
-        match &self.output {
-            Output::Rows(rows) => rows.sink.copied(),
-            Output::Combine(_) => 0,
-        }
-    }
-
     /// Dictionary-native keying: empty when the scan sends rows rather than frames.
     pub fn keying_stats(&self) -> super::KeyingStats {
         match &self.output {

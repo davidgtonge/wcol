@@ -368,12 +368,18 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
       are.
     - Design notes keep their history; their links and crate paths resolve.
   - Left:
-    - About 90 comments cite the deleted engine as the reference for a rule ("as the engine
-      stamps it"): about 45 in `wcol-aggregate`, about 30 in `wcol-exec`'s finaliser, reduce
-      config and scan sizing, and about 15 in `wcol-parquet`. The Parquet tests' oracle module
-      is `tests/oracle/engine.rs`, the old engine's footer plan. Each comment should state its
-      rule, or name the oracle that keeps it. "The engine" meaning WCOL's Rust core, against
-      its host, stays.
+    - Done afterwards (`e2efb4c`): the comments that cited the deleted engine as the reason for
+      a rule now state the rule, or name what enforces it: the aggregate tests' oracle
+      (`tests/common/partials.rs`) and HLL model (`tests/common/hll.rs`), or the goldens
+      recorded from the old engine. About 25 tests are renamed to match. The Parquet tests'
+      `oracle/engine.rs` is now `oracle/planned.rs`: it reads `footer_plan`'s plan, as the
+      planner does. One comment was wrong rather than stale: no frame is compressed between
+      Durable Objects. "The old engine" stays where it says where a golden or oracle came from,
+      and in the opcode history. "The engine" meaning WCOL's Rust core, against its host,
+      stays, as does `wcol-reducer-server`'s `engine.rs`. Rust tests 775, clippy 27.
+    - Found in passing: every reducer writes a partial frame's label (LIMIT, OFFSET, ranked),
+      but nothing outside `wcol-aggregate` reads it. The finaliser takes its LIMIT from its own
+      program.
     - The explainer `05-one-graph-two-hosts.html` names two of the deleted notes.
   - Measured against step 7:
     - Rust tests: 778 → 775, all passing. Removed: the legacy-paths test and the two

@@ -8,7 +8,7 @@ use crate::testutil::{catalog, scan, wcs_frames, GROUPS};
 /// The final values of `payloads`, partial frames of GROUPS, pushed in that order.
 fn values_of<'a>(payloads: impl Iterator<Item = &'a [u8]>) -> OwnedWcolBatch {
     let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
-    let mut values = FinalValues::new(schema);
+    let mut values = FinalValues::new(schema, super::GroupOrder::KEYS).unwrap();
     for payload in payloads {
         values.push(payload).unwrap();
     }

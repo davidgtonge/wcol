@@ -5,8 +5,10 @@
 //! finaliser, hold them):
 //!
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
-//! - rows in group-key order (NULL first, then by value), so the result does not depend on how
-//!   groups were split across frames;
+//! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
+//!   by value), so the result does not depend on how groups were split across frames. An order
+//!   with no sort and no limit streams instead: each take is a frame's rows, in group-key order
+//!   within it (see [`FinalValues::streams`] for how its columns are typed);
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
@@ -14,6 +16,11 @@
 //!   column whose every group is empty is typed as an integer, as the recorded answers have it;
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
 //!   schema when there are no rows (which no step or sink sees: the tail drops empty batches).
+//!
+//! An order with a limit keeps its rows as the groups land: past twice the rows it keeps (or
+//! twice [`HELD_ROWS`]) it drops all but the best, so it holds that many groups and a frame,
+//! not every group. Each column is still typed by every group, as above: what the dropped
+//! groups said of their columns is noted before they go.
 //!
 //! A query without GROUP BY always has one row, its counts 0 and the rest NULL: the reducer
 //! outputs it.
@@ -29,6 +36,7 @@ use crate::kernels::sort::{
     cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
     RowSortKey,
 };
+use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
 use crate::tasks::reduce::frames;
@@ -38,6 +46,10 @@ const MIN: u8 = 4;
 const MAX: u8 = 5;
 const AVG: u8 = 3;
 
+/// A limit of `n` rows drops groups once it holds `2 * max(n, HELD_ROWS)`: each pass over the
+/// groups held then drops at least as many as it keeps.
+const HELD_ROWS: usize = 4096;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValuesError {
     /// A frame of the reducer's output that does not decode: a reducer bug.
@@ -46,8 +58,66 @@ pub enum ValuesError {
     Batch(String),
 }
 
-/// The groups of the frames pushed so far, as final values: a plain column per key part, then
-/// one per aggregate, in the sort kernel's form, which orders and writes them.
+/// The rows a merge's groups become: in the plan's sort, its ties in group-key order, as the
+/// stable sort over rows in that order broke them; then those past `skip`, at most `fetch`.
+pub(crate) struct GroupOrder {
+    sort: Vec<RowSortKey>,
+    skip: u64,
+    fetch: Option<u64>,
+}
+
+impl GroupOrder {
+    /// Every group, in group-key order.
+    pub(crate) const KEYS: Self = Self {
+        sort: Vec::new(),
+        skip: 0,
+        fetch: None,
+    };
+
+    /// The order a merge's final values take from `steps`, and the steps left to its tail: the
+    /// first sort and the first limit, with only projections before them. A projection keeps
+    /// its columns' ids and the rows' order, so it may run after them.
+    pub(crate) fn split(
+        steps: &[CoordinatorStep],
+    ) -> Result<(Self, Vec<&CoordinatorStep>), String> {
+        let mut order = Self::KEYS;
+        let mut rest = Vec::with_capacity(steps.len());
+        for (at, step) in steps.iter().enumerate() {
+            match step {
+                CoordinatorStep::Project(_) => rest.push(step),
+                CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
+                    if keys.is_empty() {
+                        return Err("sort needs a key".to_string());
+                    }
+                    order.sort = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>()?;
+                }
+                CoordinatorStep::Limit { skip, fetch } => {
+                    (order.skip, order.fetch) = (*skip, *fetch);
+                    rest.extend(&steps[at + 1..]);
+                    break;
+                }
+                _ => {
+                    rest.extend(&steps[at..]);
+                    break;
+                }
+            }
+        }
+        Ok((order, rest))
+    }
+}
+
+/// What the groups since the last take, kept or dropped, said of a column's type.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// Some group's value is not NULL: noted where a NULL in every group retypes the column.
+    present: bool,
+    /// Some group's value is an integer past `i64`: noted for a wide integer column.
+    past_i64: bool,
+}
+
+/// The groups of the frames pushed so far that the order keeps, as final values: a plain
+/// column per key part, then one per aggregate, in the sort kernel's form, which orders and
+/// writes them.
 pub(crate) struct FinalValues {
     schema: Schema,
     /// Each column's type, and whether it is an integer one when its every row is NULL: typed
@@ -56,11 +126,18 @@ pub(crate) struct FinalValues {
     kinds: Vec<(Resolved, bool)>,
     columns: Vec<PlainCol>,
     rows: usize,
+    /// The rows' order, on column slots: the plan's sort, then the group key's parts.
+    order: Vec<(usize, RowSortKey)>,
+    skip: usize,
+    /// At most how many rows past `skip` the rows are; `None`: every one.
+    fetch: Option<usize>,
+    seen: Vec<Seen>,
 }
 
 impl FinalValues {
-    /// No groups yet, of frames of `schema`, the reducer's output schema.
-    pub(crate) fn new(schema: Schema) -> Self {
+    /// No groups yet, of frames of `schema`, the reducer's output schema, to become rows in
+    /// `order`, whose sort must be on its columns.
+    pub(crate) fn new(schema: Schema, order: GroupOrder) -> Result<Self, String> {
         let keys = (0..schema.key_parts()).map(|part| {
             let bit = 1 << part;
             let kind = if schema.string_keys() & bit != 0 {
@@ -81,12 +158,33 @@ impl FinalValues {
             }
         });
         let kinds: Vec<(Resolved, bool)> = keys.chain(aggregates).collect();
-        Self {
-            columns: empty(&kinds),
-            kinds,
-            schema,
-            rows: 0,
+        if let Some(key) = order
+            .sort
+            .iter()
+            .find(|key| key.column as usize >= kinds.len())
+        {
+            return Err(format!("sort column {} was not decoded", key.column));
         }
+        let group_key = (0..schema.key_parts()).map(|part| {
+            let key = RowSortKey {
+                column: part as u32,
+                descending: false,
+                nulls_first: true,
+            };
+            (part, key)
+        });
+        let sort = order.sort.iter().map(|key| (key.column as usize, *key));
+        let at_most = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        Ok(Self {
+            columns: empty(&kinds),
+            seen: vec![Seen::default(); kinds.len()],
+            kinds,
+            rows: 0,
+            order: sort.chain(group_key).collect(),
+            skip: at_most(order.skip),
+            fetch: order.fetch.map(at_most),
+            schema,
+        })
     }
 
     /// Write the groups of `payload`, a partial frame, onto the columns. Nothing of it is kept:
@@ -113,37 +211,164 @@ impl FinalValues {
             }
         }
         self.rows += groups.len();
+        if let Some(n) = self.kept() {
+            if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
+                self.keep_best(n);
+            }
+        }
         Ok(())
     }
 
-    /// The rows pushed so far, in group-key order; the columns start again empty.
+    /// The rows the order keeps of the groups pushed since the last take, in order; the columns
+    /// start again empty.
     pub(crate) fn take(&mut self) -> Result<OwnedWcolBatch, ValuesError> {
+        self.note();
+        let seen = std::mem::replace(&mut self.seen, vec![Seen::default(); self.kinds.len()]);
         let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
         let rows = std::mem::take(&mut self.rows);
-        for (column, &(_, null_integer)) in columns.iter_mut().zip(&self.kinds) {
-            if null_integer && rows > 0 && column.nulls.iter().all(|&v| v == 0) {
+        let end = self.kept().map_or(rows, |n| n.min(rows));
+        let mut order: Vec<usize> = (0..rows).collect();
+        let cmp = by(&columns, &self.order);
+        if end < rows {
+            order.select_nth_unstable_by(end, cmp);
+            order.truncate(end);
+        }
+        order.sort_unstable_by(cmp);
+        let order = &order[self.skip.min(end)..];
+        // A take that streams sees one frame's groups: a column of NULLs there may not be one
+        // in every group, so it keeps the schema's type, which a Parquet sink's column takes.
+        let retype = rows > 0 && !self.streams();
+        for ((column, &(_, null_integer)), seen) in columns.iter_mut().zip(&self.kinds).zip(&seen) {
+            if retype && null_integer && !seen.present {
                 column.data = ColData::I64(vec![0; rows]);
             }
         }
-        let keys: Vec<(usize, RowSortKey)> = (0..self.schema.key_parts())
-            .map(|part| {
-                let key = RowSortKey {
-                    column: part as u32,
-                    descending: false,
-                    nulls_first: true,
-                };
-                (part, key)
-            })
-            .collect();
-        let mut order: Vec<usize> = (0..rows).collect();
-        order.sort_unstable_by(|&a, &b| cmp_rows(&columns, &keys, a, b));
         let mut batch = OwnedWcolBatch::empty();
-        push_ordered(&mut batch, &columns, &order).map_err(ValuesError::Batch)?;
+        for (column, seen) in columns.iter().zip(&seen) {
+            match &column.data {
+                ColData::Wide(values) if seen.past_i64 => {
+                    push_decimal_text(&mut batch, column, values, order)
+                }
+                _ => push_ordered(&mut batch, [column], order),
+            }
+            .map_err(ValuesError::Batch)?;
+        }
         batch
-            .set_row_count(rows)
+            .set_row_count(order.len())
             .map_err(|e| ValuesError::Batch(e.to_string()))?;
         Ok(batch)
     }
+
+    /// Whether each frame's rows may go on as it lands: an order of groups (a query without
+    /// GROUP BY has one row) with no sort and no limit, whose rows across frames come in the
+    /// frames' order. Such a take sees one frame's groups, so a column of NULLs keeps the
+    /// schema's type rather than becoming an integer one, and a SUM is text in a frame where
+    /// some group's outgrows `i64`.
+    pub(crate) fn streams(&self) -> bool {
+        let groups = self.schema.key_parts();
+        let sorts = self.order.len() > groups;
+        groups > 0 && !sorts && self.skip == 0 && self.fetch.is_none()
+    }
+
+    /// At most how many rows the order keeps: past `skip`, at most `fetch`.
+    fn kept(&self) -> Option<usize> {
+        self.fetch.map(|fetch| self.skip.saturating_add(fetch))
+    }
+
+    /// Keep the best `n` of the rows held, fewer than there are, and note what the rest said of
+    /// their columns.
+    fn keep_best(&mut self, n: usize) {
+        self.note();
+        let mut kept: Vec<usize> = (0..self.rows).collect();
+        kept.select_nth_unstable_by(n, by(&self.columns, &self.order));
+        // The best, ascending, for `retain`: marked rather than sorted, which needs no sort.
+        let mut keep = vec![false; self.rows];
+        for &row in &kept[..n] {
+            keep[row] = true;
+        }
+        kept.clear();
+        kept.extend((0..self.rows).filter(|&row| keep[row]));
+        for column in &mut self.columns {
+            retain(column, &kept);
+        }
+        self.rows = n;
+    }
+
+    /// Note what the rows held say of the types of the columns that a NULL in every group, or
+    /// an integer past `i64`, retypes.
+    fn note(&mut self) {
+        let columns = self.columns.iter().zip(&self.kinds);
+        for ((column, &(_, null_integer)), seen) in columns.zip(&mut self.seen) {
+            if null_integer && !seen.present {
+                seen.present = column.nulls.iter().any(|&v| v != 0);
+            }
+            if let ColData::Wide(values) = &column.data {
+                seen.past_i64 = seen.past_i64 || values.iter().any(|&v| i64::try_from(v).is_err());
+            }
+        }
+    }
+}
+
+/// Rows compared in `order`, on `columns`: the one comparator every select and sort here takes,
+/// so each is one instance in the Wasm.
+fn by<'a>(
+    columns: &'a [PlainCol],
+    order: &'a [(usize, RowSortKey)],
+) -> impl Fn(&usize, &usize) -> std::cmp::Ordering + Copy + 'a {
+    move |a, b| cmp_rows(columns, order, *a, *b)
+}
+
+/// Keep the rows `kept` names, ascending, in place: each moves down to its place among them.
+fn retain(column: &mut PlainCol, kept: &[usize]) {
+    fn retain_values<T: Copy>(values: &mut Vec<T>, kept: &[usize]) {
+        for (to, &from) in kept.iter().enumerate() {
+            values[to] = values[from];
+        }
+        values.truncate(kept.len());
+    }
+    retain_values(&mut column.nulls, kept);
+    match &mut column.data {
+        ColData::I64(values) => retain_values(values, kept),
+        ColData::F64(values) => retain_values(values, kept),
+        ColData::Wide(values) => retain_values(values, kept),
+        ColData::Bytes { offsets, bytes } => {
+            // Row `to`'s end is written over the start of a row at or past `to + 1`, which is
+            // read before it unless every row before it stayed where it was.
+            let mut end = 0;
+            for (to, &from) in kept.iter().enumerate() {
+                let span = offsets[from] as usize..offsets[from + 1] as usize;
+                let len = span.len();
+                bytes.copy_within(span, end);
+                end += len;
+                offsets[to + 1] = end as u32;
+            }
+            offsets.truncate(kept.len() + 1);
+            bytes.truncate(end);
+        }
+    }
+}
+
+/// `values` of `column` in `order` as exact decimal text, as
+/// [`push_wide_integer_column`](crate::kernels::sort::push_wide_integer_column) writes a SUM
+/// that outgrew `i64`: one that did in some group, kept or dropped.
+fn push_decimal_text(
+    batch: &mut OwnedWcolBatch,
+    column: &PlainCol,
+    values: &[i128],
+    order: &[usize],
+) -> Result<(), String> {
+    let mut offsets = Vec::with_capacity(order.len() + 1);
+    offsets.push(0u32);
+    let mut bytes = Vec::new();
+    for &row in order {
+        if column.nulls[row] != 0 {
+            bytes.extend_from_slice(values[row].to_string().as_bytes());
+        }
+        offsets.push(u32::try_from(bytes.len()).map_err(|_| "aggregate text exceeds 4 GiB")?);
+    }
+    let nulls = order.iter().map(|&row| column.nulls[row]).collect();
+    batch.push_utf8_column(column.id, offsets, bytes, nulls);
+    Ok(())
 }
 
 fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {

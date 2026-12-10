@@ -25,15 +25,15 @@ use oracle::{first_difference, Column as Rows};
 use support::Value;
 use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
-use wcol_data::Entries;
+use wcol_data::{Entries, WcolColumn};
 use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{
-    bytes_for, footer_budgets, Action, Batch, Column, ColumnRole, Config, Error, Event, Fusion,
-    Scanner, Setting,
+    bytes_for, footer_budgets, Action, Batch, ColumnRole, Config, Error, Event, Fusion, Scanner,
+    Setting,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -140,13 +140,11 @@ fn scan_fused(
                 seen.batches += 1;
                 seen.short += usize::from(batch.rows < asked_rows);
                 for k in 0..columns {
-                    match batch.column(k) {
-                        Column::Ids {
-                            dictionary: Entries::Bytes(..),
-                            ..
-                        } => seen.ids += 1,
-                        Column::Ids { .. } => seen.number_ids += 1,
-                        _ => {}
+                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32, 0) {
+                        match dictionary.as_entries() {
+                            Entries::Bytes(..) => seen.ids += 1,
+                            _ => seen.number_ids += 1,
+                        }
                     }
                 }
                 match rng.one_in(2) {
@@ -316,7 +314,7 @@ fn synthetic_files_decode_to_what_was_written() {
             false,
             |batch| {
                 for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k));
+                    rows::append(ours, batch.column(k, k as u32, 0));
                 }
             },
         )
@@ -382,7 +380,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
             seen,
             false,
             |batch| {
-                rows::append(&mut ours, batch.column(0));
+                rows::append(&mut ours, batch.column(0, 0, 0));
             },
         )
         .unwrap();
@@ -620,7 +618,7 @@ fn scan_pages(
         &mut rng,
         &mut Seen::default(),
         false,
-        |batch| rows::append(&mut got, batch.column(0)),
+        |batch| rows::append(&mut got, batch.column(0, 0, 0)),
     );
     (scanned, got, truth)
 }

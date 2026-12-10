@@ -17,7 +17,7 @@ use wcol_predicate::Predicate;
 
 use super::combine::{self, CombineOutput};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
-use super::source::{Next, ParquetScanV2};
+use super::source::{Dictionaries, Next, ParquetScanV2};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
@@ -129,7 +129,12 @@ impl ScanTask {
                     .map_err(ScanTaskError::Combine)?,
             )),
         };
-        let mut source = ParquetScanV2::open(&program.source, catalog, batch_rows)
+        // Rows outputs keep rows past the scanner's step; combines are done with each batch.
+        let dictionaries = match output {
+            Output::Rows(_) => Dictionaries::Copied,
+            Output::Combine(_) => Dictionaries::Lent,
+        };
+        let mut source = ParquetScanV2::open(&program.source, catalog, batch_rows, dictionaries)
             .map_err(ScanTaskError::Open)?;
         let filter = if program.filter.is_empty() {
             None

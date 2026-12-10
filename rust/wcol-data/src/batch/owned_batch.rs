@@ -1,5 +1,5 @@
 use super::wcol_batch::{
-    pack_utf8, utf8_span, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
+    pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::SelectionMask;
@@ -290,7 +290,7 @@ impl OwnedWcolBatch {
                         column,
                         ids.to_vec(),
                         nulls.to_vec(),
-                        dictionary.clone(),
+                        dictionary.keep(),
                     ),
                     WcolColumn::Utf8 {
                         column,
@@ -347,7 +347,7 @@ impl OwnedWcolBatch {
                 WcolColumn::DictId {
                     column, dictionary, ..
                 } => {
-                    self.push_dict_id_column(column, Vec::new(), Vec::new(), dictionary.clone());
+                    self.push_dict_id_column(column, Vec::new(), Vec::new(), dictionary.keep());
                 }
                 WcolColumn::Utf8 { column, .. } => {
                     self.push_utf8_column(column, vec![0], Vec::new(), Vec::new());
@@ -512,7 +512,7 @@ impl OwnedWcolBatch {
                     column: *column,
                     ids: ids.as_slice(),
                     nulls: nulls.as_slice(),
-                    dictionary: dict,
+                    dictionary: DictRef::Shared(dict),
                 },
                 OwnedColumn::Utf8 {
                     column,

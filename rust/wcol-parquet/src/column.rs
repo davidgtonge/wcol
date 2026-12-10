@@ -29,7 +29,7 @@ use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
 use crate::state::ColumnPlan;
 use crate::{filled, Malformed};
-use wcol_data::Entries;
+use wcol_data::{DictRef, Entries, WcolColumn};
 
 /// Why a column chunk cannot be decoded, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,33 +373,37 @@ impl Output {
         &self.present[..self.rows]
     }
 
-    /// Its first `rows` rows: their values, given `strings`, the column's string region, or
-    /// their dictionary ids, given `dictionary`, the column's.
+    /// Its first `rows` rows, as catalog column `column`: their values, given `strings`, the
+    /// column's string region, or their dictionary ids, given `dictionary`, the column's.
     ///
     /// Panics if `rows` is more than [`Self::rows`], whose buffers past them hold an earlier
     /// batch's rows, or if the rows are ids and there is no dictionary.
     pub fn view<'a>(
         &'a self,
+        column: u32,
         rows: usize,
         strings: &'a [u8],
         page: Option<&'a [u8]>,
-        dictionary: Option<Entries<'a>>,
-    ) -> crate::Column<'a> {
+        dictionary: Option<DictRef<'a>>,
+    ) -> WcolColumn<'a> {
         assert!(rows <= self.rows, "{rows} rows of {}", self.rows);
-        let present = &self.present[..rows];
+        let nulls = &self.present[..rows];
         match (self.mode, &self.values) {
-            (Mode::Ids, _) => crate::Column::Ids {
+            (Mode::Ids, _) => WcolColumn::DictId {
+                column,
                 ids: &self.ids[..rows],
-                present,
+                nulls,
                 dictionary: dictionary.expect("ids index a dictionary"),
             },
-            (Mode::Values, Values::Int64(v)) => crate::Column::Int64 {
+            (Mode::Values, Values::Int64(v)) => WcolColumn::I64 {
+                column,
                 values: &v[..rows],
-                present,
+                nulls,
             },
-            (Mode::Values, Values::Double(v)) => crate::Column::Double {
+            (Mode::Values, Values::Double(v)) => WcolColumn::F64 {
+                column,
                 values: &v[..rows],
-                present,
+                nulls,
             },
             (
                 Mode::Values,
@@ -411,18 +415,20 @@ impl Output {
                 },
             ) => {
                 if *lent {
-                    crate::Column::Bytes {
+                    WcolColumn::Utf8 {
+                        column,
                         offsets: &offsets[..rows],
                         lengths: Some(&lengths[..rows]),
                         bytes: page.unwrap_or(&[]),
-                        present,
+                        nulls,
                     }
                 } else {
-                    crate::Column::Bytes {
+                    WcolColumn::Utf8 {
+                        column,
                         offsets: &offsets[..=rows],
                         lengths: None,
                         bytes: &strings[..offsets[rows] as usize],
-                        present,
+                        nulls,
                     }
                 }
             }
@@ -1213,10 +1219,11 @@ mod tests {
         v[..5].copy_from_slice(&[10, 0, 30, 40, 0]);
         out.keep_from(2, &mut []);
         assert_eq!(
-            out.view(out.rows(), &[], None, None),
-            crate::Column::Int64 {
+            out.view(0, out.rows(), &[], None, None),
+            WcolColumn::I64 {
+                column: 0,
                 values: &[30, 40, 0],
-                present: &[1, 1, 0]
+                nulls: &[1, 1, 0]
             }
         );
 
@@ -1227,10 +1234,11 @@ mod tests {
         v[..3].copy_from_slice(&[1.5, 2.5, 0.0]);
         out.keep_from(1, &mut []);
         assert_eq!(
-            out.view(out.rows(), &[], None, None),
-            crate::Column::Double {
+            out.view(0, out.rows(), &[], None, None),
+            WcolColumn::F64 {
+                column: 0,
                 values: &[2.5, 0.0],
-                present: &[1, 0]
+                nulls: &[1, 0]
             }
         );
     }
@@ -1243,11 +1251,26 @@ mod tests {
         out.keep_from(1, &mut []);
         let dictionary = Entries::Int32(&[]);
         assert_eq!(
-            out.view(out.rows(), &[], None, Some(dictionary)),
-            crate::Column::Ids {
+            out.view(
+                0,
+                out.rows(),
+                &[],
+                None,
+                Some(DictRef::Lent {
+                    scope: 0,
+                    column: 0,
+                    entries: dictionary,
+                })
+            ),
+            WcolColumn::DictId {
+                column: 0,
                 ids: &[2, 0, 3],
-                present: &[1, 0, 1],
-                dictionary
+                nulls: &[1, 0, 1],
+                dictionary: DictRef::Lent {
+                    scope: 0,
+                    column: 0,
+                    entries: dictionary,
+                },
             }
         );
     }
@@ -1264,12 +1287,13 @@ mod tests {
         *used = 9;
         out.keep_from(1, &mut strings);
         assert_eq!(
-            out.view(out.rows(), &strings, None, None),
-            crate::Column::Bytes {
+            out.view(0, out.rows(), &strings, None, None),
+            WcolColumn::Utf8 {
+                column: 0,
                 offsets: &[0, 0, 4, 7],
                 lengths: None,
                 bytes: b"cdefghi",
-                present: &[0, 1, 1]
+                nulls: &[0, 1, 1]
             }
         );
         let Values::Bytes { used, .. } = out.values else {
@@ -1295,12 +1319,13 @@ mod tests {
         lengths[..3].copy_from_slice(&[2, 0, 3]);
         let page = b"xxxxabxxxdef";
         assert_eq!(
-            out.view(out.rows(), &[], Some(page), None),
-            crate::Column::Bytes {
+            out.view(0, out.rows(), &[], Some(page), None),
+            WcolColumn::Utf8 {
+                column: 0,
                 offsets: &[4, 0, 7],
                 lengths: Some(&[2, 0, 3]),
                 bytes: page,
-                present: &[1, 0, 1]
+                nulls: &[1, 0, 1]
             }
         );
     }
@@ -1323,24 +1348,26 @@ mod tests {
         out.keep_from(1, &mut []);
         let page = b"xxxxabxxxdef";
         assert_eq!(
-            out.view(out.rows(), &[], Some(page), None),
-            crate::Column::Bytes {
+            out.view(0, out.rows(), &[], Some(page), None),
+            WcolColumn::Utf8 {
+                column: 0,
                 offsets: &[0, 7],
                 lengths: Some(&[0, 3]),
                 bytes: page,
-                present: &[0, 1]
+                nulls: &[0, 1]
             }
         );
         // Taking the rest gives the page back to packing, from offset 0.
         out.keep_from(2, &mut []);
         assert!(!out.is_lent_bytes());
         assert_eq!(
-            out.view(0, &[], None, None),
-            crate::Column::Bytes {
+            out.view(0, 0, &[], None, None),
+            WcolColumn::Utf8 {
+                column: 0,
                 offsets: &[0],
                 lengths: None,
                 bytes: b"",
-                present: &[]
+                nulls: &[]
             }
         );
     }
@@ -1357,12 +1384,13 @@ mod tests {
         out.keep_from(2, &mut strings);
         assert_eq!(out.rows(), 0);
         assert_eq!(
-            out.view(0, &strings, None, None),
-            crate::Column::Bytes {
+            out.view(0, 0, &strings, None, None),
+            WcolColumn::Utf8 {
+                column: 0,
                 offsets: &[0],
                 lengths: None,
                 bytes: b"",
-                present: &[]
+                nulls: &[]
             }
         );
     }
@@ -1371,7 +1399,7 @@ mod tests {
     #[should_panic(expected = "3 rows of 2")]
     fn view_refuses_rows_past_the_output() {
         let out = holding(Physical::Int64, IdRoom::None, &[1, 1]);
-        let _ = out.view(3, &[], None, None);
+        let _ = out.view(0, 3, &[], None, None);
     }
 
     /// Narrow entries (a byte, a bit, nothing) are still charged 4 bytes each, so dictionaries

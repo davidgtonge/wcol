@@ -16,7 +16,7 @@ use crate::projection::{
 use crate::wcs;
 use crate::wcs::MAX_WCS_PAYLOAD;
 use crate::wcs::{FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
-use crate::{DictionaryValues, OwnedWcolBatch, WcolColumn};
+use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 /// Work that has not been encoded yet. At most one frame is materialized.
 enum Staged {
@@ -117,7 +117,7 @@ impl RowBatchWcsEgress {
                 column, dictionary, ..
             } = col
             {
-                self.enqueue_dictionary(view.dict_scope, dictionary, *column, partition)?;
+                self.enqueue_dictionary(view.dict_scope, *dictionary, *column, partition)?;
             }
         }
         self.staged.push_back(Staged::Rows {
@@ -242,29 +242,31 @@ impl RowBatchWcsEgress {
     fn enqueue_dictionary(
         &mut self,
         view_scope: u32,
-        dictionary: &DictionaryValues,
+        dictionary: DictRef<'_>,
         column: u32,
         partition: u32,
     ) -> WcolResult<()> {
-        if dictionary.scope != view_scope || dictionary.column != column {
+        let (scope, dictionary_column, count) = dictionary.id();
+        if scope != view_scope || dictionary_column != column {
             return Err(WcolError::from(
                 "dictionary scope does not match the batch column",
             ));
         }
-        let key = (dictionary.scope, column);
+        let key = (scope, column);
         let sent = self.sent_dict_entries.get(&key).copied().unwrap_or(0);
-        if sent >= dictionary.entry_count() {
+        if sent >= count {
             return Ok(());
         }
+        let dictionary = dictionary.keep();
         // Fail before queueing if the next entry cannot fit in one frame.
-        encode_one_dictionary_frame(dictionary, sent, MAX_WCS_PAYLOAD)?;
+        encode_one_dictionary_frame(&dictionary, sent, MAX_WCS_PAYLOAD)?;
         self.staged.push_back(Staged::Dictionary {
-            dictionary: dictionary.clone(),
+            dictionary,
             next_entry: sent,
             base: 0,
             partition,
         });
-        self.sent_dict_entries.insert(key, dictionary.entry_count());
+        self.sent_dict_entries.insert(key, count);
         Ok(())
     }
 

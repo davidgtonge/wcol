@@ -3,7 +3,7 @@
 
 use wcol_data::catalog::ColumnKind;
 use wcol_data::mask::{count, for_each_set, full_mask};
-use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{DictEntries, DictRef, DictionaryValues, WcolBatch, WcolColumn};
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
@@ -367,7 +367,7 @@ fn numeric_dictionary_skips_null_ids() {
         column: 0,
         ids: &ids,
         nulls: &nulls,
-        dictionary: &dictionary,
+        dictionary: DictRef::Shared(&dictionary),
     };
     let mut mask = full_mask(3);
     apply(&filters, view, &mut mask);

@@ -71,6 +71,18 @@ fn gt_zero() -> Predicate {
     }
 }
 
+/// A rows scan keeps rows past the scanner's step, so it reserves room to copy each row
+/// group's dictionaries; a combine reads the scanner's own and reserves none.
+#[test]
+fn only_a_rows_scan_reserves_dictionary_copies() {
+    let reserved = |output| {
+        let task = opened(Vec::new(), output).unwrap();
+        task.memory().dictionary_copy_reserved
+    };
+    assert!(reserved(rows(RowSend::Coordinator)) > 0);
+    assert_eq!(reserved(count_by(vec![0], 1)), 0);
+}
+
 /// A combine writes a port per partition, its frames at most a slot: a slot too small for
 /// one group is refused at open, and by the planner's check for the slots it plans.
 #[test]

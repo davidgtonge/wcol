@@ -4,8 +4,8 @@
 use crate::oracle::{Column as Rows, Values};
 use crate::support::Value;
 use wcol_data::Entries;
+use wcol_data::WcolColumn;
 use wcol_parquet::encoding::Physical;
-use wcol_parquet::Column;
 
 pub fn is_bytes(physical: Physical) -> bool {
     matches!(
@@ -53,14 +53,14 @@ pub fn empty(physical: Physical) -> Rows {
 }
 
 /// Append a batch's rows of a column, dictionary ids resolved.
-pub fn append(rows: &mut Rows, column: Column) {
-    let present = column.present();
+pub fn append(rows: &mut Rows, column: WcolColumn) {
+    let present = column.nulls();
     rows.present.extend(present.iter().map(|&p| p != 0));
     match (column, &mut rows.values) {
-        (Column::Int64 { values, .. }, Values::Int(o)) => o.extend(values),
-        (Column::Double { values, .. }, Values::Float(o)) => o.extend(values),
+        (WcolColumn::I64 { values, .. }, Values::Int(o)) => o.extend(values),
+        (WcolColumn::F64 { values, .. }, Values::Float(o)) => o.extend(values),
         (
-            Column::Bytes {
+            WcolColumn::Utf8 {
                 offsets,
                 lengths,
                 bytes,
@@ -78,7 +78,7 @@ pub fn append(rows: &mut Rows, column: Column) {
             }
         }
         (
-            Column::Ids {
+            WcolColumn::DictId {
                 ids, dictionary, ..
             },
             values,
@@ -86,7 +86,7 @@ pub fn append(rows: &mut Rows, column: Column) {
             for (&id, &p) in ids.iter().zip(present) {
                 match p {
                     0 => push_null(values),
-                    _ => push_entry(values, dictionary, id as usize),
+                    _ => push_entry(values, dictionary.as_entries(), id as usize),
                 }
             }
         }

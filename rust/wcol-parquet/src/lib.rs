@@ -41,7 +41,7 @@ use column::{
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
 use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
-use wcol_data::Entries;
+use wcol_data::{DictRef, WcolColumn};
 
 pub use clock::SourceNs;
 pub use counters::Counters;
@@ -171,49 +171,6 @@ pub enum Action<'a> {
     Failed(Error),
 }
 
-/// A batch's rows of one column, in the engine's shapes, each slice of the batch's rows: its
-/// values, or its dictionary ids. Whether each row is present (1) or NULL (0) is `present`; a
-/// NULL row's value is zero, or empty, and its id 0.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Column<'a> {
-    /// Booleans, INT32 and INT64.
-    Int64 {
-        values: &'a [i64],
-        present: &'a [u8],
-    },
-    /// FLOAT and DOUBLE.
-    Double {
-        values: &'a [f64],
-        present: &'a [u8],
-    },
-    /// Byte arrays: packed (`lengths` is `None`, `offsets` has one more entry than rows)
-    /// or lent from a pinned page (`lengths` is `Some`, `offsets` are starts in `bytes`).
-    Bytes {
-        offsets: &'a [u32],
-        lengths: Option<&'a [u32]>,
-        bytes: &'a [u8],
-        present: &'a [u8],
-    },
-    /// Dictionary ids, and the dictionary they index.
-    Ids {
-        ids: &'a [u32],
-        present: &'a [u8],
-        dictionary: Entries<'a>,
-    },
-}
-
-impl<'a> Column<'a> {
-    /// Whether each row is present (1) or NULL (0).
-    pub fn present(&self) -> &'a [u8] {
-        match *self {
-            Column::Int64 { present, .. }
-            | Column::Double { present, .. }
-            | Column::Bytes { present, .. }
-            | Column::Ids { present, .. } => present,
-        }
-    }
-}
-
 /// A batch: `rows` rows of row group `row_group`, in each planned column.
 pub struct Batch<'a> {
     pub row_group: usize,
@@ -237,15 +194,23 @@ impl std::fmt::Debug for Batch<'_> {
 }
 
 impl<'a> Batch<'a> {
-    /// Planned column `k`'s rows, lent as long as the batch is: a host may keep views of
-    /// every column without keeping the `Batch`.
-    pub fn column(&self, k: usize) -> Column<'a> {
+    /// Planned column `k`'s rows, as catalog column `column`, lent as long as the batch is: a
+    /// host may keep views of every column without keeping the `Batch`. Its dictionary, if its
+    /// rows are ids, is lent under `scope`, which names the row group to the host.
+    pub fn column(&self, k: usize, column: u32, scope: u32) -> WcolColumn<'a> {
         let strings: &'a [u8] = self.strings;
         let outputs: &'a [Output] = self.outputs;
         let columns: &'a [ChunkReader] = self.columns;
-        let dictionary = columns[k].dictionary(self.dictionaries);
+        let dictionary = columns[k]
+            .dictionary(self.dictionaries)
+            .map(|entries| DictRef::Lent {
+                scope,
+                column,
+                entries,
+            });
         let page = columns[k].page(self.arena);
         outputs[k].view(
+            column,
             self.rows,
             &strings[self.regions[k].clone()],
             page,

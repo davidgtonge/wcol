@@ -21,7 +21,7 @@ pub use wcs::{
 };
 
 pub use batch::{
-    utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
+    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
     OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;

@@ -1,7 +1,7 @@
 //! Evaluate compiled filters on a batch's columns.
 
 use wcol_data::mask::is_zero;
-use wcol_data::{utf8_span, DictionaryId, DictionaryValues, EntryKind, WcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictRef, DictionaryId, EntryKind, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
 use crate::integer::IntPred;
@@ -56,7 +56,7 @@ impl Filter {
 
 impl DictScratch {
     /// Each entry's acceptance, `passes(id)`, computed once for `dictionary`.
-    fn fill(&mut self, dictionary: &DictionaryValues, passes: impl Fn(usize) -> bool) -> &[u8] {
+    fn fill(&mut self, dictionary: DictRef<'_>, passes: impl Fn(usize) -> bool) -> &[u8] {
         let key = dictionary.id();
         if self.dictionary != Some(key) {
             self.acceptance.clear();
@@ -68,7 +68,7 @@ impl DictScratch {
     }
 
     /// A table for `dictionary` whose entries are unknown (`0xFF`) until a row tests them.
-    fn lazy(&mut self, dictionary: &DictionaryValues) -> &mut [u8] {
+    fn lazy(&mut self, dictionary: DictRef<'_>) -> &mut [u8] {
         let key = dictionary.id();
         if self.dictionary != Some(key) {
             self.acceptance.clear();

@@ -1,5 +1,5 @@
 use super::*;
-use wcol_data::Entries;
+use wcol_data::{DictEntries, Entries};
 use wcol_parquet::column::Problem;
 
 #[test]
@@ -137,87 +137,6 @@ fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
         assert!(copied <= charged, "{physical:?}: {copied} > {charged}");
         assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
     }
-}
-
-#[test]
-fn columns_are_lent_as_they_are_under_their_catalog_ids() {
-    let present = [1, 0, 1];
-    let int = Column::Int64 {
-        values: &[4, 0, 6],
-        present: &present,
-    };
-    assert_eq!(
-        column_view(int, 9, None),
-        Ok(WcolColumn::I64 {
-            column: 9,
-            values: &[4, 0, 6],
-            nulls: &present
-        })
-    );
-    let double = Column::Double {
-        values: &[0.5, 0.0, 2.0],
-        present: &present,
-    };
-    assert_eq!(
-        column_view(double, 1, None),
-        Ok(WcolColumn::F64 {
-            column: 1,
-            values: &[0.5, 0.0, 2.0],
-            nulls: &present
-        })
-    );
-    let bytes = Column::Bytes {
-        lengths: None,
-        offsets: &[0, 1, 1, 3],
-        bytes: b"abc",
-        present: &present,
-    };
-    assert_eq!(
-        column_view(bytes, 2, None),
-        Ok(WcolColumn::Utf8 {
-            lengths: None,
-            column: 2,
-            offsets: &[0, 1, 1, 3],
-            bytes: b"abc",
-            nulls: &present
-        })
-    );
-    let lent = Column::Bytes {
-        lengths: Some(&[2, 0, 3]),
-        offsets: &[4, 0, 7],
-        bytes: b"xxxxabxxxdef",
-        present: &present,
-    };
-    assert_eq!(
-        column_view(lent, 2, None),
-        Ok(WcolColumn::Utf8 {
-            lengths: Some(&[2, 0, 3]),
-            column: 2,
-            offsets: &[4, 0, 7],
-            bytes: b"xxxxabxxxdef",
-            nulls: &present
-        })
-    );
-    let dictionary = DictionaryValues {
-        scope: 4,
-        column: 3,
-        entries: DictEntries::int64(&[10, 20]),
-    };
-    let ids = Column::Ids {
-        ids: &[1, 0, 0],
-        present: &present,
-        dictionary: Entries::Int64(&[]),
-    };
-    assert_eq!(
-        column_view(ids, 3, Some(&dictionary)),
-        Ok(WcolColumn::DictId {
-            column: 3,
-            ids: &[1, 0, 0],
-            nulls: &present,
-            dictionary: &dictionary
-        })
-    );
-    assert!(column_view(ids, 3, None).is_err());
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use wcol_parquet::column::ColumnError;
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{reservation, Action, Batch, Column, Error, Event, Scanner};
+use wcol_parquet::{reservation, Action, Batch, Error, Event, Scanner};
 
 use super::scan_memory::ScanMemory;
 
@@ -20,7 +20,7 @@ use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{dictionary_copy_bytes, scan_config};
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{DictRef, DictionaryValues, WcolBatch, WcolColumn};
 
 use super::program::ScanSource;
 
@@ -45,6 +45,15 @@ pub enum Next<'s> {
     /// Reads or a claim are in flight, and nothing else can be done.
     Wait,
     Done,
+}
+
+/// How a scan lends its rows' dictionaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dictionaries {
+    /// As the scanner holds them, for an output done with each batch before the next step.
+    Lent,
+    /// Copied once a row group, for an output that keeps rows: they share the copy.
+    Copied,
 }
 
 /// A scanner v2 scan of one [`ScanSource`]'s chunks.
@@ -76,9 +85,10 @@ struct Lending {
     row_groups: Vec<u32>,
     /// The job source the scan reads, for row ids.
     source: u16,
-    /// The engine's copy of the dictionaries of `row_group`, by footer column.
-    dictionaries: Vec<Option<DictionaryValues>>,
-    /// Backing bytes copied into those `Arc`s this scan has made.
+    /// The copies of `row_group`'s dictionaries, by footer column, when the scan copies them
+    /// ([`Dictionaries::Copied`]).
+    copies: Option<Vec<Option<DictionaryValues>>>,
+    /// Bytes this scan has copied out of dictionaries.
     dict_copied: u64,
     /// Of those, the bytes of `row_group`'s, and the most any row group's took.
     dict_held: u64,
@@ -161,6 +171,7 @@ impl ParquetScanV2 {
         source: &ScanSource,
         catalog: &[CatalogColumn],
         batch_rows: usize,
+        dictionaries: Dictionaries,
     ) -> Result<Self, String> {
         let footer = source.footer(catalog).map_err(|err| err.to_string())?;
         let names: Vec<String> = footer
@@ -183,10 +194,12 @@ impl ParquetScanV2 {
         let reserved = ScanMemory {
             reserved: reservation(&footer.footer, &config)
                 .map_err(|error| describe(error, &names, &footer.row_groups))?,
-            dictionary_copy_reserved: dictionary_copy_bytes(
-                &footer.footer,
-                config.dictionary_bytes,
-            ),
+            dictionary_copy_reserved: match dictionaries {
+                Dictionaries::Lent => 0,
+                Dictionaries::Copied => {
+                    dictionary_copy_bytes(&footer.footer, config.dictionary_bytes)
+                }
+            },
             row_ids_reserved: row_ids.as_ref().map_or(0, |ids| {
                 ids.ids.len() * size_of::<i64>() + ids.present.len()
             }),
@@ -204,7 +217,10 @@ impl ParquetScanV2 {
             reads: Vec::new(),
             finished: VecDeque::new(),
             lending: Lending {
-                dictionaries: vec![None; footer.columns.len()],
+                copies: match dictionaries {
+                    Dictionaries::Lent => None,
+                    Dictionaries::Copied => Some(vec![None; footer.columns.len()]),
+                },
                 dict_copied: 0,
                 dict_held: 0,
                 dict_held_peak: 0,
@@ -490,14 +506,14 @@ impl Claims {
     }
 }
 
-/// What `batch`, newly lent, needs besides the scanner's: its row group's dictionaries, when
-/// the row group is new, and its row ids.
+/// What `batch`, newly lent, needs besides the scanner's: copies of its row group's
+/// dictionaries, when the scan copies them and the row group is new, and its row ids.
 fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     let Lending {
         columns,
         row_groups,
         source,
-        dictionaries,
+        copies,
         dict_copied,
         dict_held,
         dict_held_peak,
@@ -508,37 +524,24 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     } = lending;
     if *row_group != Some(batch.row_group) {
         // Each row group's column has its own dictionary.
-        dictionaries
-            .iter_mut()
-            .for_each(|dictionary| *dictionary = None);
+        copies.iter_mut().flatten().for_each(|copy| *copy = None);
         *row_group = Some(batch.row_group);
         *rows_lent = 0;
         *dict_held = 0;
     }
     let file_row_group = row_groups[batch.row_group];
-    for (k, dictionary) in dictionaries.iter_mut().enumerate() {
-        if !lent_slot(roles, k) {
+    for (k, copy) in copies.iter_mut().flatten().enumerate() {
+        if copy.is_some() || !lent_slot(roles, k) {
             continue;
         }
-        if let (
-            None,
-            Column::Ids {
-                dictionary: entries,
-                ..
-            },
-        ) = (&dictionary, batch.column(k))
-        {
-            // The scanner clears its row-group arena between steps; the engine's rows keep theirs.
-            let entries = DictEntries::copy(entries);
-            let copied = entries.byte_len() as u64;
+        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k], file_row_group) {
+            // The scanner clears its row-group arena between steps; kept rows outlive them.
+            let kept = dictionary.keep();
+            let copied = kept.entries.byte_len() as u64;
             *dict_copied += copied;
             *dict_held += copied;
             *dict_held_peak = (*dict_held_peak).max(*dict_held);
-            *dictionary = Some(DictionaryValues {
-                scope: file_row_group,
-                column: columns[k],
-                entries,
-            });
+            *copy = Some(kept);
         }
     }
     if let Some(ids) = row_ids.as_mut() {
@@ -548,7 +551,7 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     Ok(())
 }
 
-/// `batch` in the engine's shapes, over the row group's dictionaries and the row ids that
+/// `batch`'s columns under their catalog ids, over the dictionary copies and the row ids that
 /// [`begin`] made for it.
 fn lend<'s>(
     batch: Batch<'s>,
@@ -558,18 +561,33 @@ fn lend<'s>(
     let Lending {
         columns,
         row_groups,
-        dictionaries,
+        copies,
         row_ids,
         roles,
         ..
     } = lending;
     let file_row_group = row_groups[batch.row_group];
     views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
-    for (k, (&id, dictionary)) in columns.iter().zip(dictionaries).enumerate() {
+    for (k, &id) in columns.iter().enumerate() {
         if !lent_slot(roles, k) {
             continue;
         }
-        views.push(column_view(batch.column(k), id, dictionary.as_ref())?);
+        let view = batch.column(k, id, file_row_group);
+        let copy = copies.as_ref().and_then(|copies| copies[k].as_ref());
+        views.push(match (view, copy) {
+            (
+                WcolColumn::DictId {
+                    column, ids, nulls, ..
+                },
+                Some(copy),
+            ) => WcolColumn::DictId {
+                column,
+                ids,
+                nulls,
+                dictionary: DictRef::Shared(copy),
+            },
+            (view, _) => view,
+        });
     }
     if let Some(ids) = row_ids {
         views.push(WcolColumn::I64 {
@@ -615,45 +633,6 @@ fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
         .copied()
         .unwrap_or(wcol_parquet::ColumnRole::Materialize)
         .materialize()
-}
-
-/// Scanner v2's column as the engine's: the same slices, under catalog column `id`.
-fn column_view<'a>(
-    column: Column<'a>,
-    id: u32,
-    dictionary: Option<&'a DictionaryValues>,
-) -> Result<WcolColumn<'a>, String> {
-    Ok(match column {
-        Column::Int64 { values, present } => WcolColumn::I64 {
-            column: id,
-            values,
-            nulls: present,
-        },
-        Column::Double { values, present } => WcolColumn::F64 {
-            column: id,
-            values,
-            nulls: present,
-        },
-        Column::Bytes {
-            offsets,
-            lengths,
-            bytes,
-            present,
-        } => WcolColumn::Utf8 {
-            column: id,
-            offsets,
-            lengths,
-            bytes,
-            nulls: present,
-        },
-        Column::Ids { ids, present, .. } => WcolColumn::DictId {
-            column: id,
-            ids,
-            nulls: present,
-            dictionary: dictionary
-                .ok_or_else(|| format!("column {id}'s ids have no dictionary"))?,
-        },
-    })
 }
 
 /// A scan error naming the column, by its catalog name, and the row group in the file.

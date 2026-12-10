@@ -38,7 +38,7 @@ use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, text_hash};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entries, Entry, WcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictRef, DictionaryId, Entries, Entry, WcolBatch, WcolColumn};
 
 use super::program::Combine;
 use super::timings::{since, tick};
@@ -210,7 +210,7 @@ struct DictKeys<'a> {
     n: usize,
     ids: [&'a [u32]; MAX_PARTS],
     nulls: [&'a [u8]; MAX_PARTS],
-    values: [&'a DictionaryValues; MAX_PARTS],
+    values: [DictRef<'a>; MAX_PARTS],
 }
 
 /// A probe into [`DictCache`]: `slot` is [`Slot::Empty`] on a miss whose `at` may be filled.

@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use support::{file, Rng};
-use wcol_data::Entries;
+use wcol_data::{Entries, WcolColumn};
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
@@ -26,7 +26,7 @@ use wcol_parquet::footer::Footer;
 use wcol_parquet::page;
 use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{bytes_for, Action, Column, Config, Event, Scanner};
+use wcol_parquet::{bytes_for, Action, Config, Event, Scanner};
 
 struct Counting;
 
@@ -246,13 +246,11 @@ fn scan(
             Action::Batch(batch) => {
                 seen.batches += 1;
                 for k in 0..columns {
-                    match batch.column(k) {
-                        Column::Ids {
-                            dictionary: Entries::Bytes(..),
-                            ..
-                        } => seen.ids += 1,
-                        Column::Ids { .. } => seen.number_ids += 1,
-                        _ => {}
+                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32, 0) {
+                        match dictionary.as_entries() {
+                            Entries::Bytes(..) => seen.ids += 1,
+                            _ => seen.number_ids += 1,
+                        }
                     }
                 }
                 let g = batch.row_group;

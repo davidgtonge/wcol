@@ -6,7 +6,7 @@ use wcol_data::SelectionMask;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_data::catalog::ColumnKind;
-use wcol_data::{DictEntries, DictionaryValues};
+use wcol_data::{DictEntries, DictRef, DictionaryValues};
 
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::reduce::frames::project_frames;
@@ -76,7 +76,7 @@ fn values_are_read_in_every_column_shape() {
         column: 0,
         ids: &[1, 0],
         nulls: &nulls,
-        dictionary,
+        dictionary: DictRef::Shared(dictionary),
     };
     let cases = [
         (
@@ -116,7 +116,7 @@ fn values_are_read_in_every_column_shape() {
         column: 0,
         ids: &[0],
         nulls: &[1],
-        dictionary: &floats,
+        dictionary: DictRef::Shared(&floats),
     };
     assert_eq!(value(&one, 0), Value::Float(0.5));
 }
@@ -295,7 +295,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         column: 0,
         ids: &[1, 0, 1],
         nulls: &present,
-        dictionary,
+        dictionary: DictRef::Shared(dictionary),
     };
     let (int_ids, float_ids, text_ids) = (
         by_id(&int_entries),
@@ -480,7 +480,7 @@ fn a_dictionary_entry_is_keyed_once_a_segment() {
         column: 0,
         ids: &[0, 1, 0, 2, 1, 0, 0, 2],
         nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: &entries,
+        dictionary: DictRef::Shared(&entries),
     }];
     keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..8), Ok(8));
@@ -517,7 +517,7 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
         column: 0,
         ids: &[0, 1, 0, 2, 1, 0, 0, 2],
         nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: &entries,
+        dictionary: DictRef::Shared(&entries),
     }];
     keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
@@ -544,7 +544,7 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
         column: 0,
         ids: &[0, 1, 0, 2, 1, 0, 0, 2],
         nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: &next,
+        dictionary: DictRef::Shared(&next),
     }];
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 4..8), Ok(8));
     assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
@@ -587,19 +587,19 @@ fn dictionary_id_tuples_map_to_groups_until_a_flush() {
             column: 0,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
             nulls: &present,
-            dictionary: &os,
+            dictionary: DictRef::Shared(&os),
         },
         WcolColumn::DictId {
             column: 3,
             ids: &[0, 1, 0, 2, 1, 0, 2, 1],
             nulls: &present,
-            dictionary: &ua,
+            dictionary: DictRef::Shared(&ua),
         },
         WcolColumn::DictId {
             column: 4,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
             nulls: &present,
-            dictionary: &refresh,
+            dictionary: DictRef::Shared(&refresh),
         },
     ];
     keyed.keep_words(None, 8);
@@ -641,19 +641,19 @@ fn dictionary_id_tuples_map_to_groups_until_a_flush() {
             column: 0,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
             nulls: &present,
-            dictionary: &next_os,
+            dictionary: DictRef::Shared(&next_os),
         },
         WcolColumn::DictId {
             column: 3,
             ids: &[0, 1, 0, 2, 1, 0, 2, 1],
             nulls: &present,
-            dictionary: &next_ua,
+            dictionary: DictRef::Shared(&next_ua),
         },
         WcolColumn::DictId {
             column: 4,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
             nulls: &present,
-            dictionary: &next_refresh,
+            dictionary: DictRef::Shared(&next_refresh),
         },
     ];
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
@@ -687,13 +687,13 @@ fn a_large_dictionary_product_hashes_id_tuples() {
             column: 0,
             ids: &[3, 9, 3, 1, 9, 3],
             nulls: &present,
-            dictionary: &left,
+            dictionary: DictRef::Shared(&left),
         },
         WcolColumn::DictId {
             column: 3,
             ids: &[7, 2, 7, 4, 2, 7],
             nulls: &present,
-            dictionary: &right,
+            dictionary: DictRef::Shared(&right),
         },
     ];
     keyed.keep_words(None, 6);
@@ -740,13 +740,13 @@ fn tuples_keep_their_groups_when_the_id_hash_grows() {
             column: 0,
             ids: &a,
             nulls: &present,
-            dictionary: &left,
+            dictionary: DictRef::Shared(&left),
         },
         WcolColumn::DictId {
             column: 3,
             ids: &b,
             nulls: &present,
-            dictionary: &right,
+            dictionary: DictRef::Shared(&right),
         },
     ];
     keyed.keep_words(None, rows);
@@ -799,7 +799,7 @@ fn mixed_encodings_keep_the_canonical_key_path() {
             column: 0,
             ids: &[0, 0, 1, 0],
             nulls: &present,
-            dictionary: &dict,
+            dictionary: DictRef::Shared(&dict),
         },
         WcolColumn::I64 {
             column: 3,
@@ -1100,13 +1100,13 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
             column: 0,
             ids: &g_ids,
             nulls: &rows.nulls,
-            dictionary: &g_entries,
+            dictionary: DictRef::Shared(&g_entries),
         },
         WcolColumn::DictId {
             column: 1,
             ids: &f_ids,
             nulls: &rows.nulls,
-            dictionary: &f_entries,
+            dictionary: DictRef::Shared(&f_entries),
         },
         text,
     ];

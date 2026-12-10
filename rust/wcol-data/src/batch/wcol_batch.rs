@@ -267,7 +267,61 @@ impl DictionaryValues {
     }
 }
 
-/// Borrowed column in a batch. No expansion: dict ids reference `dictionaries`.
+/// The dictionary a column's ids index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DictRef<'a> {
+    /// Lent until the lender's next step, as the scanner holds it: a row kept past then copies
+    /// it. The lender gives a row group's column one dictionary.
+    Lent {
+        scope: u32,
+        column: u32,
+        entries: Entries<'a>,
+    },
+    /// Owned, so rows kept from it share it.
+    Shared(&'a DictionaryValues),
+}
+
+impl<'a> DictRef<'a> {
+    pub fn as_entries(self) -> Entries<'a> {
+        match self {
+            DictRef::Lent { entries, .. } => entries,
+            DictRef::Shared(dictionary) => dictionary.as_entries(),
+        }
+    }
+
+    pub fn entry_count(self) -> usize {
+        self.as_entries().len()
+    }
+
+    pub fn id(self) -> DictionaryId {
+        match self {
+            DictRef::Lent {
+                scope,
+                column,
+                entries,
+            } => (scope, column, entries.len()),
+            DictRef::Shared(dictionary) => dictionary.id(),
+        }
+    }
+
+    /// The dictionary, owned: shared when it is, copied when lent.
+    pub fn keep(self) -> DictionaryValues {
+        match self {
+            DictRef::Lent {
+                scope,
+                column,
+                entries,
+            } => DictionaryValues {
+                scope,
+                column,
+                entries: DictEntries::copy(entries),
+            },
+            DictRef::Shared(dictionary) => dictionary.clone(),
+        }
+    }
+}
+
+/// Borrowed column in a batch. No expansion: dict ids index their dictionary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WcolColumn<'a> {
     I64 {
@@ -285,7 +339,7 @@ pub enum WcolColumn<'a> {
         column: u32,
         ids: &'a [u32],
         nulls: &'a [u8],
-        dictionary: &'a DictionaryValues,
+        dictionary: DictRef<'a>,
     },
     /// PLAIN BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY rows.
     Utf8 {
@@ -334,7 +388,7 @@ pub fn pack_utf8(
     (packed_off, packed)
 }
 
-impl WcolColumn<'_> {
+impl<'a> WcolColumn<'a> {
     /// The catalog column this is.
     pub fn column(&self) -> u32 {
         match self {
@@ -342,6 +396,16 @@ impl WcolColumn<'_> {
             | Self::F64 { column, .. }
             | Self::DictId { column, .. }
             | Self::Utf8 { column, .. } => *column,
+        }
+    }
+
+    /// Whether each row is present (non-zero) or NULL (0).
+    pub fn nulls(&self) -> &'a [u8] {
+        match *self {
+            Self::I64 { nulls, .. }
+            | Self::F64 { nulls, .. }
+            | Self::DictId { nulls, .. }
+            | Self::Utf8 { nulls, .. } => nulls,
         }
     }
 }

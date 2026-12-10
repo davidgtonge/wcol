@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
+use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
@@ -161,7 +161,8 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
             }
             Action::Batch(batch) => {
                 for (k, out) in cells.iter_mut().enumerate() {
-                    out.extend((0..batch.rows).map(|row| cell(batch.column(k), row)));
+                    let column = batch.column(k, k as u32, 0);
+                    out.extend((0..batch.rows).map(|row| cell(column, row)));
                 }
                 Event::Poll
             }
@@ -178,10 +179,9 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
 }
 
 /// Row `row` of a column scanner v2 gave, its dictionary ids resolved.
-fn cell(column: wcol_parquet::Column<'_>, row: usize) -> Cell {
+fn cell(column: WcolColumn<'_>, row: usize) -> Cell {
     use wcol_data::Entries;
-    use wcol_parquet::Column;
-    if column.present()[row] == 0 {
+    if column.nulls()[row] == 0 {
         return Cell::Null;
     }
     let word = |bytes: &[u8], at: usize, width: usize| -> [u8; 8] {
@@ -190,9 +190,9 @@ fn cell(column: wcol_parquet::Column<'_>, row: usize) -> Cell {
         word
     };
     match column {
-        Column::Int64 { values, .. } => Cell::Int(values[row]),
-        Column::Double { values, .. } => Cell::Float(values[row].to_bits()),
-        Column::Bytes {
+        WcolColumn::I64 { values, .. } => Cell::Int(values[row]),
+        WcolColumn::F64 { values, .. } => Cell::Float(values[row].to_bits()),
+        WcolColumn::Utf8 {
             offsets,
             lengths,
             bytes,
@@ -206,11 +206,11 @@ fn cell(column: wcol_parquet::Column<'_>, row: usize) -> Cell {
             };
             Cell::Bytes(bytes[start..end].to_vec())
         }
-        Column::Ids {
+        WcolColumn::DictId {
             ids, dictionary, ..
         } => {
             let id = ids[row] as usize;
-            match dictionary {
+            match dictionary.as_entries() {
                 Entries::Bools(entries) => Cell::Int(i64::from(entries[id])),
                 Entries::Int32(entries) => {
                     let value = i32::from_le_bytes(word(entries, id, 4)[..4].try_into().unwrap());

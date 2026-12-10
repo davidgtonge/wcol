@@ -335,7 +335,7 @@ all, column by column      105      738.1       197.9    0.27          211.7    
 Built and signed off 2026-12-05, so that the engine can read a batch where the scanner decoded it. The
 `Output::data()`, `Data` and `Lookup` of step 1 above are gone.
 
-- **`Batch::column(k)` returns a `Column`,** whose kinds are the engine's: `Int64`, `Double`,
+- **`Batch::column(k)` returned a `Column`** (since one view, a `WcolColumn`: below), whose kinds are the engine's: `Int64`, `Double`,
   `Bytes` and `Ids`, each slice of exactly the batch's rows and their present flags. `Ids` carries
   the dictionary's `Entries`, still at their PLAIN width. `Output::view` builds it, for the
   batch and for the tests that fill a column alone, and panics if asked for more rows than
@@ -406,3 +406,12 @@ output: they get empty values, so every row has offsets for the packed pages, fi
 random files: integer and string columns, merged and unmerged predicates, filter-only or kept,
 beside a kept string column, with reads arriving late. Each rule was broken before these fixes,
 and the test fails when any one of them is.
+
+## One column view (2026-12-10)
+
+`Batch::column(k, column, scope)` returns wcol-data's `WcolColumn`, the engine's one borrowed
+column, under the host's catalog id for planned column `k`; the scanner's own `Column` is gone.
+Ids are `DictId` over `DictRef::Lent`, the dictionary's `Entries` at their PLAIN width under
+`scope`, which names the row group to the host. `Entries` moved to wcol-data with it. A host
+that keeps rows past the next step copies the dictionary (`DictRef::keep`); one done with the
+batch reads it in place.

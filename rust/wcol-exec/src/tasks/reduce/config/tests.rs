@@ -236,8 +236,9 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
     }
 }
 
-/// A task holds the reducer's buffers, the 5 MiB part buffer whether it spills or not, and its
-/// pool's slots: one per scan, as many as split 4 MiB, and one output.
+/// A task's floor is the reducer's buffers with its table at its opening size, the 5 MiB part
+/// buffer whether it spills or not, and its pool's slots: one per scan, as many as split 4 MiB,
+/// and one output. Its table's growths are granted on top.
 #[test]
 fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
     let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
@@ -252,7 +253,8 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
                 output: 128 << 10
             }
         );
-        let reducer = Reducer::bytes_for(&c).unwrap();
+        let reducer = Reducer::floor_bytes(&c).unwrap();
+        assert!(reducer < Reducer::bytes_for(&c).unwrap());
         let expected = reducer + (5 << 20) + inputs * (input_kib << 10) + (128 << 10);
         assert_eq!(task_bytes(&c, slots), Ok(expected), "{inputs} inputs");
     }
@@ -308,7 +310,6 @@ fn the_limit_and_sizes_come_from_the_program() {
         }
     );
     assert_eq!(c.inputs, 3);
-    assert_eq!(c.stream_bytes, MAX_FRAME);
     assert_eq!(c.io_bytes, IO_BYTES);
 }
 

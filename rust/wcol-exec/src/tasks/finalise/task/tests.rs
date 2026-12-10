@@ -2,24 +2,28 @@
 //! frames and every Parquet file are checked byte for byte against outputs recorded from the
 //! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
-use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::Reducer;
 
-use super::{config, task_bytes};
+use super::{config, task_bytes, Merge};
+use crate::tasks::finalise::tail::Tail;
+use crate::tasks::finalise::values::{FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use crate::tasks::reduce::{frames, schema};
+use crate::testutil::wcs_frames;
 use crate::testutil::{
     agg, assert_golden, catalog, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS,
-    GROUPS, INPUTS, PRICE, REGION, URL, USER,
+    GROUPS, INPUTS, PRICE, REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
+use wcol_aggregate::stream::FrameKind;
 
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::transport::spill::RUN_PART_BYTES;
 use wcol_data::wcs::{encode_frame, FRAME_END};
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 
 /// The planner's group target, a reducer's and a merging finaliser's.
@@ -58,11 +62,33 @@ fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     v2_rows_of(&program(query), inputs, no_spill)
 }
 
-/// A merging finaliser's rows for `query` over `inputs` are those recorded as `name`.
+/// A merging finaliser of `query` whose rows are in group-key order: sorted by the keys,
+/// ascending with NULL first, as the recorded rows are. With no sort and no limit it streams.
+fn in_key_order(query: Query) -> FinaliseProgram {
+    let keys = (0..query.group_by.len() as u32).map(|column| SortKey {
+        target: SortTarget::Column(column),
+        descending: false,
+        nulls_first: true,
+    });
+    let keys: Vec<_> = keys.collect();
+    let steps = match keys.is_empty() {
+        true => Vec::new(),
+        false => vec![CoordinatorStep::Sort(keys)],
+    };
+    FinaliseProgram {
+        steps,
+        ..program(query)
+    }
+}
+
+/// A merging finaliser's rows for `query` over `inputs`, in group-key order, are those recorded
+/// as `name`; streamed, with no steps, they are the same rows in the frames' order.
 fn assert_rows(name: &str, query: Query, inputs: &[Vec<u8>]) {
-    let rows = v2_rows(query, inputs).unwrap();
+    let rows = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
     assert!(!rows.is_empty());
     assert_golden(name, &rows);
+    let streamed = v2_rows(query, inputs).unwrap();
+    assert_eq!(sorted_cells(&streamed), sorted_cells(&rows), "{name}");
 }
 
 fn query(group_by: &'static [u32], aggregates: fn() -> Vec<AggExpr>) -> Query {
@@ -191,6 +217,29 @@ fn a_key_column_of_only_nulls_is_an_integer_one() {
 }
 
 #[test]
+fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
+    // URL and PRICE are NULL in every row. A streamed take sees one frame's groups, so its
+    // columns of NULLs keep the schema's types, which the Parquet columns take.
+    let q = edge_query(&[URL, REGION]);
+    let column = |name: &str, physical| ExportColumn {
+        name: name.into(),
+        optional: true,
+        physical,
+        type_length: 0,
+    };
+    let parquet = CoordinatorStep::Parquet {
+        target_row_group_rows: 64,
+        columns: vec![column("URL", 6), column("RegionID", 2), column("m", 5)],
+    };
+    let p = FinaliseProgram {
+        steps: vec![CoordinatorStep::Project(vec![0, 1, 3]), parquet],
+        ..program(q)
+    };
+    let bytes = v2_rows_of(&p, &batches_of(q, |r| Some(r as i64)), no_spill).unwrap();
+    assert_eq!(&bytes[..4], b"PAR1");
+}
+
+#[test]
 fn a_finaliser_on_the_wrong_ports_is_refused() {
     let p = FinaliseProgram {
         producer_count: INPUTS as u32 + 1,
@@ -242,6 +291,233 @@ fn a_projection_sort_and_limit_equal_their_golden() {
         ];
         assert_tail(&format!("finalise_tail_{i}"), GROUPS, steps, &inputs);
     }
+}
+
+/// Each selected row of `bytes`, row frames without dictionaries, as its cells: each one's
+/// column, type and value or NULL.
+fn cells(bytes: &[u8]) -> Vec<Vec<String>> {
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(bytes).unwrap();
+    ingress.finish_feed().unwrap();
+    let mut rows = Vec::new();
+    for batch in ingress.take_batches() {
+        let mask = batch.effective_selection_mask();
+        let mut view = Vec::new();
+        let view = batch.view_with(&mut view);
+        for r in (0..view.row_count).filter(|&r| mask.is_selected(r)) {
+            rows.push(view.columns.iter().map(|column| cell(column, r)).collect());
+        }
+    }
+    rows
+}
+
+/// [`cells`], sorted, with a NULL's type dropped: rows as a multiset, as a streamed take, which
+/// keeps the schema's type for a column of NULLs, and a take of every group both print them.
+fn sorted_cells(bytes: &[u8]) -> Vec<Vec<String>> {
+    let mut rows = cells(bytes);
+    for cell in rows.iter_mut().flatten() {
+        if let Some(column) = cell.strip_suffix(" NULL") {
+            let id = column.split(' ').next().unwrap_or_default();
+            *cell = format!("{id} NULL");
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+fn cell(column: &WcolColumn<'_>, r: usize) -> String {
+    let (id, kind, value) = match *column {
+        WcolColumn::I64 {
+            column,
+            values,
+            nulls,
+        } => (
+            column,
+            "i64",
+            (nulls[r] != 0).then(|| values.get(r).to_string()),
+        ),
+        WcolColumn::F64 {
+            column,
+            values,
+            nulls,
+        } => (
+            column,
+            "f64",
+            (nulls[r] != 0).then(|| values.get(r).to_string()),
+        ),
+        WcolColumn::Utf8 {
+            column,
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+        } => {
+            let text = utf8_span(offsets, lengths, bytes, r);
+            let value = (nulls[r] != 0).then(|| String::from_utf8_lossy(text).into_owned());
+            (column, "text", value)
+        }
+        WcolColumn::DictId { .. } => panic!("final values have no dictionaries"),
+    };
+    format!("{id} {kind} {}", value.as_deref().unwrap_or("NULL"))
+}
+
+/// A merge's rows for `query` over `inputs`, then `steps`, are those every group in group-key
+/// order then the same steps give: what a merge gave when its tail sorted and limited them.
+fn assert_steps_as_over_every_group(query: Query, inputs: &[Vec<u8>], steps: Vec<CoordinatorStep>) {
+    let every = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
+    let expected = cells(&row_tail(steps.clone(), &[every]));
+    let p = FinaliseProgram {
+        steps: steps.clone(),
+        ..program(query)
+    };
+    let rows = cells(&v2_rows_of(&p, inputs, no_spill).unwrap());
+    assert_eq!(rows, expected, "{steps:?}");
+}
+
+#[test]
+fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
+    // About 17,000 groups, so the final values drop groups several times. COUNT(*) at 2 ties
+    // across most groups; SUM(PRICE) at 3 and the keys hold NULLs.
+    let inputs = scans(GROUPS, 3, 20_000);
+    let key = |column, descending, nulls_first| SortKey {
+        target: SortTarget::Column(column),
+        descending,
+        nulls_first,
+    };
+    let sorts = [
+        vec![key(2, true, false)],
+        vec![key(3, false, true), key(1, true, false)],
+        vec![key(0, true, false)],
+        vec![key(5, false, false), key(2, true, true)],
+    ];
+    let limits = [
+        (0, Some(10)),
+        (5, Some(5000)),
+        (9000, Some(3)),
+        (0, Some(0)),
+    ];
+    for sort in sorts {
+        for (skip, fetch) in limits {
+            let limit = CoordinatorStep::Limit { skip, fetch };
+            let steps = vec![CoordinatorStep::Sort(sort.clone()), limit];
+            assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+        }
+    }
+    let project = CoordinatorStep::Project(vec![4, 0, 2]);
+    let (sort, limit) = (
+        CoordinatorStep::Sort(vec![key(2, true, false)]),
+        CoordinatorStep::Limit {
+            skip: 2,
+            fetch: Some(12),
+        },
+    );
+    for steps in [
+        vec![limit.clone()],
+        vec![project.clone(), sort.clone(), limit.clone()],
+        vec![limit.clone(), sort.clone(), project],
+        vec![sort.clone(), sort, limit],
+    ] {
+        assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+    }
+}
+
+#[test]
+fn a_dropped_group_still_types_the_columns() {
+    // GROUP BY REGION: region 0's SUM(USER) outgrows i64 and only its PRICE is not NULL. The
+    // limit keeps the smallest sum, so SUM(USER) is still text and the PRICE aggregates
+    // floats, as when every group was kept.
+    let q = edge_query(&[REGION]);
+    let lopsided = |rows: usize| {
+        let mut batch = OwnedWcolBatch::empty();
+        let first = |r: usize| r.is_multiple_of(3);
+        batch.push_utf8_column(URL, vec![0; rows + 1], Vec::new(), vec![0; rows]);
+        let regions = (0..rows).map(|r| (r % 3) as i64).collect();
+        batch.push_i64_column(REGION, regions, vec![1; rows]);
+        let users = (0..rows).map(|r| if first(r) { 1 << 60 } else { r as i64 });
+        batch.push_i64_column(USER, users.collect(), vec![1; rows]);
+        let present = (0..rows).map(|r| u8::from(first(r))).collect();
+        batch.push_f64_column(PRICE, vec![1.5; rows], present);
+        batch.set_row_count(rows).unwrap();
+        batch
+    };
+    let inputs: Vec<_> = (0..INPUTS)
+        .map(|_| stream_of(q, std::iter::once(lopsided(300))))
+        .collect();
+    let steps = vec![
+        CoordinatorStep::Sort(vec![sort(1, false)]),
+        CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(1),
+        },
+    ];
+    let p = FinaliseProgram {
+        steps: steps.clone(),
+        ..program(q)
+    };
+    let rows = cells(&v2_rows_of(&p, &inputs, no_spill).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][1].starts_with("1 text"), "{rows:?}");
+    assert!(rows[0][2].starts_with("2 f64 NULL"), "{rows:?}");
+    assert_steps_as_over_every_group(q, &inputs, steps);
+}
+
+#[test]
+fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
+    let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
+    let stream = scan(GROUPS, 0, 2, 2000);
+    let partials: Vec<&[u8]> = wcs_frames(&stream)
+        .filter(|(kind, _)| *kind == FrameKind::Partial)
+        .map(|(_, payload)| payload)
+        .collect();
+    let frames: Vec<_> = partials
+        .iter()
+        .map(|payload| frames::decode(&schema, payload).unwrap())
+        .collect();
+    let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
+    assert!(frames.len() > 2, "several frames");
+    let mut values = FinalValues::new(schema.clone(), GroupOrder::KEYS).unwrap();
+    let mut tail = Tail::open(&[], false, 4096).unwrap();
+    let mut out = Vec::new();
+    let drain = |tail: &mut Tail, out: &mut Vec<u8>| {
+        while tail.sink.pending_port().is_some() {
+            let mut slot = vec![0; 4096];
+            let n = tail.sink.write(0, &mut slot).unwrap();
+            out.extend_from_slice(&slot[..n]);
+        }
+    };
+    for frame in &frames {
+        assert!(Merge::offer(&mut values, &mut tail, frame.groups()).unwrap());
+        assert!(tail.sink.pending_port().is_some(), "the frame's rows wait");
+        assert!(!Merge::offer(&mut values, &mut tail, frame.groups()).unwrap());
+        drain(&mut tail, &mut out);
+    }
+    assert_eq!(
+        values.take().unwrap().row_count(),
+        0,
+        "a refusal took nothing"
+    );
+    tail.end().unwrap();
+    drain(&mut tail, &mut out);
+    assert_eq!(cells(&out).len(), groups, "each group once");
+}
+
+#[test]
+fn a_streamed_merge_waits_for_room_and_sends_each_group_once() {
+    // About 17,000 groups through 40,000-byte output slots: the tail fills port 0 again and
+    // again, and the reducer's frames wait for it.
+    let inputs = scans(GROUPS, 3, 20_000);
+    let ordered = v2_rows_of(&in_key_order(GROUPS), &inputs, no_spill).unwrap();
+    let (streamed, slots) = run_pool(
+        &encode_finalise_program(&program(GROUPS)),
+        &inputs,
+        no_spill,
+    )
+    .unwrap();
+    assert!(slots.len() > 10, "{} slots", slots.len());
+    assert_ne!(streamed, ordered, "rows in the frames' order");
+    let rows = sorted_cells(&streamed);
+    assert!(rows.len() > 15_000);
+    assert_eq!(rows, sorted_cells(&ordered));
 }
 
 /// A root on the coordinator's slot writes the client JSON itself: the body the coordinator
@@ -405,15 +681,22 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
 fn a_merge_past_its_table_spills_natively_and_matches_its_golden() {
     let (p, inputs) = past_the_table();
     let mut host = SpillHost::default();
-    let rows = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
+    let streamed = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
     assert!(!host.puts.is_empty() && host.reads > 0, "it spilled");
     let session = format!("wcol-spill/{:016x}/", INPUTS + 1);
     assert!(
         host.runs.keys().all(|k| k.starts_with(&session)),
         "its partition's runs"
     );
-    // The recorded rows, as one table merges them.
+    // The recorded rows, as one table merges them, in group-key order.
+    let ordered = FinaliseProgram {
+        steps: in_key_order(query(&[USER, REGION], Vec::new)).steps,
+        ..p
+    };
+    let mut host = SpillHost::default();
+    let rows = v2_rows_of(&ordered, &inputs, |s| host.serve(s)).unwrap();
     assert_golden("finalise_past_table", &rows);
+    assert_eq!(sorted_cells(&streamed), sorted_cells(&rows));
 }
 
 #[test]
@@ -455,8 +738,8 @@ fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
             .collect();
         columns.sort_by_key(|&(id, _, _)| id);
         for r in 0..batch.row_count() {
-            let cell = |&(_, values, nulls): &(u32, &[i64], &[u8])| {
-                (nulls.get(r) != Some(&0)).then_some(values[r])
+            let cell = |&(_, values, nulls): &(u32, IntValues, &[u8])| {
+                (nulls.get(r) != Some(&0)).then(|| values.get(r))
             };
             rows.push(columns.iter().map(cell).collect());
         }
@@ -533,14 +816,14 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let slots = Slots::for_ports(INPUTS, 1);
         let p = program(q);
         let c = config(&p, TARGET, 1).unwrap();
-        let reducer = Reducer::bytes_for(&c).unwrap();
+        let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots).unwrap();
         let pool = INPUTS * slots.input + slots.output;
         assert_eq!(floor, reducer + RUN_PART_BYTES + pool);
         assert!(Reducer::new(c).is_ok());
         let slots = Slots::for_ports(1, 1);
         let floor = task_bytes(&stream_program(q), 1, slots).unwrap();
-        assert_eq!(floor, MAX_FRAME + slots.input + slots.output);
+        assert_eq!(floor, slots.input + slots.output);
     }
 }
 
@@ -634,17 +917,18 @@ fn a_limit_counts_its_rows_across_batches() {
     }
 }
 
-/// A batch of `rows` whose USER is an integer dictionary column of `entries` in scope 0.
-fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
+/// A batch of `rows` whose USER is an integer dictionary column of `entries` in `scope`.
+fn dictionary_batch(scope: u32, rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
     let mut batch = OwnedWcolBatch::empty();
     let n = entries.len() as u32;
     let dictionary = DictionaryValues {
-        scope: 0,
+        scope,
         column: USER,
         entries: DictEntries::int64(&entries),
     };
     let ids = (0..rows as u32).map(|r| r % n).collect();
     batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);
+    batch.set_scope(scope);
     batch.set_row_count(rows).unwrap();
     batch
 }
@@ -653,11 +937,32 @@ fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
 fn each_producers_dictionaries_stay_its_own() {
     // Both producers send scope 0's dictionary, with different entries.
     let inputs = vec![
-        row_stream([dictionary_batch(300, vec![1, 2, 3])]),
-        row_stream([dictionary_batch(300, vec![10, 20, 30])]),
+        row_stream([dictionary_batch(0, 300, vec![1, 2, 3])]),
+        row_stream([dictionary_batch(0, 300, vec![10, 20, 30])]),
     ];
     let mut want: Vec<_> = (0..300)
         .flat_map(|r| [[1, 2, 3][r % 3], [10, 20, 30][r % 3]])
+        .map(|user| vec![Some(user)])
+        .collect();
+    want.sort_unstable();
+    assert_eq!(sorted_rows(&row_tail(Vec::new(), &inputs)), want);
+}
+
+#[test]
+fn rows_whose_scopes_interleave_and_return_keep_their_dictionaries() {
+    // Each producer sends scopes 0, 1, 0, 1, over several slots, so the producers' rows
+    // interleave: a (port, scope) returns after other rows, each scope's dictionary its own.
+    const ROWS: usize = 40_000;
+    let entries = |p: i64, s: u32| (0..3).map(move |k| p * 100 + i64::from(s) * 10 + k);
+    let scopes = [0, 1, 0, 1];
+    let inputs: Vec<_> = (0..2)
+        .map(|p| row_stream(scopes.map(|s| dictionary_batch(s, ROWS, entries(p, s).collect()))))
+        .collect();
+    let shortest = inputs.iter().map(Vec::len).min().unwrap();
+    assert!(shortest > 2 * SLOT_BYTES as usize, "{shortest}");
+    let mut want: Vec<_> = (0..2)
+        .flat_map(|p| scopes.map(|s| entries(p, s).cycle().take(ROWS)))
+        .flatten()
         .map(|user| vec![Some(user)])
         .collect();
     want.sort_unstable();
@@ -699,10 +1004,10 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 }
 
 #[test]
-fn a_row_finalisers_floor_is_a_frame_and_a_slot_a_producer() {
+fn a_row_finalisers_floor_is_a_slot_a_producer() {
     let slots = Slots::for_ports(INPUTS, 1);
     let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
-    assert_eq!(floor, INPUTS * (MAX_FRAME + slots.input) + slots.output);
+    assert_eq!(floor, INPUTS * slots.input + slots.output);
 }
 
 /// A late read's row-id column in these tests.

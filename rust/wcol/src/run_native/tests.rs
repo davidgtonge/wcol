@@ -3,7 +3,7 @@ use super::*;
 /// Every slot in these tests: an edge's two buffers are this size.
 const SLOT: u32 = 64;
 
-fn echo(id: u32, sink: bool) -> Task {
+fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
     let session = StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap();
     let ports = TaskPorts {
         inputs: 1,
@@ -11,35 +11,46 @@ fn echo(id: u32, sink: bool) -> Task {
         sink,
         tier: 0,
     };
-    Task::new(id, session, ports, 0)
+    Task {
+        id,
+        session,
+        ports,
+        outs: Vec::new(),
+        ins: Vec::new(),
+        spill: SpillDir::new().spill(id),
+        sink: sink.then(Vec::new),
+        measured: Measured::default(),
+    }
 }
 
-/// Task 0 feeding task 1 on one edge.
-fn chain(producer: Task, consumer: Task) -> Vec<Task> {
-    let mut tasks = vec![producer, consumer];
-    let wire = Wire {
-        from: 0,
-        output: 0,
-        to: 1,
-        input: 0,
-    };
-    connect(&mut tasks, &[wire]).unwrap();
-    tasks
+/// Task 0 feeding task 1 on one edge, both open already.
+fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<Vec<u8>>> {
+    let (out, into) = edge::edge(0, 0, 1, 0);
+    producer.outs.push(out);
+    consumer.ins.push(into);
+    vec![Slot::Parked(producer), Slot::Parked(consumer)]
 }
 
 /// An executor running a graph of tasks with no sources and no claims.
-type Executes = fn(Vec<Task>) -> Result<(), NativeError>;
+type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 
 /// Both executors.
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            single::run(tasks, Claims::new(&[]), &[], Order::Tiers).map(drop)
+            let pool = unbounded(tasks.len());
+            single::run(tasks, Claims::new(&[]), pool, &[], Order::Tiers).map(drop)
         }),
         ("threads", |tasks| {
-            threads::run(tasks, Claims::new(&[]), &[], Threads::new(3)).map(drop)
+            let pool = unbounded(tasks.len());
+            threads::run(tasks, Claims::new(&[]), pool, &[], Threads::new(3)).map(drop)
         }),
     ]
+}
+
+/// A pool for `tasks` tasks that grants every growth.
+fn unbounded(tasks: usize) -> Pool {
+    Pool::new(u64::MAX, vec![Floor::default(); tasks]).unwrap()
 }
 
 /// A graph that cannot finish fails with what each task waits on, rather than hanging, on
@@ -74,5 +85,23 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
             }),
             "{name}"
         );
+    }
+}
+
+/// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
+/// read past the end fails as out of range from either.
+#[test]
+fn a_file_reads_as_its_bytes_in_memory() {
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+    let path = std::env::temp_dir().join(format!("wcol-source-{}.bin", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for source in [Source::File(&file), Source::Memory(&bytes)] {
+        let mut buf = [0u8; 300];
+        source.read_exact_at(&mut buf, 9_000).unwrap();
+        assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
+        let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
+        assert!(past.contains("out of range"), "{source:?}: {past}");
     }
 }

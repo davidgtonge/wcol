@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use std::time::Duration;
 
-use wcol::run_native::{run_native, Executor, Order, Threads};
+use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
 use wcol_parquet::{plan_footer, Plan};
@@ -76,12 +76,14 @@ pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
 /// Every sink's bytes, in plan order, as `run_native` writes them.
 pub fn native(file: &[u8], exec: &ExecutionPlan, executor: impl Into<Executor>) -> Vec<Vec<u8>> {
     let executor = executor.into();
-    run_native(exec, &[file], executor)
-        .unwrap_or_else(|err| panic!("{executor:?}: {err}"))
-        .sinks
-        .into_iter()
-        .map(|sink| sink.bytes)
-        .collect()
+    run_native(exec, &[Source::Memory(file)], executor, u64::MAX, |_| {
+        Vec::new()
+    })
+    .unwrap_or_else(|err| panic!("{executor:?}: {err}"))
+    .sinks
+    .into_iter()
+    .map(|sink| sink.out)
+    .collect()
 }
 
 /// A JSON job's answer over `file`, its tasks run natively on `executor`.

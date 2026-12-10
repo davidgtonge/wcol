@@ -16,7 +16,7 @@ use jobs::{
     executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
     json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
-use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Threads};
+use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
@@ -1675,13 +1675,16 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         };
         assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
         for order in executors() {
-            let run = run_native(&exec, &[&file], order).unwrap();
+            let run = run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+                Vec::new()
+            })
+            .unwrap();
             assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
             let [root] = run.sinks.as_slice() else {
                 panic!("one root");
             };
             assert_eq!(
-                result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
+                result_json(&exec, &columns, &root.out, row_cap).unwrap(),
                 expected,
                 "{hints}, {order:?}"
             );
@@ -1718,7 +1721,9 @@ fn run_native_fails_a_graph_missing_a_producer() {
         .collect();
     assert_eq!(reducers.len(), 2);
     for order in executors() {
-        match run_native(&exec, &[&file], order) {
+        match run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+            Vec::new()
+        }) {
             Err(NativeError::Open { task, error }) => {
                 assert!(reducers.contains(&task), "{order:?}: task {task}");
                 assert!(error.contains("input ports"), "{order:?}: {error}");
@@ -1775,7 +1780,13 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let workers = planned(&body);
     assert!(transports(&workers).contains(&(false, EdgeTransport::DoRpcWcs)));
     for executor in executors() {
-        match run_native(&workers, &[&file], executor) {
+        match run_native(
+            &workers,
+            &[Source::Memory(&file)],
+            executor,
+            u64::MAX,
+            |_| Vec::new(),
+        ) {
             Err(NativeError::Graph(why)) => {
                 assert!(why.contains("planned for Workers"), "{executor:?}: {why}")
             }
@@ -1882,8 +1893,10 @@ fn group_long_key(
     else {
         panic!("expected json");
     };
-    let run = run_native(&exec, &[&file], executor)?;
-    let json = result_json(&exec, &columns, &run.sinks[0].bytes, row_cap).unwrap();
+    let run = run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
+        Vec::new()
+    })?;
+    let json = result_json(&exec, &columns, &run.sinks[0].out, row_cap).unwrap();
     let answer: serde_json::Value = serde_json::from_str(&json).unwrap();
     let mut groups: Vec<(usize, u64)> = answer["rows"]
         .as_array()
@@ -1934,6 +1947,118 @@ fn a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole() {
     assert_long_keys(reducer_edge, r#","hashReducers":128"#, "KeyTooLong");
 }
 
+/// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
+/// `p` through 7, so that the plan has a scan for each group.
+fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
+        RowGroupFooter, SNAPPY,
+    };
+    let cycle = |n: i64| (0..rows as i64).map(|i| i % n).collect::<Vec<_>>();
+    let (d, p) = (cycle(4), cycle(7));
+    let column = |name, values| Column {
+        name,
+        rows,
+        codec: SNAPPY,
+        present: None,
+        values: ColumnValues::I64(values),
+    };
+    let columns = [column("d", &d), column("p", &p)];
+    let mut file = vec![0u8; groups * rows * 32 + (1 << 20)];
+    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut places = vec![[ChunkPlace::default(); 2]; groups];
+    let mut at = write_magic(&mut file).unwrap();
+    for group in &mut places {
+        let rows = rows as i64;
+        let n = write_row_group(
+            &mut file[at..],
+            rows,
+            &columns,
+            group,
+            &mut scratch,
+            &mut table,
+        )
+        .unwrap();
+        // Row groups place their chunks from their own start; the footer wants the file's.
+        for place in group.iter_mut() {
+            place.offset += at as u64;
+            place.data_page_offset += at as u64;
+            place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
+        }
+        at += n;
+    }
+    let footers: Vec<RowGroupFooter<'_>> = places
+        .iter()
+        .map(|places| RowGroupFooter {
+            num_rows: rows as i64,
+            columns: &columns,
+            places,
+        })
+        .collect();
+    at += write_footer(&mut file[at..], &columns, &footers).unwrap();
+    file.truncate(at);
+    file
+}
+
+/// A rows scan whose pages need nearly all its memory reads ahead less rather than cut them:
+/// on the 500k sample, Title's page is 28 MB, a page a chunk, so the footer's bound is what
+/// the pages need, and with eight read buffers they got 130 KB less and the scan failed when
+/// they came (`PageTooLarge`).
+#[test]
+fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
+    let file = hits_subset();
+    let sql = "SELECT WatchID, UserID, EventTime, URL, Title, ResolutionWidth FROM t \
+               WHERE AdvEngineID = 0 LIMIT 10";
+    // The coordinator's batches, whose outputs leave the pages less room than the tests'.
+    let plan = jobs::plan(&json_body(sql, ""), &[&file], 1, LATE_BATCH_ROWS).unwrap();
+    let JobPlan::Json { exec, .. } = &plan else {
+        panic!("expected json");
+    };
+    let [(_, scan)] = scan_tasks(exec)[..] else {
+        panic!("one scan");
+    };
+    let footer = scan.source.footer(&scan.catalog).unwrap();
+    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let bound = wcol_parquet::footer_budgets(&footer.footer, &columns).unwrap();
+    let settings = scan.source.scan;
+    assert_eq!(settings.page_bytes, bound.page_bytes as u64);
+    assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
+    assert!(settings.window < 8, "{settings:?}");
+    let answer = native_answer(&file, &plan, Order::Tiers);
+    assert_eq!(json_rows(&answer, false).len(), 10, "{answer:.400}");
+}
+
+/// A combine's frames are cut to its output edge, which narrows with the reducer's fan-in:
+/// past 64 scans to 32 KiB, under one group with two approximate distinct sketches. The edge
+/// holds one widest group, so 65 and 128 scans answer as two do, and each reducer's input
+/// slots, which share one size, are counted in the budget at it.
+#[test]
+fn many_scans_carry_their_widest_group() {
+    let sql = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a, APPROX_COUNT_DISTINCT(d) AS b \
+               FROM t GROUP BY d ORDER BY d";
+    let expected = r#"{"columns":["d","a","b"],"rows":[[0,7,1],[1,7,1],[2,7,1],[3,7,1]]}"#;
+    for scans in [65, 128] {
+        // A row group a scan: the planner spreads row groups evenly over its scans.
+        let file = many_groups_fixture(scans, 64);
+        let plan = |nodes: u32| json_job(&file, sql, nodes, r#","hashReducers":2"#);
+        assert_eq!(native_answer(&file, &plan(2), Order::Tiers), expected);
+        let plan = plan(scans as u32);
+        assert_eq!(scan_programs(&plan), scans);
+        assert_eq!(
+            native_answer(&file, &plan, Order::Tiers),
+            expected,
+            "{scans}"
+        );
+        let JobPlan::Json { exec, .. } = &plan else {
+            panic!("expected json");
+        };
+        let floors = check_budget(exec, u64::MAX).unwrap();
+        // Each of the two reducers holds a slot of more than 32 KiB for each scan.
+        assert!(floors > 2 * scans as u64 * (32 << 10), "{scans}: {floors}");
+    }
+}
+
 /// The host sums each task's floor before it opens any, and refuses a graph over its budget
 /// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
 #[test]
@@ -1965,7 +2090,9 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     };
     let cut = &file[..file.len() / 2];
     for threads in thread_counts() {
-        match run_native(&exec, &[cut], threads) {
+        match run_native(&exec, &[Source::Memory(cut)], threads, u64::MAX, |_| {
+            Vec::new()
+        }) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(error.contains("out of range"), "{threads:?}: {error}")
             }
@@ -2038,6 +2165,75 @@ fn run_native_carries_streams_longer_than_a_slot() {
     }
 }
 
+/// A reducer whose table fills grows from the pool, what the floors leave of the budget, and
+/// spills where the pool refuses (`docs/native-host.md` section 6): the same rows either way,
+/// and never more reserved than the budget. A budget under the floors opens nothing, not even
+/// a sink's writer, though tasks open on the workers that first run them.
+#[test]
+fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
+    let file = big_fixture(200_000);
+    let sql = "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY v LIMIT 5 OFFSET 123456";
+    let expected =
+        r#"{"columns":["v","c"],"rows":[[123456,1],[123457,1],[123458,1],[123459,1],[123460,1]]}"#;
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":16777216}}"#
+    );
+    let body = for_native(&body);
+    let (request, _) = job_sources(&body).unwrap();
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_job(&request, &[footer(&file)], 1, 1024, Some(1), None, &body).unwrap()
+    else {
+        panic!("expected json");
+    };
+    let floors = check_budget(&exec, u64::MAX).unwrap();
+    for executor in executors() {
+        let run = |budget: u64| {
+            let run = run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
+                Vec::new()
+            })
+            .unwrap();
+            let [root] = run.sinks.as_slice() else {
+                panic!("one root");
+            };
+            let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
+            assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
+            assert_eq!(run.memory.floors, floors);
+            assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
+            run
+        };
+        let mut asked = false;
+        let refused = run_native(
+            &exec,
+            &[Source::Memory(&file)],
+            executor,
+            floors - 1,
+            |_| {
+                asked = true;
+                Vec::new()
+            },
+        );
+        assert!(
+            matches!(refused, Err(NativeError::OverBudget { floors: sum, .. }) if sum == floors),
+            "{executor:?}"
+        );
+        assert!(!asked, "{executor:?}: a refused graph opened a sink");
+        let all = run(u64::MAX);
+        let memory = all.memory;
+        assert!(memory.grants > 0 && memory.refusals == 0, "{memory:?}");
+        assert_eq!(all.spilled_bytes, 0, "{executor:?}");
+        // Half of what the growths took at most, and none: some are refused, and spill.
+        for budget in [floors + (memory.peak - floors) / 2, floors] {
+            let some = run(budget);
+            assert!(some.memory.refusals > 0, "{executor:?}: {:?}", some.memory);
+            assert!(some.spilled_bytes > 0, "{executor:?}, a budget of {budget}");
+        }
+    }
+}
+
 /// A hash job whose reducers spill runs longer than one run read gives the right rows.
 #[test]
 fn run_native_reads_long_spill_runs_back() {
@@ -2062,7 +2258,10 @@ fn run_native_reads_long_spill_runs_back() {
         panic!("expected json");
     };
     for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
-        let run = run_native(&exec, &[&file], order).unwrap();
+        let run = run_native(&exec, &[Source::Memory(&file)], order, u64::MAX, |_| {
+            Vec::new()
+        })
+        .unwrap();
         assert!(
             run.spilled_bytes > 1 << 20,
             "{order:?}: {}",
@@ -2072,7 +2271,7 @@ fn run_native_reads_long_spill_runs_back() {
             panic!("one root");
         };
         assert_eq!(
-            result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
+            result_json(&exec, &columns, &root.out, row_cap).unwrap(),
             expected,
             "{order:?}"
         );

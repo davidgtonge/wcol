@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
-use wcol_aggregate::{input_spare, step, Action, Event, Limit, ReduceStats, Reducer};
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::{input_lend, input_reclaim, step, Action, Event, Limit, ReduceStats, Reducer};
 
 use crate::tasks::reduce;
 
@@ -59,11 +59,14 @@ pub fn reduce(
                     ended[i] = true;
                     Event::InputEnded { stream: i }
                 } else {
-                    let spare = input_spare(&mut r, i);
-                    let len = spare.len().min(streams[i].len() - fed[i]);
-                    spare[..len].copy_from_slice(&streams[i][fed[i]..fed[i] + len]);
+                    // The buffer the stream gives back, refilled, as a port's slot is.
+                    let mut buf = input_reclaim(&mut r, i)
+                        .unwrap_or_else(|| vec![0; MAX_FRAME].into_boxed_slice());
+                    let len = buf.len().min(streams[i].len() - fed[i]);
+                    buf[..len].copy_from_slice(&streams[i][fed[i]..fed[i] + len]);
+                    input_lend(&mut r, i, buf, len).map_err(|e| format!("{e:?}"))?;
                     fed[i] += len;
-                    Event::Input { stream: i, len }
+                    Event::Poll
                 }
             }
             Action::Write { op, run, bytes } => {
@@ -71,6 +74,8 @@ pub fn reduce(
                 Event::Done(op)
             }
             Action::Seal { op, .. } => Event::Done(op),
+            // Its memory is not budgeted: every growth up to the config's size goes ahead.
+            Action::Grow { op, .. } => Event::Done(op),
             Action::Read {
                 op,
                 run,

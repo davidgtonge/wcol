@@ -1,94 +1,172 @@
-//! Incremental WCS1 frame parsing: each whole frame read where it lies.
+//! What every WCS1 reader shares, the aggregate stream (`wcol_aggregate::stream`) and the row
+//! stream's ingress: reading a frame header, and carrying a frame an input's end cuts until
+//! the inputs that follow complete it. Whole frames are read where they lie.
+
+use std::collections::TryReserveError;
+
 use crate::error::{WcolError, WcolResult};
+use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD, WCS_VERSION};
 
-use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
+/// The longest frame, header included.
+pub const WCS_MAX_FRAME: usize = WCS_HEADER_BYTES + WCS_MAX_PAYLOAD;
 
-/// Splits a WCS1 byte stream into frames. A frame within one input is read where it lies;
-/// only one an input's end cuts is carried, copied, until the rest of it arrives.
+/// What a frame header says: the frame's type and its payload's length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub frame_type: u8,
+    pub payload: usize,
+}
+
+impl Header {
+    /// The frame's length, header included.
+    pub fn whole(self) -> usize {
+        WCS_HEADER_BYTES + self.payload
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderError {
+    BadMagic,
+    BadVersion(u8),
+    PayloadTooLarge(usize),
+}
+
+/// The header that starts a frame.
+pub fn read_header(header: &[u8; WCS_HEADER_BYTES]) -> Result<Header, HeaderError> {
+    let word = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    if word(0) != WCS_MAGIC {
+        return Err(HeaderError::BadMagic);
+    }
+    if header[4] != WCS_VERSION {
+        return Err(HeaderError::BadVersion(header[4]));
+    }
+    let payload = word(8) as usize;
+    if payload > WCS_MAX_PAYLOAD {
+        return Err(HeaderError::PayloadTooLarge(payload));
+    }
+    Ok(Header {
+        frame_type: header[5],
+        payload,
+    })
+}
+
+/// The start of a frame an input's end cut, kept until the inputs that follow complete it:
+/// the only bytes a reader copies. Empty between frames. Its storage, one longest frame, is
+/// reserved the first time a frame is cut, so a reader of whole frames never allocates it.
 #[derive(Default)]
-pub(crate) struct WcsIngress {
-    /// The start of the frame the last input's end cut. Empty between frames.
-    carry: Vec<u8>,
+pub struct Carry {
+    bytes: Vec<u8>,
     copied: u64,
 }
 
-impl WcsIngress {
-    /// Bytes carried: the parts of frames inputs' ends cut.
-    pub(crate) fn copied(&self) -> u64 {
+impl Carry {
+    /// A carry in `storage`, cleared: one already a longest frame long never allocates.
+    pub fn with_storage(mut storage: Vec<u8>) -> Self {
+        storage.clear();
+        Self {
+            bytes: storage,
+            copied: 0,
+        }
+    }
+
+    /// The frame carried: its start, or all of it once complete.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Bytes copied into the carry.
+    pub fn copied(&self) -> u64 {
         self.copied
     }
 
-    /// True when a frame is only partly here.
-    pub(crate) fn incomplete(&self) -> bool {
-        !self.carry.is_empty()
+    /// Forget the frame carried, once it has been read.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
     }
 
-    /// Pass each frame `input` completes, in order, to `frame` as its type and payload, then
-    /// carry the start of the frame its end cuts.
-    pub(crate) fn feed(
-        &mut self,
-        mut input: &[u8],
-        mut frame: impl FnMut(u8, &[u8]) -> WcolResult<()>,
-    ) -> WcolResult<()> {
-        if !self.carry.is_empty() {
-            let Some(len) = self.fill_carry(&mut input)? else {
-                return Ok(());
-            };
-            frame(self.carry[5], &self.carry[WCS_HEADER_BYTES..len])?;
-            self.carry.clear();
-        }
-        while let Some((frame_type, len)) = whole(input)? {
-            frame(frame_type, &input[WCS_HEADER_BYTES..len])?;
-            input = &input[len..];
-        }
-        self.carry.extend_from_slice(input);
-        self.copied += input.len() as u64;
+    /// Keep `cut`, the start of a frame an input's end cuts, in an empty carry.
+    pub fn keep(&mut self, cut: &[u8]) -> Result<(), TryReserveError> {
+        debug_assert!(self.bytes.is_empty() && cut.len() < WCS_MAX_FRAME);
+        // A cut frame grows to at most this, so completing it never reallocates.
+        self.bytes.try_reserve_exact(WCS_MAX_FRAME)?;
+        self.bytes.extend_from_slice(cut);
+        self.copied += cut.len() as u64;
         Ok(())
     }
 
-    /// Carry from `input` what the carried frame lacks: its length once it is whole.
-    fn fill_carry(&mut self, input: &mut &[u8]) -> WcolResult<Option<usize>> {
-        self.carry_to(input, WCS_HEADER_BYTES);
-        if self.carry.len() < WCS_HEADER_BYTES {
-            return Ok(None);
+    /// Copy from `input` what the frame carried lacks, as far as `input` has it: its header,
+    /// then the payload the header gives, and nothing past a bad header. The bytes taken.
+    pub fn complete(&mut self, input: &[u8]) -> usize {
+        let mut taken = 0;
+        while let n @ 1.. = self.lacks().min(input.len() - taken) {
+            self.bytes.extend_from_slice(&input[taken..taken + n]);
+            taken += n;
         }
-        let (_, len) = header(&self.carry)?;
-        self.carry_to(input, len);
-        Ok((self.carry.len() == len).then_some(len))
+        self.copied += taken as u64;
+        taken
     }
 
-    /// Carry bytes of `input` until the carried frame is `len` long or `input` runs out.
-    fn carry_to(&mut self, input: &mut &[u8], len: usize) {
-        let n = len.saturating_sub(self.carry.len()).min(input.len());
-        self.carry.extend_from_slice(&input[..n]);
-        self.copied += n as u64;
-        *input = &input[n..];
+    /// The bytes the frame carried lacks: to its header's end while that is cut, else to its
+    /// payload's. Zero when nothing is carried, the frame is whole, or its header is bad.
+    fn lacks(&self) -> usize {
+        match self.bytes.first_chunk() {
+            _ if self.bytes.is_empty() => 0,
+            None => WCS_HEADER_BYTES - self.bytes.len(),
+            Some(header) => read_header(header).map_or(0, |h| h.whole() - self.bytes.len()),
+        }
     }
 }
 
-/// The type and length, header included, of the frame at the start of `input`, if all of it
-/// is there.
-fn whole(input: &[u8]) -> WcolResult<Option<(u8, usize)>> {
-    if input.len() < WCS_HEADER_BYTES {
+/// Pass each frame `input` completes, in order, to `frame` as its type and payload: one the
+/// carry completes, then each whole one where it lies. Then carry the start of the frame
+/// `input`'s end cuts.
+pub(crate) fn feed(
+    carry: &mut Carry,
+    mut input: &[u8],
+    mut frame: impl FnMut(u8, &[u8]) -> WcolResult<()>,
+) -> WcolResult<()> {
+    if !carry.is_empty() {
+        input = &input[carry.complete(input)..];
+        let Some(header) = whole(carry.bytes())? else {
+            return Ok(());
+        };
+        frame(
+            header.frame_type,
+            &carry.bytes()[WCS_HEADER_BYTES..header.whole()],
+        )?;
+        carry.clear();
+    }
+    while let Some(header) = whole(input)? {
+        frame(header.frame_type, &input[WCS_HEADER_BYTES..header.whole()])?;
+        input = &input[header.whole()..];
+    }
+    if !input.is_empty() {
+        carry
+            .keep(input)
+            .map_err(|_| WcolError::from("out of memory"))?;
+    }
+    Ok(())
+}
+
+/// The header of the frame that starts `bytes`, if all of the frame is there.
+fn whole(bytes: &[u8]) -> WcolResult<Option<Header>> {
+    let Some(header) = bytes.first_chunk() else {
         return Ok(None);
-    }
-    let (frame_type, len) = header(input)?;
-    Ok((input.len() >= len).then_some((frame_type, len)))
-}
-
-/// The type and length, header included, of the frame whose header starts `bytes`.
-fn header(bytes: &[u8]) -> WcolResult<(u8, usize)> {
-    if u32::from_le_bytes(bytes[..4].try_into().unwrap()) != WCS_MAGIC {
-        return Err(WcolError::from("invalid WCS1 magic"));
-    }
-    if bytes[4] != 1 {
-        return Err(WcolError::from("unsupported WCS1 version"));
-    }
-    let payload = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if payload > WCS_MAX_PAYLOAD {
-        return Err(WcolError::from("WCS frame exceeds maximum size"));
-    }
-    Ok((bytes[5], WCS_HEADER_BYTES + payload))
+    };
+    let header = read_header(header).map_err(|error| {
+        WcolError::from(match error {
+            HeaderError::BadMagic => "invalid WCS1 magic",
+            HeaderError::BadVersion(_) => "unsupported WCS1 version",
+            HeaderError::PayloadTooLarge(_) => "WCS frame exceeds maximum size",
+        })
+    })?;
+    Ok((bytes.len() >= header.whole()).then_some(header))
 }
 
 #[cfg(test)]
@@ -96,14 +174,13 @@ mod tests {
     use super::*;
     use crate::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END};
 
-    fn frames(ingress: &mut WcsIngress, input: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    fn frames(carry: &mut Carry, input: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
-        ingress
-            .feed(input, |frame_type, payload| {
-                out.push((frame_type, payload.to_vec()));
-                Ok(())
-            })
-            .unwrap();
+        feed(carry, input, |frame_type, payload| {
+            out.push((frame_type, payload.to_vec()));
+            Ok(())
+        })
+        .unwrap();
         out
     }
 
@@ -113,19 +190,18 @@ mod tests {
         let one = encode_frame(FRAME_DATA_BATCH, 0, b"one", &mut wire).unwrap();
         let end = encode_frame(FRAME_END, 1, &[], &mut wire[one..]).unwrap();
         wire.truncate(one + end);
-        let mut ingress = WcsIngress::default();
-        let read = frames(&mut ingress, &wire);
+        let mut carry = Carry::default();
+        let read = frames(&mut carry, &wire);
         assert_eq!(
             read,
             [(FRAME_DATA_BATCH, b"one".to_vec()), (FRAME_END, vec![])]
         );
-        assert_eq!(ingress.copied(), 0);
-        assert!(!ingress.incomplete());
+        assert_eq!((carry.copied(), carry.bytes.capacity()), (0, 0));
 
         // Cut mid-header, then mid-payload: each part is carried until the frame is whole.
-        let mut cut = WcsIngress::default();
+        let mut cut = Carry::default();
         assert!(frames(&mut cut, &wire[..4]).is_empty());
-        assert!(cut.incomplete());
+        assert!(!cut.is_empty());
         assert!(frames(&mut cut, &wire[4..one - 1]).is_empty());
         let read = frames(&mut cut, &wire[one - 1..]);
         assert_eq!(
@@ -133,7 +209,8 @@ mod tests {
             [(FRAME_DATA_BATCH, b"one".to_vec()), (FRAME_END, vec![])]
         );
         assert_eq!(cut.copied(), one as u64);
-        assert!(!cut.incomplete());
+        assert!(cut.is_empty());
+        assert_eq!(cut.bytes.capacity(), WCS_MAX_FRAME);
     }
 
     #[test]
@@ -143,15 +220,33 @@ mod tests {
         header[4] = 1;
         header[5] = FRAME_DATA_BATCH;
         header[8..12].copy_from_slice(&((WCS_MAX_PAYLOAD as u32) + 1).to_le_bytes());
+        assert_eq!(
+            read_header(&header),
+            Err(HeaderError::PayloadTooLarge(WCS_MAX_PAYLOAD + 1))
+        );
         for split in [WCS_HEADER_BYTES, 7] {
-            let mut ingress = WcsIngress::default();
-            let fed = ingress
-                .feed(&header[..split], |_, _| Ok(()))
-                .and_then(|()| ingress.feed(&header[split..], |_, _| Ok(())));
+            let mut carry = Carry::default();
+            let fed = feed(&mut carry, &header[..split], |_, _| Ok(()))
+                .and_then(|()| feed(&mut carry, &header[split..], |_, _| Ok(())));
             match fed {
                 Err(err) => assert!(err.as_str().contains("maximum size"), "{}", err.as_str()),
                 Ok(()) => panic!("oversized frame was accepted"),
             }
         }
+    }
+
+    /// A carry stops at a bad header, which its reader reports, and takes nothing past it.
+    #[test]
+    fn a_carry_takes_nothing_past_a_bad_header() {
+        let mut wire = vec![0u8; 64];
+        let n = encode_frame(FRAME_DATA_BATCH, 0, b"payload", &mut wire).unwrap();
+        wire[0] ^= 1;
+        let mut carry = Carry::default();
+        carry.keep(&wire[..10]).unwrap();
+        assert_eq!(carry.complete(&wire[10..n]), WCS_HEADER_BYTES - 10);
+        assert_eq!(
+            read_header(carry.bytes().first_chunk().unwrap()),
+            Err(HeaderError::BadMagic)
+        );
     }
 }

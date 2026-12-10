@@ -13,6 +13,11 @@
  * DuckDB then runs the query itself with one thread and the memory cap, reading the same
  * file (from the page cache after its first run). Refused queries are listed with
  * the reason. The report goes to `data/native-bench/`.
+ *
+ * Each query's time comes from the fastest of `RUNS` runs made with `native_bench`'s counting
+ * allocator off; its peak memory, allocations and each task's heap at open from one run before
+ * those, counting every allocation (counting costs about a microsecond an allocation on ten
+ * threads at once). The report's `fields` says which run each of WCOL's fields comes from.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -96,13 +101,15 @@ type Pipeline = {
   };
 };
 
+/** What `native_bench`'s counted run measured. */
+type Counted = { peak_bytes: number; allocations: number; task_open_bytes: number[] };
+
+/** A timed run. */
 type Run = {
   ms: number;
-  peak_bytes: number;
   spilled_bytes: number;
   tasks: number;
   task_kind?: string[];
-  task_open_bytes?: number[];
   task_combine_bytes?: number[];
   task_reduce_bytes?: number[];
   split_ms: Record<string, number>;
@@ -110,13 +117,19 @@ type Run = {
 };
 
 type Reported =
-  | { name: string; status: "ok"; plan_ms: number; runs: Run[]; answer: { rows: unknown[][]; truncated?: boolean } }
+  | { name: string; status: "ok"; plan_ms: number; counted: Counted; runs: Run[]; answer: { rows: unknown[][]; truncated?: boolean } }
   | { name: string; status: "refused" | "plan failed" | "run failed"; why: string };
 
 type Outcome =
   | { name: string; status: "refused" | "plan failed" | "run failed"; why: string }
   | { name: string; status: "wrong"; why: string }
-  | { name: string; status: "ok"; wcol: Run; wcolRuns: number[]; duckdbRuns: number[] };
+  | { name: string; status: "ok"; wcol: Run & Counted; wcolRuns: number[]; duckdbRuns: number[] };
+
+/** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
+const FIELDS = {
+  counted: "peak_bytes, allocations and task_open_bytes: one run before the timed ones, counting every allocation",
+  timed: "every other field: the fastest of the timed runs, with counting off",
+};
 
 /** A DuckDB run on full hits once took the machine: anything near its size needs the user's OK. */
 const MAX_FILE_BYTES = 1 << 30;
@@ -174,13 +187,14 @@ for (const query of reported) {
     duckdbRuns.push(performance.now() - started);
   }
   const fastest = query.runs.reduce((best, run) => (run.ms < best.ms ? run : best));
-  outcomes.push({ name: query.name, status: "ok", wcol: fastest, wcolRuns: query.runs.map((run) => run.ms), duckdbRuns });
+  const wcol = { ...fastest, ...query.counted };
+  outcomes.push({ name: query.name, status: "ok", wcol, wcolRuns: query.runs.map((run) => run.ms), duckdbRuns });
 }
 
 const fixed = (ms: number) => (ms < 10 ? ms.toFixed(2) : ms.toFixed(0));
 const mib = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
 const hinted = Object.keys(hints).length > 0 ? `, hints ${JSON.stringify(hints)}` : "";
-console.log(`\n${path.basename(file)}: ${runs} runs, ${nodes} scan(s), one thread${hinted}; fastest run shown`);
+console.log(`\n${path.basename(file)}: ${runs} runs, ${nodes} scan(s), one thread${hinted}; fastest run shown, memory from a counted run`);
 console.log("query  wcol ms  duckdb ms  wcol/duckdb  peak MiB  spilled MiB  tasks  split ms");
 for (const outcome of outcomes) {
   if (outcome.status !== "ok") {
@@ -205,7 +219,7 @@ for (const outcome of outcomes) {
     ].join("  "),
   );
   const kinds = outcome.wcol.task_kind ?? [];
-  const open = outcome.wcol.task_open_bytes ?? [];
+  const open = outcome.wcol.task_open_bytes;
   const wire = outcome.wcol.task_combine_bytes ?? [];
   if (open.length > 0) {
     const perTask = kinds.map((kind, i) => `${kind} ${mib(open[i] ?? 0)}`).join("  ");
@@ -260,5 +274,5 @@ console.log(
 const out = path.join(ROOT, "data/native-bench");
 fs.mkdirSync(out, { recursive: true });
 const report = path.join(out, `${path.basename(file, ".parquet")}-${new Date().toISOString().replaceAll(":", "-")}.json`);
-fs.writeFileSync(report, JSON.stringify({ file, runs, nodes, hints, outcomes }, null, 2));
+fs.writeFileSync(report, JSON.stringify({ file, runs, nodes, hints, fields: FIELDS, outcomes }, null, 2));
 console.log(`report: ${report}`);

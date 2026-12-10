@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use wcol_aggregate::agg::{write, Agg, Input, State, NO_GROUP};
+use wcol_aggregate::agg::{write, Agg, Input, IntRows, State, NO_GROUP};
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
@@ -113,14 +113,14 @@ fn combiner(
                 (Input::Rows, 0i8),
                 (
                     Input::Int {
-                        values: &values[span.clone()],
+                        values: IntRows::I64(&values[span.clone()]),
                         present: &present[span.clone()],
                     },
                     0,
                 ),
                 (
                     Input::Int {
-                        values: &values[span.clone()],
+                        values: IntRows::I64(&values[span.clone()]),
                         present: &present[span],
                     },
                     0,
@@ -153,14 +153,14 @@ fn combiner(
                     (Input::Rows, 0i8),
                     (
                         Input::Int {
-                            values: &values[span.clone()],
+                            values: IntRows::I64(&values[span.clone()]),
                             present: &present[span.clone()],
                         },
                         0,
                     ),
                     (
                         Input::Int {
-                            values: &values[span],
+                            values: IntRows::I64(&values[span]),
                             present: &present[row + at..row + at + given],
                         },
                         0,

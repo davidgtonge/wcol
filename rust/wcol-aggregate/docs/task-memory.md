@@ -10,7 +10,7 @@ and nothing plans or reports the whole:
 
 | Term | Size | Owner today | Counted |
 | --- | --- | --- | --- |
-| v2's table, stream buffers (one frame each), merge blocks, workspace | `Reducer::bytes_for` | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
+| v2's table, merge blocks, workspace (and a carry of one frame a stream whose slot cuts a frame, on Workers) | `Reducer::bytes_for` (the carries on top) | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
 | Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
 | Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | the TypeScript host's `INPUT_RINGS` (`port-budget.ts`); allocated by `stream_pool.rs` | no |
 | Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS`; allocated by `stream_pool.rs` | no |
@@ -82,9 +82,9 @@ Nothing is rejected on this number yet: there is no isolate ceiling to check aga
 
 ## Duplication this leaves
 
-A frame is buffered twice on input: in the pool's slot, then copied into v2's stream buffer
-(`MAX_FRAME` per input). With 32 scans that is about 2 MiB of each. Lending the slot to v2
-instead of copying is a separate change.
+Since done: the slot is lent to v2's stream, which reads frames where they lie, and copies
+only a frame a slot's end cuts, into a carry of `MAX_FRAME` it allocates then. Native slots
+hold whole frames and never cut one.
 
 ## Stages
 

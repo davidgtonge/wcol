@@ -17,6 +17,7 @@ use crate::tasks::scan::program::decode_scan_program;
 use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
 use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
+use crate::transport::spill::GrowPlan;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::{CombineStats, OutputFrame, ReduceStats};
@@ -936,6 +937,18 @@ impl StreamPoolSession {
                     task.next = Event::Done(op);
                     Ok(true)
                 }
+                Action::Grow {
+                    op,
+                    extra_bytes,
+                    temporary_bytes,
+                } => {
+                    task.waiting = Some(op);
+                    task.spill.grow(GrowPlan {
+                        extra_bytes: extra_bytes as u64,
+                        temporary_bytes: temporary_bytes as u64,
+                    });
+                    Ok(true)
+                }
                 Action::Finished => {
                     task.finished = true;
                     Ok(true)
@@ -973,15 +986,15 @@ impl StreamPoolSession {
             } else {
                 match &mut f.input {
                     Input::Merge(m) if !m.reduce.finished => {
-                        // The finaliser reads each frame's groups where the reducer staged them.
-                        let payloads = &mut m.payloads;
-                        let keep = |frame: &OutputFrame| {
-                            if let Some(groups) = frame.groups() {
-                                payloads
-                                    .push_groups(groups)
-                                    .map_err(|e| WcolError::from(FinaliseError::Values(e)))?;
+                        // The finaliser reads each frame's groups where the reducer staged them,
+                        // and refuses a frame while the tail's rows wait for room in port 0.
+                        let (values, tail) = (&mut m.values, &mut f.tail);
+                        let keep = |frame: &OutputFrame| match frame.groups() {
+                            Some(groups) => {
+                                crate::tasks::finalise::Merge::offer(values, tail, groups)
+                                    .map_err(WcolError::from)
                             }
-                            Ok(true)
+                            None => Ok(true),
                         };
                         let (n, waits) =
                             Self::step_reduce(inputs, error, &mut m.reduce, max_work - work, keep);

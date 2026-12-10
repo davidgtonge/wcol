@@ -12,21 +12,30 @@
 //!   task waits on.
 //! - **Edges move buffers; the host copies no frame byte** (native-host.md §4). Each task owns
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
-//! - **Reads** land in the scan's own buffer, lent out and given back as edge buffers are
-//!   (copy 1 stays gone off the worker's thread); claims are answered inline from
-//!   [`claims`]; spill runs are kept in memory, by task.
+//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`), landing in the
+//!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
+//!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
+//!   task, in a directory per run ([`spill`]).
+//! - **A task's memory goes when it ends:** its session, edge ends and spill file are dropped
+//!   then, not when the graph ends, and only what it measured is kept ([`Ended`]).
+//! - **Memory is a budget** ([`memory`]): every task's floor is reserved before any opens, and
+//!   a reducer whose table fills asks the rest of the budget for more, spilling if refused.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
 mod claims;
 mod edge;
+mod memory;
 mod run;
 mod single;
+mod spill;
 mod threads;
 mod wiring;
 
-use std::collections::{HashMap, VecDeque};
-use std::ops::Range;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
@@ -35,8 +44,8 @@ use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::{finalise, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
-    decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-    SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, SPILL_OP_GROW,
+    SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use wcol_exec::transport::stream_pool::{
     PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
@@ -45,30 +54,34 @@ use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, TaskProgram
 
 use claims::Claims;
 use edge::{In, Out};
+pub use memory::Memory;
+use memory::{Floor, Pool};
 pub use run::{BadTransition, Run};
 pub use single::Order;
+use spill::{Spill, SpillDir};
 pub use threads::Threads;
-use wiring::{wire, TaskPorts, Wire, Wiring};
+use wiring::{wire, TaskPorts, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
 /// Tasks sharing a group target: each task opens with its own.
 const BUDGET_SHARE: u32 = 1;
 
-/// What a task with no outgoing edge wrote.
+/// The writer a task with no outgoing edge wrote its output to, as it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SinkOutput {
+pub struct SinkOutput<W> {
     pub task: u32,
-    pub bytes: Vec<u8>,
+    pub out: W,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeRun {
+pub struct NativeRun<W> {
     /// In plan order.
-    pub sinks: Vec<SinkOutput>,
+    pub sinks: Vec<SinkOutput<W>>,
     /// Bytes the tasks put in spill runs.
     pub spilled_bytes: u64,
-    /// Time opening every task's session: programs decoded, slots and tables allocated.
+    /// Time opening every task's session, summed across the threads that opened them: programs
+    /// decoded, slots and tables allocated.
     pub open_time: Duration,
     /// Time in each task's steps, in plan order.
     pub step_time: Vec<Duration>,
@@ -82,11 +95,14 @@ pub struct NativeRun {
     pub lock_wait: Duration,
     /// Combiner and reducer traffic, summed across this graph's tasks.
     pub pipeline: PipelineStats,
-    /// Live heap each session added at open, in plan order: the tables and slots that
-    /// dominate a task's memory. Zero unless `alloc-track-native` is on.
+    /// Heap each session added at open, on the thread that opened it, in plan order: the
+    /// tables and slots that dominate a task's memory. Zero unless the counting allocator
+    /// counts ([`alloc_track`]).
     pub task_open_bytes: Vec<u64>,
     /// Combiner and reducer traffic of each task, in plan order.
     pub task_pipeline: Vec<PipelineStats>,
+    /// The budget, the floors reserved from it, and the growths granted from the rest.
+    pub memory: Memory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,21 +183,68 @@ impl From<Threads> for Executor {
     }
 }
 
-/// Run `exec`'s graph on `executor`. `sources[i]` answers reads of source `i`.
-pub fn run_native(
+/// Where a source's reads come from. Each read is a byte range, read into the scan's own
+/// buffer, so no source is ever held whole.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// A file, read in place by any thread (`pread`).
+    File(&'a File),
+    /// Bytes already in memory: a test fake for fixtures. Production callers read files.
+    Memory(&'a [u8]),
+}
+
+impl Source<'_> {
+    /// Fill `buf` with the source's bytes from `offset`.
+    fn read_exact_at(self, buf: &mut [u8], offset: u64) -> Result<(), String> {
+        let len = buf.len();
+        let out_of_range = || format!("read at {offset}+{len} is out of range");
+        match self {
+            Source::File(file) => file.read_exact_at(buf, offset).map_err(|err| {
+                if err.kind() == ErrorKind::UnexpectedEof {
+                    out_of_range()
+                } else {
+                    format!("read at {offset}+{len}: {err}")
+                }
+            }),
+            Source::Memory(bytes) => {
+                let bytes = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| bytes.get(start..start.checked_add(len)?))
+                    .ok_or_else(out_of_range)?;
+                buf.copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Run `exec`'s graph on `executor` within `budget` bytes of engine memory. `sources[i]`
+/// answers reads of source `i`, and each sink, a task with no outgoing edge, writes its output
+/// to `sink(its task id)` as the output comes. A graph whose floors exceed `budget` opens
+/// nothing ([`NativeError::OverBudget`]).
+pub fn run_native<W: Write + Send>(
     exec: &ExecutionPlan,
-    sources: &[&[u8]],
+    sources: &[Source<'_>],
     executor: impl Into<Executor>,
-) -> Result<NativeRun, NativeError> {
-    let (tasks, claims, open_time) = open(exec)?;
-    let (tasks, waited) = match executor.into() {
-        Executor::Single(order) => (
-            single::run(tasks, claims, sources, order)?,
-            Waited::default(),
-        ),
-        Executor::Threads(threads) => threads::run(tasks, claims, sources, threads)?,
+    budget: u64,
+    sink: impl FnMut(u32) -> W,
+) -> Result<NativeRun<W>, NativeError> {
+    let spill_dir = SpillDir::new();
+    let Prepared {
+        tasks,
+        claims,
+        pool,
+    } = prepare(exec, budget, &spill_dir, sink)?;
+    let (tasks, waited, memory) = match executor.into() {
+        Executor::Single(order) => {
+            let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
+            (tasks, Waited::default(), memory)
+        }
+        Executor::Threads(threads) => threads::run(tasks, claims, pool, sources, threads)?,
     };
-    Ok(finish_run(tasks, open_time, waited))
+    let run = finish_run(tasks, waited, memory);
+    spill_dir.remove().map_err(NativeError::Graph)?;
+    Ok(run)
 }
 
 /// Time threads waited: for a task to run, and for the scheduler's lock.
@@ -199,23 +262,30 @@ pub fn check_budget(exec: &ExecutionPlan, budget: u64) -> Result<u64, NativeErro
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let floors = tasks
+    Ok(Pool::new(budget, floors(tasks, &wiring)?)?.memory().floors)
+}
+
+/// Each task's floor, in plan order, and the part of it in its output slots.
+fn floors(tasks: &[ExecutionTask], wiring: &Wiring) -> Result<Vec<Floor>, NativeError> {
+    let wired = wiring.tasks.iter().zip(&wiring.slots);
+    tasks
         .iter()
-        .zip(wiring.tasks.iter().zip(&wiring.slots))
-        .try_fold(0u64, |sum, (task, (ports, slots))| {
-            let floor = floor(&task.program, ports, *slots).map_err(|error| NativeError::Open {
+        .zip(wired)
+        .map(|(task, (ports, slots))| {
+            let bytes = floor(&task.program, ports, *slots).map_err(|error| NativeError::Open {
                 task: task.id,
                 error,
             })?;
-            Ok::<_, NativeError>(sum.saturating_add(floor as u64))
-        })?;
-    if floors > budget {
-        return Err(NativeError::OverBudget { floors, budget });
-    }
-    Ok(floors)
+            Ok(Floor {
+                bytes: bytes as u64,
+                outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+            })
+        })
+        .collect()
 }
 
-/// A task's floor, its slots included, as its kind sums it.
+/// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
+/// and asks for each growth (section 6).
 fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, String> {
     match program {
         TaskProgram::Scan(program) => {
@@ -233,64 +303,61 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
     }
 }
 
-/// Open every task of `exec`, each port the size of its edges, and give each edge's ends to
-/// its tasks; with its scans' claim queues, and the time opening took.
-fn open(exec: &ExecutionPlan) -> Result<(Vec<Task>, Claims, Duration), NativeError> {
+/// A graph's tasks, none open yet, with its scans' claim queues and the pool left once every
+/// task's floor is reserved.
+struct Prepared<W> {
+    tasks: Vec<Slot<W>>,
+    claims: Claims,
+    pool: Pool,
+}
+
+/// Reserve every task's floor from `budget`, so a graph refused opens nothing, then make each
+/// task of `exec`, its ports the size of its edges and a sink with its writer, and give each
+/// edge's ends to its tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
+fn prepare<W: Write>(
+    exec: &ExecutionPlan,
+    budget: u64,
+    spill_dir: &SpillDir,
+    mut sink: impl FnMut(u32) -> W,
+) -> Result<Prepared<W>, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let opening = Instant::now();
-    let opened = open_tasks(tasks, wiring)?;
-    Ok((opened, Claims::new(tasks), opening.elapsed()))
-}
-
-fn open_tasks(plan: &[ExecutionTask], wiring: Wiring) -> Result<Vec<Task>, NativeError> {
-    let mut tasks = Vec::with_capacity(plan.len());
-    for ((task, ports), slots) in plan.iter().zip(wiring.tasks).zip(wiring.slots) {
-        let live = alloc_track::snapshot().live_bytes;
-        let session = StreamPoolSession::open_graph(
-            &task.program.encode(),
-            ports.inputs,
-            ports.outputs,
-            slots.input as u32,
-            slots.output as u32,
-            BUDGET_SHARE,
-        )
-        .map_err(|err| NativeError::Open {
-            task: task.id,
-            error: err.to_string(),
-        })?;
-        let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
-        tasks.push(Task::new(task.id, session, ports, open_bytes));
+    let pool = Pool::new(budget, floors(tasks, &wiring)?)?;
+    let mut unopened: Vec<Unopened<W>> = tasks
+        .iter()
+        .zip(wiring.tasks)
+        .zip(wiring.slots)
+        .map(|((task, ports), slots)| Unopened {
+            id: task.id,
+            program: task.program.encode(),
+            slots,
+            outs: Vec::new(),
+            ins: Vec::new(),
+            spill: spill_dir.spill(task.id),
+            sink: ports.sink.then(|| sink(task.id)),
+            ports,
+        })
+        .collect();
+    for wire in &wiring.wires {
+        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
+        unopened[wire.to].ins.push(into);
+        unopened[wire.from].outs.push(out);
     }
-    connect(&mut tasks, &wiring.wires)?;
-    Ok(tasks)
+    Ok(Prepared {
+        tasks: unopened.into_iter().map(Slot::Unopened).collect(),
+        claims: Claims::new(tasks),
+        pool,
+    })
 }
 
-/// Give each wire's two ends to its tasks. The consumer's input slot starts on the edge's free
-/// queue, and the producer's output slot stays in its port.
-fn connect(tasks: &mut [Task], wires: &[Wire]) -> Result<(), NativeError> {
-    for wire in wires {
-        let consumer = &mut tasks[wire.to];
-        let free = consumer.session.input_take(wire.input).ok_or_else(|| {
-            task_error(
-                consumer.id,
-                format!("input port {} has no slot", wire.input),
-            )
-        })?;
-        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input, free);
-        tasks[wire.to].ins.push(into);
-        tasks[wire.from].outs.push(out);
-    }
-    Ok(())
-}
-
-fn finish_run(tasks: Vec<Task>, open_time: Duration, waited: Waited) -> NativeRun {
+/// What the run measured, from its tasks' ends in plan order, and each sink's writer.
+fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> NativeRun<W> {
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
-        open_time,
+        open_time: Duration::ZERO,
         step_time: Vec::with_capacity(tasks.len()),
         edge_time: Duration::ZERO,
         edge_moves: 0,
@@ -299,60 +366,97 @@ fn finish_run(tasks: Vec<Task>, open_time: Duration, waited: Waited) -> NativeRu
         pipeline: PipelineStats::default(),
         task_open_bytes: Vec::with_capacity(tasks.len()),
         task_pipeline: Vec::with_capacity(tasks.len()),
+        memory,
     };
     for task in tasks {
-        let stats = task.session.pipeline_stats();
-        run.pipeline.absorb(stats);
-        run.task_pipeline.push(stats);
-        run.step_time.push(task.step_time);
-        run.task_open_bytes.push(task.open_bytes);
-        run.edge_time += task.edge_time;
-        run.edge_moves += task.edge_moves;
-        run.spilled_bytes += task.spill.bytes;
-        if task.ports.sink {
-            run.sinks.push(SinkOutput {
-                task: task.id,
-                bytes: task.output,
-            });
+        run.pipeline.absorb(task.pipeline);
+        run.task_pipeline.push(task.pipeline);
+        run.open_time += task.measured.open_time;
+        run.step_time.push(task.measured.step_time);
+        run.task_open_bytes.push(task.measured.open_bytes);
+        run.edge_time += task.measured.edge_time;
+        run.edge_moves += task.measured.edge_moves;
+        run.spilled_bytes += task.spilled_bytes;
+        if let Some(out) = task.sink {
+            run.sinks.push(SinkOutput { task: task.id, out });
         }
     }
     run
 }
 
+/// A task in an executor's table. The table is allocated once and its slots are replaced in
+/// place, so a slot as large as its largest variant costs nothing per move, where boxing one
+/// would allocate per task.
+#[allow(clippy::large_enum_variant)]
+enum Slot<W> {
+    /// Not run yet: its session opens where it first runs.
+    Unopened(Unopened<W>),
+    /// Unfinished, and no thread runs it.
+    Parked(Task<W>),
+    /// A worker runs it.
+    Running,
+    Ended(Ended<W>),
+}
+
+/// Every task's end, in plan order: the run's end, when no task is left unfinished.
+fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
+    let unfinished = |from, to| NativeError::Scheduler(BadTransition { from, to });
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Slot::Ended(ended) => Ok(ended),
+            Slot::Unopened(_) => Err(unfinished(Run::Queued, "the run's end, never run")),
+            Slot::Parked(_) => Err(unfinished(Run::Idle, "the run's end, unfinished")),
+            Slot::Running => Err(unfinished(
+                Run::Running,
+                "the run's end, while a worker holds it",
+            )),
+        })
+        .collect()
+}
+
+/// What a task measured, kept past its end.
+#[derive(Clone, Copy, Debug, Default)]
+struct Measured {
+    open_time: Duration,
+    step_time: Duration,
+    edge_time: Duration,
+    /// Buffers its input ports took.
+    edge_moves: u64,
+    /// Heap this session added when it opened.
+    open_bytes: u64,
+}
+
+/// A task that ended: what it measured, and a sink's writer, flushed. Its session, edge ends
+/// and spill file went when it ended.
+struct Ended<W> {
+    id: u32,
+    measured: Measured,
+    pipeline: PipelineStats,
+    spilled_bytes: u64,
+    sink: Option<W>,
+}
+
 /// One task: its session and edge ends, which only the thread running it touches, and what it
 /// has measured.
-struct Task {
+struct Task<W> {
     id: u32,
     session: StreamPoolSession,
     ports: TaskPorts,
     outs: Vec<Out>,
     ins: Vec<In>,
     spill: Spill,
-    /// What a sink wrote.
-    output: Vec<u8>,
-    step_time: Duration,
-    edge_time: Duration,
-    /// Buffers its input ports took.
-    edge_moves: u64,
-    /// Live heap this session added when it opened.
-    open_bytes: u64,
-}
-
-/// A task's spill runs, in memory, standing in for disk or R2: kept out of engine memory
-/// (native-host.md §6).
-#[derive(Default)]
-struct Spill {
-    runs: HashMap<String, Vec<u8>>,
-    bytes: u64,
-    /// An op is served, and waits for its completion.
-    pending: bool,
+    /// Where a sink writes its output.
+    sink: Option<W>,
+    measured: Measured,
 }
 
 /// A read a task submitted, by source and byte range, and where its bytes land.
 struct Read {
     ticket: u32,
     source: usize,
-    range: Range<usize>,
+    offset: u64,
+    len: usize,
     into: Landing,
 }
 
@@ -368,7 +472,10 @@ enum Completion {
         ticket: u32,
         landed: Landed,
     },
-    Spill,
+    /// The task's spill op is served, or its growth granted (`ok`) or refused.
+    Spill {
+        ok: bool,
+    },
     /// The I/O operation failed.
     Failed(String),
 }
@@ -394,25 +501,119 @@ trait Host {
     fn submit(&mut self, at: usize, read: Read);
     /// Task `at`'s spill op is served: complete it.
     fn spilled(&mut self, at: usize);
+    /// Grant task `at` its growth from the pool, or refuse it, and complete the op with the
+    /// answer: whether it was granted.
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool;
+    /// Task `at` has grown: its growth's temporary bytes go back to the pool.
+    fn grown(&mut self, at: usize);
     /// Another task failed, and the run stops.
     fn cancelled(&self) -> bool;
 }
 
-impl Task {
-    fn new(id: u32, session: StreamPoolSession, ports: TaskPorts, open_bytes: u64) -> Self {
-        Self {
+/// A task before its session opens: its program, its ports and their slots, and the ends of
+/// its edges, which exist before it does (`edge.rs`).
+struct Unopened<W> {
+    id: u32,
+    program: Vec<u8>,
+    ports: TaskPorts,
+    slots: Slots,
+    outs: Vec<Out>,
+    ins: Vec<In>,
+    spill: Spill,
+    sink: Option<W>,
+}
+
+impl<W> Unopened<W> {
+    /// Open the task's session, on the thread that first runs it: tasks open in parallel, and
+    /// a worker starts on its first task as soon as that one is open. Every floor was reserved
+    /// before any task opened ([`prepare`]).
+    fn open(self) -> Result<Task<W>, NativeError> {
+        let opening = Instant::now();
+        let before = alloc_track::thread_bytes();
+        let session = StreamPoolSession::open_graph(
+            &self.program,
+            self.ports.inputs,
+            self.ports.outputs,
+            self.slots.input as u32,
+            self.slots.output as u32,
+            BUDGET_SHARE,
+        )
+        .map_err(|err| NativeError::Open {
+            task: self.id,
+            error: err.to_string(),
+        })?;
+        let open_bytes = alloc_track::thread_bytes().saturating_sub(before).max(0) as u64;
+        Ok(Task {
+            id: self.id,
+            session,
+            ports: self.ports,
+            outs: self.outs,
+            ins: self.ins,
+            spill: self.spill,
+            sink: self.sink,
+            measured: Measured {
+                open_time: opening.elapsed(),
+                open_bytes,
+                ..Measured::default()
+            },
+        })
+    }
+}
+
+impl<W> Slot<W> {
+    /// The tier of the task in a slot an executor starts with: unopened or parked.
+    fn tier(&self) -> u32 {
+        match self {
+            Slot::Unopened(unopened) => unopened.ports.tier,
+            Slot::Parked(task) => task.ports.tier,
+            Slot::Running | Slot::Ended(_) => u32::MAX,
+        }
+    }
+
+    /// The task in a slot an executor has taken to run, opened here if it never ran.
+    fn into_task(self) -> Result<Task<W>, NativeError> {
+        match self {
+            Slot::Unopened(unopened) => unopened.open(),
+            Slot::Parked(task) => Ok(task),
+            Slot::Running | Slot::Ended(_) => Err(NativeError::Scheduler(BadTransition {
+                from: Run::Finished,
+                to: "start, while another thread holds it or once ended",
+            })),
+        }
+    }
+}
+
+impl<W: Write> Task<W> {
+    /// End the finished task: keep what it measured and its sink's writer, flushed, and free
+    /// the rest now. Nothing is in flight once a task finishes: its reads are applied, its
+    /// spill ops completed, and the ends of its edges sent.
+    fn end(self) -> Result<Ended<W>, NativeError> {
+        let Task {
             id,
             session,
-            ports,
-            outs: Vec::new(),
-            ins: Vec::new(),
-            spill: Spill::default(),
-            output: Vec::new(),
-            step_time: Duration::ZERO,
-            edge_time: Duration::ZERO,
-            edge_moves: 0,
-            open_bytes,
-        }
+            spill,
+            sink,
+            measured,
+            ..
+        } = self;
+        let pipeline = session.pipeline_stats();
+        drop(session);
+        let fail = |error: String| task_error(id, error);
+        let spilled_bytes = spill.end().map_err(fail)?;
+        let sink = match sink {
+            Some(mut out) => {
+                out.flush().map_err(|err| fail(format!("sink: {err}")))?;
+                Some(out)
+            }
+            None => None,
+        };
+        Ok(Ended {
+            id,
+            measured,
+            pipeline,
+            spilled_bytes,
+            sink,
+        })
     }
 
     /// Run while the task makes progress: whether it finished, every output taken and every
@@ -424,12 +625,17 @@ impl Task {
             progress |= self.move_edges(&mut wakes)?;
             let stepped = Instant::now();
             let status = self.session.step(STEP_WORK);
-            self.step_time += stepped.elapsed();
+            self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
                 let error = self.session.error().unwrap_or("failed").to_string();
                 return Err(task_error(self.id, error));
             }
             progress |= status & STEP_PROGRESS != 0;
+            // A granted growth is done in the step after its answer is applied.
+            if self.spill.growing && !self.spill.pending {
+                self.spill.growing = false;
+                host.grown(at);
+            }
             progress |= self.take_read(at, host)?;
             if status & STEP_SPILL_EXEC != 0 {
                 progress |= self.take_spill(at, host)?;
@@ -460,9 +666,9 @@ impl Task {
                     ticket,
                     landed: Landed::Owned(bytes),
                 } => self.session.complete_read_at(ticket, bytes),
-                Completion::Spill => {
+                Completion::Spill { ok } => {
                     self.spill.pending = false;
-                    self.session.complete_spill(true)
+                    self.session.complete_spill(ok)
                 }
                 Completion::Failed(error) => return Err(task_error(self.id, error)),
             };
@@ -472,7 +678,7 @@ impl Task {
     }
 
     /// Move buffers on each of the task's edge ends, noting each other end that has something
-    /// new in `wakes`, and drain a sink's output.
+    /// new in `wakes`, and write a sink's output to its writer.
     fn move_edges(&mut self, wakes: &mut Vec<usize>) -> Result<bool, NativeError> {
         let moving = Instant::now();
         let mut any = false;
@@ -487,16 +693,17 @@ impl Task {
         for into in &mut self.ins {
             let moved = into.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
-            self.edge_moves += u64::from(moved.carried);
+            self.measured.edge_moves += u64::from(moved.carried);
             if moved.wake {
                 wakes.push(into.from);
             }
         }
-        self.edge_time += moving.elapsed();
-        if self.ports.sink {
+        self.measured.edge_time += moving.elapsed();
+        if let Some(sink) = &mut self.sink {
             let bytes = self.session.output(0);
             if !bytes.is_empty() {
-                self.output.extend_from_slice(bytes);
+                sink.write_all(bytes)
+                    .map_err(|err| fail(format!("sink: {err}")))?;
                 self.session
                     .output_release(0)
                     .map_err(|err| fail(err.to_string()))?;
@@ -535,18 +742,20 @@ impl Task {
             Ok(None) => Landing::Owned,
             Err(err) => return Err(fail(err.to_string())),
         };
-        let start = offset as usize;
         let read = Read {
             ticket,
             source: source as usize,
-            range: start..start + len as usize,
+            offset,
+            len: len as usize,
             into,
         };
         host.submit(at, read);
         Ok(true)
     }
 
-    /// Serve the spill op the task offers from its runs in memory, and have it completed.
+    /// Serve the spill op the task offers, and have it completed: a growth from the pool, the
+    /// rest from its runs. A put writes the reducer's part where it lies, and a read lands in
+    /// the reducer's own block.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.pending {
             return Ok(false);
@@ -555,6 +764,12 @@ impl Task {
         let fail = |error: String| task_error(id, error);
         let (session, spill) = (&mut self.session, &mut self.spill);
         match session.spill_op() {
+            SPILL_OP_GROW => {
+                let plan = decode_grow(session.spill_append_bytes()).map_err(fail)?;
+                spill.pending = true;
+                spill.growing = host.grow(at, plan);
+                return Ok(true);
+            }
             SPILL_OP_RUN_PUT => {
                 let put = decode_run_put_open(session.spill_append_bytes()).map_err(fail)?;
                 let body = session.spill_run_upload_body();
@@ -566,33 +781,21 @@ impl Task {
                         put.byte_length
                     )));
                 }
-                spill.bytes += body.len() as u64;
-                spill
-                    .runs
-                    .entry(put.object_key)
-                    .or_default()
-                    .extend_from_slice(body);
+                spill.put(&put.object_key, body).map_err(fail)?;
             }
             SPILL_OP_RUN_COMMIT => {}
             SPILL_OP_RUN_READ => {
                 let read = decode_run_read_open(session.spill_append_bytes()).map_err(fail)?;
-                let (offset, len) = (read.offset as usize, read.length as usize);
-                let run = spill
-                    .runs
-                    .get(&read.object_key)
-                    .and_then(|run| run.get(offset..offset + len))
-                    .ok_or_else(|| {
-                        fail(format!(
-                            "read of run {} at {offset}+{len} is out of range",
-                            read.object_key
-                        ))
-                    })?;
+                let len = read.length as usize;
                 let slot = session
                     .spill_run_read_slot(len)
                     .map_err(|err| fail(err.to_string()))?;
                 // SAFETY: the session lends `len` writable bytes at `slot` until
                 // `complete_spill`, and this thread owns the session.
-                unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), slot, len) };
+                let block = unsafe { std::slice::from_raw_parts_mut(slot, len) };
+                spill
+                    .read(&read.object_key, read.offset, block)
+                    .map_err(fail)?;
             }
             op => return Err(fail(format!("unknown spill op {op}"))),
         }
@@ -619,35 +822,37 @@ impl Task {
 }
 
 /// Do `read` from `sources`: the I/O itself, on whichever thread runs it.
-fn read(sources: &[&[u8]], read: Read) -> Completion {
+fn read(sources: &[Source], read: Read) -> Completion {
     let Read {
         ticket,
         source,
-        range,
+        offset,
+        len,
         into,
     } = read;
-    let (start, len) = (range.start, range.len());
-    let Some(bytes) = sources.get(source).and_then(|file| file.get(range)) else {
-        return Completion::Failed(format!(
-            "read of source {source} at {start}+{len} is out of range"
-        ));
+    let Some(&from) = sources.get(source) else {
+        return Completion::Failed(format!("read of source {source}, which the run lacks"));
     };
     let landed = match into {
         Landing::Lent(mut buf) => match buf.get_mut(..len) {
-            Some(room) => {
-                room.copy_from_slice(bytes);
-                Landed::Lent(buf, len)
-            }
-            None => {
-                return Completion::Failed(format!(
-                    "a {len}-byte read into a {}-byte buffer",
-                    buf.len()
-                ))
-            }
+            Some(room) => from
+                .read_exact_at(room, offset)
+                .map(|()| Landed::Lent(buf, len)),
+            None => Err(format!(
+                "a {len}-byte read into a {}-byte buffer",
+                buf.len()
+            )),
         },
-        Landing::Owned => Landed::Owned(bytes.to_vec()),
+        Landing::Owned => {
+            let mut bytes = vec![0; len];
+            from.read_exact_at(&mut bytes, offset)
+                .map(|()| Landed::Owned(bytes))
+        }
     };
-    Completion::Read { ticket, landed }
+    match landed {
+        Ok(landed) => Completion::Read { ticket, landed },
+        Err(why) => Completion::Failed(format!("source {source}: {why}")),
+    }
 }
 
 fn task_error(task: u32, err: impl core::fmt::Display) -> NativeError {

@@ -46,7 +46,7 @@ Dependencies, all one way:
 
 ```text
 wcol-data        ─
-wcol-aggregate   ─
+wcol-aggregate   → wcol-data (the WCS1 envelope only)
 wcol-predicate   → wcol-data
 wcol-parquet     → wcol-data, wcol-predicate
 wcol-exec        → wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
@@ -55,9 +55,13 @@ entry points     → wcol-exec, and wcol-plan where they plan
 ```
 
 `wcol-data` has to be its own crate because the Parquet writer reads batches and `wcol-exec`
-depends on `wcol-parquet`. `wcol-aggregate` stays free of `wcol-data`: its `agg::Input` says
-what an aggregate kernel reads (every row, presence, integers, floats, dictionary ids), not how
-the engine stores columns.
+depends on `wcol-parquet`. `wcol-aggregate` uses `wcol-data`'s WCS1 envelope and nothing else:
+frame headers (`read_header`, `write_header`, `Header`, `HeaderError`), the carry for a frame
+an input's end cuts (`Carry`), and their constants. The reducer's input streams and the row
+stream's ingress read the same frames, and the table above puts the one envelope in
+`wcol-data`, so both read it through one implementation (2026-12-10). Never its column views,
+batches, dictionaries or catalog: `agg::Input` says what an aggregate kernel reads (every row,
+presence, integers, floats, dictionary ids), not how the engine stores columns.
 
 ### Inside `wcol-exec`
 
@@ -316,7 +320,9 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
   - Still copied or widened, by need or for later:
     - A rows scan's dictionaries, since kept rows outlive the scanner's arena.
     - Plain numbers, widened as the scanner decodes them into its own buffers: no second
-      copy, but the layout's "no integer widened" holds for dictionaries only.
+      copy, but the layout's "no integer widened" holds for dictionaries only. (Since
+      workstream C's physical widths, 2026-12-10, they stay at their width until row frames
+      are encoded.)
     - Kept rows' strings, packed; row frames, decoded into a frame and then an owned batch;
       the egress's frame allocations (deferred).
     - `size_scan` still charges combine scans a dictionary copy they no longer make. That is

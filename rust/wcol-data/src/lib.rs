@@ -11,7 +11,7 @@ pub mod error;
 pub mod mask;
 pub mod projection;
 pub mod wcs;
-mod wcs_frame;
+pub mod wcs_frame;
 mod wcs_projection;
 mod wcs_row_stream;
 
@@ -19,7 +19,7 @@ pub use wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME
 
 pub use batch::{
     utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
-    OwnedWcolBatch, WcolBatch, WcolColumn,
+    FloatValues, FloatVec, IntValues, IntVec, OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;

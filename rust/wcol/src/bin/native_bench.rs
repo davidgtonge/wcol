@@ -1,22 +1,32 @@
 //! ClickBench natively (`docs/native-host.md` stages 0 and 4): each query planned for the
-//! native host and run through `run_native` (`wcol::native_job`), with the file in memory, on
-//! one thread in tier order or on a pool of workers.
+//! native host and run through `run_native` (`wcol::native_job`), its scans reading the file by
+//! byte range, on one thread in tier order or on a pool of workers. The footer is read once.
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}']
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}'] \
+//!     [--memory BYTES]
 //! ```
 //! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
-//! request would carry them.
+//! request would carry them. With `--memory`, a graph runs within it: refused before any task
+//! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
-//! its answer, the refusal, or the error that stopped it; with each run's time, the
-//! process's CPU time, peak engine memory (live heap above the run's start), spilled bytes,
-//! workers' idle time, and where the time
-//! went: opening the sessions, steps by task kind, the host's copies on edges, and the rest
-//! (scheduling, reads, spill, sinks). `scripts/native-bench.ts` checks the answers against
-//! DuckDB and times it.
+//! its answer, the refusal, or the error that stopped it.
+//!
+//! - **`counted`, from one run of each query that counts every allocation,** before any timed
+//!   run: peak engine memory (live heap above the run's start), allocations, and the heap each
+//!   task's session took at open. Counting then stops for the rest of the process
+//!   ([`alloc_track::stop_counting`]), since it costs each allocation a microsecond on ten
+//!   threads at once.
+//! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
+//!   most the host reserved, growths granted and refused, spilled bytes, workers' idle time,
+//!   and where the time went: opening the sessions, steps by task kind, the host's copies on
+//!   edges, and the rest (scheduling, reads, spill, sinks).
+//!
+//! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
+use std::fs::File;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
@@ -24,8 +34,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
-use wcol::run_native::{Executor, Order, Threads};
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol::run_native::{Executor, Memory, Order, Source, Threads};
+use wcol_parquet::Plan;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -46,6 +57,7 @@ struct Args {
     nodes: u32,
     executor: Executor,
     hints: Map<String, Value>,
+    budget: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -55,6 +67,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = 1;
     let mut executor = Executor::Single(Order::Tiers);
     let mut hints = Map::new();
+    let mut budget = None;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -70,6 +83,7 @@ fn parse_args() -> Result<Args, String> {
                     workers => Executor::Threads(Threads::new(workers)),
                 }
             }
+            "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--hints" => {
                 hints = args
                     .next()
@@ -84,7 +98,8 @@ fn parse_args() -> Result<Args, String> {
         return Err("--runs and --nodes must be positive".into());
     }
     let path = path.ok_or(
-        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON]",
+        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON] \
+         [--memory BYTES]",
     )?;
     Ok(Args {
         path,
@@ -92,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
         nodes,
         executor,
         hints,
+        budget,
     })
 }
 
@@ -100,22 +116,33 @@ fn main() {
         eprintln!("{why}");
         std::process::exit(2);
     });
-    let file = std::fs::read(&args.path).unwrap_or_else(|err| {
+    let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
     });
-    if let Err(why) = footer(&file) {
+    let footer = footer(&file).unwrap_or_else(|why| {
         eprintln!("{}: {why}", args.path);
         std::process::exit(2);
-    }
+    });
+    let queries: Vec<Query> = std::io::stdin()
+        .lock()
+        .lines()
+        .map(|input| input.expect("stdin"))
+        .filter(|input| !input.trim().is_empty())
+        .map(|input| serde_json::from_str(&input).expect("a {name, sql} line"))
+        .collect();
+    // Every query's counted run comes first: once counting stops, it cannot start again.
+    let counted: Vec<_> = queries
+        .iter()
+        .map(|query| counted(&file, &footer, &query.sql, &args))
+        .collect();
+    alloc_track::stop_counting();
     let mut out = std::io::stdout().lock();
-    for input in std::io::stdin().lock().lines() {
-        let input = input.expect("stdin");
-        if input.trim().is_empty() {
-            continue;
-        }
-        let query: Query = serde_json::from_str(&input).expect("a {name, sql} line");
-        let (mut report, answer) = bench(&file, &query.sql, &args);
+    for (query, counted) in queries.iter().zip(counted) {
+        let (mut report, answer) = match counted {
+            Ok(counted) => timed(&file, &footer, counted, &args),
+            Err(report) => (report, None),
+        };
         report.insert("name".into(), json!(query.name));
         writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
         out.flush().expect("stdout");
@@ -133,52 +160,107 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
     }
 }
 
-/// Plan `sql` and run it `args.runs` times: the report, and the answer's JSON.
-fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<String>) {
-    let body = json_body("hits", sql, ROW_CAP, &args.hints);
-    let request = PlanRequest {
+/// A query planned, and its counted run: what it allocated, and its answer's JSON.
+struct Counted {
+    body: String,
+    plan_ms: f64,
+    job: JobPlan,
+    memory: Value,
+    answer: String,
+}
+
+/// The plan request for a job `body` over the file whose footer is `footer`.
+fn request<'a>(body: &'a str, footer: &Plan, args: &Args) -> PlanRequest<'a> {
+    PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
-        body: &body,
-        footers: match footer(file) {
-            Ok(footer) => vec![footer],
-            Err(why) => return (report("plan failed", why), None),
-        },
+        body,
+        footers: vec![footer.clone()],
         min_bytes_per_node: None,
         hash_reducers: None,
-    };
+    }
+}
+
+/// Plan `sql` over `file`, whose footer is `footer`, and run it once, counting its
+/// allocations; or the report of why it did not run.
+fn counted(
+    file: &File,
+    footer: &Plan,
+    sql: &str,
+    args: &Args,
+) -> Result<Counted, Map<String, Value>> {
+    let body = json_body("hits", sql, ROW_CAP, &args.hints);
+    let request = request(&body, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);
     let plan_ms = ms(planning.elapsed());
     let job = match planned {
         Ok(job) => job,
-        Err(why) if why.starts_with(REFUSAL) => return (report("refused", why), None),
-        Err(why) => return (report("plan failed", why), None),
+        Err(why) if why.starts_with(REFUSAL) => return Err(report("refused", why)),
+        Err(why) => return Err(report("plan failed", why)),
     };
-    let mut answer = None;
+    alloc_track::reset_peak();
+    let before = alloc_track::snapshot();
+    let ran = run_job(
+        &[Source::File(file)],
+        &request,
+        &job,
+        args.executor,
+        args.budget,
+    )
+    .map_err(|why| report("run failed", why))?;
+    let after = alloc_track::snapshot();
+    let task_open_bytes: Vec<u64> = ran
+        .graphs
+        .iter()
+        .flat_map(|graph| graph.run.task_open_bytes.iter().copied())
+        .collect();
+    let memory = json!({
+        "peak_bytes": after.peak_bytes.saturating_sub(before.live_bytes),
+        "allocations": after.allocations - before.allocations,
+        "task_open_bytes": task_open_bytes,
+    });
+    Ok(Counted {
+        body,
+        plan_ms,
+        job,
+        memory,
+        answer: ran.json,
+    })
+}
+
+/// Run a counted query `args.runs` times more, counting off: the report, and the answer's JSON.
+fn timed(
+    file: &File,
+    footer: &Plan,
+    counted: Counted,
+    args: &Args,
+) -> (Map<String, Value>, Option<String>) {
+    let request = request(&counted.body, footer, args);
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
-        alloc_track::reset_peak();
-        let before = alloc_track::snapshot();
         let (started, cpu) = (Instant::now(), cpu_time());
-        let ran = match run_job(&[file], &request, &job, args.executor, None) {
+        let ran = match run_job(
+            &[Source::File(file)],
+            &request,
+            &counted.job,
+            args.executor,
+            args.budget,
+        ) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };
         let (wall, cpu) = (started.elapsed(), cpu_time().saturating_sub(cpu));
-        let after = alloc_track::snapshot();
-        let peak = after.peak_bytes.saturating_sub(before.live_bytes);
-        let mut timed = timing(wall, peak, &ran.graphs);
+        let mut timed = timing(wall, &ran.graphs);
         timed["cpu_ms"] = json!(ms(cpu));
-        timed["allocations"] = json!(after.allocations - before.allocations);
         runs.push(timed);
-        answer.get_or_insert(ran.json);
     }
     let mut done = Map::new();
     done.insert("status".into(), json!("ok"));
-    done.insert("plan_ms".into(), json!(plan_ms));
+    done.insert("plan_ms".into(), json!(counted.plan_ms));
+    done.insert("counted".into(), counted.memory);
     done.insert("runs".into(), Value::Array(runs));
-    (done, answer)
+    (done, Some(counted.answer))
 }
 
 fn report(status: &str, why: String) -> Map<String, Value> {
@@ -188,9 +270,9 @@ fn report(status: &str, why: String) -> Map<String, Value> {
     map
 }
 
-/// A run's time, peak engine memory, spill, and split: opening the sessions, each task
-/// kind's steps, the host's copies on edges, and the rest of the wall time.
-fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
+/// A run's time, spill, and split: opening the sessions, each task kind's steps, the host's
+/// copies on edges, and the rest of the wall time.
+fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
     let mut add = |name: String, time: Duration| {
@@ -210,22 +292,17 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
     let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
     let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
-    let floor_bytes: u64 = graphs
-        .iter()
-        .map(|graph| graph.floor_bytes)
-        .max()
-        .unwrap_or(0);
+    let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
+    let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
+    let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
+    let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
-    let mut task_open_bytes = Vec::new();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
     let mut task_kind = Vec::new();
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
-        for (op, bytes) in graph.kinds.iter().zip(&graph.run.task_open_bytes) {
-            task_kind.push(op.to_string());
-            task_open_bytes.push(*bytes);
-        }
+        task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
         for stats in &graph.run.task_pipeline {
             task_combine_bytes.push(stats.combine.sent.bytes);
             task_reduce_bytes.push(stats.reduce.taken.bytes);
@@ -241,7 +318,6 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
     let batch_avg = avg(scanner.batch_rows, scanner.batches);
     let mut out = json!({
         "ms": ms(wall),
-        "peak_bytes": peak_bytes,
         "floor_bytes": floor_bytes,
         "spilled_bytes": spilled,
         "idle_ms": ms(idle),
@@ -317,6 +393,7 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
                 "decompressed_bytes": scanner.decompressed_bytes,
                 "rows_decoded": scanner.rows_decoded,
                 "materialized_bytes": scanner.materialized_bytes,
+                "value_bytes": scanner.value_bytes,
                 "key_bytes_constructed": pipeline.keying.key_bytes_constructed,
                 "frame_bytes_emitted": sent.bytes,
                 "batches": scanner.batches,
@@ -326,8 +403,11 @@ fn timing(wall: Duration, peak_bytes: usize, graphs: &[GraphRun]) -> Value {
             "scan_memory": scan_memory(&pipeline.scan_memory, scanner),
         },
     });
+    out["reserved_peak_bytes"] = json!(reserved_peak);
+    out["grants"] = json!(sum(|memory| memory.grants));
+    out["refusals"] = json!(sum(|memory| memory.refusals));
+    out["granted_bytes"] = json!(sum(|memory| memory.granted_bytes));
     out["task_kind"] = json!(task_kind);
-    out["task_open_bytes"] = json!(task_open_bytes);
     out["task_combine_bytes"] = json!(task_combine_bytes);
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
     out

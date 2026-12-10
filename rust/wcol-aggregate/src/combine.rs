@@ -306,8 +306,7 @@ fn payload(c: &CombinerConfig) -> Result<usize, ConfigError> {
     if c.partitions == 0 {
         return invalid(Invalid::Partitions);
     }
-    let smallest = HEADER_BYTES + frame::bytes(s, 1, s.key_fixed(), s.max_sketch_bytes());
-    if !(smallest..=MAX_FRAME).contains(&c.frame_bytes) {
+    if !(frame::least_bytes(s)..=MAX_FRAME).contains(&c.frame_bytes) {
         return invalid(Invalid::FrameBytes);
     }
     let payload = c.frame_bytes - HEADER_BYTES;

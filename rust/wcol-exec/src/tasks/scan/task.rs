@@ -13,7 +13,7 @@ use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
 use wcol_data::{OwnedWcolBatch, WcolBatch};
-use wcol_predicate::Predicate;
+use wcol_predicate::{Literal, Predicate};
 
 use super::combine::{self, CombineOutput};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
@@ -139,12 +139,15 @@ impl ScanTask {
         let filter = if program.filter.is_empty() {
             None
         } else {
-            let split =
-                split_fusion(program, source.planned_columns()).map_err(ScanTaskError::Open)?;
-            if !split.fused.specs.is_empty() {
-                source
-                    .set_fusion(split.fused)
-                    .map_err(ScanTaskError::Open)?;
+            let planned = source.planned_columns();
+            let split = split_fusion(program, planned, source.row_id_column())
+                .map_err(ScanTaskError::Open)?;
+            let fused = wcol_parquet::Fusion {
+                rows: split.row_ids.map(|ids| source.rows_named(&ids)),
+                ..split.fused
+            };
+            if !fused.specs.is_empty() || fused.rows.is_some() {
+                source.set_fusion(fused).map_err(ScanTaskError::Open)?;
             }
             if split.remaining.is_empty() {
                 None
@@ -390,6 +393,21 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
     }
 }
 
+/// The longest frame a scan of `program` cannot cut, which its output slots must hold: its
+/// widest combine's frame of one group ([`combine::least_frame_bytes`]). Row frames are cut to
+/// any slot.
+pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
+    program
+        .output
+        .combines()
+        .iter()
+        .try_fold(0, |most, combine| {
+            let least = combine::least_frame_bytes(combine, &program.catalog)
+                .map_err(ScanTaskError::Combine)?;
+            Ok(most.max(least))
+        })
+}
+
 /// Everything a scan of `program` holds before it runs, the floor a host reserves, with its
 /// pool's `outputs` slots: the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
 /// strings, and a rows output's dictionary copy and row ids), and each combine's table
@@ -623,6 +641,9 @@ impl Combines {
 
 struct FusionSplit {
     fused: wcol_parquet::Fusion,
+    /// The row ids a filter on the row-id column lists, for the scanner to keep
+    /// ([`ParquetScan::rows_named`]).
+    row_ids: Option<Vec<i64>>,
     remaining: Vec<Predicate>,
 }
 
@@ -630,18 +651,31 @@ struct FusionSplit {
 /// Output requirements decide materialize; accepted predicates decide filter.
 ///
 /// A predicate whose column is not among `planned` is not a missing scan: row ids are filled
-/// after decode and never appear in the Parquet footer. Those stay on [`BatchFilter`], which
-/// runs once the lent batch includes them.
-fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, String> {
+/// after decode and never appear in the Parquet footer. A list of ids on `row_id`, the row-id
+/// column, is the rows the scanner keeps, so that no column reads the others (a late read's
+/// read-back); any other predicate on them stays on [`BatchFilter`], which runs once the lent
+/// batch includes them.
+fn split_fusion(
+    program: &ScanProgram,
+    planned: &[u32],
+    row_id: Option<u32>,
+) -> Result<FusionSplit, String> {
     let needed = needed_catalog_ids(&program.output);
     let mut specs = Vec::with_capacity(program.filter.len());
     let mut spec_from_filter = Vec::with_capacity(program.filter.len());
     let mut remaining = Vec::new();
+    let mut row_ids = None;
     for (i, predicate) in program.filter.iter().enumerate() {
         let mut spec = predicate.clone();
         let catalog_id = spec.column();
         if program.catalog.get(catalog_id as usize).is_none() {
             return Err(format!("filter column {catalog_id} is not in the catalog"));
+        }
+        if row_ids.is_none() && row_id == Some(catalog_id) {
+            if let Some(ids) = listed_ids(predicate) {
+                row_ids = Some(ids);
+                continue;
+            }
         }
         let Some(planned_idx) = planned.iter().position(|&id| id == catalog_id) else {
             remaining.push(predicate.clone());
@@ -674,9 +708,29 @@ fn split_fusion(program: &ScanProgram, planned: &[u32]) -> Result<FusionSplit, S
         fused: wcol_parquet::Fusion {
             roles,
             specs: plan.accepted,
+            rows: None,
         },
+        row_ids,
         remaining,
     })
+}
+
+/// The ids a predicate keeps if it is a list of them: `IN` of integers, not negated.
+fn listed_ids(predicate: &Predicate) -> Option<Vec<i64>> {
+    match predicate {
+        Predicate::In {
+            values,
+            negated: false,
+            ..
+        } => values
+            .iter()
+            .map(|value| match value {
+                Literal::Int(id) => Some(*id),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
 }
 
 fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {

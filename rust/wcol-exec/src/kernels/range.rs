@@ -149,8 +149,8 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Literal>, Stri
         return Ok(None);
     }
     Ok(Some(match col {
-        WcolColumn::I64 { values, .. } => Literal::Int(values[row]),
-        WcolColumn::F64 { values, .. } => Literal::float(values[row]),
+        WcolColumn::I64 { values, .. } => Literal::Int(values.get(row)),
+        WcolColumn::F64 { values, .. } => Literal::float(values.get(row)),
         WcolColumn::Utf8 {
             offsets,
             lengths,
@@ -201,6 +201,7 @@ fn compare_composite(
 mod tests {
     use super::*;
     use crate::program::types::{SortKey, SortTarget};
+    use wcol_data::IntValues;
 
     fn key(descending: bool, nulls_first: bool) -> SortKey {
         SortKey {
@@ -243,7 +244,7 @@ mod tests {
         let mut cols = Vec::new();
         let high = parts[0].view_with(&mut cols);
         match &high.columns[0] {
-            WcolColumn::I64 { values, .. } => assert_eq!(values, &[10]),
+            WcolColumn::I64 { values, .. } => assert_eq!(*values, IntValues::I64(&[10])),
             _ => panic!("expected i64"),
         }
     }

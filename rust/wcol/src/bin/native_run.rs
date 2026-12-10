@@ -7,14 +7,15 @@
 //! ```
 //! The query is planned for the native host on at most `--nodes` scans (default: one a worker)
 //! and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
-//! executor in tier order. With `--memory`, a graph whose tasks' floors exceed it is refused
-//! before any task opens. The answer prints as the JSON a caller gets; the time goes to stderr.
+//! executor in tier order. With `--memory`, a graph runs within it: refused before any task
+//! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill. The answer prints as the JSON a caller gets; the time goes to stderr.
 
+use std::fs::File;
 use std::time::Instant;
 
 use serde_json::Map;
 use wcol::native_job::{footer, json_body, plan, run_job};
-use wcol::run_native::{Executor, Order, Threads};
+use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
@@ -70,7 +71,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn run(args: &Args) -> Result<String, String> {
-    let file = std::fs::read(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
+    let file = File::open(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
     let body = json_body(&args.table, &args.sql, ROW_CAP, &Map::new());
     let request = PlanRequest {
         max_nodes: args.nodes,
@@ -86,7 +87,13 @@ fn run(args: &Args) -> Result<String, String> {
     };
     let started = Instant::now();
     let job = plan(&request)?;
-    let ran = run_job(&[&file], &request, &job, executor, args.budget)?;
+    let ran = run_job(
+        &[Source::File(&file)],
+        &request,
+        &job,
+        executor,
+        args.budget,
+    )?;
     let tasks: usize = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let on = match args.threads {
         0 => "one thread".to_string(),

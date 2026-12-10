@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::*;
-use crate::agg::{self, Agg, Input, State};
+use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
@@ -246,10 +246,16 @@ impl Raw {
         let (values, quarters, present) = (&self.values, &self.quarters, &self.present);
         [
             (Input::Rows, 0),
-            (Input::Int { values, present }, 0),
+            (
+                Input::Int {
+                    values: IntRows::I64(values),
+                    present,
+                },
+                0,
+            ),
             (
                 Input::Float {
-                    values: quarters,
+                    values: FloatRows::F64(quarters),
                     present,
                 },
                 0,
@@ -309,11 +315,23 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
             Agg::Count => (Input::Rows, 0),
             Agg::MinFloat => {
                 let (values, present) = (&quarters[..n], &present[..n]);
-                (Input::Float { values, present }, 0)
+                (
+                    Input::Float {
+                        values: FloatRows::F64(values),
+                        present,
+                    },
+                    0,
+                )
             }
             _ => {
                 let (values, present) = (&values[..n], &present[..n]);
-                (Input::Int { values, present }, 0)
+                (
+                    Input::Int {
+                        values: IntRows::I64(values),
+                        present,
+                    },
+                    0,
+                )
             }
         })
         .collect();
@@ -718,11 +736,11 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
             let keys = input.batch(at..end);
             let n = c.group_ids(keys.key_offsets, keys.keys, &mut ids).unwrap();
             let ints = Input::Int {
-                values: &values[at..at + n],
+                values: IntRows::I64(&values[at..at + n]),
                 present: &present[at..at + n],
             };
             let floats = Input::Float {
-                values: &quarters[at..at + n],
+                values: FloatRows::F64(&quarters[at..at + n]),
                 present: &present[at..at + n],
             };
             let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];

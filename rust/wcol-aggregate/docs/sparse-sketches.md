@@ -113,7 +113,8 @@ The holders:
   least `sketches × 16,388`, as `key_bytes` is at least one longest key. `retain` (the rank
   cut) moves no sketch: it runs only before output, when nothing grows.
 - **A decoded slice needs none.** A sketch is validated where it lies in the pending frame,
-  and the row points at it: the frame stays in its stream buffer until every row is applied.
+  and the row points at it: the frame stays where it lies, in its lent slot or its stream's
+  carry, until every row is applied.
   Decoding stops zeroing and copying registers.
 - **A run record needs none.** Its sketches follow its row (below) and are read where they lie
   in the merge block, which holds a whole record while it is taken.

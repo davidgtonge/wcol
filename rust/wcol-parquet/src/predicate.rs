@@ -1,5 +1,6 @@
 //! Typed retain helpers composed at dispatch. Not a second compile pipeline.
 
+use wcol_data::{FloatValues, IntValues};
 use wcol_predicate::mask;
 use wcol_predicate::simd;
 
@@ -77,54 +78,63 @@ pub fn and_eq_i64(mask: &mut Selection, start: usize, values: &[i64], target: i6
     mask::and_values(&mut mask.words, start, values, |v| v == target);
 }
 
-fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
-    valid && if negated { !pass } else { pass }
-}
-
 /// Evaluate every compiled predicate on this page slice. Unfused encodings materialize
 /// only these rows, then AND the result into the shared mask.
-pub fn and_preds_i64(
+pub fn and_preds_ints(
     mask: &mut Selection,
     start: usize,
-    values: &[i64],
+    values: IntValues<'_>,
     present: &[u8],
     preds: &[wcol_predicate::CompiledPredicate],
 ) {
     use wcol_predicate::CompiledPredicate::Int;
-    let n = values.len();
-    debug_assert_eq!(present.len(), n);
     for pred in preds {
         let Int { pred, negated } = pred else {
             continue;
         };
-        let negated = *negated;
-        mask::retain_range(&mut mask.words, start, start + n, |row| {
-            let i = row - start;
-            keep_row(pred.test(values[i]), negated, present[i] != 0)
-        });
+        let test = |v: i64| pred.test(v) != *negated;
+        match values {
+            IntValues::I64(v) => and_each(mask, start, v, present, test),
+            IntValues::I32(v) => and_each(mask, start, v, present, test),
+            IntValues::Bools(v) => and_each(mask, start, v, present, test),
+        }
     }
 }
 
-pub fn and_preds_f64(
+pub fn and_preds_floats(
     mask: &mut Selection,
     start: usize,
-    values: &[f64],
+    values: FloatValues<'_>,
     present: &[u8],
     preds: &[wcol_predicate::CompiledPredicate],
 ) {
     use wcol_predicate::CompiledPredicate::Float;
-    let n = values.len();
-    debug_assert_eq!(present.len(), n);
     for pred in preds {
         let Float { pred, negated } = pred else {
             continue;
         };
-        let negated = *negated;
-        mask::retain_range(&mut mask.words, start, start + n, |row| {
-            let i = row - start;
-            keep_row(pred.test(values[i]), negated, present[i] != 0)
-        });
+        let test = |v: f64| pred.test(v) != *negated;
+        match values {
+            FloatValues::F64(v) => and_each(mask, start, v, present, test),
+            FloatValues::F32(v) => and_each(mask, start, v, present, test),
+        }
     }
+}
+
+/// Keep the rows from `start` whose value of `values`, widened to `W`, passes, and that
+/// `present` says are not NULL. Generic over the width, so each width's loop is its own.
+fn and_each<T: Copy + Into<W>, W>(
+    mask: &mut Selection,
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    pass: impl Fn(W) -> bool,
+) {
+    debug_assert_eq!(present.len(), values.len());
+    mask::retain_range(&mut mask.words, start, start + values.len(), |row| {
+        let i = row - start;
+        (present[i] != 0) && pass(values[i].into())
+    });
 }
 
 // Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.

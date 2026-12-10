@@ -1,7 +1,15 @@
 //! The allocator probe for native runs. Live bytes are what Rust still holds; peak is the
 //! highest live total since the process started, or since [`reset_peak`]; allocations count
-//! every allocation and reallocation since the process started. All read zero unless the
-//! `alloc-track-native` feature installs the counting allocator.
+//! every allocation and reallocation since the process started; [`thread_bytes`] is what the
+//! calling thread has allocated less what it has freed, so a thread can measure its own work
+//! while others allocate. All read zero unless the `alloc-track-native` feature installs the
+//! counting allocator.
+//!
+//! Counting costs: with every thread updating the same three counters, an allocation and free
+//! takes about 1.1 µs on each of ten threads at once, against 22 to 39 ns uncounted
+//! (`docs/native-host.md` stage 4). So a benchmark counts one run, then calls [`stop_counting`]
+//! and times the others: from then on each allocation goes to the system allocator, after one
+//! read of a flag no thread writes again.
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -17,17 +25,32 @@ mod tracking {
         0
     }
 
+    pub fn thread_bytes() -> isize {
+        0
+    }
+
     pub fn reset_peak() {}
+
+    pub fn stop_counting() {}
 }
 
 #[cfg(feature = "alloc-track-native")]
 mod tracking {
     use std::alloc::{GlobalAlloc, Layout};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    /// Counting from the process's start, until [`stop_counting`]: never again after, since
+    /// the frees of what it did not count would make live bytes wrong.
+    static COUNTING: AtomicBool = AtomicBool::new(true);
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        // Constant, with nothing to drop: reading it never allocates, so the allocator may.
+        static THREAD: Cell<isize> = const { Cell::new(0) };
+    }
 
     pub fn live() -> usize {
         LIVE.load(Ordering::Relaxed)
@@ -41,11 +64,30 @@ mod tracking {
         ALLOCATIONS.load(Ordering::Relaxed)
     }
 
+    pub fn thread_bytes() -> isize {
+        THREAD.with(Cell::get)
+    }
+
     pub fn reset_peak() {
         PEAK.store(live(), Ordering::Relaxed);
     }
 
+    pub fn stop_counting() {
+        COUNTING.store(false, Ordering::Relaxed);
+    }
+
+    fn counting() -> bool {
+        COUNTING.load(Ordering::Relaxed)
+    }
+
+    fn on_thread(size: isize) {
+        // `try_with` cannot fail for a constant with nothing to drop, and an allocator must not
+        // panic.
+        let _ = THREAD.try_with(|bytes| bytes.set(bytes.get().wrapping_add(size)));
+    }
+
     fn add(size: usize) {
+        on_thread(size as isize);
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         let now = LIVE.fetch_add(size, Ordering::Relaxed) + size;
         let mut seen = PEAK.load(Ordering::Relaxed);
@@ -60,6 +102,7 @@ mod tracking {
     /// One atomic step, as `add`: threads free at once under the threaded executor, and a
     /// load then a store would lose one of two frees.
     fn sub(size: usize) {
+        on_thread(-(size as isize));
         LIVE.fetch_sub(size, Ordering::Relaxed);
     }
 
@@ -68,7 +111,7 @@ mod tracking {
     unsafe impl GlobalAlloc for Track {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let ptr = std::alloc::System.alloc(layout);
-            if !ptr.is_null() {
+            if !ptr.is_null() && counting() {
                 add(layout.size());
             }
             ptr
@@ -76,12 +119,14 @@ mod tracking {
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             std::alloc::System.dealloc(ptr, layout);
-            sub(layout.size());
+            if counting() {
+                sub(layout.size());
+            }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             let ptr = std::alloc::System.alloc_zeroed(layout);
-            if !ptr.is_null() {
+            if !ptr.is_null() && counting() {
                 add(layout.size());
             }
             ptr
@@ -91,7 +136,7 @@ mod tracking {
         // which slows what a benchmark times and counts old and new together at the peak.
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             let grown = std::alloc::System.realloc(ptr, layout, new_size);
-            if !grown.is_null() {
+            if !grown.is_null() && counting() {
                 sub(layout.size());
                 add(new_size);
             }
@@ -113,6 +158,16 @@ pub struct MemorySnapshot {
 /// Start a new peak at what is live now.
 pub fn reset_peak() {
     tracking::reset_peak();
+}
+
+/// What the calling thread has allocated less what it has freed, since it started.
+pub fn thread_bytes() -> isize {
+    tracking::thread_bytes()
+}
+
+/// Count nothing more, for the rest of the process: every count then reads as it stood.
+pub fn stop_counting() {
+    tracking::stop_counting();
 }
 
 pub fn snapshot() -> MemorySnapshot {

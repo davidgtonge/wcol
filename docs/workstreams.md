@@ -6,23 +6,26 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after every workstream, A to F, merged (2026-12-10), not pushed.
+Local `main` after round one (A to F) and round two (B, C, D, F and G) merged (2026-12-10), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 38,095 lines (37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 801 pass |
+| Production Rust (`npm run loc`) | 39,253 lines (38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 834 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 870,385 bytes, 341,890 gzipped |
-| Native bench, 500k subset, one thread | 424 ms; DuckDB 272 ms (1.56 times) |
-| Native bench, 2M subset, one thread | 1,840 ms; DuckDB 1,213 ms (1.52 times) |
-| Scaling, 2M subset (`npm run bench:scaling`) | WCOL 1.92 times at 4 threads, 1.71 at 8; DuckDB 2.21 and 2.88 |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 908,651 bytes, 352,619 gzipped: C's physical widths and run reads add 28,145 (880,506 before) |
+| Native bench, 500k subset, one thread | 410 ms; DuckDB 277 ms (1.48 times), load 4.4 falling; peaks summed 643 MiB |
+| Native bench, 2M subset, one thread | 1,904 ms; DuckDB 1,258 ms (1.51 times), load 4.0 falling; peaks summed 1,862 MiB, largest 293 |
+| Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
+| Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run; 37.5 GiB spilled; 620 MiB peak resident; 764 grants; answers match DuckDB's cached ones (Q24 by a tie, below) |
+| 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
+| Full hits against DuckDB 1.3.2, both at 2 GiB and 4 threads, planner defaults (2026-12-10, load 2 to 5.5) | 33/33 in both; WCOL 55.3 s, DuckDB 25.3 s; WCOL spilled on 14 queries (28.1 GiB written), DuckDB on 3 (6.9 GiB peak temporary files); largest resident 2,281 and 2,750 MiB. Q32 and Q33 are half of WCOL's time. Driver: one process per engine and query, killed past 6 GiB resident |
 
-Both bench runs were on a quiet machine, as sums of per-query medians of three runs. On 2M, plans
-that run hash reducers take 1.85 times DuckDB's time, and the others 0.96 times. An earlier 2M
-run (4,093 against 3,534 ms) was taken at load average 19, which slowed DuckDB's threads more
-than WCOL's one: compare against these figures, not that one.
+Timings are sums of per-query medians of three runs, timed with allocation counting off;
+peaks come from one counted run. At one thread a task opens when it first runs, after earlier
+tasks have released their memory, so peaks summed fell when G's parallel open merged. On 2M, plans that run hash reducers take
+about 1.85 times DuckDB's time, and the others under 1 time.
 
 ## Rules
 
@@ -72,8 +75,8 @@ page loading (C) is on `main`.
 ## Round two: towards 100M rows (2026-12-10)
 
 The milestone is 100 million rows or more on the threaded native host, under a fixed memory
-budget, with spill to disk. Today the native host reads the whole file into memory, keeps spill
-runs and sink output in memory, keeps finished tasks' sessions until the graph ends, and checks
+budget, with spill to disk. When the round began, the native host read the whole file into memory, kept spill
+runs and sink output in memory, kept finished tasks' sessions until the graph ended, and checked
 only the floors tasks open with. Measure against `main` at the commit that adds this section.
 
 | Workstream | Agent | Owns | Task |
@@ -88,11 +91,63 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   them. G's grants then count what is left.
 - The scheduler's wake vector per dispatch: F measures its allocations; G changes it only if
   that measurement justifies it. No other scheduler changes until a measurement needs one.
+- **Merged:** B (`f18364c`); C (`ab76304`); D (`22aa7a5`, floors `159cdec`); F (`2a3ff56`); G
+  (steps 1 to 4 `53ddf03`, grants `9db18fa`, parallel open and timing `09df54e`). G now owns
+  the two bench scripts.
+- **Left from round two's findings:**
+  - each open takes about 2.7 times as long when ten run at once, with counting off too;
+    unexplained (G);
+  - a scan reserves for the file's largest row group, with each page bounded by its whole
+    uncompressed column chunk: 35 to 54 MiB a scan on 6M (G; C's code);
+  - grants: merge fan-in is not built, and early grants can leave later reducers short in a
+    small pool (Q32 and Q33 at 256 MiB);
+  - Q24 to Q26 allocate per row on the top-k path (F);
+  - a page decompresses whole when its chunk keeps any row, and the subsets have one page a
+    chunk, so Q23's read-back is bound by decompression (C): smaller pages or page indexes;
+  - a top-k scan that fits in one pass by reading ahead less is still planned with a late
+    second pass (C; the planner's).
+- **Ties at a LIMIT.** The oracle breaks ties by every output column, assuming WCOL keeps the
+  smallest output values among tied rows. WCOL's row sort keeps input order among equal keys
+  (`kernels/sort/mod.rs`), so when ties straddle the cut, which rows come back can depend on
+  which scan arrives first. On full hits, Q24 (`ORDER BY EventTime LIMIT 10`) keeps 6 of 8
+  tied rows that differ from DuckDB's 6. Undecided: break ties by output columns in WCOL, or
+  have the oracle accept any rows of the tied group.
 - Not this round: the multiprocess host (after F's measurements); JSON at the root for row
   graphs with two scans; Workers' copy of scan reads.
-- **Data for the milestone does not exist yet.** `wcol/data/hits-advengine-zero.parquet` has 99.4
-  million rows but three columns. A 100M-row hits file (ClickBench's, or the 6M subset repeated)
-  takes about 15 GB of disk, and checking it against DuckDB needs the user's yes.
+- **The milestone's data:** ClickBench's full `hits.parquet`, downloaded on 2026-12-10 (path
+  below): 99,997,497 rows in 226 row groups of 151,669 to 819,200 rows, 14.8 GB, written by
+  parquet-cpp 1.5.1 with PLAIN_DICTIONARY pages (the subsets were rewritten by DuckDB, so their
+  pages differ). Scans read it from the file (G); WCOL never holds it whole. Checking it against DuckDB needs the user's yes.
+
+## Round three: hash aggregation at parity (2026-12-10)
+
+The target is DuckDB parity on native hash aggregation under the same memory budget, keeping
+WCOL's architecture. The baseline is full hits at 2 GiB and 4 threads with planner defaults:
+WCOL 55.3 s, DuckDB 25.3 s (above). Scaling is no longer the gap; hash aggregation and spill
+are. Measure against `main` at the commit that adds this section.
+
+The hash-table, spill and partitioning workstreams measure and report first. A change to a
+production algorithm follows a report the coordinating session has taken to the user.
+
+| Workstream | Agent | Owns | Task |
+| --- | --- | --- | --- |
+| Hash-table memory | H (new) | `wcol-aggregate/src/table.rs`, `key.rs`, `heap.rs`, `combine/`: counters only until reported | Allocated and live bytes per unique group, by table and by query, on 6M and full hits; where they go (slots, keys, aggregate states, growth slack). |
+| Spill amplification | S (new) | counters in `wcol-aggregate/src/spill.rs`, `wcol-exec/src/tasks/reduce/spill.rs` and `run_native/spill.rs`; the full-hits comparison as `scripts/native-vs-duckdb.ts` | First make spill comparable: each engine's peak temporary bytes by the same method, and bytes written by both. Then bytes written per unique group, merge passes, and how often a row is serialized. |
+| Partitioning | F | measurement only: the scripts it adds, planner hints | Reducer counts 4, 8, 16, 32 and 64 at 4 threads, on 6M and full hits at 2 GiB: time, engine and resident peaks, spill, grants held against table occupancy over time. |
+| Memory accounting and merge grants | G | `rust/wcol/src/run_native/`, `native_bench.rs`, the bench scripts; the reducer's merge sizing once D's part 2 is merged | Count every engine-owned allocation in the budget (page-copy reads in flight, host queues). Report allocator overhead and resident memory apart from engine memory. Grants for spill-merge fan-in. |
+| Multiprocess host | M (new) | a new module beside `run_native` and its bin | Several processes, each with several worker threads, placed by the plan; the existing pipes within a process, ordinary bounded IPC between processes. No changes to kernels or task programs. Shared memory only if measured worth it. |
+| Copies and cleanup | B | `wcol-data/`, Workers' scan-read path (copy 1 above), kernels other than `kernels/topk.rs` | The last copies, temporary allocations on hot paths outside `wcol-aggregate` and `run_native`, and redundant code; node Wasm size where it costs nothing. |
+| Ties at a LIMIT | D | `sql_parser/plan.rs`, `kernels/topk.rs`; for part 2 `rank.rs`, `spill.rs`, `lib.rs`'s `Limit`, `builders.rs` | Parts 1 and 2 of D's design. Part 3, the late read, is held by the user. |
+
+- **One timed run at a time.** Wrap every timed run in
+  `flock /Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock …` and start it only at load
+  under 3; record the load. Builds and tests take no lock.
+- **DuckDB on full hits** only through the comparison driver: the same budget, 4 threads, one
+  query per process, killed past 6 GiB resident. Never uncapped.
+- **Disk:** stop a run if free disk falls under 20 GiB.
+- **Two memory measures:** engine memory and process resident memory stay separate in every report.
+- **Shared files:** S and D both touch `wcol-aggregate/src/spill.rs`; S's counters wait for D's
+  part 2 to merge, or stay out of its rank pass.
 
 ## Working
 
@@ -115,7 +170,9 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset_2m.parquet` (17 row groups);
   - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_2m_rg32k.parquet` (the same 2M
     rows in 62 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups).
+  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups);
+  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits-full/hits.parquet` (full hits, 100M rows;
+    see round two before using it).
 - `node_modules` is untracked too. For npm scripts, link it:
   `ln -s /Users/addmaple/sites/dtonge/wcol-phase6/node_modules node_modules`.
 - Never run the DuckDB oracle on the full hits dataset without asking the user: it has crashed

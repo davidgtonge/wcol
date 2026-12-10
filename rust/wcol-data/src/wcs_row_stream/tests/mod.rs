@@ -78,38 +78,37 @@ pub(super) fn cells(batch: &OwnedWcolBatch) -> Vec<(u32, Vec<Option<Vec<u8>>>)> 
     view.columns
         .iter()
         .map(|col| {
-            let cell = |row: usize| -> Option<Vec<u8>> {
-                match col {
-                    WcolColumn::I64 { values, nulls, .. } => {
-                        (nulls[row] != 0).then(|| values[row].to_le_bytes().to_vec())
-                    }
-                    WcolColumn::F64 { values, nulls, .. } => {
-                        (nulls[row] != 0).then(|| values[row].to_bits().to_le_bytes().to_vec())
-                    }
-                    WcolColumn::Utf8 {
-                        offsets,
-                        lengths,
-                        bytes,
-                        nulls,
-                        ..
-                    } => {
-                        (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec())
-                    }
-                    WcolColumn::DictId {
-                        ids,
-                        nulls,
-                        dictionary,
-                        ..
-                    } => (nulls[row] != 0).then(|| {
-                        let id = ids[row] as usize;
-                        match dictionary.as_entries().get(id).expect("an entry") {
-                            Entry::Int(value) => value.to_le_bytes().to_vec(),
-                            Entry::Float(value) => value.to_bits().to_le_bytes().to_vec(),
-                            Entry::Bytes(bytes) => bytes.to_vec(),
+            let cell =
+                |row: usize| -> Option<Vec<u8>> {
+                    match col {
+                        WcolColumn::I64 { values, nulls, .. } => {
+                            (nulls[row] != 0).then(|| values.get(row).to_le_bytes().to_vec())
                         }
-                    }),
-                }
-            };
+                        WcolColumn::F64 { values, nulls, .. } => (nulls[row] != 0)
+                            .then(|| values.get(row).to_bits().to_le_bytes().to_vec()),
+                        WcolColumn::Utf8 {
+                            offsets,
+                            lengths,
+                            bytes,
+                            nulls,
+                            ..
+                        } => (nulls[row] != 0)
+                            .then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()),
+                        WcolColumn::DictId {
+                            ids,
+                            nulls,
+                            dictionary,
+                            ..
+                        } => (nulls[row] != 0).then(|| {
+                            let id = ids[row] as usize;
+                            match dictionary.as_entries().get(id).expect("an entry") {
+                                Entry::Int(value) => value.to_le_bytes().to_vec(),
+                                Entry::Float(value) => value.to_bits().to_le_bytes().to_vec(),
+                                Entry::Bytes(bytes) => bytes.to_vec(),
+                            }
+                        }),
+                    }
+                };
             let column = match col {
                 WcolColumn::I64 { column, .. }
                 | WcolColumn::F64 { column, .. }

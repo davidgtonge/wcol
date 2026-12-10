@@ -55,14 +55,14 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
     match col {
         WcolColumn::I64 { values, nulls, .. } => {
             if present(nulls) {
-                Cell::Int(values[row])
+                Cell::Int(values.get(row))
             } else {
                 Cell::Null
             }
         }
         WcolColumn::F64 { values, nulls, .. } => {
             if present(nulls) {
-                Cell::Text(format!("{}", values[row]))
+                Cell::Text(format!("{}", values.get(row)))
             } else {
                 Cell::Null
             }

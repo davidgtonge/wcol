@@ -351,7 +351,8 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
     let present = |nulls: &[u8]| nulls.get(row).copied().unwrap_or(1) != 0;
     match *col {
         WcolColumn::I64 { values, nulls, .. } => Ok(if present(nulls) {
-            PartitionValue::Int(*values.get(row).ok_or("partition row missing")?)
+            let value = (row < values.len()).then(|| values.get(row));
+            PartitionValue::Int(value.ok_or("partition row missing")?)
         } else {
             PartitionValue::Null
         }),

@@ -396,12 +396,11 @@ fn take(
     let started = tick();
     let taken = match output {
         Output::Rows(rows) => {
-            let mask = match residual {
-                Some(mask) => Some(mask),
-                None => fused_words
-                    .map(|words| SelectionMask::from_words(batch.row_count, words.to_vec())),
+            let selected = match &residual {
+                Some(mask) => mask.words(),
+                None => fused_words,
             };
-            rows.take(batch, mask.as_ref())
+            rows.take(batch, selected)
         }
         Output::Combine(combines) => combines.begin(batch, fused_words, residual),
     };
@@ -689,18 +688,14 @@ impl RowOutput {
         })
     }
 
-    /// The program's columns of `batch`'s rows that `selection` keeps: to the top-k, which
-    /// copies those it keeps, or copied once and queued as frames.
-    fn take(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        selection: Option<&SelectionMask>,
-    ) -> Result<(), String> {
+    /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all without):
+    /// to the top-k, which copies those it keeps, or copied once and queued as frames.
+    fn take(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<(), String> {
         let mut columns = Vec::new();
         let view = self.columns.select(batch, &mut columns)?;
         match self.top_k.as_mut() {
-            Some(top_k) => top_k.push_batch(&view, selection),
-            None => self.send(OwnedWcolBatch::from_view(&view, selection)?),
+            Some(top_k) => top_k.push_batch(&view, selected),
+            None => self.send(OwnedWcolBatch::from_view(&view, selected)?),
         }
     }
 

@@ -2,7 +2,7 @@ use super::wcol_batch::{
     pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
-use crate::mask::SelectionMask;
+use crate::mask::{is_set, SelectionMask};
 
 /// `(column, values, nulls)` of one i64 column moved out of a batch.
 pub type I64Column = (u32, Vec<i64>, Vec<u8>);
@@ -260,14 +260,12 @@ impl OwnedWcolBatch {
 }
 
 impl OwnedWcolBatch {
-    /// The rows of `view` that `selection` selects, or all of them without one, copied into a
-    /// batch with no mask. Dictionaries are shared, not copied.
-    pub fn from_view(
-        view: &WcolBatch<'_>,
-        selection: Option<&SelectionMask>,
-    ) -> Result<Self, String> {
+    /// The rows of `view` that `selected` selects, mask words of its rows, or all of them
+    /// without, copied into a batch with no mask. Shared dictionaries are shared, lent ones
+    /// copied.
+    pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<Self, String> {
         let mut out = Self::empty();
-        let Some(mask) = selection else {
+        let Some(words) = selected else {
             out.dict_scope = view.dict_scope;
             for col in view.columns {
                 match *col {
@@ -309,7 +307,7 @@ impl OwnedWcolBatch {
             return Ok(out);
         };
         out.init_columns_like(view);
-        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in (0..view.row_count).filter(|&row| is_set(words, row)) {
             out.push_row_from_view(view, row)?;
         }
         Ok(out)
@@ -579,4 +577,53 @@ fn expand_ids<T: Default>(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DictEntries;
+    use std::sync::Arc;
+
+    /// A view's rows that mask words select are copied in order, and a shared dictionary is
+    /// shared, not copied.
+    #[test]
+    fn from_view_copies_the_rows_its_words_select() {
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, vec![10, 11, 12, 13], vec![1, 1, 0, 1]);
+        let dictionary = DictionaryValues {
+            scope: 2,
+            column: 1,
+            entries: DictEntries::byte_arrays(&[b"a", b"b"]),
+        };
+        batch.push_dict_id_column(1, vec![0, 1, 1, 0], vec![1; 4], dictionary);
+        batch.set_row_count(4).unwrap();
+        let mut columns = Vec::new();
+        let view = batch.view_with(&mut columns);
+        let out = OwnedWcolBatch::from_view(&view, Some(&[0b1010])).unwrap();
+        let mut out_columns = Vec::new();
+        let out_view = out.view_with(&mut out_columns);
+        assert_eq!(out_view.row_count, 2);
+        let WcolColumn::I64 { values, .. } = out_view.columns[0] else {
+            panic!("{:?}", out_view.columns[0]);
+        };
+        assert_eq!(values, &[11, 13]);
+        let (
+            WcolColumn::DictId {
+                dictionary: kept, ..
+            },
+            WcolColumn::DictId { dictionary, .. },
+        ) = (out_view.columns[1], view.columns[1])
+        else {
+            panic!("dictionary columns");
+        };
+        let bytes = |dictionary: DictRef<'_>| match dictionary {
+            DictRef::Shared(values) => match &values.entries {
+                DictEntries::Bytes { bytes, .. } => Arc::as_ptr(bytes),
+                _ => panic!("byte entries"),
+            },
+            DictRef::Lent { .. } => panic!("an owned batch shares its dictionaries"),
+        };
+        assert_eq!(bytes(kept), bytes(dictionary));
+    }
 }

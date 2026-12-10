@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::kernels::sort::{sort_rows, RowSortKey};
+use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
 };
@@ -44,7 +45,8 @@ impl TopKOp {
         let mut op = Self::new(keys, n);
         for batch in batches {
             let mut col_view = Vec::new();
-            op.push_batch(&batch.view_with(&mut col_view), batch.selection_mask())?;
+            let selected = batch.selection_mask().and_then(SelectionMask::words);
+            op.push_batch(&batch.view_with(&mut col_view), selected)?;
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".to_string())
@@ -52,17 +54,18 @@ impl TopKOp {
 }
 
 impl TopKOp {
-    /// Offer the rows `selection` selects; the rows kept are copied, one at a time.
+    /// Offer the rows `selected` selects, mask words of `view`'s rows, or all of them without;
+    /// the rows kept are copied, one at a time.
     pub fn push_batch(
         &mut self,
         view: &WcolBatch<'_>,
-        selection: Option<&SelectionMask>,
+        selected: Option<&[u32]>,
     ) -> Result<(), String> {
         if self.empty.is_none() {
             self.empty = Some(empty_like(view)?);
         }
         for row in 0..view.row_count {
-            if selection.is_none_or(|mask| mask.is_selected(row)) {
+            if selected.is_none_or(|words| is_set(words, row)) {
                 self.offer(view, row)?;
             }
         }

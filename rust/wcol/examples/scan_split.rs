@@ -16,7 +16,7 @@ use wcol_exec::tasks::scan::task::{Action, ScanTask};
 use wcol_exec::tasks::scan::timings::Timings;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_parquet::Counters;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
 fn main() {
@@ -180,13 +180,8 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
     (ns, task.timings(), task.counters(), task.combine_stats())
 }
 
-fn footer(file: &[u8]) -> JobFooter {
+fn footer(file: &[u8]) -> wcol_parquet::Plan {
     let n = file.len();
     let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    let bytes = &file[n - 8 - len..n - 8];
-    JobFooter {
-        file_size: n as u64,
-        plan: wcol_parquet::plan_footer(bytes, n as u64).unwrap(),
-        footer: bytes.to_vec(),
-    }
+    wcol_parquet::plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap()
 }

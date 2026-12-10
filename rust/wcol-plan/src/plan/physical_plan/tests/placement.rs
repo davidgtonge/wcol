@@ -52,7 +52,7 @@ fn distributed_aggregate_coalesces_inside_each_node() {
     assert_eq!(plan.metrics.logical_bytes, 64 * 6);
     assert_eq!(plan.metrics.fetched_bytes, 264 * 2);
     assert_eq!(plan.metrics.over_read_bytes, 72 * 2);
-    assert!((plan.metrics.over_read_percent() - 27.272727).abs() < 0.001);
+    assert_eq!(plan.metrics.over_read_ppm, 272_727);
     assert_eq!(plan.metrics.nodes.len(), 2);
     for node in &plan.metrics.nodes {
         assert_eq!(node.request_count, 1);

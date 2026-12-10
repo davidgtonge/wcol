@@ -307,7 +307,7 @@ fn scan_export_writes_one_part_per_node() {
     // A node whose rows were all filtered out writes a file with no row groups.
     let (rows, _) = parts
         .iter()
-        .filter(|part| !footer(part).plan.chunks.is_empty())
+        .filter(|part| !footer(part).chunks.is_empty())
         .map(|part| sum(part, "SELECT COUNT(*), SUM(CounterID) FROM hits"))
         .fold((0, String::new()), |(n, _), (m, s)| (n + m, s));
     let (expected, _) = sum(
@@ -355,10 +355,7 @@ fn finaliser_concat_copies_every_input_into_one_file() {
     // Page copy needs plain pages: export the plain BIGINT column first.
     let (_, parts) = export(&file, Some("SELECT p FROM t"), 1);
     let input = parts[0].as_slice();
-    let plans: Vec<_> = [input, input]
-        .iter()
-        .map(|file| footer(file).plan)
-        .collect();
+    let plans: Vec<_> = [input, input].iter().map(|file| footer(file)).collect();
     let program = wcol_plan::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
     // Both inputs are the same file, so one file answers every source's reads.
     let merged = run_pool(input, &program, &[], 1).remove(0);
@@ -546,7 +543,7 @@ fn hits_exchange_keys(sql: &str) -> Vec<u32> {
             OpKind::HashExchange { keys, .. } => Some(keys.clone()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("{sql}: no hash exchange\n{}", plan.canonical_text()))
+        .unwrap_or_else(|| panic!("{sql}: no hash exchange\n{:#?}", plan.operators))
 }
 
 #[test]
@@ -1103,7 +1100,7 @@ fn every_row(file: &[u8]) -> Vec<String> {
 fn parts_rows(parts: &[Vec<u8>]) -> Vec<String> {
     let mut rows: Vec<String> = parts
         .iter()
-        .filter(|part| part.starts_with(b"PAR1") && !footer(part).plan.chunks.is_empty())
+        .filter(|part| part.starts_with(b"PAR1") && !footer(part).chunks.is_empty())
         .flat_map(|part| every_row(part))
         .collect();
     rows.sort();

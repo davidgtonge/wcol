@@ -2,26 +2,21 @@
 
 use std::path::PathBuf;
 use wcol_exec::tasks::finalise::FinaliseInput;
-use wcol_parquet::{open_plan, plan_footer};
+use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{
     plan_range_exchange, ExecutionPlan, RootOutputKind, WHOLE_STREAM,
 };
 use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
-use wcol_plan::plan::job_plan::{plan_job, JobFooter, JobPlan};
+use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, TaskProgram};
 
-fn duckdb_footer() -> JobFooter {
+fn duckdb_footer() -> Plan {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
     let n = file.len();
     let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    let footer = file[n - 8 - len..n - 8].to_vec();
-    JobFooter {
-        file_size: n as u64,
-        plan: plan_footer(&footer, n as u64).unwrap(),
-        footer,
-    }
+    plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap()
 }
 
 #[test]

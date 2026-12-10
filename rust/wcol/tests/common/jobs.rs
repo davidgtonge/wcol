@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use wcol::run_native::{run_native, Order};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
-use wcol_parquet::plan_footer;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobFooter, JobPlan};
+use wcol_parquet::{plan_footer, Plan};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
 use wcol_plan::plan::ExecutionPlan;
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
@@ -33,19 +33,15 @@ pub fn footer_bytes(file: &[u8]) -> &[u8] {
     &file[n - 8 - len..n - 8]
 }
 
-pub fn footer(file: &[u8]) -> JobFooter {
-    JobFooter {
-        file_size: file.len() as u64,
-        plan: plan_footer(footer_bytes(file), file.len() as u64).unwrap(),
-        footer: footer_bytes(file).to_vec(),
-    }
+pub fn footer(file: &[u8]) -> Plan {
+    plan_footer(footer_bytes(file), file.len() as u64).unwrap()
 }
 
 /// `body`'s plan over `files`, one per source, on at most `nodes` scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> Result<JobPlan, String> {
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
-    let footers: Vec<JobFooter> = files.iter().map(|file| footer(file)).collect();
+    let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();
     plan_job(&request, &footers, nodes, batch_rows, None, None, body)
 }
 

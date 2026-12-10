@@ -67,6 +67,7 @@ pub enum PlanError {
 mod audit;
 mod catalog;
 mod config;
+#[cfg(test)]
 mod display;
 mod exchange;
 mod fetch;
@@ -81,7 +82,6 @@ use crate::plan::logical::*;
 use audit::*;
 pub use catalog::*;
 pub use config::*;
-use display::*;
 pub use exchange::*;
 use fetch::*;
 pub use operators::*;

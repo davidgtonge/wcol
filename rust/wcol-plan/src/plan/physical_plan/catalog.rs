@@ -78,11 +78,6 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 }
 
 impl ParquetMetadataCatalog {
-    /// One table backed by one Parquet object, from that object's cached footer.
-    pub fn from_footer(table: &str, object_id: &str, footer: &wcol_parquet::Plan) -> Self {
-        Self::from_footers(table, &[(object_id, footer)])
-    }
-
     pub fn row_id_column(&self) -> Option<u32> {
         row_id_column(self.leaf_physical.len())
     }

@@ -1,5 +1,7 @@
 //! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
 
+use std::ops::Range;
+
 use crate::batch::{FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 
@@ -16,35 +18,6 @@ pub const PROJ_KIND_UTF8: u8 = 5;
 pub const PROJ_NULL_BITMAP: u8 = 1;
 /// All rows valid; no null bytes in section.
 pub const PROJ_NULL_ALL_VALID: u8 = 2;
-
-/// A column to encode. Numbers come at their physical width and are widened here, once, as
-/// they are written: the frame holds integers sign-extended from the narrowest width that
-/// fits them and floats as `f64`, so its readers ([`DecodedProjectionColumn`]) see `i64` and
-/// `f64` whatever the source's width.
-pub enum ProjectionColumn<'a> {
-    I64 {
-        id: u32,
-        values: IntValues<'a>,
-        nulls: &'a [u8],
-    },
-    F64 {
-        id: u32,
-        values: FloatValues<'a>,
-        nulls: &'a [u8],
-    },
-    DictId {
-        id: u32,
-        ids: &'a [u32],
-        nulls: &'a [u8],
-    },
-    /// `offsets.len() == nulls.len() + 1`. Values are `bytes[offsets[i]..offsets[i + 1]]`.
-    Utf8 {
-        id: u32,
-        offsets: &'a [u32],
-        bytes: &'a [u8],
-        nulls: &'a [u8],
-    },
-}
 
 pub enum DecodedProjectionColumn {
     I64 {
@@ -130,136 +103,153 @@ fn choose_null_encoding(nulls: &[u8]) -> u8 {
     }
 }
 
-struct ColumnPlan {
+/// One column's section of a body, for the rows written: what its entry in the header says,
+/// and how long its values and the whole section are.
+struct Section {
     kind: u8,
     value_width: u8,
     null_encoding: u8,
     values_bytes: usize,
-    section_len: usize,
+    len: usize,
 }
 
-fn plan_column_i64(values: IntValues<'_>, nulls: &[u8]) -> ColumnPlan {
-    let value_width = int_value_width(values);
-    let null_encoding = choose_null_encoding(nulls);
-    let values_bytes = values.len() * value_width as usize;
-    ColumnPlan {
-        kind: PROJ_KIND_I64,
-        value_width,
-        null_encoding,
-        values_bytes,
-        section_len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
-    }
-}
-
-fn plan_column_f64(values: FloatValues<'_>, nulls: &[u8]) -> ColumnPlan {
-    let null_encoding = choose_null_encoding(nulls);
-    let values_bytes = values.len() * 8;
-    ColumnPlan {
-        kind: PROJ_KIND_F64,
-        value_width: 8,
-        null_encoding,
-        values_bytes,
-        section_len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
-    }
-}
-
-fn plan_column_dict(ids: &[u32], nulls: &[u8]) -> ColumnPlan {
-    let value_width = dict_id_value_width(ids);
-    let null_encoding = choose_null_encoding(nulls);
-    let values_bytes = ids.len() * value_width as usize;
-    ColumnPlan {
-        kind: PROJ_KIND_DICT_ID,
-        value_width,
-        null_encoding,
-        values_bytes,
-        section_len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
-    }
-}
-
-fn plan_column_utf8(offsets: &[u32], bytes: &[u8], nulls: &[u8]) -> WcolResult<ColumnPlan> {
-    let rows = nulls.len();
-    if offsets.len() != rows + 1 {
-        return Err(WcolError::from("utf8 offsets do not match row count"));
-    }
-    let base = offsets[0] as usize;
-    let end = offsets[rows] as usize;
-    if end < base || end > bytes.len() {
-        return Err(WcolError::from("utf8 offsets out of range"));
-    }
-    for pair in offsets.windows(2) {
-        if pair[1] < pair[0] {
-            return Err(WcolError::from("utf8 offsets are not monotonic"));
+impl Section {
+    fn new(kind: u8, value_width: u8, values_bytes: usize, nulls: &[u8]) -> Self {
+        let null_encoding = choose_null_encoding(nulls);
+        Self {
+            kind,
+            value_width,
+            null_encoding,
+            values_bytes,
+            len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
         }
     }
-    let null_encoding = choose_null_encoding(nulls);
-    let values_bytes = 4 + (rows + 1) * 4 + (end - base);
-    Ok(ColumnPlan {
-        kind: PROJ_KIND_UTF8,
-        value_width: 4,
-        null_encoding,
-        values_bytes,
-        section_len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
-    })
-}
 
-fn projection_rows(col: &ProjectionColumn<'_>) -> usize {
-    match col {
-        ProjectionColumn::I64 { values, .. } => values.len(),
-        ProjectionColumn::F64 { values, .. } => values.len(),
-        ProjectionColumn::DictId { ids, .. } => ids.len(),
-        ProjectionColumn::Utf8 { offsets, .. } => offsets.len().saturating_sub(1),
-    }
-}
-
-fn plan_projection_columns(
-    columns: &[ProjectionColumn<'_>],
-) -> WcolResult<(usize, Vec<ColumnPlan>)> {
-    let rows = columns.first().map(projection_rows).unwrap_or(0);
-    let mut plans = Vec::with_capacity(columns.len());
-    for col in columns {
-        match col {
-            ProjectionColumn::I64 { values, nulls, .. } => {
-                if values.len() != rows || nulls.len() != rows {
-                    return Err(WcolError::from("projection columns differ in length"));
-                }
-                plans.push(plan_column_i64(*values, nulls));
+    /// `column`'s section, its rows being the ones written ([`rows_of`]). Its widths are the
+    /// narrowest that hold those rows, so a range's section is not a sum of its rows'.
+    fn of(column: &WcolColumn<'_>) -> WcolResult<Self> {
+        Ok(match *column {
+            WcolColumn::I64 { values, nulls, .. } => {
+                let width = int_value_width(values);
+                Self::new(
+                    PROJ_KIND_I64,
+                    width,
+                    values.len() * usize::from(width),
+                    nulls,
+                )
             }
-            ProjectionColumn::F64 { values, nulls, .. } => {
-                if values.len() != rows || nulls.len() != rows {
-                    return Err(WcolError::from("projection columns differ in length"));
-                }
-                plans.push(plan_column_f64(*values, nulls));
+            WcolColumn::F64 { values, nulls, .. } => {
+                Self::new(PROJ_KIND_F64, 8, values.len() * 8, nulls)
             }
-            ProjectionColumn::DictId { ids, nulls, .. } => {
-                if ids.len() != rows || nulls.len() != rows {
-                    return Err(WcolError::from("projection columns differ in length"));
-                }
-                plans.push(plan_column_dict(ids, nulls));
+            WcolColumn::DictId { ids, nulls, .. } => {
+                let width = dict_id_value_width(ids);
+                Self::new(
+                    PROJ_KIND_DICT_ID,
+                    width,
+                    ids.len() * usize::from(width),
+                    nulls,
+                )
             }
-            ProjectionColumn::Utf8 {
+            WcolColumn::Utf8 {
                 offsets,
                 bytes,
                 nulls,
                 ..
             } => {
-                if nulls.len() != rows {
-                    return Err(WcolError::from("projection columns differ in length"));
+                let (base, end) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
+                if end < base || end > bytes.len() {
+                    return Err(WcolError::from("utf8 offsets out of range"));
                 }
-                plans.push(plan_column_utf8(offsets, bytes, nulls)?);
+                if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+                    return Err(WcolError::from("utf8 offsets are not monotonic"));
+                }
+                Self::new(
+                    PROJ_KIND_UTF8,
+                    4,
+                    4 + offsets.len() * 4 + (end - base),
+                    nulls,
+                )
             }
-        }
+        })
     }
-    Ok((rows, plans))
 }
 
-pub fn projection_body_byte_len(columns: &[ProjectionColumn<'_>]) -> WcolResult<usize> {
-    let (_rows, plans) = plan_projection_columns(columns)?;
-    let header = 16 + columns.len() * 16;
-    let body: usize = plans.iter().map(|p| p.section_len).sum();
-    Ok(header + body)
+/// A body's header: magic, rows and columns, then a 16-byte entry a column.
+fn header_len(columns: usize) -> usize {
+    16 + columns * 16
+}
+
+/// `rows`, if they are rows of `batch`.
+fn check_rows(batch: WcolBatch<'_>, rows: &Range<usize>) -> WcolResult<()> {
+    if rows.start > rows.end || rows.end > batch.row_count {
+        return Err(WcolError::from("projection row range out of bounds"));
+    }
+    Ok(())
+}
+
+/// Rows `rows` of `column`, as a column of its own. A lent utf8 column is copied before it is
+/// projected, so its offsets are packed.
+fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolColumn<'a>> {
+    let short = || WcolError::from("projection columns differ in length");
+    let nulls = column.nulls().get(rows.clone()).ok_or_else(short)?;
+    Ok(match *column {
+        WcolColumn::I64 { column, values, .. } if rows.end <= values.len() => WcolColumn::I64 {
+            column,
+            values: values.slice(rows),
+            nulls,
+        },
+        WcolColumn::F64 { column, values, .. } if rows.end <= values.len() => WcolColumn::F64 {
+            column,
+            values: values.slice(rows),
+            nulls,
+        },
+        WcolColumn::DictId {
+            column,
+            ids,
+            dictionary,
+            ..
+        } => WcolColumn::DictId {
+            column,
+            ids: ids.get(rows).ok_or_else(short)?,
+            nulls,
+            dictionary,
+        },
+        WcolColumn::Utf8 {
+            column,
+            offsets,
+            lengths: None,
+            bytes,
+            ..
+        } => WcolColumn::Utf8 {
+            column,
+            offsets: offsets.get(rows.start..rows.end + 1).ok_or_else(short)?,
+            lengths: None,
+            bytes,
+            nulls,
+        },
+        WcolColumn::Utf8 {
+            lengths: Some(_), ..
+        } => {
+            return Err(WcolError::from(
+                "a lent utf8 column is copied before it is projected",
+            ))
+        }
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => return Err(short()),
+    })
+}
+
+/// The length of the body of `batch`'s rows `rows`, as [`write_projection`] writes it. Only
+/// the batch's columns are read: sizing a range allocates nothing.
+pub fn projection_body_byte_len(batch: WcolBatch<'_>, rows: Range<usize>) -> WcolResult<usize> {
+    check_rows(batch, &rows)?;
+    let header = header_len(batch.columns.len());
+    batch.columns.iter().try_fold(header, |len, column| {
+        Ok(len + Section::of(&rows_of(column, rows.clone())?)?.len)
+    })
 }
 
 /// The most rows from `row_start` whose body fits `body_budget` bytes, and that body's length.
+/// A search: a range's widths are its widest row's, so its length is not a sum of its rows'.
 pub fn max_rows_for_body_budget(
     view: WcolBatch<'_>,
     row_start: usize,
@@ -269,90 +259,25 @@ pub fn max_rows_for_body_budget(
     if available == 0 {
         return Ok((0, 0));
     }
-    let header = 16 + view.columns.len() * 16;
-    if body_budget <= header {
+    if body_budget <= header_len(view.columns.len()) {
         return Err(WcolError::from("projection body budget too small"));
     }
+    let len = |rows: usize| projection_body_byte_len(view, row_start..row_start + rows);
     let mut lo = 1usize;
     let mut hi = available;
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if body_len_for_row_slice(view, row_start, mid)? <= body_budget {
+        if len(mid)? <= body_budget {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let body = body_len_for_row_slice(view, row_start, lo)?;
+    let body = len(lo)?;
     if body > body_budget {
         return Err(WcolError::from("single projection row exceeds body budget"));
     }
     Ok((lo, body))
-}
-
-fn body_len_for_row_slice(view: WcolBatch<'_>, row_start: usize, rows: usize) -> WcolResult<usize> {
-    let cols = projection_columns_for_range(view, row_start, row_start + rows)?;
-    projection_body_byte_len(&cols)
-}
-
-pub fn projection_columns_for_range<'a>(
-    view: WcolBatch<'a>,
-    row_start: usize,
-    row_end: usize,
-) -> WcolResult<Vec<ProjectionColumn<'a>>> {
-    if row_end > view.row_count || row_start > row_end {
-        return Err(WcolError::from("projection row range out of bounds"));
-    }
-    let mut out = Vec::with_capacity(view.columns.len());
-    for col in view.columns {
-        match col {
-            WcolColumn::I64 {
-                column,
-                values,
-                nulls,
-            } => out.push(ProjectionColumn::I64 {
-                id: *column,
-                values: values.slice(row_start..row_end),
-                nulls: &nulls[row_start..row_end],
-            }),
-            WcolColumn::F64 {
-                column,
-                values,
-                nulls,
-            } => out.push(ProjectionColumn::F64 {
-                id: *column,
-                values: values.slice(row_start..row_end),
-                nulls: &nulls[row_start..row_end],
-            }),
-            WcolColumn::DictId {
-                column, ids, nulls, ..
-            } => out.push(ProjectionColumn::DictId {
-                id: *column,
-                ids: &ids[row_start..row_end],
-                nulls: &nulls[row_start..row_end],
-            }),
-            WcolColumn::Utf8 {
-                column,
-                offsets,
-                lengths: None,
-                bytes,
-                nulls,
-            } => out.push(ProjectionColumn::Utf8 {
-                id: *column,
-                offsets: &offsets[row_start..row_end + 1],
-                bytes,
-                nulls: &nulls[row_start..row_end],
-            }),
-            WcolColumn::Utf8 {
-                lengths: Some(_), ..
-            } => {
-                return Err(WcolError::from(
-                    "a lent utf8 column is copied before it is projected",
-                ));
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn write_null_bitmap(out: &mut [u8], nulls: &[u8]) {
@@ -367,11 +292,15 @@ fn write_null_bitmap(out: &mut [u8], nulls: &[u8]) {
     }
 }
 
-fn write_dict_id(out: &mut [u8], at: usize, width: u8, id: u32) {
-    match width {
-        1 => out[at] = id as u8,
-        2 => out[at..at + 2].copy_from_slice(&(id as u16).to_le_bytes()),
-        _ => out[at..at + 4].copy_from_slice(&id.to_le_bytes()),
+/// Write `ids` back to back at `width` bytes each, which [`dict_id_value_width`] chose to hold
+/// them.
+fn write_dict_ids(out: &mut [u8], width: u8, ids: &[u32]) {
+    for (slot, &id) in out.chunks_exact_mut(usize::from(width)).zip(ids) {
+        match width {
+            1 => slot[0] = id as u8,
+            2 => slot.copy_from_slice(&(id as u16).to_le_bytes()),
+            _ => slot.copy_from_slice(&id.to_le_bytes()),
+        }
     }
 }
 
@@ -420,136 +349,81 @@ pub fn is_valid_bitmap(bitmap: &[u8], row: usize) -> bool {
     (byte & (1 << bit)) != 0
 }
 
-/// Write `columns` in the compact stream encoding (explicit value width + null encoding) at
-/// the start of `out`, at least [`projection_body_byte_len`] long, and return its length.
-pub fn write_projection(columns: &[ProjectionColumn<'_>], out: &mut [u8]) -> WcolResult<usize> {
-    let (rows, plans) = plan_projection_columns(columns)?;
-    encode_projection_columns_into(columns, &plans, rows, out)
-}
-
-fn encode_projection_columns_into(
-    columns: &[ProjectionColumn<'_>],
-    plans: &[ColumnPlan],
-    rows: usize,
+/// Write the body of `batch`'s rows `rows` at the start of `out`, a column at a time, and
+/// return its length, [`projection_body_byte_len`]. Numbers come at their physical width and
+/// are widened here, once, as they are written: the body holds integers sign-extended from the
+/// narrowest width that fits them and floats as `f64`, so its readers
+/// ([`DecodedProjectionColumn`]) see `i64` and `f64` whatever the source's width.
+pub fn write_projection(
+    batch: WcolBatch<'_>,
+    rows: Range<usize>,
     out: &mut [u8],
 ) -> WcolResult<usize> {
-    let header = 16 + columns.len() * 16;
-    let body: usize = plans.iter().map(|p| p.section_len).sum();
-    let total = header + body;
-    if out.len() < total {
-        return Err(WcolError::from("projection encode buffer too small"));
-    }
-    let magic = if plans
+    check_rows(batch, &rows)?;
+    let columns = batch.columns;
+    let short = || WcolError::from("projection encode buffer too small");
+    let header = header_len(columns.len());
+    let v2 = columns
         .iter()
-        .any(|plan| matches!(plan.kind, PROJ_KIND_F64 | PROJ_KIND_UTF8))
-    {
-        PROJ_MAGIC_V2
-    } else {
-        PROJ_MAGIC
-    };
-    out[..8].copy_from_slice(magic);
-    out[8..12].copy_from_slice(&(rows as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(columns.len() as u32).to_le_bytes());
+        .any(|column| matches!(column, WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. }));
+    let head = out.get_mut(..header).ok_or_else(short)?;
+    head[..8].copy_from_slice(if v2 { PROJ_MAGIC_V2 } else { PROJ_MAGIC });
+    head[8..12].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    head[12..16].copy_from_slice(&(columns.len() as u32).to_le_bytes());
+    let mut at = header;
+    for (index, column) in columns.iter().enumerate() {
+        let column = rows_of(column, rows.clone())?;
+        let section = Section::of(&column)?;
+        let entry = &mut out[16 + index * 16..32 + index * 16];
+        entry[..4].copy_from_slice(&column.column().to_le_bytes());
+        entry[4..8].copy_from_slice(&[section.kind, section.value_width, section.null_encoding, 0]);
+        entry[8..12].copy_from_slice(&(at as u32).to_le_bytes());
+        entry[12..16].copy_from_slice(&(section.len as u32).to_le_bytes());
+        let out = out.get_mut(at..at + section.len).ok_or_else(short)?;
+        write_section(&column, &section, out);
+        at += section.len;
+    }
+    Ok(at)
+}
 
-    let mut section_offset = header;
-    for (index, (col, plan)) in columns.iter().zip(plans.iter()).enumerate() {
-        let cursor = 16 + index * 16;
-        let col_id = match col {
-            ProjectionColumn::I64 { id, .. }
-            | ProjectionColumn::F64 { id, .. }
-            | ProjectionColumn::DictId { id, .. }
-            | ProjectionColumn::Utf8 { id, .. } => *id,
-        };
-        out[cursor..cursor + 4].copy_from_slice(&col_id.to_le_bytes());
-        out[cursor + 4] = plan.kind;
-        out[cursor + 5] = plan.value_width;
-        out[cursor + 6] = plan.null_encoding;
-        out[cursor + 7] = 0;
-        out[cursor + 8..cursor + 12].copy_from_slice(&(section_offset as u32).to_le_bytes());
-        out[cursor + 12..cursor + 16].copy_from_slice(&(plan.section_len as u32).to_le_bytes());
-
-        let values_bytes = plan.values_bytes;
-        match col {
-            ProjectionColumn::I64 { values, nulls, .. } => {
-                let section = &mut out[section_offset..section_offset + values_bytes];
-                match *values {
-                    IntValues::I64(v) => write_ints(section, plan.value_width, v.iter().copied()),
-                    IntValues::I32(v) => {
-                        write_ints(section, plan.value_width, v.iter().map(|&v| i64::from(v)))
-                    }
-                    IntValues::Bools(v) => {
-                        write_ints(section, plan.value_width, v.iter().map(|&v| i64::from(v)))
+/// Write `column`'s `section`, exactly `out`.
+fn write_section(column: &WcolColumn<'_>, section: &Section, out: &mut [u8]) {
+    let (values_out, nulls_out) = out.split_at_mut(section.values_bytes);
+    let width = section.value_width;
+    match *column {
+        WcolColumn::I64 { values, .. } => match values {
+            IntValues::I64(v) => write_ints(values_out, width, v.iter().copied()),
+            IntValues::I32(v) => write_ints(values_out, width, v.iter().map(|&v| i64::from(v))),
+            IntValues::Bools(v) => write_ints(values_out, width, v.iter().map(|&v| i64::from(v))),
+        },
+        WcolColumn::F64 { values, .. } => {
+            let slots = values_out.chunks_exact_mut(8);
+            match values {
+                FloatValues::F64(v) => {
+                    for (slot, &value) in slots.zip(v) {
+                        slot.copy_from_slice(&value.to_le_bytes());
                     }
                 }
-                write_nulls_into(
-                    &mut out[section_offset + values_bytes..section_offset + plan.section_len],
-                    nulls,
-                    plan.null_encoding,
-                );
-            }
-            ProjectionColumn::F64 { values, nulls, .. } => {
-                let section = &mut out[section_offset..section_offset + values_bytes];
-                let slots = section.chunks_exact_mut(8);
-                match *values {
-                    FloatValues::F64(v) => {
-                        for (slot, &value) in slots.zip(v) {
-                            slot.copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                    FloatValues::F32(v) => {
-                        for (slot, &value) in slots.zip(v) {
-                            slot.copy_from_slice(&f64::from(value).to_le_bytes());
-                        }
+                FloatValues::F32(v) => {
+                    for (slot, &value) in slots.zip(v) {
+                        slot.copy_from_slice(&f64::from(value).to_le_bytes());
                     }
                 }
-                write_nulls_into(
-                    &mut out[section_offset + values_bytes..section_offset + plan.section_len],
-                    nulls,
-                    plan.null_encoding,
-                );
-            }
-            ProjectionColumn::DictId { ids, nulls, .. } => {
-                for (row, &id) in ids.iter().enumerate() {
-                    write_dict_id(
-                        out,
-                        section_offset + row * plan.value_width as usize,
-                        plan.value_width,
-                        id,
-                    );
-                }
-                write_nulls_into(
-                    &mut out[section_offset + values_bytes..section_offset + plan.section_len],
-                    nulls,
-                    plan.null_encoding,
-                );
-            }
-            ProjectionColumn::Utf8 {
-                offsets,
-                bytes,
-                nulls,
-                ..
-            } => {
-                let base = offsets[0];
-                let end = offsets[rows];
-                let byte_len = end - base;
-                out[section_offset..section_offset + 4].copy_from_slice(&byte_len.to_le_bytes());
-                for (row, &offset) in offsets.iter().enumerate() {
-                    let at = section_offset + 4 + row * 4;
-                    out[at..at + 4].copy_from_slice(&(offset - base).to_le_bytes());
-                }
-                let bytes_at = section_offset + 4 + offsets.len() * 4;
-                out[bytes_at..bytes_at + byte_len as usize]
-                    .copy_from_slice(&bytes[base as usize..end as usize]);
-                write_nulls_into(
-                    &mut out[section_offset + values_bytes..section_offset + plan.section_len],
-                    nulls,
-                    plan.null_encoding,
-                );
             }
         }
-        section_offset += plan.section_len;
+        WcolColumn::DictId { ids, .. } => write_dict_ids(values_out, width, ids),
+        WcolColumn::Utf8 { offsets, bytes, .. } => {
+            let (base, end) = (offsets[0], offsets[offsets.len() - 1]);
+            let (len, rest) = values_out.split_at_mut(4);
+            len.copy_from_slice(&(end - base).to_le_bytes());
+            let (starts, values) = rest.split_at_mut(offsets.len() * 4);
+            for (slot, &offset) in starts.chunks_exact_mut(4).zip(offsets) {
+                slot.copy_from_slice(&(offset - base).to_le_bytes());
+            }
+            values.copy_from_slice(&bytes[base as usize..end as usize]);
+        }
     }
-    Ok(total)
+    write_nulls_into(nulls_out, column.nulls(), section.null_encoding);
 }
 
 fn write_nulls_into(out: &mut [u8], nulls: &[u8], null_encoding: u8) {
@@ -736,22 +610,109 @@ fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<V
 mod tests {
     use super::*;
 
-    fn encode_projection_columns(columns: &[ProjectionColumn<'_>]) -> WcolResult<Vec<u8>> {
-        let mut out = vec![0; projection_body_byte_len(columns)?];
-        write_projection(columns, &mut out)?;
+    use crate::{DictRef, Entries};
+
+    /// The body of every row of `columns`, as long as it was sized.
+    fn encode_projection_columns(columns: &[WcolColumn<'_>]) -> WcolResult<Vec<u8>> {
+        let rows = columns.first().map_or(0, |column| column.nulls().len());
+        let batch = WcolBatch {
+            row_count: rows,
+            dict_scope: 0,
+            columns,
+        };
+        let mut out = vec![0; projection_body_byte_len(batch, 0..rows)?];
+        assert_eq!(write_projection(batch, 0..rows, &mut out)?, out.len());
         Ok(out)
+    }
+
+    fn dict_ids<'a>(column: u32, ids: &'a [u32], nulls: &'a [u8]) -> WcolColumn<'a> {
+        WcolColumn::DictId {
+            column,
+            ids,
+            nulls,
+            dictionary: DictRef::Lent {
+                scope: 0,
+                column,
+                entries: Entries::Int64(&[]),
+            },
+        }
+    }
+
+    /// Rows from the middle of a batch are written as those rows alone, at the widths they
+    /// need, not the batch's; the search for a budget's rows finds the most that fit.
+    #[test]
+    fn a_row_range_is_written_as_its_rows_alone() {
+        let ints = [1i64, 300, -2, 70_000, 5];
+        let floats = [0.5f32, 1.0, 2.0, 3.0, 4.0];
+        let ids = [3u32, 1, 2, 999, 0];
+        let (offsets, bytes) = ([10u32, 12, 12, 15, 16, 20], *b"..ab.cde.f.ghij");
+        let bytes = [&[0u8; 10][..], &bytes[..]].concat();
+        let nulls = [1u8, 0, 1, 1, 1];
+        let columns = |rows: std::ops::Range<usize>| {
+            let nulls = &nulls[rows.clone()];
+            [
+                WcolColumn::I64 {
+                    column: 0,
+                    values: IntValues::I64(&ints[rows.clone()]),
+                    nulls,
+                },
+                WcolColumn::F64 {
+                    column: 1,
+                    values: FloatValues::F32(&floats[rows.clone()]),
+                    nulls,
+                },
+                dict_ids(2, &ids[rows.clone()], nulls),
+                WcolColumn::Utf8 {
+                    column: 3,
+                    offsets: &offsets[rows.start..rows.end + 1],
+                    lengths: None,
+                    bytes: &bytes,
+                    nulls,
+                },
+            ]
+        };
+        let whole = columns(0..5);
+        let batch = WcolBatch {
+            row_count: 5,
+            dict_scope: 0,
+            columns: &whole,
+        };
+        for rows in [0..0, 0..3, 1..3, 2..5, 4..5] {
+            let alone = encode_projection_columns(&columns(rows.clone())).unwrap();
+            let len = projection_body_byte_len(batch, rows.clone()).unwrap();
+            let mut out = vec![0; len];
+            assert_eq!(
+                write_projection(batch, rows.clone(), &mut out).unwrap(),
+                len
+            );
+            assert_eq!(out, alone, "{rows:?}");
+            // No budget holds less than a row.
+            let budgets = if rows.is_empty() {
+                vec![]
+            } else {
+                vec![len, len + 1]
+            };
+            for budget in budgets {
+                let (most, body) = max_rows_for_body_budget(batch, rows.start, budget).unwrap();
+                let fits = |n| projection_body_byte_len(batch, rows.start..rows.start + n);
+                assert!(body <= budget && fits(most).unwrap() == body, "{rows:?}");
+                if rows.start + most < 5 {
+                    assert!(
+                        fits(most + 1).unwrap() > budget,
+                        "{rows:?}: {most} not the most"
+                    );
+                }
+            }
+        }
+        assert!(write_projection(batch, 1..3, &mut [0; 8]).is_err());
+        assert!(projection_body_byte_len(batch, 4..6).is_err());
     }
 
     #[test]
     fn dict_id_projection_layout() {
         let ids = [0u32, 1, 2, 3];
         let nulls = [1u8; 4];
-        let body = encode_projection_columns(&[ProjectionColumn::DictId {
-            id: 7,
-            ids: &ids,
-            nulls: &nulls,
-        }])
-        .unwrap();
+        let body = encode_projection_columns(&[dict_ids(7, &ids, &nulls)]).unwrap();
         assert_eq!(&body[..8], PROJ_MAGIC);
         assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 4);
         assert_eq!(body[20], PROJ_KIND_DICT_ID);
@@ -768,12 +729,7 @@ mod tests {
             ids.push((row % 18) as u32);
             nulls.push(if row % 3 == 0 { 0 } else { 1 });
         }
-        let body = encode_projection_columns(&[ProjectionColumn::DictId {
-            id: 1,
-            ids: &ids,
-            nulls: &nulls,
-        }])
-        .unwrap();
+        let body = encode_projection_columns(&[dict_ids(1, &ids, &nulls)]).unwrap();
         let section_len = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
         assert_eq!(body[22], PROJ_NULL_BITMAP);
         assert_eq!(section_len, 36_864);
@@ -787,12 +743,7 @@ mod tests {
             ids.push((row % 18) as u32);
         }
         let nulls = vec![1u8; rows];
-        let body = encode_projection_columns(&[ProjectionColumn::DictId {
-            id: 1,
-            ids: &ids,
-            nulls: &nulls,
-        }])
-        .unwrap();
+        let body = encode_projection_columns(&[dict_ids(1, &ids, &nulls)]).unwrap();
         let col_id = u32::from_le_bytes(body[16..20].try_into().unwrap());
         assert_eq!(col_id, 1);
         let offset = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
@@ -818,12 +769,7 @@ mod tests {
         for (max_id, expected_w) in [(255u32, 1u8), (256, 2), (65535, 2), (65536, 4)] {
             let ids = [0, max_id];
             let nulls = [1u8, 1];
-            let body = encode_projection_columns(&[ProjectionColumn::DictId {
-                id: 0,
-                ids: &ids,
-                nulls: &nulls,
-            }])
-            .unwrap();
+            let body = encode_projection_columns(&[dict_ids(0, &ids, &nulls)]).unwrap();
             assert_eq!(body[21], expected_w);
             let decoded = decode_projection_columns(&body).unwrap();
             match &decoded[0] {
@@ -841,13 +787,13 @@ mod tests {
     fn narrow_columns_encode_as_their_widened_values() {
         let nulls = [1u8, 0, 1, 1];
         let encode = |column| encode_projection_columns(&[column]).unwrap();
-        let ints = |values| ProjectionColumn::I64 {
-            id: 3,
+        let ints = |values| WcolColumn::I64 {
+            column: 3,
             values,
             nulls: &nulls,
         };
-        let floats = |values| ProjectionColumn::F64 {
-            id: 3,
+        let floats = |values| WcolColumn::F64 {
+            column: 3,
             values,
             nulls: &nulls,
         };
@@ -885,8 +831,8 @@ mod tests {
         for &(value, expected_w) in cases {
             let values = [value];
             let nulls = [1u8];
-            let body = encode_projection_columns(&[ProjectionColumn::I64 {
-                id: 0,
+            let body = encode_projection_columns(&[WcolColumn::I64 {
+                column: 0,
                 values: IntValues::I64(&values),
                 nulls: &nulls,
             }])

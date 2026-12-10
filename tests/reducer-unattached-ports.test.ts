@@ -332,7 +332,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     const engines: Promise<unknown>[] = [];
     const aborts: Array<(error: unknown) => Promise<void>> = [];
     try {
-      const prepared = await Promise.all(reducers.map(async (reducer, reducerIndex) => {
+      const prepared = await Promise.all(reducers.map(async (reducer) => {
         const session = createReducerIngressSession({
           jobId: "idle-ports",
           executionAttempt: 1,

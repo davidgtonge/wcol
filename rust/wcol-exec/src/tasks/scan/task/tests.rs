@@ -146,7 +146,7 @@ fn fused_plus_residual_without_output_is_both() {
         },
     ];
     let program = program(filter, count_by(Vec::new(), 1));
-    let split = split_fusion(&program, &[0, 1, 2]).unwrap();
+    let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
     assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Both);
     assert_eq!(split.fused.specs.len(), 1);
     assert_eq!(split.remaining.len(), 1);
@@ -155,7 +155,7 @@ fn fused_plus_residual_without_output_is_both() {
 #[test]
 fn fused_only_without_output_is_filter_mask() {
     let program = program(vec![gt_zero()], count_by(Vec::new(), 1));
-    let split = split_fusion(&program, &[0, 1, 2]).unwrap();
+    let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
     assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
     assert!(split.remaining.is_empty());
 }
@@ -171,12 +171,36 @@ fn a_filter_on_a_column_the_scanner_does_not_plan_stays_on_the_batch_filter() {
         },
     ];
     let program = program(filter, rows(RowSend::Coordinator));
-    let split = split_fusion(&program, &[1, 2]).unwrap();
+    let split = split_fusion(&program, &[1, 2], None).unwrap();
     assert!(
         split.fused.specs.is_empty(),
         "a synthetic column is not a Parquet page"
     );
     assert_eq!(split.remaining.len(), 2);
+}
+
+/// A list of row ids on the row-id column is the rows the scanner keeps; a second list, a
+/// negated one, and other predicates on the column stay on the batch filter.
+#[test]
+fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
+    let list = |values: &[i64], negated| Predicate::In {
+        column: 0,
+        values: values.iter().map(|&id| Literal::Int(id)).collect(),
+        negated,
+    };
+    let filter = vec![
+        gt_zero(),
+        list(&[9, 5], false),
+        list(&[7], true),
+        list(&[5], false),
+    ];
+    let program = program(filter, rows(RowSend::Coordinator));
+    let split = split_fusion(&program, &[1, 2], Some(0)).unwrap();
+    assert_eq!(split.row_ids, Some(vec![9, 5]));
+    assert!(split.fused.specs.is_empty());
+    assert_eq!(split.remaining.len(), 3);
+    let without = split_fusion(&program, &[1, 2], None).unwrap();
+    assert_eq!((without.row_ids, without.remaining.len()), (None, 4));
 }
 
 #[test]

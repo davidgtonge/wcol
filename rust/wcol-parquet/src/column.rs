@@ -21,6 +21,7 @@
 //! resolved in place, and ids pages in a batch of values are resolved as they are read.
 
 use std::collections::TryReserveError;
+use std::ops::Range;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
@@ -490,8 +491,9 @@ impl Output {
     /// the output is emptied.
     pub fn keep_from(&mut self, row: usize, strings: &mut [u8]) {
         let (rows, kept) = (self.rows, self.rows - row);
-        // A batch ends short only after a row its cutting column read, which every column
-        // filled before it read too: no run of rows passed over reaches the rows kept.
+        // A batch ends short only after a row its cutting column read, at or after the first
+        // row every column filled before it read: no column's leading rows passed over reach
+        // the rows kept. Rows passed over between runs may: their bits are 0, so none is read.
         debug_assert!(
             self.passed <= row,
             "{} rows passed over, kept from {row}",
@@ -834,8 +836,8 @@ impl ChunkReader {
 
     /// Read rows from the loaded page into `out` until it holds `rows`, or say the page has
     /// run out. Rows the batch's selection has already dropped are passed over, not read: a
-    /// column filled after its batch's filters reads only from the first row they keep to the
-    /// last, and needs no page for rows past those.
+    /// column filled after its batch's filters reads only the runs of rows they keep
+    /// ([`Selection::run`]), and needs no page for rows past those.
     pub fn fill(
         &mut self,
         rows: usize,
@@ -844,9 +846,9 @@ impl ChunkReader {
     ) -> Result<Fill, ColumnError> {
         loop {
             let to = match selected(cx.selection.as_deref(), out.rows, rows) {
-                Some((first, last)) if first == out.rows => last + 1,
-                Some((first, _)) => {
-                    self.pass(out, first - out.rows);
+                Some(run) if run.start == out.rows => run.end,
+                Some(run) => {
+                    self.pass(out, run.start - out.rows);
                     continue;
                 }
                 None if out.rows < rows => {
@@ -1216,11 +1218,12 @@ impl ChunkReader {
     }
 }
 
-/// The first and last rows of `from..to` that `selection` keeps; all of them without one.
-fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<(usize, usize)> {
+/// The run of rows of `from..to` to read next ([`Selection::run`]); all of them without a
+/// selection.
+fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<Range<usize>> {
     match selection {
-        Some(selection) => selection.span(from, to),
-        None => (from < to).then(|| (from, to - 1)),
+        Some(selection) => selection.run(from, to),
+        None => (from < to).then_some(from..to),
     }
 }
 

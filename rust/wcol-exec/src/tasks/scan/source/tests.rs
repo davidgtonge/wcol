@@ -3,6 +3,30 @@ use wcol_data::{DictEntries, Entries};
 use wcol_parquet::column::Problem;
 
 #[test]
+fn row_ids_name_rows_of_the_scans_own_row_groups() {
+    let id = |source, row_group, row| {
+        row_id(RowPosition {
+            source,
+            row_group,
+            row,
+        })
+        .unwrap()
+    };
+    // The scan reads row groups 7 and 2 of object 1, in that order.
+    let ids = [
+        id(1, 2, 40),
+        id(1, 7, 3),
+        id(1, 2, 5),
+        id(0, 7, 1),
+        id(1, 3, 0),
+        id(1, 2, 40),
+        -1,
+    ];
+    assert_eq!(rows_named(&ids, 1, &[7, 2]), [vec![3], vec![5, 40]]);
+    assert_eq!(rows_named(&[], 1, &[7, 2]), [Vec::<u64>::new(), vec![]]);
+}
+
+#[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 6, More::Claimable), Answer::Give(4));
     assert_eq!(answer(4, 2, More::Claiming), Answer::Give(2));

@@ -40,6 +40,9 @@ pub struct Fusion {
     pub roles: Vec<ColumnRole>,
     /// Predicates; `column` is the planned column index.
     pub specs: Vec<Predicate>,
+    /// The only rows to keep, by row group of the footer: each the indexes of its rows,
+    /// ascending. Every other row is dropped before any column reads it. `None` keeps all.
+    pub rows: Option<Vec<Vec<u64>>>,
 }
 
 /// What a scan does with one planned column, decided once when its filters are compiled: whether

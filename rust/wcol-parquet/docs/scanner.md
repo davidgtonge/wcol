@@ -417,10 +417,20 @@ the filters keep:
   arrays; the other byte arrays, which may cut the batch short; then the other numbers. A
   filtered column that reads past where a later byte array stops keeps those rows, and
   their bits, for the next batch, as before.
-- **A column passes over rows the selection dropped.** It reads only from the first row the
-  selection keeps to the last (`Selection::span`); the rows outside are added to its output
-  unread (`Output::pass`), NULL, and counted for its pages to skip (`ChunkReader::skip`). A
+- **A column passes over rows the selection dropped.** It reads only the runs of rows the
+  selection keeps (`Selection::run`): from a kept row to the last before `GAP_WORDS` (8) whole
+  words of 32 dropped rows, through shorter gaps. Skipping a row costs about what reading it
+  does, as the column still writes a NULL for it, so a shorter gap is cheaper read: a gap of
+  one word made dictionary-id columns slower on the hits subsets. The rows between runs are
+  added to its output unread (`Output::pass`), NULL, and counted for its pages to skip
+  (`ChunkReader::skip`). (Until round two it read from the first kept row to the last.) A
   batch's mode is still chosen by its first read row, not by rows passed over.
+- **A scan may be given the only rows to keep** (`Fusion::rows`), by row group, as a late
+  read's read-back is: each batch begins with every other row dropped
+  (`Selection::keep_only`), so every column, filtered or not, reads only those rows' runs, and
+  one whose row group keeps none decompresses nothing. The scan task turns a filter listing
+  row ids into these rows; before, it ran on the batch after every column had read every
+  row.
 - **Skipped rows are not decoded.** In the page being read, `DataPage::skip` decodes only
   what locates the next row: levels, and values without fixed positions (dictionary ids and
   RLE booleans by their runs, deltas by their lengths, DELTA_BYTE_ARRAY values still built in
@@ -435,10 +445,11 @@ the filters keep:
 - **A row group frees every page slot when it ends.** A column that passed over the row
   group's last rows may still hold its page, which would otherwise take room the next row
   group's pages were sized for (2M Q36 and Q38 failed with `PageTooLarge` before).
-- **Rows kept past a batch never begin with rows passed over.** A batch ends short only after
-  a row its cutting byte-array column read, and every column filled before it read from that
-  row's first kept predecessor or earlier, so `Output::keep_from` moves read rows only
-  (asserted in debug builds).
+- **Rows kept past a batch never begin with a column's leading rows passed over.** A batch ends
+  short only after a row its cutting byte-array column read, and every column filled before
+  it began reading at that row's first kept predecessor or earlier (asserted in debug builds).
+  Rows a column passed over between its runs may be among those kept: their bits are 0, and
+  bits only clear, so no batch reads them.
 
 Fused predicates still run on every row a filtered column reads; a later filter passes over
 rows an earlier one dropped, which the AND would drop anyway. `Counters::rows_decoded` counts

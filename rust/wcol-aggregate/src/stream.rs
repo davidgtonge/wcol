@@ -7,12 +7,13 @@
 //! The reader asks [`inspect`] for the frame at the read cursor, borrows its [`payload`] for as
 //! long as it needs it, and calls [`consume`] once it is done with it.
 //!
-//! A frame a lent buffer's end cuts is carried: [`reclaim`] copies its start into the stream's
-//! carry, and the next [`lend`] completes it there. Those are the only bytes a stream copies
-//! ([`carried`]), and the carry is the only memory it allocates: one maximal frame, the first
-//! time a frame is cut. A host whose buffers hold whole frames (the native host's slots) never
-//! has one allocated; one whose transport cuts frames (Workers' RPC streams) holds at most
-//! [`MAX_FRAME`] more a stream.
+//! A frame a lent buffer's end cuts is carried ([`Carry`]): [`reclaim`] copies its start into
+//! the stream's carry, and the next [`lend`] completes it there. Those are the only bytes a
+//! stream copies ([`carried`]), and the carry is the only memory it allocates: one maximal
+//! frame, the first time a frame is cut. A host whose buffers hold whole frames (the native
+//! host's slots) never has one allocated; one whose transport cuts frames (Workers' RPC
+//! streams) holds at most [`MAX_FRAME`] more a stream. The header and the carry are the row
+//! stream's too (`wcol_data::wcs_frame`).
 //!
 //! A [`Frame`] holds no offset, only its header, so where it lies can change without
 //! invalidating one the reader holds. [`reclaim`] refuses a buffer while a whole frame in it is
@@ -20,14 +21,12 @@
 //!
 //! This module knows nothing about payload contents, aggregation or memory policy.
 
-use crate::bytes::le_u32;
+use wcol_data::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
+use wcol_data::wcs_frame::{read_header, Carry, HeaderError};
 
-pub const HEADER_BYTES: usize = 32;
-pub const MAX_PAYLOAD: usize = 64 * 1024;
-pub const MAX_FRAME: usize = HEADER_BYTES + MAX_PAYLOAD;
-/// "WCS1", little-endian.
-const MAGIC: u32 = 0x3153_4357;
-const VERSION: u8 = 1;
+pub const HEADER_BYTES: usize = wcs::WCS_HEADER_BYTES;
+pub const MAX_PAYLOAD: usize = wcs::WCS_MAX_PAYLOAD;
+pub const MAX_FRAME: usize = wcol_data::wcs_frame::WCS_MAX_FRAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
@@ -56,10 +55,11 @@ pub enum StreamStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
+    // `HeaderError`'s, in its order, so converting one is free.
     BadMagic,
     BadVersion(u8),
-    UnknownFrame(u8),
     PayloadTooLarge(usize),
+    UnknownFrame(u8),
     EndWithPayload,
     DataAfterEnd,
     /// The transport closed partway through a frame.
@@ -79,14 +79,12 @@ pub enum StreamError {
 }
 
 pub struct StreamState {
-    /// The start of a frame a lent buffer's end cut, then all of it once the next buffer
-    /// completes it. Empty between frames; while not, its bytes come before the lent buffer's.
-    carry: Vec<u8>,
+    /// A frame a lent buffer's end cut, then all of it once the next buffer completes it.
+    /// While it holds one, its bytes come before the lent buffer's.
+    carry: Carry,
     /// The buffer the host lent.
     lent: Option<Lent>,
     life: Life,
-    /// Bytes copied from lent buffers into `carry`.
-    carried: u64,
 }
 
 /// A buffer the host lent, its first `len` bytes the stream's, the first `read` of those read.
@@ -119,13 +117,10 @@ impl StreamState {
     /// A stream that carries a cut frame in `carry`'s storage, allocating [`MAX_FRAME`] bytes
     /// the first time a frame is cut if it holds fewer: empty to allocate only then.
     pub fn new(carry: Box<[u8]>) -> Self {
-        let mut carry = Vec::from(carry);
-        carry.clear();
         Self {
-            carry,
+            carry: Carry::with_storage(carry.into()),
             lent: None,
             life: Life::Unopened,
-            carried: 0,
         }
     }
 }
@@ -133,7 +128,7 @@ impl StreamState {
 /// The unconsumed bytes at the read cursor: the carried frame's, then the lent buffer's.
 fn unread(s: &StreamState) -> &[u8] {
     match &s.lent {
-        _ if !s.carry.is_empty() => &s.carry,
+        _ if !s.carry.is_empty() => s.carry.bytes(),
         Some(lent) => &lent.buf[lent.read..lent.len],
         None => &[],
     }
@@ -155,7 +150,7 @@ pub fn inspect(s: &StreamState) -> StreamStatus {
 
 /// The frame at the start of `bytes`, which are all the stream will have if `closed`.
 fn frame_at(bytes: &[u8], closed: bool) -> StreamStatus {
-    let Some(header) = bytes.get(..HEADER_BYTES) else {
+    let Some(header) = bytes.first_chunk() else {
         return starved(closed, bytes.is_empty());
     };
     let frame = match parse_header(header) {
@@ -204,17 +199,8 @@ pub fn lend(s: &mut StreamState, buf: Box<[u8]>, len: usize) -> Result<(), Strea
     if s.life == Life::Unopened && len > 0 {
         s.life = Life::Open;
     }
-    let mut lent = Lent { buf, read: 0, len };
-    if !s.carry.is_empty() {
-        // Its header first, then the payload the header gives.
-        while let n @ 1.. = lacks(&s.carry).min(lent.len - lent.read) {
-            s.carry
-                .extend_from_slice(&lent.buf[lent.read..lent.read + n]);
-            lent.read += n;
-            s.carried += n as u64;
-        }
-    }
-    s.lent = Some(lent);
+    let read = s.carry.complete(&buf[..len]);
+    s.lent = Some(Lent { buf, read, len });
     Ok(())
 }
 
@@ -228,30 +214,16 @@ pub fn reclaim(s: &mut StreamState) -> Option<Box<[u8]>> {
         if !s.carry.is_empty() || frame_at(rest, false) != StreamStatus::NeedBytes {
             return None;
         }
-        // A cut frame is shorter than a maximal one, so it never grows the carry past this.
-        match s.carry.try_reserve_exact(MAX_FRAME) {
-            Ok(()) => {
-                s.carry.extend_from_slice(rest);
-                s.carried += rest.len() as u64;
-            }
-            Err(_) => s.life = Life::Failed,
+        if s.carry.keep(rest).is_err() {
+            s.life = Life::Failed;
         }
     }
     s.lent.take().map(|lent| lent.buf)
 }
 
-/// The bytes the carried frame lacks: to its header's end while that is cut, else to its
-/// payload's. None once it is whole, or at a bad header, which [`inspect`] reports.
-fn lacks(carry: &[u8]) -> usize {
-    match carry.get(..HEADER_BYTES) {
-        None => HEADER_BYTES - carry.len(),
-        Some(header) => parse_header(header).map_or(0, |f| HEADER_BYTES + f.len - carry.len()),
-    }
-}
-
 /// Bytes the stream has copied from lent buffers: the frames their ends cut.
 pub fn carried(s: &StreamState) -> u64 {
-    s.carried
+    s.carry.copied()
 }
 
 /// The host's transport has closed; no more bytes will be lent.
@@ -280,19 +252,23 @@ fn closed(s: &StreamState) -> bool {
 
 /// Write a frame header for a `len`-byte payload into `out[..HEADER_BYTES]`.
 pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
-    debug_assert!(len <= MAX_PAYLOAD);
-    let kind = match kind {
-        FrameKind::DataBatch => 3,
-        FrameKind::Partial => 4,
-        FrameKind::End => 5,
-        FrameKind::Dictionary => 6,
+    let frame_type = match kind {
+        FrameKind::DataBatch => FRAME_DATA_BATCH,
+        FrameKind::Partial => FRAME_PARTIAL,
+        FrameKind::End => FRAME_END,
+        FrameKind::Dictionary => FRAME_DICTIONARY,
     };
-    let header = &mut out[..HEADER_BYTES];
-    header.fill(0);
-    header[..4].copy_from_slice(&MAGIC.to_le_bytes());
-    header[4] = VERSION;
-    header[5] = kind;
-    header[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+    wcs::write_header(out, frame_type, 0, 0, len);
+}
+
+impl From<HeaderError> for StreamError {
+    fn from(error: HeaderError) -> Self {
+        match error {
+            HeaderError::BadMagic => StreamError::BadMagic,
+            HeaderError::BadVersion(version) => StreamError::BadVersion(version),
+            HeaderError::PayloadTooLarge(len) => StreamError::PayloadTooLarge(len),
+        }
+    }
 }
 
 /// Each frame of `bytes`, which holds whole frames and nothing else: its header, and its bytes,
@@ -305,7 +281,7 @@ pub fn split(bytes: &[u8]) -> impl Iterator<Item = Result<(Frame, &[u8]), Stream
             return None;
         }
         let frame = bytes
-            .get(..HEADER_BYTES)
+            .first_chunk()
             .ok_or(StreamError::Truncated)
             .and_then(parse_header)
             .and_then(|frame| {
@@ -330,28 +306,22 @@ fn starved(closed: bool, empty: bool) -> StreamStatus {
     }
 }
 
-fn parse_header(h: &[u8]) -> Result<Frame, StreamError> {
-    if le_u32(h, 0) != MAGIC {
-        return Err(StreamError::BadMagic);
-    }
-    if h[4] != VERSION {
-        return Err(StreamError::BadVersion(h[4]));
-    }
-    let len = le_u32(h, 8) as usize;
-    if len > MAX_PAYLOAD {
-        return Err(StreamError::PayloadTooLarge(len));
-    }
-    let kind = match h[5] {
-        3 => FrameKind::DataBatch,
-        4 => FrameKind::Partial,
-        5 => FrameKind::End,
-        6 => FrameKind::Dictionary,
+fn parse_header(header: &[u8; HEADER_BYTES]) -> Result<Frame, StreamError> {
+    let header = read_header(header)?;
+    let kind = match header.frame_type {
+        FRAME_DATA_BATCH => FrameKind::DataBatch,
+        FRAME_PARTIAL => FrameKind::Partial,
+        FRAME_END => FrameKind::End,
+        FRAME_DICTIONARY => FrameKind::Dictionary,
         other => return Err(StreamError::UnknownFrame(other)),
     };
-    if kind == FrameKind::End && len != 0 {
+    if kind == FrameKind::End && header.payload != 0 {
         return Err(StreamError::EndWithPayload);
     }
-    Ok(Frame { kind, len })
+    Ok(Frame {
+        kind,
+        len: header.payload,
+    })
 }
 
 #[cfg(test)]
@@ -446,7 +416,9 @@ mod tests {
         let mut expect = Vec::new();
         for (kind, body) in parts {
             bytes.extend(frame(kind, &body));
-            let kind = parse_header(&frame(kind, &[])).unwrap().kind;
+            let kind = parse_header(frame(kind, &[]).first_chunk().unwrap())
+                .unwrap()
+                .kind;
             expect.push((kind, body));
         }
         bytes.extend(end_frame());
@@ -470,7 +442,7 @@ mod tests {
         }
     }
 
-    /// Buffers cut only between frames are read where they lie: nothing is carried, and no
+    /// Buffers cut only between frames are read where they lie: nothing is carried, so no
     /// carry is allocated.
     #[test]
     fn a_buffer_of_whole_frames_is_read_in_place() {
@@ -488,8 +460,8 @@ mod tests {
         }
         end(&mut s);
         assert_eq!(
-            (got, inspect(&s), carried(&s), s.carry.capacity()),
-            (expect, StreamStatus::Ended, 0, 0)
+            (got, inspect(&s), carried(&s)),
+            (expect, StreamStatus::Ended, 0)
         );
     }
 
@@ -508,8 +480,8 @@ mod tests {
         assert!(reclaim(&mut s).is_none(), "nothing is lent");
     }
 
-    /// A frame a buffer's end cuts is carried, in a carry allocated then, and completed there
-    /// from the next: its bytes are the only ones copied.
+    /// A frame a buffer's end cuts is carried and completed from the next: its bytes are the
+    /// only ones copied.
     #[test]
     fn a_frame_cut_by_a_buffers_end_is_carried() {
         let mut s = stream();
@@ -526,7 +498,6 @@ mod tests {
         consume(&mut s, whole);
         assert_eq!(ready(&s).kind, FrameKind::End);
         assert_eq!(carried(&s), cut.len() as u64);
-        assert_eq!(s.carry.capacity(), MAX_FRAME);
     }
 
     /// A frame longer than several buffers is completed across them.

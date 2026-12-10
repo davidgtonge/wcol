@@ -5,7 +5,6 @@ use std::ops::Range;
 
 use crate::error::{WcolError, WcolResult};
 
-use super::wcs_frame::WcsIngress;
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
 use crate::projection::{
@@ -17,6 +16,7 @@ use crate::wcs::{
     DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
     WCS_HEADER_BYTES,
 };
+use crate::wcs_frame::{self, Carry};
 use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolColumn};
 
 /// Work that has not been written yet, in frame order.
@@ -460,7 +460,7 @@ fn single_row_body_len(view: crate::WcolBatch<'_>, row: usize) -> WcolResult<usi
 
 /// Decode one WCS1 row-batch stream.
 pub struct RowBatchWcsIngress {
-    ingress: WcsIngress,
+    carry: Carry,
     stream_complete: bool,
     pub rows_received: u64,
     pub batches_received: u64,
@@ -477,7 +477,7 @@ impl Default for RowBatchWcsIngress {
 impl RowBatchWcsIngress {
     pub fn new() -> Self {
         Self {
-            ingress: WcsIngress::default(),
+            carry: Carry::default(),
             stream_complete: false,
             rows_received: 0,
             batches_received: 0,
@@ -492,7 +492,7 @@ impl RowBatchWcsIngress {
 
     /// Bytes copied from the input into the decoder's own buffer: frames an input's end cut.
     pub fn copied(&self) -> u64 {
-        self.ingress.copied()
+        self.carry.copied()
     }
 
     pub fn take_batches(&mut self) -> Vec<OwnedWcolBatch> {
@@ -502,14 +502,14 @@ impl RowBatchWcsIngress {
     /// Decode the frames `input` completes, each read where it lies in `input`.
     pub fn feed(&mut self, input: &[u8]) -> WcolResult<()> {
         let Self {
-            ingress,
+            carry,
             stream_complete,
             rows_received,
             batches_received,
             batches,
             dicts,
         } = self;
-        ingress.feed(input, |frame_type, payload| {
+        wcs_frame::feed(carry, input, |frame_type, payload| {
             if *stream_complete {
                 return Err(WcolError::from("WCS frame after END"));
             }
@@ -533,7 +533,7 @@ impl RowBatchWcsIngress {
         if !self.stream_complete {
             return Err(WcolError::from("WCS stream ended without END frame"));
         }
-        if self.ingress.incomplete() {
+        if !self.carry.is_empty() {
             return Err(WcolError::from("WCS stream ended mid-frame"));
         }
         Ok(())

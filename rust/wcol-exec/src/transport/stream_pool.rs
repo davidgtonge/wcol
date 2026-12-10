@@ -261,6 +261,13 @@ pub struct StreamPoolSession {
     read_copy_bytes: u64,
 }
 
+/// A threaded native host moves a session between workers (`docs/native-host.md` decision 9),
+/// so the session must stay `Send`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<StreamPoolSession>();
+};
+
 impl StreamPoolSession {
     pub fn open_echo(
         input_ports: u32,

@@ -2,9 +2,14 @@
 //! leaves its producer on the port of its partition (0 for the whole stream), and enters its
 //! consumer on the port of its place among the consumer's edges, in plan order. A task with
 //! no outgoing edge is a sink: the run's output is what it writes on port 0.
+//!
+//! Each edge's two buffers move between its producer's output port and its consumer's input
+//! port, so they are one size, [`edge_bytes`]. A task's ports of a kind share one size, so all
+//! its edges of a kind must agree; a sink's port keeps its share.
 
 use std::collections::HashMap;
 
+use wcol_exec::transport::port_budget::{edge_bytes, Slots};
 use wcol_plan::plan::execution_graph::{ExecutionEdge, ExecutionTask, WHOLE_STREAM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub(super) struct Wiring {
     /// By task index, in plan order.
     pub tasks: Vec<TaskPorts>,
     pub wires: Vec<Wire>,
+    /// Each task's slot sizes, by task index.
+    pub slots: Vec<Slots>,
 }
 
 pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<Wiring, String> {
@@ -69,17 +76,61 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
     }
     let outputs = output_ports(tasks, edges, &wires)?;
     let tiers = tiers(tasks.len(), &wires)?;
+    let ports: Vec<TaskPorts> = (0..tasks.len())
+        .map(|at| TaskPorts {
+            inputs: inputs[at],
+            outputs: outputs[at].max(1),
+            sink: outputs[at] == 0,
+            tier: tiers[at],
+        })
+        .collect();
+    let slots =
+        slots(&ports, &wires).map_err(|(at, why)| format!("task {}: {why}", tasks[at].id))?;
     Ok(Wiring {
-        tasks: (0..tasks.len())
-            .map(|at| TaskPorts {
-                inputs: inputs[at],
-                outputs: outputs[at].max(1),
-                sink: outputs[at] == 0,
-                tier: tiers[at],
-            })
-            .collect(),
+        tasks: ports,
         wires,
+        slots,
     })
+}
+
+/// Each task's slot sizes: its edges' [`edge_bytes`], which must agree across its ports of a
+/// kind, or its own share where it has no edge of that kind. An error names the task's index.
+fn slots(tasks: &[TaskPorts], wires: &[Wire]) -> Result<Vec<Slots>, (usize, String)> {
+    let (mut inputs, mut outputs) = (vec![None; tasks.len()], vec![None; tasks.len()]);
+    for wire in wires {
+        let bytes = edge_bytes(
+            tasks[wire.from].outputs as usize,
+            tasks[wire.to].inputs as usize,
+        );
+        let ends = [
+            (wire.from, &mut outputs[wire.from]),
+            (wire.to, &mut inputs[wire.to]),
+        ];
+        for (at, size) in ends {
+            match size.replace(bytes) {
+                Some(other) if other != bytes => {
+                    return Err((
+                        at,
+                        format!(
+                            "its edges are {other} and {bytes} bytes, but its ports share one size"
+                        ),
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(tasks
+        .iter()
+        .zip(inputs.into_iter().zip(outputs))
+        .map(|(task, (input, output))| {
+            let share = Slots::for_ports(task.inputs as usize, task.outputs as usize);
+            Slots {
+                input: input.unwrap_or(share.input),
+                output: output.unwrap_or(share.output),
+            }
+        })
+        .collect())
 }
 
 /// Each task's output ports, 0 for a sink. Every port has exactly one edge, and a task sends

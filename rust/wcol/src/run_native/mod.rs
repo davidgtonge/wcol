@@ -10,16 +10,17 @@
 //!   consumer takes the end itself once it has read the slot.
 //! - **A run that cannot go on fails:** when no task is runnable and no I/O is outstanding, but
 //!   tasks are unfinished, it is [`NativeError::Stalled`], with what each task waits on.
-//! - **Edges copy through the port API.** An edge carries the producer's output slot into the
-//!   consumer's input slot in pieces the input slot holds, as RPC chunks cut it on Workers, and
-//!   releases the output slot once all of it is across. The buffer-moving calls are the native
-//!   host's stage 1. An edge that carried no bytes ends absent, as an unopened stream does on
-//!   Workers.
+//! - **Edges move buffers; the host copies no frame byte** (native-host.md §4). An edge has
+//!   two buffers of one size, the producer's output slot and the consumer's input slot. Each
+//!   goes round Free → Writing → Published → Reading → Free through the pool's four native
+//!   calls, both starting with the producer. The stream's end follows its last buffer on the
+//!   edge's full queue, so a consumer reads every byte before it sees the end. An edge that
+//!   carried no bytes ends absent, as an unopened stream does on Workers.
 //! - **Order** is tier priority (scans first), or a seeded random choice that also delays each
 //!   read and spill op by a few steps: a simulator of other interleavings.
 //! - **Reads** come from `sources`, claims from [`claims`], and spill runs from memory.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
-//!   host's copies on edges (`native_bench`, native-host.md stage 0).
+//!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
 mod claims;
 mod run;
@@ -30,7 +31,6 @@ use std::time::{Duration, Instant};
 
 use crate::alloc_track;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
-use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
@@ -43,7 +43,7 @@ use claims::Claims;
 use run::{finish, park, start, wake, Enqueue};
 pub use run::{BadTransition, Run};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask};
-use wiring::{wire, TaskPorts, Wire};
+use wiring::{wire, TaskPorts, Wire, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
@@ -75,10 +75,10 @@ pub struct NativeRun {
     pub open_time: Duration,
     /// Time in each task's steps, in plan order.
     pub step_time: Vec<Duration>,
-    /// Time the host spent moving bytes on edges: the copies stage 1 removes.
+    /// Time the host spent moving buffers on edges.
     pub edge_time: Duration,
-    /// Bytes the host copied on edges.
-    pub edge_copy_bytes: u64,
+    /// Buffers the edges carried from producer to consumer.
+    pub edge_moves: u64,
     /// Combiner and reducer traffic, summed across this graph's tasks.
     pub pipeline: PipelineStats,
     /// Live heap each session added at open, in plan order: the tables and slots that
@@ -112,7 +112,7 @@ pub enum NativeError {
 /// an edge, or nothing the graph can give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// An output slot it filled, which no consumer takes.
+    /// An output it filled, which no consumer takes, or a free buffer no consumer gives back.
     Output,
     /// An input edge that has not ended.
     Input,
@@ -149,7 +149,7 @@ pub fn run_native(
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
     let opening = Instant::now();
-    let mut executor = Executor::open(tasks, wiring.tasks, wiring.wires, sources, order)?;
+    let mut executor = Executor::open(tasks, wiring, sources, order)?;
     let open_time = opening.elapsed();
     executor.run()?;
     Ok(executor.into_run(open_time))
@@ -159,7 +159,6 @@ struct Task {
     id: u32,
     session: StreamPoolSession,
     ports: TaskPorts,
-    input_bytes: usize,
     run: Run,
     completions: VecDeque<Completion>,
     /// A spill op is served and waits for its completion.
@@ -171,12 +170,46 @@ struct Task {
     open_bytes: u64,
 }
 
-/// An edge's progress through the producer's current output slot.
-#[derive(Clone, Copy, Default)]
-struct EdgeState {
-    copied: usize,
+/// An edge's two buffers (native-host.md §4), where its ports do not hold them: published ones
+/// on the full queue, in order and with the stream's end behind them, and free ones on the
+/// free queue. A buffer is in one place at a time, and the host never copies its bytes.
+struct Edge {
+    /// Published buffers, then the stream's end: first in, first out, so the end never passes
+    /// a buffer. Two buffers and the end at most.
+    full: VecDeque<Item>,
+    /// Free buffers, while the producer's port holds one.
+    free: Vec<Box<[u8]>>,
+    /// The host holds the buffer the producer's port, or the consumer's, would: the port has
+    /// none.
+    producer_empty: bool,
+    consumer_empty: bool,
+    /// A buffer was published, so the stream ends with `End`, not `Absent`.
     sent: bool,
+    /// The stream's end is on the full queue.
+    ended: bool,
+    /// The consumer has the end.
     closed: bool,
+}
+
+enum Item {
+    Published(Box<[u8]>, usize),
+    End,
+    Absent,
+}
+
+impl Edge {
+    /// An edge whose producer's port holds one buffer, and whose consumer's gave up `free`.
+    fn new(free: Box<[u8]>) -> Self {
+        Self {
+            full: VecDeque::with_capacity(3),
+            free: vec![free],
+            producer_empty: false,
+            consumer_empty: true,
+            sent: false,
+            ended: false,
+            closed: false,
+        }
+    }
 }
 
 enum Completion {
@@ -199,7 +232,7 @@ enum Pick {
 struct Executor<'a> {
     tasks: Vec<Task>,
     wires: Vec<Wire>,
-    edges: Vec<EdgeState>,
+    edges: Vec<Edge>,
     /// Each task's wires, in and out.
     incident: Vec<Vec<usize>>,
     sources: &'a [&'a [u8]],
@@ -213,20 +246,19 @@ struct Executor<'a> {
     runs: HashMap<(usize, String), Vec<u8>>,
     spilled_bytes: u64,
     edge_time: Duration,
-    edge_copy_bytes: u64,
+    edge_moves: u64,
 }
 
 impl<'a> Executor<'a> {
+    /// Open every task's session, each port the size of its edges.
     fn open(
         plan: &[ExecutionTask],
-        ports: Vec<TaskPorts>,
-        wires: Vec<Wire>,
+        wiring: Wiring,
         sources: &'a [&'a [u8]],
         order: Order,
     ) -> Result<Self, NativeError> {
         let mut tasks = Vec::with_capacity(plan.len());
-        for (task, ports) in plan.iter().zip(ports) {
-            let slots = Slots::for_ports(ports.inputs as usize, ports.outputs as usize);
+        for ((task, ports), slots) in plan.iter().zip(wiring.tasks).zip(wiring.slots) {
             let live = alloc_track::snapshot().live_bytes;
             let session = StreamPoolSession::open_graph(
                 &task.program.encode(),
@@ -241,31 +273,40 @@ impl<'a> Executor<'a> {
                 error: err.to_string(),
             })?;
             let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
-            tasks.push(Task {
-                id: task.id,
-                session,
-                ports,
-                input_bytes: slots.input,
-                run: Run::Idle,
-                completions: VecDeque::new(),
-                spilling: false,
-                output: Vec::new(),
-                step_time: Duration::ZERO,
-                open_bytes,
-            });
+            tasks.push(Task::new(task.id, session, ports, open_bytes));
         }
+        Self::new(tasks, wiring.wires, sources, Claims::new(plan), order)
+    }
+
+    /// Run `tasks` over `wires`. Each consumer's input slot starts on its edge's free queue.
+    fn new(
+        mut tasks: Vec<Task>,
+        wires: Vec<Wire>,
+        sources: &'a [&'a [u8]],
+        claims: Claims,
+        order: Order,
+    ) -> Result<Self, NativeError> {
         let mut incident = vec![Vec::new(); tasks.len()];
+        let mut edges = Vec::with_capacity(wires.len());
         for (at, wire) in wires.iter().enumerate() {
             incident[wire.from].push(at);
             incident[wire.to].push(at);
+            let consumer = &mut tasks[wire.to];
+            let free = consumer.session.input_take(wire.input).ok_or_else(|| {
+                task_error(
+                    consumer.id,
+                    format!("input port {} has no slot", wire.input),
+                )
+            })?;
+            edges.push(Edge::new(free));
         }
         Ok(Self {
             tasks,
-            edges: vec![EdgeState::default(); wires.len()],
+            edges,
             wires,
             incident,
             sources,
-            claims: Claims::new(plan),
+            claims,
             ready: Vec::new(),
             pending: Vec::new(),
             clock: 0,
@@ -276,7 +317,7 @@ impl<'a> Executor<'a> {
             runs: HashMap::new(),
             spilled_bytes: 0,
             edge_time: Duration::ZERO,
-            edge_copy_bytes: 0,
+            edge_moves: 0,
         })
     }
 
@@ -346,11 +387,15 @@ impl<'a> Executor<'a> {
 
     fn wait(&self, at: usize) -> Wait {
         let task = &self.tasks[at];
-        let mine = |wire: &&usize| !self.edges[**wire].closed;
-        let edges = || self.incident[at].iter().filter(mine);
-        if (0..task.ports.outputs).any(|port| task.session.output_len(port) > 0) {
+        let incident = || {
+            self.incident[at]
+                .iter()
+                .map(|wire| (self.wires[*wire], &self.edges[*wire]))
+        };
+        let filled = (0..task.ports.outputs).any(|port| task.session.output_len(port) > 0);
+        if filled || incident().any(|(wire, edge)| wire.from == at && edge.producer_empty) {
             Wait::Output
-        } else if edges().any(|wire| self.wires[*wire].to == at) {
+        } else if incident().any(|(wire, edge)| wire.to == at && !edge.closed) {
             Wait::Input
         } else {
             Wait::Nothing
@@ -462,15 +507,11 @@ impl<'a> Executor<'a> {
         let moving = Instant::now();
         let ends = self.wires[wire];
         let (producer, consumer) = pair_mut(&mut self.tasks, ends.from, ends.to);
-        let moved = move_edge(
-            ends,
-            &mut self.edges[wire],
-            producer,
-            consumer,
-            &mut self.edge_copy_bytes,
-        );
+        let moved = move_edge(ends, &mut self.edges[wire], producer, consumer);
         self.edge_time += moving.elapsed();
-        moved
+        let moved = moved?;
+        self.edge_moves += u64::from(moved.carried);
+        Ok(moved.any)
     }
 
     /// Take the read task `at` offers: a claim is answered at once, a source read submitted.
@@ -585,7 +626,7 @@ impl<'a> Executor<'a> {
             open_time,
             step_time,
             edge_time: self.edge_time,
-            edge_copy_bytes: self.edge_copy_bytes,
+            edge_moves: self.edge_moves,
             pipeline,
             task_open_bytes,
             task_pipeline,
@@ -593,58 +634,88 @@ impl<'a> Executor<'a> {
     }
 }
 
-/// Copy what the consumer's input slot holds of the producer's output slot, releasing it
-/// once all of it is across; or, once the producer's stream is done, end the consumer's.
+impl Task {
+    fn new(id: u32, session: StreamPoolSession, ports: TaskPorts, open_bytes: u64) -> Self {
+        Self {
+            id,
+            session,
+            ports,
+            run: Run::Idle,
+            completions: VecDeque::new(),
+            spilling: false,
+            output: Vec::new(),
+            step_time: Duration::ZERO,
+            open_bytes,
+        }
+    }
+}
+
+/// What one pass over an edge did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Moved {
+    /// A buffer or the stream's end changed hands.
+    any: bool,
+    /// The consumer's port took a published buffer.
+    carried: bool,
+}
+
+/// Move `wire`'s buffers one step on: a published buffer from the producer's port onto the
+/// full queue, and a free one into the port that has none; the stream's end once the producer
+/// is done; the consumer's consumed buffer back, and the next published buffer, or the end,
+/// into its empty port. The end reaches the consumer only behind every buffer before it.
 fn move_edge(
     wire: Wire,
-    state: &mut EdgeState,
+    edge: &mut Edge,
     producer: &mut Task,
     consumer: &mut Task,
-    copied: &mut u64,
-) -> Result<bool, NativeError> {
+) -> Result<Moved, NativeError> {
     let Wire { output, input, .. } = wire;
-    if state.closed {
-        return Ok(false);
+    let mut moved = Moved::default();
+    if let Some((buf, len)) = producer.session.output_take(output) {
+        edge.full.push_back(Item::Published(buf, len));
+        (edge.sent, edge.producer_empty, moved.any) = (true, true, true);
     }
-    if consumer.session.input_free(input) == 0 {
-        return Ok(false);
+    if !edge.ended && producer.session.output_done(output) == 1 {
+        edge.full
+            .push_back(if edge.sent { Item::End } else { Item::Absent });
+        (edge.ended, moved.any) = (true, true);
     }
-    let len = producer.session.output_len(output) as usize;
-    if len > 0 {
-        let n = (len - state.copied).min(consumer.input_bytes);
-        let src = &producer.session.output(output)[state.copied..][..n];
-        // SAFETY: the free input slot holds `input_bytes` writable bytes until
-        // `input_commit`, and is another session's buffer than `src`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), consumer.session.input_ptr(input), n)
-        };
-        consumer
-            .session
-            .input_commit(input, n as u32)
-            .map_err(|err| task_error(consumer.id, err))?;
-        state.copied += n;
-        *copied += n as u64;
-        state.sent = true;
-        if state.copied == len {
-            state.copied = 0;
+    if !edge.consumer_empty {
+        if let Some(buf) = consumer.session.input_take(input) {
+            edge.free.push(buf);
+            (edge.consumer_empty, moved.any) = (true, true);
+        }
+    }
+    if edge.producer_empty {
+        if let Some(buf) = edge.free.pop() {
             producer
                 .session
-                .output_release(output)
+                .output_give(output, buf)
                 .map_err(|err| task_error(producer.id, err))?;
+            (edge.producer_empty, moved.any) = (false, true);
         }
-        return Ok(true);
     }
-    if producer.session.output_done(output) == 0 {
-        return Ok(false);
+    if edge.consumer_empty && !edge.closed {
+        let session = &mut consumer.session;
+        let given = match edge.full.pop_front() {
+            None => return Ok(moved),
+            Some(Item::Published(buf, len)) => {
+                (edge.consumer_empty, moved.carried) = (false, true);
+                session.input_give(input, buf, len)
+            }
+            Some(Item::End) => {
+                edge.closed = true;
+                session.input_end(input)
+            }
+            Some(Item::Absent) => {
+                edge.closed = true;
+                session.input_absent(input)
+            }
+        };
+        given.map_err(|err| task_error(consumer.id, err))?;
+        moved.any = true;
     }
-    let ended = if state.sent {
-        consumer.session.input_end(input)
-    } else {
-        consumer.session.input_absent(input)
-    };
-    ended.map_err(|err| task_error(consumer.id, err))?;
-    state.closed = true;
-    Ok(true)
+    Ok(moved)
 }
 
 fn task_error(task: u32, err: impl core::fmt::Display) -> NativeError {

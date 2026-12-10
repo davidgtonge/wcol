@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::{StreamState, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::stream::{StreamState, MAX_FRAME};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
@@ -26,7 +26,7 @@ use super::tail::Tail;
 use super::values::{FinalValues, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
-use crate::tasks::reduce::{schema, sized_config, ReduceTask, Unsupported};
+use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::transport::port_budget::Slots;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +65,16 @@ pub fn config(
     let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
         .map_err(FinaliseError::Unsupported)?;
     let inputs = program.producer_count as usize;
-    sized_config(schema, inputs, Limit::default(), spill_target, budget_share)
-        .map_err(FinaliseError::Unsupported)
+    let limit = Limit::default();
+    sized_config(
+        schema,
+        inputs,
+        limit,
+        spill_target,
+        budget_share,
+        Output::WHOLE,
+    )
+    .map_err(FinaliseError::Unsupported)
 }
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
@@ -118,6 +126,8 @@ pub(crate) struct Stream {
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     scopes: HashMap<(usize, u32), u32>,
+    /// Bytes the decoders of ended ports copied.
+    copied: u64,
 }
 
 enum RowPort {
@@ -151,11 +161,12 @@ const _: () = {
 
 impl FinaliseTask {
     /// Open `program`, a finaliser of one input port per producer, on a host whose group
-    /// target is shared by `budget_share` tasks.
+    /// target is shared by `budget_share` tasks, its output slots `slot_bytes` each.
     pub(crate) fn open(
         program: &FinaliseProgram,
         input_ports: u32,
         budget_share: u32,
+        slot_bytes: usize,
     ) -> WcolResult<Self> {
         if program.producer_count != input_ports {
             return Err(WcolError::msg(format!(
@@ -164,7 +175,7 @@ impl FinaliseTask {
             )));
         }
         let streamed = program.input == FinaliseInput::Stream;
-        let mut tail = Tail::open(&program.steps, streamed)?;
+        let mut tail = Tail::open(&program.steps, streamed, slot_bytes)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,
@@ -189,6 +200,7 @@ impl FinaliseTask {
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                 scopes: HashMap::new(),
+                copied: 0,
             }),
         };
         // Rows from no producers have all arrived: a late read that picked none still writes
@@ -204,21 +216,6 @@ impl FinaliseTask {
     pub(crate) fn finished(&self) -> bool {
         self.ended && self.tail.sink.pending_port().is_none()
     }
-}
-
-/// Write into `values` the groups of the partial frames of `bytes`, whole WCS1 frames a merge's
-/// reducer output, read where they lie.
-pub(crate) fn keep_partials(values: &mut FinalValues, bytes: &[u8]) -> Result<(), FinaliseError> {
-    for frame in stream::split(bytes) {
-        let (frame, whole) =
-            frame.map_err(|e| FinaliseError::Reducer(format!("a reducer's frames: {e:?}")))?;
-        if frame.kind == stream::FrameKind::Partial {
-            values
-                .push(&whole[HEADER_BYTES..])
-                .map_err(FinaliseError::Values)?;
-        }
-    }
-    Ok(())
 }
 
 impl Merge {
@@ -268,7 +265,7 @@ impl Rows {
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
-        let Self { ports, scopes } = self;
+        let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
@@ -276,12 +273,10 @@ impl Rows {
         let RowPort::Reading(ingress) = state else {
             return Err(FinaliseError::Stream("row frames after their end".into()));
         };
-        let fed = ingress
+        // Each frame is read where it lies in the slot; one after the end frame fails.
+        ingress
             .feed(bytes)
             .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
-        if fed != bytes.len() {
-            return Err(FinaliseError::Stream("row frames after their end".into()));
-        }
         for mut rows in ingress.take_batches() {
             let next = u32::try_from(scopes.len())
                 .map_err(|_| FinaliseError::Stream("more scopes than a u32 holds".into()))?;
@@ -291,13 +286,24 @@ impl Rows {
         Ok(())
     }
 
+    /// Bytes the ports' decoders copied from their input slots.
+    pub(crate) fn copied(&self) -> u64 {
+        let reading = self.ports.iter().map(|port| match port {
+            RowPort::Reading(ingress) => ingress.copied(),
+            RowPort::Waiting | RowPort::Ended => 0,
+        });
+        self.copied + reading.sum::<u64>()
+    }
+
     /// `port`'s stream has ended: after its end frame, or with nothing at all, as a range no
     /// row reaches sends. Once every stream has, so has the tail: whether it has.
     pub(crate) fn end(&mut self, port: usize, tail: &mut Tail) -> Result<bool, FinaliseError> {
         let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
         match state {
             RowPort::Waiting => {}
-            RowPort::Reading(ingress) if ingress.stream_complete() => {}
+            RowPort::Reading(ingress) if ingress.finish_feed().is_ok() => {
+                self.copied += ingress.copied();
+            }
             RowPort::Reading(_) | RowPort::Ended => {
                 return Err(FinaliseError::Stream(
                     "row frames ended without their end".into(),

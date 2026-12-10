@@ -1,24 +1,25 @@
 //! WCS1 `DATA_BATCH` egress / ingress for hash-partitioned row exchange.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 use crate::error::{WcolError, WcolResult};
 
-use super::wcs_frame::{CompleteFrame, WcsIngress};
+use super::wcs_frame::WcsIngress;
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
-use crate::dictionary_frame::{
-    apply_dictionary_payload, encode_one_dictionary_frame, rebase_dictionary_frame,
-};
+use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
 use crate::projection::{
-    encode_projection_columns, max_rows_for_body_budget, projection_body_byte_len,
-    projection_columns_for_range,
+    max_rows_for_body_budget, projection_body_byte_len, projection_columns_for_range,
+    write_projection,
 };
 use crate::wcs;
-use crate::wcs::MAX_WCS_PAYLOAD;
-use crate::wcs::{FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END};
+use crate::wcs::{
+    DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
+    WCS_HEADER_BYTES,
+};
 use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolColumn};
 
-/// Work that has not been encoded yet. At most one frame is materialized.
+/// Work that has not been written yet, in frame order.
 enum Staged {
     Dictionary {
         dictionary: DictionaryValues,
@@ -37,12 +38,28 @@ enum Staged {
     },
 }
 
+/// The next frame laid out, not yet written: its payload's length, and the row or entry its
+/// staged work stands at after it.
+#[derive(Clone, Copy)]
+struct Next {
+    payload: usize,
+    end: usize,
+}
+
+impl Next {
+    fn bytes(self) -> usize {
+        WCS_HEADER_BYTES + self.payload
+    }
+}
+
 /// Encode row batches as a standalone WCS1 stream (sequence starts at 0 per stream).
-/// Completed frames are dropped once their bytes have been copied out.
-/// Dictionary and row frames are encoded one at a time, after the previous frame drains.
+/// Each frame is laid out from the front of the staged work, then encoded straight into the
+/// slot it goes in, whole: a slot holds whole frames, and nothing is encoded ahead of one.
 pub struct RowBatchWcsEgress {
-    current: Option<Vec<u8>>,
-    byte_off: usize,
+    /// The front of `staged` laid out, once asked for. Only writing it changes the front.
+    next: Option<Next>,
+    /// The longest frame payload: the frame, header included, fits a slot.
+    payload: usize,
     staged: VecDeque<Staged>,
     next_sequence: u32,
     stream_ended: bool,
@@ -56,17 +73,20 @@ pub struct RowBatchWcsEgress {
     sparse_scope: Option<u32>,
 }
 
-impl Default for RowBatchWcsEgress {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RowBatchWcsEgress {
+    /// Frames of up to [`MAX_WCS_PAYLOAD`] bytes of payload.
     pub fn new() -> Self {
+        Self::with_frame_bytes(WCS_HEADER_BYTES + MAX_WCS_PAYLOAD)
+    }
+
+    /// Frames of at most `frame_bytes`, header included, or the longest frame if shorter: a
+    /// slot's bytes, so each slot holds whole frames.
+    pub fn with_frame_bytes(frame_bytes: usize) -> Self {
         Self {
-            current: None,
-            byte_off: 0,
+            next: None,
+            payload: frame_bytes
+                .saturating_sub(WCS_HEADER_BYTES)
+                .min(MAX_WCS_PAYLOAD),
             staged: VecDeque::new(),
             next_sequence: 0,
             stream_ended: false,
@@ -76,27 +96,21 @@ impl RowBatchWcsEgress {
             sparse_scope: None,
         }
     }
+}
 
+impl Default for RowBatchWcsEgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RowBatchWcsEgress {
     pub fn stream_ended(&self) -> bool {
         self.stream_ended
     }
 
     pub fn has_pending_output(&self) -> bool {
-        self.current.is_some() || !self.staged.is_empty()
-    }
-
-    /// Bytes of the encoded frame not yet copied out.
-    /// Later frames stay as cursors until this one drains.
-    pub fn pending_bytes(&self) -> usize {
-        self.current
-            .as_ref()
-            .map(|frame| frame.len().saturating_sub(self.byte_off))
-            .unwrap_or(0)
-    }
-
-    /// A frame was only partly copied. The next write must finish it before another partition.
-    pub fn mid_frame(&self) -> bool {
-        self.byte_off != 0
+        !self.staged.is_empty()
     }
 
     /// One batch of a single (unpartitioned) stream. Each dictionary is sent whole, once,
@@ -125,8 +139,7 @@ impl RowBatchWcsEgress {
             next_row: 0,
             partition,
         });
-        self.fill_current()?;
-        Ok(())
+        self.lay_out_next()
     }
 
     /// Expand each dictionary column of `batch` that is not yet worth sending whole.
@@ -219,7 +232,7 @@ impl RowBatchWcsEgress {
         })?;
         for (dictionary, base) in chunks {
             // Fail before queueing if the next entry cannot fit in one frame.
-            encode_one_dictionary_frame(&dictionary, 0, MAX_WCS_PAYLOAD)?;
+            dictionary_chunk(&dictionary, 0, self.payload)?;
             self.staged.push_back(Staged::Dictionary {
                 dictionary,
                 next_entry: 0,
@@ -232,7 +245,7 @@ impl RowBatchWcsEgress {
             next_row: 0,
             partition,
         });
-        self.fill_current()
+        self.lay_out_next()
     }
 
     pub fn push_end_partition(&mut self, partition: u32) -> WcolResult<()> {
@@ -259,7 +272,7 @@ impl RowBatchWcsEgress {
         }
         let dictionary = dictionary.keep();
         // Fail before queueing if the next entry cannot fit in one frame.
-        encode_one_dictionary_frame(&dictionary, sent, MAX_WCS_PAYLOAD)?;
+        dictionary_chunk(&dictionary, sent, self.payload)?;
         self.staged.push_back(Staged::Dictionary {
             dictionary,
             next_entry: sent,
@@ -280,238 +293,160 @@ impl RowBatchWcsEgress {
         }
         self.staged.push_back(Staged::End { partition });
         self.stream_ended = true;
-        self.fill_current()?;
-        Ok(())
+        self.lay_out_next()
     }
 
-    fn fill_current(&mut self) -> WcolResult<()> {
-        if self.current.is_some() {
-            return Ok(());
-        }
-        loop {
-            let Some(stage) = self.staged.pop_front() else {
-                return Ok(());
+    /// Lay out the next frame now, so that work no frame can carry fails where it is pushed.
+    fn lay_out_next(&mut self) -> WcolResult<()> {
+        self.next().map(drop)
+    }
+
+    /// The next frame, laid out from the front of `staged`; `None` when nothing waits.
+    fn next(&mut self) -> WcolResult<Option<Next>> {
+        while self.next.is_none() {
+            let Some(stage) = self.staged.front() else {
+                return Ok(None);
             };
-            match stage {
-                Staged::End { partition } => {
-                    self.current = Some(self.encode_end_frame(partition)?);
-                    return Ok(());
-                }
+            let next = match stage {
+                Staged::End { .. } => Some(Next { payload: 0, end: 0 }),
                 Staged::Dictionary {
                     dictionary,
                     next_entry,
-                    base,
-                    partition,
-                } => {
-                    let encoded =
-                        match encode_one_dictionary_frame(&dictionary, next_entry, MAX_WCS_PAYLOAD)
-                        {
-                            Ok(encoded) => encoded,
-                            Err(err) => {
-                                self.staged.push_front(Staged::Dictionary {
-                                    dictionary,
-                                    next_entry,
-                                    base,
-                                    partition,
-                                });
-                                return Err(err);
-                            }
-                        };
-                    let Some((mut payload, next)) = encoded else {
-                        continue;
-                    };
-                    if base > 0 {
-                        rebase_dictionary_frame(&mut payload, base)?;
-                    }
-                    if payload.len() > MAX_WCS_PAYLOAD {
-                        return Err(WcolError::msg(format!(
-                            "wcs: dictionary_chunk_too_large (encoded={} max={})",
-                            payload.len(),
-                            MAX_WCS_PAYLOAD
-                        )));
-                    }
-                    if next < dictionary.entry_count() {
-                        self.staged.push_front(Staged::Dictionary {
-                            dictionary,
-                            next_entry: next,
-                            base,
-                            partition,
-                        });
-                    }
-                    self.current =
-                        Some(self.encode_payload_frame(FRAME_DICTIONARY, partition, &payload)?);
-                    return Ok(());
-                }
+                    ..
+                } => dictionary_chunk(dictionary, *next_entry, self.payload)?.map(|chunk| Next {
+                    payload: chunk.bytes,
+                    end: chunk.entries.end,
+                }),
                 Staged::Rows {
-                    batch,
-                    next_row,
-                    partition,
-                } => {
-                    if batch.row_count() == 0 && next_row == 0 {
-                        let frame = encode_empty_row_frame(&batch, self.next_sequence, partition)?;
-                        self.next_sequence = self.next_sequence.wrapping_add(1);
-                        self.current = Some(frame);
-                        return Ok(());
-                    }
-                    if next_row >= batch.row_count() {
-                        continue;
-                    }
-                    let (frame, next) =
-                        match encode_row_frame(&batch, next_row, self.next_sequence, partition) {
-                            Ok(encoded) => encoded,
-                            Err(err) => {
-                                self.staged.push_front(Staged::Rows {
-                                    batch,
-                                    next_row,
-                                    partition,
-                                });
-                                return Err(err);
-                            }
-                        };
-                    self.next_sequence = self.next_sequence.wrapping_add(1);
-                    if next < batch.row_count() {
-                        self.staged.push_front(Staged::Rows {
-                            batch,
-                            next_row: next,
-                            partition,
-                        });
-                    }
-                    self.current = Some(frame);
-                    return Ok(());
-                }
+                    batch, next_row, ..
+                } => Some(lay_out_rows(batch, *next_row, self.payload)?),
+            };
+            match next {
+                Some(next) => self.next = Some(next),
+                None => drop(self.staged.pop_front()),
             }
         }
+        Ok(self.next)
     }
 
-    /// A whole-payload frame (dictionary or partial) stamped with its partition.
-    fn encode_payload_frame(
-        &mut self,
-        frame_type: u8,
-        partition: u32,
-        payload: &[u8],
-    ) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload.len()];
-        let n = wcs::encode_frame(frame_type, self.next_sequence, payload, &mut scratch)
-            .ok_or("WCS frame too large")?;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-        scratch.truncate(n);
-        scratch[12..16].copy_from_slice(&partition.to_le_bytes());
-        Ok(scratch)
-    }
-
-    fn encode_end_frame(&mut self, partition: u32) -> WcolResult<Vec<u8>> {
-        let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES];
-        let n = wcs::encode_frame(FRAME_END, self.next_sequence, &[], &mut scratch)
-            .ok_or("end frame encode failed")?;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-        scratch.truncate(n);
-        scratch[12..16].copy_from_slice(&partition.to_le_bytes());
-        Ok(scratch)
-    }
-
-    pub fn poll_write(&mut self, output: &mut [u8]) -> WcolResult<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        self.fill_current()?;
-        let (n, frame_len) = {
-            let Some(frame) = self.current.as_ref() else {
-                return Ok(0);
-            };
-            let frame_len = frame.len();
-            let n = frame_len.saturating_sub(self.byte_off).min(output.len());
-            output[..n].copy_from_slice(&frame[self.byte_off..self.byte_off + n]);
-            (n, frame_len)
+    /// Write `next`, the front of `staged` laid out, into `out`, exactly its bytes long, and
+    /// move the front past it.
+    fn write(&mut self, next: Next, out: &mut [u8]) -> WcolResult<()> {
+        let (header, payload) = out.split_at_mut(WCS_HEADER_BYTES);
+        let (frame_type, partition, done) = match self.staged.front_mut() {
+            None => return Err(WcolError::from("no staged work to write")),
+            Some(Staged::End { partition }) => (FRAME_END, *partition, true),
+            Some(Staged::Dictionary {
+                dictionary,
+                next_entry,
+                base,
+                partition,
+            }) => {
+                write_dictionary_chunk(dictionary, *next_entry..next.end, *base, payload)?;
+                *next_entry = next.end;
+                let done = next.end == dictionary.entry_count();
+                (FRAME_DICTIONARY, *partition, done)
+            }
+            Some(Staged::Rows {
+                batch,
+                next_row,
+                partition,
+            }) => {
+                write_rows(batch, *next_row..next.end, payload)?;
+                *next_row = next.end;
+                (FRAME_DATA_BATCH, *partition, next.end >= batch.row_count())
+            }
         };
-        self.byte_off += n;
-        if self.byte_off == frame_len {
-            self.current = None;
-            self.byte_off = 0;
+        wcs::write_header(
+            header,
+            frame_type,
+            self.next_sequence,
+            partition,
+            next.payload,
+        );
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.next = None;
+        if done {
+            self.staged.pop_front();
         }
-        Ok(n)
+        Ok(())
+    }
+
+    /// Write the next frame into `output` whole: its bytes, or 0 if none waits or it does not
+    /// fit, when it goes in the next slot.
+    pub fn poll_write(&mut self, output: &mut [u8]) -> WcolResult<usize> {
+        let Some(next) = self.next()? else {
+            return Ok(0);
+        };
+        let Some(out) = output.get_mut(..next.bytes()) else {
+            return Ok(0);
+        };
+        self.write(next, out)?;
+        Ok(next.bytes())
     }
 
     pub fn drain_to_vec(&mut self) -> WcolResult<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while self.has_pending_output() {
-            let n = self.poll_write(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..n]);
+        let mut wire = Vec::new();
+        while let Some(next) = self.next()? {
+            let at = wire.len();
+            wire.resize(at + next.bytes(), 0);
+            self.write(next, &mut wire[at..])?;
         }
-        Ok(out)
+        Ok(wire)
     }
 }
 
-fn encode_empty_row_frame(
-    batch: &OwnedWcolBatch,
-    sequence: u32,
-    partition: u32,
-) -> WcolResult<Vec<u8>> {
+/// The `DATA_BATCH` frame of `batch`'s rows from `start`: as many as fit `max_payload`. An
+/// empty batch is one frame of no rows, which still carries its columns.
+fn lay_out_rows(batch: &OwnedWcolBatch, start: usize, max_payload: usize) -> WcolResult<Next> {
     let mut col_view = Vec::new();
     let view = batch.view_with(&mut col_view);
-    let columns = projection_columns_for_range(view, 0, 0)?;
-    let body = encode_projection_columns(&columns)?;
-    let payload_len = 13 + body.len();
-    if payload_len > MAX_WCS_PAYLOAD {
+    let (rows, body) = match view.row_count {
+        0 => (
+            0,
+            projection_body_byte_len(&projection_columns_for_range(view, 0, 0)?)?,
+        ),
+        _ => row_span(view, start, max_payload)?,
+    };
+    let payload = DATA_BATCH_PREFIX + body;
+    if payload > max_payload {
         return Err(WcolError::msg(format!(
-            "wcs: row_frame_exceeds_payload (rows=0 encoded={payload_len} max={})",
-            MAX_WCS_PAYLOAD
+            "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload} max={max_payload})"
         )));
     }
-    let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload_len];
-    let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
-        .ok_or("data batch frame too large")?;
-    scratch.truncate(n);
-    scratch[12..16].copy_from_slice(&partition.to_le_bytes());
-    Ok(scratch)
+    Ok(Next {
+        payload,
+        end: start + rows,
+    })
 }
 
-fn encode_row_frame(
-    batch: &OwnedWcolBatch,
+/// Write `batch`'s `rows` as the `DATA_BATCH` payload `lay_out_rows` sized, filling `payload`.
+fn write_rows(batch: &OwnedWcolBatch, rows: Range<usize>, payload: &mut [u8]) -> WcolResult<()> {
+    let mut col_view = Vec::new();
+    let view = batch.view_with(&mut col_view);
+    let columns = projection_columns_for_range(view, rows.start, rows.end)?;
+    let (prefix, body) = payload.split_at_mut(DATA_BATCH_PREFIX);
+    wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
+    let written = write_projection(&columns, body)?;
+    debug_assert_eq!(written, body.len());
+    Ok(())
+}
+
+/// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.
+fn row_span(
+    view: crate::WcolBatch<'_>,
     start: usize,
-    sequence: u32,
-    partition: u32,
-) -> WcolResult<(Vec<u8>, usize)> {
-    let mut col_view = Vec::new();
-    let view = batch.view_with(&mut col_view);
-    let rows = row_span(view, start)?;
-    let end = start + rows;
-    let columns = projection_columns_for_range(view, start, end)?;
-    let body = encode_projection_columns(&columns)?;
-    let payload_len = 13 + body.len();
-    if payload_len > MAX_WCS_PAYLOAD {
-        if rows == 1 {
-            return Err(WcolError::fatal(format!(
-                "wcs: single_row_too_large (dict_scope={} rows=1 encoded={payload_len} max={})",
-                view.dict_scope, MAX_WCS_PAYLOAD
-            )));
-        }
-        return Err(WcolError::msg(format!(
-            "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload_len} max={})",
-            MAX_WCS_PAYLOAD
-        )));
-    }
-    let mut scratch = vec![0u8; crate::wcs::WCS_HEADER_BYTES + payload_len];
-    let n = wcs::encode_data_batch_projection(sequence, view.dict_scope, 0, &body, &mut scratch)
-        .ok_or("data batch frame too large")?;
-    scratch.truncate(n);
-    scratch[12..16].copy_from_slice(&partition.to_le_bytes());
-    Ok((scratch, end))
-}
-
-fn row_span(view: crate::WcolBatch<'_>, start: usize) -> WcolResult<usize> {
-    let budget = MAX_WCS_PAYLOAD - 13;
+    max_payload: usize,
+) -> WcolResult<(usize, usize)> {
+    let budget = max_payload.saturating_sub(DATA_BATCH_PREFIX);
     match max_rows_for_body_budget(view, start, budget) {
-        Ok(rows) if rows > 0 => Ok(rows),
+        Ok((rows, body)) if rows > 0 => Ok((rows, body)),
         Ok(_) => Err(WcolError::from("projection row range produced no rows")),
         // Decided from the row itself, not the error text: one row that cannot fit any
         // frame fails the same way on every retry.
         Err(err) if start < view.row_count && single_row_body_len(view, start)? > budget => {
             Err(WcolError::fatal(format!(
-                "wcs: single_row_too_large (dict_scope={} rows=1 max={MAX_WCS_PAYLOAD}): {err}",
+                "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
                 view.dict_scope
             )))
         }
@@ -542,7 +477,7 @@ impl Default for RowBatchWcsIngress {
 impl RowBatchWcsIngress {
     pub fn new() -> Self {
         Self {
-            ingress: WcsIngress::new(),
+            ingress: WcsIngress::default(),
             stream_complete: false,
             rows_received: 0,
             batches_received: 0,
@@ -555,44 +490,51 @@ impl RowBatchWcsIngress {
         self.stream_complete
     }
 
+    /// Bytes copied from the input into the decoder's own buffer: frames an input's end cut.
+    pub fn copied(&self) -> u64 {
+        self.ingress.copied()
+    }
+
     pub fn take_batches(&mut self) -> Vec<OwnedWcolBatch> {
         std::mem::take(&mut self.batches)
     }
 
-    pub fn feed(&mut self, input: &[u8]) -> WcolResult<usize> {
-        if self.stream_complete {
-            return Err(WcolError::from("WCS stream already complete"));
-        }
-        let (consumed, frames) = self.ingress.feed(input)?;
-        for frame in frames {
-            self.handle_frame(frame)?;
-        }
-        Ok(consumed)
+    /// Decode the frames `input` completes, each read where it lies in `input`.
+    pub fn feed(&mut self, input: &[u8]) -> WcolResult<()> {
+        let Self {
+            ingress,
+            stream_complete,
+            rows_received,
+            batches_received,
+            batches,
+            dicts,
+        } = self;
+        ingress.feed(input, |frame_type, payload| {
+            if *stream_complete {
+                return Err(WcolError::from("WCS frame after END"));
+            }
+            match frame_type {
+                FRAME_DICTIONARY => apply_dictionary_payload(dicts, payload)?,
+                FRAME_DATA_BATCH => {
+                    let batch = owned_batch_from_projection_body_with_dicts(payload, dicts)?;
+                    *rows_received += batch.row_count() as u64;
+                    *batches_received += 1;
+                    batches.push(batch);
+                }
+                FRAME_END => *stream_complete = true,
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
-    pub fn finish_feed(&mut self) -> WcolResult<()> {
+    /// Whether the stream has ended whole: its END frame, and nothing cut after it.
+    pub fn finish_feed(&self) -> WcolResult<()> {
         if !self.stream_complete {
             return Err(WcolError::from("WCS stream ended without END frame"));
         }
-        Ok(())
-    }
-
-    fn handle_frame(&mut self, frame: CompleteFrame) -> WcolResult<()> {
-        match frame.frame_type {
-            FRAME_DICTIONARY => {
-                apply_dictionary_payload(&mut self.dicts, &frame.payload)?;
-            }
-            FRAME_DATA_BATCH => {
-                let batch =
-                    owned_batch_from_projection_body_with_dicts(&frame.payload, &self.dicts)?;
-                self.rows_received += batch.row_count() as u64;
-                self.batches_received += 1;
-                self.batches.push(batch);
-            }
-            FRAME_END => {
-                self.stream_complete = true;
-            }
-            _ => {}
+        if self.ingress.incomplete() {
+            return Err(WcolError::from("WCS stream ended mid-frame"));
         }
         Ok(())
     }

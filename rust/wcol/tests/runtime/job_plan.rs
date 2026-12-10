@@ -677,11 +677,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
-    let (mut picked, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
-    while egress.has_pending_output() {
-        let n = egress.poll_write(&mut buf).unwrap();
-        picked.extend_from_slice(&buf[..n]);
-    }
+    let picked = egress.drain_to_vec().unwrap();
     let (
         ExecutionPlan::Graph {
             tasks,
@@ -816,12 +812,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();
-    let mut picked = Vec::new();
-    let mut buf = vec![0u8; 4096];
-    while egress.has_pending_output() {
-        let n = egress.poll_write(&mut buf).unwrap();
-        picked.extend_from_slice(&buf[..n]);
-    }
+    let picked = egress.drain_to_vec().unwrap();
     let (ExecutionPlan::Graph { tasks, edges, .. }, columns) =
         plan_late_read(q24, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
     else {

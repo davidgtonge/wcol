@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use crate::alloc_track;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
+use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::{finalise, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
@@ -221,9 +222,11 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
             scan::task::task_bytes(program, slots, ports.outputs as usize)
                 .map_err(|e| e.to_string())
         }
-        TaskProgram::Reducer(program) => reduce::config(program, BUDGET_SHARE)
-            .map_err(|e| format!("{e:?}"))
-            .and_then(|config| reduce::task_bytes(&config, slots).map_err(|e| format!("{e:?}"))),
+        TaskProgram::Reducer(program) => {
+            reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|config| reduce::task_bytes(&config, slots).map_err(|e| format!("{e:?}")))
+        }
         TaskProgram::Finaliser(program) => {
             finalise::task_bytes(program, BUDGET_SHARE, slots).map_err(|e| format!("{e:?}"))
         }

@@ -236,7 +236,7 @@ fn scan_tasks_send_duckdbs_rows() {
     }
 }
 
-/// Reads finished newest first and in parts, frames through a small slot, and a claim the
+/// Reads finished newest first and in parts, frames cut to a slot of a few rows, and a claim the
 /// host gives up on, which is asked again.
 #[test]
 fn however_the_host_answers_the_rows_are_the_same() {
@@ -248,7 +248,7 @@ fn however_the_host_answers_the_rows_are_the_same() {
         .any(|scan| !scan.program.source.claim_units.is_empty()));
     for scan in scans {
         let expected = task_rows(&file, &scan, PLAIN).unwrap();
-        for (part, slot) in [(1000, 64 << 10), (7, 100)] {
+        for (part, slot) in [(1000, 64 << 10), (7, 256)] {
             let host = Host {
                 cancel_a_claim: !scan.program.source.claim_units.is_empty(),
                 part,

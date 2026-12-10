@@ -69,11 +69,12 @@ read-ahead learns to serve reads of varying length (decision 7).
      partition never opens that edge, and sealing the reducer marks its port absent. v2 takes
      such a stream as ended with nothing in it, and rejects one that had input
      (`StreamError::AbsentAfterInput`): only a stream that never existed may lack its End.
-   - `Action::Output` bytes are appended to the output slot (WCS1 is a byte stream; the next
-     hop reassembles frames), then `Event::Done`. Frames share a slot, as the engine's do: the
-     slot is published when the next frame does not fit what is left, or when v2 waits on
-     anything else, since each published slot is a round trip to the host. A frame longer
-     than the slot is split across empty slots.
+   - `Action::Output` is one frame of at most `Config::frame_bytes`, the slot's length, held as
+     the groups v2 staged: the driver encodes it straight into what is left of the output slot
+     (`OutputFrame::write`), then `Event::Done`; a merging finaliser reads its groups in place
+     instead (`OutputFrame::groups`). Frames share a slot, as the engine's do, and every slot
+     holds whole frames: the slot is published when the next frame does not fit what is left,
+     or when v2 waits on anything else, since each published slot is a round trip to the host.
    - `Write` bytes are appended to one 5 MiB part buffer, allocated at the first spill; a full part goes to the host as a
      non-last `RUN_PUT` only once more bytes arrive, so `Seal` always has a non-empty last part
      (or the whole run as one put). `Seal` then issues `RUN_COMMIT`.

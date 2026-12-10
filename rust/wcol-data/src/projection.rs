@@ -245,15 +245,15 @@ pub fn projection_body_byte_len(columns: &[ProjectionColumn<'_>]) -> WcolResult<
     Ok(header + body)
 }
 
-/// Max row count from `row_start` that fits in `body_budget` bytes.
+/// The most rows from `row_start` whose body fits `body_budget` bytes, and that body's length.
 pub fn max_rows_for_body_budget(
     view: WcolBatch<'_>,
     row_start: usize,
     body_budget: usize,
-) -> WcolResult<usize> {
+) -> WcolResult<(usize, usize)> {
     let available = view.row_count.saturating_sub(row_start);
     if available == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let header = 16 + view.columns.len() * 16;
     if body_budget <= header {
@@ -269,10 +269,11 @@ pub fn max_rows_for_body_budget(
             hi = mid - 1;
         }
     }
-    if body_len_for_row_slice(view, row_start, lo)? > body_budget {
+    let body = body_len_for_row_slice(view, row_start, lo)?;
+    if body > body_budget {
         return Err(WcolError::from("single projection row exceeds body budget"));
     }
-    Ok(lo)
+    Ok((lo, body))
 }
 
 fn body_len_for_row_slice(view: WcolBatch<'_>, row_start: usize, rows: usize) -> WcolResult<usize> {
@@ -400,14 +401,11 @@ pub fn is_valid_bitmap(bitmap: &[u8], row: usize) -> bool {
     (byte & (1 << bit)) != 0
 }
 
-/// Compact stream encoding (explicit value width + null encoding).
-pub fn encode_projection_columns(columns: &[ProjectionColumn<'_>]) -> WcolResult<Vec<u8>> {
+/// Write `columns` in the compact stream encoding (explicit value width + null encoding) at
+/// the start of `out`, at least [`projection_body_byte_len`] long, and return its length.
+pub fn write_projection(columns: &[ProjectionColumn<'_>], out: &mut [u8]) -> WcolResult<usize> {
     let (rows, plans) = plan_projection_columns(columns)?;
-    let header = 16 + columns.len() * 16;
-    let body: usize = plans.iter().map(|p| p.section_len).sum();
-    let mut out = vec![0u8; header + body];
-    encode_projection_columns_into(columns, &plans, rows, &mut out)?;
-    Ok(out)
+    encode_projection_columns_into(columns, &plans, rows, out)
 }
 
 fn encode_projection_columns_into(
@@ -703,128 +701,15 @@ fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<V
     }
 }
 
-/// Incremental flush of a frame already written into `scratch`.
-pub struct ScratchFrameOut {
-    pub scratch: Vec<u8>,
-    flush_at: usize,
-    frame_len: usize,
-}
-
-impl ScratchFrameOut {
-    pub fn new(initial_capacity: usize) -> Self {
-        Self {
-            scratch: Vec::with_capacity(initial_capacity),
-            flush_at: 0,
-            frame_len: 0,
-        }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.frame_len > 0 && self.flush_at < self.frame_len
-    }
-
-    pub fn queue_frame(&mut self, frame_len: usize) {
-        self.frame_len = frame_len;
-        self.flush_at = 0;
-    }
-
-    pub fn flush(&mut self, output: &mut [u8]) -> usize {
-        if !self.has_pending() {
-            return 0;
-        }
-        let n = (self.frame_len - self.flush_at).min(output.len());
-        output[..n].copy_from_slice(&self.scratch[self.flush_at..self.flush_at + n]);
-        self.flush_at += n;
-        if self.flush_at >= self.frame_len {
-            self.frame_len = 0;
-            self.flush_at = 0;
-        }
-        n
-    }
-}
-
-use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC};
-
-const DATA_BATCH_PREFIX: usize = 13;
-
-/// Write WCS1 header + DATA_BATCH prefix; projection body must already sit at `WCS_HEADER_BYTES + 13`.
-pub fn write_data_batch_frame_header(
-    scratch: &mut [u8],
-    sequence: u32,
-    dict_scope: u32,
-    chunk_id: u32,
-    proj_len: usize,
-) -> WcolResult<usize> {
-    let payload_len = DATA_BATCH_PREFIX + proj_len;
-    if payload_len > crate::wcs::MAX_WCS_PAYLOAD {
-        return Err(WcolError::from("WCS frame exceeds maximum size"));
-    }
-    let frame_len = WCS_HEADER_BYTES + payload_len;
-    if scratch.len() < frame_len {
-        return Err(WcolError::from("scratch too small for data batch frame"));
-    }
-    scratch[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
-    scratch[4] = 1;
-    scratch[5] = crate::wcs::FRAME_DATA_BATCH;
-    scratch[6..8].copy_from_slice(&0u16.to_le_bytes());
-    scratch[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    scratch[12..32].fill(0);
-    scratch[24..28].copy_from_slice(&sequence.to_le_bytes());
-    let payload = &mut scratch[WCS_HEADER_BYTES..frame_len];
-    payload[0] = 2;
-    payload[1..5].copy_from_slice(&dict_scope.to_le_bytes());
-    payload[5..9].copy_from_slice(&chunk_id.to_le_bytes());
-    payload[9..13].copy_from_slice(&(proj_len as u32).to_le_bytes());
-    Ok(frame_len)
-}
-
-/// Write a full WCS1 DATA_BATCH frame into `scratch`. Returns total frame length.
-pub fn encode_data_batch_frame_into(
-    scratch: &mut Vec<u8>,
-    sequence: u32,
-    dict_scope: u32,
-    chunk_id: u32,
-    projection_body: &[u8],
-) -> WcolResult<usize> {
-    let reserve = WCS_HEADER_BYTES + DATA_BATCH_PREFIX;
-    let need = reserve + projection_body.len();
-    if scratch.len() < need {
-        scratch.resize(need, 0);
-    }
-    scratch[reserve..need].copy_from_slice(projection_body);
-    write_data_batch_frame_header(
-        scratch,
-        sequence,
-        dict_scope,
-        chunk_id,
-        projection_body.len(),
-    )
-}
-
-/// Encode projection body at end of scratch after reserving space for WCS header + batch prefix.
-pub fn encode_projection_into_scratch(
-    scratch: &mut Vec<u8>,
-    frame_header_reserve: usize,
-    columns: &[ProjectionColumn<'_>],
-) -> WcolResult<(usize, usize)> {
-    let (rows, plans) = plan_projection_columns(columns)?;
-    let header = 16 + columns.len() * 16;
-    let body: usize = plans.iter().map(|p| p.section_len).sum();
-    let proj_len = header + body;
-    let need = frame_header_reserve + proj_len;
-    if scratch.len() < need {
-        scratch.resize(need, 0);
-    }
-    let proj_start = frame_header_reserve;
-    let written =
-        encode_projection_columns_into(columns, &plans, rows, &mut scratch[proj_start..])?;
-    debug_assert_eq!(written, proj_len);
-    Ok((proj_start, written))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_projection_columns(columns: &[ProjectionColumn<'_>]) -> WcolResult<Vec<u8>> {
+        let mut out = vec![0; projection_body_byte_len(columns)?];
+        write_projection(columns, &mut out)?;
+        Ok(out)
+    }
 
     #[test]
     fn dict_id_projection_layout() {
@@ -946,36 +831,5 @@ mod tests {
                 _ => panic!("i64"),
             }
         }
-    }
-
-    #[test]
-    fn scratch_frame_short_write() {
-        let ids = [0u32, 1, 2];
-        let nulls = [1u8; 3];
-        let cols = [ProjectionColumn::DictId {
-            id: 1,
-            ids: &ids,
-            nulls: &nulls,
-        }];
-        let mut out = ScratchFrameOut::new(4096);
-        let reserve = WCS_HEADER_BYTES + 13;
-        let (proj_off, proj_len) =
-            encode_projection_into_scratch(&mut out.scratch, reserve, &cols).unwrap();
-        let body = out.scratch[proj_off..proj_off + proj_len].to_vec();
-        let frame_len = encode_data_batch_frame_into(&mut out.scratch, 0, 0, 0, &body).unwrap();
-        out.queue_frame(frame_len);
-        let cap_before = out.scratch.capacity();
-        let mut buf = [0u8; 10];
-        let mut total = 0usize;
-        for _ in 0..100 {
-            let n = out.flush(&mut buf);
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        assert_eq!(total, frame_len);
-        assert!(!out.has_pending());
-        assert_eq!(out.scratch.capacity(), cap_before);
     }
 }

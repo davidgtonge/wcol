@@ -1,6 +1,7 @@
 //! WCS1 dictionary payloads: a dictionary sent as bounded chunks, each appending entries
 //! `[start_index, start_index + count)` to the receiver's table for `(scope, column)`.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{WcolError, WcolResult};
@@ -14,56 +15,112 @@ const DICT_PAYLOAD_NUMERIC: u8 = 3;
 const DICT_HEADER: usize = 17;
 const DICT_NUMERIC_BODY: usize = 19;
 
-/// Encode dictionary entries `[from_entry..)` into one or more bounded payloads.
-pub fn encode_dictionary_frames(
-    dict: &DictionaryValues,
-    from_entry: usize,
-    max_payload: usize,
-) -> WcolResult<Vec<Vec<u8>>> {
-    let mut frames = Vec::new();
-    let mut at = from_entry;
-    while let Some((frame, next)) = encode_one_dictionary_frame(dict, at, max_payload)? {
-        if next <= at {
-            return Err(WcolError::from("wcs: dictionary frame did not advance"));
-        }
-        frames.push(frame);
-        at = next;
-    }
-    Ok(frames)
+/// A dictionary chunk laid out: the entries it holds and its payload's length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub entries: Range<usize>,
+    pub bytes: usize,
 }
 
-/// Next dictionary payload and the entry index that follows it.
-/// `None` means `from_entry` is already at the end of the dictionary.
-pub fn encode_one_dictionary_frame(
+/// The chunk of `dict` from entry `from` that holds as many entries as fit `max_payload`;
+/// `None` when `from` is its end. An entry no chunk holds is a fatal error.
+pub fn dictionary_chunk(
     dict: &DictionaryValues,
-    from_entry: usize,
+    from: usize,
     max_payload: usize,
-) -> WcolResult<Option<(Vec<u8>, usize)>> {
-    if from_entry > dict.entry_count() {
+) -> WcolResult<Option<Chunk>> {
+    let total = dict.entry_count();
+    if from > total {
         return Err(WcolError::from("dictionary from_entry out of range"));
     }
-    if from_entry == dict.entry_count() {
+    if from == total {
         return Ok(None);
     }
-    if max_payload < DICT_HEADER + 4 {
-        return Err(WcolError::from(
-            "wcs: dictionary_chunk_too_large (max_payload too small)",
-        ));
-    }
-    let (scope, column) = (dict.scope, dict.column);
-    // Numbers travel at their Parquet width, under their Parquet physical type.
-    let numbers = |physical: u8, width: usize, raw: &[u8]| {
-        encode_one_numeric_frame(scope, column, physical, width, raw, from_entry, max_payload)
+    let too_large = || {
+        WcolError::fatal(format!(
+            "wcs: dictionary_entry_too_large (scope={} column={} index={from} max={max_payload})",
+            dict.scope, dict.column
+        ))
     };
-    match dict.as_entries() {
-        entries @ Entries::Bytes(..) => {
-            encode_one_byte_frame(scope, column, entries, from_entry, max_payload)
+    let entries = dict.as_entries();
+    let (end, bytes) = match numeric(entries) {
+        Some((_, width, _)) => {
+            let fit = max_payload.saturating_sub(DICT_NUMERIC_BODY) / width;
+            if fit == 0 {
+                return Err(too_large());
+            }
+            let end = total.min(from + fit);
+            (end, DICT_NUMERIC_BODY + (end - from) * width)
         }
-        Entries::Bools(raw) => numbers(0, 1, raw),
-        Entries::Int32(raw) => numbers(1, 4, raw),
-        Entries::Int64(raw) => numbers(2, 8, raw),
-        Entries::Float(raw) => numbers(4, 4, raw),
-        Entries::Double(raw) => numbers(5, 8, raw),
+        None => {
+            let (mut end, mut bytes) = (from, DICT_HEADER);
+            while end < total {
+                let entry = 4 + entries.bytes(end).unwrap_or_default().len();
+                if bytes + entry > max_payload {
+                    break;
+                }
+                (end, bytes) = (end + 1, bytes + entry);
+            }
+            if end == from {
+                return Err(too_large());
+            }
+            (end, bytes)
+        }
+    };
+    Ok(Some(Chunk {
+        entries: from..end,
+        bytes,
+    }))
+}
+
+/// Write `entries` of `dict` as one chunk filling `out`, numbered from `entries.start + base`:
+/// a partition stream sends a subset of the scan's dictionary as chunks of its own numbering.
+pub fn write_dictionary_chunk(
+    dict: &DictionaryValues,
+    entries: Range<usize>,
+    base: usize,
+    out: &mut [u8],
+) -> WcolResult<()> {
+    let start = u32::try_from(entries.start + base)
+        .map_err(|_| WcolError::from("dictionary start index overflow"))?;
+    out[0..4].copy_from_slice(&dict.scope.to_le_bytes());
+    out[4..8].copy_from_slice(&dict.column.to_le_bytes());
+    out[8..12].copy_from_slice(&start.to_le_bytes());
+    // Within a payload.
+    out[13..17].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    let all = dict.as_entries();
+    match numeric(all) {
+        Some((physical, width, raw)) => {
+            out[DICT_TAG_AT] = DICT_PAYLOAD_NUMERIC;
+            out[17] = physical;
+            out[18] = width as u8;
+            out[DICT_NUMERIC_BODY..]
+                .copy_from_slice(&raw[entries.start * width..entries.end * width]);
+        }
+        None => {
+            out[DICT_TAG_AT] = DICT_PAYLOAD_BYTES;
+            let mut at = DICT_HEADER;
+            for index in entries {
+                let value = all.bytes(index).unwrap_or_default();
+                out[at..at + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+                out[at + 4..at + 4 + value.len()].copy_from_slice(value);
+                at += 4 + value.len();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A numeric dictionary's Parquet physical type, width and entries: numbers travel at their
+/// Parquet width. `None` for byte entries.
+fn numeric(entries: Entries<'_>) -> Option<(u8, usize, &[u8])> {
+    match entries {
+        Entries::Bytes(..) => None,
+        Entries::Bools(raw) => Some((0, 1, raw)),
+        Entries::Int32(raw) => Some((1, 4, raw)),
+        Entries::Int64(raw) => Some((2, 8, raw)),
+        Entries::Float(raw) => Some((4, 4, raw)),
+        Entries::Double(raw) => Some((5, 8, raw)),
     }
 }
 
@@ -102,123 +159,6 @@ impl DictionaryChunk {
             entries: self.entries,
         })
     }
-}
-
-fn encode_one_byte_frame(
-    dict_scope: u32,
-    dict_id: u32,
-    entries: Entries<'_>,
-    start: usize,
-    max_payload: usize,
-) -> WcolResult<Option<(Vec<u8>, usize)>> {
-    let total = entries.len();
-    if start > total {
-        return Err(WcolError::from("dictionary from_entry out of range"));
-    }
-    if start == total {
-        return Ok(None);
-    }
-    let entry = |index: usize| entries.bytes(index).unwrap_or_default();
-    let mut chunk_count = 0usize;
-    let mut size = DICT_HEADER;
-    while start + chunk_count < total {
-        let entry_size = 4 + entry(start + chunk_count).len();
-        if chunk_count > 0 && size + entry_size > max_payload {
-            break;
-        }
-        if chunk_count == 0 && size + entry_size > max_payload {
-            return Err(WcolError::fatal(format!(
-                "wcs: dictionary_entry_too_large (scope={dict_scope} column={dict_id} index={start} encoded={entry_size} max={max_payload})"
-            )));
-        }
-        size += entry_size;
-        chunk_count += 1;
-    }
-    let mut out = vec![0u8; size];
-    write_chunk_header(
-        &mut out,
-        dict_scope,
-        dict_id,
-        start,
-        chunk_count,
-        DICT_PAYLOAD_BYTES,
-    );
-    let mut at = DICT_HEADER;
-    for index in start..start + chunk_count {
-        let value = entry(index);
-        out[at..at + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
-        at += 4;
-        out[at..at + value.len()].copy_from_slice(value);
-        at += value.len();
-    }
-    Ok(Some((out, start + chunk_count)))
-}
-
-/// Entries `[start..)` of `raw`, `width` bytes each, under Parquet physical type `physical`,
-/// as many as fit `max_payload`.
-fn encode_one_numeric_frame(
-    dict_scope: u32,
-    dict_id: u32,
-    physical: u8,
-    width: usize,
-    raw: &[u8],
-    start: usize,
-    max_payload: usize,
-) -> WcolResult<Option<(Vec<u8>, usize)>> {
-    let total_entries = raw.len() / width;
-    if start > total_entries {
-        return Err(WcolError::from("dictionary from_entry out of range"));
-    }
-    if start == total_entries {
-        return Ok(None);
-    }
-    if DICT_NUMERIC_BODY + width > max_payload {
-        return Err(WcolError::fatal(format!(
-            "wcs: dictionary_entry_too_large (scope={dict_scope} column={dict_id} index={start})"
-        )));
-    }
-    let chunk_count = ((max_payload - DICT_NUMERIC_BODY) / width).min(total_entries - start);
-    let mut out = vec![0u8; DICT_NUMERIC_BODY + chunk_count * width];
-    write_chunk_header(
-        &mut out,
-        dict_scope,
-        dict_id,
-        start,
-        chunk_count,
-        DICT_PAYLOAD_NUMERIC,
-    );
-    out[17] = physical;
-    out[18] = width as u8;
-    out[DICT_NUMERIC_BODY..].copy_from_slice(&raw[start * width..(start + chunk_count) * width]);
-    Ok(Some((out, start + chunk_count)))
-}
-
-/// Shift an encoded dictionary chunk's `start_index` by `base`. A partition stream sends
-/// a subset of the scan's dictionary as chunks of its own, partition-local, numbering.
-pub fn rebase_dictionary_frame(payload: &mut [u8], base: usize) -> WcolResult<()> {
-    let field = payload
-        .get_mut(8..12)
-        .ok_or_else(|| WcolError::from("truncated dictionary frame"))?;
-    let start = u32::from_le_bytes(field.try_into().unwrap()) as usize;
-    let rebased = u32::try_from(start + base)
-        .map_err(|_| WcolError::from("dictionary start index overflow"))?;
-    field.copy_from_slice(&rebased.to_le_bytes());
-    Ok(())
-}
-
-fn write_chunk_header(
-    out: &mut [u8],
-    scope: u32,
-    column: u32,
-    start: usize,
-    count: usize,
-    tag: u8,
-) {
-    out[0..4].copy_from_slice(&scope.to_le_bytes());
-    out[4..8].copy_from_slice(&column.to_le_bytes());
-    out[8..12].copy_from_slice(&(start as u32).to_le_bytes());
-    out[12] = tag;
-    out[13..17].copy_from_slice(&(count as u32).to_le_bytes());
 }
 
 pub fn merge_dictionary_chunk(
@@ -360,6 +300,22 @@ fn decode_numeric_entries(payload: &[u8], count: usize) -> WcolResult<DictEntrie
 #[cfg(test)]
 mod dictionary_frame_tests {
     use super::*;
+
+    fn encode_dictionary_frames(
+        dict: &DictionaryValues,
+        from: usize,
+        max_payload: usize,
+    ) -> WcolResult<Vec<Vec<u8>>> {
+        let mut frames = Vec::new();
+        let mut at = from;
+        while let Some(chunk) = dictionary_chunk(dict, at, max_payload)? {
+            let mut frame = vec![0; chunk.bytes];
+            write_dictionary_chunk(dict, chunk.entries.clone(), 0, &mut frame)?;
+            frames.push(frame);
+            at = chunk.entries.end;
+        }
+        Ok(frames)
+    }
 
     fn byte_dict(values: &[&str]) -> DictionaryValues {
         DictionaryValues {

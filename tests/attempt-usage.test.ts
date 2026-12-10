@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { estimateCost, summarizeUsage, WORKERS_PAID_PRICING } from "../src/runtime/coordinator/attempt-usage.ts";
+import { summarizeUsage } from "../src/runtime/coordinator/attempt-usage.ts";
 
-describe("attempt usage and cost", () => {
+describe("attempt usage", () => {
   const usage = summarizeUsage([
     { role: "scan", startedAt: 0, endedAt: 8000, sourceReads: 200, sourceReadBytes: 400 },
     { role: "scan", startedAt: 100, endedAt: 6100, sourceReads: 100, sourceReadBytes: 200 },
@@ -20,17 +20,6 @@ describe("attempt usage and cost", () => {
     assert.equal(usage.sourceReads, 300);
     assert.equal(usage.spillPuts, 2);
     assert.equal(usage.spillReads, 11);
-  });
-
-  it("prices Durable Object time at 128 MB per object, plus requests and R2 operations", () => {
-    const cost = estimateCost(usage, 16000, 1000);
-    // 14 + 15 task seconds, plus 16 coordinator seconds.
-    assert.equal(cost.doSeconds, 45);
-    assert.ok(Math.abs(cost.doDuration - 45 * 0.128 * 12.5e-6) < 1e-12);
-    assert.ok(Math.abs(cost.sourceReads - 300 * 0.36e-6) < 1e-12);
-    assert.ok(Math.abs(cost.spill - (2 * 4.5e-6 + 11 * 0.36e-6)) < 1e-12);
-    assert.ok(Math.abs(cost.doRequests - 1000 * WORKERS_PAID_PRICING.doRequest) < 1e-12);
-    assert.ok(Math.abs(cost.total - (cost.doDuration + cost.doRequests + cost.sourceReads + cost.spill)) < 1e-12);
   });
 
   it("counts a task that ended before it started as zero", () => {

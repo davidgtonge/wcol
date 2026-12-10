@@ -216,7 +216,8 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
   - Where this differs from the layout above:
     - The partitioned Parquet export (`partitionBy`) is in `wcol-exec`'s row sink, not
       `wcol-parquet`, because it calls the project kernel.
-    - `export_sink_columns` sits beside `ExportColumn` in `program/coordinator.rs`.
+    - `export_sink_columns` sits beside `ExportColumn` in `program/coordinator.rs` (since step
+      6, `tasks/finalise/coordinator.rs`).
     - Each Wasm build declares dlmalloc as its allocator. The engine's probe wrapped dlmalloc
       with live and peak counters that only native code reads. Dropping them from Wasm takes
       node from 968,608 to 884,715 bytes, node with gzip from 1,005,717 to 921,495, and the
@@ -254,6 +255,49 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
     counter said 39,919, 38,755 and 38,598.
   - Correctness, bench, memory and Wasm are as recorded under step 4. Native peak memory is the
     same byte for byte before and after the moves, on every query.
+- **Step 6, 2026-12-10: one definition per representation** (`a8038e5`..`3712572`, eight
+  commits).
+  - HLL: the finaliser estimates approx distinct from the sketch bytes (`sketch::estimate`). The
+    engine's HLL is now only a reference model in `wcol-aggregate`'s tests.
+  - Predicates: one vocabulary in `wcol-predicate` (`Predicate`, `CmpOp`, `Literal`,
+    `ColumnMeta`). The program types, the filter adapter and codec tags 2 and 3 are gone.
+  - `ColumnKind`: one, in `wcol-data`'s catalog.
+  - Column view: the predicate kernels evaluate `wcol-data`'s `WcolColumn`; `ColView` is gone.
+  - Selection mask: the layout and `SelectionMask` are in `wcol_data::mask`; the predicate
+    operations on it stay in `wcol_predicate::mask`.
+  - Task programs: each beside its task (`tasks/scan/program/`, `tasks/reduce/program.rs`,
+    `tasks/page_copy/program.rs`, `tasks/finalise/coordinator.rs`). `program/` keeps only the
+    shared wire, now including a partials' schema inputs. Its re-exports are gone.
+  - Row frames and JSON: one decoder, `RowBatchWcsIngress`. The JSON writer and its export
+    are in `wcol-exec` (`tasks/finalise/json.rs`, `ffi/json.rs`) behind the `coordinator`
+    feature (was `coordinator-iterative-ffi`), which also gates the K-means exports. The
+    planner keeps result column names and the finaliser's steps.
+  - Behaviour changes: the HLL estimate above, and row frames that do not end are refused
+    where whatever whole frames arrived used to print.
+  - Where this differs from the layout above:
+    - The coordinator writes JSON from the root's row frames; the finaliser task does not. A
+      multi-node graph's finaliser runs on its own node slot (`root_slot`), and node Wasm must
+      not link the writer. So the rows are still encoded once more than Parquet needs. Ending
+      that means a coordinator-slot JSON root, which is a planning change.
+    - The scanner's `Column` is not yet the same view as `WcolColumn`. Merging them means the
+      kernels read the scanner's physical dictionary entries, so it moves to step 7. Until
+      then the scan task copies each dictionary (`dictionary_entries`), relabels columns
+      (`column_view`) and copies the fused selection per batch.
+    - `wcol-aggregate` keeps its private `float_key`, because it depends on nothing. A test
+      holds it equal to `wcol_predicate::float_key`.
+  - Measured against the [baseline](baseline.md):
+    - Rust tests: 772 → 775, all passing. Added: coordinator steps' own codec test, refused
+      cut-short row frames, and the float keys.
+    - Clippy: 27 findings, the same per crate. `npm test`: 157 pass, 1 skipped.
+    - Native bench: 33 of 33 matched, 477.7 → 456.5 ms. Peak memory 886,948,089 →
+      886,947,223 bytes; no query moved by more than 160 bytes.
+    - Wasm: node 884,715 → 876,463 bytes (gzipped 347,100 → 343,872), node with gzip pages
+      921,495 → 913,186 (372,156 → 368,781), coordinator 1,491,954 → 1,480,777 (593,424 →
+      589,343). The JSON move left node unchanged to the byte.
+    - ClickBench as in the baseline. JSON: 52 match, Q18, Q35 and Q42 unsupported, S10 too
+      large. Parquet: 51 exported, Q0 and Q6 refused.
+    - Production lines: 37,983 → 37,310 (−673): `wcol-plan` −296, `wcol-exec` −185,
+      `wcol-aggregate` −165, `wcol-predicate` −77, `wcol-data` +42.
 
 ## Definition of done
 

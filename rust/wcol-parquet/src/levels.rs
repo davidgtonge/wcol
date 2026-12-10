@@ -136,6 +136,30 @@ impl Hybrid {
         Ok(done)
     }
 
+    /// Pass over the next `n` values, returning how many of them are not zero (for definition
+    /// levels, how many rows are present); `Truncated` if the input ends first. A repeated run
+    /// is passed over whole; packed values are unpacked to count them.
+    pub fn skip(&mut self, input: &[u8], mut n: usize) -> Result<usize, Malformed> {
+        let (mut set, mut words) = (0, [0u32; 64]);
+        while n > 0 {
+            if let Run::Repeat { value, left } = self.run {
+                let k = left.min(n);
+                set += if value == 0 { 0 } else { k };
+                self.run = next_repeat(value, left - k);
+                n -= k;
+                continue;
+            }
+            let words = &mut words[..n.min(64)];
+            let got = self.decode(input, words)?;
+            if got == 0 {
+                return Err(Malformed::Truncated);
+            }
+            set += words[..got].iter().filter(|&&w| w != 0).count();
+            n -= got;
+        }
+        Ok(set)
+    }
+
     /// Consume up to `n` values as RLE runs or packed blocks without changing [`Self::decode`].
     pub fn consume(
         &mut self,

@@ -173,6 +173,11 @@ impl Ids {
         Ok(())
     }
 
+    /// Pass over the next `n` ids, unchecked: nothing reads them.
+    pub fn skip(&mut self, input: &[u8], n: usize) -> Result<(), Malformed> {
+        self.hybrid.skip(input, n).map(drop)
+    }
+
     /// Consume up to `n` ids as RLE runs or packed blocks. Ids are checked against the dictionary.
     pub fn consume(
         &mut self,
@@ -229,6 +234,11 @@ impl RleBools {
     /// Fill `out` with the next booleans (0 or 1).
     pub fn decode<T: From<u8>>(&mut self, input: &[u8], out: &mut [T]) -> Result<(), Malformed> {
         self.hybrid.decode_bytes(input, out)
+    }
+
+    /// Pass over the next `n` booleans.
+    pub fn skip(&mut self, input: &[u8], n: usize) -> Result<(), Malformed> {
+        self.hybrid.skip(input, n).map(drop)
     }
 }
 

@@ -27,6 +27,7 @@ use crate::codec::Decompressor;
 use crate::encoding::{plain_bools, Encoding, Physical};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
+use crate::selection::Selection;
 use crate::state::ColumnPlan;
 use crate::{filled, Malformed};
 use wcol_data::{DictRef, Entries, WcolColumn};
@@ -273,6 +274,9 @@ pub struct Output {
     /// Each row's dictionary id, in ids mode; 0 for a NULL row. Empty without [`IdRoom::Rows`].
     ids: Vec<u32>,
     rows: usize,
+    /// How many of its first rows were passed over ([`Self::pass`]) rather than read: NULL in
+    /// every mode, so the first read after them still chooses the batch's mode.
+    passed: usize,
 }
 
 /// Whether a batch's rows are read as their values or as dictionary ids.
@@ -332,6 +336,7 @@ impl Output {
             values,
             ids: filled(id_rows(rows, ids), 0)?,
             rows: 0,
+            passed: 0,
         })
     }
 
@@ -442,12 +447,58 @@ impl Output {
         )
     }
 
+    /// Whether its rows are byte arrays, which a batch may stop short of the rows asked for.
+    pub fn holds_bytes(&self) -> bool {
+        matches!(self.values, Values::Bytes { .. })
+    }
+
+    /// Add `n` rows that its batch's selection dropped, unread: NULL in the form the rows before
+    /// them take, and in every form when no row before them was read. A column whose pages have
+    /// given no row yet has no dictionary, so passed rows begin in values.
+    fn pass(&mut self, n: usize) {
+        let (from, to) = (self.rows, self.rows + n);
+        if self.passed == from {
+            self.passed = to;
+            if from == 0 {
+                self.mode = Mode::Values;
+            }
+        }
+        self.present[from..to].fill(0);
+        if let Some(ids) = self.ids.get_mut(from..to) {
+            ids.fill(0);
+        }
+        match &mut self.values {
+            Values::Int64(v) => v[from..to].fill(0),
+            Values::Double(v) => v[from..to].fill(0.0),
+            // Packed, a NULL ends where the row before it does, at `used`; lent, `used` is 0,
+            // and any start holds a value of no bytes.
+            Values::Bytes {
+                offsets,
+                used,
+                lengths,
+                ..
+            } => {
+                offsets[from..=to].fill(*used as u32);
+                lengths[from..to].fill(0);
+            }
+        }
+        self.rows = to;
+    }
+
     /// Start the next batch with the rows from `row` on, moved to the front: the rows a column
     /// read past the end of a batch that byte arrays cut short, their values moved to the
     /// front of `strings`, the column's string region. `row` is at most [`Self::rows`]; at it,
     /// the output is emptied.
     pub fn keep_from(&mut self, row: usize, strings: &mut [u8]) {
         let (rows, kept) = (self.rows, self.rows - row);
+        // A batch ends short only after a row its cutting column read, which every column
+        // filled before it read too: no run of rows passed over reaches the rows kept.
+        debug_assert!(
+            self.passed <= row,
+            "{} rows passed over, kept from {row}",
+            self.passed
+        );
+        self.passed = 0;
         self.present.copy_within(row..rows, 0);
         match (self.mode, &mut self.values) {
             (Mode::Ids, _) => self.ids.copy_within(row..rows, 0),
@@ -510,6 +561,9 @@ pub struct ChunkReader {
     /// The row group's rows, and those its pages so far hold.
     rows: u64,
     paged: u64,
+    /// Rows its outputs passed over that its pages have yet to: skipped in the page being read,
+    /// and pages wholly within them are never decompressed.
+    skip: u64,
     dictionary: Option<Dictionary>,
     phase: Phase,
 }
@@ -563,6 +617,7 @@ impl ChunkReader {
             next: 0,
             rows,
             paged: 0,
+            skip: 0,
             dictionary: None,
             phase: match rows {
                 0 => Phase::Done,
@@ -576,13 +631,13 @@ impl ChunkReader {
         self.chunk.start + self.next
     }
 
-    /// Rows not yet read into an output.
+    /// Rows not yet read into an output, or passed over.
     pub fn rows_left(&self) -> u64 {
         let in_page = match self.phase {
             Phase::Reading(page) => u64::from(page.reader.rows_left()),
             _ => 0,
         };
-        self.rows - self.paged + in_page
+        self.rows - self.paged + in_page - self.skip
     }
 
     /// Its dictionary's entries, which the ids of an output filled in ids mode index.
@@ -689,6 +744,14 @@ impl ChunkReader {
             Kind::Data(data) if u64::from(data.rows) > self.rows - self.paged => {
                 return Err(Problem::Rows)
             }
+            // A page wholly within rows passed over is not decompressed: its bytes are taken
+            // unread.
+            Kind::Data(data) if u64::from(data.rows) <= self.skip => {
+                self.next += header.stored as u64;
+                self.paged += u64::from(data.rows);
+                self.skip -= u64::from(data.rows);
+                return self.end_page(cx.arena);
+            }
             // A DELTA_BYTE_ARRAY page keeps its previous value beside it.
             Kind::Data(data) => match data.encoding {
                 Encoding::DeltaByteArray => header.size.saturating_mul(2),
@@ -771,7 +834,9 @@ impl ChunkReader {
     }
 
     /// Read rows from the loaded page into `out` until it holds `rows`, or say the page has
-    /// run out.
+    /// run out. Rows the batch's selection has already dropped are passed over, not read: a
+    /// column filled after its batch's filters reads only from the first row they keep to the
+    /// last, and needs no page for rows past those.
     pub fn fill(
         &mut self,
         rows: usize,
@@ -779,6 +844,18 @@ impl ChunkReader {
         cx: &mut Context<'_>,
     ) -> Result<Fill, ColumnError> {
         loop {
+            let to = match selected(cx.selection.as_deref(), out.rows, rows) {
+                Some((first, last)) if first == out.rows => last + 1,
+                Some((first, _)) => {
+                    self.pass(out, first - out.rows);
+                    continue;
+                }
+                None if out.rows < rows => {
+                    self.pass(out, rows - out.rows);
+                    continue;
+                }
+                None => rows,
+            };
             if let Phase::Reading(page) = self.phase {
                 if page.reader.rows_left() == 0 {
                     if out.rows > 0 && out.is_lent_bytes() {
@@ -793,15 +870,28 @@ impl ChunkReader {
                 return Ok(Fill::Reached);
             }
             match self.phase {
+                Phase::Reading(page) if self.skip > 0 => {
+                    let started = crate::clock::tick();
+                    let skipped = self.skip_rows(page, cx);
+                    if let Some(ns) = cx.source_ns.as_mut() {
+                        ns.decode += crate::clock::since(started);
+                    }
+                    skipped.map_err(|problem| self.error(problem))?;
+                }
                 Phase::Reading(page) => {
                     let started = crate::clock::tick();
-                    let read = self.read(page, rows - out.rows, out, cx);
+                    let read = self.read(page, to - out.rows, out, cx);
                     if let Some(ns) = cx.source_ns.as_mut() {
                         ns.decode += crate::clock::since(started);
                     }
                     match read.map_err(|problem| self.error(problem))? {
                         0 => return Ok(Fill::Reached),
-                        read => out.rows += read,
+                        read => {
+                            out.rows += read;
+                            if let Some(c) = cx.counters.as_mut() {
+                                c.rows_decoded += read as u64;
+                            }
+                        }
                     }
                 }
                 Phase::Done => return Ok(Fill::Reached),
@@ -810,6 +900,26 @@ impl ChunkReader {
                 }
             }
         }
+    }
+
+    /// Add `n` rows to `out` unread, for its pages to skip.
+    fn pass(&mut self, out: &mut Output, n: usize) {
+        out.pass(n);
+        self.skip += n as u64;
+    }
+
+    /// Skip what it can of the rows passed over in the page being read.
+    fn skip_rows(&mut self, mut page: Page, cx: &mut Context<'_>) -> Result<(), Problem> {
+        let room = cx
+            .arena
+            .page_mut(self.slot)
+            .expect("a column's page is in its slot");
+        let (bytes, previous) = room.split_at_mut(page.size);
+        let rows = usize::try_from(self.skip).unwrap_or(usize::MAX);
+        let skipped = page.reader.skip(bytes, rows, previous)?;
+        self.skip -= skipped as u64;
+        self.phase = Phase::Reading(page);
+        Ok(())
     }
 
     /// A page gives its room back as soon as it is read; the last must end the chunk.
@@ -838,8 +948,10 @@ impl ChunkReader {
             values,
             ids,
             rows: filled,
+            passed,
         } = out;
-        let filled = *filled;
+        // Rows read so far fix the batch's mode; rows only passed over do not.
+        let (filled, fresh) = (*filled, *filled == *passed);
         if page.mode == Mode::Ids && ids.is_empty() {
             return Err(Problem::UndeclaredIds);
         }
@@ -847,7 +959,7 @@ impl ChunkReader {
             self.dictionary(cx.dictionaries)
                 .expect("`DataPage::new` refuses a dictionary-encoded page without one")
         };
-        if filled == 0 {
+        if fresh {
             *mode = page.mode;
         }
         match (*mode, page.mode, &mut *values) {
@@ -970,7 +1082,7 @@ impl ChunkReader {
                     lent,
                 },
             ) => {
-                if page.reader.lends_bytes() && (*lent || filled == 0) {
+                if page.reader.lends_bytes() && (*lent || fresh) {
                     *lent = true;
                     let page_ptr = bytes.as_ptr() as usize;
                     page.reader
@@ -1077,6 +1189,14 @@ impl ChunkReader {
             }
         }
         Ok(read)
+    }
+}
+
+/// The first and last rows of `from..to` that `selection` keeps; all of them without one.
+fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<(usize, usize)> {
+    match selection {
+        Some(selection) => selection.span(from, to),
+        None => (from < to).then(|| (from, to - 1)),
     }
 }
 

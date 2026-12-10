@@ -61,6 +61,18 @@ impl File {
         (0..columns).map(|c| largest(c).unwrap_or(0)).sum()
     }
 
+    /// Room for `columns`' pages of the row group whose pages take the most, as a scan sized from
+    /// its footer has: no row group's page beside another's.
+    pub fn group_page_bytes(&self, columns: &[usize]) -> usize {
+        let room = |g: &Group| {
+            let chunks = columns.iter().map(|&c| &g.chunks[c]);
+            chunks
+                .map(|k| k.largest.max(k.dictionary_size))
+                .sum::<usize>()
+        };
+        self.row_groups.iter().map(room).max().unwrap_or(0)
+    }
+
     /// Room for the dictionaries of the row group whose dictionaries take the most.
     pub fn dictionary_bytes(&self) -> usize {
         let room = |g: &Group| g.chunks.iter().map(|c| c.dictionary_room).sum::<usize>();
@@ -164,30 +176,44 @@ pub fn file_of(
     truths: Vec<Vec<Option<Value>>>,
     pages: Pages,
 ) -> File {
+    groups_of(rng, layouts, vec![truths], pages)
+}
+
+/// [`file_of`], of a row group for each of `groups`.
+pub fn groups_of(
+    rng: &mut Rng,
+    layouts: &[(Physical, bool)],
+    groups: Vec<Vec<Vec<Option<Value>>>>,
+    pages: Pages,
+) -> File {
     let mut bytes = b"PAR1".to_vec();
-    let mut group = Group {
-        rows: truths[0].len() as u64,
-        types: Vec::new(),
-        chunks: Vec::new(),
-        listings: Vec::new(),
-        starts: Vec::new(),
-        truths: Vec::new(),
-    };
-    for (&(physical, optional), truth) in layouts.iter().zip(truths) {
-        let column = ColumnType {
-            physical,
-            optional,
-            codec: Codec::Uncompressed,
+    let mut row_groups = Vec::new();
+    for truths in groups {
+        let mut group = Group {
+            rows: truths[0].len() as u64,
+            types: Vec::new(),
+            chunks: Vec::new(),
+            listings: Vec::new(),
+            starts: Vec::new(),
+            truths: Vec::new(),
         };
-        let chunk = super::chunk_with(rng, column, &truth, pages);
-        group.starts.push(bytes.len() as u64);
-        bytes.extend(&chunk.bytes);
-        group.types.push(column);
-        group.chunks.push(chunk);
-        group.listings.push(Listing::Nothing);
-        group.truths.push(truth);
+        for (&(physical, optional), truth) in layouts.iter().zip(truths) {
+            let column = ColumnType {
+                physical,
+                optional,
+                codec: Codec::Uncompressed,
+            };
+            let chunk = super::chunk_with(rng, column, &truth, pages);
+            group.starts.push(bytes.len() as u64);
+            bytes.extend(&chunk.bytes);
+            group.types.push(column);
+            group.chunks.push(chunk);
+            group.listings.push(Listing::Nothing);
+            group.truths.push(truth);
+        }
+        row_groups.push(group);
     }
-    finish(bytes, layouts.to_vec(), vec![group])
+    finish(bytes, layouts.to_vec(), row_groups)
 }
 
 /// The file of `bytes`, its chunks, with the footer of `row_groups` after them.

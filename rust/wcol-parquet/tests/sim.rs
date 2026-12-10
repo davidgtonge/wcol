@@ -21,7 +21,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use oracle::{first_difference, Column as Rows};
+use oracle::{first_difference, Column as Rows, Values};
 use support::Value;
 use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
@@ -32,8 +32,8 @@ use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{
-    bytes_for, footer_budgets, Action, Batch, ColumnRole, Config, Error, Event, Fusion, Scanner,
-    Setting,
+    bytes_for, footer_budgets, Action, Batch, ColumnRole, Config, Counters, Error, Event, Fusion,
+    Scanner, Setting,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -86,10 +86,10 @@ fn scan(
     to: impl FnMut(&Batch),
 ) -> Result<(), Error> {
     let fusion = Fusion::default();
-    scan_fused(bytes, footer, config, fusion, order, rng, seen, fail, to)
+    scan_fused(bytes, footer, config, fusion, order, rng, seen, fail, to).map(drop)
 }
 
-/// [`scan`], the scanner evaluating `fusion`'s predicates.
+/// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
 #[allow(clippy::too_many_arguments)]
 fn scan_fused(
     bytes: &[u8],
@@ -101,7 +101,7 @@ fn scan_fused(
     seen: &mut Seen,
     fail: bool,
     mut to: impl FnMut(&Batch),
-) -> Result<(), Error> {
+) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
     let rows_of = footer.row_groups.clone();
     let mut scanner = Scanner::new(footer, config)?;
@@ -164,7 +164,7 @@ fn scan_fused(
                     assert_eq!(batched[g], rows_of[g], "row group {g}");
                 }
                 seen.drops += scanner.drops();
-                return Ok(());
+                return Ok(scanner.counters());
             }
             Action::Failed(error) => {
                 if let Some(op) = failing {
@@ -1064,6 +1064,166 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             kept.iter().filter(|&&k| k).count(),
             expected.iter().filter(|&&e| e).count()
         );
+    }
+}
+
+/// Columns filled after a batch's filters read only the rows those keep: each kept row of every
+/// type and encoding holds what was written, rows dropped outside a kept span are passed over
+/// unread, and pages wholly within them are never decompressed. A filter that keeps no row
+/// leaves the other columns untouched: the scan decodes and decompresses what a scan of the
+/// filtered column alone does. Row groups end with pages passed over in part, and the next
+/// ones' pages still fit.
+#[test]
+fn columns_after_the_filters_read_only_the_rows_they_keep() {
+    let _watchdog = watchdog();
+    let (mut decoded, mut every, mut none) = (0, 0, 0);
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed);
+        let rows = 1 + rng.below(1500) as usize;
+        // The filtered column runs through its values in order, so a range keeps a run of rows.
+        let run = 1 + rng.below(60) as usize;
+        let value = |row: usize| (row / run) as i64;
+        let top = value(rows - 1) as u64;
+        let (lo, hi) = match seed % 4 {
+            0 => (top as i64 + 1, top as i64 + 2),
+            _ => {
+                let lo = rng.below(top + 1) as i64;
+                (lo, lo + 1 + rng.below(top / 2 + 1) as i64)
+            }
+        };
+        let keep: Vec<bool> = (0..rows).map(|r| (lo..hi).contains(&value(r))).collect();
+        let specs = vec![
+            Predicate::Compare {
+                column: 0,
+                op: CmpOp::GtEq,
+                value: Literal::Int(lo),
+            },
+            Predicate::Compare {
+                column: 0,
+                op: CmpOp::Lt,
+                value: Literal::Int(hi),
+            },
+        ];
+        let mut layouts = vec![(Physical::Int64, false)];
+        let mut truths: Vec<Vec<Option<Value>>> =
+            vec![(0..rows).map(|r| Some(Value::Int64(value(r)))).collect()];
+        for _ in 0..1 + rng.below(4) {
+            let (physical, optional) = (file::physical(&mut rng), rng.one_in(2));
+            let distinct = 1 + rng.below(100);
+            layouts.push((physical, optional));
+            truths.push(
+                (0..rows)
+                    .map(|_| match optional && rng.one_in(4) {
+                        true => None,
+                        false => Some(support::value(&mut rng, physical, distinct)),
+                    })
+                    .collect(),
+            );
+        }
+        // Up to three row groups, cut at random rows.
+        let mut cuts: Vec<usize> = (0..rng.below(3))
+            .map(|_| rng.below(rows as u64) as usize)
+            .collect();
+        cuts.extend([0, rows]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let groups = cuts
+            .windows(2)
+            .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let order: Vec<usize> = (0..cuts.len() - 1).collect();
+        let filter = match rng.one_in(2) {
+            true => ColumnRole::FilterMask,
+            false => ColumnRole::Both,
+        };
+        let fused = |rng: &mut Rng, columns: usize, to: &mut dyn FnMut(&Batch)| {
+            let columns: Vec<usize> = (0..columns).collect();
+            let budgets = footer_budgets(&file.footer, &columns).unwrap();
+            let budgets = (
+                file.group_page_bytes(&columns),
+                budgets.dictionary_bytes,
+                budgets.string_bytes,
+            );
+            let mut roles = vec![filter];
+            roles.resize(columns.len(), ColumnRole::Materialize);
+            let fusion = Fusion {
+                roles,
+                specs: specs.clone(),
+            };
+            let config = config(rng, columns, budgets);
+            let mut seen = Seen::default();
+            scan_fused(
+                &file.bytes,
+                file.footer.clone(),
+                config,
+                fusion,
+                &order,
+                rng,
+                &mut seen,
+                false,
+                to,
+            )
+            .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"))
+        };
+        let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
+        let mut kept = Vec::with_capacity(rows);
+        let counters = fused(&mut rng, layouts.len(), &mut |batch| {
+            let words = batch.selection().expect("a fused scan selects");
+            kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
+            for (k, ours) in got.iter_mut().enumerate().skip(1) {
+                rows::append(ours, batch.column(k, k as u32, 0));
+            }
+        });
+        assert_eq!(kept, keep, "seed {seed}");
+        for (k, &(physical, _)) in layouts.iter().enumerate().skip(1) {
+            let truth = &truths[k];
+            let truth: Vec<Option<Value>> = (0..rows)
+                .filter(|&r| keep[r])
+                .map(|r| truth[r].clone())
+                .collect();
+            let want = rows::expected(physical, &truth);
+            if let Some(diff) = first_difference(&kept_rows(&got[k], &keep), &want) {
+                panic!("seed {seed}, column {k} {physical:?}: {diff}");
+            }
+        }
+        if !keep.contains(&true) {
+            let alone = fused(&mut rng, 1, &mut |_| {});
+            let read = |c: Counters| (c.rows_decoded, c.decompressed_bytes);
+            assert_eq!(read(counters), read(alone), "seed {seed}");
+            assert_eq!(counters.rows_decoded, rows as u64, "seed {seed}");
+            none += 1;
+        }
+        decoded += counters.rows_decoded;
+        every += (rows * layouts.len()) as u64;
+    }
+    assert!(
+        none > 50 && decoded < every * 3 / 4,
+        "{none}, {decoded} of {every}"
+    );
+}
+
+/// The rows of `column` that `keep` keeps.
+fn kept_rows(column: &Rows, keep: &[bool]) -> Rows {
+    let rows = || (0..keep.len()).filter(|&r| keep[r]);
+    let values = match &column.values {
+        Values::Int(v) => Values::Int(rows().map(|r| v[r]).collect()),
+        Values::Float(v) => Values::Float(rows().map(|r| v[r]).collect()),
+        Values::Bytes { offsets, bytes } => {
+            let (mut kept, mut ends) = (Vec::new(), vec![0]);
+            for r in rows() {
+                kept.extend(&bytes[offsets[r] as usize..offsets[r + 1] as usize]);
+                ends.push(kept.len() as u32);
+            }
+            Values::Bytes {
+                offsets: ends,
+                bytes: kept,
+            }
+        }
+    };
+    Rows {
+        name: column.name.clone(),
+        values,
+        present: rows().map(|r| column.present[r]).collect(),
     }
 }
 

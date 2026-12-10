@@ -22,6 +22,9 @@ pub struct Counters {
     pub filter_only_materialized_bytes: u64,
     /// Decompressed page bytes placed in the arena.
     pub decompressed_bytes: u64,
+    /// Rows read from pages into batch columns, summed over the columns: rows a column passed
+    /// over, because its batch's filters had dropped them, are not.
+    pub rows_decoded: u64,
     /// Values copied into intermediate buffers (packed strings, resolved dictionary values).
     pub materialized_bytes: u64,
     /// Batches lent to the host.
@@ -52,6 +55,7 @@ impl std::ops::Add for Counters {
             filter_only_materialized_bytes: self.filter_only_materialized_bytes
                 + rhs.filter_only_materialized_bytes,
             decompressed_bytes: self.decompressed_bytes + rhs.decompressed_bytes,
+            rows_decoded: self.rows_decoded + rhs.rows_decoded,
             materialized_bytes: self.materialized_bytes + rhs.materialized_bytes,
             batches: self.batches + rhs.batches,
             batch_rows: self.batch_rows + rhs.batch_rows,
@@ -83,6 +87,7 @@ mod tests {
             residual_rows: 5,
             filter_only_materialized_bytes: 6,
             decompressed_bytes: 7,
+            rows_decoded: 70,
             materialized_bytes: 8,
             batches: 9,
             batch_rows: 90,
@@ -99,6 +104,7 @@ mod tests {
             residual_rows: 50,
             filter_only_materialized_bytes: 60,
             decompressed_bytes: 70,
+            rows_decoded: 700,
             materialized_bytes: 80,
             batches: 1,
             batch_rows: 10,
@@ -117,6 +123,7 @@ mod tests {
                 residual_rows: 55,
                 filter_only_materialized_bytes: 66,
                 decompressed_bytes: 77,
+                rows_decoded: 770,
                 materialized_bytes: 88,
                 batches: 10,
                 batch_rows: 100,

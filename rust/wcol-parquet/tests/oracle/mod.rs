@@ -24,20 +24,22 @@ pub struct Column {
 /// The first row where `ours` and `want` differ, if any. Floats compare by bits.
 pub fn first_difference(ours: &Column, want: &Column) -> Option<String> {
     let rows = ours.present.len().max(want.present.len());
-    let value = |c: &Column, row: usize| -> Option<String> {
-        Some(match &c.values {
-            Values::Int(v) => v.get(row)?.to_string(),
-            Values::Float(v) => format!("{:x}", v.get(row)?.to_bits()),
-            Values::Bytes { offsets, bytes } => {
-                let (start, end) = (*offsets.get(row)?, *offsets.get(row + 1)?);
-                format!("{:?}", &bytes[start as usize..end as usize])
-            }
-        })
-    };
     (0..rows).find_map(|row| {
-        let ours = (ours.present.get(row), value(ours, row));
-        let want = (want.present.get(row), value(want, row));
+        let ours = (ours.present.get(row), value(&ours.values, row));
+        let want = (want.present.get(row), value(&want.values, row));
         (ours != want).then(|| format!("row {row}: ours {ours:?}, want {want:?}"))
+    })
+}
+
+/// Row `row`'s value, comparable: floats by their bits.
+pub fn value(values: &Values, row: usize) -> Option<String> {
+    Some(match values {
+        Values::Int(v) => v.get(row)?.to_string(),
+        Values::Float(v) => format!("{:x}", v.get(row)?.to_bits()),
+        Values::Bytes { offsets, bytes } => {
+            let (start, end) = (*offsets.get(row)?, *offsets.get(row + 1)?);
+            format!("{:?}", &bytes[start as usize..end as usize])
+        }
     })
 }
 

@@ -25,61 +25,6 @@ export async function readParquetFooter(read: (offset: number, length: number) =
 
 const encoder = new TextEncoder();
 
-function encodePlanRequest(options: {
-  sql: string;
-  objectId: string;
-  fileSize: number;
-  footer: Uint8Array;
-  nodeCount: number;
-  batchRows: number;
-  maxRowGroups?: number;
-}): Uint8Array {
-  const sql = encoder.encode(options.sql);
-  const objectId = encoder.encode(options.objectId);
-  const out = new Uint8Array(
-    12 + 8 + 12 + objectId.byteLength + options.footer.byteLength + sql.byteLength,
-  );
-  const view = new DataView(out.buffer);
-  let at = 0;
-  const u32 = (value: number) => {
-    view.setUint32(at, value, true);
-    at += 4;
-  };
-  const bytes = (value: Uint8Array) => {
-    u32(value.byteLength);
-    out.set(value, at);
-    at += value.byteLength;
-  };
-  u32(options.batchRows);
-  u32(options.nodeCount);
-  u32(options.maxRowGroups ?? 0);
-  bytes(objectId);
-  view.setBigUint64(at, BigInt(options.fileSize), true);
-  at += 8;
-  bytes(options.footer);
-  bytes(sql);
-  return out;
-}
-
-/** Plan `sql` over one Parquet object for `nodeCount` node slots. */
-export function planQueryDispatch(
-  wasm: WcolStreamWasm,
-  options: {
-    sql: string;
-    objectId: string;
-    /** The object's size, which places its footer. */
-    fileSize: number;
-    footer: Uint8Array;
-    nodeCount: number;
-    batchRows?: number;
-    /** Plan over the first row groups only (0 or absent: all). */
-    maxRowGroups?: number;
-  },
-): ExecutionPlan {
-  const request = encodePlanRequest({ ...options, batchRows: options.batchRows ?? 32_768 });
-  return decodeExecutionPlanWire(callPlanner(wasm, "wcol_plan_query", request));
-}
-
 /**
  * Client JSON for a finished query: the root task's row frames, named by the plan's result
  * columns. Serialization only; the graph already sorted and limited.
@@ -141,7 +86,7 @@ export type JobPlan =
     };
 
 /** Planner calls that take one request buffer and answer at `wcol_plan_output_ptr`. */
-type PlannerCall = "wcol_plan_query" | "wcol_job_sources" | "wcol_plan_job" | "wcol_plan_late_read" | "wcol_concat_program";
+type PlannerCall = "wcol_job_sources" | "wcol_plan_job" | "wcol_plan_late_read" | "wcol_concat_program";
 
 function callPlanner(module: WcolStreamWasm, call: PlannerCall, input: Uint8Array): Uint8Array {
   const wasm: PlannerWasm = plannerWasm(module, call);

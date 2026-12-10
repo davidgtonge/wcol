@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { planQueryDispatch, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
+import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
+import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { runNodeProgram, runPlannedQuery } from "./helpers/run-local-graph.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 
@@ -43,6 +45,18 @@ function fileReader(file: string) {
   };
 }
 
+/** A JSON job's graph over the hits subset, planned for at most `maxNodes` scan slots. */
+function planHits(coordinator: WcolStreamWasm, sql: string, file: { size: number; footer: Uint8Array }, maxNodes: number): ExecutionPlan {
+  const planned = planJob(coordinator, {
+    body: JSON.stringify({ sources: { hits: { key: "http://example.invalid/hits.parquet" } }, sql, output: { format: "json" } }),
+    footers: [{ fileSize: file.size, footer: file.footer }],
+    maxNodes,
+  });
+  assert.equal(planned.kind, "json", sql);
+  assert.ok(!planned.late, `${sql} plans a late read`);
+  return planned.graph;
+}
+
 /**
  * Opcodes the stream pool runs for a query (rust/wcol-exec/src/program/stream_program.rs): 18
  * is a hash reducer, 19 a scan, 20 a finaliser.
@@ -66,7 +80,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     const reader = fileReader(hits);
     try {
       const footer = await readParquetFooter(reader.read, reader.size);
-      const dispatch = planQueryDispatch(coordinator, { sql: QUERIES[4]!, objectId: "hits", fileSize: reader.size, footer, nodeCount: 2 });
+      const dispatch = planHits(coordinator, QUERIES[4]!, { size: reader.size, footer }, 2);
       assert.equal(dispatch.kind, "graph");
       if (dispatch.kind !== "graph") return;
       for (const task of dispatch.tasks) assertNoSqlInProgram(task.program);
@@ -78,7 +92,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       for (const task of workers) await runNodeProgram(node, task.program, reader.read, task.work?.ownUnits);
       const sum = (pick: (task: (typeof workers)[number]) => number) => workers.reduce((total, task) => total + pick(task), 0);
       assert.deepEqual(reader.stats(), { calls: sum((task) => task.requestCount), bytes: sum((task) => task.fetchedBytes) });
-      const count = planQueryDispatch(coordinator, { sql: QUERIES[0]!, objectId: "hits", fileSize: reader.size, footer, nodeCount: 2 });
+      const count = planHits(coordinator, QUERIES[0]!, { size: reader.size, footer }, 2);
       assert.equal(count.kind, "footer", "COUNT(*) comes from the footer");
     } finally {
       reader.close();
@@ -91,27 +105,14 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     try {
       const footer = await readParquetFooter(reader.read, reader.size);
       for (const sql of QUERIES) {
-        const planned = planQueryDispatch(wasm.coordinator, {
-          sql,
-          objectId: "hits",
-          fileSize: reader.size,
-          footer,
-          nodeCount: 2,
-        });
+        const planned = planHits(wasm.coordinator, sql, { size: reader.size, footer }, 2);
         if (planned.kind === "graph") {
           for (const task of planned.tasks) assertNoSqlInProgram(task.program);
         }
         let expected: string | undefined;
         for (const nodeCount of [1, 2, 4]) {
           reader.reset();
-          const result = await runPlannedQuery(wasm, {
-            sql,
-            sourceKey: "hits",
-            fileSize: reader.size,
-            footer,
-            readAt: reader.read,
-            nodeCount,
-          });
+          const result = await runPlannedQuery(wasm, planHits(wasm.coordinator, sql, { size: reader.size, footer }, nodeCount), reader.read);
           const json = resultJson(wasm.coordinator, planned, result.rows);
           if (!expected) expected = json;
           assert.equal(json, expected, `${sql} on ${nodeCount} nodes`);

@@ -19,26 +19,6 @@ thread_local! {
     static PLAN_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Plan a query from SQL and a Parquet footer (see [`plan_query_dispatch_wire`](crate::plan::plan_query_dispatch_wire)).
-/// Returns the output length (read it at [`wcol_plan_output_ptr`]), or `0` with the last error.
-#[no_mangle]
-pub unsafe extern "C" fn wcol_plan_query(ptr: *const u8, len: u32) -> u32 {
-    if ptr.is_null() || len == 0 {
-        return ffi_fail("empty plan request");
-    }
-    match crate::plan::plan_query_dispatch_wire(slice::from_raw_parts(ptr, len as usize)) {
-        Ok(out) => match u32::try_from(out.len()) {
-            Ok(n) => {
-                PLAN_OUTPUT.with(|cell| *cell.borrow_mut() = out);
-                clear_last_error();
-                n
-            }
-            Err(_) => ffi_fail("plan output exceeds 4 GiB"),
-        },
-        Err(err) => ffi_fail_msg(format!("plan query: {err}")),
-    }
-}
-
 /// A `POST /jobs` body (UTF-8 JSON) → `{"kind":..,"sources":[..]}`: the objects whose footers
 /// [`wcol_plan_job`] needs, in order. Output at [`wcol_plan_output_ptr`].
 #[no_mangle]
@@ -107,7 +87,7 @@ fn set_plan_output(out: Vec<u8>) -> u32 {
     }
 }
 
-/// Bytes of the last [`wcol_plan_query`] result; valid until the next call.
+/// Bytes of the last planner call's result; valid until the next call.
 #[no_mangle]
 pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
     PLAN_OUTPUT.with(|cell| cell.borrow().as_ptr())
@@ -123,10 +103,9 @@ unsafe impl Send for FfiSymbol {}
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 6;
+pub const EXPORTED_FFI_LEN: usize = 5;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
-    FfiSymbol(wcol_plan_query as *const ()),
     FfiSymbol(wcol_plan_output_ptr as *const ()),
     FfiSymbol(wcol_job_sources as *const ()),
     FfiSymbol(wcol_plan_job as *const ()),

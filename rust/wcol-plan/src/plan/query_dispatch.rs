@@ -6,7 +6,6 @@ use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
     build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
 };
-use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::output_plan::plan_writes_parquet_parts;
 use crate::plan::physical_plan::{
@@ -22,13 +21,13 @@ use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
-use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
+use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
     groups_footer, size_scan, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
-use wcol_parquet::{plan_footer, Plan};
+use wcol_parquet::Plan;
 
 /// One worker slot's scan and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq)]
@@ -455,44 +454,4 @@ pub(crate) fn export_columns_of(
             })
         })
         .collect()
-}
-
-/// Wire form for hosts: the execution plan, then `u32`-length result columns. Input: `u32
-/// batch_rows, u32 max_nodes, u32 max_row_groups (0 = all), str object_id, u64 file_size, bytes
-/// footer, str sql` (strings and bytes are `u32` length + data).
-pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut cur = input;
-    let batch_rows = take_u32(&mut cur)?;
-    let max_nodes = take_u32(&mut cur)?;
-    let max_row_groups = take_u32(&mut cur)?;
-    let object_id =
-        std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "object id is not UTF-8")?;
-    let file_size = take_u64(&mut cur)?;
-    let footer_bytes = take_bytes(&mut cur)?;
-    let sql = std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "sql is not UTF-8")?;
-    if !cur.is_empty() {
-        return Err("trailing bytes after plan request".to_string());
-    }
-    let mut footer =
-        plan_footer(footer_bytes, file_size).map_err(|err| format!("parquet footer: {err:?}"))?;
-    if max_row_groups > 0 {
-        // Plan over the first row groups only (tests and benchmarks on a prefix of a large file).
-        footer
-            .chunks
-            .retain(|chunk| chunk.row_group < max_row_groups);
-    }
-    let config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    let (exec, _, columns) = plan_query_job(
-        sql,
-        &[(object_id, &footer)],
-        config.max_nodes,
-        batch_rows,
-        &config,
-    )?;
-    let mut out = crate::plan::encode_execution_plan_wire(&exec);
-    // Trailer: `u32` length + result columns. Only the coordinator reads it, to print JSON.
-    let columns = encode_result_columns(&columns);
-    out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
-    out.extend_from_slice(&columns);
-    Ok(out)
 }

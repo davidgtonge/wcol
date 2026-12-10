@@ -1,4 +1,4 @@
-//! Coordinator Wasm. Planning (`wcol_plan_query`), streaming reduce, the coordinator's
+//! Coordinator Wasm. Planning (`wcol_plan_job`), streaming reduce, the coordinator's
 //! fragments, and client JSON.
 
 #![deny(unused, dead_code)]

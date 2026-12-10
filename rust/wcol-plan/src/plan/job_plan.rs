@@ -478,7 +478,7 @@ fn cap_steps(steps: &mut Vec<CoordinatorStep>, want: u64) {
     }
 }
 
-/// Execution graph wire plus its result-column trailer (as `wcol_plan_query` writes it).
+/// Execution graph wire plus its result-column trailer.
 pub fn encode_graph_with_columns(exec: &ExecutionPlan, columns: &[ResultColumn]) -> Vec<u8> {
     let mut out = encode_execution_plan_wire(exec);
     let columns = encode_result_columns(columns);

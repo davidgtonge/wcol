@@ -40,6 +40,5 @@ pub use physical_plan::{
     PlanError as PhysicalPlanError, PlannerMetrics, SinkKind, TableMeta, WcolPhysicalPlan,
 };
 pub use query_dispatch::{
-    catalog_from_footer, plan_query_dispatch_wire, plan_query_graph, plan_query_job, plan_sql,
-    NodeProgram,
+    catalog_from_footer, plan_query_graph, plan_query_job, plan_sql, NodeProgram,
 };

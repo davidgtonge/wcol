@@ -7,7 +7,7 @@ import { COORDINATOR_SLOT, edgesInto, type ExecutionPlan } from "../../src/runti
 import { runStreamPool } from "../../src/runtime/host/run-stream-pool.ts";
 import { concatBytes } from "../../src/runtime/host/bytes.ts";
 import { attachBytesInputs } from "../../src/runtime/host/pool-streams.ts";
-import { planQueryDispatch, type ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
+import type { ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphWasm, WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
 import type { R2OutputBucket } from "../../src/runtime/host/ports/r2-bucket.ts";
 import { runLocalHashGraph } from "./run-local-hash-graph.ts";
@@ -80,50 +80,28 @@ export async function runGatherGraph(
   return root;
 }
 
-export type PlannedQueryOptions = {
-  sql: string;
-  sourceKey: string;
-  fileSize: number;
-  footer: Uint8Array;
-  readAt: ReadAt;
-  nodeCount: number;
-  batchRows?: number;
-  maxRowGroups?: number;
-};
-
 export type PlannedQueryResult = {
   rows: Uint8Array;
   plannedRequests: number;
   plannedBytes: number;
 };
 
-/** Plan with the coordinator, then run the graph locally (gather or hash). */
+/** Run a planned graph locally (gather or hash), with the reads its scans planned. */
 export async function runPlannedQuery(
   wasm: LocalGraphWasm,
-  options: PlannedQueryOptions,
+  plan: ExecutionPlan,
+  readAt: ReadAt,
 ): Promise<PlannedQueryResult> {
-  const dispatch = planQueryDispatch(wasm.coordinator, {
-    sql: options.sql,
-    objectId: options.sourceKey,
-    fileSize: options.fileSize,
-    footer: options.footer,
-    nodeCount: options.nodeCount,
-    batchRows: options.batchRows,
-    maxRowGroups: options.maxRowGroups,
-  });
-  if (dispatch.kind === "footer") {
-    return { rows: dispatch.rows, plannedRequests: 0, plannedBytes: 0 };
+  if (plan.kind === "footer") {
+    return { rows: plan.rows, plannedRequests: 0, plannedBytes: 0 };
   }
-  const scanTasks = dispatch.tasks.filter((task) => edgesInto(task.id, dispatch.edges).length === 0);
+  const scanTasks = plan.tasks.filter((task) => edgesInto(task.id, plan.edges).length === 0);
   const plannedRequests = scanTasks.reduce((n, task) => n + task.requestCount, 0);
   const plannedBytes = scanTasks.reduce((n, task) => n + task.fetchedBytes, 0);
-  let bytes: Uint8Array;
-  if (dispatch.edges.some((edge) => edge.partition !== undefined)) {
-    bytes = (await runLocalHashGraph(wasm, dispatch, options.readAt)).bytes;
-  } else {
-    bytes = await runGatherGraph(wasm, dispatch, options.readAt);
-  }
-  return { rows: bytes, plannedRequests, plannedBytes };
+  const rows = plan.edges.some((edge) => edge.partition !== undefined)
+    ? (await runLocalHashGraph(wasm, plan, readAt)).bytes
+    : await runGatherGraph(wasm, plan, readAt);
+  return { rows, plannedRequests, plannedBytes };
 }
 
 /** Run one node scan program against object-store reads (stream pool). */

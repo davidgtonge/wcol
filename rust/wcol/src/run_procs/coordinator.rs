@@ -1,0 +1,294 @@
+//! The coordinator of a run across processes: it places the graph, starts one process for
+//! each part with its connections, tells each its job, and turns their reports into the run's
+//! result, or its failure's cause.
+
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use wcol_plan::plan::execution_graph::encode_execution_plan_wire;
+use wcol_plan::plan::ExecutionPlan;
+
+use super::message::{read_message, write_message, Job, Report};
+use super::{placement, Placement, ProcessRun, ProcsError, ProcsRun};
+use crate::run_native::SinkOutput;
+
+/// How long the other processes have to end once one has failed, before they are killed.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// A run's processes: the program each runs as (`native_procs`, with `--worker`), how many,
+/// and each one's workers.
+#[derive(Clone, Copy, Debug)]
+pub struct Procs<'a> {
+    pub worker: &'a Path,
+    pub processes: u32,
+    pub threads: u32,
+}
+
+/// A run whose processes have started and have their jobs.
+pub struct Running {
+    children: Vec<Child>,
+    controls: Vec<UnixStream>,
+    /// Each task's id, in plan order.
+    ids: Vec<u32>,
+    placement: Placement,
+}
+
+/// Run `exec` over the files `sources` on `procs`, within `budget`.
+pub fn run_procs(
+    exec: &ExecutionPlan,
+    sources: &[PathBuf],
+    procs: &Procs<'_>,
+    budget: u64,
+) -> Result<ProcsRun, ProcsError> {
+    start(exec, sources, procs, budget)?.wait()
+}
+
+/// Place `exec` on `procs`, refused before any process starts if its floors exceed `budget`,
+/// then start the processes, each with a connection to the coordinator and one to each other,
+/// and send each its job.
+pub fn start(
+    exec: &ExecutionPlan,
+    sources: &[PathBuf],
+    procs: &Procs<'_>,
+    budget: u64,
+) -> Result<Running, ProcsError> {
+    let placement = placement(exec, procs.processes, budget).map_err(ProcsError::Native)?;
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        unreachable!("placement refuses a footer answer");
+    };
+    let count = procs.processes as usize;
+    let start_error = |err: io::Error| ProcsError::Start(err.to_string());
+    let (controls, theirs): (Vec<UnixStream>, Vec<UnixStream>) = (0..count)
+        .map(|_| UnixStream::pair())
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(start_error)?
+        .into_iter()
+        .unzip();
+    // `ends[a][b]` is process a's end of its connection to process b.
+    let mut ends: Vec<Vec<Option<UnixStream>>> = (0..count)
+        .map(|_| (0..count).map(|_| None).collect())
+        .collect();
+    for (a, b) in (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b))) {
+        let (to_b, to_a) = UnixStream::pair().map_err(start_error)?;
+        (ends[a][b], ends[b][a]) = (Some(to_b), Some(to_a));
+    }
+    let mut running = Running {
+        children: Vec::with_capacity(count),
+        controls,
+        ids: tasks.iter().map(|task| task.id).collect(),
+        placement,
+    };
+    for (control, peers) in theirs.iter().zip(&ends) {
+        let child = spawn(procs.worker, control, peers).map_err(start_error)?;
+        running.children.push(child);
+    }
+    // Each process holds its own ends now. The coordinator's copies would keep a dead
+    // process's connections open, and its peers waiting.
+    drop((theirs, ends));
+    let plan = encode_execution_plan_wire(exec);
+    for (here, control) in running.controls.iter_mut().enumerate() {
+        let job = Job {
+            here: here as u32,
+            threads: procs.threads,
+            budget: running.placement.budgets[here],
+            place: running.placement.process.clone(),
+            sources: sources.to_vec(),
+            plan: plan.clone(),
+        };
+        // A process that died before reading its job hung up: `wait` reports its death.
+        let _ = write_message(control, &job.encode());
+    }
+    Ok(running)
+}
+
+/// Start `worker` as one process of a run, keeping its connections: to the coordinator, and
+/// to each other process (none to itself).
+fn spawn(worker: &Path, control: &UnixStream, peers: &[Option<UnixStream>]) -> io::Result<Child> {
+    let peers: Vec<Option<RawFd>> = peers
+        .iter()
+        .map(|peer| peer.as_ref().map(AsRawFd::as_raw_fd))
+        .collect();
+    let keep: Vec<RawFd> = std::iter::once(control.as_raw_fd())
+        .chain(peers.iter().flatten().copied())
+        .collect();
+    let listed: Vec<String> = peers
+        .iter()
+        .map(|peer| peer.map_or("-".into(), |fd| fd.to_string()))
+        .collect();
+    let mut command = Command::new(worker);
+    command
+        .arg("--worker")
+        .arg(control.as_raw_fd().to_string())
+        .arg(listed.join(","))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    // SAFETY: the closure runs in the child between fork and exec. It allocates nothing and
+    // calls only `fcntl`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || keep.iter().try_for_each(|&fd| inherit(fd)));
+    }
+    command.spawn()
+}
+
+/// Let the program the child execs keep `fd`: clear its close-on-exec flag, in the child only.
+fn inherit(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` reads and sets the flags of a descriptor the child holds.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// What the coordinator heard from a process on its control connection.
+#[derive(Debug)]
+enum Heard {
+    Report(Report),
+    /// The connection closed with no report: the process ended without one.
+    Hangup,
+    /// The connection broke, or the report was not one.
+    Broken(String),
+}
+
+impl Running {
+    /// Each process's id, in process order.
+    pub fn pids(&self) -> Vec<u32> {
+        self.children.iter().map(Child::id).collect()
+    }
+
+    /// Wait for every process's report, or its end. Once one has failed or ended without a
+    /// report, the others have [`GRACE`] to end, as their connections to it fail, and are
+    /// then killed. Every process is reaped.
+    pub fn wait(mut self) -> Result<ProcsRun, ProcsError> {
+        let (tx, rx) = mpsc::channel();
+        for (process, mut control) in std::mem::take(&mut self.controls).into_iter().enumerate() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let heard = match read_message(&mut control) {
+                    Ok(None) => Heard::Hangup,
+                    Ok(Some(bytes)) => {
+                        Report::decode(&bytes).map_or_else(Heard::Broken, Heard::Report)
+                    }
+                    Err(err) => Heard::Broken(err.to_string()),
+                };
+                let _ = tx.send((process, heard));
+            });
+        }
+        drop(tx);
+        let count = self.children.len();
+        let mut heard: Vec<Option<Heard>> = (0..count).map(|_| None).collect();
+        let mut killed = vec![false; count];
+        let mut deadline: Option<Instant> = None;
+        while heard.iter().any(Option::is_none) {
+            let next = match deadline {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            };
+            match next {
+                Ok((process, what)) => {
+                    if !matches!(what, Heard::Report(Report::Done { .. })) {
+                        deadline.get_or_insert_with(|| Instant::now() + GRACE);
+                    }
+                    heard[process] = Some(what);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    for (process, child) in self.children.iter_mut().enumerate() {
+                        if heard[process].is_none() {
+                            let _ = child.kill();
+                            killed[process] = true;
+                        }
+                    }
+                    // Their connections close as they end.
+                    deadline = None;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let statuses = self
+            .children
+            .iter_mut()
+            .map(Child::wait)
+            .collect::<io::Result<Vec<ExitStatus>>>()
+            .map_err(|err| ProcsError::Start(format!("reaping: {err}")))?;
+        let heard = heard
+            .into_iter()
+            .map(|heard| heard.unwrap_or(Heard::Hangup))
+            .collect();
+        outcome(heard, &killed, &statuses, &self.ids, &self.placement)
+    }
+}
+
+impl Drop for Running {
+    /// A run dropped unwaited for leaves no process behind.
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// The run's result from what each process said, or the cause of its failure: a process that
+/// ended without a report, then one that failed on its own, then one whose connection to
+/// another failed, then one the coordinator killed, each the first of its kind.
+fn outcome(
+    heard: Vec<Heard>,
+    killed: &[bool],
+    statuses: &[ExitStatus],
+    ids: &[u32],
+    placement: &Placement,
+) -> Result<ProcsRun, ProcsError> {
+    let died = |process: usize| ProcsError::Died {
+        process: process as u32,
+        status: statuses[process],
+    };
+    let mut causes: Vec<(u8, ProcsError)> = Vec::new();
+    let mut done = Vec::with_capacity(heard.len());
+    for (process, heard) in heard.into_iter().enumerate() {
+        let failed = |error: String| ProcsError::Failed {
+            process: process as u32,
+            error,
+        };
+        match heard {
+            Heard::Report(Report::Done { sinks, measured }) => done.push((sinks, measured)),
+            Heard::Hangup if killed[process] => causes.push((3, died(process))),
+            Heard::Hangup => causes.push((0, died(process))),
+            Heard::Broken(error) => causes.push((1, failed(error))),
+            Heard::Report(Report::Failed { error, peer: None }) => causes.push((1, failed(error))),
+            Heard::Report(Report::Failed {
+                error,
+                peer: Some(_),
+            }) => causes.push((2, failed(error))),
+        }
+    }
+    // `min_by_key` keeps the first of equal ranks: the lowest process.
+    if let Some((_, cause)) = causes.into_iter().min_by_key(|(rank, _)| *rank) {
+        return Err(cause);
+    }
+    let mut sinks: Vec<SinkOutput<Vec<u8>>> = Vec::new();
+    let mut processes: Vec<ProcessRun> = Vec::with_capacity(done.len());
+    for (outputs, measured) in done {
+        sinks.extend(
+            outputs
+                .into_iter()
+                .map(|(task, out)| SinkOutput { task, out }),
+        );
+        processes.push(measured);
+    }
+    // In plan order, as `run_native` gives them.
+    let order = |task: u32| ids.iter().position(|id| *id == task);
+    sinks.sort_by_key(|sink| order(sink.task));
+    Ok(ProcsRun {
+        sinks,
+        placement: placement.clone(),
+        processes,
+    })
+}

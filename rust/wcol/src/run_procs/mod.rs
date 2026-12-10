@@ -1,10 +1,98 @@
-//! The multiprocess native host: one graph run by several processes, each with its own
-//! workers, on `run_native`'s scheduler, task contract and edges.
+//! The multiprocess native host (`docs/native-host.md` section 9): one graph run by several
+//! processes, each with its own workers, on `run_native`'s scheduler, task contract and edges.
 //!
 //! - **The coordinator places, the processes run.** [`placement`] puts each task on a process
 //!   and splits the budget, a pure function of the plan and the process count, before any
-//!   process starts.
+//!   process starts: a graph over its budget starts none. Each process then reserves its own
+//!   tasks' floors from its share before it opens any (`run_native::prepare`).
+//! - **One runner.** A process runs its part on `run_native`'s threaded executor: an edge
+//!   between two of its tasks is a `run_native` edge, and one to a task elsewhere keeps its
+//!   end here and gives the far half of its queues to the link to that process.
+//! - **One link per pair of processes** (`link`): a Unix socket the coordinator creates and
+//!   both inherit, carrying every edge between them under the same contract: two buffers per
+//!   edge, the end behind the data, a credit per frame, and nothing that grows.
+//! - **A process that dies fails the run with its cause:** its peers' links close before their
+//!   `Bye` and fail their runs, and the coordinator reports the process that ended without a
+//!   report, with its exit status, before the failures it caused.
+//! - **Not yet:** a stall whose wait crosses processes is not detected. A crossing end may
+//!   still wake a task, so a process never counts itself stalled while one is held, and such
+//!   a run hangs.
 
+mod coordinator;
+mod link;
+mod message;
 mod place;
+mod worker;
 
+use std::fmt;
+use std::process::ExitStatus;
+use std::time::Duration;
+
+use crate::run_native::{Memory, NativeError, SinkOutput};
+
+pub use coordinator::{run_procs, start, Procs, Running};
 pub use place::{placement, Placement};
+pub use worker::{serve, usage};
+
+/// A graph's run across processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcsRun {
+    /// Each sink's bytes, in plan order.
+    pub sinks: Vec<SinkOutput<Vec<u8>>>,
+    pub placement: Placement,
+    /// What each process measured, by process.
+    pub processes: Vec<ProcessRun>,
+}
+
+/// What one process measured of its part of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRun {
+    /// Its share of the budget, its tasks' floors, and what its pool granted: engine memory.
+    pub memory: Memory,
+    /// The process's resident peak, from the kernel: what it held, engine memory or not.
+    pub resident_peak: u64,
+    /// From reading its job to its tasks' and links' end.
+    pub run_time: Duration,
+    /// The process's CPU time, user and system, from its start.
+    pub cpu_time: Duration,
+    pub traffic: Traffic,
+}
+
+/// What a process's links carried, summed over its connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub frames_sent: u64,
+    /// Frame bytes, headers not counted.
+    pub bytes_sent: u64,
+    pub credits_sent: u64,
+    pub frames_received: u64,
+    pub bytes_received: u64,
+    /// Time writing to sockets, headers and frames: waiting on a full socket included.
+    pub write_time: Duration,
+    /// Time reading frames' bytes, once their header has come.
+    pub read_time: Duration,
+}
+
+/// Why a run across processes failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcsError {
+    /// Refused before any process started: over its budget, or not a graph.
+    Native(NativeError),
+    /// The processes could not be started.
+    Start(String),
+    /// A process's run failed.
+    Failed { process: u32, error: String },
+    /// A process ended without reporting.
+    Died { process: u32, status: ExitStatus },
+}
+
+impl fmt::Display for ProcsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProcsError::Native(error) => write!(f, "{error}"),
+            ProcsError::Start(error) => write!(f, "starting the processes: {error}"),
+            ProcsError::Failed { process, error } => write!(f, "process {process}: {error}"),
+            ProcsError::Died { process, status } => write!(f, "process {process} died: {status}"),
+        }
+    }
+}

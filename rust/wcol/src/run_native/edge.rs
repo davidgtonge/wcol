@@ -97,8 +97,6 @@ pub(super) struct Moved {
 
 /// The transport's half of an edge whose producer is here and consumer in another process: it
 /// takes what the producer publishes, and gives back each buffer once its bytes are sent.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) struct Sending {
     full: Receiver<Item>,
     free: SyncSender<Box<[u8]>>,
@@ -107,7 +105,6 @@ pub(crate) struct Sending {
 /// The transport's half of an edge whose consumer is here and producer in another process: it
 /// takes each buffer the consumer gives back, and publishes it again once it holds the next
 /// bytes.
-#[allow(dead_code)]
 pub(crate) struct Receiving {
     full: SyncSender<Item>,
     free: Receiver<Box<[u8]>>,
@@ -239,8 +236,6 @@ impl In {
     }
 }
 
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 impl Sending {
     /// What the producer published next, if anything.
     pub fn next(&self) -> Result<Option<Item>, String> {
@@ -253,7 +248,6 @@ impl Sending {
     }
 }
 
-#[allow(dead_code)]
 impl Receiving {
     /// A buffer the consumer gave back, if any: where the next bytes land.
     pub fn free(&self) -> Result<Option<Box<[u8]>>, String> {

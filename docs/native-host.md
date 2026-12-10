@@ -5,8 +5,9 @@ no design round is open. Stages 0 to 3 are built and tested. Stage 4 has measure
 setting, workers. Stage 5's copies are out, but for Workers' scan reads. Native reads, spill
 and sink output use local files (section 5). Stage 6 is built, but for merge fan-in: a
 reducer's floor is its table at its opening size, and each growth past it is granted from the
-budget or spilled for. Outstanding: stage 7, scheduler follow-ups only where measured; and a
-multiprocess host on the same edge contract (section 4). [Status](#status) says what is
+budget or spilled for. Stage 8's multiprocess host is built on the same edge contract
+(section 9), but for detecting a stall across processes. Outstanding: stage 7, scheduler
+follow-ups only where measured. [Status](#status) says what is
 implemented, tested and outstanding, by decision, section and stage, with today's code.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
@@ -39,11 +40,12 @@ of their day.
 | 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
-| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); multiprocess edges outstanding |
+| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); between processes, over a link with a credit per frame (section 9) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`); merge fan-in outstanding |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
 | 8. One runner, two executors | Implemented, tested |
+| 9. Several processes | Implemented, tested; a stall whose wait crosses processes hangs instead of failing |
 
 | Stage | Status |
 | --- | --- |
@@ -55,7 +57,7 @@ of their day.
 | 5. Copies | Implemented, but for Workers' scan reads |
 | 6. More memory on demand | Implemented, tested, but for merge fan-in and a policy for small pools (early grants can leave later reducers short) |
 | 7. Scheduler follow-ups | Outstanding; nothing measured needs one (lock wait under 1 per cent) |
-| 8. Multiprocess host | Outstanding |
+| 8. Multiprocess host | Implemented, tested (section 9); shared memory not built |
 
 ## Why
 
@@ -400,11 +402,11 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   | --- | --- | --- |
   | Single-threaded (`Order`) | its two buffers, whose ownership moves between the ports and the edge's queues | Implemented, tested |
   | Threaded (`Threads`) | the same, through two bounded queues (`sync_channel`, `try_send` and `try_recv` only) | Implemented, tested |
-  | Multiprocess | first bounded IPC carrying WCS frames; later the two buffers in shared memory, with buffer ids and lengths sent instead of bytes | Outstanding |
+  | Multiprocess | each process keeps one of the two buffers; a frame crosses a Unix socket once its consumer has given its buffer back (section 9). Shared memory, with buffer ids and lengths sent instead of bytes, is not built | Implemented, tested |
   | Durable Objects | a bounded stream, over RPC (`DoRpcWcs`) or fetch (`DoFetchWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
 
-  The multiprocess host shares the task and edge contract, not the scheduler: it must not add
-  complexity to the threaded host.
+  The multiprocess host shares the task and edge contract, and runs each process's part on the
+  threaded executor: the threaded host gained one event thread and a count of held ends.
 
 ### 5. Reads, claims and spill: I/O ownership
 
@@ -715,6 +717,78 @@ row on the subsets, the worst spiller) is the case to measure first.
   4 nodes (`clickbench_rows.rs`, `clickbench_aggregates_agree_on_one_two_and_four_nodes`), and
   all 33 against DuckDB at 1, 2, 4 and 8 threads by `npm run bench:scaling`, a benchmark rather
   than a test.
+
+### 9. Several processes
+
+Round three's M (2026-12-10) runs one graph across processes: `run_procs`
+(`wcol/src/run_procs/`), and the `native_procs` command, which runs ClickBench on P processes
+of T workers each (`--host threads` runs the same jobs on one process of P × T workers).
+
+- **The coordinator places, the processes run.** `placement` is a pure function of the plan
+  and the process count (`place.rs`):
+  - A slot's tasks stay together.
+  - Slots are dealt a tier at a time, scans first, the heaviest of a tier first, each to the
+    process holding the least of that tier's weight. A scan weighs its planned units, any
+    other task one. So each process gets its share of every tier, as every tier runs at once.
+  - Each scan claims units from its group's queue in its own process only: claims do not
+    cross processes.
+  - Each process's budget is its tasks' floors plus an equal share of what all floors leave.
+    The budgets sum to the whole. Floors over the budget are refused before any process
+    starts (`ProcsError::Native(OverBudget)`).
+- **Each process runs its part on the threaded executor** (`worker.rs`).
+  - It gets the plan as `encode_execution_plan_wire` writes it, decoded by
+    `decode_execution_plan_wire` beside the encoder, with the placement and its budget.
+  - `run_native::prepare` with `Part::Placed` builds only its tasks. It reserves only their
+    floors from its share, before any task opens.
+  - An edge between two of its tasks is a `run_native` edge. An edge to a task elsewhere keeps
+    its end here and gives the far half of its queues (`Sending`, `Receiving`) to the link to
+    that process. Where the end would wake a task, it rings the link's doorbell instead.
+  - The link wakes tasks, releases ends and fails the run through `outside`, a bounded event
+    channel the executor reads on one more thread. That thread and a count of held ends are
+    all the threaded host gained.
+- **One link per pair of processes** (`link.rs`):
+  - **A Unix socket the coordinator creates and both processes inherit.** The coordinator
+    clears close-on-exec in the child only (`pre_exec`), and closes its own copies once every
+    process has started.
+  - **One writer and one reader per link.** Messages are a nine-byte header: `Data` (a frame's
+    bytes follow), `End`, `Absent`, `Credit` and `Bye`, each naming its edge by its index
+    among the graph's edges.
+  - **Each process keeps one of an edge's two buffers:** the producer's output slot on one
+    side, the consumer's input slot on the other.
+  - **A frame crosses only once its consumer has given its buffer back.** That is a credit,
+    sent back over the link. So the reader always has a buffer to read the frame into,
+    straight from the socket.
+  - **Each edge has at most one frame on the socket.** The writer gives the producer its
+    buffer back once the frame is written.
+  - **The writer's doorbell holds one mark per edge,** so nothing on a link grows.
+  - **The end follows the data:** the writer takes an edge's end from the producer's queue only
+    once every frame before it is sent.
+  - **A frame is copied twice:** into the kernel, and out of it into the consumer's slot. In one
+    process the buffer moves instead.
+- **A process that dies fails the run with its cause.**
+  - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
+    reader stops at `Bye`, and a process exits only once each peer has said it.
+  - A connection that closes before its `Bye` fails the run in that process with
+    `NativeError::Peer`.
+  - The coordinator reads each process's report, and gives the others ten seconds to end once
+    one has failed, then kills them. Every process is reaped.
+  - It reports, in this order: a process that ended without a report (`ProcsError::Died`, with
+    its exit status); then one that failed on its own; then one whose link failed; then one it
+    killed.
+- **Not detected: a stall whose wait crosses processes.**
+  - A crossing end may still wake a task, so a process never counts itself stalled while it
+    holds one. Such a run hangs where `run_native` fails with `Stalled`.
+  - Proposed global check: each process tells the coordinator when every task it has left
+    waits only on crossing ends, and the coordinator fails the run when every process waits so
+    with nothing in flight between them.
+- **Tested** (`wcol/tests/runtime/procs.rs`):
+  - `run_native`'s answers to every ClickBench query on the hits subset, on 1, 2 and 4
+    processes of two workers. Row order is checked as the oracle checks it.
+  - A process killed as the run starts gives `Died` with its signal, and no process is left.
+  - A graph over its budget starts no process.
+  - A hash aggregate on two processes splits its scans and reducers evenly, and each process
+    runs within its share of the budget.
+  - Placement, the budget split, headers, jobs and reports have unit tests.
 
 ## Zero copy, hop by hop
 
@@ -1284,11 +1358,11 @@ implemented and tested (6 without local files); 7 is the floor check without gra
 7. **Scheduler follow-ups, only where stage 4, 5 or 6 shows a need:** time slices,
    reservation, affinity, atomic run states. **Outstanding, and none needed yet:** the
    scheduler's lock is under 1 per cent of step time at eight workers.
-8. **Multiprocess host,** after stage 4 (section 4's edge table). **Outstanding.** Child
-   processes run tasks with the same pool contract; edges are bounded IPC carrying WCS frames
-   first, and later the two buffers in shared memory with buffer ids and lengths sent instead
-   of bytes. It shares the task and edge contract, not the scheduler, and must not add
-   complexity to the threaded host.
+8. **Multiprocess host,** after stage 4 (section 4's edge table). **Implemented, tested**
+   (section 9). Child processes run tasks with the same pool contract on the threaded
+   executor. Edges are bounded IPC carrying WCS frames, a credit per frame. Shared memory,
+   with buffer ids and lengths sent instead of bytes, is not built. Outstanding: a stall
+   whose wait crosses processes is not detected.
 
 ## Tests
 

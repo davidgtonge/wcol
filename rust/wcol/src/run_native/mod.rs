@@ -58,8 +58,6 @@ use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, TaskProgram
 
 use claims::Claims;
 use edge::{In, Out};
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(unused_imports)]
 pub(crate) use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
 use memory::{Floor, Pool};
@@ -67,7 +65,6 @@ pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Spill, SpillDir};
 pub use threads::Threads;
-#[allow(unused_imports)]
 pub(crate) use threads::{outside, Event, Events, Outside};
 use wiring::{wire, TaskPorts, Wiring};
 
@@ -360,8 +357,6 @@ pub(crate) struct Prepared<W> {
 }
 
 /// Which of a graph's tasks this process runs.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) enum Part<'a> {
     /// Every task.
     Whole,
@@ -383,8 +378,6 @@ pub(crate) enum Here {
 }
 
 /// An edge between a task here and a task in another process.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) struct Crossing {
     /// Its index among the graph's edges, the same in every process.
     pub wire: usize,
@@ -396,8 +389,6 @@ pub(crate) struct Crossing {
     pub far: Far,
 }
 
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) enum Far {
     /// The producer is here.
     Sending(Sending),

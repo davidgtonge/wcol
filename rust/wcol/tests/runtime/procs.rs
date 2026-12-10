@@ -1,0 +1,288 @@
+//! The multiprocess host (`run_procs`) runs a graph across processes on `run_native`'s runner:
+//! `run_native`'s answers to the ClickBench queries over the hits subset on 1, 2 and 4
+//! processes of two workers; a process that dies mid-run fails the run with its cause; a graph
+//! over its budget starts no process, and one within it runs each process within its share.
+
+#[path = "../common/jobs.rs"]
+mod jobs;
+
+use std::fs::File;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+
+use jobs::{hits_subset_path, same_answer, BATCH_ROWS};
+use serde_json::Map;
+use wcol::native_job::{footer, json_body, plan, run_job, run_job_on};
+use wcol::run_native::{check_budget, Executor, NativeError, Source, Threads};
+use wcol::run_procs::{run_procs, start, Procs, ProcsError, ProcsRun};
+use wcol_parquet::Plan;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+
+/// Rows an answer may hold, so no answer is cut short.
+const ROW_CAP: u32 = 100_000;
+
+fn procs(processes: u32) -> Procs<'static> {
+    Procs {
+        worker: Path::new(env!("CARGO_BIN_EXE_native_procs")),
+        processes,
+        threads: 2,
+    }
+}
+
+fn hits() -> (PathBuf, File, Plan) {
+    let path = hits_subset_path();
+    let file = File::open(&path).expect("committed hits sample");
+    let footer = footer(&file).unwrap();
+    (path, file, footer)
+}
+
+fn request<'a>(body: &'a str, footer: &Plan, nodes: u32) -> PlanRequest<'a> {
+    PlanRequest {
+        max_nodes: nodes,
+        batch_rows: BATCH_ROWS,
+        body,
+        footers: vec![footer.clone()],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    }
+}
+
+/// `sql`'s JSON job answered on `procs`, each graph run across its processes.
+fn procs_answer(
+    request: &PlanRequest<'_>,
+    job: &JobPlan,
+    path: &Path,
+    procs: &Procs<'_>,
+) -> Result<String, String> {
+    let sources = [path.to_path_buf()];
+    run_job_on(request, job, |exec| {
+        run_procs(exec, &sources, procs, u64::MAX).map_err(|err| err.to_string())
+    })
+    .map(|ran| ran.json)
+}
+
+/// The graph of a JSON job.
+fn graph(job: &JobPlan) -> &ExecutionPlan {
+    match job {
+        JobPlan::Json { exec, .. } => exec,
+        _ => panic!("expected a JSON job"),
+    }
+}
+
+/// Whether `sql`'s row order is checked, as the ClickBench oracle checks it
+/// (`scripts/clickbench-oracle.ts`): it has an ORDER BY whose every key is an output column.
+/// Rows tied on a key that is not an output may come in any order.
+fn order_checked(sql: &str) -> bool {
+    let sql = sql.to_lowercase();
+    let Some(order) = sql.find(" order by ") else {
+        return false;
+    };
+    let select = sql.find("select ").map_or(0, |at| at + "select ".len());
+    let outputs = top_level(&sql[select..sql.find(" from ").unwrap_or(order)]);
+    let keys = sql[order + " order by ".len()..]
+        .split(" limit ")
+        .next()
+        .unwrap_or("");
+    top_level(keys).into_iter().all(|key| {
+        let key = key
+            .trim_end_matches(" desc")
+            .trim_end_matches(" asc")
+            .trim();
+        key.parse::<u32>().is_ok()
+            || outputs.iter().any(|item| {
+                *item == "*"
+                    || *item == key
+                    || item.starts_with(&format!("{key} as "))
+                    || item.ends_with(&format!(" as {key}"))
+            })
+    })
+}
+
+/// `list`'s comma-separated items outside parentheses, trimmed.
+fn top_level(list: &str) -> Vec<&str> {
+    let (mut items, mut depth, mut start) = (Vec::new(), 0, 0);
+    for (at, char) in list.char_indices() {
+        match char {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(list[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(list[start..].trim());
+    items
+}
+
+/// A hash aggregate whose every scan sends to reducers on every process.
+const HASH: &str = "SELECT UserID, COUNT(*), SUM(ResolutionWidth) FROM hits GROUP BY UserID";
+
+#[test]
+fn clickbench_answers_match_run_native_on_one_two_and_four_processes() {
+    let (path, file, footer) = hits();
+    let tsv = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
+    )
+    .unwrap();
+    let (mut ran, mut differ, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for processes in [1, 2, 4] {
+        let nodes = processes * 2;
+        for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
+            let sql = sql.trim().trim_end_matches(';');
+            let body = json_body("hits", sql, ROW_CAP, &Map::new());
+            let request = request(&body, &footer, nodes);
+            let Ok(job) = plan(&request) else {
+                continue;
+            };
+            let threads = Executor::Threads(Threads::new(nodes as usize));
+            let expected = run_job(&[Source::File(&file)], &request, &job, threads, None)
+                .unwrap_or_else(|err| panic!("{label}: {err}"))
+                .json;
+            match procs_answer(&request, &job, &path, &procs(processes)) {
+                Ok(answer) if same_answer(&answer, &expected, order_checked(sql)) => {
+                    ran.push(format!("{label}@{processes}"))
+                }
+                Ok(answer) => differ.push(format!(
+                    "{label} on {processes}: {sql}\n  procs: {answer:.400}\n  run_native: \
+                     {expected:.400}"
+                )),
+                Err(err) => failed.push(format!("{label} on {processes}: {err}")),
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+    assert!(ran.len() > 100, "{ran:?}");
+}
+
+#[test]
+fn an_order_is_checked_only_when_every_key_is_an_output() {
+    assert!(order_checked(
+        "SELECT a, COUNT(*) AS c FROM t GROUP BY a ORDER BY c DESC LIMIT 10"
+    ));
+    assert!(order_checked("SELECT * FROM t ORDER BY EventTime LIMIT 10"));
+    assert!(order_checked(
+        "SELECT a, SUM(b) FROM t GROUP BY a ORDER BY 2, a LIMIT 3"
+    ));
+    assert!(!order_checked(
+        "SELECT a FROM t ORDER BY EventTime LIMIT 10"
+    ));
+    assert!(!order_checked(
+        "SELECT REPLACE(a, 'x', 'y') AS k FROM t ORDER BY a LIMIT 1"
+    ));
+    assert!(!order_checked("SELECT a, COUNT(*) FROM t GROUP BY a"));
+}
+
+#[test]
+fn a_process_that_dies_fails_the_run_with_its_cause() {
+    let (path, _, footer) = hits();
+    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let job = plan(&request(&body, &footer, 4)).unwrap();
+    let running = start(graph(&job), &[path], &procs(2), u64::MAX).unwrap();
+    // Process 1 dies as process 0 runs, waiting on the edges from it.
+    let pid = running.pids()[1];
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    match running.wait() {
+        Err(ProcsError::Died { process, status }) => {
+            assert_eq!(process, 1);
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+        other => panic!("expected process 1's death, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn a_graph_over_its_budget_starts_no_process() {
+    let (path, _, footer) = hits();
+    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let job = plan(&request(&body, &footer, 4)).unwrap();
+    let floors = check_budget(graph(&job), u64::MAX).unwrap();
+    match start(graph(&job), &[path], &procs(2), floors - 1) {
+        Err(ProcsError::Native(NativeError::OverBudget {
+            floors: over,
+            budget,
+        })) => {
+            assert_eq!((over, budget), (floors, floors - 1));
+        }
+        Err(other) => panic!("expected the budget's refusal, got {other}"),
+        Ok(_) => panic!("a graph over its budget started"),
+    }
+}
+
+#[test]
+fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
+    let (path, file, footer) = hits();
+    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let request = request(&body, &footer, 4);
+    let job = plan(&request).unwrap();
+    let exec = graph(&job);
+    let floors = check_budget(exec, u64::MAX).unwrap();
+    let budget = floors + (64 << 20);
+    let ran: ProcsRun = run_procs(exec, &[path], &procs(2), budget).unwrap();
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        unreachable!()
+    };
+    let kinds = |process: u32| {
+        let mut kinds = [0; 3];
+        for (task, _) in tasks
+            .iter()
+            .zip(&ran.placement.process)
+            .filter(|(_, at)| **at == process)
+        {
+            kinds[match task.program {
+                TaskProgram::Scan(_) => 0,
+                TaskProgram::Reducer(_) => 1,
+                TaskProgram::Finaliser(_) => 2,
+            }] += 1;
+        }
+        kinds
+    };
+    let (zero, one) = (kinds(0), kinds(1));
+    assert_eq!(zero[0] + one[0], 4, "{zero:?} {one:?}");
+    assert_eq!(
+        (zero[0], zero[1]),
+        (one[0], one[1]),
+        "scans and reducers split evenly"
+    );
+    assert_eq!(zero[2] + one[2], 1);
+    assert_eq!(ran.placement.budgets.iter().sum::<u64>(), budget);
+    for (process, measured) in ran.processes.iter().enumerate() {
+        let memory = &measured.memory;
+        assert_eq!(memory.budget, ran.placement.budgets[process]);
+        assert!(
+            memory.floors <= memory.peak && memory.peak <= memory.budget,
+            "{memory:?}"
+        );
+    }
+    let frames: u64 = ran.processes.iter().map(|p| p.traffic.frames_sent).sum();
+    let received: u64 = ran
+        .processes
+        .iter()
+        .map(|p| p.traffic.frames_received)
+        .sum();
+    assert!(
+        frames > 0 && frames == received,
+        "{frames} sent, {received} received"
+    );
+    let threads = Executor::Threads(Threads::new(4));
+    let expected = run_job(&[Source::File(&file)], &request, &job, threads, None).unwrap();
+    let answer = run_job_on(&request, &job, |_| Ok::<_, String>(ran.clone())).unwrap();
+    assert!(same_answer(&answer.json, &expected.json, false));
+}

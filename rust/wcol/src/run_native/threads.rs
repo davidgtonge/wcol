@@ -71,8 +71,6 @@ impl Threads {
 }
 
 /// What a thread outside the executor tells it.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) enum Event {
     /// An edge end of task `at` moved: wake it.
     Wake(usize),
@@ -83,7 +81,6 @@ pub(crate) enum Event {
 }
 
 /// Where threads outside the executor send it [`Event`]s, until the run is over.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct Events(SyncSender<Message>);
 
@@ -96,7 +93,6 @@ pub(crate) struct Outside {
     held: usize,
 }
 
-#[allow(dead_code)]
 enum Message {
     Event(Event),
     /// The run is over: sent by the executor itself.
@@ -105,8 +101,6 @@ enum Message {
 
 /// A channel of `capacity` events from outside the executor, for a run whose `held` crossing
 /// ends may each wake a task until released. A full channel makes its sender wait.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) fn outside(held: usize, capacity: usize) -> (Events, Outside) {
     let (tx, rx) = sync_channel(capacity.max(1));
     let outside = Outside {
@@ -117,7 +111,6 @@ pub(crate) fn outside(held: usize, capacity: usize) -> (Events, Outside) {
     (Events(tx), outside)
 }
 
-#[allow(dead_code)]
 impl Events {
     /// Send `event`: `false` once the run is over, when nothing reads it.
     pub fn send(&self, event: Event) -> bool {

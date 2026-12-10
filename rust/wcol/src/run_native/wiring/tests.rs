@@ -143,7 +143,8 @@ fn each_edges_two_ends_are_one_size() {
             output,
             edge_bytes(
                 wiring.tasks[wire.from].outputs as usize,
-                wiring.tasks[wire.to].inputs as usize
+                wiring.tasks[wire.to].inputs as usize,
+                0
             )
         );
     }

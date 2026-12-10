@@ -691,6 +691,13 @@ impl Config {
         self.emit.as_ref().unwrap_or(self.schema.output())
     }
 
+    /// The least `frame_bytes`: a frame of one widest group, as written. A host sizes the slot
+    /// the reducer writes into from it.
+    pub fn least_frame_bytes(&self) -> usize {
+        let written = self.written();
+        HEADER_BYTES + frame::bytes(written, 1, written.key_fixed(), written.max_sketch_bytes())
+    }
+
     /// The least `io_bytes` for `schema`: one longest run record.
     pub fn min_io_bytes(schema: &Schema) -> usize {
         let sketches = schema.max_sketch_bytes();
@@ -1000,8 +1007,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.emit.is_some() && !pads(out, written) {
         return Err(invalid(Invalid::Emit));
     }
-    let smallest = frame::bytes(written, 1, written.key_fixed(), written.max_sketch_bytes());
-    if !(HEADER_BYTES + smallest..=MAX_FRAME).contains(&config.frame_bytes) {
+    if !(config.least_frame_bytes()..=MAX_FRAME).contains(&config.frame_bytes) {
         return Err(invalid(Invalid::FrameBytes));
     }
     let payload = config.frame_bytes - HEADER_BYTES;

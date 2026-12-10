@@ -1787,6 +1787,43 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     assert!(matches!(refused, Err(why) if why.contains("unknown host")));
 }
 
+/// A reducer's frames are cut to its output edge, which narrows with the finaliser's fan-in:
+/// past 64 reducers to 32 KiB, under one group with two approximate distinct sketches. The
+/// edge holds one widest group, so 128 reducers (counts are powers of two) answer as two do,
+/// and the finaliser's input slots, which share one size, are counted in the budget at it.
+#[test]
+fn many_reducers_carry_their_widest_group() {
+    let file = fixture();
+    let sql = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a, APPROX_COUNT_DISTINCT(d) AS b \
+               FROM t GROUP BY d";
+    let plan = |reducers: u32| json_job(&file, sql, 3, &format!(r#","hashReducers":{reducers}"#));
+    let expected = native_answer(&file, &plan(2), Order::Tiers);
+    for reducers in [64, 128] {
+        let plan = plan(reducers);
+        let JobPlan::Json { exec, .. } = &plan else {
+            panic!("expected json");
+        };
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            panic!("a graph");
+        };
+        assert_eq!(
+            tasks.iter().filter(|task| is_reducer(task)).count(),
+            reducers as usize
+        );
+        assert_eq!(
+            native_answer(&file, &plan, Order::Tiers),
+            expected,
+            "{reducers}"
+        );
+        let floors = check_budget(exec, u64::MAX).unwrap();
+        // The root alone holds a slot of at least 32 KiB for each reducer.
+        assert!(
+            floors > u64::from(reducers) * (32 << 10),
+            "{reducers}: {floors}"
+        );
+    }
+}
+
 /// The host sums each task's floor before it opens any, and refuses a graph over its budget
 /// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
 #[test]

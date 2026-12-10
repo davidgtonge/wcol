@@ -267,12 +267,14 @@ fn park(run: Run) -> Run
   native edge uses the smaller of the two port-budget shares:
 
   ```text
-  edge_bytes = min(OUTPUT_SLOTS share of the producer, INPUT_SLOTS share of the consumer)
+  edge_bytes = max(min(OUTPUT_SLOTS share of the producer, INPUT_SLOTS share of the consumer),
+                   the producer's least frame)
   ```
 
-  An edge's bytes are a stream that a slot may cut anywhere, as RPC chunks cut it on Workers.
-  So whatever a producer's slot holds fits the consumer's, because they are the same size.
-  Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
+  Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
+  consumer's, because they are the same size. A reducer's least frame is one widest group
+  (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
+  the 32 KiB share at 65 to 128 reducers would not hold. Built as `port_budget::edge_bytes`. A task's ports of a kind share one size, so `run_native`
   refuses a task whose edges of a kind disagree, as a bad graph.
 - **Memory grows with tasks, not with scans × reducers.**
   - Each task's ports share fixed totals, so all edge buffers together take at most
@@ -531,12 +533,12 @@ approved, with the changes below folded in.
   ```
 
   - **Producer side:** done. `Combiner::next_frame_into` writes each frame straight into the
-    slot, and the combiner's own frame buffer is gone (2026-12-08). The scan task's `Rows` output goes through the WCS egress, which
-    also allocates two `Vec`s for each frame (the egress work deferred on 2026-12-05).
+    slot, and the combiner's own frame buffer is gone (2026-12-08). Reducer frames and row
+    frames are encoded straight into their output slots too (B, 2026-12-10, copies 3 and 4).
   - **Consumer side:** done (2026-12-10). The reducer is lent each input slot, and decodes
-    from it in place, borrowing keys and sketches there (`native-frames.md`). Only a frame a
-    slot's end cuts is copied, into the stream's own buffer: on the 500k subset 0.38 MiB of the
-    66.6 MiB the reducers and finalisers read. Cutting frames to the edge (below) removes it.
+    from it in place, borrowing keys and sketches there (`native-frames.md`), and row frames
+    are decoded where they lie (B, copy 5). Frames are cut to the edge (below), so no frame is
+    carried across slots.
   - **The target needs slots that hold whole frames,** and a frame never split across two
     slots. Today `MAX_FRAME` is 65,568 bytes (64 KiB of payload and a 32-byte header), and
     edge buffers are 16 to 64 KiB, so no edge holds the largest frame.
@@ -546,7 +548,9 @@ approved, with the changes below folded in.
       size, so its payload is at most `edge_bytes − 32`. This is plan data, set where the edge
       size is.
     - Stage 5 checks that every frame kind can be cut that small, such as string parts and
-      sketches, and sets a minimum edge size if one cannot.
+      sketches, and sets a minimum edge size if one cannot. **Done:** B cut every frame to its
+      edge (2026-12-10); a reducer's group cannot be cut, so its output edge has a floor of one
+      widest group (`edge_bytes` above).
     - The cut belongs in the combiner, as a frame cap it takes at open, with the scan task
       passing its edge's size (the scanner session, 2026-12-06). The scan task copies whole
       frames into slots and refuses at open a slot smaller than its largest frame
@@ -818,15 +822,18 @@ approved, with the changes below folded in.
      - spill bytes;
      - cache misses.
      - Hardware counters where the platform gives them (`perf` on Linux).
-5. **Copies:**
-   - frames encoded straight into output slots;
+5. **Copies:** **done 2026-12-10** but for the scan's read on Workers.
+   - frames encoded straight into output slots: **done** for combiner frames (2026-12-08) and
+     reducer and row frames (B, copies 3 and 4);
    - the reducer decoding from its input slot: **done 2026-12-10,** with the streaming
      finaliser. The pool lends each a full input slot, and its stream reads frames where they
      lie. It copies only a frame a slot's end cuts, carried into its own buffer until the next
      slot completes it;
    - the native host reading straight into the scan's read buffer: **done 2026-12-10;**
-   - the WCS egress building row frames in place;
-   - frames cut to each edge's buffer size, so every slot holds whole frames.
+   - the WCS egress building row frames in place, and its ingress decoding them in place:
+     **done** (B, copies 4 and 5);
+   - frames cut to each edge's buffer size, so every slot holds whole frames: **done** (B),
+     with a reducer's output edge floored at one widest group (F).
    - Re-measure stage 4's baseline settings.
 6. **More memory on demand, after stage 4 has priced a spill** (section 6):
    - in reducer v2: `Grow { op, extra_bytes, temporary_bytes }`, a full table that says

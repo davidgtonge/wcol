@@ -36,34 +36,6 @@ pub trait IterativeKernel {
     fn decode_partial(&self, bytes: &[u8]) -> Result<Self::Partial, Self::Error>;
 }
 
-/// Merge partials in deterministic bounded fan-in levels. Input order is preserved so
-/// retries and differently sized batches use the same merge tree when their leaves match.
-pub fn merge_tree<K: IterativeKernel>(
-    kernel: &K,
-    mut partials: Vec<K::Partial>,
-    fan_in: usize,
-) -> Result<Option<K::Partial>, K::Error> {
-    assert!(
-        fan_in >= 2,
-        "iterative reduction fan-in must be at least two"
-    );
-    while partials.len() > 1 {
-        let mut next = Vec::with_capacity(partials.len().div_ceil(fan_in));
-        let mut group = partials.into_iter();
-        loop {
-            let Some(mut merged) = group.next() else {
-                break;
-            };
-            for partial in group.by_ref().take(fan_in - 1) {
-                merged = kernel.merge(merged, partial)?;
-            }
-            next.push(merged);
-        }
-        partials = next;
-    }
-    Ok(partials.pop())
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansConfig {
     pub clusters: usize,
@@ -629,20 +601,5 @@ mod tests {
             kernel.seeded_centroids(&sample, 42).unwrap(),
             kernel.seeded_centroids(&sample, 42).unwrap()
         );
-    }
-
-    #[test]
-    fn merge_tree_reduces_with_bounded_fan_in() {
-        let kernel = kernel(1, 1);
-        let partials = (1..=9)
-            .map(|value| KMeansPartial {
-                sums: vec![f64::from(value)],
-                counts: vec![1],
-                inertia: 0.0,
-            })
-            .collect();
-        let merged = merge_tree(&kernel, partials, 3).unwrap().unwrap();
-        assert_eq!(merged.sums, vec![45.0]);
-        assert_eq!(merged.counts, vec![9]);
     }
 }

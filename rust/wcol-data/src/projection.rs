@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::batch::{FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
+use crate::{DictionaryValues, OwnedWcolBatch};
 
 /// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
@@ -18,30 +19,6 @@ pub const PROJ_KIND_UTF8: u8 = 5;
 pub const PROJ_NULL_BITMAP: u8 = 1;
 /// All rows valid; no null bytes in section.
 pub const PROJ_NULL_ALL_VALID: u8 = 2;
-
-pub enum DecodedProjectionColumn {
-    I64 {
-        id: u32,
-        values: Vec<i64>,
-        nulls: Vec<u8>,
-    },
-    F64 {
-        id: u32,
-        values: Vec<f64>,
-        nulls: Vec<u8>,
-    },
-    DictId {
-        id: u32,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    Utf8 {
-        id: u32,
-        offsets: Vec<u32>,
-        bytes: Vec<u8>,
-        nulls: Vec<u8>,
-    },
-}
 
 fn dict_id_value_width(ids: &[u32]) -> u8 {
     let max = ids.iter().copied().max().unwrap_or(0);
@@ -352,8 +329,8 @@ pub fn is_valid_bitmap(bitmap: &[u8], row: usize) -> bool {
 /// Write the body of `batch`'s rows `rows` at the start of `out`, a column at a time, and
 /// return its length, [`projection_body_byte_len`]. Numbers come at their physical width and
 /// are widened here, once, as they are written: the body holds integers sign-extended from the
-/// narrowest width that fits them and floats as `f64`, so its readers
-/// ([`DecodedProjectionColumn`]) see `i64` and `f64` whatever the source's width.
+/// narrowest width that fits them and floats as `f64`, so its reader ([`decode_projection`])
+/// sees `i64` and `f64` whatever the source's width.
 pub fn write_projection(
     batch: WcolBatch<'_>,
     rows: Range<usize>,
@@ -434,7 +411,12 @@ fn write_nulls_into(out: &mut [u8], nulls: &[u8], null_encoding: u8) {
     }
 }
 
-pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectionColumn>> {
+/// The batch a projection `body` holds, its columns decoded straight into it; `dictionary`
+/// gives a dictionary column's values by its column id.
+pub fn decode_projection(
+    body: &[u8],
+    mut dictionary: impl FnMut(u32) -> WcolResult<DictionaryValues>,
+) -> WcolResult<OwnedWcolBatch> {
     if body.len() < 16 || (&body[..8] != PROJ_MAGIC && &body[..8] != PROJ_MAGIC_V2) {
         return Err(WcolError::from("invalid projection magic"));
     }
@@ -445,7 +427,7 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
     if col_count > (body.len() - 16) / 16 {
         return Err(WcolError::from("truncated projection header"));
     }
-    let mut out = Vec::with_capacity(col_count);
+    let mut out = OwnedWcolBatch::empty();
     for index in 0..col_count {
         let cursor = 16 + index * 16;
         let col_id = u32::from_le_bytes(body[cursor..cursor + 4].try_into().unwrap());
@@ -463,14 +445,9 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
         }
 
         if kind == PROJ_KIND_UTF8 {
-            out.push(decode_utf8_column(
-                body,
-                col_id,
-                offset,
-                section_len,
-                null_encoding,
-                rows,
-            )?);
+            let (offsets, bytes, nulls) =
+                decode_utf8_column(body, offset, section_len, null_encoding, rows)?;
+            out.push_utf8_column(col_id, offsets, bytes, nulls);
             continue;
         }
         let vw = value_width;
@@ -499,11 +476,7 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
                     values.push(read_i64_sign_ext(body, offset + row * vw as usize, vw));
                 }
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push(DecodedProjectionColumn::I64 {
-                    id: col_id,
-                    values,
-                    nulls,
-                });
+                out.push_i64_column(col_id, values, nulls);
             }
             PROJ_KIND_DICT_ID => {
                 let mut ids = Vec::with_capacity(rows);
@@ -511,11 +484,7 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
                     ids.push(read_dict_id(body, offset + row * vw as usize, vw));
                 }
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push(DecodedProjectionColumn::DictId {
-                    id: col_id,
-                    ids,
-                    nulls,
-                });
+                out.push_dict_id_column(col_id, ids, nulls, dictionary(col_id)?);
             }
             PROJ_KIND_F64 => {
                 let mut values = Vec::with_capacity(rows);
@@ -524,26 +493,24 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
                     values.push(f64::from_le_bytes(body[at..at + 8].try_into().unwrap()));
                 }
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push(DecodedProjectionColumn::F64 {
-                    id: col_id,
-                    values,
-                    nulls,
-                });
+                out.push_f64_column(col_id, values, nulls);
             }
             _ => return Err(WcolError::from("unsupported projection column kind")),
         }
     }
+    // A body without columns has no rows to keep.
+    out.set_row_count(if col_count == 0 { 0 } else { rows })?;
     Ok(out)
 }
 
+/// A text section's offsets, bytes and nulls.
 fn decode_utf8_column(
     body: &[u8],
-    col_id: u32,
     offset: usize,
     section_len: usize,
     null_encoding: u8,
     rows: usize,
-) -> WcolResult<DecodedProjectionColumn> {
+) -> WcolResult<(Vec<u32>, Vec<u8>, Vec<u8>)> {
     let offsets_bytes = rows
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
@@ -580,12 +547,7 @@ fn decode_utf8_column(
     let bytes = body[bytes_at..bytes_at + byte_len].to_vec();
     let null_raw = &body[offset + values_bytes..offset + section_len];
     let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-    Ok(DecodedProjectionColumn::Utf8 {
-        id: col_id,
-        offsets,
-        bytes,
-        nulls,
-    })
+    Ok((offsets, bytes, nulls))
 }
 
 fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
@@ -610,7 +572,21 @@ fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<V
 mod tests {
     use super::*;
 
-    use crate::{DictRef, Entries};
+    use crate::{DictEntries, DictRef, Entries};
+
+    /// `body`'s first column, decoded: dictionary columns get an empty dictionary.
+    fn decode_first(body: &[u8], check: impl FnOnce(WcolColumn<'_>)) {
+        let batch = decode_projection(body, |column| {
+            Ok(DictionaryValues {
+                scope: 0,
+                column,
+                entries: DictEntries::byte_arrays::<&[u8]>(&[]),
+            })
+        })
+        .unwrap();
+        let mut columns = Vec::new();
+        check(batch.view_with(&mut columns).columns[0]);
+    }
 
     /// The body of every row of `columns`, as long as it was sized.
     fn encode_projection_columns(columns: &[WcolColumn<'_>]) -> WcolResult<Vec<u8>> {
@@ -752,16 +728,15 @@ mod tests {
         assert_eq!(body[22], PROJ_NULL_ALL_VALID);
         assert_eq!(section_len, 32_768);
         assert_eq!(offset + section_len, body.len());
-        let decoded = decode_projection_columns(&body).unwrap();
-        match &decoded[0] {
-            DecodedProjectionColumn::DictId { ids: back, .. } => {
+        decode_first(&body, |column| match column {
+            WcolColumn::DictId { ids: back, .. } => {
                 assert_eq!(back.len(), rows);
                 assert_eq!(back[0], 0);
                 assert_eq!(back[17], 17);
                 assert_eq!(back[18], 0);
             }
             _ => panic!("expected dict column"),
-        }
+        });
     }
 
     #[test]
@@ -771,13 +746,10 @@ mod tests {
             let nulls = [1u8, 1];
             let body = encode_projection_columns(&[dict_ids(0, &ids, &nulls)]).unwrap();
             assert_eq!(body[21], expected_w);
-            let decoded = decode_projection_columns(&body).unwrap();
-            match &decoded[0] {
-                DecodedProjectionColumn::DictId { ids: back, .. } => {
-                    assert_eq!(back[1], max_id);
-                }
+            decode_first(&body, |column| match column {
+                WcolColumn::DictId { ids: back, .. } => assert_eq!(back[1], max_id),
                 _ => panic!("dict"),
-            }
+            });
         }
     }
 
@@ -802,10 +774,10 @@ mod tests {
         let body = encode(ints(IntValues::I32(&int32)));
         assert_eq!(body, encode(ints(IntValues::I64(&wide))));
         assert_eq!(body[21], 4, "INT32 extremes need four bytes");
-        match &decode_projection_columns(&body).unwrap()[0] {
-            DecodedProjectionColumn::I64 { values, .. } => assert_eq!(values[..], wide),
+        decode_first(&body, |column| match column {
+            WcolColumn::I64 { values, .. } => assert_eq!(values, IntValues::I64(&wide)),
             _ => panic!("i64"),
-        }
+        });
         let bools = [1u8, 0, 0, 1];
         let wide = bools.map(i64::from);
         let body = encode(ints(IntValues::Bools(&bools)));
@@ -838,11 +810,10 @@ mod tests {
             }])
             .unwrap();
             assert_eq!(body[21], expected_w, "value {value}");
-            let decoded = decode_projection_columns(&body).unwrap();
-            match &decoded[0] {
-                DecodedProjectionColumn::I64 { values: back, .. } => assert_eq!(back[0], value),
+            decode_first(&body, |column| match column {
+                WcolColumn::I64 { values: back, .. } => assert_eq!(back.get(0), value),
                 _ => panic!("i64"),
-            }
+            });
         }
     }
 }

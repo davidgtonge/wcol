@@ -66,14 +66,6 @@ impl PlainCol {
     }
 }
 
-/// Order every row of `batches` by `keys`.
-pub fn sort_row_batches(
-    batches: &[OwnedWcolBatch],
-    keys: &[RowSortKey],
-) -> Result<OwnedWcolBatch, String> {
-    sort_rows(batches, keys)
-}
-
 pub fn sort_rows(
     batches: &[OwnedWcolBatch],
     keys: &[RowSortKey],
@@ -111,7 +103,7 @@ pub fn rows_by_id(
     let mut view = Vec::new();
     for batch in batches {
         let columns = batch.view_with(&mut view).columns;
-        let ids = || columns.iter().map(column_id);
+        let ids = || columns.iter().map(WcolColumn::column);
         match groups
             .iter_mut()
             .find(|(seen, _)| seen.iter().copied().eq(ids()))
@@ -184,7 +176,7 @@ fn plain_rows<'a>(
         for row in 0..view.row_count {
             selected.push(mask.is_selected(row));
             for (slot, col) in view.columns.iter().enumerate() {
-                if column_id(col) != columns[slot].id {
+                if col.column() != columns[slot].id {
                     return Err("sort batches have different columns".to_string());
                 }
                 push_cell(&mut columns[slot], col, row)?;
@@ -249,7 +241,7 @@ fn column_kinds<'a>(
                 .iter()
                 .map(|col| {
                     Ok(ColumnEvidence {
-                        id: column_id(col),
+                        id: col.column(),
                         kind: resolved_data(col)?,
                         saw_i64: false,
                         integer_text: true,
@@ -262,7 +254,7 @@ fn column_kinds<'a>(
             return Err("sort batches have different columns".to_string());
         }
         for (seen, col) in evidence.iter_mut().zip(view.columns) {
-            if column_id(col) != seen.id {
+            if col.column() != seen.id {
                 return Err("sort batches have different columns".to_string());
             }
             match col {
@@ -590,15 +582,6 @@ pub(crate) fn push_ordered<'a>(
         }
     }
     Ok(())
-}
-
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
-    }
 }
 
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact

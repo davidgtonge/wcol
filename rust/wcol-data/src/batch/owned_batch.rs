@@ -1,6 +1,6 @@
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
-    pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
+    pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
@@ -168,35 +168,6 @@ impl OwnedWcolBatch {
             bytes,
             nulls,
         });
-    }
-
-    /// This batch with its large integer and float dictionary columns as plain values, or
-    /// `None` when it has none. A hash exchange sends each partition a small share of the
-    /// rows but the whole row-group dictionary, which the receiver keeps per producer. A
-    /// dictionary with more entries than the batch has rows costs more than its values
-    /// (eg. near-unique `WatchID`); a small one (eg. `RegionID`) stays cheaper as ids.
-    /// Byte dictionaries stay: their entries can be much wider than an id.
-    pub fn with_numeric_dicts_expanded(&self) -> Result<Option<Self>, String> {
-        let rows = self.row_count;
-        let numeric: Vec<u32> = self
-            .columns
-            .iter()
-            .filter_map(|col| match col {
-                OwnedColumn::DictId { column, dict, .. }
-                    if dict.as_entries().kind() != EntryKind::Bytes
-                        && dict.entry_count() > rows =>
-                {
-                    Some(*column)
-                }
-                _ => None,
-            })
-            .collect();
-        if numeric.is_empty() {
-            return Ok(None);
-        }
-        let mut out = self.clone();
-        out.expand_dicts(&numeric)?;
-        Ok(Some(out))
     }
 
     /// Replace the dictionary columns `columns` with their plain values.

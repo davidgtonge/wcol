@@ -464,7 +464,6 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "compact-parquet-thrift",
- "dlmalloc",
  "serde",
  "serde_json",
  "wcol-aggregate",

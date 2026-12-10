@@ -4,9 +4,6 @@ use super::wcol_batch::{
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{is_set, SelectionMask};
 
-/// `(column, values, nulls)` of one i64 column moved out of a batch.
-pub type I64Column = (u32, Vec<i64>, Vec<u8>);
-
 /// `(column, offsets, bytes, nulls)` of a UTF-8 column, borrowed for appending.
 type Utf8ColumnMut<'a> = (
     &'a mut u32,

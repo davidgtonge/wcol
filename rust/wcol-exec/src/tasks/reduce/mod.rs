@@ -64,8 +64,7 @@ pub(crate) struct EmitPad {
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7), so
-/// v2's drivers must stay `Send`. The session is not yet: the engine's driver holds its spill
-/// bridge in an `Rc`, until cut-over deletes it.
+/// the task must stay `Send`.
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<ReducerV2>();

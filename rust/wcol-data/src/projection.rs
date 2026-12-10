@@ -1,6 +1,6 @@
 //! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
 
-use crate::batch::{I64Column, WcolBatch, WcolColumn};
+use crate::batch::{WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 
 /// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
@@ -64,14 +64,6 @@ pub enum DecodedProjectionColumn {
         bytes: Vec<u8>,
         nulls: Vec<u8>,
     },
-}
-
-fn legacy_value_width(kind: u8) -> usize {
-    match kind {
-        PROJ_KIND_DICT_ID => 4,
-        PROJ_KIND_I64 => 8,
-        _ => 8,
-    }
 }
 
 fn dict_id_value_width(ids: &[u32]) -> u8 {
@@ -539,39 +531,6 @@ fn write_nulls_into(out: &mut [u8], nulls: &[u8], null_encoding: u8) {
     }
 }
 
-/// Legacy layout for callers that expect widened i64 + byte nulls per row.
-pub fn encode_i64_columns(columns: &[(u32, &[i64], &[u8])]) -> WcolResult<Vec<u8>> {
-    let rows = columns.first().map(|(_, v, _)| v.len()).unwrap_or(0);
-    let header = 16 + columns.len() * 16;
-    let body = columns.len() * (rows * 8 + rows);
-    let mut out = vec![0u8; header + body];
-    out[..8].copy_from_slice(PROJ_MAGIC);
-    out[8..12].copy_from_slice(&(rows as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(columns.len() as u32).to_le_bytes());
-    let mut section_offset = header;
-    for (index, (column, values, nulls)) in columns.iter().enumerate() {
-        if values.len() != rows || nulls.len() != rows {
-            return Err(WcolError::from("projection columns differ in length"));
-        }
-        let section_len = rows * 8 + rows;
-        let cursor = 16 + index * 16;
-        out[cursor..cursor + 4].copy_from_slice(&column.to_le_bytes());
-        out[cursor + 4] = PROJ_KIND_I64;
-        out[cursor + 5] = 0;
-        out[cursor + 6] = 0;
-        out[cursor + 7] = 0;
-        out[cursor + 8..cursor + 12].copy_from_slice(&(section_offset as u32).to_le_bytes());
-        out[cursor + 12..cursor + 16].copy_from_slice(&(section_len as u32).to_le_bytes());
-        for (row, value) in values.iter().enumerate() {
-            let at = section_offset + row * 8;
-            out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        out[section_offset + rows * 8..section_offset + section_len].copy_from_slice(nulls);
-        section_offset += section_len;
-    }
-    Ok(out)
-}
-
 pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectionColumn>> {
     if body.len() < 16 || (&body[..8] != PROJ_MAGIC && &body[..8] != PROJ_MAGIC_V2) {
         return Err(WcolError::from("invalid projection magic"));
@@ -611,11 +570,7 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
             )?);
             continue;
         }
-        let (vw, legacy) = if value_width == 0 && null_encoding == 0 {
-            (legacy_value_width(kind) as u8, true)
-        } else {
-            (value_width, false)
-        };
+        let vw = value_width;
         let width_ok = match kind {
             PROJ_KIND_I64 => matches!(vw, 1 | 2 | 4 | 8),
             PROJ_KIND_F64 => vw == 8,
@@ -638,14 +593,9 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
             PROJ_KIND_I64 => {
                 let mut values = Vec::with_capacity(rows);
                 for row in 0..rows {
-                    if legacy {
-                        let at = offset + row * 8;
-                        values.push(i64::from_le_bytes(body[at..at + 8].try_into().unwrap()));
-                    } else {
-                        values.push(read_i64_sign_ext(body, offset + row * vw as usize, vw));
-                    }
+                    values.push(read_i64_sign_ext(body, offset + row * vw as usize, vw));
                 }
-                let nulls = decode_nulls(null_raw, null_encoding, rows, legacy)?;
+                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
                 out.push(DecodedProjectionColumn::I64 {
                     id: col_id,
                     values,
@@ -655,14 +605,9 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
             PROJ_KIND_DICT_ID => {
                 let mut ids = Vec::with_capacity(rows);
                 for row in 0..rows {
-                    if legacy {
-                        let at = offset + row * 4;
-                        ids.push(u32::from_le_bytes(body[at..at + 4].try_into().unwrap()));
-                    } else {
-                        ids.push(read_dict_id(body, offset + row * vw as usize, vw));
-                    }
+                    ids.push(read_dict_id(body, offset + row * vw as usize, vw));
                 }
-                let nulls = decode_nulls(null_raw, null_encoding, rows, legacy)?;
+                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
                 out.push(DecodedProjectionColumn::DictId {
                     id: col_id,
                     ids,
@@ -675,7 +620,7 @@ pub fn decode_projection_columns(body: &[u8]) -> WcolResult<Vec<DecodedProjectio
                     let at = offset + row * 8;
                     values.push(f64::from_le_bytes(body[at..at + 8].try_into().unwrap()));
                 }
-                let nulls = decode_nulls(null_raw, null_encoding, rows, legacy)?;
+                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
                 out.push(DecodedProjectionColumn::F64 {
                     id: col_id,
                     values,
@@ -731,7 +676,7 @@ fn decode_utf8_column(
     let bytes_at = offset + header;
     let bytes = body[bytes_at..bytes_at + byte_len].to_vec();
     let null_raw = &body[offset + values_bytes..offset + section_len];
-    let nulls = decode_nulls(null_raw, null_encoding, rows, false)?;
+    let nulls = decode_nulls(null_raw, null_encoding, rows)?;
     Ok(DecodedProjectionColumn::Utf8 {
         id: col_id,
         offsets,
@@ -740,18 +685,7 @@ fn decode_utf8_column(
     })
 }
 
-fn decode_nulls(
-    null_raw: &[u8],
-    null_encoding: u8,
-    rows: usize,
-    legacy: bool,
-) -> WcolResult<Vec<u8>> {
-    if legacy {
-        if null_raw.len() < rows {
-            return Err(WcolError::from("projection nulls truncated"));
-        }
-        return Ok(null_raw[..rows].to_vec());
-    }
+fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
     match null_encoding {
         PROJ_NULL_ALL_VALID => Ok(vec![1u8; rows]),
         PROJ_NULL_BITMAP => {
@@ -765,30 +699,8 @@ fn decode_nulls(
             }
             Ok(out)
         }
-        0 => {
-            if null_raw.len() < rows {
-                return Err(WcolError::from("projection nulls truncated"));
-            }
-            Ok(null_raw[..rows].to_vec())
-        }
         _ => Err(WcolError::from("unsupported null encoding")),
     }
-}
-
-pub fn decode_projection_i64_columns(body: &[u8]) -> WcolResult<Vec<I64Column>> {
-    let cols = decode_projection_columns(body)?;
-    let mut out = Vec::new();
-    for col in cols {
-        match col {
-            DecodedProjectionColumn::I64 { id, values, nulls } => out.push((id, values, nulls)),
-            DecodedProjectionColumn::F64 { .. }
-            | DecodedProjectionColumn::DictId { .. }
-            | DecodedProjectionColumn::Utf8 { .. } => {
-                return Err(WcolError::from("projection column is not i64"));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Incremental flush of a frame already written into `scratch`.
@@ -1008,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn i64_width_and_legacy_roundtrip() {
+    fn i64_width_roundtrip() {
         let cases: &[(i64, u8)] = &[
             (42, 1),
             (-128, 1),
@@ -1034,12 +946,6 @@ mod tests {
                 _ => panic!("i64"),
             }
         }
-
-        let legacy = encode_i64_columns(&[(0, &[9i64, -1][..], &[1, 0][..])]).unwrap();
-        assert_eq!(legacy[21], 0);
-        let decoded = decode_projection_i64_columns(&legacy).unwrap();
-        assert_eq!(decoded[0].1, vec![9, -1]);
-        assert_eq!(decoded[0].2, vec![1, 0]);
     }
 
     #[test]

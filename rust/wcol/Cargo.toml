@@ -5,19 +5,11 @@ edition = "2021"
 description = "Native entry points: run_native, the bench and CLI binaries, the allocator probe and the end-to-end tests"
 license = "MIT"
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
 wcol-plan = { path = "../wcol-plan" }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-dlmalloc = { version = "0.2", features = ["global"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -42,9 +34,6 @@ path = "tests/runtime/clickbench_exec_group.rs"
 [[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
-[[test]]
-name = "legacy_paths_removed"
-path = "tests/runtime/legacy_paths_removed.rs"
 [[test]]
 name = "page_compact"
 path = "tests/runtime/page_compact.rs"

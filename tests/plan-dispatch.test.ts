@@ -112,8 +112,10 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
         let expected: string | undefined;
         for (const nodeCount of [1, 2, 4]) {
           reader.reset();
-          const result = await runPlannedQuery(wasm, planHits(wasm.coordinator, sql, { size: reader.size, footer }, nodeCount), reader.read);
-          const json = resultJson(wasm.coordinator, planned, result.rows);
+          // Each node count places its root apart, so each result is read with its own plan.
+          const plan = planHits(wasm.coordinator, sql, { size: reader.size, footer }, nodeCount);
+          const result = await runPlannedQuery(wasm, plan, reader.read);
+          const json = resultJson(wasm.coordinator, plan, result.rows);
           if (!expected) expected = json;
           assert.equal(json, expected, `${sql} on ${nodeCount} nodes`);
           assert.equal(reader.stats().calls, result.plannedRequests, `${sql}: reads made`);

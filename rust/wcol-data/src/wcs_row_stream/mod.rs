@@ -64,14 +64,16 @@ pub struct RowBatchWcsEgress {
     staged: VecDeque<Staged>,
     next_sequence: u32,
     stream_ended: bool,
-    /// `(dict_scope, column)` dictionaries already fully queued on this stream.
-    sent_dict_entries: HashMap<(u32, u32), usize>,
-    /// Rows of each `(dict_scope, column)` sent as plain values instead of its dictionary.
-    plain_rows: HashMap<(u32, u32), usize>,
-    /// Partition streams only: scan dictionary id -> partition-local id, per column of
-    /// `sparse_scope`. Cleared when the scan moves to its next row group.
+    /// The dictionary scope of the batch pushed last. What follows is that scope's, by
+    /// column: a batch in another scope forgets it, as the receiver forgets the dictionaries
+    /// of a scope once rows in another arrive (`RowBatchWcsIngress::dicts`).
+    scope: Option<u32>,
+    /// Entries of each column's dictionary already queued.
+    sent_dict_entries: HashMap<u32, usize>,
+    /// Rows of each column sent as plain values instead of its dictionary.
+    plain_rows: HashMap<u32, usize>,
+    /// Partition streams only: scan dictionary id -> partition-local id, per column.
     sparse_ids: HashMap<u32, HashMap<u32, u32>>,
-    sparse_scope: Option<u32>,
     /// Room for a batch's column views, each frame's layout and write building them there.
     /// A view borrows a batch the egress owns, so only the room is kept, empty.
     views: Vec<WcolColumn<'static>>,
@@ -94,10 +96,10 @@ impl RowBatchWcsEgress {
             staged: VecDeque::new(),
             next_sequence: 0,
             stream_ended: false,
+            scope: None,
             sent_dict_entries: HashMap::new(),
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
-            sparse_scope: None,
             views: Vec::new(),
         }
     }
@@ -118,16 +120,17 @@ impl RowBatchWcsEgress {
         !self.staged.is_empty()
     }
 
-    /// One batch of a single (unpartitioned) stream. Each dictionary is sent whole, once,
-    /// but only after the stream has sent as many of its rows as it has entries: until then
-    /// those rows go as plain values. A filtered or limited stream (a late read-back keeps
-    /// one row of a row group) never ships a dictionary it barely uses, and a full scan
-    /// sends at most twice the bytes of the cheaper choice.
+    /// One batch of a single (unpartitioned) stream. Each dictionary is sent whole, once a
+    /// run of its scope, but only after the run has sent as many of its rows as it has
+    /// entries: until then those rows go as plain values. A filtered or limited stream (a late
+    /// read-back keeps one row of a row group) never ships a dictionary it barely uses, and a
+    /// full scan sends at most twice the bytes of the cheaper choice.
     pub fn push_batch(&mut self, mut batch: OwnedWcolBatch) -> WcolResult<()> {
         let partition = 0;
         if self.stream_ended {
             return Err(WcolError::from("WCS stream already ended"));
         }
+        self.enter(batch.dict_scope());
         self.plain_until_dictionary_pays(&mut batch)?;
         let mut columns = mem::take(&mut self.views);
         let view = batch.view_with(&mut columns);
@@ -148,10 +151,21 @@ impl RowBatchWcsEgress {
         self.lay_out_next()
     }
 
+    /// Make `scope` the stream's. A scan's row groups come once each, in order, so a scope
+    /// it leaves is finished. Rows a finaliser forwards interleave their producers' scopes,
+    /// so one can return: it starts over, its dictionary sent again once it pays.
+    fn enter(&mut self, scope: u32) {
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.sent_dict_entries.clear();
+            self.plain_rows.clear();
+            self.sparse_ids.clear();
+        }
+    }
+
     /// Expand each dictionary column of `batch` that is not yet worth sending whole.
     fn plain_until_dictionary_pays(&mut self, batch: &mut OwnedWcolBatch) -> WcolResult<()> {
         let rows = batch.row_count();
-        let scope = batch.dict_scope();
         let mut plain = Vec::new();
         let mut columns = mem::take(&mut self.views);
         for col in batch.view_with(&mut columns).columns {
@@ -161,11 +175,10 @@ impl RowBatchWcsEgress {
             else {
                 continue;
             };
-            let key = (scope, *column);
-            if self.sent_dict_entries.contains_key(&key) {
+            if self.sent_dict_entries.contains_key(column) {
                 continue;
             }
-            let sent = self.plain_rows.entry(key).or_default();
+            let sent = self.plain_rows.entry(*column).or_default();
             if *sent + rows < dictionary.entry_count() {
                 *sent += rows;
                 plain.push(*column);
@@ -193,11 +206,7 @@ impl RowBatchWcsEgress {
             return Err(WcolError::from("WCS stream already ended"));
         }
         let scope = batch.dict_scope();
-        if self.sparse_scope != Some(scope) {
-            // Row groups arrive in order, once each: no later batch references this scope.
-            self.sparse_ids.clear();
-            self.sparse_scope = Some(scope);
-        }
+        self.enter(scope);
         // Frames carry only ids, so the staged batch keeps the scan's dictionary handle.
         let mut chunks = Vec::new();
         batch.remap_dict_ids(|column, ids, nulls, dict| -> WcolResult<()> {
@@ -272,8 +281,7 @@ impl RowBatchWcsEgress {
                 "dictionary scope does not match the batch column",
             ));
         }
-        let key = (scope, column);
-        let sent = self.sent_dict_entries.get(&key).copied().unwrap_or(0);
+        let sent = self.sent_dict_entries.get(&column).copied().unwrap_or(0);
         if sent >= count {
             return Ok(());
         }
@@ -286,7 +294,7 @@ impl RowBatchWcsEgress {
             base: 0,
             partition,
         });
-        self.sent_dict_entries.insert(key, count);
+        self.sent_dict_entries.insert(column, count);
         Ok(())
     }
 
@@ -493,7 +501,12 @@ pub struct RowBatchWcsIngress {
     pub rows_received: u64,
     pub batches_received: u64,
     batches: Vec<OwnedWcolBatch>,
+    /// The dictionaries of the scope the last rows were in, and of the next, whose frames
+    /// come before its rows. Rows in another scope forget the rest, as the sender does
+    /// (`RowBatchWcsEgress::scope`): a decoded batch holds its own, so none is needed again.
     dicts: HashMap<(u32, u32), DictionaryValues>,
+    /// The scope of the last rows.
+    scope: Option<u32>,
 }
 
 impl Default for RowBatchWcsIngress {
@@ -511,6 +524,7 @@ impl RowBatchWcsIngress {
             batches_received: 0,
             batches: Vec::new(),
             dicts: HashMap::new(),
+            scope: None,
         }
     }
 
@@ -536,6 +550,7 @@ impl RowBatchWcsIngress {
             batches_received,
             batches,
             dicts,
+            scope,
         } = self;
         wcs_frame::feed(carry, input, |frame_type, payload| {
             if *stream_complete {
@@ -545,6 +560,10 @@ impl RowBatchWcsIngress {
                 FRAME_DICTIONARY => apply_dictionary_payload(dicts, payload)?,
                 FRAME_DATA_BATCH => {
                     let batch = owned_batch_from_projection_body_with_dicts(payload, dicts)?;
+                    if *scope != Some(batch.dict_scope()) {
+                        *scope = Some(batch.dict_scope());
+                        dicts.retain(|&(dict_scope, _), _| dict_scope == batch.dict_scope());
+                    }
                     *rows_received += batch.row_count() as u64;
                     *batches_received += 1;
                     batches.push(batch);

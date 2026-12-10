@@ -18,7 +18,8 @@
 //!   carried no bytes ends absent, as an unopened stream does on Workers.
 //! - **Order** is tier priority (scans first), or a seeded random choice that also delays each
 //!   read and spill op by a few steps: a simulator of other interleavings.
-//! - **Reads** come from `sources`, claims from [`claims`], and spill runs from memory.
+//! - **Reads** come from `sources`, straight into a scan's read buffer, claims from [`claims`],
+//!   and spill runs from memory.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
@@ -30,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
+use wcol_data::error::WcolResult;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::transport::spill::{
     decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
@@ -213,7 +215,16 @@ impl Edge {
 }
 
 enum Completion {
-    Read { ticket: u32, bytes: Vec<u8> },
+    /// A read of `sources[source][range]`, served when it completes.
+    Read {
+        ticket: u32,
+        source: usize,
+        range: std::ops::Range<usize>,
+    },
+    Claim {
+        ticket: u32,
+        bytes: Vec<u8>,
+    },
     Spill,
 }
 
@@ -467,7 +478,12 @@ impl<'a> Executor<'a> {
         while let Some(completion) = task.completions.pop_front() {
             applied = true;
             let done = match completion {
-                Completion::Read { ticket, bytes } => task.session.complete_read_at(ticket, bytes),
+                Completion::Read {
+                    ticket,
+                    source,
+                    range,
+                } => read(&mut task.session, ticket, &self.sources[source][range]),
+                Completion::Claim { ticket, bytes } => task.session.complete_read_at(ticket, bytes),
                 Completion::Spill => {
                     task.spilling = false;
                     task.session.complete_spill(true)
@@ -531,19 +547,32 @@ impl<'a> Executor<'a> {
             let bytes = unit.unwrap_or(NO_UNIT).to_le_bytes().to_vec();
             self.tasks[at]
                 .completions
-                .push_back(Completion::Read { ticket, bytes });
+                .push_back(Completion::Claim { ticket, bytes });
             return Ok(true);
         }
-        let bytes = self
+        let (source, range) = (
+            source as usize,
+            offset as usize..offset as usize + len as usize,
+        );
+        if self
             .sources
-            .get(source as usize)
-            .and_then(|file| file.get(offset as usize..offset as usize + len as usize))
-            .ok_or_else(|| NativeError::Task {
+            .get(source)
+            .and_then(|file| file.get(range.clone()))
+            .is_none()
+        {
+            return Err(NativeError::Task {
                 task: id,
                 error: format!("read of source {source} at {offset}+{len} is out of range"),
-            })?
-            .to_vec();
-        self.submit(at, Completion::Read { ticket, bytes });
+            });
+        }
+        self.submit(
+            at,
+            Completion::Read {
+                ticket,
+                source,
+                range,
+            },
+        );
         Ok(true)
     }
 
@@ -716,6 +745,21 @@ fn move_edge(
         moved.any = true;
     }
     Ok(moved)
+}
+
+/// Read `bytes` for read `ticket`: straight into the task's own buffer where it has one, so
+/// nothing is copied after the read, else into a buffer the task keeps.
+fn read(session: &mut StreamPoolSession, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
+    match session.read_buffer(ticket)? {
+        Some(room) => {
+            if let Some(room) = room.get_mut(..bytes.len()) {
+                room.copy_from_slice(bytes);
+            }
+            // Refuses more bytes than the buffer had room for.
+            session.read_filled(ticket, bytes.len())
+        }
+        None => session.complete_read_at(ticket, bytes.to_vec()),
+    }
 }
 
 fn task_error(task: u32, err: impl core::fmt::Display) -> NativeError {

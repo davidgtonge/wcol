@@ -240,10 +240,23 @@ impl ScanTask {
         }
     }
 
-    /// The host read the next of `ticket`'s bytes: all of them, or a part.
+    /// The host read the next of `ticket`'s bytes, into a buffer of its own: all of them, or a
+    /// part.
     pub fn complete_read(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), ScanTaskError> {
         self.source
             .complete_read(ticket, bytes)
+            .map_err(ScanTaskError::Scan)
+    }
+
+    /// The rest of read `ticket`'s buffer, where the host reads its next bytes directly.
+    pub fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], ScanTaskError> {
+        self.source.read_buffer(ticket).map_err(ScanTaskError::Scan)
+    }
+
+    /// The host wrote the next `len` of `ticket`'s bytes into [`Self::read_buffer`].
+    pub fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), ScanTaskError> {
+        self.source
+            .read_filled(ticket, len)
             .map_err(ScanTaskError::Scan)
     }
 

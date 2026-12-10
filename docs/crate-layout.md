@@ -339,6 +339,59 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
     - Production lines: 37,310 → 37,328 (+18): `wcol-data` +122 (`Entries`, `DictRef`,
       `DictionaryId`), `wcol-aggregate` +53 (its entry readers), `wcol-exec` −113,
       `wcol-parquet` −23, `wcol-predicate` −21.
+- **Step 8, 2026-12-10: migration names, compatibility paths and obsolete docs**
+  (`008ecf8`..`dba5ebd`, four commits).
+  - Compatibility paths:
+    - `wcol` builds no Wasm. Its cdylib, its dlmalloc, the FFI keep-alive statics and
+      `alloc_track`'s Wasm half are gone.
+    - The projection's legacy i64 layout and byte-null encoding are gone, with `I64Column`.
+    - The planner's refusal of the `host`, `scanner` and `reducer` hints is gone. Such a job
+      now plans as any job does, since hints are read leniently. Before, it was refused.
+    - TypeScript: the old engine's opcodes 13, 15, 16 and 17, the job record's `hashReducer`
+      and `planHashReducer` are gone, along with the I-13 guards against modules that no longer
+      exist.
+  - Names: no identifier, file or module carries the migration's v2 (the list step 4 left for
+    this step). Examples: `OP_SCAN`, `OP_HASH_REDUCER`, `OP_FINALISE`, `PROGRAM_TAG`,
+    `ReduceTask`, `FinaliseTask`, `ScannerSettings`, `Refusal` (`refusal.rs`), `scan_sizes`,
+    the `task_outputs.txt` golden file, `runStreamPool` (`run-stream-pool.ts`),
+    `COORDINATOR_EXPORTS`. The native bench report names its runs `wcol`. Comments say the
+    scanner, the reducer and the finaliser. The following keep their names because they are
+    format versions: Parquet's data page v2, the projection magics `pjv1`/`pjv2`, and the
+    graph wire tags V1 to V3.
+  - Docs:
+    - Deleted: the migration's working records (`scanner-v2-integration.md`,
+      `scanner-v2-lending.md`, `scan-task-tests/`, `loc-audit.md`, `wasm-size.md`).
+    - `architecture.md` lists today's crates and has a glossary of the older notes' names.
+    - README's crate table and codec paragraph are updated.
+    - `AGENTS.md` section 8 names the stream pool and its programs.
+    - The aggregate and Parquet crates' guidelines name their oracles and benchmarks as they
+      are.
+    - Design notes keep their history; their links and crate paths resolve.
+  - Left:
+    - About 90 comments cite the deleted engine as the reference for a rule ("as the engine
+      stamps it"): about 45 in `wcol-aggregate`, about 30 in `wcol-exec`'s finaliser, reduce
+      config and scan sizing, and about 15 in `wcol-parquet`. The Parquet tests' oracle module
+      is `tests/oracle/engine.rs`, the old engine's footer plan. Each comment should state its
+      rule, or name the oracle that keeps it. "The engine" meaning WCOL's Rust core, against
+      its host, stays.
+    - The explainer `05-one-graph-two-hosts.html` names two of the deleted notes.
+  - Measured against step 7:
+    - Rust tests: 778 → 775, all passing. Removed: the legacy-paths test and the two
+      host-hint refusals. Clippy: 27 findings.
+    - `npm test`: 157 → 153 pass, 1 skipped. Removed: the two I-13 guards, the export check
+      and the reducer-choice test.
+    - Native bench: 33 of 33 matched, peaks unchanged (sum 886,388,243 bytes). Compatibility
+      removal against step 7's binary: 455.0 vs 453.9 ms. The rename was 3–4% slower in plain
+      builds (473.9 vs 493.0 ms, Q23 +10 ms). With every function and block aligned
+      (`-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5`) it
+      was 461.5 vs 460.5 ms, Q23 136.7 vs 136.4: the gap was code layout, not the change.
+      Compare suspect commits with aligned builds.
+    - Wasm: node 874,692 → 874,389 bytes (gzipped 344,529 → 344,354), node with gzip pages
+      911,362 → 911,059 (369,325 → 369,172), coordinator 1,478,624 → 1,477,516 (590,042 →
+      589,665).
+    - ClickBench as in the baseline.
+    - Production lines: 37,328 → 37,149 (−179): `wcol` −88, `wcol-data` −78, `wcol-plan` −12,
+      `wcol-exec` −1. Docs: −2,925 lines.
 
 ## Definition of done
 

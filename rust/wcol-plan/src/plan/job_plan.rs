@@ -6,7 +6,8 @@
 
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
-    attach_output_plan, encode_execution_plan_wire, ExecutionPlan, RootOutputKind, TaskProgram,
+    attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
+    RootOutputKind, TaskProgram,
 };
 use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
@@ -201,6 +202,7 @@ pub fn plan_job(
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
             tighten_root_row_cap(&mut exec, *row_cap)?;
+            write_json_at_root(&mut exec, &columns, *row_cap)?;
             Ok(JobPlan::Json {
                 exec,
                 columns,
@@ -676,12 +678,16 @@ pub fn plan_job_late_read(
         request.body,
     )?;
     let objects = table_objects(&ids, &request.footers);
-    let (exec, columns) =
+    let (mut exec, columns) =
         plan_late_read(&sql, &objects, picked, request.batch_rows, &config, output)?;
     let exec = match &job {
         JobRequest::Parquet { bucket, prefix, .. } => {
             let output = late_output_plan(bucket, prefix, request.body);
             attach_output_plan(exec, output, OutputFinalizer::None)?
+        }
+        JobRequest::Json { row_cap, .. } => {
+            write_json_at_root(&mut exec, &columns, *row_cap)?;
+            exec
         }
         _ => exec,
     };

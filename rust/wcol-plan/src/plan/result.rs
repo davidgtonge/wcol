@@ -169,7 +169,8 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
             step @ CoordinatorStep::Limit { .. } => Some(Ok(step)),
             CoordinatorStep::Project(_)
             | CoordinatorStep::Parquet { .. }
-            | CoordinatorStep::RowsById { .. } => None,
+            | CoordinatorStep::RowsById { .. }
+            | CoordinatorStep::Json { .. } => None,
         })
         .collect();
     Some(steps)

@@ -24,6 +24,7 @@ use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
 use wcol_parquet::plan_footer;
+use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
@@ -219,7 +220,7 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
     assert_eq!(root_limit_fetch(&exec), 3, "cap 2 asks the root for 3 rows");
     let (_, out) = run_graph(&file, &exec);
     assert_eq!(
-        rows_json(&columns, &out[0], row_cap).unwrap(),
+        result_json(&exec, &columns, &out[0], row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
 
@@ -250,7 +251,7 @@ fn json_job_caps_rows() {
     assert_eq!(row_cap, 2);
     let (_, out) = run_graph(&file, &exec);
     assert_eq!(
-        rows_json(&columns, &out[0], row_cap).unwrap(),
+        result_json(&exec, &columns, &out[0], row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
 }
@@ -296,7 +297,7 @@ fn scan_export_writes_one_part_per_node() {
         };
         let json = match exec {
             ExecutionPlan::Footer(rows) => rows_json(&columns, &rows, 0).unwrap(),
-            exec => rows_json(&columns, &run_graph(bytes, &exec).1[0], 0).unwrap(),
+            exec => result_json(&exec, &columns, &run_graph(bytes, &exec).1[0], 0).unwrap(),
         };
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         (
@@ -1061,8 +1062,12 @@ fn run_native_writes_the_same_rows_in_every_order() {
             else {
                 panic!("expected json");
             };
+            let root = exec.clone();
             let same: Same = Box::new(move |out| {
-                json_rows(&rows_json(&columns, &out[0], row_cap).unwrap(), !ordered)
+                json_rows(
+                    &result_json(&root, &columns, &out[0], row_cap).unwrap(),
+                    !ordered,
+                )
             });
             cases.push((format!("{sql} on {nodes}"), exec, same));
         }
@@ -1344,7 +1349,7 @@ fn late_answer(
     };
     let (exec, columns) = plan_job_late_read(&request, &run(&exec)).unwrap();
     assert_reads_back(&exec, body);
-    rows_json(&columns, &run(&exec), row_cap).unwrap()
+    result_json(&exec, &columns, &run(&exec), row_cap).unwrap()
 }
 
 /// The job's batches: a late read's pick scans read these, its read-back scans
@@ -1681,7 +1686,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
                 panic!("one root");
             };
             assert_eq!(
-                rows_json(&columns, &root.bytes, row_cap).unwrap(),
+                result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
                 expected,
                 "{hints}, {order:?}"
             );
@@ -1824,7 +1829,7 @@ fn run_native_reads_long_spill_runs_back() {
             panic!("one root");
         };
         assert_eq!(
-            rows_json(&columns, &root.bytes, row_cap).unwrap(),
+            result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
             expected,
             "{order:?}"
         );

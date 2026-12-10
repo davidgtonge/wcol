@@ -6,7 +6,8 @@ folded in. Decision 2's shape of `run_native` was approved on 2026-12-06. Stage 
 Stage 2, the threaded executor, is built (2026-12-10), but for local files: spill, reads and
 Parquet output stay in memory. Stage 3 is built: native plans move cross-slot edges on
 `EdgeTransport::Thread`, `native_run` runs a query, and a graph whose floors exceed the budget
-is refused, though today's floors overstate what tasks open with (stage 3 below). No further design round before stage 4's measurements. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
+is refused, though today's floors overstate what tasks open with (stage 3 below). Stage 4's
+first setting, workers, is measured (stage 4 below): scaling stops at four workers. Stage 6, more memory on demand (section 6), was added on 2026-12-06 at the
 user's request, and its approach approved by review the same day. It is built after stage 4
 has priced a spill.
 
@@ -796,7 +797,48 @@ approved, with the changes below folded in.
      - the plan round-trips;
      - an over-budget plan is refused with its sum;
      - edge sizes match on both ends.
-4. **Measure, one setting at a time from the baseline.**
+4. **Measure, one setting at a time from the baseline.** **Workers measured 2026-12-10,** on
+   the merged tree (B's copies in), with `npm run bench:scaling` (`scripts/native-scaling.ts`):
+   T workers and T scans against DuckDB with `SET threads = T`, fastest of 5, every answer
+   checked against DuckDB's, load 1.35 at the start (an idle machine; the rise to 3 during
+   T=4 and T=8 is the run itself). All 33 queries matched at every T on both files. Totals
+   over the 33 queries, wall ms (speedup):
+
+   | T | 500k WCOL | 500k DuckDB | 2M WCOL | 2M DuckDB | 2M WCOL CPU ms | 2M idle ms | 2M lock ms |
+   | --- | --- | --- | --- | --- | --- | --- | --- |
+   | 1 | 403 | 261 | 1,843 | 1,256 | 1,861 | 0.4 | 0.1 |
+   | 2 | 326 (1.24) | 182 (1.43) | 1,189 (1.55) | 810 (1.55) | 2,058 | 99 | 0.6 |
+   | 4 | 353 (1.14) | 123 (2.11) | 963 (1.92) | 569 (2.21) | 2,358 | 464 | 4.4 |
+   | 8 | 408 (0.99) | 128 (2.03) | 1,076 (1.71) | 436 (2.88) | 2,986 | 2,151 | 25 |
+
+   Q32 on 2M: 243, 139, 105, 92 ms against DuckDB's 108, 91, 47, 32; peak 306 to 504 MiB,
+   no spill, 4,287 to 4,729 edge moves. Q33: 269, 154, 100, 95 against 172, 106, 64, 43; peak
+   284 to 644 MiB. Both scale better than the total (2.6 and 2.8 times at T=8), since their
+   time is in sixteen reducers; peak grows with scans, each holding its own combine tables.
+
+   **Where scaling stops, and why:**
+   - **On 500k, at two workers: too few row groups.** Scans claim whole row groups, and 500k
+     has five (four of 122,880 rows), so no more than four scans do useful work, and queries
+     of a few milliseconds are dominated by work that does not divide. Idle time is 54 per
+     cent of worker time at T=8.
+   - **On 2M, at four:**
+     - *Slower kernels per row past four cores.* For the same work, summed over the 33
+       queries from T=1 to T=8: scan steps 1,968 to 2,359 ms (+20%), the hash lookups and
+       updates +48%, reducer steps 326 to 692 ms (2.1 times, upserts 182 to 388). The machine
+       has four performance cores sharing a 16 MiB L2, then six efficiency cores sharing 4
+       MiB: past four, workers run on slower cores with less cache, and the hash kernels are
+       memory-bound.
+     - *Uneven division.* 17 row groups over 8 scans: a query waits for the scan that takes a
+       third. Idle is 25 per cent of worker time at T=8, 12 at T=4.
+     - *Serial open.* Sessions open on one thread before the workers start: Q32's open goes
+       from 2.7 to 11 ms, Q33's from 3.4 to 18, as scans are added.
+   - **Not the scheduler or the data plane:** time waiting for the scheduler's lock is 25 ms
+     against 2,742 ms of steps at T=8 (under 1 per cent), and frames cross edges without a
+     copy (host read and edge input copies are 0 bytes).
+   - **Next, by the stage's order:** smaller scan units than a row group (or more row groups),
+     opening sessions on the workers, and partitions per worker. The 1 GB `hits_subset` (49
+     row groups) is the next file; it was not run. Full hits needs the user's OK for the
+     DuckDB oracle.
    - **Data:**
      - `hits_subset_500k` for correctness and per-kernel profiles;
      - `hits_subset_2m` and the 1 GB `hits_subset` for scaling;

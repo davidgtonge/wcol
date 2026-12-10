@@ -2,7 +2,6 @@
 //! frames and every Parquet file are checked byte for byte against outputs recorded from the
 //! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
-use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
@@ -13,7 +12,7 @@ use crate::tasks::reduce::{frames, schema};
 use crate::testutil::wcs_frames;
 use crate::testutil::{
     agg, assert_golden, catalog, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS,
-    GROUPS, INPUTS, PRICE, REGION, URL, USER,
+    GROUPS, INPUTS, PRICE, REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
@@ -824,7 +823,7 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         assert!(Reducer::new(c).is_ok());
         let slots = Slots::for_ports(1, 1);
         let floor = task_bytes(&stream_program(q), 1, slots).unwrap();
-        assert_eq!(floor, MAX_FRAME + slots.input + slots.output);
+        assert_eq!(floor, slots.input + slots.output);
     }
 }
 
@@ -918,17 +917,18 @@ fn a_limit_counts_its_rows_across_batches() {
     }
 }
 
-/// A batch of `rows` whose USER is an integer dictionary column of `entries` in scope 0.
-fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
+/// A batch of `rows` whose USER is an integer dictionary column of `entries` in `scope`.
+fn dictionary_batch(scope: u32, rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
     let mut batch = OwnedWcolBatch::empty();
     let n = entries.len() as u32;
     let dictionary = DictionaryValues {
-        scope: 0,
+        scope,
         column: USER,
         entries: DictEntries::int64(&entries),
     };
     let ids = (0..rows as u32).map(|r| r % n).collect();
     batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);
+    batch.set_scope(scope);
     batch.set_row_count(rows).unwrap();
     batch
 }
@@ -937,11 +937,32 @@ fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
 fn each_producers_dictionaries_stay_its_own() {
     // Both producers send scope 0's dictionary, with different entries.
     let inputs = vec![
-        row_stream([dictionary_batch(300, vec![1, 2, 3])]),
-        row_stream([dictionary_batch(300, vec![10, 20, 30])]),
+        row_stream([dictionary_batch(0, 300, vec![1, 2, 3])]),
+        row_stream([dictionary_batch(0, 300, vec![10, 20, 30])]),
     ];
     let mut want: Vec<_> = (0..300)
         .flat_map(|r| [[1, 2, 3][r % 3], [10, 20, 30][r % 3]])
+        .map(|user| vec![Some(user)])
+        .collect();
+    want.sort_unstable();
+    assert_eq!(sorted_rows(&row_tail(Vec::new(), &inputs)), want);
+}
+
+#[test]
+fn rows_whose_scopes_interleave_and_return_keep_their_dictionaries() {
+    // Each producer sends scopes 0, 1, 0, 1, over several slots, so the producers' rows
+    // interleave: a (port, scope) returns after other rows, each scope's dictionary its own.
+    const ROWS: usize = 40_000;
+    let entries = |p: i64, s: u32| (0..3).map(move |k| p * 100 + i64::from(s) * 10 + k);
+    let scopes = [0, 1, 0, 1];
+    let inputs: Vec<_> = (0..2)
+        .map(|p| row_stream(scopes.map(|s| dictionary_batch(s, ROWS, entries(p, s).collect()))))
+        .collect();
+    let shortest = inputs.iter().map(Vec::len).min().unwrap();
+    assert!(shortest > 2 * SLOT_BYTES as usize, "{shortest}");
+    let mut want: Vec<_> = (0..2)
+        .flat_map(|p| scopes.map(|s| entries(p, s).cycle().take(ROWS)))
+        .flatten()
         .map(|user| vec![Some(user)])
         .collect();
     want.sort_unstable();
@@ -983,10 +1004,10 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 }
 
 #[test]
-fn a_row_finalisers_floor_is_a_frame_and_a_slot_a_producer() {
+fn a_row_finalisers_floor_is_a_slot_a_producer() {
     let slots = Slots::for_ports(INPUTS, 1);
     let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
-    assert_eq!(floor, INPUTS * (MAX_FRAME + slots.input) + slots.output);
+    assert_eq!(floor, INPUTS * slots.input + slots.output);
 }
 
 /// A late read's row-id column in these tests.

@@ -21,6 +21,32 @@ use crate::run_native::SinkOutput;
 /// How long the other processes have to end once one has failed, before they are killed.
 const GRACE: Duration = Duration::from_secs(10);
 
+/// Each link's socket buffers, each way. The system's default for a Unix socket (8 KiB on
+/// macOS) is smaller than one frame, so each frame crossed in many writes, each waiting on
+/// the reader.
+const LINK_BUFFER: libc::c_int = 1 << 20;
+
+/// Give `stream` [`LINK_BUFFER`] bytes of socket buffer to send and to receive.
+fn widen(stream: &UnixStream) -> io::Result<()> {
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: `stream` owns a valid socket for the call, and the value is a c_int of the
+        // size passed.
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&LINK_BUFFER as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// A run's processes: the program each runs as (`native_procs`, with `--worker`), how many,
 /// and each one's workers.
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +102,9 @@ pub fn start(
         .collect();
     for (a, b) in (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b))) {
         let (to_b, to_a) = UnixStream::pair().map_err(start_error)?;
+        widen(&to_b)
+            .and_then(|()| widen(&to_a))
+            .map_err(start_error)?;
         (ends[a][b], ends[b][a]) = (Some(to_b), Some(to_a));
     }
     let mut running = Running {

@@ -34,6 +34,8 @@ than WCOL's one: compare against these figures, not that one.
   memory and time. Report them with your commits.
 - A small slowdown is acceptable when the simplification justifies it: say so, with numbers.
 - Every supported query still matches DuckDB, natively and on local Workers.
+- A change in another agent's files: stop, and put the request in your report. The
+  coordinating session passes it on.
 
 ## The pipe contract comes first
 
@@ -67,26 +69,30 @@ boolean values are still widened to 64 bits; that starts at row-frame encoding
 (`wcol-data/src/projection.rs`), so the row codec's readers keep `i64` and `f64`. Filter-first
 page loading (C) is on `main`.
 
-## What is left
+## Round two: towards 100M rows (2026-12-10)
 
-Every workstream has merged. What they left, in no order:
+The milestone is 100 million rows or more on the threaded native host, under a fixed memory
+budget, with spill to disk. Today the native host reads the whole file into memory, keeps spill
+runs and sink output in memory, keeps finished tasks' sessions until the graph ends, and checks
+only the floors tasks open with. Measure against `main` at the commit that adds this section.
 
-- **The multiprocess host:** child processes over Unix sockets or pipes, the WCS wire protocol, no
-  shared memory yet, the same pipe semantics (native-host's plan after stage 4).
-- **Scaling past four threads:** scans claim whole row groups, so the subsets' 5 and 17 row groups
-  leave threads idle; past four cores this machine's slower cores halve reducer speed; sessions
-  open on one thread. `docs/native-host.md` stage 4 has F's measurements.
-- **Memory on demand (stage 6):** the budget check sums floors that overstate what tasks open with
-  by up to ten times, so a memory limit would refuse jobs that fit.
-- **Edge floors for combine scans:** past 64 scans feeding one reducer, a combine with two
-  approximate distinct sketches would fail at open, as reducers did before F's floor.
-- **Physical widths**, from row-frame encoding (above); **JSON at the root** for row graphs with
-  two scans; Workers' copy of scan reads.
-- **Larger data:** 10M and 100M subsets do not exist, and checking full hits against DuckDB needs
-  the user's yes.
+| Workstream | Agent | Owns | Task |
+| --- | --- | --- | --- |
+| Native performance | F | `scripts/native-scaling.ts`, `scripts/native-bench.ts`, `docs/native-host.md` | Measure only, on a fixed baseline: F's branch after its document update, with no other round-two work merged. 1, 2, 4, 8 and 10 threads (all cores) on 500k, 2M, 2M with 62 row groups and the 6M `hits_subset`; allocations per task dispatch. No engine changes. |
+| Native storage and memory | G | `rust/wcol/src/run_native/`, `rust/wcol/src/bin/native_*.rs`, `rust/wcol-exec/src/tasks/reduce/spill.rs`, `rust/wcol-exec/src/transport/port_budget.rs` | In order: scans read from the file into their own buffers (no whole-file read); spill runs go to temporary files; sink output streams to its destination; a finished task's memory is released when it ends; then memory grants (stage 6, `docs/native-host.md` §6). |
+| Finaliser | D | `rust/wcol-exec/src/tasks/finalise/` | Final groups stream into top-k, projection and output: `ORDER BY … LIMIT k` keeps only the winning rows rather than building, sorting and copying every group (`FinalValues::take`). Ordering and type promotion unchanged. |
+| Scanner | C | `rust/wcol-scanner-v2/`, `rust/wcol-exec/src/tasks/scan/`, `rust/wcol-data/src/projection.rs`, the combiner's column readers | Physical widths: INT32, FLOAT and boolean values stay narrow through scans and kernels, widened once where row frames are encoded. Then what filter-first decoding still decodes before the filter, and the combine scans' edge floor (above 64 scans with two approximate distinct sketches). |
+| Frames and simplification | B | `rust/wcol-aggregate/src/stream.rs`, `rust/wcol-data/src/wcs_frame.rs`, `rust/wcol-data/src/wcs_row_stream/`, the dictionary bookkeeping in `rust/wcol-exec/src/kernels/sort/` | One set of framing primitives for the aggregate stream and WCS frames; carry storage only for a split frame, so none natively (today every reducer input reserves one, 8 MiB at 128 inputs); egress column views built once per frame and reused; dictionary entries dropped when their scope ends. |
 
-- A change in another agent's files: stop, and put the request in your report. The
-  coordinating session passes it on.
+- The reducer's reassembly buffers are memory, but they live in the file B rewrites, so B removes
+  them. G's grants then count what is left.
+- The scheduler's wake vector per dispatch: F measures its allocations; G changes it only if
+  that measurement justifies it. No other scheduler changes until a measurement needs one.
+- Not this round: the multiprocess host (after F's measurements); JSON at the root for row
+  graphs with two scans; Workers' copy of scan reads.
+- **Data for the milestone does not exist yet.** `wcol/data/hits-advengine-zero.parquet` has 99.4
+  million rows but three columns. A 100M-row hits file (ClickBench's, or the 6M subset repeated)
+  takes about 15 GB of disk, and checking it against DuckDB needs the user's yes.
 
 ## Working
 
@@ -104,13 +110,17 @@ Every workstream has merged. What they left, in no order:
   If free space (`df -h /System/Volumes/Data`) falls under 15 GB, stop and report it rather
   than deleting anything.
 
-- Data is untracked, so it is not in your worktree. Read it from
-  `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet` and
-  `/Users/addmaple/sites/dtonge/wcol/data/hits_subset_2m.parquet`, and never write there.
+- Data is untracked, so it is not in your worktree. Read it from these, and never write there:
+  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet` (5 row groups);
+  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset_2m.parquet` (17 row groups);
+  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_2m_rg32k.parquet` (the same 2M
+    rows in 62 row groups);
+  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups).
 - `node_modules` is untracked too. For npm scripts, link it:
   `ln -s /Users/addmaple/sites/dtonge/wcol-phase6/node_modules node_modules`.
 - Never run the DuckDB oracle on the full hits dataset without asking the user: it has crashed
-  this machine. The 500k and 2M subsets are fine.
+  this machine. The subsets above are fine; on the 6M one, cap DuckDB's memory
+  (`ORACLE_MEMORY=4GB`).
 - Leave `docs/article.md` and `docs/explainers/` alone.
 - Format with `rustfmt --edition 2021 <files>`, run from the repository root.
 - Timings are noisy while other agents build. Prefer counters that do not vary (bytes copied,

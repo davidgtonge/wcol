@@ -180,7 +180,7 @@ impl From<Threads> for Executor {
 pub enum Source<'a> {
     /// A file, read in place by any thread (`pread`).
     File(&'a File),
-    /// Bytes already in memory: the tests' fixtures.
+    /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
 }
 

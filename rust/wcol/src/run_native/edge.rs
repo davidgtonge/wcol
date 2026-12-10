@@ -13,6 +13,9 @@
 //! - **Each end runs A's `move_edge` steps that are its own,** in order: the producer publishes,
 //!   sends the end once done, and takes a free buffer; the consumer gives back what it has read,
 //!   and takes the next item.
+//! - **An end goes with its task.** A producer ends once its stream's end is sent, with its
+//!   last buffers still published or being read: what the consumer gives back then is freed,
+//!   and what the free queue held went with the producer's end.
 
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 
@@ -124,7 +127,13 @@ impl In {
         let mut moved = Moved::default();
         if !self.empty {
             if let Some(buf) = session.input_take(self.port) {
-                send(&self.free, buf)?;
+                match self.free.try_send(buf) {
+                    // A producer that has ended takes nothing back: the buffer is freed here.
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+                    Err(TrySendError::Full(_)) => {
+                        return Err("an edge queue is full, which its places rule out".into())
+                    }
+                }
                 (self.empty, moved.any, moved.wake) = (true, true, true);
             }
         }

@@ -4,10 +4,14 @@
 //! §15's simulator.
 
 use std::collections::VecDeque;
+use std::io::Write;
 
 use super::claims::Claims;
 use super::run::{finish, park, start, wake, Enqueue};
-use super::{earliest_tier, read, Completion, Host, NativeError, Read, Run, SplitMix, Task, Wait};
+use super::{
+    earliest_tier, ended, read, BadTransition, Completion, Ended, Host, NativeError, Read, Run,
+    Slot, Source, SplitMix, Task, Wait,
+};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -20,13 +24,13 @@ pub enum Order {
     Seeded(u64),
 }
 
-/// Run `tasks` to their end.
-pub(super) fn run(
-    mut tasks: Vec<Task>,
+/// Run `tasks` to their end, each ended as it finishes.
+pub(super) fn run<W: Write>(
+    tasks: Vec<Task<W>>,
     claims: Claims,
-    sources: &[&[u8]],
+    sources: &[Source],
     order: Order,
-) -> Result<Vec<Task>, NativeError> {
+) -> Result<Vec<Ended<W>>, NativeError> {
     let mut sched = Sched {
         run: vec![Run::Idle; tasks.len()],
         tiers: tasks.iter().map(|task| task.ports.tier).collect(),
@@ -42,6 +46,7 @@ pub(super) fn run(
         },
     };
     sched.wake(&(0..tasks.len()).collect::<Vec<_>>());
+    let mut slots: Vec<Slot<W>> = tasks.into_iter().map(Slot::Parked).collect();
     loop {
         sched.deliver_due();
         let Some(at) = sched.next_ready() else {
@@ -49,19 +54,29 @@ pub(super) fn run(
                 sched.clock = due;
                 continue;
             }
-            let waiting: Vec<(u32, Wait)> = (0..tasks.len())
-                .filter(|at| sched.run[*at] != Run::Finished)
-                .map(|at| (tasks[at].id, tasks[at].wait()))
+            let waiting: Vec<(u32, Wait)> = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Parked(task) => Some((task.id, task.wait())),
+                    Slot::Running | Slot::Ended(_) => None,
+                })
                 .collect();
             if waiting.is_empty() {
-                return Ok(tasks);
+                return ended(slots);
             }
             return Err(NativeError::Stalled { waiting });
         };
         sched.clock += 1;
         sched.run[at] = start(sched.run[at])?;
+        let Slot::Parked(mut task) = std::mem::replace(&mut slots[at], Slot::Running) else {
+            let bad = BadTransition {
+                from: Run::Finished,
+                to: "start, once ended",
+            };
+            return Err(bad.into());
+        };
         loop {
-            let finished = tasks[at].run_until_blocked(at, &mut sched)?;
+            let finished = task.run_until_blocked(at, &mut sched)?;
             let run = sched.run[at];
             let next = if finished { finish(run)? } else { park(run)? };
             sched.run[at] = next;
@@ -69,6 +84,10 @@ pub(super) fn run(
                 break;
             }
         }
+        slots[at] = match sched.run[at] {
+            Run::Finished => Slot::Ended(task.end()?),
+            _ => Slot::Parked(task),
+        };
     }
 }
 
@@ -77,7 +96,7 @@ struct Sched<'a> {
     run: Vec<Run>,
     tiers: Vec<u32>,
     completions: Vec<VecDeque<Completion>>,
-    sources: &'a [&'a [u8]],
+    sources: &'a [Source<'a>],
     claims: Claims,
     ready: Vec<usize>,
     pending: Vec<Pending>,

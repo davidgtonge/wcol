@@ -1,14 +1,16 @@
 //! ClickBench natively (`docs/native-host.md` stages 0 and 4): each query planned for the
-//! native host and run through `run_native` (`wcol::native_job`), with the file in memory, on
-//! one thread in tier order or on a pool of workers.
+//! native host and run through `run_native` (`wcol::native_job`), its scans reading the file by
+//! byte range, on one thread in tier order or on a pool of workers. The footer is read once.
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}']
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}'] \
+//!     [--memory BYTES]
 //! ```
 //! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
-//! request would carry them.
+//! request would carry them. With `--memory`, a graph whose tasks' floors exceed it is refused
+//! before any task opens.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it; with each run's time, the
 //! process's CPU time, peak engine memory (live heap above the run's start), spilled bytes,
@@ -17,6 +19,7 @@
 //! (scheduling, reads, spill, sinks). `scripts/native-bench.ts` checks the answers against
 //! DuckDB and times it.
 
+use std::fs::File;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
-use wcol::run_native::{Executor, Order, Threads};
+use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
@@ -46,6 +50,7 @@ struct Args {
     nodes: u32,
     executor: Executor,
     hints: Map<String, Value>,
+    budget: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -55,6 +60,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = 1;
     let mut executor = Executor::Single(Order::Tiers);
     let mut hints = Map::new();
+    let mut budget = None;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -70,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
                     workers => Executor::Threads(Threads::new(workers)),
                 }
             }
+            "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--hints" => {
                 hints = args
                     .next()
@@ -84,7 +91,8 @@ fn parse_args() -> Result<Args, String> {
         return Err("--runs and --nodes must be positive".into());
     }
     let path = path.ok_or(
-        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON]",
+        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON] \
+         [--memory BYTES]",
     )?;
     Ok(Args {
         path,
@@ -92,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
         nodes,
         executor,
         hints,
+        budget,
     })
 }
 
@@ -100,14 +109,14 @@ fn main() {
         eprintln!("{why}");
         std::process::exit(2);
     });
-    let file = std::fs::read(&args.path).unwrap_or_else(|err| {
+    let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
     });
-    if let Err(why) = footer(&file) {
+    let footer = footer(&file).unwrap_or_else(|why| {
         eprintln!("{}: {why}", args.path);
         std::process::exit(2);
-    }
+    });
     let mut out = std::io::stdout().lock();
     for input in std::io::stdin().lock().lines() {
         let input = input.expect("stdin");
@@ -115,7 +124,7 @@ fn main() {
             continue;
         }
         let query: Query = serde_json::from_str(&input).expect("a {name, sql} line");
-        let (mut report, answer) = bench(&file, &query.sql, &args);
+        let (mut report, answer) = bench(&file, &footer, &query.sql, &args);
         report.insert("name".into(), json!(query.name));
         writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
         out.flush().expect("stdout");
@@ -133,17 +142,20 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
     }
 }
 
-/// Plan `sql` and run it `args.runs` times: the report, and the answer's JSON.
-fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<String>) {
+/// Plan `sql` over `file`, whose footer is `footer`, and run it `args.runs` times: the report,
+/// and the answer's JSON.
+fn bench(
+    file: &File,
+    footer: &Plan,
+    sql: &str,
+    args: &Args,
+) -> (Map<String, Value>, Option<String>) {
     let body = json_body("hits", sql, ROW_CAP, &args.hints);
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
         body: &body,
-        footers: match footer(file) {
-            Ok(footer) => vec![footer],
-            Err(why) => return (report("plan failed", why), None),
-        },
+        footers: vec![footer.clone()],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -161,7 +173,13 @@ fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<Str
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
         let (started, cpu) = (Instant::now(), cpu_time());
-        let ran = match run_job(&[file], &request, &job, args.executor, None) {
+        let ran = match run_job(
+            &[Source::File(file)],
+            &request,
+            &job,
+            args.executor,
+            args.budget,
+        ) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };

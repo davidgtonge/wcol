@@ -163,3 +163,26 @@ fn a_buffer_given_back_wakes_the_producer() {
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(!out.empty);
 }
+
+/// A producer that ends with its last buffer still with the consumer: the consumer reads it,
+/// then the end, and the buffer it gives back is freed rather than failing the edge.
+#[test]
+fn a_buffer_given_back_to_an_ended_producer_is_freed() {
+    let (mut producer, mut consumer, mut out, mut into) = pair();
+    feed(&mut producer, b"last");
+    producer.step(100);
+    assert!(out.moves(&mut producer).unwrap().wake);
+    producer.input_end(0).unwrap();
+    assert_ne!(producer.step(100) & STEP_FINISHED, 0);
+    out.moves(&mut producer).unwrap();
+    assert!(out.ended);
+    drop((producer, out));
+    let mut got = Vec::new();
+    while !into.closed {
+        into.moves(&mut consumer).unwrap();
+        consumer.step(100);
+        got.extend(drain(&mut consumer));
+    }
+    assert!(into.moves(&mut consumer).is_ok());
+    assert_eq!(got, b"last");
+}

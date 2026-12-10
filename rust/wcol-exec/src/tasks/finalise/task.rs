@@ -14,10 +14,8 @@
 //!   slot's rows sent as it lands. A sort holds them all, and so does a late read's
 //!   join. With no producers the tail ends as the task opens.
 
-use std::collections::HashMap;
-
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::{StreamState, MAX_FRAME};
+use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{Config, ConfigError, Limit};
 
@@ -81,7 +79,9 @@ pub fn config(
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's
-/// ([`reduce::task_bytes`]), a stream's one frame buffer, or rows' part of a frame a port.
+/// ([`reduce::task_bytes`]); a stream's or rows', the slots alone, as each frame is read where
+/// it lies in its slot. A host whose slots cut frames adds up to a frame a port: the carry
+/// allocated the first time a slot's end cuts one. Native slots hold whole frames.
 /// The final values and the row tail allocate on top of this: a merge's bounded by a frame
 /// when it streams, by its limit and a frame, or by its output when it sorts every group; a
 /// stream's by a frame; rows' by a slot unless a sort holds them all.
@@ -97,13 +97,9 @@ pub fn task_bytes(
             reduce::task_bytes(&config, slots)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))
         }
-        FinaliseInput::Stream => MAX_FRAME
-            .checked_add(slots.input)
-            .and_then(|bytes| bytes.checked_add(slots.output))
-            .ok_or(too_large),
-        FinaliseInput::Rows => MAX_FRAME
-            .checked_add(slots.input)
-            .and_then(|port| port.checked_mul(program.producer_count as usize))
+        FinaliseInput::Stream | FinaliseInput::Rows => slots
+            .input
+            .checked_mul(program.producer_count as usize)
             .and_then(|bytes| bytes.checked_add(slots.output))
             .ok_or(too_large),
     }
@@ -122,13 +118,16 @@ pub(crate) struct Stream {
     pub(crate) stream: StreamState,
 }
 
-/// A row finaliser: each producer's stream, and the scope its rows leave in for each
-/// (port, scope) they arrive in. Producers number their scopes from their own row groups, so
-/// two can send the same scope with different dictionaries; one output stream keeps them
-/// apart.
+/// A row finaliser: each producer's stream, and the scope its rows leave in.
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
-    scopes: HashMap<(usize, u32), u32>,
+    /// The (port, scope) the last rows arrived in, and the scope they left in. Producers number
+    /// their scopes from their own row groups, so two can send the same scope with different
+    /// dictionaries: rows leave in a fresh scope each time the (port, scope) they arrive in
+    /// changes. The output stream and its reader keep only the current scope's dictionaries
+    /// (`RowBatchWcsEgress`), so a (port, scope) that returns starts over either way, and a
+    /// fresh scope needs no table of those seen.
+    scope: Option<((usize, u32), u32)>,
     /// Bytes the decoders of ended ports copied.
     copied: u64,
 }
@@ -208,12 +207,12 @@ impl FinaliseTask {
                 }
                 Input::Stream(Box::new(Stream {
                     values: FinalValues::new(schema, order).map_err(FinaliseError::Tail)?,
-                    stream: StreamState::new(vec![0; MAX_FRAME].into_boxed_slice()),
+                    stream: StreamState::new(Box::default()),
                 }))
             }
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
-                scopes: HashMap::new(),
+                scope: None,
                 copied: 0,
             }),
         };
@@ -309,7 +308,7 @@ impl Rows {
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
-        let Self { ports, scopes, .. } = self;
+        let Self { ports, scope, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
@@ -322,9 +321,16 @@ impl Rows {
             .feed(bytes)
             .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
         for mut rows in ingress.take_batches() {
-            let next = u32::try_from(scopes.len())
-                .map_err(|_| FinaliseError::Stream("more scopes than a u32 holds".into()))?;
-            rows.rescope(*scopes.entry((port, rows.dict_scope())).or_insert(next));
+            let arrived = (port, rows.dict_scope());
+            let left = match *scope {
+                Some((from, left)) if from == arrived => left,
+                Some((_, left)) => left
+                    .checked_add(1)
+                    .ok_or_else(|| FinaliseError::Stream("more scopes than a u32 holds".into()))?,
+                None => 0,
+            };
+            *scope = Some((arrived, left));
+            rows.rescope(left);
             tail.push(rows)?;
         }
         Ok(())

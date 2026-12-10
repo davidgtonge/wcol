@@ -3,7 +3,7 @@ use super::*;
 /// Every slot in these tests: an edge's two buffers are this size.
 const SLOT: u32 = 64;
 
-fn echo(id: u32, sink: bool) -> Task {
+fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
     let session = StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap();
     let ports = TaskPorts {
         inputs: 1,
@@ -11,11 +11,12 @@ fn echo(id: u32, sink: bool) -> Task {
         sink,
         tier: 0,
     };
-    Task::new(id, session, ports, SpillDir::new().spill(id), 0)
+    let spill = SpillDir::new().spill(id);
+    Task::new(id, session, ports, spill, sink.then(Vec::new), 0)
 }
 
 /// Task 0 feeding task 1 on one edge.
-fn chain(producer: Task, consumer: Task) -> Vec<Task> {
+fn chain(producer: Task<Vec<u8>>, consumer: Task<Vec<u8>>) -> Vec<Task<Vec<u8>>> {
     let mut tasks = vec![producer, consumer];
     let wire = Wire {
         from: 0,
@@ -28,7 +29,7 @@ fn chain(producer: Task, consumer: Task) -> Vec<Task> {
 }
 
 /// An executor running a graph of tasks with no sources and no claims.
-type Executes = fn(Vec<Task>) -> Result<(), NativeError>;
+type Executes = fn(Vec<Task<Vec<u8>>>) -> Result<(), NativeError>;
 
 /// Both executors.
 fn executors() -> [(&'static str, Executes); 2] {

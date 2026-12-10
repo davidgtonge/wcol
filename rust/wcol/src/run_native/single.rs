@@ -4,6 +4,7 @@
 //! §15's simulator.
 
 use std::collections::VecDeque;
+use std::io::Write;
 
 use super::claims::Claims;
 use super::run::{finish, park, start, wake, Enqueue};
@@ -23,12 +24,12 @@ pub enum Order {
 }
 
 /// Run `tasks` to their end.
-pub(super) fn run(
-    mut tasks: Vec<Task>,
+pub(super) fn run<W: Write>(
+    mut tasks: Vec<Task<W>>,
     claims: Claims,
     sources: &[Source],
     order: Order,
-) -> Result<Vec<Task>, NativeError> {
+) -> Result<Vec<Task<W>>, NativeError> {
     let mut sched = Sched {
         run: vec![Run::Idle; tasks.len()],
         tiers: tasks.iter().map(|task| task.ports.tier).collect(),

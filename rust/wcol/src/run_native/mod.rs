@@ -29,7 +29,7 @@ mod wiring;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
@@ -60,17 +60,17 @@ const STEP_WORK: u32 = 100;
 /// Tasks sharing a group target: each task opens with its own.
 const BUDGET_SHARE: u32 = 1;
 
-/// What a task with no outgoing edge wrote.
+/// The writer a task with no outgoing edge wrote its output to, as it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SinkOutput {
+pub struct SinkOutput<W> {
     pub task: u32,
-    pub bytes: Vec<u8>,
+    pub out: W,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeRun {
+pub struct NativeRun<W> {
     /// In plan order.
-    pub sinks: Vec<SinkOutput>,
+    pub sinks: Vec<SinkOutput<W>>,
     /// Bytes the tasks put in spill runs.
     pub spilled_bytes: u64,
     /// Time opening every task's session: programs decoded, slots and tables allocated.
@@ -207,14 +207,16 @@ impl Source<'_> {
     }
 }
 
-/// Run `exec`'s graph on `executor`. `sources[i]` answers reads of source `i`.
-pub fn run_native(
+/// Run `exec`'s graph on `executor`. `sources[i]` answers reads of source `i`, and each sink,
+/// a task with no outgoing edge, writes its output to `sink(its task id)` as the output comes.
+pub fn run_native<W: Write + Send>(
     exec: &ExecutionPlan,
     sources: &[Source<'_>],
     executor: impl Into<Executor>,
-) -> Result<NativeRun, NativeError> {
+    sink: impl FnMut(u32) -> W,
+) -> Result<NativeRun<W>, NativeError> {
     let spill_dir = SpillDir::new();
-    let (tasks, claims, open_time) = open(exec, &spill_dir)?;
+    let (tasks, claims, open_time) = open(exec, &spill_dir, sink)?;
     let (tasks, waited) = match executor.into() {
         Executor::Single(order) => (
             single::run(tasks, claims, sources, order)?,
@@ -222,7 +224,7 @@ pub fn run_native(
         ),
         Executor::Threads(threads) => threads::run(tasks, claims, sources, threads)?,
     };
-    let run = finish_run(tasks, open_time, waited);
+    let run = finish_run(tasks, open_time, waited)?;
     spill_dir.remove().map_err(NativeError::Graph)?;
     Ok(run)
 }
@@ -276,26 +278,28 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
     }
 }
 
-/// Open every task of `exec`, each port the size of its edges, and give each edge's ends to
-/// its tasks; with its scans' claim queues, and the time opening took.
-fn open(
+/// Open every task of `exec`, each port the size of its edges, each sink with its writer, and
+/// give each edge's ends to its tasks; with its scans' claim queues, and the time opening took.
+fn open<W: Write>(
     exec: &ExecutionPlan,
     spill_dir: &SpillDir,
-) -> Result<(Vec<Task>, Claims, Duration), NativeError> {
+    sink: impl FnMut(u32) -> W,
+) -> Result<(Vec<Task<W>>, Claims, Duration), NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
     let opening = Instant::now();
-    let opened = open_tasks(tasks, wiring, spill_dir)?;
+    let opened = open_tasks(tasks, wiring, spill_dir, sink)?;
     Ok((opened, Claims::new(tasks), opening.elapsed()))
 }
 
-fn open_tasks(
+fn open_tasks<W: Write>(
     plan: &[ExecutionTask],
     wiring: Wiring,
     spill_dir: &SpillDir,
-) -> Result<Vec<Task>, NativeError> {
+    mut sink: impl FnMut(u32) -> W,
+) -> Result<Vec<Task<W>>, NativeError> {
     let mut tasks = Vec::with_capacity(plan.len());
     for ((task, ports), slots) in plan.iter().zip(wiring.tasks).zip(wiring.slots) {
         let live = alloc_track::snapshot().live_bytes;
@@ -313,7 +317,8 @@ fn open_tasks(
         })?;
         let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
         let spill = spill_dir.spill(task.id);
-        tasks.push(Task::new(task.id, session, ports, spill, open_bytes));
+        let sink = ports.sink.then(|| sink(task.id));
+        tasks.push(Task::new(task.id, session, ports, spill, sink, open_bytes));
     }
     connect(&mut tasks, &wiring.wires)?;
     Ok(tasks)
@@ -321,7 +326,7 @@ fn open_tasks(
 
 /// Give each wire's two ends to its tasks. The consumer's input slot starts on the edge's free
 /// queue, and the producer's output slot stays in its port.
-fn connect(tasks: &mut [Task], wires: &[Wire]) -> Result<(), NativeError> {
+fn connect<W>(tasks: &mut [Task<W>], wires: &[Wire]) -> Result<(), NativeError> {
     for wire in wires {
         let consumer = &mut tasks[wire.to];
         let free = consumer.session.input_take(wire.input).ok_or_else(|| {
@@ -337,7 +342,12 @@ fn connect(tasks: &mut [Task], wires: &[Wire]) -> Result<(), NativeError> {
     Ok(())
 }
 
-fn finish_run(tasks: Vec<Task>, open_time: Duration, waited: Waited) -> NativeRun {
+/// What the run measured, and each sink's writer, flushed.
+fn finish_run<W: Write>(
+    tasks: Vec<Task<W>>,
+    open_time: Duration,
+    waited: Waited,
+) -> Result<NativeRun<W>, NativeError> {
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -360,27 +370,26 @@ fn finish_run(tasks: Vec<Task>, open_time: Duration, waited: Waited) -> NativeRu
         run.edge_time += task.edge_time;
         run.edge_moves += task.edge_moves;
         run.spilled_bytes += task.spill.bytes;
-        if task.ports.sink {
-            run.sinks.push(SinkOutput {
-                task: task.id,
-                bytes: task.output,
-            });
+        if let Some(mut out) = task.sink {
+            out.flush()
+                .map_err(|err| task_error(task.id, format!("sink: {err}")))?;
+            run.sinks.push(SinkOutput { task: task.id, out });
         }
     }
-    run
+    Ok(run)
 }
 
 /// One task: its session and edge ends, which only the thread running it touches, and what it
 /// has measured.
-struct Task {
+struct Task<W> {
     id: u32,
     session: StreamPoolSession,
     ports: TaskPorts,
     outs: Vec<Out>,
     ins: Vec<In>,
     spill: Spill,
-    /// What a sink wrote.
-    output: Vec<u8>,
+    /// Where a sink writes its output.
+    sink: Option<W>,
     step_time: Duration,
     edge_time: Duration,
     /// Buffers its input ports took.
@@ -440,12 +449,13 @@ trait Host {
     fn cancelled(&self) -> bool;
 }
 
-impl Task {
+impl<W: Write> Task<W> {
     fn new(
         id: u32,
         session: StreamPoolSession,
         ports: TaskPorts,
         spill: Spill,
+        sink: Option<W>,
         open_bytes: u64,
     ) -> Self {
         Self {
@@ -455,7 +465,7 @@ impl Task {
             outs: Vec::new(),
             ins: Vec::new(),
             spill,
-            output: Vec::new(),
+            sink,
             step_time: Duration::ZERO,
             edge_time: Duration::ZERO,
             edge_moves: 0,
@@ -520,7 +530,7 @@ impl Task {
     }
 
     /// Move buffers on each of the task's edge ends, noting each other end that has something
-    /// new in `wakes`, and drain a sink's output.
+    /// new in `wakes`, and write a sink's output to its writer.
     fn move_edges(&mut self, wakes: &mut Vec<usize>) -> Result<bool, NativeError> {
         let moving = Instant::now();
         let mut any = false;
@@ -541,10 +551,11 @@ impl Task {
             }
         }
         self.edge_time += moving.elapsed();
-        if self.ports.sink {
+        if let Some(sink) = &mut self.sink {
             let bytes = self.session.output(0);
             if !bytes.is_empty() {
-                self.output.extend_from_slice(bytes);
+                sink.write_all(bytes)
+                    .map_err(|err| fail(format!("sink: {err}")))?;
                 self.session
                     .output_release(0)
                     .map_err(|err| fail(err.to_string()))?;

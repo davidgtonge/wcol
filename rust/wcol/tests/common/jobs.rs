@@ -76,11 +76,11 @@ pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
 /// Every sink's bytes, in plan order, as `run_native` writes them.
 pub fn native(file: &[u8], exec: &ExecutionPlan, executor: impl Into<Executor>) -> Vec<Vec<u8>> {
     let executor = executor.into();
-    run_native(exec, &[Source::Memory(file)], executor)
+    run_native(exec, &[Source::Memory(file)], executor, |_| Vec::new())
         .unwrap_or_else(|err| panic!("{executor:?}: {err}"))
         .sinks
         .into_iter()
-        .map(|sink| sink.bytes)
+        .map(|sink| sink.out)
         .collect()
 }
 

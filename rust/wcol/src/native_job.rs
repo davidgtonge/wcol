@@ -16,11 +16,12 @@ use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 use crate::run_native::{check_budget, run_native, Executor, NativeRun, Source};
 
 /// One graph's run: each task's kind, in plan order, and the tasks' floors, summed, beside
-/// what `run_native` measured.
+/// what `run_native` measured. A JSON job's root writes into memory, as its answer is decoded
+/// whole.
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
     pub floor_bytes: u64,
-    pub run: NativeRun,
+    pub run: NativeRun<Vec<u8>>,
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it: none for an answer
@@ -145,7 +146,7 @@ fn run_graph(
     };
     let floor_bytes =
         check_budget(exec, budget.unwrap_or(u64::MAX)).map_err(|err| err.to_string())?;
-    let run = run_native(exec, sources, executor).map_err(|err| err.to_string())?;
+    let run = run_native(exec, sources, executor, |_| Vec::new()).map_err(|err| err.to_string())?;
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
         floor_bytes,
@@ -156,7 +157,7 @@ fn run_graph(
 /// A JSON graph's one sink: its root.
 fn sink(graph: &GraphRun) -> Result<&[u8], String> {
     match graph.run.sinks.as_slice() {
-        [root] => Ok(&root.bytes),
+        [root] => Ok(&root.out),
         sinks => Err(format!("{} sinks where the root is one", sinks.len())),
     }
 }

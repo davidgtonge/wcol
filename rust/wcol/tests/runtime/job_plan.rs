@@ -1674,13 +1674,13 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         };
         assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
         for order in executors() {
-            let run = run_native(&exec, &[Source::Memory(&file)], order).unwrap();
+            let run = run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()).unwrap();
             assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {order:?}");
             let [root] = run.sinks.as_slice() else {
                 panic!("one root");
             };
             assert_eq!(
-                result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
+                result_json(&exec, &columns, &root.out, row_cap).unwrap(),
                 expected,
                 "{hints}, {order:?}"
             );
@@ -1717,7 +1717,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
         .collect();
     assert_eq!(reducers.len(), 2);
     for order in executors() {
-        match run_native(&exec, &[Source::Memory(&file)], order) {
+        match run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()) {
             Err(NativeError::Open { task, error }) => {
                 assert!(reducers.contains(&task), "{order:?}: task {task}");
                 assert!(error.contains("input ports"), "{order:?}: {error}");
@@ -1774,7 +1774,7 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let workers = planned(&body);
     assert!(transports(&workers).contains(&(false, EdgeTransport::DoRpcWcs)));
     for executor in executors() {
-        match run_native(&workers, &[Source::Memory(&file)], executor) {
+        match run_native(&workers, &[Source::Memory(&file)], executor, |_| Vec::new()) {
             Err(NativeError::Graph(why)) => {
                 assert!(why.contains("planned for Workers"), "{executor:?}: {why}")
             }
@@ -1855,7 +1855,7 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     };
     let cut = &file[..file.len() / 2];
     for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(cut)], threads) {
+        match run_native(&exec, &[Source::Memory(cut)], threads, |_| Vec::new()) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(error.contains("out of range"), "{threads:?}: {error}")
             }
@@ -1952,7 +1952,7 @@ fn run_native_reads_long_spill_runs_back() {
         panic!("expected json");
     };
     for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
-        let run = run_native(&exec, &[Source::Memory(&file)], order).unwrap();
+        let run = run_native(&exec, &[Source::Memory(&file)], order, |_| Vec::new()).unwrap();
         assert!(
             run.spilled_bytes > 1 << 20,
             "{order:?}: {}",
@@ -1962,7 +1962,7 @@ fn run_native_reads_long_spill_runs_back() {
             panic!("one root");
         };
         assert_eq!(
-            result_json(&exec, &columns, &root.bytes, row_cap).unwrap(),
+            result_json(&exec, &columns, &root.out, row_cap).unwrap(),
             expected,
             "{order:?}"
         );

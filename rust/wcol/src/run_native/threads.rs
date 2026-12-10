@@ -16,6 +16,7 @@
 //!   I/O in flight, before any task or lent buffer is dropped.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -56,12 +57,12 @@ impl Threads {
 }
 
 /// Run `tasks` to their end: the tasks, and the time threads waited.
-pub(super) fn run(
-    tasks: Vec<Task>,
+pub(super) fn run<W: Write + Send>(
+    tasks: Vec<Task<W>>,
     claims: Claims,
     sources: &[Source],
     threads: Threads,
-) -> Result<(Vec<Task>, Waited), NativeError> {
+) -> Result<(Vec<Task<W>>, Waited), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
     let shared = Shared {
@@ -109,7 +110,7 @@ pub(super) fn run(
         return Err(failed);
     }
     // Each worker puts its task back before it leaves, and the scope has joined them all.
-    let tasks: Option<Vec<Task>> = state
+    let tasks: Option<Vec<Task<W>>> = state
         .tasks
         .into_iter()
         .map(|task| task.map(|task| *task))
@@ -125,8 +126,8 @@ pub(super) fn run(
     Ok((tasks.ok_or(NativeError::Scheduler(held))?, waited))
 }
 
-struct Shared<'a> {
-    state: Mutex<State>,
+struct Shared<'a, W> {
+    state: Mutex<State<W>>,
     /// Idle workers wait here for a ready task.
     workers: Condvar,
     /// Idle I/O threads wait here for a read.
@@ -145,10 +146,10 @@ struct Shared<'a> {
 }
 
 /// Everything the mutex guards.
-struct State {
+struct State<W> {
     run: Vec<Run>,
     /// Each task while no worker runs it.
-    tasks: Vec<Option<Box<Task>>>,
+    tasks: Vec<Option<Box<Task<W>>>>,
     ready: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     claims: Claims,
@@ -167,9 +168,9 @@ struct State {
     idle: Duration,
 }
 
-impl Shared<'_> {
+impl<W> Shared<'_, W> {
     /// Lock the scheduling state, timing the wait only when another thread holds it.
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State<W>> {
         match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -183,7 +184,7 @@ impl Shared<'_> {
         }
     }
 
-    fn wake(&self, state: &mut State, at: usize) {
+    fn wake(&self, state: &mut State<W>, at: usize) {
         let (run, enqueue) = wake(state.run[at]);
         state.run[at] = run;
         if enqueue == Enqueue::Yes {
@@ -193,12 +194,12 @@ impl Shared<'_> {
     }
 
     /// Fail the run with `error`, unless it failed already, and stop every thread.
-    fn fail(&self, state: &mut State, error: NativeError) {
+    fn fail(&self, state: &mut State<W>, error: NativeError) {
         state.failed.get_or_insert(error);
         self.end(state);
     }
 
-    fn end(&self, state: &mut State) {
+    fn end(&self, state: &mut State<W>) {
         state.over = true;
         self.cancelled.store(true, Ordering::Relaxed);
         self.workers.notify_all();
@@ -208,7 +209,7 @@ impl Shared<'_> {
 
 /// A worker: take the ready task of the earliest tier, run it until it is blocked, put it
 /// back; wait when none is ready, and fail the run when nothing can ever be.
-fn work(shared: &Shared) {
+fn work<W: Write>(shared: &Shared<W>) {
     let mut state = shared.lock();
     loop {
         if state.over {
@@ -263,7 +264,11 @@ fn work(shared: &Shared) {
 
 /// Run task `at` until it is blocked, again while an event came as it ran, and set its run
 /// state: the scheduling state, locked.
-fn run_task<'s>(shared: &'s Shared, at: usize, task: &mut Task) -> MutexGuard<'s, State> {
+fn run_task<'s, W: Write>(
+    shared: &'s Shared<W>,
+    at: usize,
+    task: &mut Task<W>,
+) -> MutexGuard<'s, State<W>> {
     loop {
         let ran = catch_unwind(AssertUnwindSafe(|| {
             task.run_until_blocked(at, &mut Worker { shared })
@@ -302,7 +307,7 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 
 /// An I/O thread: run each submitted read, outside the lock, then queue its completion, wake
 /// its task, and free its place, waking every task that waited for room.
-fn io(shared: &Shared, mut jitter: Option<(SplitMix, Duration)>) {
+fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
     let mut state = shared.lock();
     loop {
         if state.over {
@@ -335,11 +340,11 @@ fn io(shared: &Shared, mut jitter: Option<(SplitMix, Duration)>) {
 }
 
 /// What a worker's task asks of the run, each answer under the lock.
-struct Worker<'s, 'a> {
-    shared: &'s Shared<'a>,
+struct Worker<'s, 'a, W> {
+    shared: &'s Shared<'a, W>,
 }
 
-impl Host for Worker<'_, '_> {
+impl<W> Host for Worker<'_, '_, W> {
     fn completions(&mut self, at: usize) -> VecDeque<Completion> {
         if !self.shared.pending[at].load(Ordering::Acquire) {
             return VecDeque::new();

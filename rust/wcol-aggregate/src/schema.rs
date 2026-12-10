@@ -239,7 +239,7 @@ impl Schema {
             let [c0, c1, c2, c3] = s.column.to_le_bytes();
             [s.kind, c0, c1, c2, c3, s.agg as u8]
         });
-        // FNV-1a: stable across builds and hosts, which the engine's and v2's copies must be.
+        // FNV-1a: stable across builds and hosts, which every task's copy must be.
         head.chain(specs)
             .fold(0xcbf2_9ce4_8422_2325, |hash: u64, b| {
                 (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)

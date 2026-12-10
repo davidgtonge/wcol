@@ -1,4 +1,4 @@
-//! The footer plan the planner reads: scanner v2's checked footer, and what each column
+//! The footer plan the planner reads: the scanner's checked footer, and what each column
 //! chunk's footer entry says beside where its pages are.
 
 use crate::footer;
@@ -9,7 +9,7 @@ use compact_parquet_thrift::parquet::ColumnChunkInfo;
 pub struct Chunk {
     pub leaf: u32,
     pub row_group: u32,
-    /// Where its pages are, as scanner v2 reads them.
+    /// Where its pages are, as the scanner reads them.
     pub pages: footer::Chunk,
     /// Footer points at a column index, offset index or bloom filter. Readers ignore them;
     /// page-copy compaction rejects them because copied pages would make them stale.
@@ -34,7 +34,7 @@ pub struct Plan {
     pub chunks: Vec<Chunk>,
 }
 
-/// The plan of the metadata of a file of `file_size` bytes, checked as scanner v2 reads it. The
+/// The plan of the metadata of a file of `file_size` bytes, checked as the scanner reads it. The
 /// metadata ends where the file's last 8 bytes, its length and magic, start.
 pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
     let data_end = file_size

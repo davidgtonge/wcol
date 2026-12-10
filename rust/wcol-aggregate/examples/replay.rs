@@ -1,4 +1,4 @@
-//! Replay combiner partial frames into reducer v2 with no scanner.
+//! Replay combiner partial frames into the reducer with no scanner.
 //!
 //! `cargo run --release -p wcol-aggregate --example replay`
 //!
@@ -302,7 +302,7 @@ fn time_run(bytes: &[u8], config: wcol_aggregate::Config) -> (f64, ReduceStats) 
     let mut best_stats = ReduceStats::default();
     for _ in 0..RUNS {
         let started = Instant::now();
-        let (_out, _host, stats) = host::run_v2_full(&[bytes.to_vec()], config.clone());
+        let (_out, _host, stats) = host::run_full(&[bytes.to_vec()], config.clone());
         let wall = started.elapsed().as_secs_f64() * 1e3;
         if wall < best_wall {
             best_wall = wall;

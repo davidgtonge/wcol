@@ -70,7 +70,7 @@ fn program() -> FinaliseProgram {
 fn a_finaliser_program_round_trips() {
     let program = program();
     let bytes = encode_finalise_program(&program);
-    assert_eq!(bytes[5], OP_FINALISE_V2);
+    assert_eq!(bytes[5], OP_FINALISE);
     let decoded = decode_finalise_program(&bytes).unwrap();
     assert_eq!(format!("{decoded:?}"), format!("{program:?}"));
     let no_steps = FinaliseProgram {
@@ -152,7 +152,7 @@ fn another_program_is_not_a_finaliser() {
         emit_aggregates: None,
     });
     let err = decode_finalise_program(&reducer).unwrap_err();
-    assert!(err.to_string().contains("not a v2 finaliser"), "{err}");
+    assert!(err.to_string().contains("not a finaliser"), "{err}");
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn bytes_past_the_aggregates_their_length_claims_are_refused() {
     let (head, aggregates) = inputs.split_at(no_aggregates.len() - 8);
     let (len, aggregates) = aggregates.split_at(4);
     let len = u32::from_le_bytes(len.try_into().unwrap());
-    let mut bytes = plan_header(OP_FINALISE_V2);
+    let mut bytes = plan_header(OP_FINALISE);
     bytes.extend_from_slice(&p.producer_count.to_le_bytes());
     encode_input(&mut bytes, p.input);
     bytes.extend_from_slice(head);

@@ -1,6 +1,6 @@
-//! v2's footer of every fixture and the hits subset: its chunks list the encodings their pages
-//! use. Then the same metadata damaged, truncated or with bytes changed, which must be an error
-//! or a footer, never a panic.
+//! The scanner's footer of every fixture and the hits subset: its chunks list the encodings their
+//! pages use. Then the same metadata damaged, truncated or with bytes changed, which must be an
+//! error or a footer, never a panic.
 
 use std::path::PathBuf;
 

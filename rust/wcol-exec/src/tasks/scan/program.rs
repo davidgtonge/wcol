@@ -1,4 +1,4 @@
-//! The v2 host's scan task program (`docs/scan-task.md`): what one scan reads, the rows it
+//! The scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
 pub mod ingest;
@@ -11,20 +11,20 @@ use crate::program::codec::{
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
     read_var_signed, read_var_u32, LogicalWireError,
 };
-use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN_V2};
+use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
-    chunk_columns, groups_footer, ScanFooter, ScanV2, ScanV2Error,
+    chunk_columns, groups_footer, ScanFooter, ScannerSettings, Unscannable,
 };
-use crate::tasks::scan::program::scanner::{decode_scan_v2, encode_scan_v2};
+use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
 const SCAN_WIRE_VERSION: u8 = 1;
 
-/// What one scanner v2 scan reads: its object, its row groups' chunks, the settings it was
+/// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanSource {
@@ -33,13 +33,13 @@ pub struct ScanSource {
     pub groups: Vec<IngestGroup>,
     /// Column the scan fills with each row's row id, if any.
     pub row_id: Option<u32>,
-    pub scan: ScanV2,
+    pub scan: ScannerSettings,
     /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
     pub claim_units: Vec<ClaimUnit>,
 }
 
 impl ScanSource {
-    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<ScanFooter, ScanV2Error> {
+    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<ScanFooter, Unscannable> {
         groups_footer(&self.groups, self.row_id, catalog)
     }
 
@@ -51,7 +51,7 @@ impl ScanSource {
     }
 }
 
-/// One scan of the v2 host: its source, the rows it keeps, and what it makes of them.
+/// One scan of the host: its source, the rows it keeps, and what it makes of them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanProgram {
     pub batch_rows: u32,
@@ -65,7 +65,7 @@ pub struct ScanProgram {
 /// What a scan makes of the rows that pass its filter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanOutput {
-    /// One or more computations on the same decoded, filtered batch. Each writes v2 frames
+    /// One or more computations on the same decoded, filtered batch. Each writes partial frames
     /// on `partitions` ports; computation `i` uses ports `[i * partitions, (i + 1) * partitions)`.
     Combine(Vec<Combine>),
     /// The rows themselves.
@@ -173,7 +173,7 @@ pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
         encode_predicate(predicate, &mut body);
     }
     encode_output(&program.output, &mut body);
-    let mut out = plan_header(OP_SCAN_V2);
+    let mut out = plan_header(OP_SCAN);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -212,7 +212,7 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     push_var(out, u64::from(source.source));
     push_option(out, source.row_id.map(u64::from));
-    encode_scan_v2(&source.scan, out);
+    encode_scanner_settings(&source.scan, out);
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
         push_var(out, u64::from(unit.id));
@@ -241,7 +241,7 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     let row_id = read_option(cur)?
         .map(|column| u32::try_from(column).map_err(|_| LogicalWireError::UnknownTag))
         .transpose()?;
-    let scan = decode_scan_v2(cur)?;
+    let scan = decode_scanner_settings(cur)?;
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
             id: read_var_u32(cur)?,

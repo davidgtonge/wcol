@@ -1,14 +1,12 @@
 //! The row tail: a finaliser's coordinator steps over its final values, then the sink they
-//! name, as direct calls (`wcol-aggregate/docs/v2-host.md`, stage 4). The engine runs the
-//! same steps as an operator graph (`open_coordinator_graph`); the tail calls the same kernels
-//! in plan order and writes through the scan task's sink ([`RowSink`]), so its bytes are the
-//! engine's.
+//! name, as direct calls (`wcol-aggregate/docs/one-host.md`, stage 4): the kernels in plan
+//! order, writing through the scan task's sink ([`RowSink`]).
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
-//! sort holds them all until the end, as the engine's operators do. So does a late read's
+//! sort holds them all until the end. So does a late read's
 //! join, which puts its column groups' rows back together by row id. A merge pushes every group
 //! in one batch; rows a slot's batches at a time. A stream holds no more than a frame, so its
-//! tail may only project, as the engine's shard export.
+//! tail may only project.
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;

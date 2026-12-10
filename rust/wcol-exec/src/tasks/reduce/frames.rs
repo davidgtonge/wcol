@@ -1,4 +1,4 @@
-//! Reading reducer v2's frames (`wcol-aggregate/docs/native-frames.md`): a frame's groups
+//! Reading the reducer's frames (`wcol-aggregate/docs/native-frames.md`): a frame's groups
 //! decoded, and frames projected onto another schema's aggregates.
 
 use wcol_aggregate::agg::spans;
@@ -9,7 +9,7 @@ use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 
-/// A v2 frame, opened and its rows decoded: the one way a task reads a frame's groups.
+/// A partial frame, opened and its rows decoded: the one way a task reads a frame's groups.
 pub(crate) struct Decoded<'p> {
     payload: &'p [u8],
     pub(crate) header: Header,
@@ -18,7 +18,7 @@ pub(crate) struct Decoded<'p> {
     rows: Vec<u64>,
 }
 
-/// `payload`, a v2 frame of `schema`, checked whole and decoded.
+/// `payload`, a partial frame of `schema`, checked whole and decoded.
 pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'p>, DecodeError> {
     let header = frame::open(payload, schema)?;
     let (n, row_words) = (header.rows, schema.row_words());

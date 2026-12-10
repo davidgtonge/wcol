@@ -702,7 +702,6 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(());
     };
-    crate::plan::host::refuse_host_hints(&value)?;
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -793,13 +792,6 @@ mod tests {
         assert!(spill_after(r#"{"sql":"SELECT 1"}"#));
         assert!(spill_after(r#"{"groupSpill":true}"#));
         assert!(!spill_after(r#"{"groupSpill":false}"#));
-    }
-
-    #[test]
-    fn a_job_naming_a_host_does_not_plan() {
-        let mut config = PhysicalPlannerConfig::default();
-        let refused = apply_planner_hints(&mut config, r#"{"host":"v2"}"#).unwrap_err();
-        assert!(refused.contains("\"host\" hint is gone"), "{refused}");
     }
 
     #[test]

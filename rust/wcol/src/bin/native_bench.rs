@@ -1,4 +1,4 @@
-//! ClickBench on the v2 host, natively (`docs/native-host.md` stage 0): each query planned
+//! ClickBench natively (`docs/native-host.md` stage 0): each query planned
 //! and run through `run_native` in tier order, with the file in memory.
 //!
 //! ```text
@@ -7,7 +7,7 @@
 //! ```
 //! `--hints` adds planner hints to each job's body, as a job request would carry them.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
-//! its answer, the v2 host's refusal, or the error that stopped it; with each run's time,
+//! its answer, the refusal, or the error that stopped it; with each run's time,
 //! peak engine memory (live heap above the run's start), spilled bytes, and where the time
 //! went: opening the sessions, steps by task kind, the host's copies on edges, and the rest
 //! (scheduling, reads, spill, sinks). `scripts/native-bench.ts` checks the answers against
@@ -31,8 +31,8 @@ use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold, so a checked answer is never cut short (the ladder's oracle cap).
 const ROW_CAP: u32 = 100_000;
-/// How `V2Refusal` begins: a query the v2 host refuses is listed, not failed.
-const REFUSAL: &str = "the v2 host cannot run this job";
+/// How a `Refusal` begins: a query WCOL refuses is listed, not failed.
+const REFUSAL: &str = "WCOL cannot run this job";
 
 #[derive(Deserialize)]
 struct Query {
@@ -139,7 +139,7 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
     }
 }
 
-/// Plan `sql` on the v2 host and run it `args.runs` times: the report, and the answer's JSON.
+/// Plan `sql` and run it `args.runs` times: the report, and the answer's JSON.
 fn bench(file: &[u8], sql: &str, args: &Args) -> (Map<String, Value>, Option<String>) {
     let mut body = args.hints.clone();
     body.extend([

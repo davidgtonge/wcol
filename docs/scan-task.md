@@ -4,7 +4,7 @@ Status: approved 2026-12-06. Step 1 built and signed off 2026-12-06. Step 2 buil
 2026-12-06. Step 5 built for rows to the coordinator, ahead of steps 3 and 4, so the native host
 can run v2 row jobs first; committed 2026-12-06. Step 3 built and committed 2026-12-06, with the range-sort fix. Step 4 built
 2026-12-06, uncommitted. Stage 3 of
-[v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md) (on `reducer-v2`), built by the scanner
+[one-host.md](../rust/wcol-reducer-v2/docs/one-host.md) (on `reducer-v2`), built by the scanner
 v2 fork. It replaces the `GraphSource::V2` wiring built in integration step 4, which was
 reverted on 2026-12-06 (see decision 6).
 
@@ -941,7 +941,7 @@ the v2 host the model's scans keep their rows instead of sending them:
   scanner v2 and the scan task in. Step 3 adds 12,417 / 3,368. The ceilings are 1,380,000 /
   501,000, so `npm run build:node-wasm` fails until cut-over removes the engine's scan side or
   the user raises them.
-- **Who builds the stage 1 planner** is open in v2-host.md. This design gives it
+- **Who builds the stage 1 planner** is open in one-host.md. This design gives it
   `scan_program` to call.
 - **Waiting on the combiner's frame cap** (decision 4).
   - A slot can be smaller than `MAX_FRAME` today. On Workers a task with 65 to 128 output ports

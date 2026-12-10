@@ -1,6 +1,6 @@
-//! Native benchmark of reducer v2 on streams of scan-side combiner partials.
+//! Native benchmark of the reducer on streams of scan-side combiner partials.
 //!
-//! Ranked shapes (`ORDER BY count DESC LIMIT n`) also time v2 without the cut.
+//! Ranked shapes (`ORDER BY count DESC LIMIT n`) also time the reducer without the cut.
 //! COUNT(DISTINCT) shapes send (group, value) pairs, as the scans' combiners do. Approx
 //! distinct shapes send HLL sketches, now and then one dense enough to make its group's sketch
 //! dense. Spilling shapes keep spill runs in memory. Inputs are built before timing.
@@ -8,7 +8,7 @@
 //!
 //! `cargo run --release --example bench [scale] [shape]`; `scale` multiplies every shape's
 //! group counts (default 1), and `shape` runs only the shapes whose name contains it. With
-//! `BENCH_PROFILE=1`, the matching shapes run v2 alone in a loop, for a sampling profiler.
+//! `BENCH_PROFILE=1`, the matching shapes run the reducer alone in a loop, for a sampling profiler.
 
 #[path = "common/host.rs"]
 mod host;
@@ -29,7 +29,7 @@ use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
-use host::{mib, run_v2, Rng};
+use host::{mib, run, Rng};
 use wcol_aggregate::{Limit, Reducer};
 
 const RUNS: usize = 3;
@@ -60,7 +60,7 @@ struct Shape {
     distinct: usize,
     key: Key,
     aggs: Vec<(u8, u32, Agg)>,
-    /// v2's resident group capacity as a fraction of `distinct`; below 1 forces spills.
+    /// The reducer's resident group capacity as a fraction of `distinct`; below 1 forces spills.
     resident: f64,
     /// The reducer spec's LIMIT; a rank names the COUNT, aggregate 0.
     limit: Limit,
@@ -161,9 +161,9 @@ fn stat(agg: Agg, count: u64, v: i64, heavy: bool) -> PartialStat {
     }
 }
 
-/// One input stream of v2 frames of `schema`, and how many partial groups it carries.
+/// One input stream of partial frames of `schema`, and how many partial groups it carries.
 fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, usize) {
-    let (mut v2, mut rows) = (Vec::new(), 0);
+    let (mut stream, mut rows) = (Vec::new(), 0);
     let mut frame = vec![0; MAX_FRAME];
     for _ in 0..shape.frames_per_input {
         let mut groups = BTreeMap::new();
@@ -198,12 +198,12 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, usize) {
         };
         for payload in frames_of(schema, &snap).unwrap() {
             let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
-            v2.extend_from_slice(&frame[..n]);
+            stream.extend_from_slice(&frame[..n]);
         }
     }
     let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
-    v2.extend_from_slice(&frame[..n]);
-    (v2, rows)
+    stream.extend_from_slice(&frame[..n]);
+    (stream, rows)
 }
 
 // --- Checking ---------------------------------------------------------------------------------
@@ -377,7 +377,7 @@ fn main() {
         .map_or(1, |s| s.parse().expect("scale"));
     println!(
         "{:<28} {:>8} {:>7} | {:>8} {:>7} {:>8} {:>8} {:>7}",
-        "shape", "in rows", "in MiB", "v2 ms", "Mr/s", "peak", "spilled", "output"
+        "shape", "in rows", "in MiB", "ms", "Mr/s", "peak", "spilled", "output"
     );
     let only = std::env::args().nth(2).unwrap_or_default();
     for shape in shapes(scale).into_iter().filter(|s| s.name.contains(&only)) {
@@ -412,11 +412,11 @@ fn main() {
         if std::env::var_os("BENCH_PROFILE").is_some() {
             eprintln!("profiling {}", shape.name);
             loop {
-                run_v2(&inputs, config.clone());
+                run(&inputs, config.clone());
             }
         }
 
-        let ((out, v2), time, peak) = measure(|| run_v2(&inputs, config.clone()));
+        let ((out, stats), time, peak) = measure(|| run(&inputs, config.clone()));
         let rate = |t: Duration| rows as f64 / t.as_secs_f64() / 1e6;
         println!(
             "{:<28} {:>8} {:>7.1} | {:>8.1} {:>7.2} {:>7.1}M {:>7.1}M {:>6.1}M",
@@ -426,7 +426,7 @@ fn main() {
             time.as_secs_f64() * 1e3,
             rate(time),
             mib(peak),
-            mib(v2.spilled),
+            mib(stats.spilled),
             mib(out.len()),
         );
         println!(
@@ -434,8 +434,8 @@ fn main() {
             "",
             mib(reserved),
             groups,
-            v2.writes,
-            v2.reads,
+            stats.writes,
+            stats.reads,
             output_groups(&schema, &out),
         );
         if shape.limit.rank.is_some() {
@@ -446,9 +446,9 @@ fn main() {
                 },
                 ..config.clone()
             };
-            let ((out, stats), time, peak) = measure(|| run_v2(&inputs, uncut.clone()));
+            let ((out, stats), time, peak) = measure(|| run(&inputs, uncut.clone()));
             println!(
-                "{:<28} v2 without the cut: {:.1} ms, peak {:.1} MiB, {} reads, output {:.1} MiB",
+                "{:<28} without the cut: {:.1} ms, peak {:.1} MiB, {} reads, output {:.1} MiB",
                 "",
                 time.as_secs_f64() * 1e3,
                 mib(peak),

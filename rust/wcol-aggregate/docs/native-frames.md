@@ -1,7 +1,7 @@
 # Native partial frames: design
 
 Status: approved (all five decisions); stage 1 signed off ([results](#stage-1-results)). Stage 2
-is replaced by [v2-host.md](v2-host.md); its plan below is kept as the reason why. Replaces PWCL with a fixed-width frame, with LZ4 only on edges between Durable
+is replaced by [one-host.md](one-host.md); its plan below is kept as the reason why. Replaces PWCL with a fixed-width frame, with LZ4 only on edges between Durable
 Objects. Greenfield: nothing has to keep reading PWCL.
 
 ## Why

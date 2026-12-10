@@ -172,6 +172,6 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
     });
     assert_eq!(
         describe(error, &names, &[40, 41]),
-        "scanner v2: column URL in row group 41: HeaderTooLarge"
+        "scanner: column URL in row group 41: HeaderTooLarge"
     );
 }

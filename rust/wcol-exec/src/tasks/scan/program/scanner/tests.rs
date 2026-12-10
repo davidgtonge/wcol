@@ -42,7 +42,7 @@ fn the_footer_holds_the_scans_chunks_in_its_decode_order() {
 }
 
 #[test]
-fn the_footer_says_which_columns_and_chunks_scanner_v2_cannot_scan() {
+fn the_footer_says_which_columns_and_chunks_the_scanner_cannot_scan() {
     let mut nested = catalog();
     nested[2].max_rep = 1;
     let footer = groups_footer(&two_row_groups(), None, &nested).unwrap();
@@ -65,7 +65,7 @@ fn groups_without_a_footer_are_errors() {
     missing[1].chunks.retain(|chunk| chunk.column != 0);
     assert_eq!(
         groups_footer(&missing, None, &catalog()).err(),
-        Some(ScanV2Error::MissingChunk {
+        Some(Unscannable::MissingChunk {
             row_group: 3,
             column: 0
         })
@@ -77,7 +77,7 @@ fn groups_without_a_footer_are_errors() {
     }
     assert_eq!(
         groups_footer(&unknown, None, &catalog()).err(),
-        Some(ScanV2Error::UnknownColumn(9))
+        Some(Unscannable::UnknownColumn(9))
     );
 }
 
@@ -90,7 +90,7 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     let budgets = footer_budgets(&footer.footer, &columns).unwrap();
     assert_eq!(
         scan,
-        ScanV2 {
+        ScannerSettings {
             page_bytes: budgets.page_bytes as u64,
             dictionary_bytes: budgets.dictionary_bytes as u64,
             string_bytes: budgets.string_bytes as u64,
@@ -140,14 +140,14 @@ fn pages_and_dictionaries_share_what_the_limit_leaves() {
     let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     let sized = |limit| size_scan(&footer, reads(), 1024, limit);
     let full = sized(SCAN_BYTES_LIMIT).unwrap();
-    let bytes = |scan: &ScanV2| scan_bytes(&footer, scan, 1024).unwrap();
-    let fixed = ScanV2 {
+    let bytes = |scan: &ScannerSettings| scan_bytes(&footer, scan, 1024).unwrap();
+    let fixed = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
         ..full
     };
     let charge = |dictionary_bytes: u64| {
-        bytes(&ScanV2 {
+        bytes(&ScannerSettings {
             dictionary_bytes,
             ..fixed
         }) - bytes(&fixed)
@@ -159,7 +159,7 @@ fn pages_and_dictionaries_share_what_the_limit_leaves() {
         let scan = sized(limit).unwrap();
         // Only the pages and dictionaries change, each up to its bound, and the scan fits.
         assert_eq!(
-            ScanV2 {
+            ScannerSettings {
                 page_bytes: 0,
                 dictionary_bytes: 0,
                 ..scan
@@ -186,7 +186,7 @@ fn pages_and_dictionaries_share_what_the_limit_leaves() {
     }
     assert!(both_short > 0, "some limits hold neither bound");
     // A limit that leaves no room for pages or dictionaries is an error.
-    let too_large = |limit| ScanV2Error::TooLarge {
+    let too_large = |limit| Unscannable::TooLarge {
         bytes: bytes(&fixed),
         limit,
     };
@@ -202,7 +202,7 @@ fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
     let footer = groups_footer(&zstd, None, &catalog()).unwrap();
     assert!(matches!(
         size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT),
-        Err(ScanV2Error::Scanner(Error::Unsupported {
+        Err(Unscannable::Scanner(Error::Unsupported {
             column: 1,
             row_group: Some(1),
             why: Unsupported::Codec(ZSTD),

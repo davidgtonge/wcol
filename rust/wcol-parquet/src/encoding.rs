@@ -9,8 +9,8 @@ use crate::bytes::{append, le, take};
 use crate::levels::Hybrid;
 use crate::Malformed;
 
-/// A column's physical type, as the footer gives it. INT96, which neither v2 nor the engine
-/// reads, is rejected with the footer, so it has no variant.
+/// A column's physical type, as the footer gives it. INT96, which the scanner does not
+/// read, is rejected with the footer, so it has no variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Physical {
     Boolean,
@@ -36,8 +36,8 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// `None` for a code that names no data-page encoding v2 decodes: BIT_PACKED (4) is for
-    /// levels only, and BYTE_STREAM_SPLIT (9) is not supported, as the engine does not.
+    /// `None` for a code that names no data-page encoding the scanner decodes: BIT_PACKED (4) is
+    /// for levels only, and BYTE_STREAM_SPLIT (9) is not supported, as the engine does not.
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
             0 => Self::Plain,
@@ -274,8 +274,8 @@ mod tests {
         ];
         for (physical, codes) in table {
             for code in -1..=12 {
-                let v2 = Encoding::from_code(code).is_some_and(|e| supported(physical, e));
-                assert_eq!(v2, codes.contains(&code), "{physical:?} code {code}");
+                let decodes = Encoding::from_code(code).is_some_and(|e| supported(physical, e));
+                assert_eq!(decodes, codes.contains(&code), "{physical:?} code {code}");
             }
         }
         use Encoding::*;

@@ -1,4 +1,4 @@
-//! What scanner v2 is checked against: columns of logical values (dictionary ids resolved),
+//! What the scanner is checked against: columns of logical values (dictionary ids resolved),
 //! compared row by row with what a test wrote, and whole-file decodes against DuckDB's cached
 //! answers and recorded digests ([`Goldens`]).
 
@@ -83,10 +83,10 @@ pub fn fingerprint(column: &Column) -> String {
     }
 }
 
-/// A file's goldens, which scanner v2's whole-file decodes are checked against column by
+/// A file's goldens, which the scanner's whole-file decodes are checked against column by
 /// column: DuckDB's fingerprints (`answers/`, see `duckdb_answers.py`), and a digest of every row
-/// (`digests/`). The digests were recorded from scanner v2 where it matched the engine's scanner
-/// row for row; `WCOL_UPDATE_GOLDEN=1` records them again from scanner v2.
+/// (`digests/`). The digests were recorded from the scanner where it matched the engine's scanner
+/// row for row; `WCOL_UPDATE_GOLDEN=1` records them again from the scanner.
 pub struct Goldens {
     stem: String,
     answers: Vec<String>,

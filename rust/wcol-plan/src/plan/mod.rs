@@ -3,7 +3,6 @@
 pub mod coordinator_fragment;
 pub mod distributed;
 pub mod execution_graph;
-pub mod host;
 pub mod host_ffi;
 pub mod job;
 pub mod job_plan;
@@ -15,6 +14,7 @@ pub mod physical_plan;
 pub mod query_dispatch;
 pub mod range_sample;
 pub mod range_sort;
+pub mod refusal;
 pub mod result;
 pub mod scans;
 pub mod sql_parser;

@@ -1,4 +1,4 @@
-//! Reducer v2 in Wasm: the linear memory it takes against [`Reducer::bytes_for`], its speed,
+//! The reducer in Wasm: the linear memory it takes against [`Reducer::bytes_for`], its speed,
 //! and that a config too large for memory fails with `ConfigError::OutOfMemory`.
 //!
 //! ```text
@@ -9,13 +9,13 @@
 //! ```
 //!
 //! `schemas` checks only what `new` takes for ClickBench's COUNT(DISTINCT) and
-//! approx_count_distinct schemas: v2 encodes groups, not (group, value) pairs, so it cannot build
-//! the former's inputs; `examples/bench.rs` times those.
+//! approx_count_distinct schemas: the reducer encodes groups, not (group, value) pairs, so it
+//! cannot build the former's inputs; `examples/bench.rs` times those.
 //!
-//! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one
-//! shape per instance gives that shape's own high-water mark. Inputs are encoded by v2 itself,
-//! so nothing from the engine (which installs its own Wasm allocator) is linked. Natively it
-//! runs too, without the linear-memory figures.
+//! `shape` runs only the shapes whose name contains it; linear memory never shrinks, so one shape
+//! per instance gives that shape's own high-water mark. Inputs are encoded by the reducer itself,
+//! so nothing from the engine (which installs its own Wasm allocator) is linked. Natively it runs
+//! too, without the linear-memory figures.
 
 #[path = "common/host.rs"]
 mod host;
@@ -90,7 +90,7 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
     }
 }
 
-/// One input stream of Partial frames, encoded by v2, then End.
+/// One input stream of Partial frames, encoded by the reducer, then End.
 fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
     let mut key = vec![0; schema.max_key_bytes()];
     let rw = schema.row_words();
@@ -218,7 +218,7 @@ fn measure_shapes(scale: usize, only: &str) {
         let base = host::live();
         host::reset_peak();
         let start = Instant::now();
-        let (out, stats) = host::run_v2(&inputs, config);
+        let (out, stats) = host::run(&inputs, config);
         let elapsed = start.elapsed();
         println!(
             "{:<27} {:>8.1}M {:>8.1}M {:>8.1}M | {:>8.1} {:>8.2} {:>8.1}M {:>8.1}M {:>7.1}M {:>7.1}M",

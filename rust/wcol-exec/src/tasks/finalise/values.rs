@@ -1,4 +1,4 @@
-//! Final values: the merged groups of a finaliser's reducer, v2 frames of its output schema,
+//! Final values: the merged groups of a finaliser's reducer, partial frames of its output schema,
 //! as the rows the row tail reads, one per group. The engine's finaliser
 //! (`finalized_groups_batch`) is the reference, rule for rule:
 //!

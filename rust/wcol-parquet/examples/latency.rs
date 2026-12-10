@@ -1,4 +1,4 @@
-//! Scanner v2 under simulated I/O: throughput against read latency and window size.
+//! The scanner under simulated I/O: throughput against read latency and window size.
 //!
 //! The clock is virtual. Each read takes `latency + len / BANDWIDTH`, and reads in flight run
 //! at once, independently. Decoding is single-threaded: each step costs the real time it took.

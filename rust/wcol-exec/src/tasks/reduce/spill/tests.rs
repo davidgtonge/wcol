@@ -2,7 +2,7 @@ use super::*;
 use crate::transport::spill::{decode_run_put_open, decode_run_read_open};
 
 const PART: usize = RUN_PART_BYTES;
-/// v2's spill write size with hosting's `io_bytes`.
+/// The reducer's spill write size with hosting's `io_bytes`.
 const WRITE: usize = 256 * 1024;
 const SESSION: u64 = 3;
 
@@ -32,8 +32,8 @@ fn take_put(spill: &mut Spill, run: u64) -> (Put, Next) {
     (put, spill.complete(true).unwrap())
 }
 
-/// Write `data` to `run` in `chunk`-byte writes, as v2 does, then seal it: the puts the host
-/// received, in order.
+/// Write `data` to `run` in `chunk`-byte writes, as the reducer does, then seal it: the puts the
+/// host received, in order.
 fn write_run(spill: &mut Spill, run: u64, data: &[u8], chunk: usize) -> Vec<Put> {
     let mut puts = Vec::new();
     for piece in data.chunks(chunk) {

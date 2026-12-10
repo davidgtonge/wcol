@@ -5,7 +5,7 @@ use crate::plan::physical_plan::{
     TableMeta,
 };
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
-use wcol_exec::tasks::scan::program::scanner::ScanV2;
+use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_predicate::CmpOp;
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -285,7 +285,7 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     assert_eq!(row_groups(&scans[1].groups), [4, 5, 0, 1, 2, 3]);
 }
 
-const SIZED: ScanV2 = ScanV2 {
+const SIZED: ScannerSettings = ScannerSettings {
     page_bytes: 1,
     dictionary_bytes: 1,
     string_bytes: 1,
@@ -319,7 +319,7 @@ fn on_node(kinds: Vec<OpKind>) -> Vec<Operator> {
     kinds.into_iter().map(|kind| op(Some(0), kind)).collect()
 }
 
-fn output(operators: &[Operator]) -> Result<(Vec<Predicate>, ScanOutput), V2Refusal> {
+fn output(operators: &[Operator]) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
     scan_output(operators, NodeId(0), &source(), 4096)
 }
 
@@ -468,7 +468,7 @@ fn a_scan_the_v2_task_cannot_express_is_refused() {
     ];
     for operators in refused {
         assert!(
-            matches!(output(&operators), Err(V2Refusal::ScanShape(_))),
+            matches!(output(&operators), Err(Refusal::ScanShape(_))),
             "{operators:?}"
         );
     }

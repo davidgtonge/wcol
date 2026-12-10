@@ -1,4 +1,4 @@
-//! The v2 finaliser in the stream pool, driven as the TypeScript host drives it. A merge's row
+//! The finaliser in the stream pool, driven as the TypeScript host drives it. A merge's row
 //! frames and every Parquet file are checked against recorded outputs, which were the engine
 //! finaliser's, byte for byte (`testutil::assert_golden`); row inputs against rows worked out
 //! here.
@@ -123,7 +123,7 @@ fn no_rows_are_one_row_without_group_by_and_none_with_it() {
         empty.set_row_count(0).unwrap();
         let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
         assert_rows(&format!("finalise_no_rows_{name}"), q, &passed_none);
-        // The engine refuses producers that sent no partial at all; v2 gives the same rows.
+        // A producer that sent no partial at all gives the same rows.
         let mut frame = vec![0; 64];
         let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
         let (ended, absent) = (vec![frame[..n].to_vec(); INPUTS], vec![Vec::new(); INPUTS]);
@@ -522,10 +522,10 @@ fn rows_program(producers: usize, steps: Vec<CoordinatorStep>) -> FinaliseProgra
     }
 }
 
-/// The v2 row finaliser's output over `inputs`, then `steps`.
+/// The row finaliser's output over `inputs`, then `steps`.
 fn row_tail(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
-    let v2 = encode_finalise_program(&rows_program(inputs.len(), steps));
-    run_pool(&v2, inputs, no_spill).unwrap().0
+    let program = encode_finalise_program(&rows_program(inputs.len(), steps));
+    run_pool(&program, inputs, no_spill).unwrap().0
 }
 
 /// `users` in order, after `skip` and `fetch`, each as the row (REGION, USER) with its REGION
@@ -644,8 +644,8 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
     assert_eq!(sorted_rows(&rows), want);
     // Without its end frame, a header alone.
     let cut = whole[..whole.len() - 32].to_vec();
-    let v2 = encode_finalise_program(&rows_program(1, Vec::new()));
-    let error = run_pool(&v2, &[cut], no_spill).unwrap_err();
+    let program = encode_finalise_program(&rows_program(1, Vec::new()));
+    let error = run_pool(&program, &[cut], no_spill).unwrap_err();
     assert!(error.contains("without their end"), "{error}");
 }
 
@@ -698,8 +698,8 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
         .collect();
     assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
     // A picked row a group did not read back fails the task.
-    let v2 = encode_finalise_program(&rows_program(inputs.len(), vec![join(vec![4, 9])]));
-    let error = run_pool(&v2, &inputs, no_spill).unwrap_err();
+    let program = encode_finalise_program(&rows_program(inputs.len(), vec![join(vec![4, 9])]));
+    let error = run_pool(&program, &inputs, no_spill).unwrap_err();
     assert!(error.contains("row 9 was not read back"), "{error}");
 }
 

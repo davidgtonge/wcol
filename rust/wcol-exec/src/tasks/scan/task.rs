@@ -1,4 +1,4 @@
-//! The scan task (`docs/scan-task.md`): scanner v2's source, the program's filter and its
+//! The scan task (`docs/scan-task.md`): the scanner's source, the program's filter and its
 //! output, with no I/O. Each [`ScanTask::step`] says what the task needs; the host reads,
 //! writes and calls again. Rows the filter drops are never copied.
 
@@ -17,7 +17,7 @@ use wcol_predicate::Predicate;
 
 use super::combine::{self, CombineOutput};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
-use super::source::{Dictionaries, Next, ParquetScanV2};
+use super::source::{Dictionaries, Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
@@ -46,7 +46,7 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanTaskError {
-    /// A combine v2 cannot run: its schema, or a combiner its budget or slots cannot hold.
+    /// A combine that cannot run: its schema, or a combiner its budget or slots cannot hold.
     Combine(Unsupported),
     /// The program cannot open: its filter, its top-k or its source.
     Open(String),
@@ -67,7 +67,7 @@ impl fmt::Display for ScanTaskError {
 impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
-    source: ParquetScanV2,
+    source: ParquetScan,
     filter: Option<BatchFilter>,
     output: Output,
     phase: Phase,
@@ -134,7 +134,7 @@ impl ScanTask {
             Output::Rows(_) => Dictionaries::Copied,
             Output::Combine(_) => Dictionaries::Lent,
         };
-        let mut source = ParquetScanV2::open(&program.source, catalog, batch_rows, dictionaries)
+        let mut source = ParquetScan::open(&program.source, catalog, batch_rows, dictionaries)
             .map_err(ScanTaskError::Open)?;
         let filter = if program.filter.is_empty() {
             None

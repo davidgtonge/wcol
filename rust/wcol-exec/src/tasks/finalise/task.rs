@@ -1,9 +1,9 @@
-//! The finaliser task (`Driver::FinaliseV2`, `wcol-aggregate/docs/v2-host.md`, stage 4): the
+//! The finaliser task (`Driver::Finalise`, `wcol-aggregate/docs/one-host.md`, stage 4): the
 //! groups of its producers' frames, their [final values](super::values), and the
 //! [row tail](super::tail), whose rows or Parquet bytes leave on output port 0. Its input
 //! ([`FinaliseInput`]) is one of two:
 //!
-//! - **Merge**: a v2 reducer merges the producers' frames, then its output's values go to the
+//! - **Merge**: a reducer merges the producers' frames, then its output's values go to the
 //!   tail. Its table is sized to the planned group target as a reducer's is, and past it the
 //!   task spills as a reducer does, the coordinator serving the runs. A host that cannot
 //!   serve spill refuses the first operation, which fails the task.
@@ -27,12 +27,12 @@ use super::tail::Tail;
 use super::values::{final_values, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
-use crate::tasks::reduce::{schema, sized_config, ReducerV2, Unsupported};
+use crate::tasks::reduce::{schema, sized_config, ReduceTask, Unsupported};
 use crate::transport::port_budget::Slots;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
-    /// The program's schema, or a table of its size, that v2 rejects.
+    /// The program's schema, or a table of its size, that the reducer rejects.
     Unsupported(Unsupported),
     /// A streaming finaliser of COUNT(DISTINCT) pairs, which only a merge folds.
     StreamOfPairs,
@@ -51,11 +51,11 @@ pub enum FinaliseError {
 
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
-        WcolError::msg(format!("v2 finaliser: {e:?}"))
+        WcolError::msg(format!("finaliser: {e:?}"))
     }
 }
 
-/// The v2 config of a merging finaliser of `program` and `spill_target`, on a host whose group
+/// The reducer config of a merging finaliser of `program` and `spill_target`, on a host whose group
 /// target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with no LIMIT or
 /// rank, as the tail sorts and limits.
 pub fn config(
@@ -101,7 +101,7 @@ pub fn task_bytes(
 
 /// A merging finaliser: its reducer, and its output frames' payloads until it finishes.
 pub(crate) struct Merge {
-    pub(crate) v2: ReducerV2,
+    pub(crate) reduce: ReduceTask,
     /// The reducer's output schema: what its frames hold.
     output: Schema,
     pub(crate) payloads: Vec<Vec<u8>>,
@@ -138,7 +138,7 @@ pub(crate) enum Input {
     Rows(Rows),
 }
 
-pub(crate) struct FinaliseV2 {
+pub(crate) struct FinaliseTask {
     pub(crate) input: Input,
     pub(crate) tail: Tail,
     /// The tail's end is queued: nothing more is read.
@@ -148,10 +148,10 @@ pub(crate) struct FinaliseV2 {
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7).
 const _: () = {
     const fn assert_send<T: Send>() {}
-    assert_send::<FinaliseV2>();
+    assert_send::<FinaliseTask>();
 };
 
-impl FinaliseV2 {
+impl FinaliseTask {
     /// Open `program`, a finaliser of one input port per producer, on a host whose group
     /// target is shared by `budget_share` tasks.
     pub(crate) fn open(
@@ -161,7 +161,7 @@ impl FinaliseV2 {
     ) -> WcolResult<Self> {
         if program.producer_count != input_ports {
             return Err(WcolError::msg(format!(
-                "v2 finaliser reads {} producers but the pool has {input_ports} input ports",
+                "finaliser reads {} producers but the pool has {input_ports} input ports",
                 program.producer_count
             )));
         }
@@ -174,9 +174,9 @@ impl FinaliseV2 {
             } => {
                 let config = config(program, spill_target, budget_share)?;
                 let output = config.schema.output().clone();
-                let v2 = ReducerV2::new(config, partition)?;
+                let reduce = ReduceTask::new(config, partition)?;
                 Input::Merge(Box::new(Merge {
-                    v2,
+                    reduce,
                     output,
                     payloads: Vec::new(),
                 }))

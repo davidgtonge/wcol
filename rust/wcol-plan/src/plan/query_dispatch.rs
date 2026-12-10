@@ -6,7 +6,6 @@ use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
     build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
 };
-use crate::plan::host::V2Refusal;
 use crate::plan::job_plan::{take_bytes, take_u32, take_u64};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::output_plan::plan_writes_parquet_parts;
@@ -14,6 +13,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
     SinkKind, WcolPhysicalPlan,
 };
+use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames};
 use crate::plan::scans::{node_groups, node_scans, scan_output};
 use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
@@ -25,7 +25,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    groups_footer, size_scan, Reads, ScanV2, ScanV2Error, SCAN_BYTES_LIMIT,
+    groups_footer, size_scan, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
 use wcol_parquet::{plan_footer, Plan};
@@ -156,7 +156,7 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> Result<&'a Plan, 
     Ok(first)
 }
 
-/// The planner's fetch settings, as scanner v2 takes them.
+/// The planner's fetch settings, as the scanner takes them.
 fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
     Ok(Reads {
         window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
@@ -165,7 +165,7 @@ fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
     })
 }
 
-/// The scanner v2 scan of `groups`, sized from their chunks in at most `limit` bytes.
+/// The scan of `groups`, sized from their chunks in at most `limit` bytes.
 fn size_groups(
     groups: &[IngestGroup],
     row_id: Option<u32>,
@@ -173,15 +173,15 @@ fn size_groups(
     reads: Reads,
     batch_rows: u32,
     limit: usize,
-) -> Result<ScanV2, ScanV2Error> {
+) -> Result<ScannerSettings, Unscannable> {
     let footer = groups_footer(groups, row_id, catalog)?;
     size_scan(&footer, reads, batch_rows as usize, limit)
 }
 
-/// Whether scanner v2 scans `logical` in one pass with room for each page and dictionary
+/// Whether the scanner scans `logical` in one pass with room for each page and dictionary
 /// bound: whether one node scanning every row group it reads gets the footer's bounds within
 /// the limit. A plan over more nodes needs no more on any node, and the node holding the row
-/// group that needs the most needs as much. `false` too when scanner v2 cannot scan it, which
+/// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
 pub(crate) fn scans_whole(
     logical: &WcolLogicalPlan,
@@ -205,13 +205,13 @@ pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
 /// A job it cannot run fails here, before its graph is built.
-fn v2_scan_program(
+fn scan_program(
     plan: &WcolPhysicalPlan,
     node: NodeId,
     source: ScanSource,
     catalog: &[CatalogColumn],
     batch_rows: u32,
-) -> Result<ScanProgram, V2Refusal> {
+) -> Result<ScanProgram, Refusal> {
     let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)?;
     let program = ScanProgram {
         batch_rows,
@@ -220,7 +220,7 @@ fn v2_scan_program(
         filter,
         output,
     };
-    wcol_exec::tasks::scan::task::check(&program).map_err(V2Refusal::ScanTask)?;
+    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
 }
 
@@ -319,7 +319,7 @@ fn parquet_step(
         .transpose()
 }
 
-/// The scan program of each node of `plan` over `objects`, sized for scanner v2.
+/// The scan program of each node of `plan` over `objects`, sized for the scanner.
 pub(crate) fn node_programs(
     plan: &WcolPhysicalPlan,
     objects: &[(&str, &Plan)],
@@ -378,7 +378,7 @@ pub(crate) fn node_programs(
                 scan: sized,
                 claim_units: scan.claim_units,
             };
-            let program = v2_scan_program(plan, node, source, &catalog, batch_rows)
+            let program = scan_program(plan, node, source, &catalog, batch_rows)
                 .map_err(|refusal| refusal.to_string())?;
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
@@ -457,8 +457,9 @@ pub(crate) fn export_columns_of(
         .collect()
 }
 
-/// Wire form for hosts: the execution plan, then `u32`-length result columns. Input: `u32 batch_rows, u32 max_nodes, u32 max_row_groups (0 = all),
-/// str object_id, u64 file_size, bytes footer, str sql` (strings and bytes are `u32` length + data).
+/// Wire form for hosts: the execution plan, then `u32`-length result columns. Input: `u32
+/// batch_rows, u32 max_nodes, u32 max_row_groups (0 = all), str object_id, u64 file_size, bytes
+/// footer, str sql` (strings and bytes are `u32` length + data).
 pub fn plan_query_dispatch_wire(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut cur = input;
     let batch_rows = take_u32(&mut cur)?;

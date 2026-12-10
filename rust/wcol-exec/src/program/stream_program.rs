@@ -1,20 +1,21 @@
-//! V2 byte-stream operator program: opcodes, cursor, catalog encoding.
+//! Task programs: opcodes, cursor, catalog encoding.
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 
-pub const PLAN_V2: u8 = 0xFF;
+/// The first byte of every task program.
+pub const PROGRAM_TAG: u8 = 0xFF;
 /// Physical page-copy compaction into one Parquet object (ReadAt + WritePort).
 pub const OP_PAGE_COMPACT: u8 = 11;
-/// One hash partition's reducer, reducer v2 (`crate::tasks::reduce`): partials in, its
-/// key range's groups out. Opcodes 12, 13 and 16 were the engine host's node, coordinator and
+/// One hash partition's reducer (`crate::tasks::reduce`): partials in, its
+/// key range's groups out. Opcodes 12, 13 and 16 were the old engine's node, coordinator and
 /// reducer programs.
-pub const OP_HASH_REDUCER_V2: u8 = 18;
-/// The v2 host's finaliser (`crate::tasks::finalise`): reducers' or scans' v2 frames in, the
-/// row tail out. 19 is the v2 host's scan task.
-pub const OP_FINALISE_V2: u8 = 20;
-/// One scan of the v2 host (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
-pub const OP_SCAN_V2: u8 = 19;
+pub const OP_HASH_REDUCER: u8 = 18;
+/// The finaliser (`crate::tasks::finalise`): reducers' or scans' partial frames in, the
+/// row tail out. 19 is the scan task.
+pub const OP_FINALISE: u8 = 20;
+/// One scan task (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
+pub const OP_SCAN: u8 = 19;
 
 pub struct PlanCursor<'a> {
     bytes: &'a [u8],
@@ -155,10 +156,10 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     }
 }
 
-/// A `PLAN_V2` program's one operator: its opcode, and a cursor at its body.
+/// A `PROGRAM_TAG` program's one operator: its opcode, and a cursor at its body.
 pub fn plan_operator(program: &[u8]) -> WcolResult<(u8, PlanCursor<'_>)> {
-    if program.first() != Some(&PLAN_V2) {
-        return Err(WcolError::from("a program must start with PLAN_V2"));
+    if program.first() != Some(&PROGRAM_TAG) {
+        return Err(WcolError::from("a program must start with PROGRAM_TAG"));
     }
     let mut cur = PlanCursor::new(&program[1..]);
     if cur.u32()? != 1 {
@@ -168,11 +169,11 @@ pub fn plan_operator(program: &[u8]) -> WcolResult<(u8, PlanCursor<'_>)> {
     Ok((op, cur))
 }
 
-/// The header of a single-operator v2 program, as `plan_operator` reads it; the operator's body
+/// The header of a single-operator program, as `plan_operator` reads it; the operator's body
 /// follows.
 pub fn plan_header(op: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
-    out.push(PLAN_V2);
+    out.push(PROGRAM_TAG);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.push(op);
     out

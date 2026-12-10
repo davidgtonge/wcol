@@ -1,5 +1,5 @@
 //! A Parquet file in memory with the engine's footer plan of it, which the planner uses: the
-//! test files' column chunks, and the column types scanner v2 is given for them.
+//! test files' column chunks, and the column types the scanner is given for them.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -38,7 +38,7 @@ impl File {
         &self.bytes[start..start + chunk.pages.len as usize]
     }
 
-    /// What scanner v2 needs to know of `chunk`'s column, from the engine's footer plan.
+    /// What the scanner needs to know of `chunk`'s column, from the engine's footer plan.
     pub fn column_type(&self, chunk: &Chunk) -> ColumnType {
         let leaf = &self.plan.leaves[chunk.leaf as usize];
         let physical = match leaf.physical {
@@ -54,7 +54,7 @@ impl File {
         ColumnType {
             physical,
             optional: leaf.max_def == 1,
-            codec: Codec::from_code(chunk.pages.codec).expect("a codec v2 decodes"),
+            codec: Codec::from_code(chunk.pages.codec).expect("a codec the scanner decodes"),
         }
     }
 }

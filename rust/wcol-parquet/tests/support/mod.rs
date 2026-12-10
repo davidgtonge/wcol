@@ -1,4 +1,4 @@
-//! Writing Parquet pages for the tests: page headers, compression, every value encoding v2
+//! Writing Parquet pages for the tests: page headers, compression, every value encoding the scanner
 //! decodes, and whole synthetic column chunks of many pages.
 //!
 //! The encoders are written from the format's specification, independently of the decoders
@@ -243,7 +243,7 @@ pub fn delta_byte_array(values: &[&[u8]]) -> Vec<u8> {
     .concat()
 }
 
-/// A value of any physical type v2 decodes.
+/// A value of any physical type the scanner decodes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),

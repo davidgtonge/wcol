@@ -1,7 +1,7 @@
-//! The v2 host's finaliser program, `OP_FINALISE_V2` (`wcol-aggregate/docs/v2-host.md`, stage
-//! 1 decision 4): v2 frames in, from the reducers or, in a gather, from the scans, or a row
-//! query's row frames; the row tail out. Its task (stage 4) is in [`task`], its groups' values in [`values`], and its row tail in
-//! [`tail`].
+//! The finaliser program, `OP_FINALISE` (`wcol-aggregate/docs/one-host.md`, stage 1 decision 4):
+//! partial frames in, from the reducers or, in a gather, from the scans, or a row query's row
+//! frames; the row tail out. Its task (stage 4) is in [`task`], its groups' values in [`values`],
+//! and its row tail in [`tail`].
 //!
 //! The schema inputs are what its frames hold: the reducers' output (see
 //! [`crate::tasks::reduce::folded`]) or the scans' partials.
@@ -15,11 +15,11 @@ mod values;
 
 pub(crate) use tail::Tail;
 pub use task::{config, task_bytes, FinaliseError};
-pub(crate) use task::{keep_partials, FinaliseV2, Input, Rows, Streamed};
+pub(crate) use task::{keep_partials, FinaliseTask, Input, Rows, Streamed};
 pub use values::{final_values, ValuesError};
 
 use crate::program::codec::{decode_schema_inputs, encode_schema_inputs};
-use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE_V2};
+use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
 use crate::program::types::AggExpr;
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_data::catalog::CatalogColumn;
@@ -60,7 +60,7 @@ const STREAM: u8 = 1;
 const ROWS: u8 = 2;
 
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
-    let mut out = plan_header(OP_FINALISE_V2);
+    let mut out = plan_header(OP_FINALISE);
     out.extend_from_slice(&program.producer_count.to_le_bytes());
     encode_input(&mut out, program.input);
     encode_schema_inputs(
@@ -78,8 +78,8 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
 /// The finaliser program `program` holds; an error for any other program, or a damaged one.
 pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     let (op, mut cur) = plan_operator(program)?;
-    if op != OP_FINALISE_V2 {
-        return Err(WcolError::from("not a v2 finaliser program"));
+    if op != OP_FINALISE {
+        return Err(WcolError::from("not a finaliser program"));
     }
     let producer_count = cur.u32()?;
     let input = match cur.u8()? {
@@ -88,27 +88,23 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
             partition: cur.u32()?,
         },
         STREAM if producer_count == 1 => FinaliseInput::Stream,
-        STREAM => {
-            return Err(WcolError::from(
-                "a streaming v2 finaliser reads one producer",
-            ))
-        }
+        STREAM => return Err(WcolError::from("a streaming finaliser reads one producer")),
         ROWS => FinaliseInput::Rows,
-        tag => return Err(WcolError::msg(format!("v2 finaliser input {tag}"))),
+        tag => return Err(WcolError::msg(format!("finaliser input {tag}"))),
     };
     if producer_count == 0 && input != FinaliseInput::Rows {
-        return Err(WcolError::from("v2 finaliser has no producers"));
+        return Err(WcolError::from("finaliser has no producers"));
     }
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
     let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
     if input == FinaliseInput::Rows && grouped {
-        return Err(WcolError::from("a v2 row finaliser has no groups"));
+        return Err(WcolError::from("a row finaliser has no groups"));
     }
     let steps_bytes = cur.u32()? as usize;
     let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)
-        .map_err(|err| WcolError::msg(format!("v2 finaliser steps: {err:?}")))?;
+        .map_err(|err| WcolError::msg(format!("finaliser steps: {err:?}")))?;
     if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after v2 finaliser"));
+        return Err(WcolError::from("trailing bytes after finaliser"));
     }
     Ok(FinaliseProgram {
         producer_count,

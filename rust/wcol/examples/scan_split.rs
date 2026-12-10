@@ -1,4 +1,4 @@
-//! Where the v2 host's scan time goes, query by query: each scan task of a v2 job run alone,
+//! Where the scan time goes, query by query: each scan task of a job run alone,
 //! natively, its reads answered at once from memory, split by `ScanTask::timings`.
 //!
 //! `cargo run --release --example scan_split -- <file.parquet> <nodes> <runs> [labels...]`,
@@ -84,7 +84,7 @@ fn main() {
             })
             .collect();
         if scans.is_empty() {
-            skip("no scanner v2 scans");
+            skip("no scans");
             continue;
         }
         let best = (0..runs)

@@ -125,7 +125,7 @@ enum Cell {
     Bytes(Vec<u8>),
 }
 
-/// Every column of `path`, read back with scanner v2, the reader jobs use.
+/// Every column of `path`, read back with the scanner, the reader jobs use.
 fn read_back(path: &Path) -> Vec<Vec<Cell>> {
     use wcol_parquet::{footer, footer_budgets, Action, Config, Event, Scanner, HEADER_BYTES};
     let bytes = fs::read(path).unwrap();
@@ -178,7 +178,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
     }
 }
 
-/// Row `row` of a column scanner v2 gave, its dictionary ids resolved.
+/// Row `row` of a column the scanner gave, its dictionary ids resolved.
 fn cell(column: WcolColumn<'_>, row: usize) -> Cell {
     use wcol_data::Entries;
     if column.nulls()[row] == 0 {

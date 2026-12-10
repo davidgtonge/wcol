@@ -1,6 +1,6 @@
-//! Hash reducer programs run by reducer v2 (`wcol-aggregate`): the program's v2 [`Config`].
+//! Hash reducer programs run by the reducer (`wcol-aggregate`): the program's [`Config`].
 //!
-//! The planner gives a reducer `OP_HASH_REDUCER_V2` only when [`config`] accepts its program
+//! The planner gives a reducer `OP_HASH_REDUCER` only when [`config`] accepts its program
 //! (`wcol-aggregate/docs/hosting.md`), so an error here when a program opens is a planning bug.
 
 use wcol_aggregate::agg::Agg;
@@ -50,24 +50,24 @@ pub(crate) fn shared_spill_budget(planned: u64, budget_share: u32) -> u64 {
 /// the target before it spills.
 const START_GROUPS: usize = 4096;
 
-/// Why v2 cannot run a hash reducer program.
+/// Why the reducer cannot run a hash reducer program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     /// A `group_by` or aggregate column the catalog does not have.
     NoSuchColumn(u32),
     /// SUM, AVG, MIN, MAX or approx distinct of a column that is not a number.
     NotANumber(u32),
-    /// v2 only runs with spill on (hosting decision 6).
+    /// The reducer only runs with spill on (hosting decision 6).
     SpillOff,
     /// An aggregate the engine's reducer rejects too.
     Invalid(String),
-    /// A schema, limit or size v2 rejects, such as more than 32 key parts.
+    /// A schema, limit or size the reducer rejects, such as more than 32 key parts.
     Config(ConfigError),
     /// A combiner budget below what one group needs: those bytes.
     Budget(usize),
 }
 
-/// The v2 config for `program`, on a host whose group target is shared by `budget_share`
+/// The reducer config for `program`, on a host whose group target is shared by `budget_share`
 /// tasks.
 pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config, Unsupported> {
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
@@ -81,7 +81,7 @@ pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config,
     sized_config(schema, inputs, limit, spill_target, budget_share)
 }
 
-/// The v2 config of a reducer of `schema` reading `inputs` streams, its group target the
+/// The reducer config of a reducer of `schema` reading `inputs` streams, its group target the
 /// planned `spill_target` shared by `budget_share` tasks: a reducer's, or a merging
 /// finaliser's. The target buys the group table; streams, merge blocks and run records are
 /// fixed, and [`Reducer::bytes_for`] of the result counts them all.
@@ -147,7 +147,7 @@ pub fn combiner_config(
     }
 }
 
-/// Everything a v2 reducer task under `config` holds in Wasm memory, before it runs: v2's own
+/// Everything a reducer task under `config` holds in Wasm memory, before it runs: the reducer's own
 /// buffers ([`Reducer::bytes_for`]), the spill part buffer, counted whether or not the task
 /// spills, and its stream pool's slots, one per input and one output
 /// (`wcol-aggregate/docs/task-memory.md`).
@@ -160,7 +160,7 @@ pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
         .ok_or(ConfigError::TooLarge)
 }
 
-/// The aggregates of a reducer's output, for what reads it (the v2 finaliser): a
+/// The aggregates of a reducer's output, for what reads it (the finaliser): a
 /// COUNT(DISTINCT) folds into the COUNT of its group's values, so its value is no longer a key
 /// part. With [`schema`], they give the schema of the output (`Schema::output`).
 pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
@@ -182,7 +182,7 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
 /// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.
 /// An approx distinct is a sketch of a number column, as the scans only sketch numbers.
 ///
-/// The one schema function: a v2 job's scans, reducers and finaliser all derive their frames'
+/// The one schema function: a job's scans, reducers and finaliser all derive their frames'
 /// schema from the same plan data through it.
 pub fn schema(
     group_by: &[u32],

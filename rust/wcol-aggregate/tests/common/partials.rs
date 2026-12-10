@@ -1,6 +1,6 @@
-//! The reducer's differential oracle: a node's groups as plain values, merged and finalised as
-//! the engine merged and finalised its partials before v2 replaced it, and the v2 frames that
-//! carry them. Shared by `tests/sim.rs` and `examples/bench.rs`.
+//! The reducer's differential oracle: a node's groups as plain values, merged and finalised as the
+//! old engine merged and finalised its partials before the reducer replaced it, and the partial
+//! frames that carry them. Shared by `tests/sim.rs` and `examples/bench.rs`.
 
 #[path = "hll.rs"]
 pub mod hll;
@@ -319,7 +319,7 @@ pub fn distinct_counts_snapshot(snap: &PartialSnapshot) -> Result<PartialSnapsho
     })
 }
 
-/// `snapshot`'s groups as the payloads of v2 frames of `schema`, each as full as it fits. The
+/// `snapshot`'s groups as the payloads of partial frames of `schema`, each as full as it fits. The
 /// first carries the snapshot's passed rows; a snapshot of no groups is one empty frame.
 pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<u8>>, String> {
     let label = Label {
@@ -403,7 +403,7 @@ impl Pending {
     }
 }
 
-/// The v2 frame `payload` of `schema` as a snapshot: each stat's count, integer flag and own
+/// The partial frame `payload` of `schema` as a snapshot: each stat's count, integer flag and own
 /// field, and approx distinct's sketch.
 pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, String> {
     let header = frame::open(payload, schema).map_err(|e| format!("a malformed frame: {e:?}"))?;

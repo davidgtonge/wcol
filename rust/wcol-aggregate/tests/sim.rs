@@ -1,6 +1,6 @@
 //! A simulated host drives the reducer through arbitrary fragmentation, stream interleaving,
 //! spill boundaries, deferred and stale completions and failures. Inputs are nodes' partials as
-//! v2 frames, and the engine's partial merge, kept in `common/partials.rs`, is the oracle.
+//! partial frames, and the engine's partial merge, kept in `common/partials.rs`, is the oracle.
 //!
 //! Float sums use whole numbers so they are exact in any order: the reducer and the oracle
 //! merge in different orders, and only rounding could tell them apart. MIN and MAX of floats
@@ -325,7 +325,7 @@ fn labelled_input(
     stream_of(&keys.schema(), snaps.collect())
 }
 
-/// One input stream of `snaps` as v2 frames of `schema`, each as full as it fits, then End;
+/// One input stream of `snaps` as partial frames of `schema`, each as full as it fits, then End;
 /// and `snaps` with the keys a node sends, which the oracle merges.
 fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<PartialSnapshot>) {
     let mut bytes = Vec::new();

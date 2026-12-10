@@ -1,8 +1,8 @@
 use super::*;
-use crate::plan::host::V2Refusal;
+use crate::plan::refusal::Refusal;
 use crate::plan::{plan_query_graph, PhysicalPlannerConfig};
 use std::path::PathBuf;
-use wcol_exec::program::stream_program::{OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_SCAN_V2, PLAN_V2};
+use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_exec::tasks::reduce::program::HashReducerProgram;
@@ -21,9 +21,9 @@ fn opcodes(exec: &ExecutionPlan) -> Vec<u8> {
     graph_tasks(exec)
         .iter()
         .map(|task| match task.program {
-            TaskProgram::Scan(_) => OP_SCAN_V2,
-            TaskProgram::Reducer(_) => OP_HASH_REDUCER_V2,
-            TaskProgram::Finaliser(_) => OP_FINALISE_V2,
+            TaskProgram::Scan(_) => OP_SCAN,
+            TaskProgram::Reducer(_) => OP_HASH_REDUCER,
+            TaskProgram::Finaliser(_) => OP_FINALISE,
         })
         .collect()
 }
@@ -99,7 +99,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert_eq!(root_task_id, tasks.len() as u32 - 1);
     assert_eq!(tasks[root_task_id as usize].slot, COORDINATOR_SLOT);
     let root = tasks[root_task_id as usize].program.encode();
-    assert_eq!(root[..6], [PLAN_V2, 1, 0, 0, 0, OP_FINALISE_V2]);
+    assert_eq!(root[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_FINALISE]);
     for edge in &edges {
         assert_eq!(edge.to, root_task_id);
     }
@@ -255,7 +255,7 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
 }
 
 #[test]
-fn reducer_v2_accepts_every_clickbench_reducer() {
+fn the_reducer_accepts_every_clickbench_reducer() {
     let Some(reducers) = clickbench_reducers() else {
         return;
     };
@@ -266,19 +266,19 @@ fn reducer_v2_accepts_every_clickbench_reducer() {
         .collect();
     accepted.sort_unstable();
     // Every aggregate with reducers: COUNT(DISTINCT)'s (group, value) pairs (Q4, Q8 to Q11, Q13)
-    // and approx distinct's sketches (A2 to A4) included. A v2 job's scans all combine
+    // and approx distinct's sketches (A2 to A4) included. A job's scans all combine
     // (`build_ops`), so their reducers read partials.
-    let mut v2 = vec![
+    let mut expected = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
         "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
         "S4", "S7", "S10", "A2", "A3", "A4",
     ];
-    v2.sort_unstable();
-    assert_eq!(accepted, v2);
-    assert_eq!(reducers.len(), v2.len(), "every reducer is accepted");
+    expected.sort_unstable();
+    assert_eq!(accepted, expected);
+    assert_eq!(reducers.len(), expected.len(), "every reducer is accepted");
 }
 
-/// A reducer v2 can run: COUNT(*) by column 0 of `flat.parquet`.
+/// A reducer can run: COUNT(*) by column 0 of `flat.parquet`.
 fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
@@ -304,16 +304,16 @@ fn a_reducer_v2_cannot_run_is_refused() {
     assert!(hash_reducer(spill_on.clone(), true).is_ok());
     assert_eq!(
         hash_reducer(spill_on.clone(), false).unwrap_err(),
-        V2Refusal::ScansSendRows
+        Refusal::ScansSendRows
     );
     assert_eq!(
         hash_reducer(count_by_a(None), true).unwrap_err(),
-        V2Refusal::Reducer(wcol_exec::tasks::reduce::Unsupported::SpillOff)
+        Refusal::Reducer(wcol_exec::tasks::reduce::Unsupported::SpillOff)
     );
 }
 
 #[test]
-fn a_v2_reducer_ranks_only_what_fits() {
+fn a_reducer_ranks_only_what_fits() {
     let big = HashReducerProgram {
         fetch: Some(1 << 20),
         ..count_by_a(Some((1 << 20, 0)))
@@ -328,7 +328,7 @@ fn each_partitions_reducer_spills_to_its_own_session() {
     use wcol_exec::program::stream_program::PlanCursor;
     let reducer = count_by_a(Some((1 << 20, 0)));
     let program = hash_reducer_program(&reducer, 3).encode();
-    assert_eq!(program[..6], [PLAN_V2, 1, 0, 0, 0, OP_HASH_REDUCER_V2]);
+    assert_eq!(program[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_HASH_REDUCER]);
     let decoded = wcol_exec::tasks::reduce::program::decode_hash_reducer_program(
         &mut PlanCursor::new(&program[6..]),
     )
@@ -354,7 +354,7 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
     assert!(!scans(&exec).is_empty());
     for scan in scans(&exec) {
         let ScanOutput::Combine(combines) = &scan.output else {
-            panic!("a v2 aggregate scan that does not combine");
+            panic!("an aggregate scan that does not combine");
         };
         assert_eq!(combines.len(), 1);
         assert_eq!(combines[0].table_bytes, COMBINER_BYTES);
@@ -390,11 +390,8 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         panic!("expected graph");
     };
     let opcodes = opcodes(&exec);
-    let scans = opcodes.iter().filter(|&&op| op == OP_SCAN_V2).count();
-    let reducers = opcodes
-        .iter()
-        .filter(|&&op| op == OP_HASH_REDUCER_V2)
-        .count();
+    let scans = opcodes.iter().filter(|&&op| op == OP_SCAN).count();
+    let reducers = opcodes.iter().filter(|&&op| op == OP_HASH_REDUCER).count();
     assert!(scans > 0);
     assert_eq!(reducers, 4);
     let scan_to_reducer = edges
@@ -408,18 +405,18 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
 }
 
 #[test]
-fn v2_ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
-    assert!(v2_rank_fits(0, Some(10)));
-    assert!(v2_rank_fits(31_072, Some(100_000)));
-    assert!(!v2_rank_fits(31_073, Some(100_000)));
-    assert!(!v2_rank_fits(u64::MAX, Some(1)));
-    assert!(!v2_rank_fits(0, None));
+fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
+    assert!(rank_fits(0, Some(10)));
+    assert!(rank_fits(31_072, Some(100_000)));
+    assert!(!rank_fits(31_073, Some(100_000)));
+    assert!(!rank_fits(u64::MAX, Some(1)));
+    assert!(!rank_fits(0, None));
 }
 
 #[test]
 fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
-    use wcol_exec::tasks::scan::program::scanner::ScanV2;
+    use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
     use wcol_exec::tasks::scan::program::{decode_scan_program, RowSend, Rows, ScanSource};
     let catalog = crate::plan::catalog_from_footer(&flat_footer());
     let program = ScanProgram {
@@ -429,7 +426,7 @@ fn a_scan_task_is_encoded_as_its_program() {
             source: 0,
             groups: Vec::new(),
             row_id: None,
-            scan: ScanV2 {
+            scan: ScannerSettings {
                 page_bytes: 1 << 20,
                 dictionary_bytes: 1 << 20,
                 string_bytes: 1 << 20,
@@ -447,7 +444,7 @@ fn a_scan_task_is_encoded_as_its_program() {
         }),
     };
     let bytes = TaskProgram::Scan(program.clone()).encode();
-    assert_eq!(bytes[..6], [PLAN_V2, 1, 0, 0, 0, OP_SCAN_V2]);
+    assert_eq!(bytes[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_SCAN]);
     let decoded = decode_scan_program(&mut PlanCursor::new(&bytes[6..])).unwrap();
     assert_eq!(decoded, program);
 }
@@ -476,7 +473,7 @@ fn a_gather_finaliser_reads_the_scans_partials() {
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, steps) = built(sql, 1, None);
     // `flat.parquet` is below the byte floor of a second node.
-    assert_eq!(opcodes(&exec), [OP_SCAN_V2, OP_FINALISE_V2]);
+    assert_eq!(opcodes(&exec), [OP_SCAN, OP_FINALISE]);
     let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 1);
     assert_eq!(finaliser.steps, steps);
@@ -501,12 +498,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     let (exec, steps) = built(sql, 2, None);
     assert_eq!(
         opcodes(&exec),
-        [
-            OP_SCAN_V2,
-            OP_HASH_REDUCER_V2,
-            OP_HASH_REDUCER_V2,
-            OP_FINALISE_V2
-        ]
+        [OP_SCAN, OP_HASH_REDUCER, OP_HASH_REDUCER, OP_FINALISE]
     );
     let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 2);
@@ -533,11 +525,11 @@ fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     assert_eq!(
         opcodes(&exec),
         [
-            OP_SCAN_V2,
-            OP_HASH_REDUCER_V2,
-            OP_HASH_REDUCER_V2,
-            OP_FINALISE_V2,
-            OP_FINALISE_V2
+            OP_SCAN,
+            OP_HASH_REDUCER,
+            OP_HASH_REDUCER,
+            OP_FINALISE,
+            OP_FINALISE
         ]
     );
     let exports = finalisers(&exec);
@@ -557,7 +549,7 @@ fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
 
 #[test]
 fn a_finaliser_v2_cannot_read_is_refused() {
-    let err = v2_finaliser_program(
+    let err = finaliser_program(
         1,
         FinaliseInput::Stream,
         crate::plan::catalog_from_footer(&flat_footer()),
@@ -568,7 +560,7 @@ fn a_finaliser_v2_cannot_read_is_refused() {
     .unwrap_err();
     assert_eq!(
         err,
-        V2Refusal::Finaliser(wcol_exec::tasks::reduce::Unsupported::NoSuchColumn(9))
+        Refusal::Finaliser(wcol_exec::tasks::reduce::Unsupported::NoSuchColumn(9))
     );
 }
 

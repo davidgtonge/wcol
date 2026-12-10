@@ -1,7 +1,7 @@
 //! Execution graphs per plan shape: aggregate, hash, row, Parquet parts and range sort.
 
 use super::*;
-use crate::plan::host::V2Refusal;
+use crate::plan::refusal::Refusal;
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
@@ -83,7 +83,7 @@ pub(crate) fn build_aggregate_graph(
         spill_target: config.hash_aggregate.target_group_bytes,
         partition: 0,
     };
-    let program = v2_finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
+    let program = finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
         .map_err(|refusal| refusal.to_string())?;
     let reduce_id = tasks.len() as u32;
     let edges = edges_to_root(&tasks, reduce_id, reduce_slot, config);
@@ -152,18 +152,18 @@ pub fn row_root_program(producer_count: u32, steps: Vec<CoordinatorStep>) -> Fin
     }
 }
 
-/// The v2 finaliser reading `producer_count` streams of partials of `group_by` and
-/// `aggregates`, then running `steps`; refused when v2 cannot derive their schema.
-pub(super) fn v2_finaliser_program(
+/// The finaliser reading `producer_count` streams of partials of `group_by` and
+/// `aggregates`, then running `steps`; refused when the reducer cannot derive their schema.
+pub(super) fn finaliser_program(
     producer_count: u32,
     input: FinaliseInput,
     catalog: Vec<wcol_data::catalog::CatalogColumn>,
     group_by: Vec<u32>,
     aggregates: Vec<AggExpr>,
     steps: Vec<CoordinatorStep>,
-) -> Result<FinaliseProgram, V2Refusal> {
+) -> Result<FinaliseProgram, Refusal> {
     wcol_exec::tasks::reduce::schema(&group_by, &aggregates, &catalog)
-        .map_err(V2Refusal::Finaliser)?;
+        .map_err(Refusal::Finaliser)?;
     Ok(FinaliseProgram {
         producer_count,
         input,
@@ -174,16 +174,16 @@ pub(super) fn v2_finaliser_program(
     })
 }
 
-/// Reducer v2's rank holds `skip + fetch` counts of 8 bytes; past this the planner gives v2 no
-/// rank, and the finalizer cuts the same rows from more groups (`limit-and-rank.md`,
+/// The reducer's rank holds `skip + fetch` counts of 8 bytes; past this the planner gives the
+/// reducer no rank, and the finalizer cuts the same rows from more groups (`limit-and-rank.md`,
 /// decision 3).
-const V2_RANK_BYTES: u64 = 1 << 20;
+const RANK_BYTES: u64 = 1 << 20;
 
-pub(super) fn v2_rank_fits(skip: u64, fetch: Option<u64>) -> bool {
-    fetch.is_some_and(|fetch| skip.saturating_add(fetch).saturating_mul(8) <= V2_RANK_BYTES)
+pub(super) fn rank_fits(skip: u64, fetch: Option<u64>) -> bool {
+    fetch.is_some_and(|fetch| skip.saturating_add(fetch).saturating_mul(8) <= RANK_BYTES)
 }
 
-/// Every scan sends its partial aggregate's states, not rows: reducer v2 reads only partials.
+/// Every scan sends its partial aggregate's states, not rows: the reducer reads only partials.
 fn scans_send_partials(plan: &WcolPhysicalPlan, programs: &[NodeProgram]) -> bool {
     programs.iter().all(|scan| {
         plan.operators.iter().any(|op| {
@@ -192,22 +192,22 @@ fn scans_send_partials(plan: &WcolPhysicalPlan, programs: &[NodeProgram]) -> boo
     })
 }
 
-/// A hash graph's reducer settings: reducer v2's, refused where it cannot run them. Decided
+/// A hash graph's reducer settings: the reducer's, refused where it cannot run them. Decided
 /// once per plan, so every reducer of a job runs the same.
 pub(super) fn hash_reducer(
     reducer: HashReducerProgram,
     scans_send_partials: bool,
-) -> Result<HashReducerProgram, V2Refusal> {
+) -> Result<HashReducerProgram, Refusal> {
     if !scans_send_partials {
-        return Err(V2Refusal::ScansSendRows);
+        return Err(Refusal::ScansSendRows);
     }
     let reducer = HashReducerProgram {
         rank: reducer
             .rank
-            .filter(|_| v2_rank_fits(reducer.skip, reducer.fetch)),
+            .filter(|_| rank_fits(reducer.skip, reducer.fetch)),
         ..reducer
     };
-    wcol_exec::tasks::reduce::config(&reducer, 1).map_err(V2Refusal::Reducer)?;
+    wcol_exec::tasks::reduce::config(&reducer, 1).map_err(Refusal::Reducer)?;
     Ok(reducer)
 }
 
@@ -318,11 +318,11 @@ pub(crate) fn build_hash_graph(
             });
         }
     }
-    // The v2 host's finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
+    // The finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
     // Complementary producers pad to this union schema; the scanner does not know why.
     let emit_folded = wcol_exec::tasks::reduce::folded(&aggregate.1);
     let v2_finaliser = |producer_count, input| {
-        v2_finaliser_program(
+        finaliser_program(
             producer_count,
             input,
             reducer_catalog.clone(),

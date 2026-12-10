@@ -2,15 +2,16 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::program::stream_program::{
-    plan_operator, OP_FINALISE_V2, OP_HASH_REDUCER_V2, OP_PAGE_COMPACT, OP_SCAN_V2,
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::tasks::finalise::{
-    decode_finalise_program, keep_partials, FinaliseError, FinaliseV2, Input, Rows, Streamed, Tail,
+    decode_finalise_program, keep_partials, FinaliseError, FinaliseTask, Input, Rows, Streamed,
+    Tail,
 };
 use crate::tasks::iterative::ResidentExec;
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
-use crate::tasks::reduce::ReducerV2;
+use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::decode_scan_program;
 use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
@@ -106,12 +107,12 @@ enum Driver {
     Echo {
         cursor: usize,
     },
-    /// A hash reducer program run by reducer v2: its partials leave on output port 0.
-    ReducerV2(Box<ReducerV2>),
-    /// A v2 finaliser: its rows leave on output port 0.
-    FinaliseV2(Box<FinaliseV2>),
-    /// The v2 host's scan task (`docs/scan-task.md`).
-    ScanV2(Box<Reading<ScanTask>>),
+    /// A hash reducer program run by the reducer: its partials leave on output port 0.
+    Reduce(Box<ReduceTask>),
+    /// A finaliser: its rows leave on output port 0.
+    Finalise(Box<FinaliseTask>),
+    /// The scan task (`docs/scan-task.md`).
+    Scan(Box<Reading<ScanTask>>),
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
 }
@@ -204,24 +205,24 @@ impl StreamPoolSession {
     ) -> WcolResult<Self> {
         Self::validate_counts(input_ports, output_ports)?;
         let (op, mut body) = plan_operator(program)?;
-        if op == OP_HASH_REDUCER_V2 {
+        if op == OP_HASH_REDUCER {
             if output_ports == 0 {
-                return Err(WcolError::from("reducer v2 needs an output port"));
+                return Err(WcolError::from("the reducer needs an output port"));
             }
-            let reducer = ReducerV2::open(&mut body, input_ports, budget_share)?;
+            let reducer = ReduceTask::open(&mut body, input_ports, budget_share)?;
             return Self::open(
                 input_ports,
                 output_ports,
                 input_bytes,
                 output_bytes,
-                Driver::ReducerV2(Box::new(reducer)),
+                Driver::Reduce(Box::new(reducer)),
             );
         }
-        if op == OP_FINALISE_V2 {
+        if op == OP_FINALISE {
             if output_ports == 0 {
-                return Err(WcolError::from("a v2 finaliser needs an output port"));
+                return Err(WcolError::from("a finaliser needs an output port"));
             }
-            let finaliser = FinaliseV2::open(
+            let finaliser = FinaliseTask::open(
                 &decode_finalise_program(program)?,
                 input_ports,
                 budget_share,
@@ -231,10 +232,10 @@ impl StreamPoolSession {
                 output_ports,
                 input_bytes,
                 output_bytes,
-                Driver::FinaliseV2(Box::new(finaliser)),
+                Driver::Finalise(Box::new(finaliser)),
             );
         }
-        if op == OP_SCAN_V2 {
+        if op == OP_SCAN {
             let program = decode_scan_program(&mut body)?;
             let task = ScanTask::open(&program, output_bytes as usize)
                 .map_err(|err| WcolError::msg(err.to_string()))?;
@@ -249,7 +250,7 @@ impl StreamPoolSession {
                 output_ports,
                 input_bytes,
                 output_bytes,
-                Driver::ScanV2(Reading::new(task)),
+                Driver::Scan(Reading::new(task)),
             );
         }
         if op == OP_PAGE_COMPACT {
@@ -355,7 +356,7 @@ impl StreamPoolSession {
     /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
     pub fn pipeline_stats(&self) -> PipelineStats {
         match &self.driver {
-            Driver::ScanV2(scan) => PipelineStats {
+            Driver::Scan(scan) => PipelineStats {
                 combine: scan.task.combine_stats(),
                 keying: scan.task.keying_stats(),
                 scan: scan.task.timings(),
@@ -363,12 +364,12 @@ impl StreamPoolSession {
                 scan_memory: scan.task.memory(),
                 ..PipelineStats::default()
             },
-            Driver::ReducerV2(v2) => PipelineStats {
-                reduce: v2.reducer.stats(),
-                reduce_wait_polls: v2.wait_polls,
-                reduce_wait_ns: v2.wait_ns,
-                reduce_input_ns: v2.input_ns,
-                reduce_output_ns: v2.output_ns,
+            Driver::Reduce(task) => PipelineStats {
+                reduce: task.reducer.stats(),
+                reduce_wait_polls: task.wait_polls,
+                reduce_wait_ns: task.wait_ns,
+                reduce_input_ns: task.input_ns,
+                reduce_output_ns: task.output_ns,
                 ..PipelineStats::default()
             },
             _ => PipelineStats::default(),
@@ -485,10 +486,10 @@ impl StreamPoolSession {
                 }
                 u32::from(self.is_finished())
             }
-            // v2 finishes only once its last output is in the slot.
-            Driver::ReducerV2(v2) => u32::from(v2.finished),
-            Driver::FinaliseV2(f) => u32::from(f.finished()),
-            Driver::ScanV2(scan) => u32::from(scan.finished),
+            // The reducer finishes only once its last output is in the slot.
+            Driver::Reduce(task) => u32::from(task.finished),
+            Driver::Finalise(f) => u32::from(f.finished()),
+            Driver::Scan(scan) => u32::from(scan.finished),
             Driver::PageCopy(copy) => u32::from(copy.finished),
         }
     }
@@ -508,21 +509,21 @@ impl StreamPoolSession {
                 ),
                 false,
             ),
-            Driver::ReducerV2(v2) => Self::step_reducer_v2_ports(
+            Driver::Reduce(task) => Self::step_reduce_ports(
                 &mut self.inputs,
                 &mut self.outputs,
                 &mut self.error,
-                v2,
+                task,
                 max_work as usize,
             ),
-            Driver::FinaliseV2(f) => Self::step_finalise_v2_ports(
+            Driver::Finalise(f) => Self::step_finalise_ports(
                 &mut self.inputs,
                 &mut self.outputs,
                 &mut self.error,
                 f,
                 max_work as usize,
             ),
-            Driver::ScanV2(scan) => (
+            Driver::Scan(scan) => (
                 Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work)
                     + Self::step_resident(&mut self.error, scan),
                 false,
@@ -558,7 +559,7 @@ impl StreamPoolSession {
     /// Loaded, with no command waiting. A scan's resident is loaded once the scan has finished.
     pub fn resident_ready(&self) -> bool {
         match &self.driver {
-            Driver::ScanV2(scan) => {
+            Driver::Scan(scan) => {
                 scan.finished && scan.task.resident().is_some_and(ResidentExec::ready)
             }
             _ => false,
@@ -573,7 +574,7 @@ impl StreamPoolSession {
         if self.error.is_some() {
             return Err(WcolError::from("resident graph failed"));
         }
-        let Driver::ScanV2(scan) = &mut self.driver else {
+        let Driver::Scan(scan) = &mut self.driver else {
             return Err(WcolError::from("not a scan session"));
         };
         scan.task
@@ -585,7 +586,7 @@ impl StreamPoolSession {
 
     fn scan_resident(&self) -> Option<&ResidentExec> {
         match &self.driver {
-            Driver::ScanV2(scan) => scan.task.resident(),
+            Driver::Scan(scan) => scan.task.resident(),
             _ => None,
         }
     }
@@ -614,9 +615,9 @@ impl StreamPoolSession {
                 self.inputs.iter().all(|p| (p.ended || p.absent) && !p.full)
                     && self.outputs.iter().all(|p| !p.full)
             }
-            Driver::ReducerV2(v2) => v2.finished,
-            Driver::FinaliseV2(f) => f.finished(),
-            Driver::ScanV2(scan) => scan.finished,
+            Driver::Reduce(task) => task.finished,
+            Driver::Finalise(f) => f.finished(),
+            Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,
         }
     }
@@ -682,11 +683,11 @@ impl StreamPoolSession {
         processed as u32
     }
 
-    fn step_reducer_v2_ports(
+    fn step_reduce_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
         error: &mut Option<WcolError>,
-        v2: &mut ReducerV2,
+        task: &mut ReduceTask,
         max_work: usize,
     ) -> (u32, bool) {
         let out = &mut outputs[0];
@@ -697,7 +698,7 @@ impl StreamPoolSession {
                 return Ok(None);
             }
             match rest.len().min(room) {
-                0 => Err(WcolError::from("reducer v2 output slot has no room")),
+                0 => Err(WcolError::from("the reducer's output slot has no room")),
                 n => {
                     out.buf.data[out.len..out.len + n].copy_from_slice(&rest[..n]);
                     out.len += n;
@@ -706,27 +707,27 @@ impl StreamPoolSession {
                 }
             }
         };
-        let stepped = Self::step_reducer_v2(inputs, error, v2, max_work, to_port);
-        // v2 waits on the host, so the frames it has written go now.
+        let stepped = Self::step_reduce(inputs, error, task, max_work, to_port);
+        // The reducer waits on the host, so the frames it has written go now.
         let out = &mut outputs[0];
         out.full |= out.len > 0;
         stepped
     }
 
-    /// Step `v2` until it waits, spills or has done `max_work`, its output to `output`: the
+    /// Step `task` until it waits, spills or has done `max_work`, its output to `output`: the
     /// bytes it took of those offered, or `None` when it has no room yet. Returns the work done
     /// and whether a spill operation waits on the host.
-    fn step_reducer_v2(
+    fn step_reduce(
         inputs: &mut [InPort],
         error: &mut Option<WcolError>,
-        v2: &mut ReducerV2,
+        task: &mut ReduceTask,
         max_work: usize,
         mut output: impl FnMut(&[u8]) -> WcolResult<Option<usize>>,
     ) -> (u32, bool) {
-        use wcol_aggregate::{step, Action as V2, Event};
+        use wcol_aggregate::{step, Action, Event};
         let mut work = 0;
-        while work < max_work && !v2.finished && v2.spill.op_code() == 0 {
-            let event = std::mem::replace(&mut v2.next, Event::Poll);
+        while work < max_work && !task.finished && task.spill.op_code() == 0 {
+            let event = std::mem::replace(&mut task.next, Event::Poll);
             let done = |moved: &mut usize, n: usize, len: usize, op| {
                 *moved += n;
                 (*moved == len).then(|| {
@@ -734,82 +735,82 @@ impl StreamPoolSession {
                     Event::Done(op)
                 })
             };
-            let result = match step(&mut v2.reducer, event) {
-                V2::NeedInput => {
+            let result = match step(&mut task.reducer, event) {
+                Action::NeedInput => {
                     let started = tick();
-                    Self::next_reducer_v2_input(inputs, &mut v2.reducer).map(|event| match event {
+                    Self::next_reduce_input(inputs, &mut task.reducer).map(|event| match event {
                         Some(event) => {
-                            v2.input_ns += since(started);
-                            v2.next = event;
+                            task.input_ns += since(started);
+                            task.next = event;
                             true
                         }
                         None => {
-                            v2.wait_polls += 1;
-                            v2.wait_ns += since(started);
+                            task.wait_polls += 1;
+                            task.wait_ns += since(started);
                             false
                         }
                     })
                 }
-                V2::Output { op, bytes } => (|| {
+                Action::Output { op, bytes } => (|| {
                     let started = tick();
-                    if v2.emit.is_some() && v2.moved == 0 {
-                        let pad = v2.emit.as_ref().unwrap();
-                        v2.emitted = Some(
+                    if task.emit.is_some() && task.moved == 0 {
+                        let pad = task.emit.as_ref().unwrap();
+                        task.emitted = Some(
                             crate::tasks::reduce::frames::project_frames(&pad.from, &pad.to, bytes)
                                 .map_err(WcolError::msg)?,
                         );
                     }
-                    let bytes_len = v2
+                    let bytes_len = task
                         .emitted
                         .as_ref()
                         .map(|emitted| emitted.len())
                         .unwrap_or(bytes.len());
                     let took = {
-                        let bytes = v2.emitted.as_deref().unwrap_or(bytes);
-                        output(&bytes[v2.moved..])?
+                        let bytes = task.emitted.as_deref().unwrap_or(bytes);
+                        output(&bytes[task.moved..])?
                     };
-                    v2.output_ns += since(started);
+                    task.output_ns += since(started);
                     Ok(took
                         .inspect(|&n| {
-                            if let Some(event) = done(&mut v2.moved, n, bytes_len, op) {
-                                v2.next = event;
-                                v2.emitted = None;
+                            if let Some(event) = done(&mut task.moved, n, bytes_len, op) {
+                                task.next = event;
+                                task.emitted = None;
                             }
                         })
                         .is_some())
                 })(),
-                V2::Write { op, run, bytes } => {
-                    v2.waiting = Some(op);
-                    v2.spill.write(run, &bytes[v2.moved..]).map(|n| {
-                        if let Some(event) = done(&mut v2.moved, n, bytes.len(), op) {
-                            v2.next = event;
+                Action::Write { op, run, bytes } => {
+                    task.waiting = Some(op);
+                    task.spill.write(run, &bytes[task.moved..]).map(|n| {
+                        if let Some(event) = done(&mut task.moved, n, bytes.len(), op) {
+                            task.next = event;
                         }
                         true
                     })
                 }
-                V2::Seal { op, run } => {
-                    v2.waiting = Some(op);
-                    v2.spill.seal(run).map(|()| true)
+                Action::Seal { op, run } => {
+                    task.waiting = Some(op);
+                    task.spill.seal(run).map(|()| true)
                 }
-                V2::Read {
+                Action::Read {
                     op,
                     run,
                     offset,
                     buf,
                 } => {
-                    v2.waiting = Some(op);
-                    v2.spill.read(run, offset, buf.len()).map(|()| true)
+                    task.waiting = Some(op);
+                    task.spill.read(run, offset, buf.len()).map(|()| true)
                 }
-                V2::Discard { op, run } => {
-                    v2.spill.discard(run);
-                    v2.next = Event::Done(op);
+                Action::Discard { op, run } => {
+                    task.spill.discard(run);
+                    task.next = Event::Done(op);
                     Ok(true)
                 }
-                V2::Finished => {
-                    v2.finished = true;
+                Action::Finished => {
+                    task.finished = true;
                     Ok(true)
                 }
-                V2::Failed(e) => Err(WcolError::msg(format!("reducer v2 failed: {e:?}"))),
+                Action::Failed(e) => Err(WcolError::msg(format!("the reducer failed: {e:?}"))),
             };
             match result {
                 Ok(true) => work += 1,
@@ -820,17 +821,17 @@ impl StreamPoolSession {
                 }
             }
         }
-        (work as u32, v2.spill.op_code() != 0)
+        (work as u32, task.spill.op_code() != 0)
     }
 
     /// A finaliser sends its queued rows to port 0 before it reads on, so it holds at most one
     /// batch of rows: a merge's whole output, or a stream's one frame. A merge reads by
     /// stepping its reducer, spill included; a stream, a frame at a time.
-    fn step_finalise_v2_ports(
+    fn step_finalise_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
         error: &mut Option<WcolError>,
-        f: &mut FinaliseV2,
+        f: &mut FinaliseTask,
         max_work: usize,
     ) -> (u32, bool) {
         let (mut work, mut spill) = (0, false);
@@ -841,7 +842,7 @@ impl StreamPoolSession {
                 break;
             } else {
                 match &mut f.input {
-                    Input::Merge(m) if !m.v2.finished => {
+                    Input::Merge(m) if !m.reduce.finished => {
                         let payloads = &mut m.payloads;
                         let keep = |bytes: &[u8]| {
                             keep_partials(payloads, bytes)
@@ -849,7 +850,7 @@ impl StreamPoolSession {
                                 .map_err(WcolError::from)
                         };
                         let (n, waits) =
-                            Self::step_reducer_v2(inputs, error, &mut m.v2, max_work - work, keep);
+                            Self::step_reduce(inputs, error, &mut m.reduce, max_work - work, keep);
                         work += n as usize;
                         spill = waits;
                         if waits || n == 0 {
@@ -947,10 +948,10 @@ impl StreamPoolSession {
         Ok(true)
     }
 
-    /// v2 asks only once every open stream waits, so any port's bytes, or end, will do. An
+    /// The reducer asks only once every open stream waits, so any port's bytes, or end, will do. An
     /// absent port is a producer that never opened its stream: it sent this reducer nothing.
     /// `None` when every port is waiting on the host.
-    fn next_reducer_v2_input(
+    fn next_reduce_input(
         inputs: &mut [InPort],
         reducer: &mut wcol_aggregate::Reducer,
     ) -> WcolResult<Option<wcol_aggregate::Event>> {
@@ -980,7 +981,9 @@ impl StreamPoolSession {
         let input = &mut inputs[port];
         let len = spare.len().min(input.buf.len);
         if len == 0 {
-            return Err(WcolError::from("v2 has no room on a waiting stream"));
+            return Err(WcolError::from(
+                "the reducer has no room on a waiting stream",
+            ));
         }
         spare[..len].copy_from_slice(&input.buf.data[..len]);
         if len == input.buf.len {
@@ -1033,7 +1036,7 @@ impl StreamPoolSession {
                     }
                     match reading.task.write(port, &mut out.buf.data[out.len..]) {
                         // A frame that may not fit what is left goes in the next slot, as
-                        // reducer v2's do.
+                        // the reducer's do.
                         Ok(0) if out.len > 0 => {
                             out.full = true;
                             break;
@@ -1066,9 +1069,9 @@ impl StreamPoolSession {
 
     pub fn read_at(&self) -> (u32, u16, u64, u32) {
         match &self.driver {
-            Driver::ScanV2(scan) => scan.read_at,
+            Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
-            Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => (0, 0, 0, 0),
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
         }
     }
 
@@ -1076,7 +1079,7 @@ impl StreamPoolSession {
         // Completion is by ticket and leaves the exposed slot alone: it may already
         // hold a newer request, which the host claims with `take_read_at`.
         let reading: Option<&mut dyn HostReader> = match &mut self.driver {
-            Driver::ScanV2(scan) => Some(&mut scan.task),
+            Driver::Scan(scan) => Some(&mut scan.task),
             Driver::PageCopy(copy) => Some(&mut copy.task),
             _ => None,
         };
@@ -1094,57 +1097,57 @@ impl StreamPoolSession {
     /// next one while earlier reads are still in flight (bounded by the plan's fetch depth).
     pub fn take_read_at(&mut self) {
         match &mut self.driver {
-            Driver::ScanV2(scan) => scan.read_at = (0, 0, 0, 0),
+            Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
-            Driver::Echo { .. } | Driver::ReducerV2(_) | Driver::FinaliseV2(_) => {}
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => {}
         }
     }
 
-    /// The v2 reducer whose spill the host serves: a reducer's, or a merging finaliser's.
-    fn v2_reducer(&self) -> Option<&ReducerV2> {
+    /// The reducer whose spill the host serves: a reducer's, or a merging finaliser's.
+    fn reduce_task(&self) -> Option<&ReduceTask> {
         match &self.driver {
-            Driver::ReducerV2(v2) => Some(v2),
-            Driver::FinaliseV2(f) => match &f.input {
-                Input::Merge(m) => Some(&m.v2),
+            Driver::Reduce(task) => Some(task),
+            Driver::Finalise(f) => match &f.input {
+                Input::Merge(m) => Some(&m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::ScanV2(_) | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
         }
     }
 
-    fn v2_reducer_mut(&mut self) -> Option<&mut ReducerV2> {
+    fn reduce_task_mut(&mut self) -> Option<&mut ReduceTask> {
         match &mut self.driver {
-            Driver::ReducerV2(v2) => Some(v2),
-            Driver::FinaliseV2(f) => match &mut f.input {
-                Input::Merge(m) => Some(&mut m.v2),
+            Driver::Reduce(task) => Some(task),
+            Driver::Finalise(f) => match &mut f.input {
+                Input::Merge(m) => Some(&mut m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::ScanV2(_) | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
         }
     }
 
     pub fn spill_op(&self) -> u8 {
-        self.v2_reducer().map_or(0, |v2| v2.spill.op_code())
+        self.reduce_task().map_or(0, |task| task.spill.op_code())
     }
 
     pub fn spill_append_bytes(&self) -> &[u8] {
-        self.v2_reducer().map_or(&[], |v2| v2.spill.plan())
+        self.reduce_task().map_or(&[], |task| task.spill.plan())
     }
 
     pub fn spill_run_upload_body(&self) -> &[u8] {
-        self.v2_reducer().map_or(&[], |v2| v2.spill.part())
+        self.reduce_task().map_or(&[], |task| task.spill.part())
     }
 
-    /// Where the host writes the pending run read. For reducer v2 that is v2's own merge
+    /// Where the host writes the pending run read. That is the reducer's own merge
     /// block, which its pending read action names again when polled.
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
-        let v2 = self
-            .v2_reducer_mut()
+        let task = self
+            .reduce_task_mut()
             .ok_or_else(|| WcolError::from("spill on a session that does not spill"))?;
-        if v2.spill.op_code() != crate::transport::spill::SPILL_OP_RUN_READ {
+        if task.spill.op_code() != crate::transport::spill::SPILL_OP_RUN_READ {
             return Err(WcolError::from("run read slot with no pending run read"));
         }
-        match wcol_aggregate::step(&mut v2.reducer, wcol_aggregate::Event::Poll) {
+        match wcol_aggregate::step(&mut task.reducer, wcol_aggregate::Event::Poll) {
             wcol_aggregate::Action::Read { buf, .. } if buf.len() == len => Ok(buf.as_mut_ptr()),
             _ => Err(WcolError::from(
                 "run read slot does not match the pending read",
@@ -1153,7 +1156,7 @@ impl StreamPoolSession {
     }
 
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        self.v2_reducer_mut()
+        self.reduce_task_mut()
             .ok_or_else(|| WcolError::from("spill on a session that does not spill"))?
             .complete_spill(ok)
     }

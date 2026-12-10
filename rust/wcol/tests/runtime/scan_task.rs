@@ -270,10 +270,10 @@ fn a_read_the_host_gives_up_on_fails_the_task() {
         ..PLAIN
     };
     let err = task_rows(&file, &scan, host).unwrap_err();
-    assert!(err.contains("scanner v2: Read("), "{err}");
+    assert!(err.contains("scanner: Read("), "{err}");
 }
 
-/// Scanner v2 fills each row's id with its source, its row group in the file, and its row in
+/// The scanner fills each row's id with its source, its row group in the file, and its row in
 /// that group, through every batch of every row group: DuckDB's row numbers in the file.
 #[test]
 fn row_ids_are_positions_in_the_file() {

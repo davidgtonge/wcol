@@ -1,16 +1,16 @@
 //! The scan task's `Combine` output (`docs/scan-task.md`, step 4): each selected row of a lent
-//! batch updates its group's states in v2's combiner, whose frames go to the reducers, one port
+//! batch updates its group's states in its combiner, whose frames go to the reducers, one port
 //! per partition.
 //!
-//! The batch's rows are keyed a segment at a time ([`Keyed`]): each distinct key is written
-//! once, and each kept row points at its key. A row whose key equals the kept row's before it
-//! points at the same key, and with one dictionary column as the key, a row points at its
-//! entry's key, so only new keys are written. The combiner gives each key its group
-//! ([`Combiner::group_ids`]), then updates the rows' groups from their values, an aggregate at
-//! a time ([`Combiner::update`]), by the engine's rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input; COUNT and COUNT(DISTINCT) count a present
-//! value, the distinct value being the key's last part; SUM, AVG, MIN and MAX take the value
-//! plus the aggregate's offset (`SUM(c + 3)`); approx distinct sketches a number, a float by
-//! its order key.
+//! The batch's rows are keyed a segment at a time ([`Keyed`]): each distinct key is written once,
+//! and each kept row points at its key. A row whose key equals the kept row's before it points at
+//! the same key, and with one dictionary column as the key, a row points at its entry's key, so
+//! only new keys are written. The combiner gives each key its group ([`Combiner::group_ids`]), then
+//! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
+//! the engine's rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
+//! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
+//! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx distinct
+//! sketches a number, a float by its order key.
 //!
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the rows take their group from the selection in one pass.
@@ -23,7 +23,7 @@
 //!
 //! Memory is fixed at open, but for the dictionary cache, which is bounded. A combiner that
 //! fills mid-batch is flushed, and the batch is taken again from the scanner
-//! ([`super::source::ParquetScanV2::lent`]) once the flush has gone: nothing is copied.
+//! ([`super::source::ParquetScan::lent`]) once the flush has gone: nothing is copied.
 //! The scanner still owns the fused selection for the lent batch. A residual mask is kept
 //! only when the batch filter ran. Resume re-reads those bits; groups die with a flush.
 
@@ -988,7 +988,7 @@ impl Keyed {
                 .is_some()
             {
                 let len = put_key(schema, &[], &mut self.keys)
-                    .map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
+                    .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
                 (self.n_keys, self.key_offsets[1]) = (1, len as u32);
                 self.stats.keys_built += 1;
                 self.stats.key_bytes_constructed += len as u64;
@@ -1096,8 +1096,8 @@ impl Keyed {
         if need > room.len() {
             return Ok(None);
         }
-        let len =
-            put_key(schema, parts, room).map_err(|e| format!("a key v2 cannot hold: {e:?}"))?;
+        let len = put_key(schema, parts, room)
+            .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
         self.stats.key_bytes_constructed += len as u64;
         let k = self.n_keys as u32;
         self.n_keys += 1;

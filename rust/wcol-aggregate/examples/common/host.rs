@@ -1,4 +1,4 @@
-//! Shared by the examples: a heap tracker and an in-memory host for reducer v2.
+//! Shared by the examples: a heap tracker and an in-memory host for the reducer.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
@@ -44,13 +44,13 @@ pub fn reset_peak() {
 }
 
 #[derive(Default)]
-pub struct V2Stats {
+pub struct RunStats {
     pub spilled: usize,
     pub writes: usize,
     pub reads: usize,
 }
 
-/// The config every example runs v2 with.
+/// The config every example runs the reducer with.
 pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
     // Each group's fixed key bytes, and 64 bytes of string values on average; never less than
     // one longest key. Sketches as the engine plans them: 256 bytes each, never less than one
@@ -77,15 +77,15 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
     }
 }
 
-/// Run v2 under `config` over `inputs` to the end, keeping spill runs in memory.
-pub fn run_v2(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats) {
-    let (out, stats, _) = run_v2_full(inputs, config);
+/// Run the reducer under `config` over `inputs` to the end, keeping spill runs in memory.
+pub fn run(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats) {
+    let (out, stats, _) = run_full(inputs, config);
     (out, stats)
 }
 
-/// [`run_v2`] with exclusive reducer buckets.
-pub fn run_v2_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats, ReduceStats) {
-    let mut stats = V2Stats::default();
+/// [`run`] with exclusive reducer buckets.
+pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, ReduceStats) {
+    let mut stats = RunStats::default();
     let mut r = Reducer::new(config).unwrap();
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
     let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
@@ -137,7 +137,7 @@ pub fn run_v2_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, V2Stats, Red
                 Event::Done(op)
             }
             Action::Finished => return (out, stats, r.stats()),
-            Action::Failed(error) => panic!("v2 failed: {error:?}"),
+            Action::Failed(error) => panic!("the reducer failed: {error:?}"),
         };
     }
 }

@@ -1,4 +1,4 @@
-//! WCOL reducer v2: merges the partial aggregates arriving on many input streams into one
+//! WCOL's reducer: merges the partial aggregates arriving on many input streams into one
 //! partial, spilling sorted runs whenever its resident groups run out.
 //!
 //! Sans-I/O. The host calls [`step`] with an [`Event`] and performs the [`Action`] it returns:

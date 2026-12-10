@@ -1,4 +1,4 @@
-//! The v2 host's scan task (`docs/scan-task.md`): its program, scanner v2 as its source, and
+//! The scan task (`docs/scan-task.md`): its program, the scanner as its source, and
 //! the task that runs them.
 
 pub mod combine;

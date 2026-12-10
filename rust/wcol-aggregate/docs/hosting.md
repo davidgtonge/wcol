@@ -2,7 +2,7 @@
 
 Status: approved. All four stages are done; results are under [Miniflare results](#miniflare-results).
 
-Superseded in part by [v2-host.md](v2-host.md) stage 1 (2026-12-06): the `"reducer"` hint is
+Superseded in part by [one-host.md](one-host.md) stage 1 (2026-12-06): the `"reducer"` hint is
 refused, and a job names its host instead (`"host": "v2"`, `CLICKBENCH_HOST=v2`). The v2 host
 runs reducer v2 or fails planning; it never hands a job's reducers to the engine (decision 2
 below no longer holds).

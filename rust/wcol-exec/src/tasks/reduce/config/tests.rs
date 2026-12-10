@@ -236,8 +236,8 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
     }
 }
 
-/// A task holds v2's buffers, the 5 MiB part buffer whether it spills or not, and its pool's
-/// slots: one per scan, as many as split 4 MiB, and one output.
+/// A task holds the reducer's buffers, the 5 MiB part buffer whether it spills or not, and its
+/// pool's slots: one per scan, as many as split 4 MiB, and one output.
 #[test]
 fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
     let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
@@ -252,8 +252,8 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
                 output: 128 << 10
             }
         );
-        let v2 = Reducer::bytes_for(&c).unwrap();
-        let expected = v2 + (5 << 20) + inputs * (input_kib << 10) + (128 << 10);
+        let reducer = Reducer::bytes_for(&c).unwrap();
+        let expected = reducer + (5 << 20) + inputs * (input_kib << 10) + (128 << 10);
         assert_eq!(task_bytes(&c, slots), Ok(expected), "{inputs} inputs");
     }
 }
@@ -313,7 +313,7 @@ fn the_limit_and_sizes_come_from_the_program() {
 }
 
 #[test]
-fn programs_v2_cannot_run_are_rejected() {
+fn programs_the_reducer_cannot_run_are_rejected() {
     let reject = |program: HashReducerProgram| config(&program, 1).unwrap_err();
     assert!(matches!(
         reject(program(

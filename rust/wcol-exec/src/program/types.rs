@@ -82,9 +82,9 @@ pub struct LogicalRead {
     /// Parquet compression codec of the column chunk this read belongs to.
     pub codec: i32,
     /// The column chunk's pages once decompressed, headers included: the same on every read of
-    /// the chunk. Scanner v2 sizes its page arena from it.
+    /// the chunk. The scanner sizes its page arena from it.
     pub uncompressed: u64,
-    /// The encodings the chunk's data pages may use, as scanner v2's footer has them
+    /// The encodings the chunk's data pages may use, as the scanner's footer has them
     /// (`wcol_parquet::footer::Chunk::encodings`): the same on every read of the chunk.
     pub encodings: Option<u64>,
     /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to

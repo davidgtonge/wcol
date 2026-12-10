@@ -1,7 +1,7 @@
-//! Hash reducer programs with `OP_HASH_REDUCER_V2`, run by reducer v2 (`wcol-aggregate`) on
-//! the stream pool (`wcol-aggregate/docs/hosting.md`). [`config`] sizes v2 for a program;
-//! [`Spill`] turns v2's run operations into the host's R2 spill operations. The stream pool
-//! moves bytes between its ports and v2.
+//! Hash reducer programs with `OP_HASH_REDUCER`, run by the reducer (`wcol-aggregate`) on the
+//! stream pool (`wcol-aggregate/docs/hosting.md`). [`config`] sizes the reducer for a program;
+//! [`Spill`] turns the reducer's run operations into the host's R2 spill operations. The stream
+//! pool moves bytes between its ports and the reducer.
 
 mod config;
 pub mod frames;
@@ -15,29 +15,28 @@ pub(crate) use spill::{Next, Spill};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::{Config, Event, Op, Reducer};
 
-use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER_V2};
+use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram,
 };
 use crate::transport::spill::reducer_spill_session;
 use wcol_data::error::{WcolError, WcolResult};
 
-/// Reducer v2's program, `OP_HASH_REDUCER_V2`: the engine's hash reducer body under v2's
-/// opcode, so one decoder reads both.
+/// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
 pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
-    let mut out = plan_header(OP_HASH_REDUCER_V2);
+    let mut out = plan_header(OP_HASH_REDUCER);
     encode_hash_reducer_body(program, &mut out);
     out
 }
 
-/// One reducer v2 task: the reducer, its spill, and where the pool is in v2's protocol.
-pub(crate) struct ReducerV2 {
+/// One reducer task: the reducer, its spill, and where the pool is in the reducer's protocol.
+pub(crate) struct ReduceTask {
     pub(crate) reducer: Reducer,
     pub(crate) spill: Spill,
     /// The next `step`'s event: the answer to the last action, or `Poll` to see the pending
     /// action again.
     pub(crate) next: Event,
-    /// The v2 operation the spill's host operation answers.
+    /// The reducer operation the spill's host operation answers.
     pub(crate) waiting: Option<Op>,
     /// Bytes of the pending `Output` or `Write` already moved.
     pub(crate) moved: usize,
@@ -67,16 +66,16 @@ pub(crate) struct EmitPad {
 /// the task must stay `Send`.
 const _: () = {
     const fn assert_send<T: Send>() {}
-    assert_send::<ReducerV2>();
+    assert_send::<ReduceTask>();
 };
 
-impl ReducerV2 {
-    /// The host has run the spill's operation: answer the v2 operation waiting on it.
+impl ReduceTask {
+    /// The host has run the spill's operation: answer the reducer operation waiting on it.
     pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
         let next = self.spill.complete(ok)?;
         let op = || {
             self.waiting
-                .ok_or_else(|| WcolError::from("spill complete with no v2 operation waiting"))
+                .ok_or_else(|| WcolError::from("spill complete with no reducer operation waiting"))
         };
         self.next = match next {
             Next::Failed => Event::IoFailed(op()?),
@@ -96,12 +95,12 @@ impl ReducerV2 {
         let program = decode_hash_reducer_program(cur)?;
         if program.producer_count != input_ports {
             return Err(WcolError::msg(format!(
-                "reducer v2 reads {} scans but the pool has {input_ports} input ports",
+                "the reducer reads {} scans but the pool has {input_ports} input ports",
                 program.producer_count
             )));
         }
         let unsupported =
-            |e: Unsupported| WcolError::msg(format!("reducer v2 cannot run this program: {e:?}"));
+            |e: Unsupported| WcolError::msg(format!("the reducer cannot run this program: {e:?}"));
         let (_, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         let config = config(&program, budget_share).map_err(unsupported)?;
         let emit = match &program.emit_aggregates {
@@ -119,9 +118,9 @@ impl ReducerV2 {
         Ok(opened)
     }
 
-    /// A v2 reducer of `config` whose spill runs are `partition`'s session's.
+    /// A reducer of `config` whose spill runs are `partition`'s session's.
     pub(crate) fn new(config: Config, partition: u32) -> WcolResult<Self> {
-        let failed = |e| WcolError::msg(format!("reducer v2 did not open: {e:?}"));
+        let failed = |e| WcolError::msg(format!("the reducer did not open: {e:?}"));
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition)),

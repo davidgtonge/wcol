@@ -1,4 +1,4 @@
-//! Scanner v2's page path, decoding every column of a file from memory into reused buffers, in
+//! The scanner's page path, decoding every column of a file from memory into reused buffers, in
 //! 32,768-row reads, best of 3; totals are printed by physical type and encoding.
 //!
 //! Dictionary-encoded numbers are resolved to their values and byte arrays kept as dictionary
@@ -192,9 +192,9 @@ fn main() {
         *totals.entry(kind(spec.physical, dictionary)).or_default() += best;
     }
     println!("{}: best of {RUNS}, {ROWS}-row reads", path.display());
-    println!("{:<24} {:>10}", "type and encoding", "v2 ms");
-    for (kind, v2) in &totals {
-        println!("{kind:<24} {:>10.1}", v2.as_secs_f64() * 1e3);
+    println!("{:<24} {:>10}", "type and encoding", "ms");
+    for (kind, time) in &totals {
+        println!("{kind:<24} {:>10.1}", time.as_secs_f64() * 1e3);
     }
     let all: Duration = totals.values().sum();
     println!("{:<24} {:>10.1}", "all", all.as_secs_f64() * 1e3);

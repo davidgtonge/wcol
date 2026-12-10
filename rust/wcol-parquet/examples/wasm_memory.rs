@@ -1,4 +1,4 @@
-//! Scanner v2's memory, as Wasm or natively. For every test file and the hits subset, every
+//! The scanner's memory, as Wasm or natively. For every test file and the hits subset, every
 //! column alone and all of them at once, budgets sized from the footer: `new` allocates exactly
 //! `bytes_for` and a scan allocates nothing. As Wasm, it also reports how far the linear memory
 //! grew for each file's scan of every column, against `bytes_for`: past what earlier files

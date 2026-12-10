@@ -81,7 +81,7 @@ fn fixture() -> Vec<u8> {
     file
 }
 
-/// Its values are checked against DuckDB's in scanner v2's tests (`tests/oracle/answers`).
+/// Its values are checked against DuckDB's in the scanner's tests (`tests/oracle/answers`).
 #[test]
 fn the_flat_fixture_is_what_the_writer_writes() {
     let bytes = fixture();

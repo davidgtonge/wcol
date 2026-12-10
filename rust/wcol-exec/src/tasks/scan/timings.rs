@@ -7,7 +7,7 @@ pub(crate) use wcol_parquet::clock::{since, tick};
 /// Nanoseconds of a scan task's steps, by what they did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timings {
-    /// Scanner v2 steps: decoding, reads taken, batches lent.
+    /// The scanner steps: decoding, reads taken, batches lent.
     pub source: u64,
     /// Page load and decompression, inside [`Self::source`].
     pub decompress: u64,

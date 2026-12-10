@@ -33,13 +33,13 @@ use wcol_predicate::{Literal, Predicate};
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
 
-/// Rows in a read-back scan's batches under scanner v2, which holds a batch of every column it
+/// Rows in a read-back scan's batches under the scanner, which holds a batch of every column it
 /// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
 /// of the rows it drops.
 pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
 /// Memory bounds that decide how a row top-k reads its printed columns late. It reads them
-/// late when one pass does not fit scanner v2 whole (`query_dispatch::scans_whole`).
+/// late when one pass does not fit the scanner whole (`query_dispatch::scans_whole`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateRowsConfig {
     /// Uncompressed bytes per row group that one second-graph scan decodes. A larger column
@@ -392,7 +392,7 @@ fn winning_groups(ids: &[i64]) -> Result<BTreeSet<(u16, u32)>, String> {
 
 /// `columns` in order, cut into runs whose widths sum to at most `budget` and that `fits`
 /// accepts. A column wider than `budget`, or that does not fit with its neighbours, is a run
-/// of its own. `fits` is whether scanner v2 can hold the run's pages without squeezing the
+/// of its own. `fits` is whether the scanner can hold the run's pages without squeezing the
 /// arena below the footer's bound — the same check as a one-pass scan.
 fn column_groups(
     columns: &[u32],

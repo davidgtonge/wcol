@@ -71,17 +71,17 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
                     assert_eq!(whole, flate2, "{}", place());
                 }
                 // Again in pieces, most short enough to cut headers and elements.
-                let mut v2 = vec![0; whole.len()];
+                let mut reassembled = vec![0; whole.len()];
                 decompressor.start(codec);
                 let mut rest = body;
                 while !rest.is_empty() {
                     let most = [8, 100, 5000, 1 << 16][below(4)];
                     let (piece, after) = rest.split_at((1 + below(most)).min(rest.len()));
-                    decompressor.feed(piece, &mut v2).unwrap();
+                    decompressor.feed(piece, &mut reassembled).unwrap();
                     (rest, pieces) = (after, pieces + 1);
                 }
-                decompressor.finish(&v2).unwrap();
-                assert_eq!(v2, whole, "{} in pieces", place());
+                decompressor.finish(&reassembled).unwrap();
+                assert_eq!(reassembled, whole, "{} in pieces", place());
                 pages += 1;
                 gzip += usize::from(codec == Codec::Gzip);
             }

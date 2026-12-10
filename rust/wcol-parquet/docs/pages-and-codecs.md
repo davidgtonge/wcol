@@ -1,7 +1,7 @@
 # Page memory and allocation-free codecs: design
 
 Status: approved 2026-12-03, all three decisions as recommended. It changes the plan's memory
-model (`docs/scanner-v2-plan.md`) and settles which codecs v2 decodes, and how, without
+model (`docs/plan.md`) and settles which codecs v2 decodes, and how, without
 allocating.
 
 ## What the data shows

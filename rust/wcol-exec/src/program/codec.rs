@@ -424,7 +424,7 @@ mod list_tests {
 }
 
 /// What a partials' schema is derived from: the catalog, the group by and the aggregates. Hash
-/// reducer programs and the v2 host's programs carry them the same way.
+/// reducer programs and the programs carry them the same way.
 pub fn encode_schema_inputs(
     out: &mut Vec<u8>,
     catalog: &[CatalogColumn],

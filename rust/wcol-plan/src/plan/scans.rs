@@ -1,5 +1,5 @@
 //! The scans of a physical plan: what each node's scan reads, how the scans of one object share
-//! their work, and what every scan makes of the rows it keeps. The planner builds the v2 scan
+//! their work, and what every scan makes of the rows it keeps. The planner builds the scan
 //! programs from them.
 
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use wcol_exec::tasks::scan::program::{
     scan_computations, Combine, RowSend, Rows, ScanOutput, ScanSource, TopK,
 };
 
-use crate::plan::host::V2Refusal;
 use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
+use crate::plan::refusal::Refusal;
 use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
 };
@@ -333,10 +333,10 @@ pub fn scan_output(
     node: NodeId,
     source: &ScanSource,
     table_bytes: u64,
-) -> Result<(Vec<Predicate>, ScanOutput), V2Refusal> {
-    fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), V2Refusal> {
+) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
+    fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
         match slot.replace(value) {
-            Some(_) => Err(V2Refusal::ScanShape("a step repeated")),
+            Some(_) => Err(Refusal::ScanShape("a step repeated")),
             None => Ok(()),
         }
     }
@@ -386,7 +386,7 @@ pub fn scan_output(
         }),
         _ => None,
     });
-    let refuse = |why| Err(V2Refusal::ScanShape(why));
+    let refuse = |why| Err(Refusal::ScanShape(why));
     let ranges = matches!(exchange, Some(Exchange::Range { .. }));
     let output = match (aggregate, exchange) {
         (Some(_), _) if project.is_some() || top_k.is_some() || parquet.is_some() || ranges => {
@@ -418,7 +418,7 @@ pub fn scan_output(
             )
         }
         (None, Some(Exchange::Hash(_))) => {
-            return refuse("raw rows hashed to reducers; v2 scans combine");
+            return refuse("raw rows hashed to reducers; scans combine");
         }
         (None, ranges) => {
             let send = match (parquet, ranges) {

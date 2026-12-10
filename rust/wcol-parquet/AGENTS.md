@@ -1,7 +1,7 @@
 # Scanner v2: agent guidelines
 
 These apply to `rust/wcol-parquet` on top of the repository's `AGENTS.md`. The plan, its
-phases and its decisions are in `docs/scanner-v2-plan.md` at the repository root.
+phases and its decisions are in `docs/plan.md`.
 
 ## Rust coding principles
 

@@ -8,14 +8,14 @@ user's request, and its approach approved by review the same day. It is built af
 has priced a spill.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
-on top of the v2 host ([v2-host.md](../rust/wcol-reducer-v2/docs/v2-host.md)), and changes it
+on top of the v2 host ([one-host.md](../rust/wcol-reducer-v2/docs/one-host.md)), and changes it
 where the code already answers a question differently. Code references are to `reducer-v2` as
 of 2026-12-06, unless they name the scanner fork's branch.
 
 ## Why
 
 WCOL runs a query natively on one thread today: `query_bench` drives `GraphHost`, and the v2
-host's `run_native` (stage 1 of v2-host.md, being built) steps every task in turn. The goal is
+host's `run_native` (stage 1 of one-host.md, being built) steps every task in turn. The goal is
 the same plan, unchanged, on every core of one machine. It should be as fast as DuckDB or faster
 on the queries WCOL supports, with bounded memory.
 
@@ -486,7 +486,7 @@ approved, with the changes below folded in.
   - **Stage 1 adds compile-time `assert_send` checks** for each v2 driver as it lands
     (`ReducerV2` now, then the finaliser and the scan task). They stay `Send` from the start,
     and the old driver is the only blocker left.
-  - **The threaded executor waits for cut-over** (v2-host.md stage 6), which deletes
+  - **The threaded executor waits for cut-over** (one-host.md stage 6), which deletes
     `Driver::Graph`. Cut-over adds `assert_send::<StreamPoolSession>()`, and stage 2 starts
     after it.
   - Never `unsafe impl Send`, and no second session type for threads.
@@ -501,13 +501,13 @@ approved, with the changes below folded in.
     - a seeded random choice. This is proposal §15's simulator.
   - **threaded:** workers and I/O threads (sections 2 and 5).
 - **`run_native` becomes the single-thread executor,** rather than a second runner beside it.
-  - v2-host.md stage 1 planned it as a tier-by-tier loop over edges buffered without bound.
+  - one-host.md stage 1 planned it as a tier-by-tier loop over edges buffered without bound.
   - With bounded edges, a tier cannot run to its end before the next starts: a scan would stop
     on its full outputs. So "tier order" becomes the priority above.
   - The results are the same, so its tests keep passing, and its memory is bounded.
   - Approved for `run_native` on 2026-12-06, and sent to the reducer session.
 - **Equivalence:** the same results on every executor, every seed and every worker count. Float
-  sums are the exception: they depend on the order they add in (v2-host.md decision 6).
+  sums are the exception: they depend on the order they add in (one-host.md decision 6).
 
 ## The copies, and why they come before scheduler work
 
@@ -597,7 +597,7 @@ approved, with the changes below folded in.
 
 ## Stages
 
-0. **Baseline, with no new host code.** Once `run_native` runs v2 jobs (v2-host.md stages 3
+0. **Baseline, with no new host code.** Once `run_native` runs v2 jobs (one-host.md stages 3
    and 4):
    - per-query time and peak memory on one thread, against DuckDB with `SET threads = 1` and a
      memory limit, on `hits_subset_500k`;
@@ -835,7 +835,7 @@ approved, with the changes below folded in.
 - **Core:** `wake` and `park` over every interleaving of two events and one park.
 - **Buffers:** no buffer is ever in two places, and `End` never passes a published buffer.
 - **Equivalence:** every executor, seed and worker count gives the same rows. The single-thread
-  executor also matches Miniflare (v2-host.md stage 5), and DuckDB on subsets.
+  executor also matches Miniflare (one-host.md stage 5), and DuckDB on subsets.
 - **Bounds:** engine memory's measured peak is at most the budget: floors plus grants. No step
   allocates where it does not on Workers, except a granted `Grow`. Process memory is reported
   beside it, not checked.
@@ -902,5 +902,5 @@ approved, with the changes below folded in.
 - **More memory on demand** (stage 6): `Grow`, the full table naming what ran out, and
   growing one part at a time are reducer v2's API. The reducer session builds that half when
   stage 6 starts. Not sent yet; it waits for stage 4's numbers.
-- **Order:** stage 0 needs v2-host.md stages 3 and 4. Stages 1 and 3 do not need cut-over.
+- **Order:** stage 0 needs one-host.md stages 3 and 4. Stages 1 and 3 do not need cut-over.
   Stage 2 starts after cut-over (decision 9). Benchmarks are of v2 jobs only.

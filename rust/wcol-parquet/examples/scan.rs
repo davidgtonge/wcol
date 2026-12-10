@@ -1,4 +1,4 @@
-//! Scanner v2 decoding every column of a file from memory in 32,768-row batches, best of 3. It
+//! The scanner decoding every column of a file from memory in 32,768-row batches, best of 3. It
 //! runs the whole [`Scanner`]: reads, scheduling, pages streaming into the arena, and the batch
 //! rule, with a host that answers every read at once. Then every column in one scan.
 //!
@@ -64,7 +64,7 @@ fn decode_bytes(bytes: usize) -> usize {
 
 /// The best of [`RUNS`] scans with `config`, building the scanner untimed, and checking that it
 /// holds exactly `bytes_for` throughout.
-fn time_v2(
+fn time_scan(
     bytes: &[u8],
     footer: &wcol_parquet::footer::Footer,
     config: &Config,
@@ -110,7 +110,7 @@ fn kind(physical: i32, dictionary: bool) -> String {
 #[derive(Default)]
 struct Totals {
     columns: usize,
-    v2: Duration,
+    time: Duration,
     footer: usize,
     tight: usize,
 }
@@ -120,7 +120,7 @@ impl Totals {
         format!(
             "{name:<24} {:>4} {:>9.1} {:>9.1} {:>9.1}",
             self.columns,
-            self.v2.as_secs_f64() * 1e3,
+            self.time.as_secs_f64() * 1e3,
             mib(self.footer),
             mib(self.tight),
         )
@@ -146,7 +146,7 @@ fn main() {
     );
     println!(
         "{:<28} {:>10} {:>9} {:>9} {:>9} {:>6}",
-        "column", "type", "v2 ms", "v2 MiB", "tight", "drops"
+        "column", "type", "ms", "MiB", "tight", "drops"
     );
     let mut by_kind: BTreeMap<String, Totals> = BTreeMap::new();
     let mut all = Totals::default();
@@ -157,7 +157,7 @@ fn main() {
             support::config(&footer, &[leaf], budgets, WINDOW)
         };
         let (config, tight) = (sized(Sizing::Footer), sized(Sizing::Tight));
-        let v2_best = time_v2(&bytes, &footer, &config);
+        let fastest = time_scan(&bytes, &footer, &config);
         let footer_bytes = decode_bytes(bytes_for(&footer, &config).unwrap());
         let tight_bytes = decode_bytes(bytes_for(&footer, &tight).unwrap());
         let physical = format!("{:?}", footer.layout(leaf).unwrap().physical);
@@ -165,10 +165,10 @@ fn main() {
             "{:<28} {:>10} {:>9.1} {:>9.1} {:>9.1} {:>6}",
             spec.name,
             physical,
-            v2_best.0.as_secs_f64() * 1e3,
+            fastest.0.as_secs_f64() * 1e3,
             mib(footer_bytes),
             mib(tight_bytes),
-            v2_best.1.drops,
+            fastest.1.drops,
         );
         let dictionary = chunks.iter().any(|c| c.pages.dictionary.is_some());
         for totals in [
@@ -176,7 +176,7 @@ fn main() {
             &mut all,
         ] {
             totals.columns += 1;
-            totals.v2 += v2_best.0;
+            totals.time += fastest.0;
             totals.footer = totals.footer.max(footer_bytes);
             totals.tight = totals.tight.max(tight_bytes);
         }
@@ -184,7 +184,7 @@ fn main() {
     println!();
     println!(
         "{:<24} {:>4} {:>9} {:>9} {:>9}",
-        "type and encoding", "cols", "v2 ms", "v2 MiB", "tight"
+        "type and encoding", "cols", "ms", "MiB", "tight"
     );
     for (kind, totals) in &by_kind {
         println!("{}", totals.line(kind));
@@ -199,7 +199,7 @@ fn main() {
     for (name, sizing) in [("footer", Sizing::Footer), ("tight", Sizing::Tight)] {
         let budgets = support::budgets(&bytes, &footer, &columns, sizing);
         let config = support::config(&footer, &columns, budgets, WINDOW);
-        let (time, scanned) = time_v2(&bytes, &footer, &config);
+        let (time, scanned) = time_scan(&bytes, &footer, &config);
         let memory = bytes_for(&footer, &config).unwrap();
         println!(
             "  {name:<7} {:>8.1} ms  {:>6.1} MiB decoding + {} MiB reads  \

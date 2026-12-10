@@ -30,7 +30,7 @@ pub(super) fn build_ops(
         estimated_row_bytes,
         metadata,
     )?;
-    // Every scan of an aggregate combines, near-unique key or not: reducer v2 and the v2
+    // Every scan of an aggregate combines, near-unique key or not: the reducer and the
     // finaliser read only partials. A combiner's table is bounded, so this costs scan CPU, not
     // memory.
     let mut operators = Vec::new();

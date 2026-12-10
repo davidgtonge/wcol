@@ -1,10 +1,10 @@
-//! WCOL scanner v2: decodes Parquet column chunks into batches, with memory bounded by one
+//! WCOL's scanner: decodes Parquet column chunks into batches, with memory bounded by one
 //! scan-wide budget and sized exactly when the scanner is built.
 //!
-//! Sans-I/O. The host performs the reads the scanner asks for, into buffers the scanner lends
-//! it by operation id ([`Scanner::read_buffer`]), and reports each completion by that id. Pure
-//! kernels decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`, and the plan
-//! and its phases in `docs/scanner-v2-plan.md` at the repository root.
+//! Sans-I/O. The host performs the reads the scanner asks for, into buffers the scanner lends it by
+//! operation id ([`Scanner::read_buffer`]), and reports each completion by that id. Pure kernels
+//! decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`,
+//! and the plan and its phases in `docs/plan.md`.
 #![forbid(unsafe_code)]
 
 pub mod arena;
@@ -88,8 +88,8 @@ pub struct Config {
 pub enum Error {
     /// A setting that cannot work.
     Config(Setting),
-    /// A planned column, or one of its chunks, that v2 cannot decode; `row_group` is `None`
-    /// for the column itself.
+    /// A planned column, or one of its chunks, that the scanner cannot decode; `row_group` is
+    /// `None` for the column itself.
     Unsupported {
         column: usize,
         row_group: Option<usize>,
@@ -426,9 +426,10 @@ pub struct Budgets {
 }
 
 /// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller
-/// buffer only cuts batches short; it must still hold the longest value in each column's
-/// region, which a column whose chunk is no larger than an equal part of it always does. 4 MiB is the rule the examples measured with (`docs/scanner.md`); the footer gives
-/// no longest value to size it from.
+/// buffer only cuts batches short; it must still hold the longest value in each column's region,
+/// which a column whose chunk is no larger than an equal part of it always does. 4 MiB is the rule
+/// the examples measured with (`docs/scanner.md`); the footer gives no longest value to size it
+/// from.
 pub const STRING_BYTES: usize = 4 << 20;
 
 /// A scan's header buffer, which holds a page header cut between two reads. A longer header is
@@ -695,10 +696,10 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
 }
 
 impl Scanner {
-    /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer
-    /// the scan uses. Row groups are given as the scan asks for them. A chunk this build does
-    /// not decompress ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer and the sizing
-    /// functions accept it.
+    /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer the
+    /// scan uses. Row groups are given as the scan asks for them. A chunk this build does not
+    /// decompress ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer
+    /// and the sizing functions accept it.
     pub fn new(footer: Footer, config: Config) -> Result<Self, Error> {
         check(&footer, &config)?;
         check_decodes(&footer, &config.columns)?;

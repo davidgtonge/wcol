@@ -1,8 +1,8 @@
-//! Scanner v2 as the scan task's source (`docs/scanner-v2-lending.md` §3, `docs/scan-task.md`).
+//! The scanner as the scan task's source (`docs/scan-task.md`).
 //!
 //! The scanner lends each batch until its next step, so the task routes each batch it lends
-//! before stepping it again, taking it again with [`ParquetScanV2::lent`] if it needs more
-//! than one task step. [`ParquetScanV2::next`] makes at most one scanner step, so that a lent
+//! before stepping it again, taking it again with [`ParquetScan::lent`] if it needs more
+//! than one task step. [`ParquetScan::next`] makes at most one scanner step, so that a lent
 //! batch is returned out of no loop.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -38,7 +38,7 @@ pub enum Next<'s> {
         length: u32,
     },
     /// Rows lent until the next call, with a fused selection the scanner still owns.
-    /// The slice is valid until the next [`ParquetScanV2::next`]: a lent batch pins it.
+    /// The slice is valid until the next [`ParquetScan::next`]: a lent batch pins it.
     Rows(WcolBatch<'s>, Option<&'s [u32]>),
     /// The scan moved on, with nothing for the host.
     Stepped,
@@ -56,8 +56,8 @@ pub enum Dictionaries {
     Copied,
 }
 
-/// A scanner v2 scan of one [`ScanSource`]'s chunks.
-pub struct ParquetScanV2 {
+/// A scan of one [`ScanSource`]'s chunks.
+pub struct ParquetScan {
     scanner: Scanner,
     /// Each footer column's catalog name, for errors.
     names: Vec<String>,
@@ -164,7 +164,7 @@ fn read_ticket(op: Op) -> u32 {
     READ_TICKETS.start + (op.0 % span) as u32
 }
 
-impl ParquetScanV2 {
+impl ParquetScan {
     /// Open a scan of `source` with the settings its planner sized: its claim units if it has
     /// any, else its row groups in order.
     pub fn open(
@@ -331,7 +331,7 @@ impl ParquetScanV2 {
                 } else if !self.reads.is_empty() || more == More::Claiming {
                     Ok(Next::Wait)
                 } else {
-                    Err("scanner v2 waits with no read or claim in flight".to_string())
+                    Err("the scanner waits with no read or claim in flight".to_string())
                 }
             }
             Action::Done => Ok(Next::Done),
@@ -340,7 +340,7 @@ impl ParquetScanV2 {
     }
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to
-    /// [`ParquetScanV2::next`]; `None` if that call lent none. The fused selection is the
+    /// [`ParquetScan::next`]; `None` if that call lent none. The fused selection is the
     /// scanner's, still pinned with the batch.
     pub fn lent<'s>(
         &'s self,
@@ -388,7 +388,7 @@ impl ParquetScanV2 {
         let buffer = self
             .scanner
             .read_buffer(op)
-            .ok_or_else(|| format!("scanner v2 has no buffer for read ticket {ticket}"))?;
+            .ok_or_else(|| format!("the scanner has no buffer for read ticket {ticket}"))?;
         let len = buffer.len();
         let part = buffer
             .get_mut(filled..filled + bytes.len())
@@ -645,7 +645,7 @@ fn describe(error: Error, names: &[String], row_groups: &[u32]) -> String {
             row_group: g,
             problem,
         }) => format!(
-            "scanner v2: column {} in row group {}: {problem:?}",
+            "scanner: column {} in row group {}: {problem:?}",
             column(k),
             row_group(g)
         ),
@@ -654,7 +654,7 @@ fn describe(error: Error, names: &[String], row_groups: &[u32]) -> String {
             row_group: Some(g),
             why,
         } => format!(
-            "scanner v2 cannot scan column {} in row group {}: {why:?}",
+            "the scanner cannot scan column {} in row group {}: {why:?}",
             column(k),
             row_group(g)
         ),
@@ -662,8 +662,8 @@ fn describe(error: Error, names: &[String], row_groups: &[u32]) -> String {
             column: k,
             row_group: None,
             why,
-        } => format!("scanner v2 cannot scan column {}: {why:?}", column(k)),
-        other => format!("scanner v2: {other:?}"),
+        } => format!("the scanner cannot scan column {}: {why:?}", column(k)),
+        other => format!("scanner: {other:?}"),
     }
 }
 

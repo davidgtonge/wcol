@@ -2,7 +2,7 @@ use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
-use crate::tasks::scan::program::scanner::ScanV2;
+use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use wcol_aggregate::stream::HEADER_BYTES;
@@ -16,7 +16,7 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
         source: 0,
         groups: two_row_groups(),
         row_id: None,
-        scan: ScanV2 {
+        scan: ScannerSettings {
             page_bytes: 1 << 20,
             dictionary_bytes: 1 << 20,
             string_bytes: 1 << 20,

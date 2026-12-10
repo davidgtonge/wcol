@@ -1,4 +1,4 @@
-//! Scanner v2's side of a scan: the settings a planner sized for it, and the footer of the
+//! The scanner's side of a scan: the settings a planner sized for it, and the footer of the
 //! chunks it reads. The footer is built from the scan's row groups alone, so the planner that
 //! sizes a scan and the node that runs it see the same file.
 
@@ -12,13 +12,12 @@ use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
 
-/// The most memory a scanner v2 scan may hold ([`scan_bytes`]): what a node can give a scan
-/// (decision 1 in `docs/scanner-v2-integration.md`).
+/// The most memory a scan may hold ([`scan_bytes`]): what a node can give a scan.
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
 
-/// Scanner v2's settings for one scan, besides its columns and batch size.
+/// The scanner's settings for one scan, besides its columns and batch size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScanV2 {
+pub struct ScannerSettings {
     pub page_bytes: u64,
     pub dictionary_bytes: u64,
     pub string_bytes: u64,
@@ -28,17 +27,17 @@ pub struct ScanV2 {
     pub gap_bytes: u64,
 }
 
-pub fn encode_scan_v2(v2: &ScanV2, out: &mut Vec<u8>) {
-    push_var(out, v2.page_bytes);
-    push_var(out, v2.dictionary_bytes);
-    push_var(out, v2.string_bytes);
-    push_var(out, u64::from(v2.window));
-    push_var(out, v2.read_bytes);
-    push_var(out, v2.gap_bytes);
+pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
+    push_var(out, settings.page_bytes);
+    push_var(out, settings.dictionary_bytes);
+    push_var(out, settings.string_bytes);
+    push_var(out, u64::from(settings.window));
+    push_var(out, settings.read_bytes);
+    push_var(out, settings.gap_bytes);
 }
 
-pub fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError> {
-    Ok(ScanV2 {
+pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, LogicalWireError> {
+    Ok(ScannerSettings {
         page_bytes: read_var(cur)?,
         dictionary_bytes: read_var(cur)?,
         string_bytes: read_var(cur)?,
@@ -48,7 +47,7 @@ pub fn decode_scan_v2(cur: &mut &[u8]) -> Result<ScanV2, LogicalWireError> {
     })
 }
 
-/// How a scan's reads are made: the planner's fetch settings, as scanner v2 takes them.
+/// How a scan's reads are made: the planner's fetch settings, as the scanner takes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reads {
     pub window: u32,
@@ -68,9 +67,9 @@ pub struct ScanFooter {
     pub row_id: Option<u32>,
 }
 
-/// Why a scan's row groups cannot be scanned with scanner v2.
+/// Why a scan's row groups cannot be scanned with the scanner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScanV2Error {
+pub enum Unscannable {
     /// A row group in which the scan does not read a column it reads in another.
     MissingChunk {
         row_group: u32,
@@ -79,7 +78,7 @@ pub enum ScanV2Error {
     /// A read of a column the catalog does not have.
     UnknownColumn(u32),
     Footer(FooterError),
-    /// A column or chunk scanner v2 cannot scan, such as a zstd chunk; or settings it refuses.
+    /// A column or chunk the scanner cannot scan, such as a zstd chunk; or settings it refuses.
     Scanner(Error),
     /// A scan that needs `bytes`, its limit or more, before it has room for any page or
     /// dictionary.
@@ -89,26 +88,26 @@ pub enum ScanV2Error {
     },
 }
 
-impl fmt::Display for ScanV2Error {
+impl fmt::Display for Unscannable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingChunk { row_group, column } => write!(
                 f,
-                "scanner v2: row group {row_group} does not read column {column}, which others do"
+                "scanner: row group {row_group} does not read column {column}, which others do"
             ),
-            Self::UnknownColumn(column) => write!(f, "scanner v2: no catalog column {column}"),
-            Self::Footer(err) => write!(f, "scanner v2: the scan's footer: {err:?}"),
-            Self::Scanner(err) => write!(f, "scanner v2 cannot scan its row groups: {err:?}"),
+            Self::UnknownColumn(column) => write!(f, "scanner: no catalog column {column}"),
+            Self::Footer(err) => write!(f, "scanner: the scan's footer: {err:?}"),
+            Self::Scanner(err) => write!(f, "the scanner cannot scan its row groups: {err:?}"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
-                "resource limit: scanner v2 needs {bytes} bytes for the scan before its pages \
+                "resource limit: the scanner needs {bytes} bytes for the scan before its pages \
                  and dictionaries, and the limit is {limit}"
             ),
         }
     }
 }
 
-impl std::error::Error for ScanV2Error {}
+impl std::error::Error for Unscannable {}
 
 /// The columns `groups` read chunks of, ascending: a scan's footer columns.
 pub fn chunk_columns(groups: &[IngestGroup]) -> Vec<u32> {
@@ -126,14 +125,14 @@ pub fn groups_footer(
     groups: &[IngestGroup],
     row_id: Option<u32>,
     catalog: &[CatalogColumn],
-) -> Result<ScanFooter, ScanV2Error> {
+) -> Result<ScanFooter, Unscannable> {
     let columns = chunk_columns(groups);
     let leaves = columns
         .iter()
         .map(|&id| {
             let column = catalog
                 .get(id as usize)
-                .ok_or(ScanV2Error::UnknownColumn(id))?;
+                .ok_or(Unscannable::UnknownColumn(id))?;
             Ok(Leaf {
                 name: column.name.clone(),
                 physical: column.physical,
@@ -142,7 +141,7 @@ pub fn groups_footer(
                 max_rep: column.max_rep,
             })
         })
-        .collect::<Result<Vec<_>, ScanV2Error>>()?;
+        .collect::<Result<Vec<_>, Unscannable>>()?;
     let mut chunks = Vec::with_capacity(groups.len() * columns.len());
     for group in groups {
         for &column in &columns {
@@ -150,7 +149,7 @@ pub fn groups_footer(
                 .chunks
                 .iter()
                 .find(|chunk| chunk.column == column)
-                .ok_or(ScanV2Error::MissingChunk {
+                .ok_or(Unscannable::MissingChunk {
                     row_group: group.row_group,
                     column,
                 })?;
@@ -165,7 +164,7 @@ pub fn groups_footer(
         }
     }
     let rows = groups.iter().map(|group| group.rows).collect();
-    let footer = Footer::new(leaves, rows, chunks).map_err(ScanV2Error::Footer)?;
+    let footer = Footer::new(leaves, rows, chunks).map_err(Unscannable::Footer)?;
     Ok(ScanFooter {
         footer,
         columns,
@@ -174,9 +173,9 @@ pub fn groups_footer(
     })
 }
 
-/// Scanner v2's config for a scan of every column of its footer, `columns` of them.
+/// The scanner's config for a scan of every column of its footer, `columns` of them.
 /// It queues as many row groups as reads can be in flight, and reads ahead all but one.
-pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
+pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) -> Config {
     let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
     let window = scan.window as usize;
     Config {
@@ -194,7 +193,7 @@ pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
     }
 }
 
-/// Size scanner v2's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads
+/// Size the scanner's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads
 /// within those given, as few and as small buffers as its chunks need ([`fit_reads`]), its
 /// string buffer as the footer bounds it, and its pages and dictionaries in what
 /// that leaves, each up to the footer's bound.
@@ -204,15 +203,15 @@ pub fn scan_config(scan: &ScanV2, columns: usize, batch_rows: usize) -> Config {
 /// not fit, the pages get at most half the room, the dictionaries what that leaves, and the
 /// pages then what the dictionaries leave. A page or dictionary larger than its budget fails
 /// the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`). An error if
-/// the scan needs `limit` before its pages and dictionaries, or scanner v2 cannot scan it.
+/// the scan needs `limit` before its pages and dictionaries, or the scanner cannot scan it.
 pub fn size_scan(
     footer: &ScanFooter,
     reads: Reads,
     batch_rows: usize,
     limit: usize,
-) -> Result<ScanV2, ScanV2Error> {
+) -> Result<ScannerSettings, Unscannable> {
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
-    let budgets = footer_budgets(&footer.footer, &columns).map_err(ScanV2Error::Scanner)?;
+    let budgets = footer_budgets(&footer.footer, &columns).map_err(Unscannable::Scanner)?;
     let wide = |bytes: usize| bytes as u64;
     let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
     let (window, read_bytes) = fit_reads(
@@ -222,8 +221,8 @@ pub fn size_scan(
         size(reads.read_bytes),
         reads.gap_bytes,
     )
-    .map_err(ScanV2Error::Scanner)?;
-    let fixed = ScanV2 {
+    .map_err(Unscannable::Scanner)?;
+    let fixed = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
         string_bytes: wide(budgets.string_bytes),
@@ -234,13 +233,13 @@ pub fn size_scan(
     };
     let bytes = scan_bytes(footer, &fixed, batch_rows)?;
     if bytes >= limit {
-        return Err(ScanV2Error::TooLarge { bytes, limit });
+        return Err(Unscannable::TooLarge { bytes, limit });
     }
     let room = limit - bytes;
     // The dictionaries' charge grows in steps with their budget (`bytes_for`), so it is
     // searched; the pages' charge is exactly their budget.
     let charge = |dictionary_bytes: usize| {
-        let scan = ScanV2 {
+        let scan = ScannerSettings {
             dictionary_bytes: wide(dictionary_bytes),
             ..fixed
         };
@@ -250,7 +249,7 @@ pub fn size_scan(
     let dictionary_bytes = largest(budgets.dictionary_bytes, |dictionary_bytes| {
         Ok(charge(dictionary_bytes)? <= dictionary_room)
     })?;
-    Ok(ScanV2 {
+    Ok(ScannerSettings {
         page_bytes: wide(budgets.page_bytes.min(room - charge(dictionary_bytes)?)),
         dictionary_bytes: wide(dictionary_bytes),
         ..fixed
@@ -260,8 +259,8 @@ pub fn size_scan(
 /// The largest of `0..=most` that `fits`, which holds for 0 and, once false, stays false.
 fn largest(
     most: usize,
-    fits: impl Fn(usize) -> Result<bool, ScanV2Error>,
-) -> Result<usize, ScanV2Error> {
+    fits: impl Fn(usize) -> Result<bool, Unscannable>,
+) -> Result<usize, Unscannable> {
     if fits(most)? {
         return Ok(most);
     }
@@ -278,16 +277,16 @@ fn largest(
     Ok(low)
 }
 
-/// The memory a scanner v2 scan of every column of `footer` with `scan` holds: the scanner's
+/// The memory a scan of every column of `footer` with `scan` holds: the scanner's
 /// ([`bytes_for`]), the engine's copy of a row group's dictionaries
 /// ([`dictionary_copy_bytes`]), and the row-id column.
 pub fn scan_bytes(
     footer: &ScanFooter,
-    scan: &ScanV2,
+    scan: &ScannerSettings,
     batch_rows: usize,
-) -> Result<usize, ScanV2Error> {
+) -> Result<usize, Unscannable> {
     let config = scan_config(scan, footer.columns.len(), batch_rows);
-    let scanner = bytes_for(&footer.footer, &config).map_err(ScanV2Error::Scanner)?;
+    let scanner = bytes_for(&footer.footer, &config).map_err(Unscannable::Scanner)?;
     let dictionaries = dictionary_copy_bytes(&footer.footer, config.dictionary_bytes);
     let row_ids = match footer.row_id {
         Some(_) => batch_rows.saturating_mul(ROW_ID_BYTES),

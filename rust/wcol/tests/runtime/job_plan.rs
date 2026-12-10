@@ -37,7 +37,7 @@ fn hits_subset() -> Vec<u8> {
     std::fs::read(hits_subset_path()).expect("committed hits sample")
 }
 
-/// How many of `plan`'s tasks run a v2 scan program.
+/// How many of `plan`'s tasks run a scan program.
 fn scan_programs(plan: &JobPlan) -> usize {
     match plan {
         JobPlan::Json { exec, .. } => scan_programs_in(exec),
@@ -63,7 +63,7 @@ fn is_reducer(task: &ExecutionTask) -> bool {
     matches!(task.program, TaskProgram::Reducer(_))
 }
 
-/// Where each of `exec`'s v2 scan tasks sends its rows.
+/// Where each of `exec`'s scan tasks sends its rows.
 fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowSend> {
     use wcol_exec::tasks::scan::program::ScanOutput;
     scan_tasks(exec)
@@ -75,7 +75,7 @@ fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowS
         .collect()
 }
 
-/// How many of `exec`'s tasks run a v2 scan program.
+/// How many of `exec`'s tasks run a scan program.
 fn scan_programs_in(exec: &ExecutionPlan) -> usize {
     scan_tasks(exec).len()
 }
@@ -592,7 +592,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
         let reads = (scan.window, scan.read_bytes, scan.gap_bytes);
         assert_eq!(reads, (5, 6397, 128 << 10));
     }
-    // Scanner v2's footer is built from the scan's chunks, so each carries its chunk's footer
+    // The scanner's footer is built from the scan's chunks, so each carries its chunk's footer
     // fields as the file has them.
     let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
     let mut dictionaries = 0;
@@ -629,12 +629,12 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
     assert!(
-        refused.contains("resource limit: scanner v2 needs"),
+        refused.contains("resource limit: the scanner needs"),
         "{refused}"
     );
 }
 
-/// A wide row top-k is read late when one pass does not fit scanner v2 whole, and its rows are
+/// A wide row top-k is read late when one pass does not fit the scanner whole, and its rows are
 /// read back in small batches.
 #[test]
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
@@ -652,7 +652,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     let late = |sql| plan_late_pick(sql, &objects, 32_768, &config).unwrap();
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
-    // Scanner v2 cannot hold every column's pages and dictionaries at once.
+    // The scanner cannot hold every column's pages and dictionaries at once.
     let (_, _, pick) = late(q23).expect("Q23 is read late");
     assert!(late(narrow).is_none(), "a narrow top-k is one pass");
 
@@ -1379,7 +1379,7 @@ fn assert_reads_back(exec: &ExecutionPlan, body: &str) {
     );
 }
 
-/// Q23 reads its rows late, as scanner v2 must: the pick graph's scans and the read-back's
+/// Q23 reads its rows late, as the scanner must: the pick graph's scans and the read-back's
 /// are scan tasks. In tier order and a seeded one its rows are the same: DuckDB's rows, with
 /// its top ten event times, whichever rows tie at the tenth.
 #[test]
@@ -1501,7 +1501,7 @@ fn a_late_read_of_no_rows_answers_empty() {
     assert_eq!(serde_json::json!(names), json["columns"]);
 }
 
-/// How many of `exec`'s v2 scan tasks combine.
+/// How many of `exec`'s scan tasks combine.
 fn combines_in(exec: &ExecutionPlan) -> usize {
     use wcol_exec::tasks::scan::program::ScanOutput;
     scan_tasks(exec)

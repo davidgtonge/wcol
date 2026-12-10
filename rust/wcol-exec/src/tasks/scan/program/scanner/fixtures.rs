@@ -1,4 +1,4 @@
-//! A small scan and catalog for tests of scanner v2's sizing and of the v2 scan task: three
+//! A small scan and catalog for tests of the scanner's sizing and of the scan task: three
 //! columns, two row groups read in the order 5, 3.
 
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};

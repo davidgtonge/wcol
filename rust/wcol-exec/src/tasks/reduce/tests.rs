@@ -1,4 +1,4 @@
-//! The stream pool running reducer v2, driven as the TypeScript host drives it. Each run is
+//! The stream pool running the reducer, driven as the TypeScript host drives it. Each run is
 //! checked against every group of its scans, as an unranked resident reducer sends them; those
 //! summaries are recorded (`testutil::assert_golden`). Where a test runs its input unranked, the
 //! summary was the engine hash reducer's, group for group.
@@ -42,8 +42,8 @@ fn program(run: Run) -> Vec<u8> {
     super::encode_program(&program)
 }
 
-/// The v2 config of `query`'s program.
-fn v2_config(query: Query) -> wcol_aggregate::Config {
+/// The reducer config of `query`'s program.
+fn reducer_config(query: Query) -> wcol_aggregate::Config {
     let program = program(Run { query, ..SPILLED });
     let (_, mut body) = plan_operator(&program).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
@@ -71,7 +71,7 @@ enum Value {
 
 /// The groups of `bytes`, a reducer's output for `query`.
 fn summarize(query: Query, bytes: &[u8]) -> Summary {
-    let config = v2_config(query);
+    let config = reducer_config(query);
     let mut summary = Summary::new();
     for (kind, payload) in wcs_frames(bytes) {
         if kind == wcol_aggregate::stream::FrameKind::Partial {
@@ -126,7 +126,7 @@ const RESIDENT: Run = Run {
     fetch: None,
     rank: None,
 };
-/// The smallest target: v2's table holds a few hundred groups.
+/// The smallest target: the reducer's table holds a few hundred groups.
 const SPILLED: Run = Run {
     spill: 1,
     ..RESIDENT
@@ -159,8 +159,8 @@ fn compare(name: &str, run: Run, inputs: &[Vec<u8>]) -> (SpillHost, Summary) {
     (host, got)
 }
 
-/// Output frames share slots: a slot is published short only when the next frame does not
-/// fit, so no two neighbours would fit one. Only while v2 waits on nothing but the slot, as a
+/// Output frames share slots: a slot is published short only when the next frame does not fit, so
+/// no two neighbours would fit one. Only while the reducer waits on nothing but the slot, as a
 /// resident reducer's output does.
 fn assert_slots_are_packed(host: &SpillHost) {
     assert!(!host.slots.is_empty());
@@ -260,7 +260,7 @@ fn a_scan_that_sent_a_partition_nothing_is_an_absent_port() {
 }
 
 #[test]
-fn a_v2_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() {
+fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() {
     let program = program(SPILLED);
     let open =
         |inputs| StreamPoolSession::open_graph(&program, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1);

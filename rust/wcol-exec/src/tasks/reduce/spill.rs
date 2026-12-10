@@ -1,11 +1,11 @@
-//! Reducer v2's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time.
+//! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time.
 //!
-//! v2 writes a run in pieces of its `io_bytes`. R2 takes a run as one put, or as multipart
-//! parts that are all equal and at least [`RUN_PART_BYTES`] but the last. So writes collect in
-//! one part buffer, and a full part goes to the host only once more bytes follow: the last
-//! part, sent when v2 seals the run, is never empty. A read goes to the host with the run's
-//! length, which only the writes know. Runs are never deleted here: the host sweeps the task's
-//! runs when it ends (hosting decision 3).
+//! The reducer writes a run in pieces of its `io_bytes`. R2 takes a run as one put, or as multipart
+//! parts that are all equal and at least [`RUN_PART_BYTES`] but the last. So writes collect in one
+//! part buffer, and a full part goes to the host only once more bytes follow: the last part, sent
+//! when the reducer seals the run, is never empty. A read goes to the host with the run's length,
+//! which only the writes know. Runs are never deleted here: the host sweeps the task's runs when it
+//! ends (hosting decision 3).
 
 use crate::transport::spill::{
     encode_run_put_open, encode_run_read_open, run_object_key, RunPutPlan, RunReadPlan,
@@ -18,7 +18,7 @@ pub(crate) struct Spill {
     /// The written run's bytes not yet sent to the host: at most one part.
     part: Vec<u8>,
     writing: Option<Writing>,
-    /// Sealed runs and their lengths, until v2 discards them.
+    /// Sealed runs and their lengths, until the reducer discards them.
     sealed: Vec<(u64, u64)>,
     /// The host operation the host runs next.
     exposed: Option<Exposed>,
@@ -38,14 +38,14 @@ struct Exposed {
     then: Then,
 }
 
-/// What a host operation's completion means for v2.
+/// What a host operation's completion means for the reducer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// The host operation failed: so does v2's.
+    /// The host operation failed: so does the reducer's.
     Failed,
-    /// v2's write continues with its remaining bytes.
+    /// The reducer's write continues with its remaining bytes.
     Continue,
-    /// v2's operation is done.
+    /// The reducer's operation is done.
     Done,
     /// Another host operation follows.
     Host,
@@ -54,13 +54,13 @@ pub(crate) enum Next {
 /// What follows a host operation that succeeded.
 #[derive(Clone, Copy, Debug)]
 enum Then {
-    /// A full part is sent: v2's write continues.
+    /// A full part is sent: the reducer's write continues.
     Write,
     /// The last part is sent: the host commits the run.
     Commit,
-    /// The run is committed: v2's seal is done.
+    /// The run is committed: the reducer's seal is done.
     Sealed,
-    /// The read is filled: v2's read is done.
+    /// The read is filled: the reducer's read is done.
     Filled,
 }
 
@@ -93,14 +93,14 @@ impl Spill {
         }
     }
 
-    /// Take what fits the part of `bytes`, the rest of a v2 write to `run`, and say how much
+    /// Take what fits the part of `bytes`, the rest of a reducer write to `run`, and say how much
     /// that was. Nothing fits a full part: it goes to the host first.
     pub(crate) fn write(&mut self, run: u64, bytes: &[u8]) -> WcolResult<usize> {
         let writing = match self.writing {
             Some(w) if w.run == run => w,
             Some(w) => {
                 return Err(WcolError::msg(format!(
-                    "reducer v2 wrote run {run} while run {} was unsealed",
+                    "the reducer wrote run {run} while run {} was unsealed",
                     w.run
                 )))
             }
@@ -136,7 +136,7 @@ impl Spill {
         match self.writing {
             Some(w) if w.run == run => self.put(w, true),
             _ => Err(WcolError::msg(format!(
-                "reducer v2 sealed run {run}, which it is not writing"
+                "the reducer sealed run {run}, which it is not writing"
             ))),
         }
     }
@@ -147,7 +147,7 @@ impl Spill {
             .sealed
             .iter()
             .find(|(sealed, _)| *sealed == run)
-            .ok_or_else(|| WcolError::msg(format!("reducer v2 read run {run}, not sealed")))?;
+            .ok_or_else(|| WcolError::msg(format!("the reducer read run {run}, not sealed")))?;
         let plan = encode_run_read_open(&RunReadPlan {
             object_key: run_object_key(self.session, run),
             byte_length,
@@ -159,7 +159,7 @@ impl Spill {
         Ok(())
     }
 
-    /// v2 never reads `run` again. Its object stays until the host sweeps the task's runs.
+    /// The reducer never reads `run` again. Its object stays until the host sweeps the task's runs.
     pub(crate) fn discard(&mut self, run: u64) {
         self.sealed.retain(|(sealed, _)| *sealed != run);
     }
@@ -208,7 +208,7 @@ impl Spill {
             part: w.parts_sent + 1,
             last,
             byte_length: self.part.len() as u64,
-            // Only R2 metadata, and v2 does not count a run's records.
+            // Only R2 metadata, and the reducer does not count a run's records.
             record_count: 0,
         })
         .map_err(WcolError::msg)?;

@@ -820,7 +820,7 @@ fn settings_that_cannot_work_are_errors() {
     assert!(bytes_for(footer, &config).is_ok());
 }
 
-/// A planned column v2 cannot decode, or one of its chunks, is an error naming it, found
+/// A planned column the scanner cannot decode, or one of its chunks, is an error naming it, found
 /// before anything is allocated; planning the other columns alone works.
 #[test]
 fn unsupported_columns_and_chunks_are_errors() {

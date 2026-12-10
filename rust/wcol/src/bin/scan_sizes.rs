@@ -1,9 +1,9 @@
-//! How each ClickBench query's node scans fit scanner v2's memory limit, from a footer alone:
+//! How each ClickBench query's node scans fit the scanner's memory limit, from a footer alone:
 //! it plans, and reads no data.
 //!
 //! `scan_v2_sizes <file.parquet | file.footer.bin> [nodes]` plans every query in
 //! `scripts/clickbench-queries.tsv` over `nodes` slots (32, the hosted shape, by default) with
-//! scanner v2, as a JSON job plans it. A row top-k over wide rows is read late
+//! the scanner, as a JSON job plans it. A row top-k over wide rows is read late
 //! ([`plan_late_pick`]): its scans are its pick's and its read-back's, the read-back sized for
 //! a pick in every row group, the most any pick can make it read. For the scan with least room
 //! it prints what it needs before its pages and dictionaries, and the page and dictionary
@@ -17,7 +17,7 @@ use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_exec::program::row_id::{row_id, RowPosition};
 use wcol_exec::tasks::scan::program::scanner::{
-    scan_bytes, size_scan, Reads, ScanV2, SCAN_BYTES_LIMIT,
+    scan_bytes, size_scan, Reads, ScannerSettings, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_parquet::{open_plan, plan_footer, Plan};
@@ -106,8 +106,8 @@ struct NodeScan {
     /// What it needs before its pages and dictionaries.
     fixed: usize,
     /// The footer's bounds on its pages and dictionaries.
-    bounds: ScanV2,
-    sized: ScanV2,
+    bounds: ScannerSettings,
+    sized: ScannerSettings,
 }
 
 fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
@@ -117,7 +117,7 @@ fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
         .map_err(|err| err.to_string())?;
     let batch_rows = scan.batch_rows as usize;
     let bounds = size_scan(&footer, reads, batch_rows, usize::MAX).map_err(|e| e.to_string())?;
-    let nothing = ScanV2 {
+    let nothing = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
         ..bounds

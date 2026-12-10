@@ -211,7 +211,7 @@ pub fn footer(file: &File) -> Footer {
     read_metadata(file, None)
 }
 
-/// A code a footer gives in place of the file's, making a column or a chunk one v2 cannot
+/// A code a footer gives in place of the file's, making a column or a chunk one the scanner cannot
 /// decode.
 #[derive(Clone, Copy, Debug)]
 pub enum Unreadable {

@@ -1,14 +1,15 @@
-//! Page compression: the codecs v2 decodes, and decompression into the caller's page buffer.
+//! Page compression: the codecs the scanner decodes, and decompression into the caller's page
+//! buffer.
 //!
 //! A page's stored bytes may arrive in pieces of any size, as reads complete:
 //! [`Decompressor::feed`] takes each in turn, keeping between pieces only a few bytes of an
 //! element or header the piece cut. No compressed page is ever held whole.
 //!
-//! [`Codec`] holds only codecs v2 decodes in some build, so a footer describes a gzip chunk
-//! whatever the build, and a planner without gzip can size its scan. Every other codec is
+//! [`Codec`] holds only codecs the scanner decodes in some build, so a footer describes a gzip
+//! chunk whatever the build, and a planner without gzip can size its scan. Every other codec is
 //! rejected where its code is read. gzip decodes only with the `gzip` feature: without it,
-//! [`Codec::decodes`] is false, and a scan of a gzip chunk is refused when it starts, so it
-//! never reaches a [`Decompressor`].
+//! [`Codec::decodes`] is false, and a scan of a gzip chunk is refused when it starts, so it never
+//! reaches a [`Decompressor`].
 
 use crate::bytes::le;
 use crate::Malformed;
@@ -25,7 +26,7 @@ pub enum Codec {
 }
 
 impl Codec {
-    /// `None` for a code v2 decodes in no build: LZO (3), BROTLI (4), LZ4 (5), ZSTD (6),
+    /// `None` for a code the scanner decodes in no build: LZO (3), BROTLI (4), LZ4 (5), ZSTD (6),
     /// LZ4_RAW (7), or none at all.
     pub fn from_code(code: i32) -> Option<Self> {
         match code {

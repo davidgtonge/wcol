@@ -5,7 +5,7 @@ use crate::program::types::{AggKind, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_predicate::{CmpOp, Literal};
 
-const SIZED: ScanV2 = ScanV2 {
+const SIZED: ScannerSettings = ScannerSettings {
     page_bytes: 1 << 20,
     dictionary_bytes: 2 << 20,
     string_bytes: 3 << 20,
@@ -81,7 +81,7 @@ fn rows(columns: Vec<u32>, top_k: Option<TopK>, send: RowSend) -> ScanOutput {
 fn round_trip(program: &ScanProgram) -> ScanProgram {
     let bytes = encode_scan_program(program);
     let (op, mut cur) = plan_operator(&bytes).unwrap();
-    assert_eq!(op, OP_SCAN_V2);
+    assert_eq!(op, OP_SCAN);
     decode_scan_program(&mut cur).unwrap()
 }
 

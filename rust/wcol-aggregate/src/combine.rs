@@ -1,4 +1,4 @@
-//! A scan's combiner (`docs/v2-host.md`): rows' raw values folded into a table of groups,
+//! A scan's combiner (`docs/one-host.md`): rows' raw values folded into a table of groups,
 //! and the table sent on, when full and at the end, as frames to the reducer each group
 //! belongs to.
 //!
@@ -456,9 +456,9 @@ impl Combiner {
     }
 
     /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`:
-    /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`.
-    /// New groups are inserted with every state empty, zero words. Returns how many leading keys have ids:
-    /// fewer than all when the table is full, and the caller then updates those rows, flushes
+    /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`. New
+    /// groups are inserted with every state empty, zero words. Returns how many leading keys have
+    /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
     /// and asks again for the rest. Ids stay a group's until the next flush.
     pub fn group_ids(
         &mut self,

@@ -118,7 +118,7 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::stream_program::PLAN_V2;
+    use crate::program::stream_program::PROGRAM_TAG;
     use wcol_data::catalog::ColumnKind;
 
     fn program(inputs: usize, input: u16) -> PageCopyProgram {
@@ -148,7 +148,7 @@ mod tests {
     fn a_page_copy_decodes_as_it_was_encoded() {
         let program = program(2, 1);
         let wire = encode_page_copy(&program).unwrap();
-        assert_eq!(&wire[..6], &[PLAN_V2, 1, 0, 0, 0, OP_PAGE_COMPACT]);
+        assert_eq!(&wire[..6], &[PROGRAM_TAG, 1, 0, 0, 0, OP_PAGE_COMPACT]);
         let decoded = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
         assert_eq!(decoded, program);
     }

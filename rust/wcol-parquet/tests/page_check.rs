@@ -1,6 +1,6 @@
 //! Every column of every test file, decoded page by page with `page.rs` in reads of random
-//! sizes, matches its goldens: DuckDB's answers and the digest of every row recorded when v2
-//! matched the engine's scanner row by row. Byte arrays are read into small buffers, so that
+//! sizes, matches its goldens: DuckDB's answers and the digest of every row recorded when the
+//! scanner matched the old engine's row by row. Byte arrays are read into small buffers, so that
 //! reads stop early and resume.
 //!
 //! The test files lack some forms of page that v2 decodes: compressed V2 pages and RLE

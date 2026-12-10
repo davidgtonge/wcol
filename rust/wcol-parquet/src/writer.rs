@@ -1556,7 +1556,7 @@ pub fn sink_columns(
 }
 
 /// Driving one file directly: for a sink that writes several (see `partitioned.rs`), and
-/// for the v2 host's scan task. Bytes collect in the encoder until
+/// for the scan task. Bytes collect in the encoder until
 /// [`ParquetEncode::take_output`] moves them out.
 impl ParquetEncode {
     /// Append the batch's selected rows, writing a row group when one fills.

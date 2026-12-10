@@ -1,4 +1,4 @@
-//! What the crate's tests share: a catalog and queries over it, scans' streams of v2 frames,
+//! What the crate's tests share: a catalog and queries over it, scans' streams of partial frames,
 //! their groups read back, and a stream pool driven as the TypeScript host drives it.
 
 use wcol_aggregate::agg;
@@ -30,7 +30,7 @@ pub(crate) const PRICE: u32 = 3;
 pub(crate) const INPUTS: usize = 4;
 /// The host's input slots for a reducer.
 pub(crate) const SLOT_BYTES: u32 = 64 * 1024;
-/// Smaller than a frame, so v2's outputs span slots.
+/// Smaller than a frame, so a task's outputs span slots.
 pub(crate) const OUTPUT_SLOT_BYTES: u32 = 20_000;
 pub(crate) const STEP_WORK: u32 = 64;
 /// Rows per scan batch: one partial each.
@@ -268,7 +268,7 @@ impl SpillHost {
 /// Recorded outputs, a line each: name, length and FNV-1a digest.
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/fixtures/golden/engine_v2.txt"
+    "/../../tests/fixtures/golden/task_outputs.txt"
 );
 /// Tests run on threads of one process, and `WCOL_UPDATE_GOLDEN` rewrites one file.
 static GOLDEN_FILE: Mutex<()> = Mutex::new(());
@@ -279,8 +279,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// `bytes` are the output recorded as `name`. The records are v2's outputs at 4344ed1, the last
-/// commit to run both engines, where v2 matched the engine's finaliser byte for byte and its
+/// `bytes` are the output recorded as `name`. The records are the outputs at 4344ed1, the last
+/// commit to run the old engine too, where they matched its finaliser byte for byte and its
 /// hash reducer group for group on unranked runs. `WCOL_UPDATE_GOLDEN=1` records `bytes`
 /// instead.
 pub(crate) fn assert_golden(name: &str, bytes: &[u8]) {

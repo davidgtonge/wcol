@@ -1,9 +1,9 @@
 //! The file footer: its columns, its row groups, and where each column chunk's pages are.
 //!
-//! Everything is checked once, here, so that the scanner can trust what it is given: a chunk
-//! lies in the file's data, row groups hold one chunk per column in schema order, and the
-//! file's rows are its row groups' rows. A column or codec v2 cannot decode does not fail the
-//! file, since a scan may never read it: it is recorded as [`Unsupported`], and asking for its
+//! Everything is checked once, here, so that the scanner can trust what it is given: a chunk lies
+//! in the file's data, row groups hold one chunk per column in schema order, and the file's rows
+//! are its row groups' rows. A column or codec the scanner cannot decode does not fail the file,
+//! since a scan may never read it: it is recorded as [`Unsupported`], and asking for its
 //! [`ColumnType`] says so before any page is read.
 //!
 //! Reading a footer allocates (names, and a few words per column chunk); nothing after it does.
@@ -46,14 +46,14 @@ impl From<Thrift> for FooterError {
     }
 }
 
-/// Why v2 cannot decode a column or column chunk. Raised when a scan asks for it.
+/// Why the scanner cannot decode a column or column chunk. Raised when a scan asks for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    /// Repeated, or with more than one optional level: v2 reads flat columns only.
+    /// Repeated, or with more than one optional level: the scanner reads flat columns only.
     Nested,
     /// INT96 (3), which the engine rejects too, or a code the format does not define.
     Physical(i32),
-    /// A codec v2 does not decompress, by its Thrift code.
+    /// A codec the scanner does not decompress, by its Thrift code.
     Codec(i32),
 }
 
@@ -244,8 +244,8 @@ impl Footer {
         self.chunks[row_group * self.leaves.len() + column]
     }
 
-    /// What decoding a chunk's pages needs, or why v2 cannot. Panics if either index is out of
-    /// range.
+    /// What decoding a chunk's pages needs, or why the scanner cannot. Panics if either index is
+    /// out of range.
     pub fn column_type(&self, row_group: usize, column: usize) -> Result<ColumnType, Unsupported> {
         let code = self.chunk(row_group, column).codec;
         let codec = Codec::from_code(code).ok_or(Unsupported::Codec(code))?;

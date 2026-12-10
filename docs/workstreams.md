@@ -119,6 +119,36 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   parquet-cpp 1.5.1 with PLAIN_DICTIONARY pages (the subsets were rewritten by DuckDB, so their
   pages differ). Scans read it from the file (G); WCOL never holds it whole. Checking it against DuckDB needs the user's yes.
 
+## Round three: hash aggregation at parity (2026-12-10)
+
+The target is DuckDB parity on native hash aggregation under the same memory budget, keeping
+WCOL's architecture. The baseline is full hits at 2 GiB and 4 threads with planner defaults:
+WCOL 55.3 s, DuckDB 25.3 s (above). Scaling is no longer the gap; hash aggregation and spill
+are. Measure against `main` at the commit that adds this section.
+
+The hash-table, spill and partitioning workstreams measure and report first. A change to a
+production algorithm follows a report the coordinating session has taken to the user.
+
+| Workstream | Agent | Owns | Task |
+| --- | --- | --- | --- |
+| Hash-table memory | H (new) | `wcol-aggregate/src/table.rs`, `key.rs`, `heap.rs`, `combine/`: counters only until reported | Allocated and live bytes per unique group, by table and by query, on 6M and full hits; where they go (slots, keys, aggregate states, growth slack). |
+| Spill amplification | S (new) | counters in `wcol-aggregate/src/spill.rs`, `wcol-exec/src/tasks/reduce/spill.rs` and `run_native/spill.rs`; the full-hits comparison as `scripts/native-vs-duckdb.ts` | First make spill comparable: each engine's peak temporary bytes by the same method, and bytes written by both. Then bytes written per unique group, merge passes, and how often a row is serialized. |
+| Partitioning | F | measurement only: the scripts it adds, planner hints | Reducer counts 4, 8, 16, 32 and 64 at 4 threads, on 6M and full hits at 2 GiB: time, engine and resident peaks, spill, grants held against table occupancy over time. |
+| Memory accounting and merge grants | G | `rust/wcol/src/run_native/`, `native_bench.rs`, the bench scripts; the reducer's merge sizing once D's part 2 is merged | Count every engine-owned allocation in the budget (page-copy reads in flight, host queues). Report allocator overhead and resident memory apart from engine memory. Grants for spill-merge fan-in. |
+| Multiprocess host | M (new) | a new module beside `run_native` and its bin | Several processes, each with several worker threads, placed by the plan; the existing pipes within a process, ordinary bounded IPC between processes. No changes to kernels or task programs. Shared memory only if measured worth it. |
+| Copies and cleanup | B | `wcol-data/`, Workers' scan-read path (copy 1 above), kernels other than `kernels/topk.rs` | The last copies, temporary allocations on hot paths outside `wcol-aggregate` and `run_native`, and redundant code; node Wasm size where it costs nothing. |
+| Ties at a LIMIT | D | `sql_parser/plan.rs`, `kernels/topk.rs`; for part 2 `rank.rs`, `spill.rs`, `lib.rs`'s `Limit`, `builders.rs` | Parts 1 and 2 of D's design. Part 3, the late read, is held by the user. |
+
+- **One timed run at a time.** Wrap every timed run in
+  `flock /Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock …` and start it only at load
+  under 3; record the load. Builds and tests take no lock.
+- **DuckDB on full hits** only through the comparison driver: the same budget, 4 threads, one
+  query per process, killed past 6 GiB resident. Never uncapped.
+- **Disk:** stop a run if free disk falls under 20 GiB.
+- **Two memory measures:** engine memory and process resident memory stay separate in every report.
+- **Shared files:** S and D both touch `wcol-aggregate/src/spill.rs`; S's counters wait for D's
+  part 2 to merge, or stay out of its rank pass.
+
 ## Working
 
 - Work in your own worktree and branch. Commit one area at a time; end each message with the

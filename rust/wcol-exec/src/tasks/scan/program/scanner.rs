@@ -222,10 +222,13 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 ///
 /// The footer bounds a page only by its whole chunk, which holds many pages, and a dictionary
 /// by what its page on disk could decompress to, so neither waits for its bound. Where both do
-/// not fit, the pages get at most half the room, the dictionaries what that leaves, and the
-/// pages then what the dictionaries leave. A page or dictionary larger than its budget fails
-/// the scan when it comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`). An error if
-/// the scan needs `limit` before its pages and dictionaries, or the scanner cannot scan it.
+/// not fit, the read window first gives up buffers, as few as leave both their bounds: a
+/// smaller window only reads ahead less, where a page over its budget fails the scan when it
+/// comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as a file of one page a
+/// chunk does at its bound. Where one buffer still leaves them short, the window is kept, the
+/// pages get at most half the room, the dictionaries what that leaves, and the pages then what
+/// the dictionaries leave. An error if the scan needs `limit` before its pages and
+/// dictionaries, or the scanner cannot scan it.
 ///
 /// The scan is charged a copy of its dictionaries only if it makes one (`dictionaries`), so a
 /// combine scan's dictionaries get the room a rows scan's copy takes.
@@ -248,7 +251,7 @@ pub fn size_scan(
         reads.gap_bytes,
     )
     .map_err(Unscannable::Scanner)?;
-    let fixed = ScannerSettings {
+    let fixed = |window: usize| ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
         string_bytes: wide(budgets.string_bytes),
@@ -257,6 +260,19 @@ pub fn size_scan(
         read_bytes: wide(read_bytes),
         gap_bytes: reads.gap_bytes,
     };
+    let bounds = |window| ScannerSettings {
+        page_bytes: wide(budgets.page_bytes),
+        dictionary_bytes: wide(budgets.dictionary_bytes),
+        ..fixed(window)
+    };
+    // The most buffers that leave the pages and dictionaries their bounds, if any do.
+    for fewer in (1..=window).rev() {
+        let scan = bounds(fewer);
+        if scan_bytes(footer, &scan, batch_rows, dictionaries)? <= limit {
+            return Ok(scan);
+        }
+    }
+    let fixed = fixed(window);
     let bytes = scan_bytes(footer, &fixed, batch_rows, dictionaries)?;
     if bytes >= limit {
         return Err(Unscannable::TooLarge { bytes, limit });

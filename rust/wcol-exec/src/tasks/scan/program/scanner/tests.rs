@@ -173,6 +173,8 @@ fn a_scan_that_lends_its_dictionaries_gives_them_the_room_a_copy_takes() {
     );
 }
 
+/// Under a limit too small for the footer's bounds, the read window gives up buffers before
+/// the pages and dictionaries are cut; where a buffer fewer is not enough, they share the rest.
 #[test]
 fn pages_and_dictionaries_share_what_the_limit_leaves() {
     for held in [Dictionaries::Lent, Dictionaries::Copied] {
@@ -198,10 +200,24 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     };
     let (pages, dictionaries) = (full.page_bytes as usize, full.dictionary_bytes);
     assert!(pages > 2 && dictionaries > 2);
-    let mut both_short = 0;
+    // The scan reads its two row groups a buffer each, so it can give one up.
+    assert_eq!(full.window, 2);
+    let fewer = ScannerSettings { window: 1, ..full };
+    let (mut both_short, mut one_buffer) = (0, 0);
     for limit in bytes(&fixed) + 1..=bytes(&full) + 1 {
         let scan = sized(limit).unwrap();
-        // Only the pages and dictionaries change, each up to its bound, and the scan fits.
+        assert!(bytes(&scan) <= limit);
+        if limit >= bytes(&full) {
+            assert_eq!(scan, full);
+            continue;
+        }
+        // Where a buffer fewer leaves the pages and dictionaries their bounds, they keep them.
+        if limit >= bytes(&fewer) {
+            assert_eq!(scan, fewer);
+            one_buffer += 1;
+            continue;
+        }
+        // Otherwise only the pages and dictionaries change, each up to its bound.
         assert_eq!(
             ScannerSettings {
                 page_bytes: 0,
@@ -211,11 +227,6 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
             fixed
         );
         assert!(scan.page_bytes as usize <= pages && scan.dictionary_bytes <= dictionaries);
-        assert!(bytes(&scan) <= limit);
-        if limit >= bytes(&full) {
-            assert_eq!(scan, full);
-            continue;
-        }
         // The pages get at least half the room, or their bound.
         let room = limit - bytes(&fixed);
         let page_share = pages.min(room / 2);
@@ -229,6 +240,10 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
             usize::from(scan.page_bytes < full.page_bytes && scan.dictionary_bytes < dictionaries);
     }
     assert!(both_short > 0, "some limits hold neither bound");
+    assert!(
+        one_buffer > 0,
+        "some limits hold both bounds in a buffer fewer"
+    );
     // A limit that leaves no room for pages or dictionaries is an error.
     let too_large = |limit| Unscannable::TooLarge {
         bytes: bytes(&fixed),

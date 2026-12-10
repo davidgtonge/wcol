@@ -1878,6 +1878,34 @@ fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
     file
 }
 
+/// A rows scan whose pages need nearly all its memory reads ahead less rather than cut them:
+/// on the 500k sample, Title's page is 28 MB, a page a chunk, so the footer's bound is what
+/// the pages need, and with eight read buffers they got 130 KB less and the scan failed when
+/// they came (`PageTooLarge`).
+#[test]
+fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
+    let file = hits_subset();
+    let sql = "SELECT WatchID, UserID, EventTime, URL, Title, ResolutionWidth FROM t \
+               WHERE AdvEngineID = 0 LIMIT 10";
+    // The coordinator's batches, whose outputs leave the pages less room than the tests'.
+    let plan = jobs::plan(&json_body(sql, ""), &[&file], 1, LATE_BATCH_ROWS).unwrap();
+    let JobPlan::Json { exec, .. } = &plan else {
+        panic!("expected json");
+    };
+    let [(_, scan)] = scan_tasks(exec)[..] else {
+        panic!("one scan");
+    };
+    let footer = scan.source.footer(&scan.catalog).unwrap();
+    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let bound = wcol_parquet::footer_budgets(&footer.footer, &columns).unwrap();
+    let settings = scan.source.scan;
+    assert_eq!(settings.page_bytes, bound.page_bytes as u64);
+    assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
+    assert!(settings.window < 8, "{settings:?}");
+    let answer = native_answer(&file, &plan, Order::Tiers);
+    assert_eq!(json_rows(&answer, false).len(), 10, "{answer:.400}");
+}
+
 /// A combine's frames are cut to its output edge, which narrows with the reducer's fan-in:
 /// past 64 scans to 32 KiB, under one group with two approximate distinct sketches. The edge
 /// holds one widest group, so 65 and 128 scans answer as two do, and each reducer's input

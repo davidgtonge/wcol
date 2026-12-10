@@ -310,14 +310,80 @@ pub enum Input<'a> {
     },
     IntDict {
         ids: &'a [u32],
-        entries: &'a [i64],
+        entries: IntEntries<'a>,
         present: &'a [u8],
     },
     FloatDict {
         ids: &'a [u32],
-        entries: &'a [f64],
+        entries: FloatEntries<'a>,
         present: &'a [u8],
     },
+}
+
+/// A dictionary's integers as their Parquet page holds them, little-endian: booleans a byte
+/// each, INT32 four bytes, INT64 eight. Read in place; nothing widens them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntEntries<'a> {
+    Bools(&'a [u8]),
+    Int32(&'a [u8]),
+    Int64(&'a [u8]),
+}
+
+impl IntEntries<'_> {
+    /// Entry `id`. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(&self, id: usize) -> i64 {
+        match *self {
+            IntEntries::Bools(e) => i64::from(e[id]),
+            IntEntries::Int32(e) => i64::from(i32::from_le_bytes(fixed(e, id))),
+            IntEntries::Int64(e) => i64::from_le_bytes(fixed(e, id)),
+        }
+    }
+
+    /// Whether both lend the same bytes, so one fold serves both.
+    fn same(self, other: Self) -> bool {
+        use core::ptr::eq;
+        match (self, other) {
+            (IntEntries::Bools(a), IntEntries::Bools(b))
+            | (IntEntries::Int32(a), IntEntries::Int32(b))
+            | (IntEntries::Int64(a), IntEntries::Int64(b)) => eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// A dictionary's floats as their Parquet page holds them, little-endian: FLOAT four bytes,
+/// DOUBLE eight. Read in place; nothing widens them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatEntries<'a> {
+    Float(&'a [u8]),
+    Double(&'a [u8]),
+}
+
+impl FloatEntries<'_> {
+    /// Entry `id`. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(&self, id: usize) -> f64 {
+        match *self {
+            FloatEntries::Float(e) => f64::from(f32::from_le_bytes(fixed(e, id))),
+            FloatEntries::Double(e) => f64::from_le_bytes(fixed(e, id)),
+        }
+    }
+
+    fn same(self, other: Self) -> bool {
+        use core::ptr::eq;
+        match (self, other) {
+            (FloatEntries::Float(a), FloatEntries::Float(b))
+            | (FloatEntries::Double(a), FloatEntries::Double(b)) => eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// The `N` bytes of fixed-width entry `id`.
+#[inline]
+fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
+    entries[id * N..id * N + N].try_into().expect("N bytes")
 }
 
 /// The group of a row that updates nothing: one the scan's filter dropped.
@@ -432,7 +498,9 @@ fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
             present,
         } => {
             let ids = &ids[rows.clone()];
-            fold_needed(need, groups, &present[rows], |i| entries[ids[i] as usize])
+            fold_needed(need, groups, &present[rows], |i| {
+                entries.get(ids[i] as usize)
+            })
         }
     }
 }
@@ -564,7 +632,7 @@ pub fn update(
                 entries,
                 present,
             } if !ints(agg) => floats(agg, rows, at, groups, present, offset, |i| {
-                entries[ids[i] as usize]
+                entries.get(ids[i] as usize)
             })?,
             _ => {
                 let shares = |b: Agg, other: Input| ints(b) && same(other, input);
@@ -632,7 +700,7 @@ fn same(a: Input, b: Input) -> bool {
                 entries: e,
                 present: p,
             },
-        ) => eq(ids, i) && eq(entries, e) && eq(present, p),
+        ) => eq(ids, i) && entries.same(e) && eq(present, p),
         (
             FloatDict {
                 ids,
@@ -644,7 +712,7 @@ fn same(a: Input, b: Input) -> bool {
                 entries: e,
                 present: p,
             },
-        ) => eq(ids, i) && eq(entries, e) && eq(present, p),
+        ) => eq(ids, i) && entries.same(e) && eq(present, p),
         _ => false,
     }
 }
@@ -707,13 +775,13 @@ fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
             ids,
             entries,
             present,
-        } => (present, entries[ids[i] as usize]),
+        } => (present, entries.get(ids[i] as usize)),
         Float { values, present } => (present, float_key(values[i]) as i64),
         FloatDict {
             ids,
             entries,
             present,
-        } => (present, float_key(entries[ids[i] as usize]) as i64),
+        } => (present, float_key(entries.get(ids[i] as usize)) as i64),
         Rows | Present(_) => return Err(AggError::Mismatch),
     };
     Ok((present[i] != 0).then_some(value))
@@ -837,6 +905,19 @@ mod tests {
     use super::*;
     use crate::testutil::hll::Hll;
     use crate::testutil::Rng;
+
+    #[test]
+    fn dictionary_entries_read_at_their_width() {
+        let ints = IntEntries::Int32(&[0xFE, 0xFF, 0xFF, 0xFF, 7, 0, 0, 0]);
+        assert_eq!([ints.get(0), ints.get(1)], [-2, 7]);
+        assert_eq!(IntEntries::Bools(&[0, 1]).get(1), 1);
+        let wide = i64::MIN.to_le_bytes();
+        assert_eq!(IntEntries::Int64(&wide).get(0), i64::MIN);
+        let floats = FloatEntries::Float(&1.5f32.to_le_bytes()).get(0);
+        assert_eq!(floats, 1.5);
+        let double = (-0.25f64).to_le_bytes();
+        assert_eq!(FloatEntries::Double(&double).get(0), -0.25);
+    }
 
     #[test]
     fn float_keys_equal_the_kernels() {
@@ -1263,8 +1344,9 @@ mod tests {
         floats: Vec<f64>,
         present: Vec<u8>,
         ids: Vec<u32>,
-        int_entries: Vec<i64>,
-        float_entries: Vec<f64>,
+        /// INT64 and DOUBLE entries, as their pages hold them.
+        int_entries: Vec<u8>,
+        float_entries: Vec<u8>,
     }
 
     fn raw(rng: &mut Rng, n: usize) -> Raw {
@@ -1294,8 +1376,8 @@ mod tests {
         Raw {
             present: present.collect(),
             ids: (0..n as u32).rev().collect(),
-            int_entries: ints.iter().rev().copied().collect(),
-            float_entries: floats.iter().rev().copied().collect(),
+            int_entries: ints.iter().rev().flat_map(|v| v.to_le_bytes()).collect(),
+            float_entries: floats.iter().rev().flat_map(|v| v.to_le_bytes()).collect(),
             ints,
             floats,
         }
@@ -1318,12 +1400,12 @@ mod tests {
             },
             (1, false) => Input::IntDict {
                 ids: &raw.ids,
-                entries: &raw.int_entries,
+                entries: IntEntries::Int64(&raw.int_entries),
                 present,
             },
             (1, true) => Input::FloatDict {
                 ids: &raw.ids,
-                entries: &raw.float_entries,
+                entries: FloatEntries::Double(&raw.float_entries),
                 present,
             },
             // A sketch of floats, or a COUNT of them.

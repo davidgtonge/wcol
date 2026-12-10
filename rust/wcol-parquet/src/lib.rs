@@ -36,11 +36,12 @@ use std::ops::Range;
 use arena::Arena;
 use codec::Decompressor;
 use column::{
-    ChunkReader, ColumnError, Context, Dictionaries, Entries, Fill, IdRoom, Load, Output, Problem,
+    ChunkReader, ColumnError, Context, Dictionaries, Fill, IdRoom, Load, Output, Problem,
 };
 use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
 use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
+use wcol_data::Entries;
 
 pub use clock::SourceNs;
 pub use counters::Counters;

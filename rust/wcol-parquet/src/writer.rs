@@ -6,7 +6,7 @@ use compact_parquet_thrift::encode::{
 };
 
 use wcol_data::OwnedWcolBatch;
-use wcol_data::{utf8_span, WcolColumn};
+use wcol_data::{utf8_span, Entries, EntryKind, WcolColumn};
 
 const FOOTER_BUDGET: usize = 64 * 1024;
 
@@ -369,11 +369,9 @@ impl ParquetEncode {
                 }
                 let id = *ids.get(row).ok_or("dictionary id row missing")?;
                 let value = dictionary
-                    .int_entries()
-                    .ok_or("dictionary is not numeric")?
-                    .get(id as usize)
-                    .copied()
-                    .ok_or("dictionary index out of range")?;
+                    .as_entries()
+                    .int(id as usize)
+                    .ok_or("dictionary entry is not an integer, or out of range")?;
                 Ok((present, value))
             }
             WcolColumn::F64 { .. } => Err("float column cannot be encoded as i64".to_string()),
@@ -1173,37 +1171,53 @@ fn dict_matches(accum: &TypedAccum, col: &WcolColumn<'_>) -> bool {
     let WcolColumn::DictId { dictionary, .. } = col else {
         return true;
     };
-    match (accum, &dictionary.entries) {
-        (TypedAccum::DictI32 { dict, .. }, wcol_data::DictEntries::Int(entries)) => {
+    let entries = dictionary.as_entries();
+    match (accum, entries.kind()) {
+        (TypedAccum::DictI32 { dict, .. }, EntryKind::Int) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
-                    .zip(entries.iter())
-                    .all(|(stored, src)| i64::from(*stored) == *src)
+                    .zip(ints(entries))
+                    .all(|(stored, src)| i64::from(*stored) == src)
         }
-        (TypedAccum::DictI64 { dict, .. }, wcol_data::DictEntries::Int(entries)) => {
-            dict.as_slice() == entries.as_ref()
+        (TypedAccum::DictI64 { dict, .. }, EntryKind::Int) => {
+            dict.len() == entries.len() && dict.iter().copied().eq(ints(entries))
         }
-        (TypedAccum::DictF32 { dict, .. }, wcol_data::DictEntries::Float(entries)) => {
+        (TypedAccum::DictF32 { dict, .. }, EntryKind::Float) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
-                    .zip(entries.iter())
-                    .all(|(stored, src)| stored.to_bits() == (*src as f32).to_bits())
+                    .zip(floats(entries))
+                    .all(|(stored, src)| stored.to_bits() == (src as f32).to_bits())
         }
-        (TypedAccum::DictF64 { dict, .. }, wcol_data::DictEntries::Float(entries)) => {
+        (TypedAccum::DictF64 { dict, .. }, EntryKind::Float) => {
             dict.len() == entries.len()
                 && dict
                     .iter()
-                    .zip(entries.iter())
+                    .zip(floats(entries))
                     .all(|(stored, src)| stored.to_bits() == src.to_bits())
         }
         (
             TypedAccum::DictBytes { dict, .. } | TypedAccum::DictFixed { dict, .. },
-            wcol_data::DictEntries::Bytes { offsets, bytes },
-        ) => split_bytes(offsets, bytes).ok().as_deref() == Some(dict.as_slice()),
+            EntryKind::Bytes,
+        ) => dict.len() == entries.len() && dict.iter().map(Vec::as_slice).eq(byte_arrays(entries)),
         _ => false,
     }
+}
+
+/// Each of `entries`' integers, in order; none if they are not integers.
+fn ints(entries: Entries<'_>) -> impl Iterator<Item = i64> + '_ {
+    (0..entries.len()).map_while(move |id| entries.int(id))
+}
+
+/// Each of `entries`' floats, in order; none if they are not floats.
+fn floats(entries: Entries<'_>) -> impl Iterator<Item = f64> + '_ {
+    (0..entries.len()).map_while(move |id| entries.float(id))
+}
+
+/// Each of `entries`' byte arrays, in order; none if they are numbers.
+fn byte_arrays(entries: Entries<'_>) -> impl Iterator<Item = &[u8]> + '_ {
+    (0..entries.len()).map_while(move |id| entries.bytes(id))
 }
 
 fn init_accum(schema: &SchemaCol, col: &WcolColumn<'_>) -> Result<TypedAccum, String> {
@@ -1254,57 +1268,67 @@ fn init_accum(schema: &SchemaCol, col: &WcolColumn<'_>) -> Result<TypedAccum, St
                 schema.physical
             )),
         },
-        WcolColumn::DictId { dictionary, .. } => match (&dictionary.entries, schema.physical) {
-            (wcol_data::DictEntries::Int(entries), 1) => {
-                let mut dict = Vec::with_capacity(entries.len());
-                for value in entries.iter() {
-                    dict.push(
-                        i32::try_from(*value)
-                            .map_err(|_| format!("dictionary value {value} does not fit INT32"))?,
-                    );
+        WcolColumn::DictId { dictionary, .. } => {
+            match (dictionary.as_entries().kind(), schema.physical) {
+                (EntryKind::Int, 1) => {
+                    let mut dict = Vec::with_capacity(dictionary.entry_count());
+                    for value in ints(dictionary.as_entries()) {
+                        dict.push(
+                            i32::try_from(value).map_err(|_| {
+                                format!("dictionary value {value} does not fit INT32")
+                            })?,
+                        );
+                    }
+                    Ok(TypedAccum::DictI32 {
+                        dict,
+                        ids: Vec::new(),
+                        nulls: Vec::new(),
+                    })
                 }
-                Ok(TypedAccum::DictI32 {
-                    dict,
+                (EntryKind::Int, 2) => Ok(TypedAccum::DictI64 {
+                    dict: ints(dictionary.as_entries()).collect(),
                     ids: Vec::new(),
                     nulls: Vec::new(),
-                })
-            }
-            (wcol_data::DictEntries::Int(entries), 2) => Ok(TypedAccum::DictI64 {
-                dict: entries.to_vec(),
-                ids: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            (wcol_data::DictEntries::Float(entries), 4) => Ok(TypedAccum::DictF32 {
-                dict: entries.iter().map(|value| *value as f32).collect(),
-                ids: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            (wcol_data::DictEntries::Float(entries), 5) => Ok(TypedAccum::DictF64 {
-                dict: entries.to_vec(),
-                ids: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            (wcol_data::DictEntries::Bytes { offsets, bytes }, 6) => Ok(TypedAccum::DictBytes {
-                dict: split_bytes(offsets, bytes)?,
-                ids: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            (wcol_data::DictEntries::Bytes { offsets, bytes }, 7) => {
-                let dict = split_bytes(offsets, bytes)?;
-                let width = schema.type_length as usize;
-                if dict.iter().any(|value| value.len() != width) {
-                    return Err(
-                        "dictionary entry length does not match FIXED_LEN_BYTE_ARRAY".to_string(),
-                    );
-                }
-                Ok(TypedAccum::DictFixed {
-                    dict,
+                }),
+                (EntryKind::Float, 4) => Ok(TypedAccum::DictF32 {
+                    dict: floats(dictionary.as_entries())
+                        .map(|value| value as f32)
+                        .collect(),
                     ids: Vec::new(),
                     nulls: Vec::new(),
-                })
+                }),
+                (EntryKind::Float, 5) => Ok(TypedAccum::DictF64 {
+                    dict: floats(dictionary.as_entries()).collect(),
+                    ids: Vec::new(),
+                    nulls: Vec::new(),
+                }),
+                (EntryKind::Bytes, 6) => Ok(TypedAccum::DictBytes {
+                    dict: byte_arrays(dictionary.as_entries())
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                    ids: Vec::new(),
+                    nulls: Vec::new(),
+                }),
+                (EntryKind::Bytes, 7) => {
+                    let dict: Vec<Vec<u8>> = byte_arrays(dictionary.as_entries())
+                        .map(<[u8]>::to_vec)
+                        .collect();
+                    let width = schema.type_length as usize;
+                    if dict.iter().any(|value| value.len() != width) {
+                        return Err(
+                            "dictionary entry length does not match FIXED_LEN_BYTE_ARRAY"
+                                .to_string(),
+                        );
+                    }
+                    Ok(TypedAccum::DictFixed {
+                        dict,
+                        ids: Vec::new(),
+                        nulls: Vec::new(),
+                    })
+                }
+                _ => Err("dictionary type does not match the parquet column".to_string()),
             }
-            _ => Err("dictionary type does not match the parquet column".to_string()),
-        },
+        }
     }
 }
 
@@ -1505,22 +1529,6 @@ fn cell_payload(
             Ok((1, Payload::Id(ids[row])))
         }
     }
-}
-
-fn split_bytes(offsets: &[u32], bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    if offsets.is_empty() {
-        return Err("dictionary offsets are empty".to_string());
-    }
-    let mut out = Vec::with_capacity(offsets.len() - 1);
-    for pair in offsets.windows(2) {
-        let start = pair[0] as usize;
-        let end = pair[1] as usize;
-        if end < start || end > bytes.len() {
-            return Err("dictionary offsets are out of range".to_string());
-        }
-        out.push(bytes[start..end].to_vec());
-    }
-    Ok(out)
 }
 
 /// The sink columns for catalog columns `ids`, in order.

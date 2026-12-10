@@ -301,11 +301,11 @@ pub fn scan_bytes(
 /// larger the engine's form of its type is, at most, plus a few bytes for each column.
 ///
 /// The scanner charges a dictionary of `n` entries the larger of its page and `4n` bytes. The
-/// engine widens numbers to 8 bytes, which is twice a 4-byte entry and the same as an 8-byte
-/// one, and holds byte arrays as their bytes and `n + 1` offsets: a PLAIN page's bytes, which
-/// hold a length an entry, plus one offset, or for fixed-length arrays of `w` bytes at most
-/// twice the larger of `4n` and `wn`. The room is shared, so the type that grows most bounds
-/// it. Each column's copy also holds its leading offset and two `Arc` blocks.
+/// engine's copy keeps each entry's width: numbers and booleans are at most their page, byte
+/// arrays their bytes and `n` ends, which is their PLAIN page (a length an entry), and
+/// fixed-length arrays of `w` bytes `wn + 4n`, at most twice the larger of `4n` and `wn`. The
+/// room is shared, so the type that grows most bounds it. Each column's copy also holds up to
+/// two `Arc` blocks.
 pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize {
     let dictionary_columns = (0..footer.leaves().len()).filter(|&c| {
         (0..footer.row_groups.len()).any(|g| {
@@ -314,14 +314,14 @@ pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize 
         })
     });
     let growth = |c: usize| match footer.layout(c).map(|l| l.physical) {
-        Ok(Physical::Int64 | Physical::Double | Physical::ByteArray) => 1,
-        _ => 2,
+        Ok(Physical::FixedLenByteArray(_)) | Err(_) => 2,
+        Ok(_) => 1,
     };
     let (columns, most) = dictionary_columns.fold((0usize, 0usize), |(n, most), c| {
         (n + 1, most.max(growth(c)))
     });
     let arc = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
-    let fixed = size_of::<u32>() + 2 * arc;
+    let fixed = 2 * arc;
     dictionary_bytes
         .saturating_mul(most)
         .saturating_add(columns.saturating_mul(fixed))

@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -39,7 +38,7 @@ fn dict_int(column: u32, entries: &[i64]) -> DictionaryValues {
     DictionaryValues {
         scope: 0,
         column,
-        entries: DictEntries::Int(Arc::new(entries.to_vec())),
+        entries: DictEntries::int64(entries),
     }
 }
 
@@ -47,24 +46,15 @@ fn dict_float(column: u32, entries: &[f64]) -> DictionaryValues {
     DictionaryValues {
         scope: 0,
         column,
-        entries: DictEntries::Float(Arc::new(entries.to_vec())),
+        entries: DictEntries::double(entries),
     }
 }
 
 fn dict_bytes(column: u32, entries: &[&[u8]]) -> DictionaryValues {
-    let mut offsets = vec![0u32];
-    let mut bytes = Vec::new();
-    for entry in entries {
-        bytes.extend_from_slice(entry);
-        offsets.push(bytes.len() as u32);
-    }
     DictionaryValues {
         scope: 0,
         column,
-        entries: DictEntries::Bytes {
-            offsets: offsets.into(),
-            bytes: bytes.into(),
-        },
+        entries: DictEntries::byte_arrays(entries),
     }
 }
 
@@ -189,7 +179,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
 
 /// Row `row` of a column scanner v2 gave, its dictionary ids resolved.
 fn cell(column: wcol_parquet::Column<'_>, row: usize) -> Cell {
-    use wcol_parquet::column::Entries;
+    use wcol_data::Entries;
     use wcol_parquet::Column;
     if column.present()[row] == 0 {
         return Cell::Null;

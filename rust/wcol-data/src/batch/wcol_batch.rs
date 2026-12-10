@@ -2,24 +2,239 @@
 
 use std::sync::Arc;
 
-/// Dictionary payload installed once per column chunk.
-///
-/// Storage is `Arc<Vec<_>>` so a stream can append chunks in place when this
-/// dictionary is not shared yet. Readers still see a stable slice.
+/// A dictionary's entries as their Parquet page holds them, which dictionary ids index:
+/// numbers little-endian at their type's width, booleans a byte each (0 or 1), and byte
+/// arrays back to back after each entry's end. The scanner lends its own; [`DictEntries`]
+/// owns a copy. Nothing widens or repacks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entries<'a> {
+    Bools(&'a [u8]),
+    Int32(&'a [u8]),
+    Int64(&'a [u8]),
+    Float(&'a [u8]),
+    Double(&'a [u8]),
+    /// Byte arrays: each entry's end, and the entries back to back.
+    Bytes(&'a [u32], &'a [u8]),
+}
+
+/// What a dictionary's entries are, whatever their width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// Booleans, INT32 and INT64.
+    Int,
+    /// FLOAT and DOUBLE.
+    Float,
+    Bytes,
+}
+
+/// One entry, as kernels compare, print and key it: an integer as `i64`, a float as `f64`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry<'a> {
+    Int(i64),
+    Float(f64),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> Entries<'a> {
+    pub fn len(&self) -> usize {
+        match *self {
+            Entries::Bools(e) => e.len(),
+            Entries::Int32(e) | Entries::Float(e) => e.len() / 4,
+            Entries::Int64(e) | Entries::Double(e) => e.len() / 8,
+            Entries::Bytes(ends, _) => ends.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        match self {
+            Entries::Bools(_) | Entries::Int32(_) | Entries::Int64(_) => EntryKind::Int,
+            Entries::Float(_) | Entries::Double(_) => EntryKind::Float,
+            Entries::Bytes(..) => EntryKind::Bytes,
+        }
+    }
+
+    /// Entry `id`, or `None` past the last.
+    #[inline]
+    pub fn get(&self, id: usize) -> Option<Entry<'a>> {
+        match self.kind() {
+            EntryKind::Int => self.int(id).map(Entry::Int),
+            EntryKind::Float => self.float(id).map(Entry::Float),
+            EntryKind::Bytes => self.bytes(id).map(Entry::Bytes),
+        }
+    }
+
+    /// Integer entry `id`; `None` past the last, or when the entries are not integers.
+    #[inline]
+    pub fn int(&self, id: usize) -> Option<i64> {
+        match *self {
+            Entries::Bools(e) => e.get(id).map(|&b| i64::from(b)),
+            Entries::Int32(e) => le::<4>(e, id).map(|b| i64::from(i32::from_le_bytes(b))),
+            Entries::Int64(e) => le::<8>(e, id).map(i64::from_le_bytes),
+            _ => None,
+        }
+    }
+
+    /// Float entry `id`; `None` past the last, or when the entries are not floats.
+    #[inline]
+    pub fn float(&self, id: usize) -> Option<f64> {
+        match *self {
+            Entries::Float(e) => le::<4>(e, id).map(|b| f64::from(f32::from_le_bytes(b))),
+            Entries::Double(e) => le::<8>(e, id).map(f64::from_le_bytes),
+            _ => None,
+        }
+    }
+
+    /// Byte-array entry `id`; `None` past the last, or when the entries are numbers.
+    #[inline]
+    pub fn bytes(&self, id: usize) -> Option<&'a [u8]> {
+        let Entries::Bytes(ends, bytes) = *self else {
+            return None;
+        };
+        let end = *ends.get(id)? as usize;
+        let start = match id {
+            0 => 0,
+            _ => ends[id - 1] as usize,
+        };
+        bytes.get(start..end)
+    }
+
+    /// The entries at `ids`, in that order, as an owned copy.
+    pub fn subset(&self, ids: &[u32]) -> Result<DictEntries, String> {
+        let count = self.len();
+        if let Some(bad) = ids.iter().find(|id| **id as usize >= count) {
+            return Err(format!(
+                "dictionary id {bad} out of range ({count} entries)"
+            ));
+        }
+        let fixed = |e: &[u8], width: usize| -> Arc<Vec<u8>> {
+            let mut out = Vec::with_capacity(ids.len() * width);
+            for &id in ids {
+                out.extend_from_slice(&e[id as usize * width..][..width]);
+            }
+            Arc::new(out)
+        };
+        Ok(match *self {
+            Entries::Bools(e) => DictEntries::Bools(fixed(e, 1)),
+            Entries::Int32(e) => DictEntries::Int32(fixed(e, 4)),
+            Entries::Int64(e) => DictEntries::Int64(fixed(e, 8)),
+            Entries::Float(e) => DictEntries::Float(fixed(e, 4)),
+            Entries::Double(e) => DictEntries::Double(fixed(e, 8)),
+            Entries::Bytes(..) => {
+                let mut ends = Vec::with_capacity(ids.len());
+                let mut bytes = Vec::new();
+                for &id in ids {
+                    bytes.extend_from_slice(self.bytes(id as usize).unwrap_or_default());
+                    ends.push(u32::try_from(bytes.len()).map_err(|_| "dictionary too large")?);
+                }
+                DictEntries::Bytes {
+                    ends: Arc::new(ends),
+                    bytes: Arc::new(bytes),
+                }
+            }
+        })
+    }
+}
+
+/// The `N` bytes of fixed-width entry `id`.
+#[inline]
+fn le<const N: usize>(bytes: &[u8], id: usize) -> Option<[u8; N]> {
+    let at = id.checked_mul(N)?;
+    bytes
+        .get(at..at + N)
+        .map(|b| b.try_into().expect("N bytes"))
+}
+
+/// [`Entries`] owned: a copy that outlives the scanner's step, or what a row stream installed.
+/// `Arc`s, so kept rows share one copy and a stream appends chunks in place while none does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DictEntries {
-    Int(Arc<Vec<i64>>),
-    /// FLOAT and DOUBLE dictionary entries, widened to `f64`.
-    Float(Arc<Vec<f64>>),
+    Bools(Arc<Vec<u8>>),
+    Int32(Arc<Vec<u8>>),
+    Int64(Arc<Vec<u8>>),
+    Float(Arc<Vec<u8>>),
+    Double(Arc<Vec<u8>>),
     Bytes {
-        /// `len == entry_count + 1`; entry `i` is `bytes[offsets[i]..offsets[i+1]]`.
-        offsets: Arc<Vec<u32>>,
+        ends: Arc<Vec<u32>>,
         bytes: Arc<Vec<u8>>,
     },
 }
 
-/// `(offsets, bytes)` of a byte-array dictionary; see [`DictEntries::Bytes`].
-pub type ByteEntries<'a> = (&'a Arc<Vec<u32>>, &'a Arc<Vec<u8>>);
+impl DictEntries {
+    /// A copy of `entries`, at their width.
+    pub fn copy(entries: Entries<'_>) -> Self {
+        let own = |e: &[u8]| Arc::new(e.to_vec());
+        match entries {
+            Entries::Bools(e) => Self::Bools(own(e)),
+            Entries::Int32(e) => Self::Int32(own(e)),
+            Entries::Int64(e) => Self::Int64(own(e)),
+            Entries::Float(e) => Self::Float(own(e)),
+            Entries::Double(e) => Self::Double(own(e)),
+            Entries::Bytes(ends, bytes) => Self::Bytes {
+                ends: Arc::new(ends.to_vec()),
+                bytes: own(bytes),
+            },
+        }
+    }
+
+    /// INT64 entries.
+    pub fn int64(values: &[i64]) -> Self {
+        Self::Int64(Arc::new(
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))
+    }
+
+    /// DOUBLE entries.
+    pub fn double(values: &[f64]) -> Self {
+        Self::Double(Arc::new(
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))
+    }
+
+    /// Byte-array entries. Panics past 4 GiB of them.
+    pub fn byte_arrays<T: AsRef<[u8]>>(values: &[T]) -> Self {
+        let mut ends = Vec::with_capacity(values.len());
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(value.as_ref());
+            ends.push(u32::try_from(bytes.len()).expect("dictionary under 4 GiB"));
+        }
+        Self::Bytes {
+            ends: Arc::new(ends),
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    pub fn as_entries(&self) -> Entries<'_> {
+        match self {
+            Self::Bools(e) => Entries::Bools(e),
+            Self::Int32(e) => Entries::Int32(e),
+            Self::Int64(e) => Entries::Int64(e),
+            Self::Float(e) => Entries::Float(e),
+            Self::Double(e) => Entries::Double(e),
+            Self::Bytes { ends, bytes } => Entries::Bytes(ends, bytes),
+        }
+    }
+
+    /// Bytes the entries take.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bools(e) | Self::Int32(e) | Self::Int64(e) | Self::Float(e) | Self::Double(e) => {
+                e.len()
+            }
+            Self::Bytes { ends, bytes } => ends.len() * size_of::<u32>() + bytes.len(),
+        }
+    }
+}
+
+/// Which dictionary a column's ids index: its row group (scope), its column, and how many
+/// entries it has. A scan gives each row group's column one dictionary, and a stream's
+/// dictionary only grows by appending, so the count tells a grown one apart and tables
+/// built for its first entries stay right for them.
+pub type DictionaryId = (u32, u32, usize);
 
 /// One installed dictionary for a `(dict_scope, column_id)` pair.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,71 +245,24 @@ pub struct DictionaryValues {
 }
 
 impl DictionaryValues {
-    pub fn int_entries(&self) -> Option<&Arc<Vec<i64>>> {
-        match &self.entries {
-            DictEntries::Int(entries) => Some(entries),
-            DictEntries::Float(_) | DictEntries::Bytes { .. } => None,
-        }
-    }
-
-    pub fn float_entries(&self) -> Option<&Arc<Vec<f64>>> {
-        match &self.entries {
-            DictEntries::Float(entries) => Some(entries),
-            DictEntries::Int(_) | DictEntries::Bytes { .. } => None,
-        }
-    }
-
-    pub fn byte_entries(&self) -> Option<ByteEntries<'_>> {
-        match &self.entries {
-            DictEntries::Int(_) | DictEntries::Float(_) => None,
-            DictEntries::Bytes { offsets, bytes } => Some((offsets, bytes)),
-        }
+    pub fn as_entries(&self) -> Entries<'_> {
+        self.entries.as_entries()
     }
 
     pub fn entry_count(&self) -> usize {
-        match &self.entries {
-            DictEntries::Int(entries) => entries.len(),
-            DictEntries::Float(entries) => entries.len(),
-            DictEntries::Bytes { offsets, .. } => offsets.len().saturating_sub(1),
-        }
+        self.as_entries().len()
+    }
+
+    pub fn id(&self) -> DictionaryId {
+        (self.scope, self.column, self.entry_count())
     }
 
     /// The entries at `ids`, in that order, under the same scope and column.
     pub fn subset(&self, ids: &[u32]) -> Result<Self, String> {
-        let count = self.entry_count();
-        if let Some(bad) = ids.iter().find(|id| **id as usize >= count) {
-            return Err(format!(
-                "dictionary id {bad} out of range ({count} entries)"
-            ));
-        }
-        let entries = match &self.entries {
-            DictEntries::Int(values) => DictEntries::Int(Arc::new(
-                ids.iter().map(|id| values[*id as usize]).collect(),
-            )),
-            DictEntries::Float(values) => DictEntries::Float(Arc::new(
-                ids.iter().map(|id| values[*id as usize]).collect(),
-            )),
-            DictEntries::Bytes { offsets, bytes } => {
-                let mut out_offsets = Vec::with_capacity(ids.len() + 1);
-                let mut out_bytes = Vec::new();
-                out_offsets.push(0u32);
-                for id in ids {
-                    let at = *id as usize;
-                    out_bytes
-                        .extend_from_slice(&bytes[offsets[at] as usize..offsets[at + 1] as usize]);
-                    out_offsets
-                        .push(u32::try_from(out_bytes.len()).map_err(|_| "dictionary too large")?);
-                }
-                DictEntries::Bytes {
-                    offsets: Arc::new(out_offsets),
-                    bytes: Arc::new(out_bytes),
-                }
-            }
-        };
         Ok(Self {
             scope: self.scope,
             column: self.column,
-            entries,
+            entries: self.as_entries().subset(ids)?,
         })
     }
 }

@@ -8,9 +8,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::Arc;
 
-use wcol_parquet::column::{ColumnError, Entries};
+use wcol_parquet::column::ColumnError;
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{reservation, Action, Batch, Column, Error, Event, Scanner};
 
@@ -508,8 +507,7 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         roles,
     } = lending;
     if *row_group != Some(batch.row_group) {
-        // A new `Arc` for each row group's dictionary: the kernels tell dictionaries apart by
-        // pointer.
+        // Each row group's column has its own dictionary.
         dictionaries
             .iter_mut()
             .for_each(|dictionary| *dictionary = None);
@@ -530,7 +528,9 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
             },
         ) = (&dictionary, batch.column(k))
         {
-            let (entries, copied) = dictionary_entries(entries);
+            // The scanner clears its row-group arena between steps; the engine's rows keep theirs.
+            let entries = DictEntries::copy(entries);
+            let copied = entries.byte_len() as u64;
             *dict_copied += copied;
             *dict_held += copied;
             *dict_held_peak = (*dict_held_peak).max(*dict_held);
@@ -654,63 +654,6 @@ fn column_view<'a>(
                 .ok_or_else(|| format!("column {id}'s ids have no dictionary"))?,
         },
     })
-}
-
-/// A dictionary's entries as the engine holds them: numbers as `i64` or `f64`, and byte
-/// arrays' offsets after a leading 0.
-///
-/// The returned `Arc` is pointer-sized; the `u64` is its backing allocation. BOOL/INT32/FLOAT
-/// widen (necessary for the engine's numeric kernels). INT64/DOUBLE and byte arrays are a
-/// same-width copy so the engine retains entries after the scanner clears the row-group arena.
-fn dictionary_entries(entries: Entries<'_>) -> (DictEntries, u64) {
-    fn widen<const N: usize, T>(bytes: &[u8], value: impl Fn([u8; N]) -> T) -> Arc<Vec<T>> {
-        let entry = |chunk: &[u8]| {
-            let mut entry = [0; N];
-            entry.copy_from_slice(chunk);
-            value(entry)
-        };
-        Arc::new(bytes.chunks_exact(N).map(entry).collect())
-    }
-    match entries {
-        Entries::Bools(bytes) => {
-            let out = widen(bytes, |[b]| i64::from(b));
-            let copied = (out.len() * size_of::<i64>()) as u64;
-            (DictEntries::Int(out), copied)
-        }
-        Entries::Int32(bytes) => {
-            let out = widen(bytes, |e| i64::from(i32::from_le_bytes(e)));
-            let copied = (out.len() * size_of::<i64>()) as u64;
-            (DictEntries::Int(out), copied)
-        }
-        Entries::Int64(bytes) => {
-            let out = widen(bytes, i64::from_le_bytes);
-            let copied = (out.len() * size_of::<i64>()) as u64;
-            (DictEntries::Int(out), copied)
-        }
-        Entries::Float(bytes) => {
-            let out = widen(bytes, |e| f64::from(f32::from_le_bytes(e)));
-            let copied = (out.len() * size_of::<f64>()) as u64;
-            (DictEntries::Float(out), copied)
-        }
-        Entries::Double(bytes) => {
-            let out = widen(bytes, f64::from_le_bytes);
-            let copied = (out.len() * size_of::<f64>()) as u64;
-            (DictEntries::Float(out), copied)
-        }
-        Entries::Bytes(ends, bytes) => {
-            let mut offsets = Vec::with_capacity(ends.len() + 1);
-            offsets.push(0);
-            offsets.extend_from_slice(ends);
-            let copied = (offsets.len() * size_of::<u32>() + bytes.len()) as u64;
-            (
-                DictEntries::Bytes {
-                    offsets: Arc::new(offsets),
-                    bytes: Arc::new(bytes.to_vec()),
-                },
-                copied,
-            )
-        }
-    }
 }
 
 /// A scan error naming the column, by its catalog name, and the row group in the file.

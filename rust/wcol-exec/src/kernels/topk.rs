@@ -6,7 +6,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::kernels::sort::{sort_rows, RowSortKey};
-use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use wcol_data::{
+    utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
+};
 use wcol_predicate::float_key::float_key;
 
 pub struct TopKOp {
@@ -133,12 +135,10 @@ fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {
             }
             WcolColumn::DictId {
                 column, dictionary, ..
-            } => match &dictionary.entries {
-                DictEntries::Int(_) => out.push_i64_column(*column, Vec::new(), Vec::new()),
-                DictEntries::Float(_) => out.push_f64_column(*column, Vec::new(), Vec::new()),
-                DictEntries::Bytes { .. } => {
-                    out.push_utf8_column(*column, vec![0], Vec::new(), Vec::new())
-                }
+            } => match dictionary.as_entries().kind() {
+                EntryKind::Int => out.push_i64_column(*column, Vec::new(), Vec::new()),
+                EntryKind::Float => out.push_f64_column(*column, Vec::new(), Vec::new()),
+                EntryKind::Bytes => out.push_utf8_column(*column, vec![0], Vec::new(), Vec::new()),
             },
         }
     }
@@ -285,23 +285,12 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
             if nulls[row] == 0 {
                 return Ok(Part::Null);
             }
-            let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(entries) => Ok(Part::Int(
-                    *entries.get(id).ok_or("dictionary index out of range")?,
-                )),
-                DictEntries::Float(entries) => Ok(Part::Float(float_key(
-                    *entries.get(id).ok_or("dictionary index out of range")?,
-                ))),
-                DictEntries::Bytes { offsets, bytes } => {
-                    if id + 1 >= offsets.len() {
-                        return Err("dictionary index out of range".to_string());
-                    }
-                    Ok(Part::Bytes(
-                        bytes[offsets[id] as usize..offsets[id + 1] as usize].to_vec(),
-                    ))
-                }
-            }
+            let entry = dictionary.as_entries().get(ids[row] as usize);
+            Ok(match entry.ok_or("dictionary index out of range")? {
+                Entry::Int(value) => Part::Int(value),
+                Entry::Float(value) => Part::Float(float_key(value)),
+                Entry::Bytes(bytes) => Part::Bytes(bytes.to_vec()),
+            })
         }
     }
 }

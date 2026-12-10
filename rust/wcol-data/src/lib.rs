@@ -20,7 +20,10 @@ pub use wcs::{
     FRAME_PARTIAL,
 };
 
-pub use batch::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
+pub use batch::{
+    utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
+    OwnedWcolBatch, WcolBatch, WcolColumn,
+};
 pub use mask::SelectionMask;
 pub use wcs_frame::WcsIngress;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;

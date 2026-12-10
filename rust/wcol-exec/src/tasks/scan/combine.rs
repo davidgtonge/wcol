@@ -29,9 +29,8 @@
 
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::Arc;
 
-use wcol_aggregate::agg::{Agg, Input, NO_GROUP};
+use wcol_aggregate::agg::{Agg, FloatEntries, Input, IntEntries, NO_GROUP};
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
@@ -39,7 +38,7 @@ use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, text_hash};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entries, Entry, WcolBatch, WcolColumn};
 
 use super::program::Combine;
 use super::timings::{since, tick};
@@ -191,19 +190,6 @@ struct Keyed {
     live_from: u64,
 }
 
-/// A dictionary's identity: its row group, its column, and its entries' address. Each row
-/// group's dictionary is a new `Arc`, as the engine's kernels expect.
-type Dictionary = (u32, u32, usize);
-
-fn dictionary_of(values: &DictionaryValues) -> Dictionary {
-    let entries = match &values.entries {
-        DictEntries::Int(entries) => Arc::as_ptr(entries).cast::<u8>(),
-        DictEntries::Float(entries) => Arc::as_ptr(entries).cast(),
-        DictEntries::Bytes { bytes, .. } => Arc::as_ptr(bytes).cast(),
-    };
-    (values.scope, values.column, entries as usize)
-}
-
 /// A dictionary entry's key in a segment, or its group from a segment.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Slot {
@@ -237,7 +223,7 @@ struct Probe {
 
 /// Bounded map from dictionary-id tuples to a segment key or a live group.
 struct DictCache {
-    of: [Dictionary; MAX_PARTS],
+    of: [DictionaryId; MAX_PARTS],
     n: usize,
     kind: DictKind,
 }
@@ -283,7 +269,7 @@ impl DictCache {
         let mut of = [(0, 0, 0); MAX_PARTS];
         let mut cards = [0u32; MAX_PARTS];
         for k in 0..dicts.n {
-            of[k] = dictionary_of(dicts.values[k]);
+            of[k] = dicts.values[k].id();
             cards[k] = dicts.values[k].entry_count() as u32;
         }
         if self.n == dicts.n && self.of[..dicts.n] == of[..dicts.n] {
@@ -1334,19 +1320,37 @@ fn input<'c>(
             nulls,
             dictionary,
             ..
-        } => match &dictionary.entries {
-            DictEntries::Int(entries) => Input::IntDict {
-                ids: &ids[rows.clone()],
-                entries,
-                present: &nulls[rows],
-            },
-            DictEntries::Float(entries) => Input::FloatDict {
-                ids: &ids[rows.clone()],
-                entries,
-                present: &nulls[rows],
-            },
-            DictEntries::Bytes { .. } => return text(),
-        },
+        } => {
+            let (ids, present) = (&ids[rows.clone()], &nulls[rows]);
+            match dictionary.as_entries() {
+                Entries::Bools(e) => Input::IntDict {
+                    ids,
+                    entries: IntEntries::Bools(e),
+                    present,
+                },
+                Entries::Int32(e) => Input::IntDict {
+                    ids,
+                    entries: IntEntries::Int32(e),
+                    present,
+                },
+                Entries::Int64(e) => Input::IntDict {
+                    ids,
+                    entries: IntEntries::Int64(e),
+                    present,
+                },
+                Entries::Float(e) => Input::FloatDict {
+                    ids,
+                    entries: FloatEntries::Float(e),
+                    present,
+                },
+                Entries::Double(e) => Input::FloatDict {
+                    ids,
+                    entries: FloatEntries::Double(e),
+                    present,
+                },
+                Entries::Bytes(..) => return text(),
+            }
+        }
         WcolColumn::Utf8 { .. } => return text(),
     })
 }
@@ -1380,16 +1384,12 @@ fn value<'a>(column: &WcolColumn<'a>, row: usize) -> Value<'a> {
         } => Value::Bytes(utf8_span(offsets, lengths, bytes, row)),
         WcolColumn::DictId {
             ids, dictionary, ..
-        } => {
-            let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(entries) => Value::Int(entries[id]),
-                DictEntries::Float(entries) => Value::Float(entries[id]),
-                DictEntries::Bytes { offsets, bytes } => {
-                    Value::Bytes(utf8_span(offsets, None, bytes, id))
-                }
-            }
-        }
+        } => match dictionary.as_entries().get(ids[row] as usize) {
+            Some(Entry::Int(v)) => Value::Int(v),
+            Some(Entry::Float(v)) => Value::Float(v),
+            Some(Entry::Bytes(v)) => Value::Bytes(v),
+            None => panic!("dictionary id {} out of range", ids[row]),
+        },
     }
 }
 

@@ -350,7 +350,6 @@ fn integer_in_accepts_exact_i64_near_max() {
 
 #[test]
 fn numeric_dictionary_skips_null_ids() {
-    use std::sync::Arc;
     let spec = Predicate::Compare {
         column: 0,
         op: CmpOp::Eq,
@@ -360,7 +359,7 @@ fn numeric_dictionary_skips_null_ids() {
     let dictionary = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![7i64, 8])),
+        entries: DictEntries::int64(&[7, 8]),
     };
     let ids = [0u32, 99, 1];
     let nulls = [1u8, 0, 1];

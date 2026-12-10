@@ -14,7 +14,6 @@ use crate::testutil::{
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
-use std::sync::Arc;
 
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
@@ -593,7 +592,7 @@ fn dictionary_batch(rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
     let dictionary = DictionaryValues {
         scope: 0,
         column: USER,
-        entries: DictEntries::Int(Arc::new(entries)),
+        entries: DictEntries::int64(&entries),
     };
     let ids = (0..rows as u32).map(|r| r % n).collect();
     batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);

@@ -1,6 +1,5 @@
 use super::*;
-use crate::{utf8_span, DictEntries, DictionaryValues, WcolColumn};
-use std::sync::Arc;
+use crate::{utf8_span, DictEntries, DictionaryValues, Entry, WcolColumn};
 
 mod codec;
 mod frames;
@@ -27,15 +26,13 @@ pub(super) fn dict_values(batch: &OwnedWcolBatch) -> Vec<Option<Vec<u8>>> {
     else {
         panic!("expected a dictionary column");
     };
-    let DictEntries::Bytes { offsets, bytes } = &dictionary.entries else {
-        panic!("expected byte entries");
-    };
+    let entries = dictionary.as_entries();
     ids.iter()
         .zip(nulls.iter())
         .map(|(id, valid)| {
             (*valid != 0).then(|| {
-                let at = *id as usize;
-                bytes[offsets[at] as usize..offsets[at + 1] as usize].to_vec()
+                let entry = entries.bytes(*id as usize).expect("byte entries");
+                entry.to_vec()
             })
         })
         .collect()
@@ -63,24 +60,15 @@ pub(super) fn dict_int(scope: u32, column: u32, values: &[i64]) -> DictionaryVal
     DictionaryValues {
         scope,
         column,
-        entries: DictEntries::Int(Arc::from(values.to_vec())),
+        entries: DictEntries::int64(values),
     }
 }
 
 pub(super) fn dict_bytes(scope: u32, column: u32, values: &[&[u8]]) -> DictionaryValues {
-    let mut offsets = vec![0u32];
-    let mut bytes = Vec::new();
-    for value in values {
-        bytes.extend_from_slice(value);
-        offsets.push(bytes.len() as u32);
-    }
     DictionaryValues {
         scope,
         column,
-        entries: DictEntries::Bytes {
-            offsets: Arc::from(offsets),
-            bytes: Arc::from(bytes),
-        },
+        entries: DictEntries::byte_arrays(values),
     }
 }
 
@@ -117,14 +105,10 @@ pub(super) fn cells(batch: &OwnedWcolBatch) -> Vec<(u32, Vec<Option<Vec<u8>>>)> 
                         ..
                     } => (nulls[row] != 0).then(|| {
                         let id = ids[row] as usize;
-                        match &dictionary.entries {
-                            DictEntries::Int(values) => values[id].to_le_bytes().to_vec(),
-                            DictEntries::Float(values) => {
-                                values[id].to_bits().to_le_bytes().to_vec()
-                            }
-                            DictEntries::Bytes { offsets, bytes } => {
-                                bytes[offsets[id] as usize..offsets[id + 1] as usize].to_vec()
-                            }
+                        match dictionary.as_entries().get(id).expect("an entry") {
+                            Entry::Int(value) => value.to_le_bytes().to_vec(),
+                            Entry::Float(value) => value.to_bits().to_le_bytes().to_vec(),
+                            Entry::Bytes(bytes) => bytes.to_vec(),
                         }
                     }),
                 }
@@ -150,10 +134,6 @@ pub(super) fn retained_dictionary_bytes(ingress: &RowBatchWcsIngress) -> usize {
     ingress
         .dicts
         .values()
-        .map(|dict| match &dict.entries {
-            DictEntries::Int(values) => values.len().saturating_mul(8),
-            DictEntries::Float(values) => values.len().saturating_mul(8),
-            DictEntries::Bytes { offsets, bytes } => offsets.len().saturating_mul(4) + bytes.len(),
-        })
+        .map(|dict| dict.entries.byte_len())
         .sum()
 }

@@ -4,7 +4,7 @@
 //! ([`RowBatchWcsIngress`]). The planner names the columns ([`ResultColumn`]); the graph has
 //! already sorted and limited the rows.
 
-use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
 use crate::program::codec::{push_str, push_u32, read_str, read_u32, LogicalWireError};
 
@@ -172,18 +172,11 @@ fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(
                 return Ok(());
             }
             let id = ids[row] as usize;
-            let missing = || format!("dictionary id {id} is out of range");
-            match &dictionary.entries {
-                DictEntries::Int(entries) => write_i64(out, *entries.get(id).ok_or_else(missing)?),
-                DictEntries::Float(entries) => {
-                    write_f64(out, *entries.get(id).ok_or_else(missing)?)
-                }
-                DictEntries::Bytes { offsets, bytes } => {
-                    if id + 1 >= offsets.len() {
-                        return Err(missing());
-                    }
-                    write_json_string(out, &bytes[offsets[id] as usize..offsets[id + 1] as usize]);
-                }
+            let entry = dictionary.as_entries().get(id);
+            match entry.ok_or_else(|| format!("dictionary id {id} is out of range"))? {
+                Entry::Int(value) => write_i64(out, value),
+                Entry::Float(value) => write_f64(out, value),
+                Entry::Bytes(bytes) => write_json_string(out, bytes),
             }
         }
     }

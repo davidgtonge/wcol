@@ -6,7 +6,7 @@
 //! as their resolved values, so ids from different scopes are not mixed.
 
 use crate::program::types::{SortKey, SortTarget};
-use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
 /// A full sort that exceeds this fails with [`SORT_TOO_LARGE`]. Spilling is out of scope.
@@ -327,10 +327,10 @@ fn resolved_data(col: &WcolColumn<'_>) -> Result<Resolved, String> {
         WcolColumn::I64 { .. } => Ok(Resolved::I64),
         WcolColumn::F64 { .. } => Ok(Resolved::F64),
         WcolColumn::Utf8 { .. } => Ok(Resolved::Bytes),
-        WcolColumn::DictId { dictionary, .. } => match &dictionary.entries {
-            DictEntries::Int(_) => Ok(Resolved::I64),
-            DictEntries::Float(_) => Ok(Resolved::F64),
-            DictEntries::Bytes { .. } => Ok(Resolved::Bytes),
+        WcolColumn::DictId { dictionary, .. } => match dictionary.as_entries().kind() {
+            EntryKind::Int => Ok(Resolved::I64),
+            EntryKind::Float => Ok(Resolved::F64),
+            EntryKind::Bytes => Ok(Resolved::Bytes),
         },
     }
 }
@@ -393,32 +393,23 @@ fn push_cell(col: &mut PlainCol, src: &WcolColumn<'_>, row: usize) -> Result<(),
                 push_resolved_null(col)?;
                 return Ok(());
             }
-            let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(entries) => {
-                    let value = *entries.get(id).ok_or("dictionary index out of range")?;
+            let entry = dictionary.as_entries().get(ids[row] as usize);
+            match entry.ok_or("dictionary index out of range")? {
+                Entry::Int(value) => {
                     let ColData::I64(dest) = &mut col.data else {
                         return Err("sort column changed type".to_string());
                     };
                     dest.push(value);
                     col.nulls.push(1);
                 }
-                DictEntries::Float(entries) => {
-                    let value = *entries.get(id).ok_or("dictionary index out of range")?;
+                Entry::Float(value) => {
                     let ColData::F64(dest) = &mut col.data else {
                         return Err("sort column changed type".to_string());
                     };
                     dest.push(value);
                     col.nulls.push(1);
                 }
-                DictEntries::Bytes { offsets, bytes } => {
-                    if id + 1 >= offsets.len() {
-                        return Err("dictionary index out of range".to_string());
-                    }
-                    let start = offsets[id] as usize;
-                    let end = offsets[id + 1] as usize;
-                    push_bytes(col, &bytes[start..end], 1)?;
-                }
+                Entry::Bytes(bytes) => push_bytes(col, bytes, 1)?,
             }
         }
     }

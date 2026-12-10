@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use super::*;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
@@ -111,11 +109,10 @@ fn and_words_keeps_already_cleared_bits() {
     assert_eq!(hits, vec![0]);
 }
 
-/// Each row group brings a new dictionary, and a freed one's allocation is often the next
-/// one's: a filter must test the dictionary it is given, not a table cached for one that lay
-/// at the same address.
+/// Each row group brings a new dictionary: a filter must test the dictionary it is given, not
+/// a table cached for another row group's.
 #[test]
-fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
+fn each_row_groups_dictionary_is_tested_afresh() {
     use wcol_data::{DictEntries, DictionaryValues};
     let number = CatalogColumn {
         name: "d".into(),
@@ -138,7 +135,7 @@ fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
     for scope in 0..64u32 {
         // Even row groups hold small values, odd ones large: the same ids pass or fail.
         let base = if scope % 2 == 0 { 0 } else { 46 };
-        let entries = Arc::new((base..base + 4).collect::<Vec<i64>>());
+        let entries = DictEntries::int64(&(base..base + 4).collect::<Vec<i64>>());
         let mut batch = OwnedWcolBatch::empty();
         batch.push_dict_id_column(
             0,
@@ -147,7 +144,7 @@ fn a_new_dictionary_at_a_freed_ones_address_is_tested_afresh() {
             DictionaryValues {
                 scope,
                 column: 0,
-                entries: DictEntries::Int(entries),
+                entries,
             },
         );
         batch.set_row_count(4).unwrap();

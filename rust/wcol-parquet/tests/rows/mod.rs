@@ -3,7 +3,7 @@
 
 use crate::oracle::{Column as Rows, Values};
 use crate::support::Value;
-use wcol_parquet::column::Entries;
+use wcol_data::Entries;
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::Column;
 

@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use crate::kernels::project::ProjectOp;
-use wcol_data::{utf8_span, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{utf8_span, Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -379,21 +379,17 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
                 return Ok(PartitionValue::Null);
             }
             let id = *ids.get(row).ok_or("partition row missing")? as usize;
-            if let Some(entries) = dictionary.int_entries() {
-                return Ok(PartitionValue::Int(
-                    *entries.get(id).ok_or("dictionary id out of range")?,
-                ));
+            match dictionary
+                .as_entries()
+                .get(id)
+                .ok_or("dictionary id out of range")?
+            {
+                Entry::Int(value) => Ok(PartitionValue::Int(value)),
+                Entry::Bytes(bytes) => Ok(PartitionValue::Bytes(bytes)),
+                Entry::Float(_) => {
+                    Err("partitionBy on a floating-point column is not supported".to_string())
+                }
             }
-            let (offsets, bytes) = dictionary
-                .byte_entries()
-                .ok_or("partitionBy on a floating-point column is not supported")?;
-            let start = *offsets.get(id).ok_or("dictionary id out of range")? as usize;
-            let end = *offsets.get(id + 1).ok_or("dictionary id out of range")? as usize;
-            Ok(PartitionValue::Bytes(
-                bytes
-                    .get(start..end)
-                    .ok_or("dictionary value out of range")?,
-            ))
         }
         WcolColumn::F64 { .. } => {
             Err("partitionBy on a floating-point column is not supported".to_string())

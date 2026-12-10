@@ -29,6 +29,7 @@ use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
 use crate::state::ColumnPlan;
 use crate::{filled, Malformed};
+use wcol_data::Entries;
 
 /// Why a column chunk cannot be decoded, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,19 +238,6 @@ fn entries_in<'a>(
             Entries::Bytes(ends, &bytes[dictionary.at..][..len])
         }
     }
-}
-
-/// A dictionary's entries, which dictionary ids index. Numbers are little-endian at their
-/// type's width, as their PLAIN page holds them, and booleans a byte each (0 or 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entries<'a> {
-    Bools(&'a [u8]),
-    Int32(&'a [u8]),
-    Int64(&'a [u8]),
-    Float(&'a [u8]),
-    Double(&'a [u8]),
-    /// Byte arrays: each entry's end, and the entries back to back.
-    Bytes(&'a [u32], &'a [u8]),
 }
 
 /// What a column loads and fills, besides its output: the scan's shared memory. One page loads

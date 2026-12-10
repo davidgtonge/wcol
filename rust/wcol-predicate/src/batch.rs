@@ -1,7 +1,7 @@
 //! Evaluate compiled filters on a batch's columns.
 
 use wcol_data::mask::is_zero;
-use wcol_data::{utf8_span, DictEntries, WcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictionaryId, DictionaryValues, EntryKind, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
 use crate::integer::IntPred;
@@ -23,12 +23,10 @@ pub enum CompiledPredicate {
     Text(TextPred),
 }
 
-/// Caller-owned dictionary acceptance: whether each entry of the dictionary it holds passes.
-/// Holding the dictionary names it (by its buffers) and keeps those buffers alive, so another
-/// dictionary allocated at the same address cannot take its table.
+/// Caller-owned dictionary acceptance: whether each entry of one dictionary passes.
 #[derive(Clone, Debug, Default)]
 pub struct DictScratch {
-    dictionary: Option<DictEntries>,
+    dictionary: Option<DictionaryId>,
     acceptance: Vec<u8>,
 }
 
@@ -57,56 +55,27 @@ impl Filter {
 }
 
 impl DictScratch {
-    /// Whether `dictionary` is the one held, by its buffers.
-    fn holds(&self, dictionary: &DictEntries) -> bool {
-        use std::sync::Arc;
-        match (&self.dictionary, dictionary) {
-            (Some(DictEntries::Int(a)), DictEntries::Int(b)) => Arc::ptr_eq(a, b),
-            (Some(DictEntries::Float(a)), DictEntries::Float(b)) => Arc::ptr_eq(a, b),
-            (
-                Some(DictEntries::Bytes { offsets, bytes }),
-                DictEntries::Bytes {
-                    offsets: o,
-                    bytes: b,
-                },
-            ) => Arc::ptr_eq(offsets, o) && Arc::ptr_eq(bytes, b),
-            _ => false,
-        }
-    }
-
-    fn fill<T: Copy>(
-        &mut self,
-        dictionary: &DictEntries,
-        entries: &[T],
-        predicate: impl Fn(T) -> bool,
-    ) -> &[u8] {
-        if !self.holds(dictionary) {
-            self.acceptance.resize(entries.len(), 0);
-            evaluate_dictionary(entries, &mut self.acceptance, predicate);
-            self.dictionary = Some(dictionary.clone());
+    /// Each entry's acceptance, `passes(id)`, computed once for `dictionary`.
+    fn fill(&mut self, dictionary: &DictionaryValues, passes: impl Fn(usize) -> bool) -> &[u8] {
+        let key = dictionary.id();
+        if self.dictionary != Some(key) {
+            self.acceptance.clear();
+            self.acceptance
+                .extend((0..dictionary.entry_count()).map(|id| u8::from(passes(id))));
+            self.dictionary = Some(key);
         }
         &self.acceptance
     }
 
-    fn lazy(&mut self, dictionary: &DictEntries, len: usize) -> &mut [u8] {
-        if !self.holds(dictionary) {
+    /// A table for `dictionary` whose entries are unknown (`0xFF`) until a row tests them.
+    fn lazy(&mut self, dictionary: &DictionaryValues) -> &mut [u8] {
+        let key = dictionary.id();
+        if self.dictionary != Some(key) {
             self.acceptance.clear();
-            self.acceptance.resize(len, 0xFF);
-            self.dictionary = Some(dictionary.clone());
+            self.acceptance.resize(dictionary.entry_count(), 0xFF);
+            self.dictionary = Some(key);
         }
         &mut self.acceptance
-    }
-}
-
-/// Fill `acceptance` from `entries`. The caller owns both buffers.
-#[inline]
-pub fn evaluate_dictionary<T: Copy>(
-    entries: &[T],
-    acceptance: &mut [u8],
-    predicate: impl Fn(T) -> bool,
-) {
-    for (&value, pass) in entries.iter().zip(acceptance.iter_mut()) {
-        *pass = u8::from(predicate(value));
     }
 }
 
@@ -162,10 +131,13 @@ fn retain_int(
             dictionary,
             ..
         } => {
-            let DictEntries::Int(entries) = &dictionary.entries else {
+            let entries = dictionary.as_entries();
+            if entries.kind() != EntryKind::Int {
                 return Err("integer filter on a non-integer column".to_string());
-            };
-            let table = scratch.fill(&dictionary.entries, entries, |v| pred.test(v));
+            }
+            let table = scratch.fill(dictionary, |id| {
+                entries.int(id).is_some_and(|v| pred.test(v))
+            });
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -198,10 +170,13 @@ fn retain_float(
             dictionary,
             ..
         } => {
-            let DictEntries::Float(entries) = &dictionary.entries else {
+            let entries = dictionary.as_entries();
+            if entries.kind() != EntryKind::Float {
                 return Err("float filter on a non-float column".to_string());
-            };
-            let table = scratch.fill(&dictionary.entries, entries, |v| pred.test(v));
+            }
+            let table = scratch.fill(dictionary, |id| {
+                entries.float(id).is_some_and(|v| pred.test(v))
+            });
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
@@ -240,17 +215,19 @@ fn retain_text(
             dictionary,
             ..
         } => {
-            let DictEntries::Bytes { offsets, bytes } = &dictionary.entries else {
+            let entries = dictionary.as_entries();
+            if entries.kind() != EntryKind::Bytes {
                 return Err("string filter on numeric column".to_string());
-            };
-            let table = scratch.lazy(&dictionary.entries, dictionary.entry_count());
+            }
+            let table = scratch.lazy(dictionary);
             mask::retain(mask, |row| {
                 if nulls[row] == 0 {
                     return false;
                 }
                 let id = ids[row] as usize;
                 if table[id] == 0xFF {
-                    table[id] = u8::from(test_bytes(pred, utf8_span(offsets, None, bytes, id)));
+                    let entry = entries.bytes(id).unwrap_or_default();
+                    table[id] = u8::from(test_bytes(pred, entry));
                 }
                 table[id] != 0
             });

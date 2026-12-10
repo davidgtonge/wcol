@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::kernels::sort::cmp_sort_presence;
 use crate::program::types::{SortKey, SortTarget};
-use wcol_data::{utf8_span, DictEntries, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::Literal;
 
 /// Range shuffle parameters: composite sort keys and interior split points.
@@ -162,22 +162,11 @@ fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Literal>, Stri
         WcolColumn::DictId {
             ids, dictionary, ..
         } => {
-            let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(entries) => {
-                    Literal::Int(*entries.get(id).ok_or("dictionary index out of range")?)
-                }
-                DictEntries::Float(entries) => {
-                    Literal::float(*entries.get(id).ok_or("dictionary index out of range")?)
-                }
-                DictEntries::Bytes { offsets, bytes } => {
-                    if id + 1 >= offsets.len() {
-                        return Err("dictionary index out of range".to_string());
-                    }
-                    let start = offsets[id] as usize;
-                    let end = offsets[id + 1] as usize;
-                    Literal::Text(String::from_utf8_lossy(&bytes[start..end]).into_owned())
-                }
+            let entry = dictionary.as_entries().get(ids[row] as usize);
+            match entry.ok_or("dictionary index out of range")? {
+                Entry::Int(value) => Literal::Int(value),
+                Entry::Float(value) => Literal::float(value),
+                Entry::Bytes(bytes) => Literal::Text(String::from_utf8_lossy(bytes).into_owned()),
             }
         }
     }))

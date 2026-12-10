@@ -170,7 +170,7 @@ fn parquet_encode_honours_selection_mask_and_dict_ids() {
         DictionaryValues {
             scope: 0,
             column: 0,
-            entries: wcol_data::DictEntries::Int(std::sync::Arc::new(vec![10_i64, 20])),
+            entries: wcol_data::DictEntries::int64(&[10_i64, 20]),
         },
     );
     dict_batch.set_row_count(2).unwrap();

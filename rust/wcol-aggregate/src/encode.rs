@@ -77,7 +77,7 @@ fn int_value(input: Input<'_>, row: usize) -> Result<Option<i64>, AggError> {
             ids,
             entries,
             present,
-        } => Ok((present[row] != 0).then(|| entries[ids[row] as usize])),
+        } => Ok((present[row] != 0).then(|| entries.get(ids[row] as usize))),
         _ => Err(AggError::Mismatch),
     }
 }
@@ -89,7 +89,7 @@ fn float_value(input: Input<'_>, row: usize) -> Result<Option<f64>, AggError> {
             ids,
             entries,
             present,
-        } => Ok((present[row] != 0).then(|| entries[ids[row] as usize])),
+        } => Ok((present[row] != 0).then(|| entries.get(ids[row] as usize))),
         _ => Err(AggError::Mismatch),
     }
 }
@@ -204,7 +204,8 @@ mod tests {
     #[test]
     fn dictionary_entries_are_looked_up() {
         let ids = [1u32, 0];
-        let entries = [10i64, 20];
+        // INT32 entries 10 and 20, as their page holds them.
+        let entries: Vec<u8> = [10i32, 20].iter().flat_map(|v| v.to_le_bytes()).collect();
         let present = present(2);
         let mut dest = [0u64; 3];
         encode_one(
@@ -212,7 +213,7 @@ mod tests {
             &[(
                 Input::IntDict {
                     ids: &ids,
-                    entries: &entries,
+                    entries: agg::IntEntries::Int32(&entries),
                     present: &present,
                 },
                 0,

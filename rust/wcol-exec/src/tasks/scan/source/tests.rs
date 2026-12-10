@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::Entries;
 use wcol_parquet::column::Problem;
 
 #[test]
@@ -56,54 +57,28 @@ fn filter_mask_slots_are_not_lent() {
 }
 
 #[test]
-fn dictionaries_are_widened_as_the_engine_holds_them() {
-    fn le<const N: usize>(values: impl IntoIterator<Item = [u8; N]>) -> Vec<u8> {
-        values.into_iter().flatten().collect()
+fn dictionaries_are_copied_at_their_width() {
+    let int32: Vec<u8> = [-2i32, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cases = [
+        Entries::Bools(&[1, 0]),
+        Entries::Int32(&int32),
+        Entries::Double(&[0; 8]),
+        Entries::Bytes(&[2, 2, 5], b"abcde"),
+    ];
+    for entries in cases {
+        let copy = DictEntries::copy(entries);
+        assert_eq!(copy.as_entries(), entries);
     }
-    let int32 = dictionary_entries(Entries::Int32(&le([
-        (-2i32).to_le_bytes(),
-        7i32.to_le_bytes(),
-    ])));
-    assert_eq!(int32.0, DictEntries::Int(Arc::new(vec![-2, 7])));
-    assert_eq!(int32.1, 16);
+    assert_eq!(DictEntries::copy(Entries::Int32(&int32)).byte_len(), 8);
     assert_eq!(
-        dictionary_entries(Entries::Bools(&[1, 0])),
-        (DictEntries::Int(Arc::new(vec![1, 0])), 16)
-    );
-    assert_eq!(
-        dictionary_entries(Entries::Int64(&le([
-            i64::MIN.to_le_bytes(),
-            3i64.to_le_bytes()
-        ]))),
-        (DictEntries::Int(Arc::new(vec![i64::MIN, 3])), 16)
-    );
-    assert_eq!(
-        dictionary_entries(Entries::Float(&le([
-            1.5f32.to_le_bytes(),
-            (-0.25f32).to_le_bytes()
-        ]))),
-        (DictEntries::Float(Arc::new(vec![1.5, -0.25])), 16)
-    );
-    assert_eq!(
-        dictionary_entries(Entries::Double(&le([0.1f64.to_le_bytes()]))),
-        (DictEntries::Float(Arc::new(vec![0.1])), 8)
-    );
-    // Scanner v2 keeps each entry's end; the engine its offsets, from 0.
-    assert_eq!(
-        dictionary_entries(Entries::Bytes(&[2, 2, 5], b"abcde")),
-        (
-            DictEntries::Bytes {
-                offsets: Arc::new(vec![0, 2, 2, 5]),
-                bytes: Arc::new(b"abcde".to_vec()),
-            },
-            16 + 5
-        )
+        DictEntries::copy(Entries::Bytes(&[2, 2, 5], b"abcde")).byte_len(),
+        12 + 5
     );
 }
 
 /// A dictionary that fills the scanner's room, charged as the scanner charges it, takes no
-/// more than `dictionary_copy_bytes` once the engine has copied it, whatever its type; and the
-/// types that do not grow are not charged twice over.
+/// more than `dictionary_copy_bytes` once the engine has copied it, whatever its type; and
+/// only fixed-length arrays, whose copy adds their ends, are charged twice over.
 #[test]
 fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
     use wcol_parquet::codec::Codec;
@@ -131,9 +106,9 @@ fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
     // Each type's entries, and the scanner's charge: the larger of `4n` and the PLAIN page,
     // which holds a 4-byte length before each byte array.
     let cases = [
-        (Physical::Boolean, Entries::Bools(&bools), 4 * n, 2),
-        (Physical::Int32, Entries::Int32(&four), 4 * n, 2),
-        (Physical::Float, Entries::Float(&four), 4 * n, 2),
+        (Physical::Boolean, Entries::Bools(&bools), 4 * n, 1),
+        (Physical::Int32, Entries::Int32(&four), 4 * n, 1),
+        (Physical::Float, Entries::Float(&four), 4 * n, 1),
         (Physical::Int64, Entries::Int64(&eight), 8 * n, 1),
         (Physical::Double, Entries::Double(&eight), 8 * n, 1),
         (
@@ -157,12 +132,9 @@ fn the_dictionary_copy_charge_covers_each_type_as_the_engine_holds_it() {
         ),
     ];
     for (physical, entries, charge, growth) in cases {
-        let (_, copied) = dictionary_entries(entries);
+        let copied = DictEntries::copy(entries).byte_len();
         let charged = dictionary_copy_bytes(&footer_of(physical), charge);
-        assert!(
-            copied as usize <= charged,
-            "{physical:?}: {copied} > {charged}"
-        );
+        assert!(copied <= charged, "{physical:?}: {copied} > {charged}");
         assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
     }
 }
@@ -229,7 +201,7 @@ fn columns_are_lent_as_they_are_under_their_catalog_ids() {
     let dictionary = DictionaryValues {
         scope: 4,
         column: 3,
-        entries: DictEntries::Int(Arc::new(vec![10, 20])),
+        entries: DictEntries::int64(&[10, 20]),
     };
     let ids = Column::Ids {
         ids: &[1, 0, 0],

@@ -167,7 +167,7 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
             scope: 1,
             column: 1,
             entries: wcol_data::DictEntries::Bytes {
-                offsets: Arc::from(vec![0, 1, 2]),
+                ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"ba".to_vec()),
             },
         },
@@ -184,7 +184,7 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
             scope: 2,
             column: 1,
             entries: wcol_data::DictEntries::Bytes {
-                offsets: Arc::from(vec![0, 1]),
+                ends: Arc::from(vec![1]),
                 bytes: Arc::from(b"a".to_vec()),
             },
         },
@@ -334,7 +334,7 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
             scope: 0,
             column: 2,
             entries: wcol_data::DictEntries::Bytes {
-                offsets: Arc::from(vec![0, 1, 2]),
+                ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"xy".to_vec()),
             },
         },

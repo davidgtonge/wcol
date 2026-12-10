@@ -17,9 +17,9 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use support::{file, Rng};
+use wcol_data::Entries;
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
-use wcol_parquet::column::Entries;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer;
 use wcol_parquet::footer::Footer;

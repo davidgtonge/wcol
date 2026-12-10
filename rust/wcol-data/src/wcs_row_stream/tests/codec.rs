@@ -124,8 +124,7 @@ fn dictionary_is_sent_once_and_scopes_do_not_mix() {
     let first_view = back[0].view_with(&mut first_cols);
     match first_view.columns[0] {
         WcolColumn::DictId { dictionary, .. } => {
-            let (offsets, bytes) = dictionary.byte_entries().unwrap();
-            assert_eq!(&bytes[offsets[0] as usize..offsets[1] as usize], b"a");
+            assert_eq!(dictionary.as_entries().bytes(0), Some(&b"a"[..]));
         }
         _ => panic!("dict"),
     }
@@ -133,7 +132,8 @@ fn dictionary_is_sent_once_and_scopes_do_not_mix() {
     let other_view = back[2].view_with(&mut other_cols);
     match other_view.columns[0] {
         WcolColumn::DictId { dictionary, .. } => {
-            assert_eq!(dictionary.int_entries().unwrap().as_ref(), &[9, 8]);
+            let entries = dictionary.as_entries();
+            assert_eq!([entries.int(0), entries.int(1)], [Some(9), Some(8)]);
         }
         _ => panic!("int dict"),
     }

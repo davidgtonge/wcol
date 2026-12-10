@@ -116,9 +116,9 @@ fn a_scan_holds_the_scanner_the_engines_dictionaries_and_its_row_ids() {
     let scan = size_scan(&footer, reads(), 1024, SCAN_BYTES_LIMIT).unwrap();
     let scanner = bytes_for(&footer.footer, &scan_config(&scan, 2, 1024)).unwrap();
     // `url`, the one column with a dictionary, holds byte arrays, which the engine copies as
-    // the scanner charged them, with one more offset and two `Arc` blocks.
+    // the scanner charged them, in two `Arc` blocks.
     let arc = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
-    let dictionaries = scan.dictionary_bytes as usize + size_of::<u32>() + 2 * arc;
+    let dictionaries = scan.dictionary_bytes as usize + 2 * arc;
     assert!(scan.dictionary_bytes > 0);
     assert_eq!(
         dictionary_copy_bytes(&footer.footer, scan.dictionary_bytes as usize),

@@ -6,7 +6,7 @@ use wcol_data::SelectionMask;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_data::catalog::ColumnKind;
-use wcol_data::DictionaryValues;
+use wcol_data::{DictEntries, DictionaryValues};
 
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::reduce::frames::project_frames;
@@ -59,15 +59,15 @@ fn values_are_read_in_every_column_shape() {
     let ints = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![7, 9])),
+        entries: DictEntries::int64(&[7, 9]),
     };
     let floats = DictionaryValues {
-        entries: DictEntries::Float(Arc::new(vec![0.5])),
+        entries: DictEntries::double(&[0.5]),
         ..ints.clone()
     };
     let bytes = DictionaryValues {
         entries: DictEntries::Bytes {
-            offsets: Arc::new(vec![0, 2, 5]),
+            ends: Arc::new(vec![2, 5]),
             bytes: Arc::new(b"abcde".to_vec()),
         },
         ..ints.clone()
@@ -272,20 +272,23 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         bytes: b"ab",
         nulls: &present,
     };
+    // INT32 and DOUBLE pages, which reach the aggregates at their width.
+    let int_bytes: Vec<u8> = [7i32, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let float_bytes: Vec<u8> = [0.25f64, 0.75]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let int_entries = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![7, 9])),
+        entries: DictEntries::Int32(Arc::new(int_bytes.clone())),
     };
     let float_entries = DictionaryValues {
-        entries: DictEntries::Float(Arc::new(vec![0.25, 0.75])),
+        entries: DictEntries::Double(Arc::new(float_bytes.clone())),
         ..int_entries.clone()
     };
     let text_entries = DictionaryValues {
-        entries: DictEntries::Bytes {
-            offsets: Arc::new(vec![0, 1, 2]),
-            bytes: Arc::new(b"xy".to_vec()),
-        },
+        entries: DictEntries::byte_arrays(&[b"x", b"y"]),
         ..int_entries.clone()
     };
     let by_id = |dictionary| WcolColumn::DictId {
@@ -327,7 +330,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         shown(Agg::Sketch, Some(&int_ids)),
         show(Input::IntDict {
             ids: &[0, 1],
-            entries: &[7, 9],
+            entries: IntEntries::Int32(&int_bytes),
             present
         })
     );
@@ -335,7 +338,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         shown(Agg::MinFloat, Some(&float_ids)),
         show(Input::FloatDict {
             ids: &[0, 1],
-            entries: &[0.25, 0.75],
+            entries: FloatEntries::Double(&float_bytes),
             present
         })
     );
@@ -471,7 +474,7 @@ fn a_dictionary_entry_is_keyed_once_a_segment() {
     let entries = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![10, 20, 30])),
+        entries: DictEntries::int64(&[10, 20, 30]),
     };
     let column = [WcolColumn::DictId {
         column: 0,
@@ -507,7 +510,7 @@ fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
     let entries = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![10, 20, 30])),
+        entries: DictEntries::int64(&[10, 20, 30]),
     };
     // 10, 20, 10, NULL, 20, 10, 10, 30.
     let column = [WcolColumn::DictId {
@@ -566,16 +569,16 @@ fn dictionary_id_tuples_map_to_groups_until_a_flush() {
     let os = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![1, 2])),
+        entries: DictEntries::int64(&[1, 2]),
     };
     let ua = DictionaryValues {
         column: 3,
-        entries: DictEntries::Int(Arc::new(vec![10, 20, 10])),
+        entries: DictEntries::int64(&[10, 20, 10]),
         ..os.clone()
     };
     let refresh = DictionaryValues {
         column: 4,
-        entries: DictEntries::Int(Arc::new(vec![0, 1])),
+        entries: DictEntries::int64(&[0, 1]),
         ..os.clone()
     };
     let present = [1u8; 8];
@@ -671,11 +674,11 @@ fn a_large_dictionary_product_hashes_id_tuples() {
     let left = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
     };
     let right = DictionaryValues {
         column: 3,
-        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
         ..left.clone()
     };
     let present = [1u8; 6];
@@ -724,7 +727,7 @@ fn tuples_keep_their_groups_when_the_id_hash_grows() {
     let left = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new((0..4_000).map(|i| i as i64).collect())),
+        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
     };
     let right = DictionaryValues {
         column: 3,
@@ -787,7 +790,7 @@ fn mixed_encodings_keep_the_canonical_key_path() {
     let dict = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new(vec![10, 20])),
+        entries: DictEntries::int64(&[10, 20]),
     };
     let present = [1u8; 4];
     let ints = [1i64, 1, 2, 1];
@@ -1082,12 +1085,12 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
     let g_entries = DictionaryValues {
         scope: 0,
         column: 0,
-        entries: DictEntries::Int(Arc::new((0..300).collect())),
+        entries: DictEntries::int64(&(0..300).collect::<Vec<i64>>()),
     };
     let f_entries = DictionaryValues {
         scope: 0,
         column: 1,
-        entries: DictEntries::Float(Arc::new((0..7).map(|e| e as f64 + 0.5).collect())),
+        entries: DictEntries::double(&(0..7).map(|e| e as f64 + 0.5).collect::<Vec<f64>>()),
     };
     let g_ids: Vec<u32> = (0..n as u32).map(|r| (r / 2) % 300).collect();
     let f_ids: Vec<u32> = (0..n as u32).map(|r| r % 7).collect();

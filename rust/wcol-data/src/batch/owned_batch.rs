@@ -1,5 +1,5 @@
 use super::wcol_batch::{
-    pack_utf8, utf8_span, DictEntries, DictionaryValues, WcolBatch, WcolColumn,
+    pack_utf8, utf8_span, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::SelectionMask;
@@ -182,7 +182,7 @@ impl OwnedWcolBatch {
             .iter()
             .filter_map(|col| match col {
                 OwnedColumn::DictId { column, dict, .. }
-                    if (dict.int_entries().is_some() || dict.float_entries().is_some())
+                    if dict.as_entries().kind() != EntryKind::Bytes
                         && dict.entry_count() > rows =>
                 {
                     Some(*column)
@@ -215,19 +215,20 @@ impl OwnedWcolBatch {
             }
             let (column, nulls) = (*column, std::mem::take(nulls));
             // A null row's id is not an index; it expands to zero (or an empty string).
-            let expanded = match &dict.entries {
-                DictEntries::Int(entries) => OwnedColumn::I64 {
+            let entries = dict.as_entries();
+            let expanded = match entries.kind() {
+                EntryKind::Int => OwnedColumn::I64 {
                     column,
-                    values: expand_ids(ids, &nulls, entries)?,
+                    values: expand_ids(ids, &nulls, entries, |id| entries.int(id))?,
                     nulls,
                 },
-                DictEntries::Float(entries) => OwnedColumn::F64 {
+                EntryKind::Float => OwnedColumn::F64 {
                     column,
-                    values: expand_ids(ids, &nulls, entries)?,
+                    values: expand_ids(ids, &nulls, entries, |id| entries.float(id))?,
                     nulls,
                 },
-                DictEntries::Bytes { offsets, bytes } => {
-                    let (offsets, bytes) = expand_byte_ids(ids, &nulls, offsets, bytes)?;
+                EntryKind::Bytes => {
+                    let (offsets, bytes) = expand_byte_ids(ids, &nulls, entries)?;
                     OwnedColumn::Utf8 {
                         column,
                         offsets,
@@ -539,20 +540,17 @@ impl OwnedWcolBatch {
 fn expand_byte_ids(
     ids: &[u32],
     nulls: &[u8],
-    entry_offsets: &[u32],
-    entry_bytes: &[u8],
+    entries: Entries<'_>,
 ) -> Result<(Vec<u32>, Vec<u8>), String> {
     let mut offsets = Vec::with_capacity(ids.len() + 1);
     let mut bytes = Vec::new();
     offsets.push(0);
     for (&id, &present) in ids.iter().zip(nulls) {
         if present != 0 {
-            let id = id as usize;
-            let (start, end) = entry_offsets
-                .get(id)
-                .zip(entry_offsets.get(id + 1))
+            let entry = entries
+                .bytes(id as usize)
                 .ok_or_else(|| format!("dictionary id {id} out of range"))?;
-            bytes.extend_from_slice(&entry_bytes[*start as usize..*end as usize]);
+            bytes.extend_from_slice(entry);
         }
         let end = u32::try_from(bytes.len()).map_err(|_| "expanded strings exceed 4 GiB")?;
         offsets.push(end);
@@ -560,10 +558,12 @@ fn expand_byte_ids(
     Ok((offsets, bytes))
 }
 
-fn expand_ids<T: Copy + Default>(
+/// Each row's entry, `entry(id)`; a null row's is the default.
+fn expand_ids<T: Default>(
     ids: &[u32],
     nulls: &[u8],
-    entries: &[T],
+    entries: Entries<'_>,
+    entry: impl Fn(usize) -> Option<T>,
 ) -> Result<Vec<T>, String> {
     ids.iter()
         .zip(nulls)
@@ -571,7 +571,7 @@ fn expand_ids<T: Copy + Default>(
             if present == 0 {
                 return Ok(T::default());
             }
-            entries.get(id as usize).copied().ok_or_else(|| {
+            entry(id as usize).ok_or_else(|| {
                 format!(
                     "dictionary id {id} out of range ({} entries)",
                     entries.len()

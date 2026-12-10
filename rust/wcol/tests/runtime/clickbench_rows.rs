@@ -12,7 +12,7 @@ use std::sync::Arc;
 use jobs::{native, run_finaliser};
 use wcol::run_native::Order;
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-use wcol_data::{utf8_span, DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_exec::program::types::SortTarget;
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -91,17 +91,10 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
             if !present(nulls) {
                 return Cell::Null;
             }
-            let id = ids[row] as usize;
-            match &dictionary.entries {
-                DictEntries::Int(entries) => Cell::Int(entries[id]),
-                DictEntries::Float(entries) => Cell::Text(format!("{}", entries[id])),
-                DictEntries::Bytes { offsets, bytes } => {
-                    let text =
-                        std::str::from_utf8(&bytes[offsets[id] as usize..offsets[id + 1] as usize])
-                            .unwrap()
-                            .to_string();
-                    Cell::Text(text)
-                }
+            match dictionary.as_entries().get(ids[row] as usize).unwrap() {
+                Entry::Int(value) => Cell::Int(value),
+                Entry::Float(value) => Cell::Text(format!("{value}")),
+                Entry::Bytes(bytes) => Cell::Text(std::str::from_utf8(bytes).unwrap().to_string()),
             }
         }
     }
@@ -390,7 +383,7 @@ fn dict_stream(text: &[u8]) -> Vec<u8> {
             scope: 1,
             column: 0,
             entries: DictEntries::Bytes {
-                offsets: Arc::from(vec![0u32, text.len() as u32]),
+                ends: Arc::from(vec![text.len() as u32]),
                 bytes: Arc::from(text.to_vec()),
             },
         },

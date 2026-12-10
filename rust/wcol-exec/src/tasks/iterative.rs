@@ -3,7 +3,7 @@
 use crate::kernels::kmeans::{
     wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident,
 };
-use wcol_data::{OwnedWcolBatch, WcolColumn};
+use wcol_data::{Entry, OwnedWcolBatch, WcolColumn};
 
 enum Data {
     Loading(Vec<f64>),
@@ -117,17 +117,15 @@ impl ResidentExec {
                     } => {
                         if nulls[row] == 0 {
                             f64::NAN
-                        } else if let Some(values) = dictionary.int_entries() {
-                            *values
-                                .get(ids[row] as usize)
-                                .ok_or("resident dictionary id out of range")?
-                                as f64
-                        } else if let Some(values) = dictionary.float_entries() {
-                            *values
-                                .get(ids[row] as usize)
-                                .ok_or("resident dictionary id out of range")?
                         } else {
-                            return Err("resident features must be numeric".into());
+                            let entry = dictionary.as_entries().get(ids[row] as usize);
+                            match entry.ok_or("resident dictionary id out of range")? {
+                                Entry::Int(value) => value as f64,
+                                Entry::Float(value) => value,
+                                Entry::Bytes(_) => {
+                                    return Err("resident features must be numeric".into())
+                                }
+                            }
                         }
                     }
                     _ => return Err("resident features must be numeric".into()),

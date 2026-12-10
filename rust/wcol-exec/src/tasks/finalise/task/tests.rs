@@ -437,7 +437,7 @@ fn stream_program(query: Query) -> FinaliseProgram {
 /// Each row of `bytes`, row frames of integer columns, their dictionaries expanded, in order.
 fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
     let mut ingress = RowBatchWcsIngress::new();
-    assert_eq!(ingress.feed(bytes).unwrap(), bytes.len());
+    ingress.feed(bytes).unwrap();
     ingress.finish_feed().unwrap();
     let mut rows = Vec::new();
     for mut batch in ingress.take_batches() {

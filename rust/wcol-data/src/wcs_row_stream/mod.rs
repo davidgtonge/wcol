@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::error::{WcolError, WcolResult};
 
-use super::wcs_frame::{CompleteFrame, WcsIngress};
+use super::wcs_frame::WcsIngress;
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
 use crate::projection::{
@@ -477,7 +477,7 @@ impl Default for RowBatchWcsIngress {
 impl RowBatchWcsIngress {
     pub fn new() -> Self {
         Self {
-            ingress: WcsIngress::new(),
+            ingress: WcsIngress::default(),
             stream_complete: false,
             rows_received: 0,
             batches_received: 0,
@@ -490,7 +490,7 @@ impl RowBatchWcsIngress {
         self.stream_complete
     }
 
-    /// Bytes copied from the input into the decoder's own buffers.
+    /// Bytes copied from the input into the decoder's own buffer: frames an input's end cut.
     pub fn copied(&self) -> u64 {
         self.ingress.copied()
     }
@@ -499,40 +499,42 @@ impl RowBatchWcsIngress {
         std::mem::take(&mut self.batches)
     }
 
-    pub fn feed(&mut self, input: &[u8]) -> WcolResult<usize> {
-        if self.stream_complete {
-            return Err(WcolError::from("WCS stream already complete"));
-        }
-        let (consumed, frames) = self.ingress.feed(input)?;
-        for frame in frames {
-            self.handle_frame(frame)?;
-        }
-        Ok(consumed)
+    /// Decode the frames `input` completes, each read where it lies in `input`.
+    pub fn feed(&mut self, input: &[u8]) -> WcolResult<()> {
+        let Self {
+            ingress,
+            stream_complete,
+            rows_received,
+            batches_received,
+            batches,
+            dicts,
+        } = self;
+        ingress.feed(input, |frame_type, payload| {
+            if *stream_complete {
+                return Err(WcolError::from("WCS frame after END"));
+            }
+            match frame_type {
+                FRAME_DICTIONARY => apply_dictionary_payload(dicts, payload)?,
+                FRAME_DATA_BATCH => {
+                    let batch = owned_batch_from_projection_body_with_dicts(payload, dicts)?;
+                    *rows_received += batch.row_count() as u64;
+                    *batches_received += 1;
+                    batches.push(batch);
+                }
+                FRAME_END => *stream_complete = true,
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
-    pub fn finish_feed(&mut self) -> WcolResult<()> {
+    /// Whether the stream has ended whole: its END frame, and nothing cut after it.
+    pub fn finish_feed(&self) -> WcolResult<()> {
         if !self.stream_complete {
             return Err(WcolError::from("WCS stream ended without END frame"));
         }
-        Ok(())
-    }
-
-    fn handle_frame(&mut self, frame: CompleteFrame) -> WcolResult<()> {
-        match frame.frame_type {
-            FRAME_DICTIONARY => {
-                apply_dictionary_payload(&mut self.dicts, &frame.payload)?;
-            }
-            FRAME_DATA_BATCH => {
-                let batch =
-                    owned_batch_from_projection_body_with_dicts(&frame.payload, &self.dicts)?;
-                self.rows_received += batch.row_count() as u64;
-                self.batches_received += 1;
-                self.batches.push(batch);
-            }
-            FRAME_END => {
-                self.stream_complete = true;
-            }
-            _ => {}
+        if self.ingress.incomplete() {
+            return Err(WcolError::from("WCS stream ended mid-frame"));
         }
         Ok(())
     }

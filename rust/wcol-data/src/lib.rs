@@ -22,6 +22,5 @@ pub use batch::{
     OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
-pub use wcs_frame::WcsIngress;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;
 pub use wcs_row_stream::{RowBatchWcsEgress, RowBatchWcsIngress};

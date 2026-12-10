@@ -103,10 +103,8 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
 fn rows_of(wire: &[u8]) -> Vec<Vec<Cell>> {
     assert_frames_fit(wire);
     let mut ingress = RowBatchWcsIngress::new();
-    let mut at = 0usize;
-    while at < wire.len() {
-        let n = (at + 1).min(wire.len());
-        at += ingress.feed(&wire[at..n]).unwrap();
+    for byte in wire.chunks(1) {
+        ingress.feed(byte).unwrap();
     }
     ingress.finish_feed().unwrap();
     let mut rows = Vec::new();

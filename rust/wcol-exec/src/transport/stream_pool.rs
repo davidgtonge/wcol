@@ -42,7 +42,8 @@ pub struct PipelineStats {
     /// Bytes copied from a host's read buffer into the task's own (copy 1).
     pub read_copy_bytes: u64,
     /// Bytes a task copied out of its input slots: frames a slot's end cuts, which a reducer
-    /// or finaliser carries (copy 2), and every row frame a row finaliser reads (copy 5).
+    /// or finaliser carries (copy 2). A row finaliser reads whole frames where they lie
+    /// (copy 5).
     pub input_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,

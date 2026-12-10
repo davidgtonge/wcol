@@ -46,11 +46,8 @@ pub(super) fn round_trip(batches: &[OwnedWcolBatch]) -> Vec<OwnedWcolBatch> {
     egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
     let mut ingress = RowBatchWcsIngress::new();
-    let mut off = 0usize;
-    while off < wire.len() {
-        let n = ingress.feed(&wire[off..off + 1]).unwrap();
-        assert_eq!(n, 1);
-        off += n;
+    for byte in wire.chunks(1) {
+        ingress.feed(byte).unwrap();
     }
     ingress.finish_feed().unwrap();
     ingress.take_batches()

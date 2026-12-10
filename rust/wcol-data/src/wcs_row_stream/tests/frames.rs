@@ -81,12 +81,10 @@ fn direct_feed_includes_end() {
     assert!(wire.len() >= crate::wcs::WCS_HEADER_BYTES * 2);
 
     let mut ingress = RowBatchWcsIngress::new();
-    let mut off = 0usize;
-    while off < wire.len() {
-        off += ingress.feed(&wire[off..]).unwrap();
-    }
+    ingress.feed(&wire).unwrap();
     ingress.finish_feed().unwrap();
     assert_eq!(ingress.rows_received, 1);
+    assert_eq!(ingress.copied(), 0, "whole frames are read where they lie");
 }
 
 #[test]
@@ -105,9 +103,8 @@ fn fragmented_chunks_round_trip_one_batch() {
     let mut width = 1usize;
     while off < wire.len() {
         let end = (off + width).min(wire.len());
-        let n = ingress.feed(&wire[off..end]).unwrap();
-        assert!(n > 0, "ingress stalled at {off}");
-        off += n;
+        ingress.feed(&wire[off..end]).unwrap();
+        off = end;
         width = (width % 13) + 1;
     }
     ingress.finish_feed().unwrap();

@@ -273,12 +273,10 @@ impl Rows {
         let RowPort::Reading(ingress) = state else {
             return Err(FinaliseError::Stream("row frames after their end".into()));
         };
-        let fed = ingress
+        // Each frame is read where it lies in the slot; one after the end frame fails.
+        ingress
             .feed(bytes)
             .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
-        if fed != bytes.len() {
-            return Err(FinaliseError::Stream("row frames after their end".into()));
-        }
         for mut rows in ingress.take_batches() {
             let next = u32::try_from(scopes.len())
                 .map_err(|_| FinaliseError::Stream("more scopes than a u32 holds".into()))?;
@@ -303,7 +301,7 @@ impl Rows {
         let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
         match state {
             RowPort::Waiting => {}
-            RowPort::Reading(ingress) if ingress.stream_complete() => {
+            RowPort::Reading(ingress) if ingress.finish_feed().is_ok() => {
                 self.copied += ingress.copied();
             }
             RowPort::Reading(_) | RowPort::Ended => {

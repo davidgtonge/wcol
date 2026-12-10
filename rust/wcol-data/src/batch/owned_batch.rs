@@ -1,9 +1,9 @@
-use super::values::{FloatVec, IntVec};
+use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
     pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, EntryKind, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
-use crate::mask::{is_set, SelectionMask};
+use crate::mask::{for_each_set, SelectionMask};
 
 #[derive(Clone)]
 enum OwnedColumn {
@@ -289,6 +289,7 @@ impl OwnedWcolBatch {
         let mut out = Self::empty();
         let Some(words) = selected else {
             out.dict_scope = view.dict_scope;
+            out.columns.reserve_exact(view.columns.len());
             for col in view.columns {
                 match *col {
                     WcolColumn::I64 {
@@ -336,10 +337,14 @@ impl OwnedWcolBatch {
                 .map_err(|e| e.to_string())?;
             return Ok(out);
         };
-        out.init_columns_like(view);
-        for row in (0..view.row_count).filter(|&row| is_set(words, row)) {
-            out.push_row_from_view(view, row)?;
-        }
+        let mut rows = Vec::with_capacity(crate::mask::count(words) as usize);
+        for_each_set(words, |row| {
+            if row < view.row_count {
+                rows.push(row);
+            }
+        });
+        out.init_columns_like(view, rows.len());
+        out.gather(view, &rows)?;
         Ok(out)
     }
 
@@ -348,22 +353,21 @@ impl OwnedWcolBatch {
         if rows.is_empty() {
             return Ok(());
         }
+        if rows.iter().any(|&row| row >= src.row_count) {
+            return Err("gather row out of range".to_string());
+        }
         if self.columns.is_empty() && self.row_count == 0 {
-            self.init_columns_like(src);
+            self.init_columns_like(src, rows.len());
         }
-        for &row in rows {
-            if row >= src.row_count {
-                return Err("gather row out of range".to_string());
-            }
-            self.push_row_from_view(src, row)?;
-        }
-        Ok(())
+        self.gather(src, rows)
     }
 
-    /// Empty columns of `template`'s kinds, ids and dictionaries, for an empty batch.
-    fn init_columns_like(&mut self, template: &WcolBatch<'_>) {
+    /// Empty columns of `template`'s kinds, ids and dictionaries, for an empty batch about to
+    /// gain `rows` rows.
+    fn init_columns_like(&mut self, template: &WcolBatch<'_>, rows: usize) {
         debug_assert!(self.columns.is_empty());
         self.dict_scope = template.dict_scope;
+        self.columns.reserve_exact(template.columns.len());
         for col in template.columns {
             match *col {
                 WcolColumn::I64 { column, values, .. } => self.columns.push(OwnedColumn::I64 {
@@ -382,13 +386,17 @@ impl OwnedWcolBatch {
                     self.push_dict_id_column(column, Vec::new(), Vec::new(), dictionary.keep());
                 }
                 WcolColumn::Utf8 { column, .. } => {
-                    self.push_utf8_column(column, vec![0], Vec::new(), Vec::new());
+                    let mut offsets = Vec::with_capacity(rows + 1);
+                    offsets.push(0);
+                    self.push_utf8_column(column, offsets, Vec::new(), Vec::new());
                 }
             }
         }
     }
 
-    fn push_row_from_view(&mut self, view: &WcolBatch<'_>, row: usize) -> Result<(), String> {
+    /// Append rows `rows` of `view`, all in range, column by column: each column's room is
+    /// reserved once, for every row it gains.
+    fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
         for col in view.columns {
             let dest = self
                 .columns
@@ -404,8 +412,8 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    values.push(from, row)?;
-                    nulls.push(present[row]);
+                    values.gather(from, rows)?;
+                    gather(nulls, present, rows);
                 }
                 (
                     OwnedColumn::F64 { values, nulls, .. },
@@ -415,8 +423,8 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    values.push(from, row)?;
-                    nulls.push(present[row]);
+                    values.gather(from, rows)?;
+                    gather(nulls, present, rows);
                 }
                 (
                     OwnedColumn::DictId { ids, nulls, .. },
@@ -426,8 +434,8 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    ids.push(from[row]);
-                    nulls.push(present[row]);
+                    gather(ids, from, rows);
+                    gather(nulls, present, rows);
                 }
                 (
                     OwnedColumn::Utf8 {
@@ -444,15 +452,22 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    bytes.extend_from_slice(utf8_span(from, lengths, data, row));
-                    let end = u32::try_from(bytes.len());
-                    offsets.push(end.map_err(|_| "utf8 gather overflow".to_string())?);
-                    nulls.push(present[row]);
+                    let span = |row| utf8_span(from, lengths, data, row);
+                    let len: usize = rows.iter().map(|&row| span(row).len()).sum();
+                    // The last offset is the largest: if it fits, every one does.
+                    u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
+                    bytes.reserve(len);
+                    offsets.reserve(rows.len());
+                    for &row in rows {
+                        bytes.extend_from_slice(span(row));
+                        offsets.push(bytes.len() as u32);
+                    }
+                    gather(nulls, present, rows);
                 }
                 _ => return Err("gather column type mismatch".to_string()),
             }
         }
-        let next = self.row_count + 1;
+        let next = self.row_count + rows.len();
         self.set_row_count(next).map_err(|e| e.to_string())
     }
 
@@ -519,18 +534,26 @@ fn expand_byte_ids(
     nulls: &[u8],
     entries: Entries<'_>,
 ) -> Result<(Vec<u32>, Vec<u8>), String> {
+    let entry = |id: u32| {
+        entries
+            .bytes(id as usize)
+            .ok_or_else(|| format!("dictionary id {id} out of range"))
+    };
+    let present = || ids.iter().zip(nulls).filter(|(_, &present)| present != 0);
+    let mut len = 0usize;
+    for (&id, _) in present() {
+        len += entry(id)?.len();
+    }
+    // The last offset is the largest: if it fits, every one does.
+    u32::try_from(len).map_err(|_| "expanded strings exceed 4 GiB")?;
     let mut offsets = Vec::with_capacity(ids.len() + 1);
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(len);
     offsets.push(0);
     for (&id, &present) in ids.iter().zip(nulls) {
         if present != 0 {
-            let entry = entries
-                .bytes(id as usize)
-                .ok_or_else(|| format!("dictionary id {id} out of range"))?;
-            bytes.extend_from_slice(entry);
+            bytes.extend_from_slice(entry(id)?);
         }
-        let end = u32::try_from(bytes.len()).map_err(|_| "expanded strings exceed 4 GiB")?;
-        offsets.push(end);
+        offsets.push(bytes.len() as u32);
     }
     Ok((offsets, bytes))
 }
@@ -544,21 +567,23 @@ fn expand_ids<const N: usize, T: Default>(
     read: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>, String> {
     let entries = entries.as_chunks::<N>().0;
-    ids.iter()
-        .zip(nulls)
-        .map(|(&id, &present)| {
-            if present == 0 {
-                return Ok(T::default());
-            }
-            let entry = entries.get(id as usize).ok_or_else(|| {
-                format!(
-                    "dictionary id {id} out of range ({} entries)",
-                    entries.len()
-                )
-            })?;
-            Ok(read(*entry))
-        })
-        .collect()
+    // Not collected through `Result`, whose iterator has no length: the values' room is
+    // reserved once.
+    let mut values = Vec::with_capacity(ids.len());
+    for (&id, &present) in ids.iter().zip(nulls) {
+        if present == 0 {
+            values.push(T::default());
+            continue;
+        }
+        let entry = entries.get(id as usize).ok_or_else(|| {
+            format!(
+                "dictionary id {id} out of range ({} entries)",
+                entries.len()
+            )
+        })?;
+        values.push(read(*entry));
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -635,8 +660,8 @@ mod tests {
         assert_eq!(values, IntValues::I32(&[-20, 10, 0]));
     }
 
-    /// A view's rows that mask words select are copied in order, and a shared dictionary is
-    /// shared, not copied.
+    /// A view's rows that mask words select are copied in order, text with its offsets, and a
+    /// shared dictionary is shared, not copied.
     #[test]
     fn from_view_copies_the_rows_its_words_select() {
         let mut batch = OwnedWcolBatch::empty();
@@ -647,6 +672,12 @@ mod tests {
             entries: DictEntries::byte_arrays(&[b"a", b"b"]),
         };
         batch.push_dict_id_column(1, vec![0, 1, 1, 0], vec![1; 4], dictionary);
+        batch.push_utf8_column(
+            2,
+            vec![0, 1, 3, 6, 10],
+            b"abbcccdddd".to_vec(),
+            vec![1, 0, 1, 1],
+        );
         batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
         let view = batch.view_with(&mut columns);
@@ -658,6 +689,20 @@ mod tests {
             panic!("{:?}", out_view.columns[0]);
         };
         assert_eq!(values, crate::IntValues::I64(&[11, 13]));
+        let WcolColumn::Utf8 {
+            offsets,
+            lengths: None,
+            bytes,
+            nulls,
+            ..
+        } = out_view.columns[2]
+        else {
+            panic!("{:?}", out_view.columns[2]);
+        };
+        assert_eq!(
+            (offsets, bytes, nulls),
+            (&[0, 2, 6][..], &b"bbdddd"[..], &[0, 1][..])
+        );
         let (
             WcolColumn::DictId {
                 dictionary: kept, ..

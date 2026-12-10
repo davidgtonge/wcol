@@ -7,7 +7,7 @@ use compact_parquet_thrift::pages::{
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 
-use super::{compare_composite, row_composite, split_owned_batch, RangePartitionPlan};
+use super::{compare_composite, split_owned_batch, RangePartitionPlan};
 use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
 use crate::program::types::{SortKey, SortTarget};
@@ -265,7 +265,7 @@ fn quantile_splits(
             if row >= rows {
                 return splits;
             }
-            let key = row_composite(sorted, row, keys).unwrap();
+            let key = split_at(sorted, row, keys);
             let increases = match splits.last() {
                 None => true,
                 Some(previous) => compare_composite(keys, previous, &key) == Ordering::Less,
@@ -278,6 +278,17 @@ fn quantile_splits(
         }
     }
     splits
+}
+
+/// Row `row`'s sort keys, as a split holds them. The cases' columns are 0 and 1, in order.
+fn split_at(sorted: &OwnedWcolBatch, row: usize, keys: &[SortKey]) -> Vec<Option<Literal>> {
+    let columns = read_i64(sorted);
+    keys.iter()
+        .map(|key| match key.target {
+            SortTarget::Column(column) => cell_scalar(columns[column as usize][row]),
+            SortTarget::Aggregate(_) => panic!("a range key is a column"),
+        })
+        .collect()
 }
 
 fn compare_rows(keys: &[SortKey], left: &Row, right: &Row) -> Ordering {

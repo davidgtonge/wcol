@@ -24,6 +24,7 @@ impl ProjectOp {
         view: &WcolBatch<'v>,
         columns: &'v mut Vec<WcolColumn<'v>>,
     ) -> Result<WcolBatch<'v>, String> {
+        columns.reserve_exact(self.output_ids.len());
         for id in &self.output_ids {
             let column = view
                 .columns

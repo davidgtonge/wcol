@@ -20,11 +20,16 @@
 //!   An ended task's memory is credited once its worker has freed it.
 //! - **A failed or stalled run stops every thread,** and the scope joins them all, with the
 //!   I/O in flight, before any task or lent buffer is dropped.
+//! - **Threads outside the executor** (the multiprocess host's transport, which holds the far
+//!   halves of the edges that cross to other processes) send it [`Event`]s, applied under the
+//!   lock by one more thread. A run is not stalled while any crossing end is held: one may
+//!   still wake a task.
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -65,17 +70,77 @@ impl Threads {
     }
 }
 
-/// Run `tasks`, each unopened or parked, to their end, granting growths from `pool`: the tasks,
-/// the time threads waited, and what the pool did.
+/// What a thread outside the executor tells it.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) enum Event {
+    /// An edge end of task `at` moved: wake it.
+    Wake(usize),
+    /// A crossing end can wake no task again.
+    Release,
+    /// The outside failed: fail the run.
+    Fail(NativeError),
+}
+
+/// Where threads outside the executor send it [`Event`]s, until the run is over.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct Events(SyncSender<Message>);
+
+/// The executor's side of [`Events`].
+pub(crate) struct Outside {
+    events: Receiver<Message>,
+    /// For the executor to stop the thread that reads `events` once the run is over.
+    own: SyncSender<Message>,
+    /// Crossing ends that may still wake a task, each until its [`Event::Release`].
+    held: usize,
+}
+
+#[allow(dead_code)]
+enum Message {
+    Event(Event),
+    /// The run is over: sent by the executor itself.
+    Over,
+}
+
+/// A channel of `capacity` events from outside the executor, for a run whose `held` crossing
+/// ends may each wake a task until released. A full channel makes its sender wait.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) fn outside(held: usize, capacity: usize) -> (Events, Outside) {
+    let (tx, rx) = sync_channel(capacity.max(1));
+    let outside = Outside {
+        events: rx,
+        own: tx.clone(),
+        held,
+    };
+    (Events(tx), outside)
+}
+
+#[allow(dead_code)]
+impl Events {
+    /// Send `event`: `false` once the run is over, when nothing reads it.
+    pub fn send(&self, event: Event) -> bool {
+        self.0.send(Message::Event(event)).is_ok()
+    }
+}
+
+/// Run `tasks`, each unopened or parked, to their end, granting growths from `pool`, with
+/// events from `outside`: the tasks, the time threads waited, and what the pool did.
 pub(super) fn run<W: Write + Send>(
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
     sources: &[Source],
     threads: Threads,
+    outside: Option<Outside>,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
+    let (events, own, held) = match outside {
+        Some(Outside { events, own, held }) => (Some(events), Some(own), held),
+        None => (None, None, 0),
+    };
     let shared = Shared {
         tiers: tasks.iter().map(Slot::tier).collect(),
         state: Mutex::new(State {
@@ -90,6 +155,7 @@ pub(super) fn run<W: Write + Send>(
             waiting_for_room: Vec::new(),
             running: 0,
             unfinished: count,
+            held,
             over: count == 0,
             failed: None,
             idle: Duration::ZERO,
@@ -99,10 +165,16 @@ pub(super) fn run<W: Write + Send>(
         pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
         cancelled: AtomicBool::new(false),
         lock_wait: AtomicU64::new(0),
+        own,
         places,
         sources,
     };
     std::thread::scope(|scope| {
+        // A run with no task is over before it starts, so nothing would stop this thread.
+        if let Some(events) = events.filter(|_| count > 0) {
+            let shared = &shared;
+            scope.spawn(move || from_outside(shared, events));
+        }
         for thread in 0..threads.io.max(1) {
             let jitter = threads
                 .io_jitter
@@ -144,6 +216,8 @@ struct Shared<'a, W> {
     cancelled: AtomicBool,
     /// Nanoseconds threads waited for `state`'s lock, summed: the scheduler's contention.
     lock_wait: AtomicU64,
+    /// Stops the thread that reads events from outside, if any.
+    own: Option<SyncSender<Message>>,
     tiers: Vec<u32>,
     places: usize,
     sources: &'a [Source<'a>],
@@ -165,6 +239,8 @@ struct State<W> {
     waiting_for_room: Vec<usize>,
     running: usize,
     unfinished: usize,
+    /// Crossing ends that may still wake a task: the run is not stalled while any is held.
+    held: usize,
     /// Every task finished, or the run failed: each thread leaves.
     over: bool,
     failed: Option<NativeError>,
@@ -208,6 +284,10 @@ impl<W> Shared<'_, W> {
         self.cancelled.store(true, Ordering::Relaxed);
         self.workers.notify_all();
         self.io.notify_all();
+        // A full channel needs no message: its reader sees the run is over at its next event.
+        if let Some(own) = &self.own {
+            let _ = own.try_send(Message::Over);
+        }
     }
 }
 
@@ -220,8 +300,9 @@ fn work<W: Write>(shared: &Shared<W>) {
             return;
         }
         let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
-            if state.running == 0 && state.free_places == shared.places {
-                // No task runs, none is ready and no I/O is outstanding: nothing can wake one.
+            if state.running == 0 && state.free_places == shared.places && state.held == 0 {
+                // No task runs, none is ready, and no I/O or crossing end is outstanding:
+                // nothing can wake one.
                 let waiting: Vec<(u32, Wait)> = state
                     .tasks
                     .iter()
@@ -364,6 +445,41 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
         shared.wake(&mut state, at);
         for waiting in std::mem::take(&mut state.waiting_for_room) {
             shared.wake(&mut state, waiting);
+        }
+    }
+}
+
+/// The thread that applies events from outside the executor, each under the lock, until the
+/// run is over.
+fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
+    for message in events {
+        let Message::Event(event) = message else {
+            return;
+        };
+        let mut state = shared.lock();
+        if state.over {
+            return;
+        }
+        match event {
+            Event::Wake(at) if at < state.run.len() => shared.wake(&mut state, at),
+            Event::Wake(at) => {
+                let error = NativeError::Graph(format!("a wake for task {at}, which is not here"));
+                shared.fail(&mut state, error);
+            }
+            Event::Release => match state.held.checked_sub(1) {
+                Some(held) => {
+                    state.held = held;
+                    if held == 0 {
+                        // Idle workers check again whether anything can wake a task.
+                        shared.workers.notify_all();
+                    }
+                }
+                None => {
+                    let error = NativeError::Graph("a crossing end released twice".into());
+                    shared.fail(&mut state, error);
+                }
+            },
+            Event::Fail(error) => shared.fail(&mut state, error),
         }
     }
 }

@@ -18,22 +18,48 @@
 //! - **An end goes with its task.** A producer ends once its stream's end is sent, with its
 //!   last buffers still published or being read: what the consumer gives back then is freed,
 //!   and what the free queue held went with the producer's end.
+//! - **An edge between processes is an edge in each** (`run_procs`): the task here keeps its
+//!   end, and the transport holds the far half of its queues ([`Sending`], [`Receiving`]), so
+//!   each process keeps its own buffer: the producer's output slot, or the consumer's input
+//!   slot. The task's end rings the transport ([`Peer::Remote`]) where it would wake a task,
+//!   and the transport wakes the task from outside the executor.
 
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 
 use wcol_exec::transport::stream_pool::StreamPoolSession;
 
-pub(super) enum Item {
+pub(crate) enum Item {
     Published(Box<[u8]>, usize),
     End,
     Absent,
 }
 
+/// A transport's doorbell for one end of an edge that crosses to another process.
+pub(crate) type Ring = Box<dyn FnMut() + Send>;
+
+/// Who an end tells when the other end has something new.
+pub(crate) enum Peer {
+    /// A task of this process, by index: woken.
+    Task(usize),
+    /// The transport carrying the edge to another process: rung.
+    Remote(Ring),
+}
+
+impl Peer {
+    /// Tell the other end: note a task to wake in `wakes`, or ring the transport.
+    pub fn tell(&mut self, wakes: &mut Vec<usize>) {
+        match self {
+            Peer::Task(at) => wakes.push(*at),
+            Peer::Remote(ring) => ring(),
+        }
+    }
+}
+
 /// The producer's end of an edge.
 pub(super) struct Out {
     pub port: u32,
-    /// The consumer, by task index.
-    pub to: usize,
+    /// The consumer.
+    pub to: Peer,
     full: SyncSender<Item>,
     free: Receiver<Box<[u8]>>,
     /// The port holds no buffer: its buffers are published, or on their way back.
@@ -47,8 +73,8 @@ pub(super) struct Out {
 /// The consumer's end of an edge.
 pub(super) struct In {
     pub port: u32,
-    /// The producer, by task index.
-    pub from: usize,
+    /// The producer.
+    pub from: Peer,
     full: Receiver<Item>,
     free: SyncSender<Box<[u8]>>,
     /// The port holds no buffer.
@@ -69,32 +95,79 @@ pub(super) struct Moved {
     pub carried: bool,
 }
 
+/// The transport's half of an edge whose producer is here and consumer in another process: it
+/// takes what the producer publishes, and gives back each buffer once its bytes are sent.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) struct Sending {
+    full: Receiver<Item>,
+    free: SyncSender<Box<[u8]>>,
+}
+
+/// The transport's half of an edge whose consumer is here and producer in another process: it
+/// takes each buffer the consumer gives back, and publishes it again once it holds the next
+/// bytes.
+#[allow(dead_code)]
+pub(crate) struct Receiving {
+    full: SyncSender<Item>,
+    free: Receiver<Box<[u8]>>,
+}
+
+/// The two queues of an edge: full and free.
+type Queues = (
+    (SyncSender<Item>, Receiver<Item>),
+    (SyncSender<Box<[u8]>>, Receiver<Box<[u8]>>),
+);
+
+fn queues() -> Queues {
+    (sync_channel(3), sync_channel(2))
+}
+
 /// An edge from `output` of task `from` to `input` of task `to`: each port holds one of its
 /// buffers, and both queues are empty.
 pub(super) fn edge(from: usize, output: u32, to: usize, input: u32) -> (Out, In) {
-    let (full_tx, full_rx) = sync_channel(3);
-    let (free_tx, free_rx) = sync_channel(2);
-    let out = Out {
-        port: output,
-        to,
-        full: full_tx,
-        free: free_rx,
-        empty: false,
-        sent: false,
-        ended: false,
-    };
-    let into = In {
-        port: input,
-        from,
+    let ((full_tx, full_rx), (free_tx, free_rx)) = queues();
+    (
+        Out::new(output, Peer::Task(to), full_tx, free_rx),
+        In::new(input, Peer::Task(from), full_rx, free_tx),
+    )
+}
+
+/// An edge from `output` of a task here to a consumer in another process, whose transport
+/// `ring` tells: the producer's end, and the transport's half.
+pub(super) fn sending(output: u32, ring: Ring) -> (Out, Sending) {
+    let ((full_tx, full_rx), (free_tx, free_rx)) = queues();
+    let far = Sending {
         full: full_rx,
         free: free_tx,
-        empty: false,
-        closed: false,
     };
-    (out, into)
+    (Out::new(output, Peer::Remote(ring), full_tx, free_rx), far)
+}
+
+/// An edge from a producer in another process, whose transport `ring` tells, to `input` of a
+/// task here: the transport's half, and the consumer's end.
+pub(super) fn receiving(input: u32, ring: Ring) -> (Receiving, In) {
+    let ((full_tx, full_rx), (free_tx, free_rx)) = queues();
+    let far = Receiving {
+        full: full_tx,
+        free: free_rx,
+    };
+    (far, In::new(input, Peer::Remote(ring), full_rx, free_tx))
 }
 
 impl Out {
+    fn new(port: u32, to: Peer, full: SyncSender<Item>, free: Receiver<Box<[u8]>>) -> Self {
+        Self {
+            port,
+            to,
+            full,
+            free,
+            empty: false,
+            sent: false,
+            ended: false,
+        }
+    }
+
     /// Publish what the port holds, send the stream's end once the producer is done, and give
     /// the port a free buffer if it has none.
     pub fn moves(&mut self, session: &mut StreamPoolSession) -> Result<Moved, String> {
@@ -120,19 +193,24 @@ impl Out {
 }
 
 impl In {
+    fn new(port: u32, from: Peer, full: Receiver<Item>, free: SyncSender<Box<[u8]>>) -> Self {
+        Self {
+            port,
+            from,
+            full,
+            free,
+            empty: false,
+            closed: false,
+        }
+    }
+
     /// Give back the buffer the consumer has read, and give its empty port the next published
     /// buffer, or the end once every buffer before it is read.
     pub fn moves(&mut self, session: &mut StreamPoolSession) -> Result<Moved, String> {
         let mut moved = Moved::default();
         if !self.empty {
             if let Some(buf) = session.input_take(self.port) {
-                match self.free.try_send(buf) {
-                    // A producer that has ended takes nothing back: the buffer is freed here.
-                    Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-                    Err(TrySendError::Full(_)) => {
-                        return Err("an edge queue is full, which its places rule out".into())
-                    }
-                }
+                give_back(&self.free, buf)?;
                 (self.empty, moved.any, moved.wake) = (true, true, true);
             }
         }
@@ -158,6 +236,44 @@ impl In {
             moved.any = true;
         }
         Ok(moved)
+    }
+}
+
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+impl Sending {
+    /// What the producer published next, if anything.
+    pub fn next(&self) -> Result<Option<Item>, String> {
+        receive(&self.full)
+    }
+
+    /// The producer's buffer, its bytes sent.
+    pub fn give_back(&self, buf: Box<[u8]>) -> Result<(), String> {
+        give_back(&self.free, buf)
+    }
+}
+
+#[allow(dead_code)]
+impl Receiving {
+    /// A buffer the consumer gave back, if any: where the next bytes land.
+    pub fn free(&self) -> Result<Option<Box<[u8]>>, String> {
+        receive(&self.free)
+    }
+
+    /// Publish a buffer that holds the producer's bytes, or the stream's end.
+    pub fn publish(&self, item: Item) -> Result<(), String> {
+        send(&self.full, item)
+    }
+}
+
+/// Give a read buffer back to its producer.
+fn give_back(free: &SyncSender<Box<[u8]>>, buf: Box<[u8]>) -> Result<(), String> {
+    match free.try_send(buf) {
+        // A producer that has ended takes nothing back: the buffer is freed here.
+        Ok(()) | Err(TrySendError::Disconnected(_)) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            Err("an edge queue is full, which its places rule out".into())
+        }
     }
 }
 

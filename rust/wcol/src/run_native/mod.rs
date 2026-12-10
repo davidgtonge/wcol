@@ -22,6 +22,10 @@
 //!   a reducer whose table fills asks the rest of the budget for more, spilling if refused.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
+//! - **A process may run part of a graph** ([`Part`]): the multiprocess host (`run_procs`) runs
+//!   the tasks a placement puts in each process on this threaded executor, and an edge that
+//!   crosses to another process is an edge in each, whose far half a transport moves
+//!   ([`Crossing`]), waking tasks from outside the executor ([`Outside`]).
 
 mod claims;
 mod edge;
@@ -54,12 +58,17 @@ use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, TaskProgram
 
 use claims::Claims;
 use edge::{In, Out};
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(unused_imports)]
+pub(crate) use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
 use memory::{Floor, Pool};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Spill, SpillDir};
 pub use threads::Threads;
+#[allow(unused_imports)]
+pub(crate) use threads::{outside, Event, Events, Outside};
 use wiring::{wire, TaskPorts, Wiring};
 
 /// Workers' work per step.
@@ -128,6 +137,11 @@ pub enum NativeError {
         floors: u64,
         budget: u64,
     },
+    /// The connection to another process of the run failed: it closed, or broke the protocol.
+    Peer {
+        process: u32,
+        error: String,
+    },
 }
 
 /// What an unfinished task waits on when a run stalls. No I/O is outstanding then, so it is
@@ -154,6 +168,7 @@ impl core::fmt::Display for NativeError {
                 f,
                 "the tasks' floors are {floors} bytes, over the host's budget of {budget}"
             ),
+            Self::Peer { process, error } => write!(f, "process {process}: {error}"),
         }
     }
 }
@@ -229,22 +244,38 @@ pub fn run_native<W: Write + Send>(
     budget: u64,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let spill_dir = SpillDir::new();
+    let (prepared, _) = prepare(exec, budget, Part::Whole, sink)?;
+    match executor.into() {
+        Executor::Single(order) => {
+            let Prepared {
+                tasks,
+                claims,
+                pool,
+                spill_dir,
+            } = prepared;
+            let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
+            finish_run(tasks, Waited::default(), memory, spill_dir)
+        }
+        Executor::Threads(threads) => run_threads(prepared, sources, threads, None),
+    }
+}
+
+/// Run `prepared` on the threaded executor, its crossing edges' events coming from `outside`:
+/// what it measured, once every task has ended.
+pub(crate) fn run_threads<W: Write + Send>(
+    prepared: Prepared<W>,
+    sources: &[Source<'_>],
+    threads: Threads,
+    outside: Option<Outside>,
+) -> Result<NativeRun<W>, NativeError> {
     let Prepared {
         tasks,
         claims,
         pool,
-    } = prepare(exec, budget, &spill_dir, sink)?;
-    let (tasks, waited, memory) = match executor.into() {
-        Executor::Single(order) => {
-            let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
-            (tasks, Waited::default(), memory)
-        }
-        Executor::Threads(threads) => threads::run(tasks, claims, pool, sources, threads)?,
-    };
-    let run = finish_run(tasks, waited, memory);
-    spill_dir.remove().map_err(NativeError::Graph)?;
-    Ok(run)
+        spill_dir,
+    } = prepared;
+    let (tasks, waited, memory) = threads::run(tasks, claims, pool, sources, threads, outside)?;
+    finish_run(tasks, waited, memory, spill_dir)
 }
 
 /// Time threads waited: for a task to run, and for the scheduler's lock.
@@ -263,6 +294,24 @@ pub fn check_budget(exec: &ExecutionPlan, budget: u64) -> Result<u64, NativeErro
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
     Ok(Pool::new(budget, floors(tasks, &wiring)?)?.memory().floors)
+}
+
+/// Each of `exec`'s tasks' tier and floor, in plan order: what placing its tasks on processes,
+/// and splitting a budget between them, need.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) fn tiers_and_floors(exec: &ExecutionPlan) -> Result<Vec<(u32, u64)>, NativeError> {
+    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+        return Err(NativeError::Graph("a metadata answer runs no task".into()));
+    };
+    let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
+    let floors = floors(tasks, &wiring)?;
+    Ok(wiring
+        .tasks
+        .iter()
+        .zip(floors)
+        .map(|(ports, floor)| (ports.tier, floor.bytes))
+        .collect())
 }
 
 /// Each task's floor, in plan order, and the part of it in its output slots.
@@ -303,33 +352,118 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
     }
 }
 
-/// A graph's tasks, none open yet, with its scans' claim queues and the pool left once every
-/// task's floor is reserved.
-struct Prepared<W> {
+/// The tasks one process runs, none open yet, with its scans' claim queues, the pool left once
+/// every task's floor is reserved, and the directory their spill runs go to.
+pub(crate) struct Prepared<W> {
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
+    spill_dir: SpillDir,
 }
 
-/// Reserve every task's floor from `budget`, so a graph refused opens nothing, then make each
-/// task of `exec`, its ports the size of its edges and a sink with its writer, and give each
-/// edge's ends to its tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
-fn prepare<W: Write>(
+/// Which of a graph's tasks this process runs.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) enum Part<'a> {
+    /// Every task.
+    Whole,
+    /// The tasks `place` (by plan index) puts on process `here`; `ring` gives each edge that
+    /// crosses to another process the transport's doorbell, by the edge's index among the
+    /// graph's edges, the other task's process, and which end is here.
+    Placed {
+        place: &'a [u32],
+        here: u32,
+        ring: &'a mut dyn FnMut(usize, u32, Here) -> Ring,
+    },
+}
+
+/// Which end of a crossing edge is in this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Here {
+    Producer,
+    Consumer,
+}
+
+/// An edge between a task here and a task in another process.
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) struct Crossing {
+    /// Its index among the graph's edges, the same in every process.
+    pub wire: usize,
+    /// The task here, by its index among this process's tasks.
+    pub task: usize,
+    /// The other task's process.
+    pub process: u32,
+    /// The transport's half of its queues.
+    pub far: Far,
+}
+
+// Used by the multiprocess host (`run_procs`), from the next commit.
+#[allow(dead_code)]
+pub(crate) enum Far {
+    /// The producer is here.
+    Sending(Sending),
+    /// The consumer is here.
+    Receiving(Receiving),
+}
+
+impl Part<'_> {
+    fn is_here(&self, at: usize) -> bool {
+        match self {
+            Part::Whole => true,
+            Part::Placed { place, here, .. } => place[at] == *here,
+        }
+    }
+}
+
+/// Reserve the floor of every task `part` puts here from `budget`, so a part refused opens
+/// nothing, then make each task, its ports the size of its edges and a sink with its writer, and
+/// give each edge's ends to its tasks: both, between two tasks here, or one, and the transport's
+/// half as a [`Crossing`], between a task here and one elsewhere. A task opens on the thread
+/// that first runs it ([`Unopened::open`]).
+pub(crate) fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,
-    spill_dir: &SpillDir,
+    mut part: Part<'_>,
     mut sink: impl FnMut(u32) -> W,
-) -> Result<Prepared<W>, NativeError> {
+) -> Result<(Prepared<W>, Vec<Crossing>), NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
+    if let Part::Placed { place, .. } = &part {
+        if place.len() != tasks.len() {
+            return Err(NativeError::Graph(format!(
+                "{} tasks placed of {}",
+                place.len(),
+                tasks.len()
+            )));
+        }
+    }
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let pool = Pool::new(budget, floors(tasks, &wiring)?)?;
+    // Each task's index among this process's tasks.
+    let mut here = 0;
+    let local: Vec<Option<usize>> = (0..tasks.len())
+        .map(|at| {
+            part.is_here(at).then(|| {
+                here += 1;
+                here - 1
+            })
+        })
+        .collect();
+    let floors = floors(tasks, &wiring)?;
+    let mine = |at: &usize| local[*at].is_some();
+    let pool = Pool::new(
+        budget,
+        (0..tasks.len()).filter(mine).map(|at| floors[at]).collect(),
+    )?;
+    let spill_dir = SpillDir::new();
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()
         .zip(wiring.tasks)
         .zip(wiring.slots)
-        .map(|((task, ports), slots)| Unopened {
+        .enumerate()
+        .filter(|(at, _)| mine(at))
+        .map(|(_, ((task, ports), slots))| Unopened {
             id: task.id,
             program: task.program.encode(),
             slots,
@@ -340,20 +474,65 @@ fn prepare<W: Write>(
             ports,
         })
         .collect();
-    for wire in &wiring.wires {
-        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
-        unopened[wire.to].ins.push(into);
-        unopened[wire.from].outs.push(out);
+    let mut crossings = Vec::new();
+    for (index, wire) in wiring.wires.iter().enumerate() {
+        match (local[wire.from], local[wire.to], &mut part) {
+            (Some(from), Some(to), _) => {
+                let (out, into) = edge::edge(from, wire.output, to, wire.input);
+                unopened[to].ins.push(into);
+                unopened[from].outs.push(out);
+            }
+            (Some(from), None, Part::Placed { place, ring, .. }) => {
+                let process = place[wire.to];
+                let (out, far) = edge::sending(wire.output, ring(index, process, Here::Producer));
+                unopened[from].outs.push(out);
+                crossings.push(Crossing {
+                    wire: index,
+                    task: from,
+                    process,
+                    far: Far::Sending(far),
+                });
+            }
+            (None, Some(to), Part::Placed { place, ring, .. }) => {
+                let process = place[wire.from];
+                let (far, into) = edge::receiving(wire.input, ring(index, process, Here::Consumer));
+                unopened[to].ins.push(into);
+                crossings.push(Crossing {
+                    wire: index,
+                    task: to,
+                    process,
+                    far: Far::Receiving(far),
+                });
+            }
+            // Neither end is here; or, for the whole graph, both are.
+            _ => {}
+        }
     }
-    Ok(Prepared {
+    let claims = Claims::new(
+        tasks
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| mine(at))
+            .map(|(_, task)| task),
+    );
+    let prepared = Prepared {
         tasks: unopened.into_iter().map(Slot::Unopened).collect(),
-        claims: Claims::new(tasks),
+        claims,
         pool,
-    })
+        spill_dir,
+    };
+    Ok((prepared, crossings))
 }
 
-/// What the run measured, from its tasks' ends in plan order, and each sink's writer.
-fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> NativeRun<W> {
+/// What the run measured, from its tasks' ends in plan order, and each sink's writer, once its
+/// spill directory is removed.
+fn finish_run<W>(
+    tasks: Vec<Ended<W>>,
+    waited: Waited,
+    memory: Memory,
+    spill_dir: SpillDir,
+) -> Result<NativeRun<W>, NativeError> {
+    spill_dir.remove().map_err(NativeError::Graph)?;
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -381,7 +560,7 @@ fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> Native
             run.sinks.push(SinkOutput { task: task.id, out });
         }
     }
-    run
+    Ok(run)
 }
 
 /// A task in an executor's table. The table is allocated once and its slots are replaced in
@@ -687,7 +866,7 @@ impl<W: Write> Task<W> {
             let moved = out.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
             if moved.wake {
-                wakes.push(out.to);
+                out.to.tell(wakes);
             }
         }
         for into in &mut self.ins {
@@ -695,7 +874,7 @@ impl<W: Write> Task<W> {
             any |= moved.any;
             self.measured.edge_moves += u64::from(moved.carried);
             if moved.wake {
-                wakes.push(into.from);
+                into.from.tell(wakes);
             }
         }
         self.measured.edge_time += moving.elapsed();

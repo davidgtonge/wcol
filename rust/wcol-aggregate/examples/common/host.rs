@@ -65,6 +65,8 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         schema,
         inputs,
         stream_bytes: 2 * MAX_FRAME,
+        frame_bytes: MAX_FRAME,
+        emit: None,
         groups,
         // Opened at full size, as the reducer was measured before tables grew.
         start_groups: groups,
@@ -132,8 +134,10 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                 runs.remove(&run);
                 Event::Done(op)
             }
-            Action::Output { op, bytes } => {
-                out.extend_from_slice(bytes);
+            Action::Output { op, frame } => {
+                let at = out.len();
+                out.resize(at + frame.bytes(), 0);
+                frame.write(&mut out[at..]);
                 Event::Done(op)
             }
             Action::Finished => return (out, stats, r.stats()),

@@ -67,30 +67,65 @@ pub enum Unsupported {
     Budget(usize),
 }
 
+/// The frames a slot of `slot_bytes` holds whole: every frame a task writes into its output
+/// slots is at most this long, so a consumer reads each where it lies.
+pub fn frame_bytes(slot_bytes: usize) -> usize {
+    slot_bytes.min(MAX_FRAME)
+}
+
 /// The reducer config for `program`, on a host whose group target is shared by `budget_share`
-/// tasks.
-pub fn config(program: &HashReducerProgram, budget_share: u32) -> Result<Config, Unsupported> {
+/// tasks, its output frames at most `frame_bytes`. When the program names the aggregates it
+/// emits, and they are not its own, its output is padded to them ([`Config::emit`]).
+pub fn config(
+    program: &HashReducerProgram,
+    budget_share: u32,
+    frame_bytes: usize,
+) -> Result<Config, Unsupported> {
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
-    let schema = schema(&program.group_by, &program.aggregates, &program.catalog)?;
+    let of = |aggregates| schema(&program.group_by, aggregates, &program.catalog);
+    let emit = program.emit_aggregates.as_deref().map(of).transpose()?;
+    let schema = of(&program.aggregates)?;
+    let emit = emit.filter(|emit| {
+        let out = schema.output();
+        emit.specs() != out.specs() || emit.key_parts() != out.key_parts()
+    });
     let limit = Limit {
         skip: program.skip,
         fetch: program.fetch,
         rank: program.rank.map(|aggregate| aggregate as usize),
     };
     let inputs = program.producer_count as usize;
-    sized_config(schema, inputs, limit, spill_target, budget_share)
+    let output = Output { frame_bytes, emit };
+    sized_config(schema, inputs, limit, spill_target, budget_share, output)
+}
+
+/// How a reducer writes its output frames: at most `frame_bytes` each, in its schema's output,
+/// or padded to `emit` ([`Config::frame_bytes`], [`Config::emit`]).
+pub(crate) struct Output {
+    pub(crate) frame_bytes: usize,
+    pub(crate) emit: Option<Schema>,
+}
+
+impl Output {
+    /// Whole frames of the reducer's output schema, for a reader that is not a slot: a merging
+    /// finaliser's.
+    pub(crate) const WHOLE: Output = Output {
+        frame_bytes: MAX_FRAME,
+        emit: None,
+    };
 }
 
 /// The reducer config of a reducer of `schema` reading `inputs` streams, its group target the
-/// planned `spill_target` shared by `budget_share` tasks: a reducer's, or a merging
-/// finaliser's. The target buys the group table; streams, merge blocks and run records are
-/// fixed, and [`Reducer::bytes_for`] of the result counts them all.
+/// planned `spill_target` shared by `budget_share` tasks, writing `output`: a reducer's, or a
+/// merging finaliser's. The target buys the group table; streams, merge blocks and run records
+/// are fixed, and [`Reducer::bytes_for`] of the result counts them all.
 pub(crate) fn sized_config(
     schema: Schema,
     inputs: usize,
     limit: Limit,
     spill_target: u64,
     budget_share: u32,
+    output: Output,
 ) -> Result<Config, Unsupported> {
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
     let target = usize::try_from(target).unwrap_or(usize::MAX);
@@ -102,6 +137,8 @@ pub(crate) fn sized_config(
         schema,
         inputs,
         stream_bytes: MAX_FRAME,
+        frame_bytes: output.frame_bytes,
+        emit: output.emit,
         groups,
         start_groups: groups.min(START_GROUPS),
         growth_factor: 2,

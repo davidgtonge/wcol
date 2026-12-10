@@ -62,6 +62,16 @@ pub struct Config {
     pub inputs: usize,
     /// Bytes buffered per input stream: at least [`MAX_FRAME`].
     pub stream_bytes: usize,
+    /// The longest output frame, header included: the host's output slot, which then holds
+    /// whole frames. At most [`MAX_FRAME`], and at least a frame of one group of
+    /// [`Config::written`] with no string values and its sketches at their largest. A group
+    /// whose key such a frame cannot hold fails the reducer ([`Error::KeyTooLong`]).
+    pub frame_bytes: usize,
+    /// The schema output frames are written in, when it is not the schema's output: one of the
+    /// same key parts, whose aggregates include the output's, matched by wire kind and column,
+    /// and are empty in every row for the rest. Reducers of one grouping key but different
+    /// aggregates pad their output to one schema, so that one finaliser reads it all.
+    pub emit: Option<Schema>,
     /// Resident groups at most; a spill starts when a new group does not fit them.
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
@@ -145,10 +155,10 @@ pub enum Action<'a> {
         offset: u64,
         buf: &'a mut [u8],
     },
-    /// Send `bytes` (whole WCS1 frames) downstream.
+    /// Send `frame` downstream: encode it where it goes, or read its groups in place.
     Output {
         op: Op,
-        bytes: &'a [u8],
+        frame: OutputFrame<'a>,
     },
     /// Make spill run `run` durable and readable: every write to it has completed and none
     /// follows. The reducer releases the groups the run holds only once this completes.
@@ -163,6 +173,61 @@ pub enum Action<'a> {
     },
     Finished,
     Failed(Error),
+}
+
+/// One output frame, held as the groups the reducer staged rather than encoded: the host
+/// encodes it where it sends it, its output slot ([`OutputFrame::write`]), or reads the groups
+/// where they lie ([`OutputFrame::groups`]). They stay put until the host completes the output.
+#[derive(Clone, Copy)]
+pub struct OutputFrame<'a> {
+    bytes: usize,
+    partial: Option<Partial<'a>>,
+}
+
+/// A Partial frame's groups and what its header says.
+#[derive(Clone, Copy)]
+struct Partial<'a> {
+    schema: &'a Schema,
+    label: frame::Label,
+    passed: u64,
+    groups: Batch<'a>,
+}
+
+impl<'a> OutputFrame<'a> {
+    const END: OutputFrame<'static> = OutputFrame {
+        bytes: HEADER_BYTES,
+        partial: None,
+    };
+
+    /// Its bytes on the wire, header included: at most [`Config::frame_bytes`].
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Encode it at the start of `out`, at least [`OutputFrame::bytes`] long.
+    pub fn write(&self, out: &mut [u8]) {
+        match self.partial {
+            Some(p) => {
+                let len = frame::encode(out, p.schema, p.label, p.passed, p.groups);
+                debug_assert_eq!(len, self.bytes);
+            }
+            None => stream::write_header(out, FrameKind::End, 0),
+        }
+    }
+
+    /// A Partial frame's groups, rows of [`Config::written`]; none for the End frame.
+    pub fn groups(&self) -> Option<Batch<'a>> {
+        self.partial.map(|p| p.groups)
+    }
+}
+
+impl std::fmt::Debug for OutputFrame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputFrame")
+            .field("bytes", &self.bytes)
+            .field("groups", &self.groups().map(|g| g.len()))
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +254,9 @@ pub enum Error {
     Io(Op),
     /// The allocator refused to grow a buffer within [`Reducer::bytes_for`].
     OutOfMemory,
+    /// A group's key is longer than an output frame of [`Config::frame_bytes`] holds: a string
+    /// value too long for the host's slot.
+    KeyTooLong,
     /// A broken invariant: a bug in the reducer, never caused by input.
     Internal(&'static str),
 }
@@ -231,6 +299,9 @@ pub enum Invalid {
     IoBytes,
     /// `sketch_bytes` is below a longest sketch of each aggregate that has one.
     SketchBytes,
+    /// An `emit` schema of pairs, of other key parts than the output's, or lacking one of its
+    /// aggregates.
+    Emit,
     /// `groups` is outside `1..u32::MAX`.
     Groups,
     /// `start_groups` is outside `1..=groups`.
@@ -239,8 +310,8 @@ pub enum Invalid {
     Rank,
     /// A combiner with no partitions to send to.
     Partitions,
-    /// A combiner's `frame_bytes` is past [`stream::MAX_FRAME`], or below a frame of one group
-    /// with no string values and its sketches at their largest.
+    /// A `frame_bytes` past [`stream::MAX_FRAME`], or below a frame of one group with no string
+    /// values and its sketches at their largest.
     FrameBytes,
 }
 
@@ -360,6 +431,8 @@ pub struct Reducer {
     pending: Option<(Op, Io)>,
     next_op: u64,
     ws: Workspace,
+    /// With [`Config::emit`], each of its row words: the output row's word it takes, or none.
+    emit_from: Option<Box<[Option<u32>]>>,
     stats: ReduceStats,
     clock: Tick,
     step_at: Tick,
@@ -402,8 +475,12 @@ struct Dims {
     max_key: usize,
     /// Most rows per output frame, and per decoded slice of an input frame.
     frame_rows: usize,
+    /// Words of a decoded slice's rows, or of an output frame's: enough for either.
+    slice_words: usize,
     /// Key bytes of an output frame's groups: enough for a whole frame.
     slice_keys: usize,
+    /// An output frame's payload bytes at most.
+    payload: usize,
     /// What every output partial's header says about the LIMIT.
     label: frame::Label,
     /// For pairs, the longest key of a group they fold into.
@@ -528,10 +605,13 @@ enum Io {
         keep: usize,
         len: usize,
     },
-    /// `len` bytes of frames.
+    /// The first `groups` staged groups as one Partial frame, `bytes` long.
     Output {
-        len: usize,
+        groups: usize,
+        bytes: usize,
     },
+    /// The End frame.
+    End,
     Seal {
         run: u64,
     },
@@ -593,8 +673,8 @@ struct Workspace {
     folded: Group,
     /// The row of the run record being merged; its sketches stay in the record.
     record: Box<[u64]>,
-    /// One output frame and an End frame.
-    frame: Box<[u8]>,
+    /// An output row padded to [`Config::emit`]. Empty without one.
+    padded: Box<[u64]>,
     /// Each merge input's place in its run, one per run in the pass. Meaningful only while
     /// merging.
     inputs: Box<[run::Cursor]>,
@@ -606,6 +686,11 @@ struct Workspace {
 }
 
 impl Config {
+    /// The schema of the output frames: [`Config::emit`], or the schema's output.
+    pub fn written(&self) -> &Schema {
+        self.emit.as_ref().unwrap_or(self.schema.output())
+    }
+
     /// The least `io_bytes` for `schema`: one longest run record.
     pub fn min_io_bytes(schema: &Schema) -> usize {
         let sketches = schema.max_sketch_bytes();
@@ -636,7 +721,7 @@ impl Reducer {
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
-            rows: filled(dims.frame_rows * rw, 0)?,
+            rows: filled(dims.slice_words, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(groups, 0)?,
             spill: Box::default(),
@@ -644,7 +729,7 @@ impl Reducer {
             held: Group::new(Some(dims.max_key), s)?,
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
-            frame: filled(MAX_FRAME + HEADER_BYTES, 0)?,
+            padded: filled(padded_words(&config), 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
@@ -664,6 +749,7 @@ impl Reducer {
             pending: None,
             next_op: 0,
             ws,
+            emit_from: emit_from(&config)?,
             stats: ReduceStats::default(),
             clock: tick(),
             step_at: tick(),
@@ -844,16 +930,16 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
         // A decoded slice's key offsets and rows, and an output frame's keys and sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
         (1, d.slice_keys),
-        (d.frame_rows, mul(d.row_words, 8)?),
+        (d.slice_words, 8),
         (1, d.sink_sketches),
-        // `record`.
+        // `record`, `padded` and `emit_from`.
         (1, mul(d.row_words, 8)?),
+        (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(d.max_key), s)?),
         (1, group_bytes(d.folded_key, s)?),
         (config.groups, size_of::<u32>()),
         // The merge blocks and the spill block.
         (add(config.fan_in, 1)?, config.io_bytes),
-        (1, MAX_FRAME + HEADER_BYTES),
         (add(config.max_runs, 1)?, size_of::<Run>()),
         (
             config.fan_in,
@@ -910,8 +996,23 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
             return Err(invalid(Invalid::Rank));
         }
     }
-    // Input frames hold pairs, output frames the groups they fold into: rows of either fit.
-    let frame_rows = frame::max_rows(s, MAX_PAYLOAD).max(frame::max_rows(out, MAX_PAYLOAD));
+    let written = config.written();
+    if config.emit.is_some() && !pads(out, written) {
+        return Err(invalid(Invalid::Emit));
+    }
+    let smallest = frame::bytes(written, 1, written.key_fixed(), written.max_sketch_bytes());
+    if !(HEADER_BYTES + smallest..=MAX_FRAME).contains(&config.frame_bytes) {
+        return Err(invalid(Invalid::FrameBytes));
+    }
+    let payload = config.frame_bytes - HEADER_BYTES;
+    // A decoded slice holds an input frame's rows (pairs, for COUNT(DISTINCT)), an output
+    // frame the groups they fold into, as written: the workspace holds either.
+    let (in_rows, out_rows) = (
+        frame::max_rows(s, MAX_PAYLOAD),
+        frame::max_rows(written, payload),
+    );
+    let frame_rows = in_rows.max(out_rows);
+    let slice_words = mul(in_rows, row_words)?.max(mul(out_rows, written.row_words())?);
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     // Counts past `u32` saturate.
@@ -950,12 +1051,47 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         row_words,
         max_key,
         frame_rows,
+        slice_words,
         slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
+        payload,
         label,
         folded_key,
-        sink_sketches: if out.sketches() > 0 { MAX_PAYLOAD } else { 0 },
+        sink_sketches: if written.sketches() > 0 { payload } else { 0 },
         rank,
     })
+}
+
+/// Whether `emit` pads `out` ([`Config::emit`]): groups of the same key parts, and each of
+/// `out`'s aggregates among its own.
+fn pads(out: &Schema, emit: &Schema) -> bool {
+    let keys = |s: &Schema| (s.key_parts(), s.float_keys(), s.string_keys());
+    !emit.pairs()
+        && keys(emit) == keys(out)
+        && out.specs().iter().all(|have| emit.specs().contains(have))
+}
+
+/// Words of an output row padded to [`Config::emit`]: none without one.
+fn padded_words(config: &Config) -> usize {
+    config.emit.as_ref().map_or(0, Schema::row_words)
+}
+
+/// Each row word of [`Config::emit`], the word of an output row it takes, or none for an
+/// aggregate the output lacks, which stays empty: zero words.
+fn emit_from(config: &Config) -> Result<Option<Box<[Option<u32>]>>, ConfigError> {
+    let Some(emit) = &config.emit else {
+        return Ok(None);
+    };
+    let out = config.schema.output();
+    let at: Vec<_> = agg::spans(out.aggs()).map(|(_, span)| span).collect();
+    let mut from = vec_with(emit.row_words())?;
+    for (want, (_, span)) in emit.specs().iter().zip(agg::spans(emit.aggs())) {
+        match out.specs().iter().position(|have| have == want) {
+            // Row words fit a `u32`: a row fits a frame.
+            Some(i) => from.extend(at[i].clone().map(|word| Some(word as u32))),
+            None => from.extend(span.map(|_| None)),
+        }
+    }
+    Ok(Some(from.into_boxed_slice()))
 }
 
 /// Where the host writes input for `stream`, then reports it with [`Event::Input`]; empty for
@@ -1083,7 +1219,8 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.runs.remove(0);
             *left -= 1;
         }
-        (Phase::Closing, Io::Output { .. }) => r.phase = Phase::Finished,
+        (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
+        (Phase::Closing, Io::End) => r.phase = Phase::Finished,
         _ => return Err(Error::Internal("an operation completed in another phase")),
     }
     Ok(())
@@ -1154,9 +1291,16 @@ fn action(r: &mut Reducer) -> Action<'_> {
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
         (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
-        (_, Some((op, Io::Output { len, .. }))) => Action::Output {
+        (_, Some((op, Io::Output { groups, bytes }))) => Action::Output {
             op,
-            bytes: &r.ws.frame[..len],
+            frame: OutputFrame {
+                bytes,
+                partial: Some(staged(r, groups)),
+            },
+        },
+        (_, Some((op, Io::End))) => Action::Output {
+            op,
+            frame: OutputFrame::END,
         },
     }
 }
@@ -1341,39 +1485,47 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     Ok(())
 }
 
-/// Send the End frame, after an empty partial if no frame has been sent.
+/// Send an empty partial if no frame has been sent, then the End frame, each an output of its
+/// own.
 fn close(r: &mut Reducer) {
-    let len = if r.frame_sent { 0 } else { encode_output(r, 0) };
-    stream::write_header(&mut r.ws.frame[len..], FrameKind::End, 0);
-    issue(
-        r,
-        Io::Output {
-            len: len + HEADER_BYTES,
-        },
-    );
+    if r.frame_sent {
+        issue(r, Io::End);
+    } else {
+        output(r, 0);
+    }
 }
 
-/// Encode the first `n` groups in `ws.key_offsets`/`ws.keys`/`ws.rows` into `ws.frame` as one
-/// output partial, labelled as every output is, and return its length. The first frame sent
-/// carries every input's passed rows; later frames carry none.
-fn encode_output(r: &mut Reducer, n: usize) -> usize {
+/// Send the `n` groups staged in `ws.key_offsets`/`ws.keys`/`ws.rows` as one Partial frame.
+/// The host encodes it. Its keys end at `key_offsets[n]` and the sink holds its sketches and
+/// nothing else, so they give its length without reading the groups again.
+pub(crate) fn output(r: &mut Reducer, n: usize) {
     r.charge(Charge::Output);
-    let passed = if r.frame_sent { 0 } else { r.passed_rows };
-    let rw = r.dims.row_words;
-    let ws = &mut r.ws;
-    let batch = Batch {
-        key_offsets: &ws.key_offsets[..=n],
-        keys: &ws.keys,
-        rows: &ws.rows[..n * rw],
-        sketches: ws.sink.bytes(),
-    };
-    frame::encode(
-        &mut ws.frame,
-        r.config.schema.output(),
-        r.dims.label,
-        passed,
-        batch,
-    )
+    let ws = &r.ws;
+    let content = frame::bytes(
+        r.config.written(),
+        n,
+        ws.key_offsets[n] as usize,
+        ws.sink.used(),
+    );
+    let bytes = HEADER_BYTES + content;
+    issue(r, Io::Output { groups: n, bytes });
+}
+
+/// The first `n` staged groups as a Partial frame, labelled as every output is. The first frame
+/// sent carries every input's passed rows; later frames carry none.
+fn staged(r: &Reducer, n: usize) -> Partial<'_> {
+    let (written, ws) = (r.config.written(), &r.ws);
+    Partial {
+        schema: written,
+        label: r.dims.label,
+        passed: if r.frame_sent { 0 } else { r.passed_rows },
+        groups: Batch {
+            key_offsets: &ws.key_offsets[..=n],
+            keys: &ws.keys,
+            rows: &ws.rows[..n * written.row_words()],
+            sketches: ws.sink.bytes(),
+        },
+    }
 }
 
 fn add(a: usize, b: usize) -> Result<usize, ConfigError> {
@@ -1449,6 +1601,8 @@ mod tests {
                             schema: schema.clone(),
                             inputs: 1,
                             stream_bytes: MAX_FRAME,
+                            frame_bytes: MAX_FRAME,
+                            emit: None,
                             groups,
                             start_groups: start.clamp(1, groups),
                             growth_factor: 2,

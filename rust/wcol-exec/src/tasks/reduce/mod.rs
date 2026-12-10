@@ -8,11 +8,10 @@ pub mod frames;
 pub mod program;
 mod spill;
 
-pub(crate) use config::sized_config;
-pub use config::{combiner_config, config, folded, schema, task_bytes, Unsupported};
+pub use config::{combiner_config, config, folded, frame_bytes, schema, task_bytes, Unsupported};
+pub(crate) use config::{sized_config, Output};
 pub(crate) use spill::{Next, Spill};
 
-use wcol_aggregate::schema::Schema;
 use wcol_aggregate::{Config, Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
@@ -38,7 +37,7 @@ pub(crate) struct ReduceTask {
     pub(crate) next: Event,
     /// The reducer operation the spill's host operation answers.
     pub(crate) waiting: Option<Op>,
-    /// Bytes of the pending `Output` or `Write` already moved.
+    /// Bytes of the pending `Write` already moved.
     pub(crate) moved: usize,
     pub(crate) finished: bool,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
@@ -47,19 +46,8 @@ pub(crate) struct ReduceTask {
     pub(crate) wait_ns: u64,
     /// Nanoseconds copying a full input slot into the reducer's spare.
     pub(crate) input_ns: u64,
-    /// Nanoseconds copying an output frame into the slot.
+    /// Nanoseconds encoding an output frame into the slot.
     pub(crate) output_ns: u64,
-    /// When the planner asked this producer to populate a subset of a union schema,
-    /// output frames are projected onto `to` before they leave the task.
-    pub(crate) emit: Option<EmitPad>,
-    /// Projected output of the current `Output` action, if any.
-    pub(crate) emitted: Option<Vec<u8>>,
-}
-
-/// Complementary producers share a grouping key and the query's folded aggregate list.
-pub(crate) struct EmitPad {
-    pub(crate) from: Schema,
-    pub(crate) to: Schema,
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7), so
@@ -86,11 +74,13 @@ impl ReduceTask {
         Ok(())
     }
 
-    /// Open the hash reducer program whose body `cur` is at, one input port per scan.
+    /// Open the hash reducer program whose body `cur` is at, one input port per scan, its output
+    /// slot `slot_bytes`.
     pub(crate) fn open(
         cur: &mut PlanCursor<'_>,
         input_ports: u32,
         budget_share: u32,
+        slot_bytes: usize,
     ) -> WcolResult<Self> {
         let program = decode_hash_reducer_program(cur)?;
         if program.producer_count != input_ports {
@@ -102,20 +92,9 @@ impl ReduceTask {
         let unsupported =
             |e: Unsupported| WcolError::msg(format!("the reducer cannot run this program: {e:?}"));
         let (_, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
-        let config = config(&program, budget_share).map_err(unsupported)?;
-        let emit = match &program.emit_aggregates {
-            Some(aggs) => {
-                let to = schema(&program.group_by, aggs, &program.catalog).map_err(unsupported)?;
-                let from = config.schema.clone();
-                let src = from.output();
-                (src.specs() != to.specs() || src.key_parts() != to.key_parts())
-                    .then_some(EmitPad { from, to })
-            }
-            None => None,
-        };
-        let mut opened = Self::new(config, partition)?;
-        opened.emit = emit;
-        Ok(opened)
+        let config =
+            config(&program, budget_share, frame_bytes(slot_bytes)).map_err(unsupported)?;
+        Self::new(config, partition)
     }
 
     /// A reducer of `config` whose spill runs are `partition`'s session's.
@@ -132,8 +111,6 @@ impl ReduceTask {
             wait_ns: 0,
             input_ns: 0,
             output_ns: 0,
-            emit: None,
-            emitted: None,
         })
     }
 }

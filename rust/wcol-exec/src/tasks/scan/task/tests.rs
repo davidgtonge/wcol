@@ -231,7 +231,7 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
         } else {
             vec![0, 1]
         };
-        let mut sink = RowSink::open(&send, &columns, &catalog()).unwrap();
+        let mut sink = RowSink::open(&send, &columns, &catalog(), 1 << 16).unwrap();
         let mut batch = rows(vec![1, 2, 3, 4]);
         if !partition_columns.is_empty() {
             batch.push_f64_column(1, vec![0.5; 4], vec![1; 4]);
@@ -399,7 +399,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
             end_stream(stream);
         }
         let refs: Vec<&[u8]> = streams.iter().map(|s| s.as_slice()).collect();
-        let reduced = reduce(schema.clone(), &refs, 4 << 20, 0, None, None).unwrap();
+        let reduced = reduce(schema.clone(), None, &refs, 4 << 20, 0, None, None).unwrap();
         let mut map = std::collections::BTreeMap::new();
         for (key, row) in group_rows(schema, &reduced.bytes).unwrap() {
             map.insert(key, row);

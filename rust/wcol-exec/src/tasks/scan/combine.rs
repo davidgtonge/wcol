@@ -33,7 +33,7 @@ use std::ops::Range;
 use wcol_aggregate::agg::{Agg, FloatEntries, Input, IntEntries, NO_GROUP};
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
-use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, text_hash};
 use crate::program::types::check_aggregates;
@@ -42,7 +42,7 @@ use wcol_data::{utf8_span, DictRef, DictionaryId, Entries, Entry, WcolBatch, Wco
 
 use super::program::Combine;
 use super::timings::{since, tick};
-use crate::tasks::reduce::{combiner_config, schema, Unsupported};
+use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
 /// Key parts a schema holds at most.
 const MAX_PARTS: usize = 32;
@@ -549,11 +549,6 @@ fn route(group_by: &[u32]) -> Route {
         true => Route::Key,
         false => Route::Group,
     }
-}
-
-/// The frames a slot of `slot_bytes` takes whole.
-fn frame_bytes(slot_bytes: usize) -> usize {
-    slot_bytes.min(MAX_FRAME)
 }
 
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner

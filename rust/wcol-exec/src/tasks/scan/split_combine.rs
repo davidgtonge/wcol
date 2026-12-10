@@ -18,10 +18,12 @@ pub struct Reduced {
     pub ns: u64,
 }
 
-/// Reduce `streams` of the same schema with production table sizing. `rank` is an aggregate
-/// index of a COUNT, as Q9's ORDER BY c LIMIT 10.
+/// Reduce `streams` of the same schema with production table sizing, writing whole frames
+/// of `emit` when given (a union schema the output pads to). `rank` is an aggregate index of a
+/// COUNT, as Q9's ORDER BY c LIMIT 10.
 pub fn reduce(
     schema: Schema,
+    emit: Option<Schema>,
     streams: &[&[u8]],
     spill_target: u64,
     skip: u64,
@@ -32,7 +34,11 @@ pub fn reduce(
         return Err("a reducer needs a stream".into());
     }
     let limit = Limit { skip, fetch, rank };
-    let config = reduce::sized_config(schema, streams.len(), limit, spill_target, 1)
+    let output = reduce::Output {
+        emit,
+        ..reduce::Output::WHOLE
+    };
+    let config = reduce::sized_config(schema, streams.len(), limit, spill_target, 1, output)
         .map_err(|e| format!("{e:?}"))?;
     let mut r = Reducer::new(config).map_err(|e| format!("{e:?}"))?;
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -79,8 +85,10 @@ pub fn reduce(
                 runs.remove(&run);
                 Event::Done(op)
             }
-            Action::Output { op, bytes } => {
-                out.extend_from_slice(bytes);
+            Action::Output { op, frame } => {
+                let at = out.len();
+                out.resize(at + frame.bytes(), 0);
+                frame.write(&mut out[at..]);
                 Event::Done(op)
             }
             Action::Finished => {
@@ -109,8 +117,9 @@ pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, Strin
         }
         let decoded =
             reduce::frames::decode(schema, &whole[HEADER_BYTES..]).map_err(|e| format!("{e:?}"))?;
-        for i in 0..decoded.len() {
-            groups.push((decoded.key(i).to_vec(), decoded.row(i).to_vec()));
+        let (batch, rw) = (decoded.groups(), schema.row_words());
+        for i in 0..batch.len() {
+            groups.push((batch.key(i).to_vec(), batch.rows[i * rw..][..rw].to_vec()));
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

@@ -30,8 +30,9 @@ pub(crate) const PRICE: u32 = 3;
 pub(crate) const INPUTS: usize = 4;
 /// The host's input slots for a reducer.
 pub(crate) const SLOT_BYTES: u32 = 64 * 1024;
-/// Smaller than a frame, so a task's outputs span slots.
-pub(crate) const OUTPUT_SLOT_BYTES: u32 = 20_000;
+/// Shorter than the longest frame, so a task's frames are cut to it and its outputs span
+/// slots, yet a frame of one group of two sketches at their largest fits.
+pub(crate) const OUTPUT_SLOT_BYTES: u32 = 40_000;
 pub(crate) const STEP_WORK: u32 = 64;
 /// Rows per scan batch: one partial each.
 pub(crate) const BATCH_ROWS: usize = 2000;
@@ -380,11 +381,12 @@ pub(crate) struct Group {
 /// The groups of `payload`, a frame of `schema`.
 pub(crate) fn groups_of(schema: &Schema, payload: &[u8]) -> Vec<Group> {
     let frame = decode(schema, payload).unwrap();
-    (0..frame.len())
+    let (groups, rw) = (frame.groups(), schema.row_words());
+    (0..groups.len())
         .map(|i| Group {
-            key: read_key(schema, frame.key(i)).map(key_part).collect(),
+            key: read_key(schema, groups.key(i)).map(key_part).collect(),
             stats: agg::spans(schema.aggs())
-                .map(|(g, span)| stat_of(g, &frame.row(i)[span], frame.sketches()))
+                .map(|(g, span)| stat_of(g, &groups.rows[i * rw..][span], groups.sketches))
                 .collect(),
         })
         .collect()

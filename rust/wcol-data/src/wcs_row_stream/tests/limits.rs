@@ -40,9 +40,8 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
     let mut width = 1usize;
     while at < wire.len() {
         let end = (at + width).min(wire.len());
-        let n = ingress.feed(&wire[at..end]).unwrap();
-        assert!(n > 0, "ingress stalled at {at}");
-        at += n;
+        ingress.feed(&wire[at..end]).unwrap();
+        at = end;
         width = width % 13 + 1;
     }
     ingress.finish_feed().unwrap();
@@ -97,7 +96,7 @@ fn single_row_over_the_frame_limit_is_rejected() {
 }
 
 #[test]
-fn dictionary_egress_holds_one_frame() {
+fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
     let strings: Vec<Vec<u8>> = (0..20_000)
         .map(|index| format!("k{index:06}").into_bytes())
         .collect();
@@ -109,16 +108,13 @@ fn dictionary_egress_holds_one_frame() {
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     let header = crate::wcs::WCS_HEADER_BYTES;
-    assert!(egress.pending_bytes() > 0);
-    assert!(
-        egress.pending_bytes() <= header + MAX_WCS_PAYLOAD,
-        "pending {}",
-        egress.pending_bytes()
-    );
     assert!(egress.has_pending_output());
-    let wire = egress.drain_to_vec().unwrap();
-    assert!(wire.len() > header + MAX_WCS_PAYLOAD);
-    assert_eq!(egress.pending_bytes(), 0);
+    let mut slot = vec![0u8; header + MAX_WCS_PAYLOAD];
+    let first = egress.poll_write(&mut slot).unwrap();
+    assert!(first > header, "first frame {first} bytes");
+    let rest = egress.drain_to_vec().unwrap();
+    assert!(first + rest.len() > slot.len());
+    assert!(!egress.has_pending_output());
 }
 
 #[test]
@@ -132,7 +128,6 @@ fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
     let err = egress.push_batch(batch.clone()).unwrap_err();
     assert!(err.as_str().contains("dictionary_entry_too_large"), "{err}");
     assert!(err.as_str().contains("index=0"), "{err}");
-    assert_eq!(egress.pending_bytes(), 0);
     assert!(!egress.has_pending_output());
 }
 
@@ -156,7 +151,8 @@ fn later_oversized_dictionary_entry_keeps_failing() {
     assert!(egress.has_pending_output());
 }
 
-/// 100 streams each keep their dictionary. Encoded output stays one frame per stream.
+/// 100 streams each keep their dictionary. No egress holds an encoded frame: each is written
+/// into the slot it goes in.
 #[test]
 fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     const STREAMS: usize = 100;
@@ -164,8 +160,7 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     let header = crate::wcs::WCS_HEADER_BYTES;
     let frame_cap = header + MAX_WCS_PAYLOAD;
     let mut egresses = Vec::with_capacity(STREAMS);
-    let mut peak_one = 0usize;
-    let mut simultaneous = 0usize;
+    let mut peak_frame = 0usize;
     for stream in 0..STREAMS {
         let values: Vec<Vec<u8>> = (0..ENTRIES)
             .map(|index| format!("s{stream:03}-e{index:04}-{}", "u".repeat(32)).into_bytes())
@@ -178,42 +173,28 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
         let mut egress = RowBatchWcsEgress::new();
         egress.push_batch(batch.clone()).unwrap();
         egress.push_end().unwrap();
-        peak_one = peak_one.max(egress.pending_bytes());
-        simultaneous = simultaneous.saturating_add(egress.pending_bytes());
         egresses.push(egress);
     }
-    assert!(peak_one <= frame_cap, "one stream pending {peak_one}");
-    assert!(
-        simultaneous <= STREAMS * frame_cap,
-        "queued frames {simultaneous}"
-    );
     let mut ingresses = Vec::with_capacity(STREAMS);
-    let mut host_held = 0usize;
     for egress in &mut egresses {
         let mut ingress = RowBatchWcsIngress::new();
-        let mut chunk = [0u8; 4096];
+        let mut chunk = vec![0u8; frame_cap];
         while egress.has_pending_output() {
-            peak_one = peak_one.max(egress.pending_bytes());
-            host_held = host_held.max(egress.pending_bytes());
             let n = egress.poll_write(&mut chunk).unwrap();
-            if n == 0 {
-                break;
-            }
+            assert!(n > 0, "a frame fits an empty slot");
+            peak_frame = peak_frame.max(n);
             ingress.feed(&chunk[..n]).unwrap();
         }
         ingress.finish_feed().unwrap();
-        assert_eq!(egress.pending_bytes(), 0);
         ingresses.push(ingress);
     }
     drop(egresses);
     let per_stream: Vec<usize> = ingresses.iter().map(retained_dictionary_bytes).collect();
     let total: usize = per_stream.iter().sum();
     eprintln!(
-        "dict_streams={STREAMS} entries={ENTRIES} dict_bytes_per_stream={} dict_bytes_total={total} peak_frame_bytes={peak_one} frame_cap={frame_cap} simultaneous_frames_after_push={simultaneous}",
+        "dict_streams={STREAMS} entries={ENTRIES} dict_bytes_per_stream={} dict_bytes_total={total} peak_frame_bytes={peak_frame} frame_cap={frame_cap}",
         per_stream[0],
     );
     assert!(per_stream.iter().all(|bytes| *bytes > 80_000));
     assert_eq!(per_stream.iter().min(), per_stream.iter().max());
-    assert!(peak_one <= frame_cap);
-    assert!(host_held <= frame_cap);
 }

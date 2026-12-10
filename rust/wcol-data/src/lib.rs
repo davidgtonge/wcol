@@ -15,16 +15,12 @@ mod wcs_frame;
 mod wcs_projection;
 mod wcs_row_stream;
 
-pub use wcs::{
-    encode_data_batch_projection, encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END,
-    FRAME_PARTIAL,
-};
+pub use wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
 
 pub use batch::{
     utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
     OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
-pub use wcs_frame::WcsIngress;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;
 pub use wcs_row_stream::{RowBatchWcsEgress, RowBatchWcsIngress};

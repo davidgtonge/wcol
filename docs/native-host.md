@@ -50,7 +50,7 @@ of their day.
 | 1. Core and single-thread executor | Implemented, tested: tier order and 20 seeds (not 50) on the fixture jobs; ClickBench queries in tier order |
 | 2. Threaded executor | Implemented, tested, but for local files |
 | 3. Planning | Implemented, tested; floors overstate |
-| 4. Measure | Workers measured (17 and 62 row groups); the other settings outstanding |
+| 4. Measure | Workers measured at 1 to 10 threads on four files, and allocations per dispatch; the other settings outstanding |
 | 5. Copies | Implemented, but for Workers' scan reads |
 | 6. More memory on demand | Outstanding, but for reducers opening small and growing what ran out (a1f6236) |
 | 7. Scheduler follow-ups | Outstanding; nothing measured needs one (lock wait under 1 per cent) |
@@ -1002,10 +1002,94 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      T, so part of WCOL's gain against it (2.31 to 1.66 times at T=8) is DuckDB's loss. Q32 is
      unchanged (its time is in reducers); Q33 at T=8 goes from 97 to 86 ms and its peak from
      644 to 548 MiB.
-   - **Next, by the stage's order:** opening sessions on the workers, and partitions per
-     worker; smaller scan units than a row group matter less now that more row groups have
-     been measured. The 1 GB `hits_subset` (49 row groups) was not run. Full hits needs the
-     user's OK for the DuckDB oracle.
+   - **Round two's baseline (2026-12-10).** Commit 7ffcd6e, with no round-two work merged:
+     `npm run bench:scaling`, 5 runs, at 1, 2, 4, 8 and 10 threads. Ten is every core of this
+     Apple M4: four performance cores and six efficiency cores. DuckDB runs under a 4 GB
+     `memory_limit`. Each file started once the one-minute load was under 3, since other
+     agents were building; a first pass at load 4 to 17 was discarded. All 33 queries matched
+     at every T on every file. Totals over the 33 queries, wall ms (speedup over T=1):
+
+     | T | 500k WCOL | 500k DuckDB | 2M WCOL | 2M DuckDB | 2M, 62 groups, WCOL | 2M, 62 groups, DuckDB | 6M WCOL | 6M DuckDB |
+     | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+     | 1 | 420 | 274 | 1,864 | 1,239 | 1,843 | 1,350 | 6,368 | 4,199 |
+     | 2 | 338 (1.24) | 189 (1.45) | 1,148 (1.62) | 809 (1.53) | 1,106 (1.67) | 929 (1.45) | 4,388 (1.45) | 2,791 (1.50) |
+     | 4 | 356 (1.18) | 131 (2.09) | 973 (1.92) | 547 (2.27) | 870 (2.12) | 618 (2.19) | 2,642 (2.41) | 1,599 (2.63) |
+     | 8 | 362 (1.16) | 134 (2.04) | 1,089 (1.71) | 473 (2.62) | 919 (2.01) | 531 (2.54) | 2,854 (2.23) | 1,238 (3.39) |
+     | 10 | 387 (1.09) | 135 (2.03) | 1,254 (1.49) | 471 (2.63) | 948 (1.94) | 525 (2.57) | 2,770 (2.30) | 1,140 (3.68) |
+     | Load | 2.7 to 2.9 | | 2.9 to 4.5 | | 2.8 to 3.6 | | 2.1 to 6.6 (3.4 to 6.6 at T=8 and 10) | |
+
+     The row groups are 5, 17, 62 and 49. WCOL's worker idle time, scheduler lock wait and
+     open time, summed over the 33 queries, ms (idle / lock / open):
+
+     | T | 500k | 2M | 2M, 62 groups | 6M |
+     | --- | --- | --- | --- | --- |
+     | 1 | 1 / 0.1 / 22 | 0 / 0.1 / 71 | 0 / 0.1 / 52 | 0 / 0.1 / 104 |
+     | 2 | 126 / 0.3 / 38 | 94 / 0.4 / 93 | 32 / 1.1 / 75 | 75 / 5.1 / 185 |
+     | 4 | 478 / 1.2 / 64 | 576 / 3.7 / 177 | 245 / 4.6 / 119 | 714 / 11 / 232 |
+     | 8 | 1,192 / 3.8 / 76 | 2,304 / 21 / 300 | 912 / 24 / 213 | 3,343 / 86 / 459 |
+     | 10 | 1,931 / 4.9 / 75 | 3,381 / 38 / 382 | 1,372 / 49 / 255 | 4,518 / 114 / 528 |
+
+   - **Where scaling stops, and why.** At four threads on every file except 500k, where it
+     stops at two (five row groups). On 6M WCOL reaches 2.41 times at four and 2.30 at ten,
+     while DuckDB goes on to 3.68. The evidence, from these runs and from a copy of the tree
+     built with counters and with the system allocator (in the scratchpad, not committed), 6M
+     unless said:
+     - *Slower cores past four.* From T=4 to T=10, for the same rows, CPU time grows 66 per
+       cent for WCOL (8,390 to 13,944 ms) and 43 per cent for DuckDB (5,582 to 7,963). Clamped
+       to the efficiency cores (`taskpolicy -c background`), Q9, Q20, Q23, Q32 and Q33 take
+       4.2 times as long at T=1. The clamp also lowers the clock, so this overstates the gap.
+       Other agents' load of 2 to 3 also holds performance cores, which likely explains why
+       T=2 already costs 27 to 29 per cent more CPU than T=1 for both engines.
+     - *Serial open.* Sessions open one after another before the workers start, and each scan
+       opens with its buffers: 26 MiB on average, 46 MiB for Q20, about 2 ms each. Open time
+       goes from 104 ms at T=1 to 232 at T=4 and 528 at T=10, 19 per cent of the wall at
+       T=10. On 2M it goes from 71 to 382 ms, 30 per cent. Q20 at T=10 spends 22 of its 70 ms
+       opening ten scans. DuckDB opens nothing serially.
+     - *Coarse units.* A scan claims whole row groups. On 2M (17 groups) the longest scan's
+       steps, summed over the queries, stay at 518, 509 and 499 ms at T=4, 8 and 10, while
+       step time per thread falls from 474 to 255: the longest scan decides the wall. On 6M
+       (49 groups) the longest scan is close to the mean (1,093 against 1,058 ms at T=10), so
+       6M loses to the slower cores and open, not to division. DuckDB divides row groups.
+     - *The benchmark's counting allocator.* `native_bench` counts every allocation in three
+       shared atomics (`alloc_track`). With it, one allocation and free of a four-slot `Vec`
+       takes 26 ns on one thread and 1.1 µs on each of ten threads at once; with the system
+       allocator, 22 to 39 ns. Q24 to Q26 (top-k rows) allocate 1 to 2 million times a run,
+       at every T. With the system allocator, WCOL's 6M totals are 4 per cent lower at T=1
+       and 13 to 18 per cent lower from T=4 (2,354 against 2,853 ms at T=4, 2,332 against
+       2,830 at T=10, a speedup of 2.76 at T=10). Q26 alone goes from 224 to 59 ms at T=10. On
+       2M the difference is 1 per cent. So the 6M WCOL numbers above understate its
+       scaling. The per-row allocations are themselves a cost of the top-k path.
+     - *Not the scheduler.* Lock wait is 114 ms against 13,568 ms of steps at T=10 (0.8 per
+       cent).
+   - **Allocations per task dispatch** (`run_native/threads.rs`), from counters in the copy,
+     one run of the 33 queries on 6M with the counting allocator:
+
+     | T | Dispatches | Per query | Passes | Dispatches allocating `wakes` | `wakes` allocations | Completion deques allocated |
+     | --- | --- | --- | --- | --- | --- | --- |
+     | 1 | 107,811 | 3,267 | 259,995 | 56,736 | 59,101 | 2,329 |
+     | 4 | 71,201 | 2,158 | 136,280 | 31,145 | 33,247 | 1,815 |
+     | 8 | 76,697 | 2,324 | 155,005 | 39,273 | 45,421 | 1,499 |
+     | 10 | 80,061 | 2,426 | 162,608 | 43,484 | 50,958 | 1,300 |
+
+     - **Where they come from.** A dispatch is one `Task::run_until_blocked`. Its `wakes` vector
+       allocates on the first wake, in about half the dispatches, and again each time it
+       grows past four. `Worker::completions` takes the task's deque with `mem::take`, so the
+       next completion allocates a new one. Apart from errors, and the buffers that owned reads
+       and spill runs hold, nothing else in the dispatch path allocates.
+     - **What they cost.** Each allocation and free takes 22 to 39 ns with the system
+       allocator, with 1 to 10 threads at once; pushing to and clearing a reused vector takes
+       2 to 7 ns. At T=10 that is about 2 ms of CPU across ten workers in a 2.3 s run, under
+       0.1 per cent. Under `native_bench`'s counting allocator each costs about 1.1 µs, about
+       56 ms of CPU, 0.4 per cent of 13.9 s.
+     - **So reusing the vector is not worth it for time.**
+   - **Next:**
+     - open sessions on the workers, or in parallel, and size a scan's buffers to its share
+       (G, round two);
+     - units smaller than a row group, for cores of unequal speed;
+     - time runs without the counting allocator, and take memory in a separate run;
+     - the per-row allocations of the top-k path (Q24 to Q26);
+     - then partitions per worker.
+     - Full hits needs the user's OK for the DuckDB oracle.
    - **Data:**
      - `hits_subset_500k` for correctness and per-kernel profiles;
      - `hits_subset_2m`, `hits_subset_2m_rg32k` (62 row groups) and the 1 GB `hits_subset` for
@@ -1014,7 +1098,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - all under the same memory budgets.
      - Full hits only with the user's OK.
    - **Settings, varied in this order** (only workers is measured; the rest are outstanding):
-     - workers: 1, 2, 4, 8, and every core (1 to 8 measured; every core, 10, not);
+     - workers: 1, 2, 4, 8, and every core (all measured; every core is 10);
      - partitions per worker: 1, 2, 4;
      - port buffer size: ceilings and totals ×1, ×4;
      - combiner table size, cache-sized against today's;

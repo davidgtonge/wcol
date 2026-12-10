@@ -2201,7 +2201,7 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
             };
             let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
             assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
-            assert_eq!(run.memory.floors, floors);
+            assert_eq!(run.memory.floors + run.memory.host, floors);
             assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
             run
         };

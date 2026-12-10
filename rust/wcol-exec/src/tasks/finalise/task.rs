@@ -27,6 +27,7 @@ use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
+use crate::tasks::row_sink::SINK_BYTES;
 use crate::transport::port_budget::Slots;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,12 +80,13 @@ pub fn config(
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's
-/// ([`reduce::task_bytes`]); a stream's or rows', the slots alone, as each frame is read where
-/// it lies in its slot. A host whose slots cut frames adds up to a frame a port: the carry
-/// allocated the first time a slot's end cuts one. Native slots hold whole frames.
-/// The final values and the row tail allocate on top of this: a merge's bounded by a frame
-/// when it streams, by its limit and a frame, or by its output when it sorts every group; a
-/// stream's by a frame; rows' by a slot unless a sort holds them all.
+/// ([`reduce::task_bytes`]); a stream's the slots, as each frame is read where it lies in its
+/// slot; rows' the slots and the rows they decode ([`rows_held_bytes`]). A host whose slots cut
+/// frames adds up to a frame a port: the carry allocated the first time a slot's end cuts
+/// one. Native slots hold whole frames.
+/// A merge's final values and row tail allocate on top of this, bounded by a frame when it
+/// streams, by its limit and a frame, or by its output when it sorts every group; a stream's
+/// by a frame.
 pub fn task_bytes(
     program: &FinaliseProgram,
     budget_share: u32,
@@ -97,12 +99,30 @@ pub fn task_bytes(
             reduce::task_bytes(&config, slots)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))
         }
-        FinaliseInput::Stream | FinaliseInput::Rows => slots
-            .input
-            .checked_mul(program.producer_count as usize)
-            .and_then(|bytes| bytes.checked_add(slots.output))
-            .ok_or(too_large),
+        FinaliseInput::Stream | FinaliseInput::Rows => {
+            let held = match program.input {
+                FinaliseInput::Rows => rows_held_bytes(program, slots),
+                _ => Some(0),
+            };
+            slots
+                .input
+                .checked_mul(program.producer_count as usize)
+                .and_then(|bytes| bytes.checked_add(slots.output)?.checked_add(held?))
+                .ok_or(too_large)
+        }
     }
+}
+
+/// What a rows finaliser holds besides its slots that its program bounds: each port's rows
+/// decoded from its slot, at most twice the slot, and its sink's state. Not counted, as its
+/// program does not carry the rows' width (its catalog is empty): the rows a sort or a late
+/// read's join holds until the end past those, and the producers' dictionaries its decoders
+/// keep. A counted run checks them (`docs/native-host.md` section 6).
+fn rows_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
+    let decoded = (program.producer_count as usize)
+        .checked_mul(slots.input)?
+        .checked_mul(2)?;
+    decoded.checked_add(SINK_BYTES)
 }
 
 /// A merging finaliser: its reducer, and the groups of its output its order keeps.

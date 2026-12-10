@@ -113,7 +113,14 @@ type Process = {
 };
 
 /** What `native_bench`'s counted run measured. */
-type Counted = { peak_bytes: number; allocations: number; task_open_bytes: number[]; process: Process | null };
+type Counted = {
+  peak_bytes: number;
+  allocations: number;
+  task_open_bytes: number[];
+  task_heap_bytes: number[];
+  task_held_bytes: number[];
+  process: Process | null;
+};
 
 /** A timed run. */
 type Run = {
@@ -139,7 +146,9 @@ type Outcome =
 /** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
 const FIELDS = {
   counted:
-    "peak_bytes (engine memory), allocations, task_open_bytes, and process (footprint and resident as the OS counts them, " +
+    "peak_bytes (engine memory, within what its graphs reserved or the run fails), allocations, task_open_bytes, " +
+    "task_heap_bytes and task_held_bytes (each task's most heap, within the floor and grants it held or the run fails), " +
+    "and process (footprint and resident as the OS counts them, " +
     "sampled every millisecond; the margin is footprint less engine bytes at the footprint peak): one run before the timed " +
     "ones, counting every allocation",
   timed: "every other field: the fastest of the timed runs, with counting off",

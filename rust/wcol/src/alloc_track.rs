@@ -2,8 +2,9 @@
 //! highest live total since the process started, or since [`reset_peak`]; allocations count
 //! every allocation and reallocation since the process started; [`thread_bytes`] is what the
 //! calling thread has allocated less what it has freed, so a thread can measure its own work
-//! while others allocate. All read zero unless the `alloc-track-native` feature installs the
-//! counting allocator.
+//! while others allocate, and [`thread_peak`] the most it reached since [`thread_mark`]. All
+//! read zero unless the `alloc-track-native` feature installs the counting allocator, and stop
+//! where they stood once counting stops.
 //!
 //! Counting costs: with every thread updating the same three counters, an allocation and free
 //! takes about 1.1 µs on each of ten threads at once, against 22 to 39 ns uncounted
@@ -29,6 +30,18 @@ mod tracking {
         0
     }
 
+    pub fn thread_mark() -> isize {
+        0
+    }
+
+    pub fn thread_peak() -> isize {
+        0
+    }
+
+    pub fn counting() -> bool {
+        false
+    }
+
     pub fn reset_peak() {}
 
     pub fn stop_counting() {}
@@ -48,8 +61,10 @@ mod tracking {
     static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
-        // Constant, with nothing to drop: reading it never allocates, so the allocator may.
+        // Constant, with nothing to drop: reading them never allocates, so the allocator may.
         static THREAD: Cell<isize> = const { Cell::new(0) };
+        /// The most `THREAD` reached since `thread_mark`.
+        static THREAD_PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
     pub fn live() -> usize {
@@ -68,6 +83,16 @@ mod tracking {
         THREAD.with(Cell::get)
     }
 
+    pub fn thread_mark() -> isize {
+        let now = thread_bytes();
+        THREAD_PEAK.with(|peak| peak.set(now));
+        now
+    }
+
+    pub fn thread_peak() -> isize {
+        THREAD_PEAK.with(Cell::get)
+    }
+
     pub fn reset_peak() {
         PEAK.store(live(), Ordering::Relaxed);
     }
@@ -76,14 +101,18 @@ mod tracking {
         COUNTING.store(false, Ordering::Relaxed);
     }
 
-    fn counting() -> bool {
+    pub fn counting() -> bool {
         COUNTING.load(Ordering::Relaxed)
     }
 
     fn on_thread(size: isize) {
         // `try_with` cannot fail for a constant with nothing to drop, and an allocator must not
         // panic.
-        let _ = THREAD.try_with(|bytes| bytes.set(bytes.get().wrapping_add(size)));
+        let _ = THREAD.try_with(|bytes| {
+            let now = bytes.get().wrapping_add(size);
+            bytes.set(now);
+            let _ = THREAD_PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
     }
 
     fn add(size: usize) {
@@ -163,6 +192,22 @@ pub fn reset_peak() {
 /// What the calling thread has allocated less what it has freed, since it started.
 pub fn thread_bytes() -> isize {
     tracking::thread_bytes()
+}
+
+/// Start the calling thread's peak at what it holds now ([`thread_bytes`]), and return that.
+pub fn thread_mark() -> isize {
+    tracking::thread_mark()
+}
+
+/// The most the calling thread held since its last [`thread_mark`].
+pub fn thread_peak() -> isize {
+    tracking::thread_peak()
+}
+
+/// Whether allocations are counted: from the process's start until [`stop_counting`], and only
+/// with the counting allocator.
+pub fn counting() -> bool {
+    tracking::counting()
 }
 
 /// Count nothing more, for the rest of the process: every count then reads as it stood.

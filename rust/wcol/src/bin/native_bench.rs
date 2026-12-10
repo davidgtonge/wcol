@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
-use wcol::run_native::{Executor, Memory, Order, Source, Threads};
+use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 
@@ -226,15 +226,26 @@ fn counted(
         (ran, before, alloc_track::snapshot())
     });
     let ran = ran.map_err(|why| report("run failed", why))?;
-    let task_open_bytes: Vec<u64> = ran
-        .graphs
-        .iter()
-        .flat_map(|graph| graph.run.task_open_bytes.iter().copied())
-        .collect();
+    let per_task = |field: fn(&NativeRun<Vec<u8>>) -> &Vec<u64>| -> Vec<u64> {
+        ran.graphs
+            .iter()
+            .flat_map(|graph| field(&graph.run).iter().copied())
+            .collect()
+    };
+    // Every byte the engine allocates is counted in a reservation: a task's floor and grants,
+    // or the host's own. A job's peak past its graphs' reservations is memory none counted.
+    let peak = after.peak_bytes.saturating_sub(before.live_bytes) as u64;
+    let reserved = ran.graphs.iter().map(|graph| graph.run.memory.peak).max();
+    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved) {
+        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved");
+        return Err(report("run failed", why));
+    }
     let memory = json!({
-        "peak_bytes": after.peak_bytes.saturating_sub(before.live_bytes),
+        "peak_bytes": peak,
         "allocations": after.allocations - before.allocations,
-        "task_open_bytes": task_open_bytes,
+        "task_open_bytes": per_task(|run| &run.task_open_bytes),
+        "task_heap_bytes": per_task(|run| &run.task_heap_bytes),
+        "task_held_bytes": per_task(|run| &run.task_held_bytes),
         "process": process.map(|process| process.json(before.live_bytes)),
     });
     Ok(Counted {
@@ -412,6 +423,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
     let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
     let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
+    let host_bytes = most(|memory| memory.host).unwrap_or(0);
     let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_combine_bytes = Vec::new();
@@ -436,6 +448,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let mut out = json!({
         "ms": ms(wall),
         "floor_bytes": floor_bytes,
+        "host_bytes": host_bytes,
         "spilled_bytes": spilled,
         "idle_ms": ms(idle),
         "lock_wait_ms": ms(lock_wait),

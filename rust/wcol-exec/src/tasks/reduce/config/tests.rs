@@ -308,7 +308,6 @@ fn the_limit_and_sizes_come_from_the_program() {
         }
     );
     assert_eq!(c.inputs, 3);
-    assert_eq!(c.stream_bytes, MAX_FRAME);
     assert_eq!(c.io_bytes, IO_BYTES);
 }
 

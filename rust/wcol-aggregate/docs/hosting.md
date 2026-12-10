@@ -64,7 +64,9 @@ read-ahead learns to serve reads of varying length (decision 7).
    ports and v2's `Action`s and `Event`s, owning nothing v2 already owns:
    - A full input slot's buffer is lent to its stream (`input_lend`, then `Event::Poll`), which
      reads its frames in place; on `NeedInput` the driver reclaims it (`input_reclaim`), the
-     start of a frame the slot's end cuts carried into the stream's own buffer. An ended port is
+     start of a frame the slot's end cuts carried into the stream's carry, one frame allocated
+     the first time a slot cuts one. Workers' slots, filled from RPC chunks, cut frames; native
+     slots hold whole frames, so no carry is allocated. An ended port is
      `Event::InputEnded`. An absent port is `Event::InputAbsent`: a scan with no rows for a
      partition never opens that edge, and sealing the reducer marks its port absent. v2 takes
      such a stream as ended with nothing in it, and rejects one that had input
@@ -126,11 +128,11 @@ read-ahead learns to serve reads of varying length (decision 7).
    `sketch_bytes` are the largest whose table fits the target (`key_bytes` = `groups` × (fixed
    key + 64) for string keys, at least one longest key; `sketch_bytes` = `groups` × sketches ×
    256 bytes, at least one longest row's sketches, measured on the 500k sample: see
-   [sparse sketches](sparse-sketches.md)). The rest is fixed: `stream_bytes` one frame per input,
-   `io_bytes` 256 KiB (the engine's smallest run read), `fan_in` 16, `max_runs` 64. With 128
-   inputs that is about 8 MiB of streams, 4.25 MiB of merge blocks and the driver's 5 MiB part
-   buffer, comparable to the engine's rings, merge budget and part buffer. Every task reports
-   v2's `bytes_for`.
+   [sparse sketches](sparse-sketches.md)). The rest is fixed: `io_bytes` 256 KiB (the engine's
+   smallest run read), `fan_in` 16, `max_runs` 64: 4.25 MiB of merge blocks and the driver's
+   5 MiB part buffer, comparable to the engine's merge budget and part buffer. A stream holds
+   nothing of its own until a slot cuts a frame; then one frame, at most 8 MiB with 128 inputs
+   on Workers. Every task reports v2's `bytes_for`.
 5. **A rank whose buffer is large is dropped by the planner.** As decision 3 of
    `limit-and-rank.md` says: when `(skip + fetch) × 8` exceeds 1 MiB (131,072 groups), the
    planner gives v2 no rank; the finalizer cuts the same rows from more groups.

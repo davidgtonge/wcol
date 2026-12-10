@@ -180,9 +180,20 @@ pub(crate) fn run_pool(
             s.input_commit(port, take as u32).unwrap();
             fed[i] += take;
         }
+        let free: Vec<u32> = (0..inputs.len() as u32).map(|p| s.input_free(p)).collect();
         let status = s.step(STEP_WORK);
         if status & STEP_FAILED != 0 {
             return Err(s.error().unwrap_or("failed").to_string());
+        }
+        // A host may wait after a step without progress, so a step that frees a slot says so.
+        if status & STEP_PROGRESS == 0 {
+            for (port, was) in free.iter().enumerate() {
+                let now = s.input_free(port as u32);
+                assert!(
+                    now <= *was,
+                    "a step freed input slot {port} without progress"
+                );
+            }
         }
         if status & STEP_SPILL_EXEC != 0 {
             serve(&mut s);

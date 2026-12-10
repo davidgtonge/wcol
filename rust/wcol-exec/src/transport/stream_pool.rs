@@ -1038,13 +1038,16 @@ impl StreamPoolSession {
     }
 
     /// A streaming finaliser's one port's bytes lent to its stream, or its end: whether there
-    /// were any. The stream needs bytes, so it gives back the buffer it was lent first.
+    /// were any, or the stream gave back the buffer it was lent, which it does first, since it
+    /// needs bytes. A host may wait after a step without progress, so a freed slot is progress.
     fn feed_stream(inputs: &mut [InPort], stream: &mut StreamState) -> Result<bool, FinaliseError> {
         let failed = |e| FinaliseError::Stream(format!("{e:?}"));
         let input = &mut inputs[0];
+        let mut reclaimed = false;
         if matches!(input.slot, Slot::Lent) {
             if let Some(buf) = stream::reclaim(stream) {
                 input.slot = Slot::Free(buf);
+                reclaimed = true;
             }
         }
         if let Some((buf, len)) = input.lend() {
@@ -1060,7 +1063,7 @@ impl StreamPoolSession {
             }
             return Ok(true);
         }
-        Ok(false)
+        Ok(reclaimed)
     }
 
     /// A row finaliser's next port's bytes, or end, decoded into `tail`: whether there were
@@ -1093,17 +1096,20 @@ impl StreamPoolSession {
     /// The reducer asks only once every open stream waits, so any port's bytes, lent, or end
     /// will do; and each stream has read every whole frame in the buffer it was lent, so it
     /// gives it back. An absent port is a producer that never opened its stream: it sent this
-    /// reducer nothing. `None` when every port is waiting on the host.
+    /// reducer nothing. `None` when every port is waiting on the host and none was given back:
+    /// a host may wait after a step without progress, so a freed slot is progress, a `Poll`.
     fn next_reduce_input(
         inputs: &mut [InPort],
         reducer: &mut wcol_aggregate::Reducer,
     ) -> WcolResult<Option<wcol_aggregate::Event>> {
         use wcol_aggregate::{input_lend, input_reclaim, Event};
         let failed = |err| WcolError::msg(format!("reducer input: {err:?}"));
+        let mut reclaimed = false;
         for (port, input) in inputs.iter_mut().enumerate() {
             if matches!(input.slot, Slot::Lent) {
                 if let Some(buf) = input_reclaim(reducer, port) {
                     input.slot = Slot::Free(buf);
+                    reclaimed = true;
                 }
             }
             if let Some((buf, len)) = input.lend() {
@@ -1120,7 +1126,7 @@ impl StreamPoolSession {
                 }));
             }
         }
-        Ok(None)
+        Ok(reclaimed.then_some(Event::Poll))
     }
 
     /// Step the scan task until it waits on the host: for a read it offers, one in flight, or

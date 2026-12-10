@@ -298,8 +298,6 @@ pub fn check_budget(exec: &ExecutionPlan, budget: u64) -> Result<u64, NativeErro
 
 /// Each of `exec`'s tasks' tier and floor, in plan order: what placing its tasks on processes,
 /// and splitting a budget between them, need.
-// Used by the multiprocess host (`run_procs`), from the next commit.
-#[allow(dead_code)]
 pub(crate) fn tiers_and_floors(exec: &ExecutionPlan) -> Result<Vec<(u32, u64)>, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));

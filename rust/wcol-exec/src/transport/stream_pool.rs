@@ -6,8 +6,7 @@ use crate::program::stream_program::{
 };
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
-    decode_finalise_program, keep_partials, FinaliseError, FinaliseTask, Input, Rows, Streamed,
-    Tail,
+    decode_finalise_program, FinaliseError, FinaliseTask, Input, Rows, Streamed, Tail,
 };
 use crate::tasks::iterative::ResidentExec;
 use crate::tasks::page_copy::program::decode_page_copy;
@@ -20,7 +19,7 @@ use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
-use wcol_aggregate::{CombineStats, ReduceStats};
+use wcol_aggregate::{CombineStats, OutputFrame, ReduceStats};
 use wcol_data::error::{WcolError, WcolResult};
 
 /// One task's combiner and reducer traffic, summed by the native host across a graph.
@@ -38,15 +37,15 @@ pub struct PipelineStats {
     pub reduce_wait_ns: u64,
     /// Nanoseconds lending full input slots to the reducer, and taking them back.
     pub reduce_input_ns: u64,
-    /// Nanoseconds copying reducer output into the slot.
+    /// Nanoseconds encoding reducer output into the slot.
     pub reduce_output_ns: u64,
     /// Bytes copied from a host's read buffer into the task's own (copy 1).
     pub read_copy_bytes: u64,
     /// Bytes a task copied out of its input slots: frames a slot's end cuts, which a reducer
     /// or finaliser carries (copy 2), and every row frame a row finaliser reads (copy 5).
     pub input_copy_bytes: u64,
-    /// Bytes a task encoded into its own frame buffer, then copied into an output slot: the
-    /// reducer's frames (copy 3) and row frames (copy 4).
+    /// Bytes a task encoded into its own frame buffer, then copied into an output slot: row
+    /// frames (copy 4). A reducer encodes its frames straight into the slot.
     pub output_copy_bytes: u64,
     /// The scanner's own counters, summed across scans, and each peak the largest.
     pub scanner: wcol_parquet::Counters,
@@ -448,10 +447,9 @@ impl StreamPoolSession {
     /// Bytes the task copied from its own frame buffer into its output slots.
     fn output_copy_bytes(&self) -> u64 {
         match &self.driver {
-            Driver::Reduce(task) => task.output_bytes,
             Driver::Finalise(f) => f.tail.sink.copied(),
             Driver::Scan(scan) => scan.task.output_copied(),
-            Driver::Echo { .. } | Driver::PageCopy(_) => 0,
+            Driver::Reduce(_) | Driver::Echo { .. } | Driver::PageCopy(_) => 0,
         }
     }
 
@@ -849,45 +847,43 @@ impl StreamPoolSession {
         max_work: usize,
     ) -> (u32, bool) {
         let out = &mut outputs[0];
-        let mut copied = 0;
-        let to_port = |frame: &[u8]| {
+        let to_port = |frame: &OutputFrame| {
             let written = out.len;
             let Some(room) = out.room() else {
-                return Ok(None);
+                return Ok(false);
             };
-            // Each output is one frame, at most the slot (`Config::frame_bytes`): one that
-            // does not fit what is left starts the next slot, so every slot holds whole frames.
-            let Some(to) = room.get_mut(..frame.len()) else {
+            // Each output is one frame, at most the slot (`Config::frame_bytes`), encoded
+            // straight into it: one that does not fit what is left starts the next slot, so
+            // every slot holds whole frames.
+            let Some(to) = room.get_mut(..frame.bytes()) else {
                 if written == 0 {
                     return Err(WcolError::from(
                         "a reducer frame larger than its output slot",
                     ));
                 }
                 out.full = true;
-                return Ok(None);
+                return Ok(false);
             };
-            to.copy_from_slice(frame);
-            copied += frame.len() as u64;
-            out.len += frame.len();
+            frame.write(to);
+            out.len += frame.bytes();
             out.full = out.len == out.cap();
-            Ok(Some(frame.len()))
+            Ok(true)
         };
         let stepped = Self::step_reduce(inputs, error, task, max_work, to_port);
-        task.output_bytes += copied;
         // The reducer waits on the host, so the frames it has written go now.
         outputs[0].publish();
         stepped
     }
 
-    /// Step `task` until it waits, spills or has done `max_work`, its output to `output`: the
-    /// bytes it took of those offered, or `None` when it has no room yet. Returns the work done
-    /// and whether a spill operation waits on the host.
+    /// Step `task` until it waits, spills or has done `max_work`, each output frame to `output`:
+    /// whether it took the frame, or had no room for it yet. Returns the work done and whether a
+    /// spill operation waits on the host.
     fn step_reduce(
         inputs: &mut [InPort],
         error: &mut Option<WcolError>,
         task: &mut ReduceTask,
         max_work: usize,
-        mut output: impl FnMut(&[u8]) -> WcolResult<Option<usize>>,
+        mut output: impl FnMut(&OutputFrame) -> WcolResult<bool>,
     ) -> (u32, bool) {
         use wcol_aggregate::{step, Action, Event};
         let mut work = 0;
@@ -916,17 +912,14 @@ impl StreamPoolSession {
                         }
                     })
                 }
-                Action::Output { op, bytes } => {
+                Action::Output { op, frame } => {
                     let started = tick();
-                    let took = output(&bytes[task.moved..]);
+                    let took = output(&frame);
                     task.output_ns += since(started);
-                    took.map(|took| {
-                        took.inspect(|&n| {
-                            if let Some(event) = done(&mut task.moved, n, bytes.len(), op) {
-                                task.next = event;
-                            }
-                        })
-                        .is_some()
+                    took.inspect(|&took| {
+                        if took {
+                            task.next = Event::Done(op);
+                        }
                     })
                 }
                 Action::Write { op, run, bytes } => {
@@ -993,11 +986,15 @@ impl StreamPoolSession {
             } else {
                 match &mut f.input {
                     Input::Merge(m) if !m.reduce.finished => {
+                        // The finaliser reads each frame's groups where the reducer staged them.
                         let payloads = &mut m.payloads;
-                        let keep = |bytes: &[u8]| {
-                            keep_partials(payloads, bytes)
-                                .map(|()| Some(bytes.len()))
-                                .map_err(WcolError::from)
+                        let keep = |frame: &OutputFrame| {
+                            if let Some(groups) = frame.groups() {
+                                payloads
+                                    .push_groups(groups)
+                                    .map_err(|e| WcolError::from(FinaliseError::Values(e)))?;
+                            }
+                            Ok(true)
                         };
                         let (n, waits) =
                             Self::step_reduce(inputs, error, &mut m.reduce, max_work - work, keep);

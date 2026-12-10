@@ -85,8 +85,10 @@ pub fn reduce(
                 runs.remove(&run);
                 Event::Done(op)
             }
-            Action::Output { op, bytes } => {
-                out.extend_from_slice(bytes);
+            Action::Output { op, frame } => {
+                let at = out.len();
+                out.resize(at + frame.bytes(), 0);
+                frame.write(&mut out[at..]);
                 Event::Done(op)
             }
             Action::Finished => {
@@ -115,8 +117,9 @@ pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, Strin
         }
         let decoded =
             reduce::frames::decode(schema, &whole[HEADER_BYTES..]).map_err(|e| format!("{e:?}"))?;
-        for i in 0..decoded.len() {
-            groups.push((decoded.key(i).to_vec(), decoded.row(i).to_vec()));
+        let (batch, rw) = (decoded.groups(), schema.row_words());
+        for i in 0..batch.len() {
+            groups.push((batch.key(i).to_vec(), batch.rows[i * rw..][..rw].to_vec()));
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

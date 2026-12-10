@@ -37,7 +37,7 @@ pub(crate) struct ReduceTask {
     pub(crate) next: Event,
     /// The reducer operation the spill's host operation answers.
     pub(crate) waiting: Option<Op>,
-    /// Bytes of the pending `Output` or `Write` already moved.
+    /// Bytes of the pending `Write` already moved.
     pub(crate) moved: usize,
     pub(crate) finished: bool,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
@@ -46,10 +46,8 @@ pub(crate) struct ReduceTask {
     pub(crate) wait_ns: u64,
     /// Nanoseconds copying a full input slot into the reducer's spare.
     pub(crate) input_ns: u64,
-    /// Nanoseconds copying an output frame into the slot.
+    /// Nanoseconds encoding an output frame into the slot.
     pub(crate) output_ns: u64,
-    /// Bytes of output frames copied into the slot (copy 3).
-    pub(crate) output_bytes: u64,
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7), so
@@ -113,7 +111,6 @@ impl ReduceTask {
             wait_ns: 0,
             input_ns: 0,
             output_ns: 0,
-            output_bytes: 0,
         })
     }
 }

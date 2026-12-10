@@ -155,10 +155,10 @@ pub enum Action<'a> {
         offset: u64,
         buf: &'a mut [u8],
     },
-    /// Send `bytes` (whole WCS1 frames) downstream.
+    /// Send `frame` downstream: encode it where it goes, or read its groups in place.
     Output {
         op: Op,
-        bytes: &'a [u8],
+        frame: OutputFrame<'a>,
     },
     /// Make spill run `run` durable and readable: every write to it has completed and none
     /// follows. The reducer releases the groups the run holds only once this completes.
@@ -173,6 +173,61 @@ pub enum Action<'a> {
     },
     Finished,
     Failed(Error),
+}
+
+/// One output frame, held as the groups the reducer staged rather than encoded: the host
+/// encodes it where it sends it, its output slot ([`OutputFrame::write`]), or reads the groups
+/// where they lie ([`OutputFrame::groups`]). They stay put until the host completes the output.
+#[derive(Clone, Copy)]
+pub struct OutputFrame<'a> {
+    bytes: usize,
+    partial: Option<Partial<'a>>,
+}
+
+/// A Partial frame's groups and what its header says.
+#[derive(Clone, Copy)]
+struct Partial<'a> {
+    schema: &'a Schema,
+    label: frame::Label,
+    passed: u64,
+    groups: Batch<'a>,
+}
+
+impl<'a> OutputFrame<'a> {
+    const END: OutputFrame<'static> = OutputFrame {
+        bytes: HEADER_BYTES,
+        partial: None,
+    };
+
+    /// Its bytes on the wire, header included: at most [`Config::frame_bytes`].
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Encode it at the start of `out`, at least [`OutputFrame::bytes`] long.
+    pub fn write(&self, out: &mut [u8]) {
+        match self.partial {
+            Some(p) => {
+                let len = frame::encode(out, p.schema, p.label, p.passed, p.groups);
+                debug_assert_eq!(len, self.bytes);
+            }
+            None => stream::write_header(out, FrameKind::End, 0),
+        }
+    }
+
+    /// A Partial frame's groups, rows of [`Config::written`]; none for the End frame.
+    pub fn groups(&self) -> Option<Batch<'a>> {
+        self.partial.map(|p| p.groups)
+    }
+}
+
+impl std::fmt::Debug for OutputFrame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputFrame")
+            .field("bytes", &self.bytes)
+            .field("groups", &self.groups().map(|g| g.len()))
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,10 +605,13 @@ enum Io {
         keep: usize,
         len: usize,
     },
-    /// `len` bytes of frames.
+    /// The first `groups` staged groups as one Partial frame, `bytes` long.
     Output {
-        len: usize,
+        groups: usize,
+        bytes: usize,
     },
+    /// The End frame.
+    End,
     Seal {
         run: u64,
     },
@@ -617,8 +675,6 @@ struct Workspace {
     record: Box<[u64]>,
     /// An output row padded to [`Config::emit`]. Empty without one.
     padded: Box<[u64]>,
-    /// One output frame.
-    frame: Box<[u8]>,
     /// Each merge input's place in its run, one per run in the pass. Meaningful only while
     /// merging.
     inputs: Box<[run::Cursor]>,
@@ -674,7 +730,6 @@ impl Reducer {
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             padded: filled(padded_words(&config), 0)?,
-            frame: filled(config.frame_bytes, 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
@@ -885,7 +940,6 @@ fn bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
         (config.groups, size_of::<u32>()),
         // The merge blocks and the spill block.
         (add(config.fan_in, 1)?, config.io_bytes),
-        (1, config.frame_bytes),
         (add(config.max_runs, 1)?, size_of::<Run>()),
         (
             config.fan_in,
@@ -1165,8 +1219,8 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.runs.remove(0);
             *left -= 1;
         }
-        (Phase::Closing, Io::Output { .. }) if !r.frame_sent => r.frame_sent = true,
-        (Phase::Closing, Io::Output { .. }) => r.phase = Phase::Finished,
+        (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
+        (Phase::Closing, Io::End) => r.phase = Phase::Finished,
         _ => return Err(Error::Internal("an operation completed in another phase")),
     }
     Ok(())
@@ -1237,9 +1291,16 @@ fn action(r: &mut Reducer) -> Action<'_> {
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
         (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
-        (_, Some((op, Io::Output { len, .. }))) => Action::Output {
+        (_, Some((op, Io::Output { groups, bytes }))) => Action::Output {
             op,
-            bytes: &r.ws.frame[..len],
+            frame: OutputFrame {
+                bytes,
+                partial: Some(staged(r, groups)),
+            },
+        },
+        (_, Some((op, Io::End))) => Action::Output {
+            op,
+            frame: OutputFrame::END,
         },
     }
 }
@@ -1424,39 +1485,47 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     Ok(())
 }
 
-/// Send an empty partial if no frame has been sent, then the End frame: one frame an output,
-/// so that each fits the host's slot.
+/// Send an empty partial if no frame has been sent, then the End frame, each an output of its
+/// own.
 fn close(r: &mut Reducer) {
-    let len = if r.frame_sent {
-        stream::write_header(&mut r.ws.frame, FrameKind::End, 0);
-        HEADER_BYTES
+    if r.frame_sent {
+        issue(r, Io::End);
     } else {
-        encode_output(r, 0)
-    };
-    issue(r, Io::Output { len });
+        output(r, 0);
+    }
 }
 
-/// Encode the first `n` groups in `ws.key_offsets`/`ws.keys`/`ws.rows` into `ws.frame` as one
-/// output partial, labelled as every output is, and return its length. The first frame sent
-/// carries every input's passed rows; later frames carry none.
-fn encode_output(r: &mut Reducer, n: usize) -> usize {
+/// Send the `n` groups staged in `ws.key_offsets`/`ws.keys`/`ws.rows` as one Partial frame.
+/// The host encodes it. Its keys end at `key_offsets[n]` and the sink holds its sketches and
+/// nothing else, so they give its length without reading the groups again.
+pub(crate) fn output(r: &mut Reducer, n: usize) {
     r.charge(Charge::Output);
-    let passed = if r.frame_sent { 0 } else { r.passed_rows };
-    let rw = r.config.written().row_words();
-    let ws = &mut r.ws;
-    let batch = Batch {
-        key_offsets: &ws.key_offsets[..=n],
-        keys: &ws.keys,
-        rows: &ws.rows[..n * rw],
-        sketches: ws.sink.bytes(),
-    };
-    frame::encode(
-        &mut ws.frame,
+    let ws = &r.ws;
+    let content = frame::bytes(
         r.config.written(),
-        r.dims.label,
-        passed,
-        batch,
-    )
+        n,
+        ws.key_offsets[n] as usize,
+        ws.sink.used(),
+    );
+    let bytes = HEADER_BYTES + content;
+    issue(r, Io::Output { groups: n, bytes });
+}
+
+/// The first `n` staged groups as a Partial frame, labelled as every output is. The first frame
+/// sent carries every input's passed rows; later frames carry none.
+fn staged(r: &Reducer, n: usize) -> Partial<'_> {
+    let (written, ws) = (r.config.written(), &r.ws);
+    Partial {
+        schema: written,
+        label: r.dims.label,
+        passed: if r.frame_sent { 0 } else { r.passed_rows },
+        groups: Batch {
+            key_offsets: &ws.key_offsets[..=n],
+            keys: &ws.keys,
+            rows: &ws.rows[..n * written.row_words()],
+            sketches: ws.sink.bytes(),
+        },
+    }
 }
 
 fn add(a: usize, b: usize) -> Result<usize, ConfigError> {

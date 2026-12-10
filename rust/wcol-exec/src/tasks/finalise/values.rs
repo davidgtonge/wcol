@@ -23,6 +23,7 @@ use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::sketch;
+use wcol_aggregate::table::Batch;
 
 use crate::kernels::sort::{
     cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
@@ -91,20 +92,27 @@ impl FinalValues {
     /// Write the groups of `payload`, a partial frame, onto the columns. Nothing of it is kept:
     /// a sketch is read to its estimate here.
     pub(crate) fn push(&mut self, payload: &[u8]) -> Result<(), ValuesError> {
+        let frame = frames::decode(&self.schema, payload).map_err(ValuesError::Frame)?;
+        self.push_groups(frame.groups())
+    }
+
+    /// `groups`, of the schema, read where they lie: a decoded frame's, or those a reducer has
+    /// staged for its next frame.
+    pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
         let schema = &self.schema;
-        let frame = frames::decode(schema, payload).map_err(ValuesError::Frame)?;
+        let rw = schema.row_words();
         let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
-        for row in 0..frame.len() {
-            for (part, column) in read_key(schema, frame.key(row)).zip(keys.iter_mut()) {
+        for row in 0..groups.len() {
+            for (part, column) in read_key(schema, groups.key(row)).zip(keys.iter_mut()) {
                 push_part(column, part)?;
             }
-            let words = frame.row(row);
+            let words = &groups.rows[row * rw..][..rw];
             let cells = agg::spans(schema.aggs()).zip(schema.specs());
             for (((g, span), spec), column) in cells.zip(aggregates.iter_mut()) {
-                push_state(column, g, spec.kind, &words[span], frame.sketches())?;
+                push_state(column, g, spec.kind, &words[span], groups.sketches)?;
             }
         }
-        self.rows += frame.len();
+        self.rows += groups.len();
         Ok(())
     }
 

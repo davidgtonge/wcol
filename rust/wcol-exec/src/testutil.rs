@@ -381,11 +381,12 @@ pub(crate) struct Group {
 /// The groups of `payload`, a frame of `schema`.
 pub(crate) fn groups_of(schema: &Schema, payload: &[u8]) -> Vec<Group> {
     let frame = decode(schema, payload).unwrap();
-    (0..frame.len())
+    let (groups, rw) = (frame.groups(), schema.row_words());
+    (0..groups.len())
         .map(|i| Group {
-            key: read_key(schema, frame.key(i)).map(key_part).collect(),
+            key: read_key(schema, groups.key(i)).map(key_part).collect(),
             stats: agg::spans(schema.aggs())
-                .map(|(g, span)| stat_of(g, &frame.row(i)[span], frame.sketches()))
+                .map(|(g, span)| stat_of(g, &groups.rows[i * rw..][span], groups.sketches))
                 .collect(),
         })
         .collect()

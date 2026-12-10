@@ -48,8 +48,8 @@ use crate::run::{self, Next};
 use crate::schema::Keys;
 use crate::table::{clear, GroupTable};
 use crate::{
-    encode_output, issue, lengthen, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink,
-    Source, Stage, Then,
+    issue, lengthen, output, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
+    Stage, Then,
 };
 
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
@@ -712,10 +712,7 @@ fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
         Sink::Output {
             stage: Stage::Frames { .. },
             ..
-        } => {
-            let len = encode_output(r, n);
-            issue(r, Io::Output { len });
-        }
+        } => output(r, n),
         Sink::Output {
             stage: Stage::Counts { .. },
             ..

@@ -31,7 +31,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MA
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
     input_lend, input_reclaim, input_spare, step, Action, Config, ConfigError, Error, Event,
-    Invalid, Limit, Op, Reducer,
+    Invalid, Limit, Op, OutputFrame, Reducer,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -545,9 +545,9 @@ impl Request {
                 offset,
                 len: buf.len(),
             },
-            Action::Output { op, bytes } => Request::Output {
+            Action::Output { op, frame } => Request::Output {
                 op,
-                bytes: bytes.to_vec(),
+                bytes: encoded(frame),
             },
             Action::Seal { op, run } => Request::Seal { op, run },
             Action::Discard { op, run } => Request::Discard { op, run },
@@ -564,6 +564,13 @@ impl Request {
             | Request::Discard { op, .. } => op,
         }
     }
+}
+
+/// `frame` encoded, as a host writes it into its slot.
+fn encoded(frame: OutputFrame) -> Vec<u8> {
+    let mut bytes = vec![0; frame.bytes()];
+    frame.write(&mut bytes);
+    bytes
 }
 
 /// Which requests the host fails instead of doing.
@@ -816,7 +823,7 @@ fn host_run(
                 buf.copy_from_slice(&runs[&run][offset..offset + buf.len()]);
                 stats.reads += 1;
             }
-            Action::Output { bytes, .. } => out.extend_from_slice(bytes),
+            Action::Output { frame, .. } => out.extend_from_slice(&encoded(frame)),
             Action::Seal { run, .. } => {
                 let bytes = runs.get_mut(&run).expect("sealed an unwritten run");
                 tamper(run, bytes);

@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::{StreamState, HEADER_BYTES, MAX_FRAME};
+use wcol_aggregate::stream::{StreamState, MAX_FRAME};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
@@ -216,21 +216,6 @@ impl FinaliseTask {
     pub(crate) fn finished(&self) -> bool {
         self.ended && self.tail.sink.pending_port().is_none()
     }
-}
-
-/// Write into `values` the groups of the partial frames of `bytes`, whole WCS1 frames a merge's
-/// reducer output, read where they lie.
-pub(crate) fn keep_partials(values: &mut FinalValues, bytes: &[u8]) -> Result<(), FinaliseError> {
-    for frame in stream::split(bytes) {
-        let (frame, whole) =
-            frame.map_err(|e| FinaliseError::Reducer(format!("a reducer's frames: {e:?}")))?;
-        if frame.kind == stream::FrameKind::Partial {
-            values
-                .push(&whole[HEADER_BYTES..])
-                .map_err(FinaliseError::Values)?;
-        }
-    }
-    Ok(())
 }
 
 impl Merge {

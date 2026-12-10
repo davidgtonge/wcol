@@ -4,12 +4,12 @@
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Header};
 use wcol_aggregate::schema::Schema;
+use wcol_aggregate::table::Batch;
 
 /// A partial frame, opened and its rows decoded: the one way a task reads a frame's groups.
 pub(crate) struct Decoded<'p> {
     payload: &'p [u8],
     pub(crate) header: Header,
-    row_words: usize,
     offsets: Vec<u32>,
     rows: Vec<u64>,
 }
@@ -23,30 +23,19 @@ pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'
     Ok(Decoded {
         payload,
         header,
-        row_words,
         offsets,
         rows,
     })
 }
 
-impl<'p> Decoded<'p> {
-    pub(crate) fn len(&self) -> usize {
-        self.header.rows
-    }
-
-    /// Row `i`'s encoded key.
-    pub(crate) fn key(&self, i: usize) -> &'p [u8] {
-        let keys = self.header.keys(self.payload);
-        &keys[self.offsets[i] as usize..self.offsets[i + 1] as usize]
-    }
-
-    /// Row `i`'s state words.
-    pub(crate) fn row(&self, i: usize) -> &[u64] {
-        &self.rows[i * self.row_words..][..self.row_words]
-    }
-
-    /// The frame's sketch bytes, which rows' sketch spans index.
-    pub(crate) fn sketches(&self) -> &'p [u8] {
-        self.header.sketches(self.payload)
+impl Decoded<'_> {
+    /// Its groups: keys and sketches where they lie in the frame, rows of the schema decoded.
+    pub(crate) fn groups(&self) -> Batch<'_> {
+        Batch {
+            key_offsets: &self.offsets,
+            keys: self.header.keys(self.payload),
+            rows: &self.rows,
+            sketches: self.header.sketches(self.payload),
+        }
     }
 }

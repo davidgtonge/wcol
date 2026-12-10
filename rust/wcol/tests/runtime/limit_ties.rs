@@ -2,7 +2,8 @@
 //! the query's own ORDER BY keys, rows compare by every result column in `SELECT` order,
 //! ascending, NULLs last, as DuckDB orders `ORDER BY …, 1, 2, …, n`
 //! (`wcol_plan::plan::sql_parser::break_ties_at_limit`). The DuckDB queries below spell that
-//! order out, as the ClickBench oracle does.
+//! order out, as the ClickBench oracle does. A late read is the exception: it picks its rows by
+//! the query's own keys alone.
 //!
 //! `tests/fixtures/ties/duckdb_ties.parquet`, written by DuckDB: 6 144 rows in three row
 //! groups of 2 048, columns `e` BIGINT (the order key, NULL on two rows), `s` VARCHAR, `n`
@@ -25,10 +26,13 @@ mod duckdb;
 mod jobs;
 
 use duckdb::duckdb_answers;
-use jobs::{executors, fixture_path, json_job, json_rows, native_answer};
+use jobs::{executors, fixture_path, hits_subset_path, json_job, json_rows, native_answer};
 use wcol::run_native::{run_native, Source};
+use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_plan::plan::job_plan::JobPlan;
-use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+use wcol_plan::plan::late_rows::plan_late_pick;
+use wcol_plan::plan::physical_plan::OpKind;
+use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 
 const TIES: &str = "ties/duckdb_ties.parquet";
 
@@ -212,4 +216,53 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
         }
     }
     check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
+}
+
+/// A late read picks its rows by the query's own ORDER BY keys and reads back the rest. Its pick
+/// does not break ties by the result columns, which would read every printed column in the
+/// pick, the pass a late read exists to narrow: rows tied on those keys at the cut can differ
+/// from DuckDB's.
+#[test]
+fn a_late_read_picks_by_the_querys_own_keys() {
+    let (_, footer) = wcol_parquet::open_plan(&hits_subset_path()).unwrap();
+    let objects = [("hits", &footer)];
+    let config = PhysicalPlannerConfig::for_coordinator(32);
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let (_, plan, columns) = plan_late_pick(q23, &objects, 32_768, &config)
+        .unwrap()
+        .expect("Q23 is read late");
+    let column = |name: &str| {
+        footer
+            .leaves
+            .iter()
+            .position(|leaf| leaf.name == name)
+            .unwrap()
+    };
+    let event_time = SortKey {
+        target: SortTarget::Column(column("EventTime") as u32),
+        descending: false,
+        nulls_first: false,
+    };
+    let mut sorts = 0;
+    for op in &plan.operators {
+        match &op.kind {
+            OpKind::Sort { keys } | OpKind::TopK { keys, .. } => {
+                assert_eq!(keys, std::slice::from_ref(&event_time), "{:?}", op.kind);
+                sorts += 1;
+            }
+            OpKind::Decode { groups } => {
+                let mut decoded: Vec<&str> = groups
+                    .iter()
+                    .flat_map(|group| &group.columns)
+                    .filter(|&&leaf| leaf != columns[0].column)
+                    .map(|&leaf| footer.leaves[leaf as usize].name.as_str())
+                    .collect();
+                decoded.sort_unstable();
+                decoded.dedup();
+                assert_eq!(decoded, ["EventTime", "URL"]);
+            }
+            _ => {}
+        }
+    }
+    assert!(sorts > 0, "the pick sorts");
 }

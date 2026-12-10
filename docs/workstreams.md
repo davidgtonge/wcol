@@ -105,12 +105,19 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
     chunk, so Q23's read-back is bound by decompression (C): smaller pages or page indexes;
   - a top-k scan that fits in one pass by reading ahead less is still planned with a late
     second pass (C; the planner's).
-- **Ties at a LIMIT.** The oracle breaks ties by every output column, assuming WCOL keeps the
-  smallest output values among tied rows. WCOL's row sort keeps input order among equal keys
-  (`kernels/sort/mod.rs`), so when ties straddle the cut, which rows come back can depend on
-  which scan arrives first. On full hits, Q24 (`ORDER BY EventTime LIMIT 10`) keeps 6 of 8
-  tied rows that differ from DuckDB's 6. Undecided: break ties by output columns in WCOL, or
-  have the oracle accept any rows of the tied group.
+- **Ties at a LIMIT.** WCOL's row sort keeps input order among equal keys
+  (`kernels/sort/mod.rs`), so when ties straddled the cut, which rows came back depended on
+  which scan arrived first: on full hits, Q24 (`ORDER BY EventTime LIMIT 10`) kept 6 of 8 tied
+  rows that differed from DuckDB's 6. Decided and built (D): after a LIMIT's ORDER BY keys,
+  rows compare by every result column in select order, ascending, NULLs last, as the oracle
+  orders them (`sql_parser::break_ties_at_limit`). Row top-k and the finalizer's GROUP BY top-k
+  sort by them, and reducers that rank a count cut the groups tied at their threshold in the
+  same order, resident or spilled (`limit-and-rank.md`). Q24 now matches DuckDB's rows. **One
+  path still differs: a late read** (`late_rows`, Q23's shape: a wide `SELECT` whose printed
+  columns are read back by row id) picks its rows by the query's own ORDER BY keys alone, so
+  when rows tie on those keys at the cut, which of them come back still depends on scan order
+  and can differ from DuckDB's. Breaking those ties in the pick would read every printed column,
+  the pass a late read exists to avoid. Handling it (part 3 of D's tie design) is held.
 - Not this round: the multiprocess host (after F's measurements); JSON at the root for row
   graphs with two scans; Workers' copy of scan reads.
 - **The milestone's data:** ClickBench's full `hits.parquet`, downloaded on 2026-12-10 (path

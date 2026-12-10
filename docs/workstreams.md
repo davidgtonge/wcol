@@ -204,6 +204,13 @@ node scripts/build-split-wasm.mjs node
 ```
 
 ```bash
+node scripts/build-split-wasm.mjs coordinator
+```
+
+`scripts/build-workers.ts` copies the coordinator Wasm but does not build it, so `npm test` and
+local ClickBench run whatever planner was last built. Build it before them.
+
+```bash
 RUNS=3 npm run -s bench:native -- /Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet
 ```
 

@@ -19,6 +19,17 @@
 //!   task's session took at open. Counting then stops for the rest of the process
 //!   ([`alloc_track::stop_counting`]), since it costs each allocation a microsecond on ten
 //!   threads at once.
+//! - **`counted.process`, the process's memory over that run as the OS counts it,** sampled
+//!   every millisecond, apart from engine memory:
+//!   - the physical footprint, the process measure: at the run's start, at its peak, and the
+//!     engine's bytes at that peak. The footprint above the engine's bytes there is the
+//!     margin: the process before the run (binary, footer, plan), the allocator's own overhead
+//!     and thread stacks, less engine memory not yet touched;
+//!   - resident pages, at the run's start and at their peak, and the reclaimable pages at that
+//!     peak (resident less footprint): pages the allocator has freed, which the OS takes back
+//!     only when it needs them, so resident does not fall when the engine frees.
+//!
+//!   `null` where the OS does not say: only macOS's is read.
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, workers' idle time,
 //!   and where the time went: opening the sessions, steps by task kind, the host's copies on
@@ -28,6 +39,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -44,6 +56,8 @@ const BATCH_ROWS: u32 = 32_768;
 const ROW_CAP: u32 = 100_000;
 /// How a `Refusal` begins: a query WCOL refuses is listed, not failed.
 const REFUSAL: &str = "WCOL cannot run this job";
+/// How often the counted run samples the process's memory.
+const SAMPLE_EVERY: Duration = Duration::from_millis(1);
 
 #[derive(Deserialize)]
 struct Query {
@@ -199,17 +213,19 @@ fn counted(
         Err(why) if why.starts_with(REFUSAL) => return Err(report("refused", why)),
         Err(why) => return Err(report("plan failed", why)),
     };
-    alloc_track::reset_peak();
-    let before = alloc_track::snapshot();
-    let ran = run_job(
-        &[Source::File(file)],
-        &request,
-        &job,
-        args.executor,
-        args.budget,
-    )
-    .map_err(|why| report("run failed", why))?;
-    let after = alloc_track::snapshot();
+    let ((ran, before, after), process) = sampled(|| {
+        alloc_track::reset_peak();
+        let before = alloc_track::snapshot();
+        let ran = run_job(
+            &[Source::File(file)],
+            &request,
+            &job,
+            args.executor,
+            args.budget,
+        );
+        (ran, before, alloc_track::snapshot())
+    });
+    let ran = ran.map_err(|why| report("run failed", why))?;
     let task_open_bytes: Vec<u64> = ran
         .graphs
         .iter()
@@ -219,6 +235,7 @@ fn counted(
         "peak_bytes": after.peak_bytes.saturating_sub(before.live_bytes),
         "allocations": after.allocations - before.allocations,
         "task_open_bytes": task_open_bytes,
+        "process": process.map(|process| process.json(before.live_bytes)),
     });
     Ok(Counted {
         body,
@@ -261,6 +278,106 @@ fn timed(
     done.insert("counted".into(), counted.memory);
     done.insert("runs".into(), Value::Array(runs));
     (done, Some(counted.answer))
+}
+
+/// The process's memory over a run, as the OS counts it: the physical footprint, and resident
+/// pages, which also hold the pages the allocator has freed and the OS may take back.
+#[derive(Clone, Copy, Debug, Default)]
+struct Process {
+    footprint_start: u64,
+    footprint_peak: u64,
+    /// The live heap at the sample of highest footprint.
+    live_at_footprint_peak: usize,
+    resident_start: u64,
+    resident_peak: u64,
+    /// The footprint at the sample of highest resident.
+    footprint_at_resident_peak: u64,
+}
+
+impl Process {
+    fn sample(&mut self, (resident, footprint): (u64, u64)) {
+        if footprint > self.footprint_peak {
+            self.footprint_peak = footprint;
+            self.live_at_footprint_peak = alloc_track::snapshot().live_bytes;
+        }
+        if resident > self.resident_peak {
+            self.resident_peak = resident;
+            self.footprint_at_resident_peak = footprint;
+        }
+    }
+
+    /// The report, with engine bytes counted above `live_before`, the heap at the run's start.
+    fn json(&self, live_before: usize) -> Value {
+        json!({
+            "footprint_start_bytes": self.footprint_start,
+            "footprint_peak_bytes": self.footprint_peak,
+            "engine_at_footprint_peak_bytes":
+                self.live_at_footprint_peak.saturating_sub(live_before),
+            "resident_start_bytes": self.resident_start,
+            "resident_peak_bytes": self.resident_peak,
+            "reclaimable_at_resident_peak_bytes":
+                self.resident_peak.saturating_sub(self.footprint_at_resident_peak),
+        })
+    }
+}
+
+/// Run `work` while another thread samples the process's memory every [`SAMPLE_EVERY`], and
+/// once more when it ends: `None` where the OS does not say.
+fn sampled<T>(work: impl FnOnce() -> T) -> (T, Option<Process>) {
+    let Some((resident_start, footprint_start)) = os_memory() else {
+        return (work(), None);
+    };
+    let done = AtomicBool::new(false);
+    let (out, process) = std::thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let mut process = Process {
+                footprint_start,
+                resident_start,
+                ..Process::default()
+            };
+            while !done.load(Ordering::Relaxed) {
+                os_memory().into_iter().for_each(|now| process.sample(now));
+                std::thread::sleep(SAMPLE_EVERY);
+            }
+            process
+        });
+        let out = {
+            let _stop = Stop(&done);
+            work()
+        };
+        (out, sampler.join())
+    });
+    let process = process.ok().map(|mut process| {
+        os_memory().into_iter().for_each(|now| process.sample(now));
+        process
+    });
+    (out, process)
+}
+
+/// Sets its flag when dropped, so the sampler stops, and the scope ends, even if the run panics.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The process's resident bytes and physical footprint, from the OS.
+#[cfg(target_os = "macos")]
+fn os_memory() -> Option<(u64, u64)> {
+    // SAFETY: `proc_pid_rusage` only writes the struct it is given, and zeroes are a valid one.
+    let info = unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let buffer = (&mut info as *mut libc::rusage_info_v4).cast();
+        (libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, buffer) == 0).then_some(info)
+    }?;
+    Some((info.ri_resident_size, info.ri_phys_footprint))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_memory() -> Option<(u64, u64)> {
+    None
 }
 
 fn report(status: &str, why: String) -> Map<String, Value> {

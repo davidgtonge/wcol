@@ -17,7 +17,8 @@
  * Each query's time comes from the fastest of `RUNS` runs made with `native_bench`'s counting
  * allocator off; its peak memory, allocations and each task's heap at open from one run before
  * those, counting every allocation (counting costs about a microsecond an allocation on ten
- * threads at once). The report's `fields` says which run each of WCOL's fields comes from.
+ * threads at once), with the process's footprint and resident memory as the OS counts them, apart
+ * from engine memory. The report's `fields` says which run each of WCOL's fields comes from.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -101,8 +102,18 @@ type Pipeline = {
   };
 };
 
+/** The process's memory over the counted run, as the OS counts it (`null` where it does not say). */
+type Process = {
+  footprint_start_bytes: number;
+  footprint_peak_bytes: number;
+  engine_at_footprint_peak_bytes: number;
+  resident_start_bytes: number;
+  resident_peak_bytes: number;
+  reclaimable_at_resident_peak_bytes: number;
+};
+
 /** What `native_bench`'s counted run measured. */
-type Counted = { peak_bytes: number; allocations: number; task_open_bytes: number[] };
+type Counted = { peak_bytes: number; allocations: number; task_open_bytes: number[]; process: Process | null };
 
 /** A timed run. */
 type Run = {
@@ -127,7 +138,10 @@ type Outcome =
 
 /** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
 const FIELDS = {
-  counted: "peak_bytes, allocations and task_open_bytes: one run before the timed ones, counting every allocation",
+  counted:
+    "peak_bytes (engine memory), allocations, task_open_bytes, and process (footprint and resident as the OS counts them, " +
+    "sampled every millisecond; the margin is footprint less engine bytes at the footprint peak): one run before the timed " +
+    "ones, counting every allocation",
   timed: "every other field: the fastest of the timed runs, with counting off",
 };
 
@@ -226,6 +240,14 @@ for (const outcome of outcomes) {
     const combineWire = wire.reduce((sum, n) => sum + n, 0);
     const maxOpen = open.reduce((max, n) => (n > max ? n : max), 0);
     console.log(`      task open ${perTask}  max ${mib(maxOpen)}  combine wire ${mib(combineWire)}`);
+  }
+  const proc = outcome.wcol.process;
+  if (proc) {
+    const margin = proc.footprint_peak_bytes - proc.engine_at_footprint_peak_bytes;
+    console.log(
+      `      process footprint ${mib(proc.footprint_start_bytes)} → ${mib(proc.footprint_peak_bytes)} (engine there ${mib(proc.engine_at_footprint_peak_bytes)}, margin ${mib(margin)})` +
+        `  resident ${mib(proc.resident_start_bytes)} → ${mib(proc.resident_peak_bytes)} (reclaimable ${mib(proc.reclaimable_at_resident_peak_bytes)}) MiB`,
+    );
   }
   const p = outcome.wcol.pipeline;
   if (p) {

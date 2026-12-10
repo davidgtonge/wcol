@@ -476,7 +476,8 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
   `native_run --memory`). Grants are outstanding (stage 6, below). Engine memory is measured as
   the allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), but
-  no test checks it against a budget; process memory is not reported yet. **Open point:** the
+  no test checks it against a budget. Process memory is reported apart from it
+  (`native_bench`'s `counted.process`, below). **Open point:** the
   floors overstate what tasks open with, by up to ten times on 500k at four workers (Q8: 521
   MiB of floors, a 56 MiB peak), because a reducer's floor counts its group table at its
   planned target. Which floor each kind declares is decided with stage 6.
@@ -500,7 +501,13 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   - **process memory:** engine memory plus thread stacks, allocator overhead, runtime metadata
     and everything else the process holds, as the OS reports it.
 
-  They differ, and both are reported. Only engine memory is a budget.
+  They differ, and both are reported. Only engine memory is a budget. `native_bench`'s counted
+  run samples the process every millisecond (`counted.process`). Process memory is the
+  physical footprint: its peak, and the engine's bytes there, whose difference is the margin
+  (the process before the run, allocator overhead and stacks, less engine memory not yet
+  touched). Resident pages are reported beside it, with the reclaimable pages at their peak,
+  resident less footprint: on macOS resident does not fall when the engine frees, because the
+  allocator marks freed pages reclaimable and the OS takes them back only when it needs them.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and

@@ -765,6 +765,10 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
     once every frame before it is sent.
   - **A frame is copied twice:** into the kernel, and out of it into the consumer's slot. In one
     process the buffer moves instead.
+  - **Each link's socket has 1 MiB of buffer each way** (`LINK_BUFFER`). The system's default
+    for a Unix socket, 8 KiB on macOS, is smaller than one frame, so each frame crossed in many
+    writes, each waiting on the reader. This kernel memory is outside the budget: at most 2 MiB
+    a link, whatever its edges.
 - **A process that dies fails the run with its cause.**
   - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
     reader stops at `Bye`, and a process exits only once each peer has said it.
@@ -781,6 +785,27 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
   - Proposed global check: each process tells the coordinator when every task it has left
     waits only on crossing ends, and the coordinator fails the run when every process waits so
     with nothing in flight between them.
+- **Measured** (2026-12-11, 6M `hits_subset`, the 33 ClickBench queries planned for four
+  workers, no budget, best of five alternated rounds under the bench lock at load under 3):
+  - **Processes cost little:** one process of four workers takes as long as `run_native` at
+    four (2,127 against 2,110 ms in all). The smallest queries gain about 3 ms a graph, which
+    is starting the process and sending its job.
+  - **Crossings cost:** two processes of two workers take 2,349 ms against one of four's
+    2,141. The hash aggregates whose frames cross most take 1.1 to 1.3 times as long (Q32 sends
+    230 MiB in 12,864 frames: 315 against 274 ms), and use up to 1.44 times the CPU (9.9
+    against 7.9 s over all the queries). Queries that send a few frames to their root are
+    unchanged.
+  - **The link buffers mattered most:** with the system's 8 KiB, the same runs took 2,533 ms,
+    and the links spent four times as long writing and reading (Q32: 750 against 201 ms).
+  - **Placement is even:** the two processes' CPU time is within 13 per cent on every query
+    but Q37 (25 per cent, on 47 ms), though 6M's row groups read 7.8 to 30.2 MiB each. The
+    planner deals each scan's units by the bytes they read, so equal unit counts are close to
+    equal work.
+  - **Engine memory is the same split:** each process reserves about half of one process's
+    peak. Resident memory is higher by each process's own heap and binary: 1,283 against
+    1,092 MiB on Q32.
+  - **Shared memory is not built:** it would save the two copies of each frame, about 460 MiB
+    of copying on Q32, but not the wake per frame.
 - **Tested** (`wcol/tests/runtime/procs.rs`):
   - `run_native`'s answers to every ClickBench query on the hits subset, on 1, 2 and 4
     processes of two workers. Row order is checked as the oracle checks it.

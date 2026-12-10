@@ -6,7 +6,9 @@
 //!   change and its queue insertion happen under it together. It is never held while a task
 //!   steps or a read runs.
 //! - **A worker owns the task it runs.** Dispatch takes the task out of the table and parking
-//!   puts it back, so no lock guards a session, and kernels take none.
+//!   puts it back, so no lock guards a session, and kernels take none. A task that finishes is
+//!   ended by its worker, outside the lock, and only its end goes back: its memory is freed
+//!   before it counts as finished.
 //! - **A place in the submission queue is reserved before a read is taken.** A task that finds
 //!   none is not given the read, waits for room and parks; a freed place wakes every waiting
 //!   task. The read's buffer, the scan's own, is lent with the read and comes back with its
@@ -25,8 +27,8 @@ use std::time::{Duration, Instant};
 use super::claims::Claims;
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
 use super::{
-    earliest_tier, read, task_error, Completion, Host, NativeError, Read, Run, Source, SplitMix,
-    Task, Wait, Waited,
+    earliest_tier, ended, read, task_error, Completion, Ended, Host, NativeError, Read, Run, Slot,
+    Source, SplitMix, Task, Wait, Waited,
 };
 
 /// The threaded executor's settings.
@@ -62,14 +64,14 @@ pub(super) fn run<W: Write + Send>(
     claims: Claims,
     sources: &[Source],
     threads: Threads,
-) -> Result<(Vec<Task<W>>, Waited), NativeError> {
+) -> Result<(Vec<Ended<W>>, Waited), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
     let shared = Shared {
         tiers: tasks.iter().map(|task| task.ports.tier).collect(),
         state: Mutex::new(State {
             run: vec![Run::Queued; count],
-            tasks: tasks.into_iter().map(|task| Some(Box::new(task))).collect(),
+            tasks: tasks.into_iter().map(Slot::Parked).collect(),
             ready: (0..count).collect(),
             completions: (0..count).map(|_| VecDeque::new()).collect(),
             claims,
@@ -109,21 +111,13 @@ pub(super) fn run<W: Write + Send>(
     if let Some(failed) = state.failed {
         return Err(failed);
     }
-    // Each worker puts its task back before it leaves, and the scope has joined them all.
-    let tasks: Option<Vec<Task<W>>> = state
-        .tasks
-        .into_iter()
-        .map(|task| task.map(|task| *task))
-        .collect();
-    let held = BadTransition {
-        from: Run::Finished,
-        to: "the run's end, while a worker holds it",
-    };
+    // Each worker puts its task, or its end, back before it leaves, and the scope has joined
+    // them all.
     let waited = Waited {
         idle: state.idle,
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
-    Ok((tasks.ok_or(NativeError::Scheduler(held))?, waited))
+    Ok((ended(state.tasks)?, waited))
 }
 
 struct Shared<'a, W> {
@@ -148,8 +142,7 @@ struct Shared<'a, W> {
 /// Everything the mutex guards.
 struct State<W> {
     run: Vec<Run>,
-    /// Each task while no worker runs it.
-    tasks: Vec<Option<Box<Task<W>>>>,
+    tasks: Vec<Slot<W>>,
     ready: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     claims: Claims,
@@ -218,10 +211,13 @@ fn work<W: Write>(shared: &Shared<W>) {
         let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
             if state.running == 0 && state.free_places == shared.places {
                 // No task runs, none is ready and no I/O is outstanding: nothing can wake one.
-                let waiting: Vec<(u32, Wait)> = (0..state.run.len())
-                    .filter(|at| state.run[*at] != Run::Finished)
-                    .filter_map(|at| state.tasks[at].as_ref())
-                    .map(|task| (task.id, task.wait()))
+                let waiting: Vec<(u32, Wait)> = state
+                    .tasks
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Parked(task) => Some((task.id, task.wait())),
+                        Slot::Running | Slot::Ended(_) => None,
+                    })
                     .collect();
                 shared.fail(&mut state, NativeError::Stalled { waiting });
                 return;
@@ -237,14 +233,15 @@ fn work<W: Write>(shared: &Shared<W>) {
         let at = state.ready.swap_remove(index);
         let held = start(state.run[at]).map(|run| {
             state.run[at] = run;
-            state.tasks[at].take()
+            std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
         let mut task = match held {
-            Ok(Some(task)) => task,
-            Ok(None) => {
+            Ok(Slot::Parked(task)) => task,
+            Ok(other) => {
+                state.tasks[at] = other;
                 let bad = BadTransition {
                     from: Run::Queued,
-                    to: "start, while another worker holds it",
+                    to: "start, while another worker holds it or once ended",
                 };
                 shared.fail(&mut state, bad.into());
                 return;
@@ -257,13 +254,27 @@ fn work<W: Write>(shared: &Shared<W>) {
         state.running += 1;
         drop(state);
         state = run_task(shared, at, &mut task);
-        state.tasks[at] = Some(task);
+        if state.run[at] == Run::Finished {
+            drop(state);
+            let end = task.end();
+            state = shared.lock();
+            match end {
+                Ok(end) => state.tasks[at] = Slot::Ended(end),
+                Err(error) => shared.fail(&mut state, error),
+            }
+            state.unfinished -= 1;
+            if state.unfinished == 0 {
+                shared.end(&mut state);
+            }
+        } else {
+            state.tasks[at] = Slot::Parked(task);
+        }
         state.running -= 1;
     }
 }
 
 /// Run task `at` until it is blocked, again while an event came as it ran, and set its run
-/// state: the scheduling state, locked.
+/// state: the scheduling state, locked. A finished task is the caller's to end.
 fn run_task<'s, W: Write>(
     shared: &'s Shared<W>,
     at: usize,
@@ -283,12 +294,6 @@ fn run_task<'s, W: Write>(
                 if next == Run::Running {
                     // Woken while it ran: run it again, with the lock released.
                     continue;
-                }
-                if next == Run::Finished {
-                    state.unfinished -= 1;
-                    if state.unfinished == 0 {
-                        shared.end(&mut state);
-                    }
                 }
             }
             Err(error) => shared.fail(&mut state, error),

@@ -16,6 +16,8 @@
 //!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
 //!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
 //!   task, in a directory per run ([`spill`]).
+//! - **A task's memory goes when it ends:** its session, edge ends and spill file are dropped
+//!   then, not when the graph ends, and only what it measured is kept ([`Ended`]).
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
@@ -224,7 +226,7 @@ pub fn run_native<W: Write + Send>(
         ),
         Executor::Threads(threads) => threads::run(tasks, claims, sources, threads)?,
     };
-    let run = finish_run(tasks, open_time, waited)?;
+    let run = finish_run(tasks, open_time, waited);
     spill_dir.remove().map_err(NativeError::Graph)?;
     Ok(run)
 }
@@ -342,12 +344,8 @@ fn connect<W>(tasks: &mut [Task<W>], wires: &[Wire]) -> Result<(), NativeError> 
     Ok(())
 }
 
-/// What the run measured, and each sink's writer, flushed.
-fn finish_run<W: Write>(
-    tasks: Vec<Task<W>>,
-    open_time: Duration,
-    waited: Waited,
-) -> Result<NativeRun<W>, NativeError> {
+/// What the run measured, from its tasks' ends in plan order, and each sink's writer.
+fn finish_run<W>(tasks: Vec<Ended<W>>, open_time: Duration, waited: Waited) -> NativeRun<W> {
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -362,21 +360,67 @@ fn finish_run<W: Write>(
         task_pipeline: Vec::with_capacity(tasks.len()),
     };
     for task in tasks {
-        let stats = task.session.pipeline_stats();
-        run.pipeline.absorb(stats);
-        run.task_pipeline.push(stats);
-        run.step_time.push(task.step_time);
-        run.task_open_bytes.push(task.open_bytes);
-        run.edge_time += task.edge_time;
-        run.edge_moves += task.edge_moves;
-        run.spilled_bytes += task.spill.bytes;
-        if let Some(mut out) = task.sink {
-            out.flush()
-                .map_err(|err| task_error(task.id, format!("sink: {err}")))?;
+        run.pipeline.absorb(task.pipeline);
+        run.task_pipeline.push(task.pipeline);
+        run.step_time.push(task.measured.step_time);
+        run.task_open_bytes.push(task.measured.open_bytes);
+        run.edge_time += task.measured.edge_time;
+        run.edge_moves += task.measured.edge_moves;
+        run.spilled_bytes += task.spilled_bytes;
+        if let Some(out) = task.sink {
             run.sinks.push(SinkOutput { task: task.id, out });
         }
     }
-    Ok(run)
+    run
+}
+
+/// A task in an executor's table. The table is allocated once and its slots are replaced in
+/// place, so a slot as large as its largest variant costs nothing per move, where boxing one
+/// would allocate per task.
+#[allow(clippy::large_enum_variant)]
+enum Slot<W> {
+    /// Unfinished, and no thread runs it.
+    Parked(Task<W>),
+    /// A worker runs it.
+    Running,
+    Ended(Ended<W>),
+}
+
+/// Every task's end, in plan order: the run's end, when no task is left unfinished.
+fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
+    let unfinished = |from, to| NativeError::Scheduler(BadTransition { from, to });
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Slot::Ended(ended) => Ok(ended),
+            Slot::Parked(_) => Err(unfinished(Run::Idle, "the run's end, unfinished")),
+            Slot::Running => Err(unfinished(
+                Run::Running,
+                "the run's end, while a worker holds it",
+            )),
+        })
+        .collect()
+}
+
+/// What a task measured, kept past its end.
+#[derive(Clone, Copy, Debug, Default)]
+struct Measured {
+    step_time: Duration,
+    edge_time: Duration,
+    /// Buffers its input ports took.
+    edge_moves: u64,
+    /// Live heap this session added when it opened.
+    open_bytes: u64,
+}
+
+/// A task that ended: what it measured, and a sink's writer, flushed. Its session, edge ends
+/// and spill file went when it ended.
+struct Ended<W> {
+    id: u32,
+    measured: Measured,
+    pipeline: PipelineStats,
+    spilled_bytes: u64,
+    sink: Option<W>,
 }
 
 /// One task: its session and edge ends, which only the thread running it touches, and what it
@@ -390,12 +434,7 @@ struct Task<W> {
     spill: Spill,
     /// Where a sink writes its output.
     sink: Option<W>,
-    step_time: Duration,
-    edge_time: Duration,
-    /// Buffers its input ports took.
-    edge_moves: u64,
-    /// Live heap this session added when it opened.
-    open_bytes: u64,
+    measured: Measured,
 }
 
 /// A read a task submitted, by source and byte range, and where its bytes land.
@@ -466,11 +505,43 @@ impl<W: Write> Task<W> {
             ins: Vec::new(),
             spill,
             sink,
-            step_time: Duration::ZERO,
-            edge_time: Duration::ZERO,
-            edge_moves: 0,
-            open_bytes,
+            measured: Measured {
+                open_bytes,
+                ..Measured::default()
+            },
         }
+    }
+
+    /// End the finished task: keep what it measured and its sink's writer, flushed, and free
+    /// the rest now. Nothing is in flight once a task finishes: its reads are applied, its
+    /// spill ops completed, and the ends of its edges sent.
+    fn end(self) -> Result<Ended<W>, NativeError> {
+        let Task {
+            id,
+            session,
+            spill,
+            sink,
+            measured,
+            ..
+        } = self;
+        let pipeline = session.pipeline_stats();
+        drop(session);
+        let fail = |error: String| task_error(id, error);
+        let spilled_bytes = spill.end().map_err(fail)?;
+        let sink = match sink {
+            Some(mut out) => {
+                out.flush().map_err(|err| fail(format!("sink: {err}")))?;
+                Some(out)
+            }
+            None => None,
+        };
+        Ok(Ended {
+            id,
+            measured,
+            pipeline,
+            spilled_bytes,
+            sink,
+        })
     }
 
     /// Run while the task makes progress: whether it finished, every output taken and every
@@ -482,7 +553,7 @@ impl<W: Write> Task<W> {
             progress |= self.move_edges(&mut wakes)?;
             let stepped = Instant::now();
             let status = self.session.step(STEP_WORK);
-            self.step_time += stepped.elapsed();
+            self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
                 let error = self.session.error().unwrap_or("failed").to_string();
                 return Err(task_error(self.id, error));
@@ -545,12 +616,12 @@ impl<W: Write> Task<W> {
         for into in &mut self.ins {
             let moved = into.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
-            self.edge_moves += u64::from(moved.carried);
+            self.measured.edge_moves += u64::from(moved.carried);
             if moved.wake {
                 wakes.push(into.from);
             }
         }
-        self.edge_time += moving.elapsed();
+        self.measured.edge_time += moving.elapsed();
         if let Some(sink) = &mut self.sink {
             let bytes = self.session.output(0);
             if !bytes.is_empty() {

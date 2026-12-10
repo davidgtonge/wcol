@@ -125,6 +125,18 @@ impl Spill {
             .map_err(|err| format!("spill read of run {key}: {err}"))
     }
 
+    /// The task has ended: remove its file, the host's sweep of its runs (hosting decision 3),
+    /// and say how many bytes it spilled.
+    pub fn end(self) -> Result<u64, String> {
+        if self.file.is_some() {
+            let path = self.path();
+            drop(self.file);
+            fs::remove_file(&path)
+                .map_err(|err| format!("spill file {}: {err}", path.display()))?;
+        }
+        Ok(self.bytes)
+    }
+
     fn path(&self) -> PathBuf {
         dir(self.run).join(format!("task-{}.runs", self.task))
     }

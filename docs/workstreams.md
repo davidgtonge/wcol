@@ -6,23 +6,24 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round one (A to F) and round two's D and G (steps 1 to 4) merged (2026-12-10), not pushed.
+Local `main` after round one (A to F) and round two's B, D and G (steps 1 to 4) merged (2026-12-10), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 38,577 lines (38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 810 pass |
+| Production Rust (`npm run loc`) | 38,564 lines (38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 811 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 883,514 bytes, 346,989 gzipped (D's top-k adds 13,129) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 881,990 bytes, 346,728 gzipped (D's top-k adds 13,129; B takes 1,524) |
 | Native bench, 500k subset, one thread | 424 ms; DuckDB 272 ms (1.56 times) |
 | Native bench, 2M subset, one thread | 1,840 ms; DuckDB 1,213 ms (1.52 times) |
 | Scaling, 2M subset (`npm run bench:scaling`) | WCOL 1.92 times at 4 threads, 1.71 at 8; DuckDB 2.21 and 2.88 |
 | Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run in 181 s of query time; 37.5 GiB spilled; 573 MiB peak resident; answers match DuckDB's cached ones (Q24 by a tie, below) |
 
 The two one-thread bench rows are round one's, on a quiet machine, as sums of per-query medians
-of three runs; after D and G, at load 6 to 7, they measured 574 against 373 ms (500k) and 2,099
-against 1,269 ms (2M), with the same answers and peaks. On 2M, plans
+of three runs. After B, D and G, at load 9 to 12, they measured 533 against 345 ms (500k) and
+2,380 against 1,544 ms (2M), 1.54 times both; 2M's peaks summed over the 33 queries fell from
+2,284 to 2,119 MiB, its largest from 306 to 298 MiB. On 2M, plans
 that run hash reducers take 1.85 times DuckDB's time, and the others 0.96 times. An earlier 2M
 run (4,093 against 3,534 ms) was taken at load average 19, which slowed DuckDB's threads more
 than WCOL's one: compare against these figures, not that one.
@@ -91,7 +92,8 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   them. G's grants then count what is left.
 - The scheduler's wake vector per dispatch: F measures its allocations; G changes it only if
   that measurement justifies it. No other scheduler changes until a measurement needs one.
-- **Merged:** D (`22aa7a5`) and G's steps 1 to 4 (`53ddf03`). G's step 5, grants, is next.
+- **Merged:** D (`22aa7a5`), G's steps 1 to 4 (`53ddf03`) and B (`f18364c`). G's step 5, grants,
+  and D's stale finaliser floors are next.
 - **Ties at a LIMIT.** The oracle breaks ties by every output column, assuming WCOL keeps the
   smallest output values among tied rows. WCOL's row sort keeps input order among equal keys
   (`kernels/sort/mod.rs`), so when ties straddle the cut, which rows come back can depend on

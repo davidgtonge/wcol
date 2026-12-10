@@ -593,3 +593,55 @@ fn whole_group_distinct_is_ranked_on_reducers() {
         None
     );
 }
+
+#[test]
+fn only_a_root_on_the_coordinators_slot_writes_the_json() {
+    let footer = flat_footer();
+    let config = PhysicalPlannerConfig::default();
+    let columns = vec![ResultColumn {
+        name: "s".into(),
+        column: 0,
+    }];
+    let (mut colocated, plan) =
+        plan_query_graph("SELECT SUM(a) FROM flat", "flat", &footer, 2, 8, &config).unwrap();
+    let programs = (0..2)
+        .map(|node| NodeProgram {
+            node: NodeId(node),
+            program: scans(&colocated)[0].clone(),
+            request_count: 1,
+            fetched_bytes: 80_000,
+            work: None,
+        })
+        .collect();
+    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
+    let mut on_node = build_aggregate_graph(programs, &plan, &config, steps).unwrap();
+    let node_wire = encode_execution_plan_wire(&on_node);
+    write_json_at_root(&mut on_node, &columns, 5).unwrap();
+    assert_eq!(
+        encode_execution_plan_wire(&on_node),
+        node_wire,
+        "a root on a node keeps sending row frames"
+    );
+
+    write_json_at_root(&mut colocated, &columns, 5).unwrap();
+    let ExecutionPlan::Graph { root_output, .. } = &colocated else {
+        panic!("expected a graph");
+    };
+    assert_eq!(*root_output, RootOutputKind::Json);
+    assert_eq!(
+        root_program(&colocated).steps.last(),
+        Some(&CoordinatorStep::Json {
+            columns: columns.clone(),
+            row_cap: 5
+        })
+    );
+    let text = r#"{"columns":["s"],"rows":[[1]]}"#;
+    assert_eq!(
+        result_json(&colocated, &columns, text.as_bytes(), 5).unwrap(),
+        text
+    );
+    assert!(
+        write_json_at_root(&mut colocated, &columns, 5).is_err(),
+        "a root writes the json once"
+    );
+}

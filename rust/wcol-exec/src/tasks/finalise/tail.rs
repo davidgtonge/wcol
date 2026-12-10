@@ -1,6 +1,7 @@
 //! The row tail: a finaliser's coordinator steps over its final values, then the sink they
 //! name, as direct calls (`wcol-aggregate/docs/one-host.md`, stage 4): the kernels in plan
-//! order, writing through the scan task's sink ([`RowSink`]).
+//! order, writing through the scan task's sink ([`RowSink`]): row frames, Parquet, or, on the
+//! coordinator's slot, client JSON.
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
 //! sort holds them all until the end. So does a late read's
@@ -88,6 +89,10 @@ impl Tail {
                     tail.sink =
                         RowSink::parquet(export_sink_columns(columns), *target_row_group_rows)
                             .map_err(failed)?;
+                }
+                #[cfg(feature = "coordinator")]
+                CoordinatorStep::Json { columns, row_cap } => {
+                    tail.sink = RowSink::json(columns.clone(), *row_cap);
                 }
             }
         }

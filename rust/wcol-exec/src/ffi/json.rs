@@ -19,10 +19,11 @@ thread_local! {
     static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Result JSON (`{"columns":[..],"rows":[[..],..]}`) at the client edge. `columns` is the
-/// result-column trailer of the planner's `wcol_plan_query` output. `data` is the root task's
-/// WCS1 row frames. `row_cap` (`0`: none) bounds the rows printed; a capped body carries
-/// `"truncated":true`.
+/// Result JSON (`{"columns":[..],"rows":[[..],..]}`) at the client edge, from a root that sends
+/// row frames: one on a node, or a footer answer (a root on the coordinator's slot writes the
+/// JSON itself). `columns` is the result-column trailer of the planner's job graph. `data` is
+/// the root task's WCS1 row frames. `row_cap` (`0`: none) bounds the rows printed; a capped
+/// body carries `"truncated":true`.
 /// Returns the byte length (read it at [`wcol_result_output_ptr`]), or `0` with the last error.
 #[no_mangle]
 pub unsafe extern "C" fn wcol_result_json(

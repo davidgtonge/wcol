@@ -283,6 +283,7 @@ async function hashJobResult(
       if (options.uploadParquetRoot) return { ...base, outputs: [await options.uploadParquetRoot(bytes, plan.rootTaskId)] };
       return { ...base, parquet: bytes };
     case "rows":
+    case "json":
       return { ...base, rows: bytes };
   }
 }

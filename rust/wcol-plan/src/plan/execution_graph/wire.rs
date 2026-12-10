@@ -72,6 +72,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             out.push(match root_output {
                 RootOutputKind::Rows => 0,
                 RootOutputKind::Parquet => 1,
+                RootOutputKind::Json => 2,
             });
             if use_v3 {
                 encode_output_trailer(&mut out, output.as_ref(), finalizer);

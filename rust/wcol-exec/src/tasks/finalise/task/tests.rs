@@ -244,6 +244,56 @@ fn a_projection_sort_and_limit_equal_their_golden() {
     }
 }
 
+/// A root on the coordinator's slot writes the client JSON itself: the body the coordinator
+/// prints from the same steps' row frames, across several output slots, capped or not.
+#[cfg(feature = "coordinator")]
+#[test]
+fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
+    use crate::tasks::finalise::json::{rows_json, ResultColumn};
+    let inputs = scans(GROUPS, 3, 5000);
+    let columns: Vec<ResultColumn> = [("region", 1), ("url", 0), ("n", 2), ("max", 5)]
+        .into_iter()
+        .map(|(name, column)| ResultColumn {
+            name: name.into(),
+            column,
+        })
+        .collect();
+    for row_cap in [0, 7, 100_000] {
+        let mut steps = vec![CoordinatorStep::Sort(vec![sort(2, true), sort(0, false)])];
+        if row_cap > 0 {
+            steps.push(CoordinatorStep::Limit {
+                skip: 0,
+                fetch: Some(u64::from(row_cap) + 1),
+            });
+        }
+        let frames = assert_tail_rows(steps.clone(), &inputs);
+        let printed = rows_json(&columns, &frames, row_cap).unwrap();
+        assert!(
+            row_cap == 7 || printed.len() > 20_000,
+            "the body spans output slots"
+        );
+        steps.push(CoordinatorStep::Json {
+            columns: columns.clone(),
+            row_cap,
+        });
+        assert_eq!(
+            String::from_utf8(assert_tail_rows(steps, &inputs)).unwrap(),
+            printed
+        );
+        assert_eq!(printed.ends_with(",\"truncated\":true}"), row_cap == 7);
+    }
+}
+
+/// A merging finaliser's output for GROUPS over `inputs`, then `steps`.
+#[cfg(feature = "coordinator")]
+fn assert_tail_rows(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
+    let p = FinaliseProgram {
+        steps,
+        ..program(GROUPS)
+    };
+    v2_rows_of(&p, inputs, no_spill).unwrap()
+}
+
 /// GROUP BY REGION, COUNT(*) and SUM(PRICE), and the Parquet step writing all three.
 fn parquet_query() -> (Query, CoordinatorStep) {
     let q = query(&[REGION], || {

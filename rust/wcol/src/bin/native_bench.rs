@@ -4,11 +4,13 @@
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}']
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}'] \
+//!     [--memory BYTES]
 //! ```
 //! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
-//! request would carry them.
+//! request would carry them. With `--memory`, a graph whose tasks' floors exceed it is refused
+//! before any task opens.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it; with each run's time, the
 //! process's CPU time, peak engine memory (live heap above the run's start), spilled bytes,
@@ -48,6 +50,7 @@ struct Args {
     nodes: u32,
     executor: Executor,
     hints: Map<String, Value>,
+    budget: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +60,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = 1;
     let mut executor = Executor::Single(Order::Tiers);
     let mut hints = Map::new();
+    let mut budget = None;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -72,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
                     workers => Executor::Threads(Threads::new(workers)),
                 }
             }
+            "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--hints" => {
                 hints = args
                     .next()
@@ -86,7 +91,8 @@ fn parse_args() -> Result<Args, String> {
         return Err("--runs and --nodes must be positive".into());
     }
     let path = path.ok_or(
-        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON]",
+        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON] \
+         [--memory BYTES]",
     )?;
     Ok(Args {
         path,
@@ -94,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
         nodes,
         executor,
         hints,
+        budget,
     })
 }
 
@@ -166,7 +173,13 @@ fn bench(
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
         let (started, cpu) = (Instant::now(), cpu_time());
-        let ran = match run_job(&[Source::File(file)], &request, &job, args.executor, None) {
+        let ran = match run_job(
+            &[Source::File(file)],
+            &request,
+            &job,
+            args.executor,
+            args.budget,
+        ) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };

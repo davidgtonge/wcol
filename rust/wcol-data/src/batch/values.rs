@@ -1,0 +1,212 @@
+//! A column's numbers at their physical width: lent ([`IntValues`], [`FloatValues`]) and
+//! owned ([`IntVec`], [`FloatVec`]). Scans, kernels and owned batches keep them so; only row
+//! frames widen them, as they are encoded (`projection`).
+
+use std::ops::Range;
+
+/// A column's integers at their physical width, each read as an `i64`: INT64, INT32, and
+/// booleans a byte each (0 or 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IntValues<'a> {
+    I64(&'a [i64]),
+    I32(&'a [i32]),
+    Bools(&'a [u8]),
+}
+
+impl<'a> IntValues<'a> {
+    pub fn len(self) -> usize {
+        match self {
+            Self::I64(v) => v.len(),
+            Self::I32(v) => v.len(),
+            Self::Bools(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Row `row`'s value. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, row: usize) -> i64 {
+        match self {
+            Self::I64(v) => v[row],
+            Self::I32(v) => i64::from(v[row]),
+            Self::Bools(v) => i64::from(v[row]),
+        }
+    }
+
+    /// Each row's value, widened as it is read.
+    pub fn iter(self) -> impl Iterator<Item = i64> + 'a {
+        (0..self.len()).map(move |row| self.get(row))
+    }
+
+    /// Rows `rows`, at the same width.
+    pub fn slice(self, rows: Range<usize>) -> Self {
+        match self {
+            Self::I64(v) => Self::I64(&v[rows]),
+            Self::I32(v) => Self::I32(&v[rows]),
+            Self::Bools(v) => Self::Bools(&v[rows]),
+        }
+    }
+}
+
+/// A column's floats at their physical width, each read as an `f64`: DOUBLE and FLOAT.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FloatValues<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+}
+
+impl<'a> FloatValues<'a> {
+    pub fn len(self) -> usize {
+        match self {
+            Self::F64(v) => v.len(),
+            Self::F32(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Row `row`'s value. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, row: usize) -> f64 {
+        match self {
+            Self::F64(v) => v[row],
+            Self::F32(v) => f64::from(v[row]),
+        }
+    }
+
+    /// Each row's value, widened as it is read.
+    pub fn iter(self) -> impl Iterator<Item = f64> + 'a {
+        (0..self.len()).map(move |row| self.get(row))
+    }
+
+    /// Rows `rows`, at the same width.
+    pub fn slice(self, rows: Range<usize>) -> Self {
+        match self {
+            Self::F64(v) => Self::F64(&v[rows]),
+            Self::F32(v) => Self::F32(&v[rows]),
+        }
+    }
+}
+
+/// Integers owned at the width [`IntValues`] lends them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IntVec {
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    Bools(Vec<u8>),
+}
+
+impl IntVec {
+    /// A copy of `values`, at their width.
+    pub fn copy(values: IntValues<'_>) -> Self {
+        match values {
+            IntValues::I64(v) => Self::I64(v.to_vec()),
+            IntValues::I32(v) => Self::I32(v.to_vec()),
+            IntValues::Bools(v) => Self::Bools(v.to_vec()),
+        }
+    }
+
+    /// None yet, at `values`' width.
+    pub fn empty_like(values: IntValues<'_>) -> Self {
+        match values {
+            IntValues::I64(_) => Self::I64(Vec::new()),
+            IntValues::I32(_) => Self::I32(Vec::new()),
+            IntValues::Bools(_) => Self::Bools(Vec::new()),
+        }
+    }
+
+    /// Append `values`' row `row`, which must be of this width.
+    pub fn push(&mut self, values: IntValues<'_>, row: usize) -> Result<(), String> {
+        match (self, values) {
+            (Self::I64(v), IntValues::I64(from)) => v.push(from[row]),
+            (Self::I32(v), IntValues::I32(from)) => v.push(from[row]),
+            (Self::Bools(v), IntValues::Bools(from)) => v.push(from[row]),
+            _ => return Err("integer columns of different widths".to_string()),
+        }
+        Ok(())
+    }
+
+    /// Zero rows `rows`: a NULL's value.
+    pub fn zero(&mut self, rows: Range<usize>) {
+        match self {
+            Self::I64(v) => v[rows].fill(0),
+            Self::I32(v) => v[rows].fill(0),
+            Self::Bools(v) => v[rows].fill(0),
+        }
+    }
+
+    /// Move rows `rows` to row `to`, as [`slice::copy_within`].
+    pub fn copy_within(&mut self, rows: Range<usize>, to: usize) {
+        match self {
+            Self::I64(v) => v.copy_within(rows, to),
+            Self::I32(v) => v.copy_within(rows, to),
+            Self::Bools(v) => v.copy_within(rows, to),
+        }
+    }
+
+    pub fn view(&self) -> IntValues<'_> {
+        match self {
+            Self::I64(v) => IntValues::I64(v),
+            Self::I32(v) => IntValues::I32(v),
+            Self::Bools(v) => IntValues::Bools(v),
+        }
+    }
+}
+
+/// Floats owned at the width [`FloatValues`] lends them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FloatVec {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+impl FloatVec {
+    pub fn copy(values: FloatValues<'_>) -> Self {
+        match values {
+            FloatValues::F64(v) => Self::F64(v.to_vec()),
+            FloatValues::F32(v) => Self::F32(v.to_vec()),
+        }
+    }
+
+    pub fn empty_like(values: FloatValues<'_>) -> Self {
+        match values {
+            FloatValues::F64(_) => Self::F64(Vec::new()),
+            FloatValues::F32(_) => Self::F32(Vec::new()),
+        }
+    }
+
+    pub fn push(&mut self, values: FloatValues<'_>, row: usize) -> Result<(), String> {
+        match (self, values) {
+            (Self::F64(v), FloatValues::F64(from)) => v.push(from[row]),
+            (Self::F32(v), FloatValues::F32(from)) => v.push(from[row]),
+            _ => return Err("float columns of different widths".to_string()),
+        }
+        Ok(())
+    }
+
+    pub fn zero(&mut self, rows: Range<usize>) {
+        match self {
+            Self::F64(v) => v[rows].fill(0.0),
+            Self::F32(v) => v[rows].fill(0.0),
+        }
+    }
+
+    pub fn copy_within(&mut self, rows: Range<usize>, to: usize) {
+        match self {
+            Self::F64(v) => v.copy_within(rows, to),
+            Self::F32(v) => v.copy_within(rows, to),
+        }
+    }
+
+    pub fn view(&self) -> FloatValues<'_> {
+        match self {
+            Self::F64(v) => FloatValues::F64(v),
+            Self::F32(v) => FloatValues::F32(v),
+        }
+    }
+}

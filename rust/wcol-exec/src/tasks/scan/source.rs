@@ -20,7 +20,7 @@ use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{DictRef, DictionaryValues, WcolBatch, WcolColumn};
+use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::ScanSource;
 
@@ -620,7 +620,7 @@ fn lend<'s>(
     if let Some(ids) = row_ids {
         views.push(WcolColumn::I64 {
             column: ids.column,
-            values: &ids.ids[..batch.rows],
+            values: IntValues::I64(&ids.ids[..batch.rows]),
             nulls: &ids.present[..batch.rows],
         });
     }

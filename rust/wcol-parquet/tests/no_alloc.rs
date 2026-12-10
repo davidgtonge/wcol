@@ -65,7 +65,10 @@ const BYTES: usize = 1 << 20;
 /// One read's output buffers, for every type.
 struct Buffers {
     present: Vec<u8>,
+    bools: Vec<u8>,
+    int32: Vec<i32>,
     int64: Vec<i64>,
+    float: Vec<f32>,
     double: Vec<f64>,
     ids: Vec<u32>,
     ends: Vec<u32>,
@@ -78,7 +81,10 @@ impl Buffers {
     fn new() -> Self {
         Self {
             present: vec![0; ROWS],
+            bools: vec![0; ROWS],
+            int32: vec![0; ROWS],
             int64: vec![0; ROWS],
+            float: vec![0.0; ROWS],
             double: vec![0.0; ROWS],
             ids: vec![0; ROWS],
             ends: vec![0; ROWS],
@@ -93,10 +99,11 @@ impl Buffers {
         self.used = 0;
         let out = match (ids, physical) {
             (true, _) => Out::Ids(&mut self.ids),
-            (_, Physical::Boolean | Physical::Int32 | Physical::Int64) => {
-                Out::Int64(&mut self.int64)
-            }
-            (_, Physical::Float | Physical::Double) => Out::Double(&mut self.double),
+            (_, Physical::Boolean) => Out::Bools(&mut self.bools),
+            (_, Physical::Int32) => Out::Int32(&mut self.int32),
+            (_, Physical::Int64) => Out::Int64(&mut self.int64),
+            (_, Physical::Float) => Out::Float(&mut self.float),
+            (_, Physical::Double) => Out::Double(&mut self.double),
             (_, _) => Out::Bytes {
                 ends: &mut self.ends,
                 data: &mut self.data,

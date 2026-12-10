@@ -57,8 +57,8 @@ pub fn append(rows: &mut Rows, column: WcolColumn) {
     let present = column.nulls();
     rows.present.extend(present.iter().map(|&p| p != 0));
     match (column, &mut rows.values) {
-        (WcolColumn::I64 { values, .. }, Values::Int(o)) => o.extend(values),
-        (WcolColumn::F64 { values, .. }, Values::Float(o)) => o.extend(values),
+        (WcolColumn::I64 { values, .. }, Values::Int(o)) => o.extend(values.iter()),
+        (WcolColumn::F64 { values, .. }, Values::Float(o)) => o.extend(values.iter()),
         (
             WcolColumn::Utf8 {
                 offsets,

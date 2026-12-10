@@ -8,7 +8,7 @@ use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::SelectionMask;
-use wcol_data::{WcolBatch, WcolColumn};
+use wcol_data::{IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
@@ -319,12 +319,12 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
     let columns = [
         WcolColumn::I64 {
             column: 0,
-            values: &g,
+            values: IntValues::I64(&g),
             nulls: &present,
         },
         WcolColumn::I64 {
             column: 1,
-            values: &v,
+            values: IntValues::I64(&v),
             nulls: &present,
         },
     ];

@@ -293,7 +293,8 @@ fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
 }
 
 /// One aggregate's raw input for a batch, as the scan's columns hold it: row `i`'s value is at
-/// `i`, or for a dictionary column at entry `ids[i]`, and NULL when `present[i]` is zero.
+/// `i`, at the column's physical width, or for a dictionary column at entry `ids[i]`, and NULL
+/// when `present[i]` is zero.
 #[derive(Clone, Copy, Debug)]
 pub enum Input<'a> {
     /// COUNT(*): every row counts.
@@ -301,11 +302,11 @@ pub enum Input<'a> {
     /// A column only COUNT reads, and only whether each value is NULL: a text one, say.
     Present(&'a [u8]),
     Int {
-        values: &'a [i64],
+        values: IntRows<'a>,
         present: &'a [u8],
     },
     Float {
-        values: &'a [f64],
+        values: FloatRows<'a>,
         present: &'a [u8],
     },
     IntDict {
@@ -318,6 +319,79 @@ pub enum Input<'a> {
         entries: FloatEntries<'a>,
         present: &'a [u8],
     },
+}
+
+/// A batch's integers, a row each, at their physical width: INT64, INT32, and booleans a byte
+/// each (0 or 1). Read as `i64`; nothing widens them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntRows<'a> {
+    I64(&'a [i64]),
+    I32(&'a [i32]),
+    Bools(&'a [u8]),
+}
+
+/// A batch's floats, a row each, at their physical width: DOUBLE and FLOAT. Read as `f64`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FloatRows<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+}
+
+/// `$body` with `$v` bound to the slice an [`IntRows`] or [`FloatRows`] holds, whatever its
+/// width: one match outside a loop, so the loop is compiled for each width rather than
+/// matching each row. The body reads a row as `i64::from(v[i])` or `f64::from(v[i])`, which is
+/// no conversion at all for the 64-bit widths.
+macro_rules! by_width {
+    (IntRows, $rows:expr, |$v:ident| $body:expr) => {
+        match $rows {
+            #[allow(clippy::useless_conversion)]
+            IntRows::I64($v) => $body,
+            IntRows::I32($v) => $body,
+            IntRows::Bools($v) => $body,
+        }
+    };
+    (FloatRows, $rows:expr, |$v:ident| $body:expr) => {
+        match $rows {
+            #[allow(clippy::useless_conversion)]
+            FloatRows::F64($v) => $body,
+            FloatRows::F32($v) => $body,
+        }
+    };
+}
+
+impl IntRows<'_> {
+    /// Row `i`'s value. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, i: usize) -> i64 {
+        by_width!(IntRows, self, |v| i64::from(v[i]))
+    }
+
+    fn same(self, other: Self) -> bool {
+        use core::ptr::eq;
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => eq(a, b),
+            (Self::I32(a), Self::I32(b)) => eq(a, b),
+            (Self::Bools(a), Self::Bools(b)) => eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl FloatRows<'_> {
+    /// Row `i`'s value. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, i: usize) -> f64 {
+        by_width!(FloatRows, self, |v| f64::from(v[i]))
+    }
+
+    fn same(self, other: Self) -> bool {
+        use core::ptr::eq;
+        match (self, other) {
+            (Self::F64(a), Self::F64(b)) => eq(a, b),
+            (Self::F32(a), Self::F32(b)) => eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// A dictionary's integers as their Parquet page holds them, little-endian: booleans a byte
@@ -488,10 +562,10 @@ fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
         Present(present) | Float { present, .. } | FloatDict { present, .. } => {
             count_kept(groups, Some(&present[rows]))
         }
-        Int { values, present } => {
-            let values = &values[rows.clone()];
-            fold_needed(need, groups, &present[rows], |i| values[i])
-        }
+        Int { values, present } => by_width!(IntRows, values, |v| {
+            let v = &v[rows.clone()];
+            fold_needed(need, groups, &present[rows], |i| i64::from(v[i]))
+        }),
         IntDict {
             ids,
             entries,
@@ -624,9 +698,9 @@ pub fn update(
         let at = |g: usize| g * row_words + span.start..g * row_words + span.end;
         match input {
             _ if agg == Agg::Sketch => {}
-            Float { values, present } if !ints(agg) => {
-                floats(agg, rows, at, groups, present, offset, |i| values[i])?
-            }
+            Float { values, present } if !ints(agg) => by_width!(FloatRows, values, |v| {
+                floats(agg, rows, at, groups, present, offset, |i| f64::from(v[i]))
+            })?,
             FloatDict {
                 ids,
                 entries,
@@ -681,14 +755,14 @@ fn same(a: Input, b: Input) -> bool {
                 values: v,
                 present: p,
             },
-        ) => eq(values, v) && eq(present, p),
+        ) => values.same(v) && eq(present, p),
         (
             Float { values, present },
             Float {
                 values: v,
                 present: p,
             },
-        ) => eq(values, v) && eq(present, p),
+        ) => values.same(v) && eq(present, p),
         (
             IntDict {
                 ids,
@@ -770,13 +844,13 @@ fn floats(
 fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
     use Input::*;
     let (present, value) = match input {
-        Int { values, present } => (present, values[i]),
+        Int { values, present } => (present, values.get(i)),
         IntDict {
             ids,
             entries,
             present,
         } => (present, entries.get(ids[i] as usize)),
-        Float { values, present } => (present, float_key(values[i]) as i64),
+        Float { values, present } => (present, float_key(values.get(i)) as i64),
         FloatDict {
             ids,
             entries,
@@ -1391,11 +1465,11 @@ mod tests {
             (0, _) if agg == Agg::Count => Input::Rows,
             (1, _) if agg == Agg::Count => Input::Present(present),
             (0, false) => Input::Int {
-                values: &raw.ints,
+                values: IntRows::I64(&raw.ints),
                 present,
             },
             (0, true) => Input::Float {
-                values: &raw.floats,
+                values: FloatRows::F64(&raw.floats),
                 present,
             },
             (1, false) => Input::IntDict {
@@ -1410,7 +1484,7 @@ mod tests {
             },
             // A sketch of floats, or a COUNT of them.
             _ if agg == Agg::Sketch || agg == Agg::Count => Input::Float {
-                values: &raw.floats,
+                values: FloatRows::F64(&raw.floats),
                 present,
             },
             _ => input(agg, raw, 0),
@@ -1550,7 +1624,7 @@ mod tests {
         let ids = [0, 1, 0];
         let values = [5, 7, 9];
         let int = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &[1; 3],
         };
         for (agg, input, full) in [
@@ -1574,7 +1648,7 @@ mod tests {
             (
                 Agg::MaxFloat,
                 Input::Float {
-                    values: &[0.5, 1.5, 2.5],
+                    values: FloatRows::F64(&[0.5, 1.5, 2.5]),
                     present: &[1; 3],
                 },
                 State::Float {
@@ -1607,7 +1681,7 @@ mod tests {
         let values = [5, 1000, 7, 1000, 9];
         let present = [1, 1, 1, 0, 1];
         let int = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &present,
         };
         let (sum, count) = (
@@ -1652,7 +1726,7 @@ mod tests {
             .map(|_| if rng.below(5) == 0 { NO_GROUP } else { 0 })
             .collect();
         let c = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &present,
         };
         let mut aggs = vec![Agg::SumInt; 90];
@@ -1683,6 +1757,85 @@ mod tests {
         assert_eq!(got, expect);
     }
 
+    /// A column at a narrower width updates as its values widened do: INT32 and booleans as
+    /// `i64`, FLOAT as `f64`, sketches included, and a fold shared between aggregates of one
+    /// input reads it once whatever its width.
+    #[test]
+    fn narrow_inputs_update_as_their_widened_values() {
+        let mut rng = Rng::new(32);
+        let n = 600;
+        let int32: Vec<i32> = (0..n).map(|_| rng.next() as i32).collect();
+        let bools: Vec<u8> = (0..n).map(|_| rng.below(2) as u8).collect();
+        let specials = [f32::NAN, -0.0, 0.0, f32::INFINITY, f32::MIN_POSITIVE];
+        let float32: Vec<f32> = (0..n)
+            .map(|_| match rng.below(4) {
+                0 => specials[rng.below(5) as usize],
+                _ => rng.next() as i32 as f32 / 7.0,
+            })
+            .collect();
+        let present: Vec<u8> = (0..n).map(|_| u8::from(rng.below(6) != 0)).collect();
+        let groups: Vec<u32> = (0..n)
+            .map(|_| match rng.below(7) {
+                0 => NO_GROUP,
+                g => (g as u32 + rng.below(2) as u32) / 3,
+            })
+            .collect();
+        let int_cases: [(IntRows, Vec<i64>); 2] = [
+            (
+                IntRows::I32(&int32),
+                int32.iter().map(|&v| v.into()).collect(),
+            ),
+            (
+                IntRows::Bools(&bools),
+                bools.iter().map(|&v| v.into()).collect(),
+            ),
+        ];
+        let int_aggs = [
+            Agg::SumInt,
+            Agg::MinInt,
+            Agg::MaxInt,
+            Agg::Count,
+            Agg::Sketch,
+        ];
+        for (narrow, wide) in &int_cases {
+            let at = |values| Input::Int {
+                values,
+                present: &present,
+            };
+            let same = |aggs: &[Agg], offsets: &[i8]| {
+                let rw = row_words(aggs);
+                let rows = |input: Input| {
+                    let inputs: Vec<_> = offsets.iter().map(|&k| (input, k)).collect();
+                    let mut rows = vec![0; rw * 3];
+                    let mut arena = Arena::new(1 << 16).unwrap();
+                    update(aggs, &mut rows, rw, &groups, &inputs).unwrap();
+                    let done = update_sketches(aggs, &mut rows, rw, &mut arena, &groups, &inputs);
+                    assert_eq!(done.unwrap(), n);
+                    (rows, arena.bytes().to_vec())
+                };
+                assert_eq!(rows(at(*narrow)), rows(at(IntRows::I64(wide))));
+            };
+            same(&int_aggs, &[0, 3, -2, 0, 0]);
+        }
+        let wide: Vec<f64> = float32.iter().map(|&v| v.into()).collect();
+        let float_aggs = [Agg::SumFloat, Agg::MinFloat, Agg::MaxFloat, Agg::Sketch];
+        let rw = row_words(&float_aggs);
+        let rows = |values| {
+            let input = Input::Float {
+                values,
+                present: &present,
+            };
+            let inputs: Vec<_> = [0, 1, -1, 0].iter().map(|&k| (input, k)).collect();
+            let mut rows = vec![0; rw * 3];
+            let mut arena = Arena::new(1 << 16).unwrap();
+            update(&float_aggs, &mut rows, rw, &groups, &inputs).unwrap();
+            let done = update_sketches(&float_aggs, &mut rows, rw, &mut arena, &groups, &inputs);
+            assert_eq!(done.unwrap(), n);
+            (rows, arena.bytes().to_vec())
+        };
+        assert_eq!(rows(FloatRows::F32(&float32)), rows(FloatRows::F64(&wide)));
+    }
+
     #[test]
     fn a_sketch_update_that_overflows_its_count_stops_at_that_row() {
         let (aggs, values) = ([Agg::Sketch], [5, 7, 9]);
@@ -1691,7 +1844,7 @@ mod tests {
         rows[rw] = MAX_COUNT;
         let mut arena = Arena::new(1 << 16).unwrap();
         let int = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &[1; 3],
         };
         let result = update_sketches(&aggs, &mut rows, rw, &mut arena, &[0, 1, 0], &[(int, 0)]);
@@ -1708,7 +1861,7 @@ mod tests {
         let rw = row_words(&aggs);
         let values: Vec<i64> = (0..64).collect();
         let input = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &[1; 64],
         };
         let inputs = [(input, 0), (Input::Rows, 0), (input, 0)];
@@ -1772,7 +1925,7 @@ mod tests {
     fn inputs_of_the_wrong_type_are_rejected() {
         let mut rows = vec![0; 4];
         let floats = Input::Float {
-            values: &[1.0],
+            values: FloatRows::F64(&[1.0]),
             present: &[1],
         };
         // Nothing changes, not even an aggregate before the one whose input is wrong.

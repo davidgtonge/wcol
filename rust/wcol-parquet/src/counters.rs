@@ -27,6 +27,9 @@ pub struct Counters {
     pub rows_decoded: u64,
     /// Values copied into intermediate buffers (packed strings, resolved dictionary values).
     pub materialized_bytes: u64,
+    /// Bytes of numbers written to batch columns, at their physical width: values read from
+    /// pages, and dictionary ids resolved to values. Rows passed over write none.
+    pub value_bytes: u64,
     /// Batches lent to the host.
     pub batches: u64,
     /// Rows in those batches, for an average batch size.
@@ -57,6 +60,7 @@ impl std::ops::Add for Counters {
             decompressed_bytes: self.decompressed_bytes + rhs.decompressed_bytes,
             rows_decoded: self.rows_decoded + rhs.rows_decoded,
             materialized_bytes: self.materialized_bytes + rhs.materialized_bytes,
+            value_bytes: self.value_bytes + rhs.value_bytes,
             batches: self.batches + rhs.batches,
             batch_rows: self.batch_rows + rhs.batch_rows,
             page_arena_peak: self.page_arena_peak.max(rhs.page_arena_peak),
@@ -89,6 +93,7 @@ mod tests {
             decompressed_bytes: 7,
             rows_decoded: 70,
             materialized_bytes: 8,
+            value_bytes: 12,
             batches: 9,
             batch_rows: 90,
             page_arena_peak: 100,
@@ -106,6 +111,7 @@ mod tests {
             decompressed_bytes: 70,
             rows_decoded: 700,
             materialized_bytes: 80,
+            value_bytes: 120,
             batches: 1,
             batch_rows: 10,
             page_arena_peak: 40,
@@ -125,6 +131,7 @@ mod tests {
                 decompressed_bytes: 77,
                 rows_decoded: 770,
                 materialized_bytes: 88,
+                value_bytes: 132,
                 batches: 10,
                 batch_rows: 100,
                 page_arena_peak: 100,

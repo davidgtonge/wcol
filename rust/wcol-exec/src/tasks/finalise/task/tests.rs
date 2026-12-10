@@ -19,7 +19,7 @@ use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::transport::spill::RUN_PART_BYTES;
 use wcol_data::wcs::{encode_frame, FRAME_END};
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 
 /// The planner's group target, a reducer's and a merging finaliser's.
@@ -455,8 +455,8 @@ fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
             .collect();
         columns.sort_by_key(|&(id, _, _)| id);
         for r in 0..batch.row_count() {
-            let cell = |&(_, values, nulls): &(u32, &[i64], &[u8])| {
-                (nulls.get(r) != Some(&0)).then_some(values[r])
+            let cell = |&(_, values, nulls): &(u32, IntValues, &[u8])| {
+                (nulls.get(r) != Some(&0)).then(|| values.get(r))
             };
             rows.push(columns.iter().map(cell).collect());
         }

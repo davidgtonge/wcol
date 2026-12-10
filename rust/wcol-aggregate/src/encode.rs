@@ -72,7 +72,7 @@ fn encode_agg(
 
 fn int_value(input: Input<'_>, row: usize) -> Result<Option<i64>, AggError> {
     match input {
-        Input::Int { values, present } => Ok((present[row] != 0).then(|| values[row])),
+        Input::Int { values, present } => Ok((present[row] != 0).then(|| values.get(row))),
         Input::IntDict {
             ids,
             entries,
@@ -84,7 +84,7 @@ fn int_value(input: Input<'_>, row: usize) -> Result<Option<i64>, AggError> {
 
 fn float_value(input: Input<'_>, row: usize) -> Result<Option<f64>, AggError> {
     match input {
-        Input::Float { values, present } => Ok((present[row] != 0).then(|| values[row])),
+        Input::Float { values, present } => Ok((present[row] != 0).then(|| values.get(row))),
         Input::FloatDict {
             ids,
             entries,
@@ -97,7 +97,7 @@ fn float_value(input: Input<'_>, row: usize) -> Result<Option<f64>, AggError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agg;
+    use crate::agg::{self, FloatRows, IntRows};
 
     fn present(n: usize) -> Vec<u8> {
         vec![1; n]
@@ -154,7 +154,7 @@ mod tests {
         let present = present(3);
         let inputs = [(
             Input::Int {
-                values: &values,
+                values: IntRows::I64(&values),
                 present: &present,
             },
             2i8,
@@ -189,7 +189,7 @@ mod tests {
             &[Agg::SumInt],
             &[(
                 Input::Int {
-                    values: &values,
+                    values: IntRows::I64(&values),
                     present: &present,
                 },
                 0,
@@ -246,11 +246,11 @@ mod tests {
         let present = [1u8, 0, 1, 1];
         let floats = [1.0, 2.0, 3.0, 4.0];
         let ints = Input::Int {
-            values: &values,
+            values: IntRows::I64(&values),
             present: &present,
         };
         let fs = Input::Float {
-            values: &floats,
+            values: FloatRows::F64(&floats),
             present: &present,
         };
         merged_equals_update(

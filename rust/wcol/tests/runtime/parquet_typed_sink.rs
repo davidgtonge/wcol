@@ -190,8 +190,8 @@ fn cell(column: WcolColumn<'_>, row: usize) -> Cell {
         word
     };
     match column {
-        WcolColumn::I64 { values, .. } => Cell::Int(values[row]),
-        WcolColumn::F64 { values, .. } => Cell::Float(values[row].to_bits()),
+        WcolColumn::I64 { values, .. } => Cell::Int(values.get(row)),
+        WcolColumn::F64 { values, .. } => Cell::Float(values.get(row).to_bits()),
         WcolColumn::Utf8 {
             offsets,
             lengths,

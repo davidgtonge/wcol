@@ -99,14 +99,14 @@ impl ResidentExec {
                         if nulls[row] == 0 {
                             f64::NAN
                         } else {
-                            values[row] as f64
+                            values.get(row) as f64
                         }
                     }
                     WcolColumn::F64 { values, nulls, .. } => {
                         if nulls[row] == 0 {
                             f64::NAN
                         } else {
-                            values[row]
+                            values.get(row)
                         }
                     }
                     WcolColumn::DictId {

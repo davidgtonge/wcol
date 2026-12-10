@@ -87,7 +87,9 @@ mod tests {
         let mut columns = Vec::new();
         let mut cols: Vec<_> = (out.view_with(&mut columns).columns.iter())
             .map(|col| match col {
-                WcolColumn::I64 { column, values, .. } => (*column, values.to_vec()),
+                WcolColumn::I64 { column, values, .. } => {
+                    (*column, values.iter().collect::<Vec<_>>())
+                }
                 _ => panic!("an i64 column"),
             })
             .collect();

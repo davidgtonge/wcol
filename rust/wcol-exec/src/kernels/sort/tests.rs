@@ -51,7 +51,7 @@ fn ids_of(batch: &OwnedWcolBatch) -> Vec<i64> {
     let mut buf = Vec::new();
     let view = batch.view_with(&mut buf);
     match view.columns[0] {
-        WcolColumn::I64 { values, .. } => values.to_vec(),
+        WcolColumn::I64 { values, .. } => values.iter().collect(),
         _ => panic!("id"),
     }
 }

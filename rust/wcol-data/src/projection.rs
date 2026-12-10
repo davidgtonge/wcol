@@ -1,6 +1,6 @@
 //! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
 
-use crate::batch::{WcolBatch, WcolColumn};
+use crate::batch::{FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 
 /// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
@@ -17,15 +17,19 @@ pub const PROJ_NULL_BITMAP: u8 = 1;
 /// All rows valid; no null bytes in section.
 pub const PROJ_NULL_ALL_VALID: u8 = 2;
 
+/// A column to encode. Numbers come at their physical width and are widened here, once, as
+/// they are written: the frame holds integers sign-extended from the narrowest width that
+/// fits them and floats as `f64`, so its readers ([`DecodedProjectionColumn`]) see `i64` and
+/// `f64` whatever the source's width.
 pub enum ProjectionColumn<'a> {
     I64 {
         id: u32,
-        values: &'a [i64],
+        values: IntValues<'a>,
         nulls: &'a [u8],
     },
     F64 {
         id: u32,
-        values: &'a [f64],
+        values: FloatValues<'a>,
         nulls: &'a [u8],
     },
     DictId {
@@ -77,9 +81,19 @@ fn dict_id_value_width(ids: &[u32]) -> u8 {
     }
 }
 
-fn i64_value_width(values: &[i64]) -> u8 {
+/// The narrowest width that holds every one of `values`: a boolean's is a byte, an INT32's
+/// at most four.
+fn int_value_width(values: IntValues<'_>) -> u8 {
+    match values {
+        IntValues::I64(v) => i64_value_width(v.iter().copied()),
+        IntValues::I32(v) => i64_value_width(v.iter().map(|&v| i64::from(v))),
+        IntValues::Bools(_) => 1,
+    }
+}
+
+fn i64_value_width(values: impl Iterator<Item = i64>) -> u8 {
     let mut width = 1u8;
-    for &v in values {
+    for v in values {
         if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
             continue;
         }
@@ -124,8 +138,8 @@ struct ColumnPlan {
     section_len: usize,
 }
 
-fn plan_column_i64(values: &[i64], nulls: &[u8]) -> ColumnPlan {
-    let value_width = i64_value_width(values);
+fn plan_column_i64(values: IntValues<'_>, nulls: &[u8]) -> ColumnPlan {
+    let value_width = int_value_width(values);
     let null_encoding = choose_null_encoding(nulls);
     let values_bytes = values.len() * value_width as usize;
     ColumnPlan {
@@ -137,7 +151,7 @@ fn plan_column_i64(values: &[i64], nulls: &[u8]) -> ColumnPlan {
     }
 }
 
-fn plan_column_f64(values: &[f64], nulls: &[u8]) -> ColumnPlan {
+fn plan_column_f64(values: FloatValues<'_>, nulls: &[u8]) -> ColumnPlan {
     let null_encoding = choose_null_encoding(nulls);
     let values_bytes = values.len() * 8;
     ColumnPlan {
@@ -208,13 +222,13 @@ fn plan_projection_columns(
                 if values.len() != rows || nulls.len() != rows {
                     return Err(WcolError::from("projection columns differ in length"));
                 }
-                plans.push(plan_column_i64(values, nulls));
+                plans.push(plan_column_i64(*values, nulls));
             }
             ProjectionColumn::F64 { values, nulls, .. } => {
                 if values.len() != rows || nulls.len() != rows {
                     return Err(WcolError::from("projection columns differ in length"));
                 }
-                plans.push(plan_column_f64(values, nulls));
+                plans.push(plan_column_f64(*values, nulls));
             }
             ProjectionColumn::DictId { ids, nulls, .. } => {
                 if ids.len() != rows || nulls.len() != rows {
@@ -298,7 +312,7 @@ pub fn projection_columns_for_range<'a>(
                 nulls,
             } => out.push(ProjectionColumn::I64 {
                 id: *column,
-                values: &values[row_start..row_end],
+                values: values.slice(row_start..row_end),
                 nulls: &nulls[row_start..row_end],
             }),
             WcolColumn::F64 {
@@ -307,7 +321,7 @@ pub fn projection_columns_for_range<'a>(
                 nulls,
             } => out.push(ProjectionColumn::F64 {
                 id: *column,
-                values: &values[row_start..row_end],
+                values: values.slice(row_start..row_end),
                 nulls: &nulls[row_start..row_end],
             }),
             WcolColumn::DictId {
@@ -361,12 +375,17 @@ fn write_dict_id(out: &mut [u8], at: usize, width: u8, id: u32) {
     }
 }
 
-fn write_i64(out: &mut [u8], at: usize, width: u8, value: i64) {
-    match width {
-        1 => out[at] = value as i8 as u8,
-        2 => out[at..at + 2].copy_from_slice(&(value as i16).to_le_bytes()),
-        4 => out[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes()),
-        _ => out[at..at + 8].copy_from_slice(&value.to_le_bytes()),
+/// Write `values` back to back at `width` bytes each, which [`int_value_width`] chose to
+/// hold them.
+fn write_ints(out: &mut [u8], width: u8, values: impl Iterator<Item = i64>) {
+    let slots = out.chunks_exact_mut(usize::from(width));
+    for (slot, value) in slots.zip(values) {
+        match width {
+            1 => slot[0] = value as i8 as u8,
+            2 => slot.copy_from_slice(&(value as i16).to_le_bytes()),
+            4 => slot.copy_from_slice(&(value as i32).to_le_bytes()),
+            _ => slot.copy_from_slice(&value.to_le_bytes()),
+        }
     }
 }
 
@@ -452,13 +471,15 @@ fn encode_projection_columns_into(
         let values_bytes = plan.values_bytes;
         match col {
             ProjectionColumn::I64 { values, nulls, .. } => {
-                for (row, &value) in values.iter().enumerate() {
-                    write_i64(
-                        out,
-                        section_offset + row * plan.value_width as usize,
-                        plan.value_width,
-                        value,
-                    );
+                let section = &mut out[section_offset..section_offset + values_bytes];
+                match *values {
+                    IntValues::I64(v) => write_ints(section, plan.value_width, v.iter().copied()),
+                    IntValues::I32(v) => {
+                        write_ints(section, plan.value_width, v.iter().map(|&v| i64::from(v)))
+                    }
+                    IntValues::Bools(v) => {
+                        write_ints(section, plan.value_width, v.iter().map(|&v| i64::from(v)))
+                    }
                 }
                 write_nulls_into(
                     &mut out[section_offset + values_bytes..section_offset + plan.section_len],
@@ -467,9 +488,19 @@ fn encode_projection_columns_into(
                 );
             }
             ProjectionColumn::F64 { values, nulls, .. } => {
-                for (row, &value) in values.iter().enumerate() {
-                    let at = section_offset + row * 8;
-                    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                let section = &mut out[section_offset..section_offset + values_bytes];
+                let slots = section.chunks_exact_mut(8);
+                match *values {
+                    FloatValues::F64(v) => {
+                        for (slot, &value) in slots.zip(v) {
+                            slot.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    FloatValues::F32(v) => {
+                        for (slot, &value) in slots.zip(v) {
+                            slot.copy_from_slice(&f64::from(value).to_le_bytes());
+                        }
+                    }
                 }
                 write_nulls_into(
                     &mut out[section_offset + values_bytes..section_offset + plan.section_len],
@@ -804,6 +835,42 @@ mod tests {
         }
     }
 
+    /// Narrow columns are widened here, as they are written: a frame of INT32, booleans or
+    /// FLOAT is the frame of the same values as `i64` and `f64`, so its readers see no width.
+    #[test]
+    fn narrow_columns_encode_as_their_widened_values() {
+        let nulls = [1u8, 0, 1, 1];
+        let encode = |column| encode_projection_columns(&[column]).unwrap();
+        let ints = |values| ProjectionColumn::I64 {
+            id: 3,
+            values,
+            nulls: &nulls,
+        };
+        let floats = |values| ProjectionColumn::F64 {
+            id: 3,
+            values,
+            nulls: &nulls,
+        };
+        let int32 = [i32::MIN, 0, -7, i32::MAX];
+        let wide = int32.map(i64::from);
+        let body = encode(ints(IntValues::I32(&int32)));
+        assert_eq!(body, encode(ints(IntValues::I64(&wide))));
+        assert_eq!(body[21], 4, "INT32 extremes need four bytes");
+        match &decode_projection_columns(&body).unwrap()[0] {
+            DecodedProjectionColumn::I64 { values, .. } => assert_eq!(values[..], wide),
+            _ => panic!("i64"),
+        }
+        let bools = [1u8, 0, 0, 1];
+        let wide = bools.map(i64::from);
+        let body = encode(ints(IntValues::Bools(&bools)));
+        assert_eq!(body, encode(ints(IntValues::I64(&wide))));
+        assert_eq!(body[21], 1);
+        let float32 = [1.5f32, 0.0, f32::NAN, -0.1];
+        let wide = float32.map(f64::from);
+        let body = encode(floats(FloatValues::F32(&float32)));
+        assert_eq!(body, encode(floats(FloatValues::F64(&wide))));
+    }
+
     #[test]
     fn i64_width_roundtrip() {
         let cases: &[(i64, u8)] = &[
@@ -820,7 +887,7 @@ mod tests {
             let nulls = [1u8];
             let body = encode_projection_columns(&[ProjectionColumn::I64 {
                 id: 0,
-                values: &values,
+                values: IntValues::I64(&values),
                 nulls: &nulls,
             }])
             .unwrap();

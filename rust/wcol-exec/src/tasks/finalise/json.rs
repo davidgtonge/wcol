@@ -255,14 +255,14 @@ fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(
             if nulls[row] == 0 {
                 out.push_str("null");
             } else {
-                write_i64(out, values[row]);
+                write_i64(out, values.get(row));
             }
         }
         WcolColumn::F64 { values, nulls, .. } => {
             if nulls[row] == 0 {
                 out.push_str("null");
             } else {
-                write_f64(out, values[row]);
+                write_f64(out, values.get(row));
             }
         }
         WcolColumn::Utf8 {

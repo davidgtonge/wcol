@@ -2,7 +2,7 @@
 //! 32,768-row reads, best of 3; totals are printed by physical type and encoding.
 //!
 //! Dictionary-encoded numbers are resolved to their values and byte arrays kept as dictionary
-//! ids, numbers widened to `i64` and `f64` as a batch has them.
+//! ids, numbers at their physical width as a batch has them.
 //!
 //! ```text
 //! cargo run --release --example decode [-- file.parquet]
@@ -32,17 +32,60 @@ struct Buffers {
     page: Vec<u8>,
     present: Vec<u8>,
     ids: Vec<u32>,
-    int64: Vec<i64>,
-    double: Vec<f64>,
+    values: Numbers,
     ends: Vec<u32>,
     data: Vec<u8>,
     previous: Vec<u8>,
-    /// The chunk's dictionary, for the numeric types, widened. A page of `n` bytes holds at
-    /// most `n` entries but for booleans, whose dictionaries hold two.
-    dict_int: Vec<i64>,
-    dict_float: Vec<f64>,
+    /// The chunk's dictionary, for the numeric types. A page of `n` bytes holds at most `n`
+    /// entries but for booleans, whose dictionaries hold two.
+    dictionary: Numbers,
     dict_ends: Vec<u32>,
     dict_data: Vec<u8>,
+}
+
+/// A buffer for each physical width of numbers, as a batch holds them.
+struct Numbers {
+    bools: Vec<u8>,
+    int32: Vec<i32>,
+    int64: Vec<i64>,
+    float: Vec<f32>,
+    double: Vec<f64>,
+}
+
+impl Numbers {
+    fn new(n: usize) -> Self {
+        Self {
+            bools: vec![0; n],
+            int32: vec![0; n],
+            int64: vec![0; n],
+            float: vec![0.0; n],
+            double: vec![0.0; n],
+        }
+    }
+
+    /// The output for `n` values of `physical` numbers; `None` for byte arrays.
+    fn out(&mut self, physical: Physical, n: usize) -> Option<Out<'_>> {
+        Some(match physical {
+            Physical::Boolean => Out::Bools(&mut self.bools[..n]),
+            Physical::Int32 => Out::Int32(&mut self.int32[..n]),
+            Physical::Int64 => Out::Int64(&mut self.int64[..n]),
+            Physical::Float => Out::Float(&mut self.float[..n]),
+            Physical::Double => Out::Double(&mut self.double[..n]),
+            _ => return None,
+        })
+    }
+
+    /// Resolve `ids` of `physical` numbers to the values of `dictionary`.
+    fn gather(&mut self, physical: Physical, ids: &[u32], dictionary: &Numbers) {
+        match physical {
+            Physical::Boolean => gather(ids, &dictionary.bools, &mut self.bools),
+            Physical::Int32 => gather(ids, &dictionary.int32, &mut self.int32),
+            Physical::Int64 => gather(ids, &dictionary.int64, &mut self.int64),
+            Physical::Float => gather(ids, &dictionary.float, &mut self.float),
+            Physical::Double => gather(ids, &dictionary.double, &mut self.double),
+            _ => {}
+        }
+    }
 }
 
 impl Buffers {
@@ -51,13 +94,11 @@ impl Buffers {
             page: vec![0; page],
             present: vec![0; ROWS],
             ids: vec![0; ROWS],
-            int64: vec![0; ROWS],
-            double: vec![0.0; ROWS],
+            values: Numbers::new(ROWS),
             ends: vec![0; ROWS],
             data: vec![0; BYTES],
             previous: vec![0; page],
-            dict_int: vec![0; page],
-            dict_float: vec![0.0; page],
+            dictionary: Numbers::new(page),
             dict_ends: vec![0; page],
             dict_data: vec![0; page],
         }
@@ -77,12 +118,9 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
         let data = match header.kind {
             Kind::Dictionary { entries: n } => {
                 let (k, mut used) = (n as usize, 0);
-                let out = match column.physical {
-                    Physical::Boolean | Physical::Int32 | Physical::Int64 => {
-                        Out::Int64(&mut b.dict_int[..k])
-                    }
-                    Physical::Float | Physical::Double => Out::Double(&mut b.dict_float[..k]),
-                    _ => Out::Bytes {
+                let out = match b.dictionary.out(column.physical, k) {
+                    Some(out) => out,
+                    None => Out::Bytes {
                         ends: &mut b.dict_ends[..k],
                         data: &mut b.dict_data,
                         used: &mut used,
@@ -99,13 +137,10 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
         let ids = data.encoding == Encoding::Dictionary;
         while reader.rows_left() > 0 {
             let mut used = 0;
-            let out = match (ids, column.physical) {
+            let out = match (ids, b.values.out(column.physical, ROWS)) {
                 (true, _) => Out::Ids(&mut b.ids),
-                (_, Physical::Boolean | Physical::Int32 | Physical::Int64) => {
-                    Out::Int64(&mut b.int64)
-                }
-                (_, Physical::Float | Physical::Double) => Out::Double(&mut b.double),
-                (_, _) => Out::Bytes {
+                (_, Some(out)) => out,
+                (_, None) => Out::Bytes {
                     ends: &mut b.ends,
                     data: &mut b.data,
                     used: &mut used,
@@ -117,17 +152,17 @@ fn decode_chunk(column: ColumnType, bytes: &[u8], b: &mut Buffers, d: &mut Decom
             // Numbers are resolved to their values; byte arrays stay ids.
             // A NULL row's id is 0, which is in the dictionary whenever a row is present.
             if ids {
-                let ids = &b.ids[..rows];
-                match column.physical {
-                    Physical::Boolean | Physical::Int32 | Physical::Int64 => {
-                        gather(ids, &b.dict_int, &mut b.int64)
-                    }
-                    Physical::Float | Physical::Double => gather(ids, &b.dict_float, &mut b.double),
-                    _ => {}
-                }
+                b.values
+                    .gather(column.physical, &b.ids[..rows], &b.dictionary);
             }
             // Every output counts as read, so that none of the work can be optimised away.
-            black_box((&b.present, &b.ids, &b.int64, &b.double, &b.ends, &b.data));
+            black_box((&b.present, &b.ids, &b.values.int64, &b.ends, &b.data));
+            black_box((
+                &b.values.bools,
+                &b.values.int32,
+                &b.values.float,
+                &b.values.double,
+            ));
         }
     }
 }

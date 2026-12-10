@@ -2,6 +2,7 @@
 
 use wcol_data::catalog::ColumnKind;
 use wcol_data::mask::{count, for_each_set};
+use wcol_data::IntValues;
 use wcol_parquet::decode::plain;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
@@ -318,7 +319,7 @@ fn page_local_eval_does_not_need_fused_rows() {
         row += chunk.len() / 4;
     })
     .unwrap();
-    let rest: Vec<i64> = values[32..].iter().map(|v| i64::from(*v)).collect();
+    let rest = &values[32..];
     let present = vec![1u8; rest.len()];
     let pred = wcol_predicate::CompiledPredicate::Int {
         pred: IntPred::Range {
@@ -327,7 +328,7 @@ fn page_local_eval_does_not_need_fused_rows() {
         },
         negated: false,
     };
-    predicate::and_preds_i64(&mut mask, 32, &rest, &present, &[pred]);
+    predicate::and_preds_ints(&mut mask, 32, IntValues::I32(rest), &present, &[pred]);
     let expected: Vec<usize> = (11..64).collect();
     let mut got = Vec::new();
     for_each_set(&mask.words, |r| got.push(r));
@@ -343,7 +344,7 @@ fn page_local_nulls_fail_the_predicate() {
         pred: IntPred::Range { lo: 7, hi: 7 },
         negated: false,
     };
-    predicate::and_preds_i64(&mut mask, 0, &values, &present, &[pred]);
+    predicate::and_preds_ints(&mut mask, 0, IntValues::I64(&values), &present, &[pred]);
     let mut got = Vec::new();
     for_each_set(&mask.words, |r| got.push(r));
     assert_eq!(got, vec![0, 3]);
@@ -365,7 +366,7 @@ fn page_local_resumes_across_a_batch_cut() {
         predicate::and_gt_i32_plain(&mut mask, 20, chunk, target);
     })
     .unwrap();
-    let rest: Vec<i64> = values[32..].iter().map(|v| i64::from(*v)).collect();
+    let rest = &values[32..];
     let present = vec![1u8; rest.len()];
     let pred = wcol_predicate::CompiledPredicate::Int {
         pred: IntPred::Range {
@@ -374,7 +375,7 @@ fn page_local_resumes_across_a_batch_cut() {
         },
         negated: false,
     };
-    predicate::and_preds_i64(&mut mask, 32, &rest, &present, &[pred]);
+    predicate::and_preds_ints(&mut mask, 32, IntValues::I32(rest), &present, &[pred]);
     let expected: Vec<usize> = (11..40).collect();
     let mut got = Vec::new();
     for_each_set(&mask.words, |r| got.push(r));
@@ -396,7 +397,7 @@ fn two_predicates_on_one_column_both_apply() {
             negated: false,
         },
     ];
-    predicate::and_preds_i64(&mut mask, 0, &values, &present, &preds);
+    predicate::and_preds_ints(&mut mask, 0, IntValues::I64(&values), &present, &preds);
     let mut got = Vec::new();
     for_each_set(&mask.words, |r| got.push(r));
     assert_eq!(got, vec![2, 4, 5, 6, 7, 8, 9, 10]);

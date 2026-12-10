@@ -62,7 +62,8 @@ A column fills a batch's rows into:
 
 - **its present flags;**
 - **values** of its type: booleans, `i32`, `i64`, `f32` and `f64`, numbers from a dictionary
-  resolved (since lending step 1, widened as they are decoded: `i64` and `f64` only);
+  resolved (widened to `i64` and `f64` from lending step 1, at their width again since
+  physical widths, 2026-12-10);
 - **or byte arrays**, as ends and data (since lending step 1, `rows + 1` offsets from 0);
 - **or, for byte arrays with a dictionary, ids** plus the lent dictionary.
 

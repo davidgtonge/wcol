@@ -14,8 +14,8 @@
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
 //! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`), landing in the
 //!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
-//!   worker's thread); claims are answered inline from [`claims`]; spill runs are kept in
-//!   memory, by task.
+//!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
+//!   task, in a directory per run ([`spill`]).
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 
@@ -23,10 +23,11 @@ mod claims;
 mod edge;
 mod run;
 mod single;
+mod spill;
 mod threads;
 mod wiring;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
@@ -50,6 +51,7 @@ use claims::Claims;
 use edge::{In, Out};
 pub use run::{BadTransition, Run};
 pub use single::Order;
+use spill::{Spill, SpillDir};
 pub use threads::Threads;
 use wiring::{wire, TaskPorts, Wire, Wiring};
 
@@ -211,7 +213,8 @@ pub fn run_native(
     sources: &[Source<'_>],
     executor: impl Into<Executor>,
 ) -> Result<NativeRun, NativeError> {
-    let (tasks, claims, open_time) = open(exec)?;
+    let spill_dir = SpillDir::new();
+    let (tasks, claims, open_time) = open(exec, &spill_dir)?;
     let (tasks, waited) = match executor.into() {
         Executor::Single(order) => (
             single::run(tasks, claims, sources, order)?,
@@ -219,7 +222,9 @@ pub fn run_native(
         ),
         Executor::Threads(threads) => threads::run(tasks, claims, sources, threads)?,
     };
-    Ok(finish_run(tasks, open_time, waited))
+    let run = finish_run(tasks, open_time, waited);
+    spill_dir.remove().map_err(NativeError::Graph)?;
+    Ok(run)
 }
 
 /// Time threads waited: for a task to run, and for the scheduler's lock.
@@ -273,17 +278,24 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
 
 /// Open every task of `exec`, each port the size of its edges, and give each edge's ends to
 /// its tasks; with its scans' claim queues, and the time opening took.
-fn open(exec: &ExecutionPlan) -> Result<(Vec<Task>, Claims, Duration), NativeError> {
+fn open(
+    exec: &ExecutionPlan,
+    spill_dir: &SpillDir,
+) -> Result<(Vec<Task>, Claims, Duration), NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
     let opening = Instant::now();
-    let opened = open_tasks(tasks, wiring)?;
+    let opened = open_tasks(tasks, wiring, spill_dir)?;
     Ok((opened, Claims::new(tasks), opening.elapsed()))
 }
 
-fn open_tasks(plan: &[ExecutionTask], wiring: Wiring) -> Result<Vec<Task>, NativeError> {
+fn open_tasks(
+    plan: &[ExecutionTask],
+    wiring: Wiring,
+    spill_dir: &SpillDir,
+) -> Result<Vec<Task>, NativeError> {
     let mut tasks = Vec::with_capacity(plan.len());
     for ((task, ports), slots) in plan.iter().zip(wiring.tasks).zip(wiring.slots) {
         let live = alloc_track::snapshot().live_bytes;
@@ -300,7 +312,8 @@ fn open_tasks(plan: &[ExecutionTask], wiring: Wiring) -> Result<Vec<Task>, Nativ
             error: err.to_string(),
         })?;
         let open_bytes = alloc_track::snapshot().live_bytes.saturating_sub(live) as u64;
-        tasks.push(Task::new(task.id, session, ports, open_bytes));
+        let spill = spill_dir.spill(task.id);
+        tasks.push(Task::new(task.id, session, ports, spill, open_bytes));
     }
     connect(&mut tasks, &wiring.wires)?;
     Ok(tasks)
@@ -376,16 +389,6 @@ struct Task {
     open_bytes: u64,
 }
 
-/// A task's spill runs, in memory, standing in for disk or R2: kept out of engine memory
-/// (native-host.md §6).
-#[derive(Default)]
-struct Spill {
-    runs: HashMap<String, Vec<u8>>,
-    bytes: u64,
-    /// An op is served, and waits for its completion.
-    pending: bool,
-}
-
 /// A read a task submitted, by source and byte range, and where its bytes land.
 struct Read {
     ticket: u32,
@@ -438,14 +441,20 @@ trait Host {
 }
 
 impl Task {
-    fn new(id: u32, session: StreamPoolSession, ports: TaskPorts, open_bytes: u64) -> Self {
+    fn new(
+        id: u32,
+        session: StreamPoolSession,
+        ports: TaskPorts,
+        spill: Spill,
+        open_bytes: u64,
+    ) -> Self {
         Self {
             id,
             session,
             ports,
             outs: Vec::new(),
             ins: Vec::new(),
-            spill: Spill::default(),
+            spill,
             output: Vec::new(),
             step_time: Duration::ZERO,
             edge_time: Duration::ZERO,
@@ -585,7 +594,8 @@ impl Task {
         Ok(true)
     }
 
-    /// Serve the spill op the task offers from its runs in memory, and have it completed.
+    /// Serve the spill op the task offers from its runs, and have it completed. A put writes
+    /// the reducer's part where it lies, and a read lands in the reducer's own block.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.pending {
             return Ok(false);
@@ -605,33 +615,21 @@ impl Task {
                         put.byte_length
                     )));
                 }
-                spill.bytes += body.len() as u64;
-                spill
-                    .runs
-                    .entry(put.object_key)
-                    .or_default()
-                    .extend_from_slice(body);
+                spill.put(&put.object_key, body).map_err(fail)?;
             }
             SPILL_OP_RUN_COMMIT => {}
             SPILL_OP_RUN_READ => {
                 let read = decode_run_read_open(session.spill_append_bytes()).map_err(fail)?;
-                let (offset, len) = (read.offset as usize, read.length as usize);
-                let run = spill
-                    .runs
-                    .get(&read.object_key)
-                    .and_then(|run| run.get(offset..offset + len))
-                    .ok_or_else(|| {
-                        fail(format!(
-                            "read of run {} at {offset}+{len} is out of range",
-                            read.object_key
-                        ))
-                    })?;
+                let len = read.length as usize;
                 let slot = session
                     .spill_run_read_slot(len)
                     .map_err(|err| fail(err.to_string()))?;
                 // SAFETY: the session lends `len` writable bytes at `slot` until
                 // `complete_spill`, and this thread owns the session.
-                unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), slot, len) };
+                let block = unsafe { std::slice::from_raw_parts_mut(slot, len) };
+                spill
+                    .read(&read.object_key, read.offset, block)
+                    .map_err(fail)?;
             }
             op => return Err(fail(format!("unknown spill op {op}"))),
         }

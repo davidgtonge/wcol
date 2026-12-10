@@ -11,7 +11,7 @@ fn echo(id: u32, sink: bool) -> Task {
         sink,
         tier: 0,
     };
-    Task::new(id, session, ports, 0)
+    Task::new(id, session, ports, SpillDir::new().spill(id), 0)
 }
 
 /// Task 0 feeding task 1 on one edge.

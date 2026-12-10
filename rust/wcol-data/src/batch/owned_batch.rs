@@ -475,8 +475,9 @@ impl OwnedWcolBatch {
         None
     }
 
-    /// Build a batch view whose column slices borrow `self`.
-    pub fn view_with<'a>(&'a self, out: &'a mut Vec<WcolColumn<'a>>) -> WcolBatch<'a> {
+    /// Build a batch view whose column slices borrow `self`, its columns in `out`, which is
+    /// borrowed only as long as the view: a caller can keep it to reuse its room.
+    pub fn view_with<'a, 'b>(&'a self, out: &'b mut Vec<WcolColumn<'a>>) -> WcolBatch<'b> {
         out.clear();
         for col in &self.columns {
             out.push(match col {

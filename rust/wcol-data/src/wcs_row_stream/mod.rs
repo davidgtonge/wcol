@@ -1,6 +1,7 @@
 //! WCS1 `DATA_BATCH` egress / ingress for hash-partitioned row exchange.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::ops::Range;
 
 use crate::error::{WcolError, WcolResult};
@@ -17,7 +18,7 @@ use crate::wcs::{
     WCS_HEADER_BYTES,
 };
 use crate::wcs_frame::{self, Carry};
-use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
 
 /// Work that has not been written yet, in frame order.
 enum Staged {
@@ -71,6 +72,9 @@ pub struct RowBatchWcsEgress {
     /// `sparse_scope`. Cleared when the scan moves to its next row group.
     sparse_ids: HashMap<u32, HashMap<u32, u32>>,
     sparse_scope: Option<u32>,
+    /// Room for a batch's column views, each frame's layout and write building them there.
+    /// A view borrows a batch the egress owns, so only the room is kept, empty.
+    views: Vec<WcolColumn<'static>>,
 }
 
 impl RowBatchWcsEgress {
@@ -94,6 +98,7 @@ impl RowBatchWcsEgress {
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
             sparse_scope: None,
+            views: Vec::new(),
         }
     }
 }
@@ -124,8 +129,8 @@ impl RowBatchWcsEgress {
             return Err(WcolError::from("WCS stream already ended"));
         }
         self.plain_until_dictionary_pays(&mut batch)?;
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
+        let mut columns = mem::take(&mut self.views);
+        let view = batch.view_with(&mut columns);
         for col in view.columns {
             if let WcolColumn::DictId {
                 column, dictionary, ..
@@ -134,6 +139,7 @@ impl RowBatchWcsEgress {
                 self.enqueue_dictionary(view.dict_scope, *dictionary, *column, partition)?;
             }
         }
+        self.views = emptied(columns);
         self.staged.push_back(Staged::Rows {
             batch,
             next_row: 0,
@@ -147,8 +153,8 @@ impl RowBatchWcsEgress {
         let rows = batch.row_count();
         let scope = batch.dict_scope();
         let mut plain = Vec::new();
-        let mut col_view = Vec::new();
-        for col in batch.view_with(&mut col_view).columns {
+        let mut columns = mem::take(&mut self.views);
+        for col in batch.view_with(&mut columns).columns {
             let WcolColumn::DictId {
                 column, dictionary, ..
             } = col
@@ -165,6 +171,7 @@ impl RowBatchWcsEgress {
                 plain.push(*column);
             }
         }
+        self.views = emptied(columns);
         if !plain.is_empty() {
             batch.expand_dicts(&plain).map_err(WcolError::msg)?;
         }
@@ -319,7 +326,12 @@ impl RowBatchWcsEgress {
                 }),
                 Staged::Rows {
                     batch, next_row, ..
-                } => Some(lay_out_rows(batch, *next_row, self.payload)?),
+                } => Some(lay_out_rows(
+                    batch,
+                    *next_row,
+                    self.payload,
+                    &mut self.views,
+                )?),
             };
             match next {
                 Some(next) => self.next = Some(next),
@@ -352,7 +364,7 @@ impl RowBatchWcsEgress {
                 next_row,
                 partition,
             }) => {
-                write_rows(batch, *next_row..next.end, payload)?;
+                write_rows(batch, *next_row..next.end, payload, &mut self.views)?;
                 *next_row = next.end;
                 (FRAME_DATA_BATCH, *partition, next.end >= batch.row_count())
             }
@@ -398,9 +410,14 @@ impl RowBatchWcsEgress {
 
 /// The `DATA_BATCH` frame of `batch`'s rows from `start`: as many as fit `max_payload`. An
 /// empty batch is one frame of no rows, which still carries its columns.
-fn lay_out_rows(batch: &OwnedWcolBatch, start: usize, max_payload: usize) -> WcolResult<Next> {
-    let mut col_view = Vec::new();
-    let view = batch.view_with(&mut col_view);
+fn lay_out_rows(
+    batch: &OwnedWcolBatch,
+    start: usize,
+    max_payload: usize,
+    views: &mut Vec<WcolColumn<'static>>,
+) -> WcolResult<Next> {
+    let mut columns = mem::take(views);
+    let view = batch.view_with(&mut columns);
     let (rows, body) = match view.row_count {
         0 => (
             0,
@@ -408,6 +425,7 @@ fn lay_out_rows(batch: &OwnedWcolBatch, start: usize, max_payload: usize) -> Wco
         ),
         _ => row_span(view, start, max_payload)?,
     };
+    *views = emptied(columns);
     let payload = DATA_BATCH_PREFIX + body;
     if payload > max_payload {
         return Err(WcolError::msg(format!(
@@ -421,23 +439,33 @@ fn lay_out_rows(batch: &OwnedWcolBatch, start: usize, max_payload: usize) -> Wco
 }
 
 /// Write `batch`'s `rows` as the `DATA_BATCH` payload `lay_out_rows` sized, filling `payload`.
-fn write_rows(batch: &OwnedWcolBatch, rows: Range<usize>, payload: &mut [u8]) -> WcolResult<()> {
-    let mut col_view = Vec::new();
-    let view = batch.view_with(&mut col_view);
-    let columns = projection_columns_for_range(view, rows.start, rows.end)?;
+fn write_rows(
+    batch: &OwnedWcolBatch,
+    rows: Range<usize>,
+    payload: &mut [u8],
+    views: &mut Vec<WcolColumn<'static>>,
+) -> WcolResult<()> {
+    let mut columns = mem::take(views);
+    let view = batch.view_with(&mut columns);
     let (prefix, body) = payload.split_at_mut(DATA_BATCH_PREFIX);
     wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
-    let written = write_projection(&columns, body)?;
+    let projected = projection_columns_for_range(view, rows.start, rows.end)?;
+    let written = write_projection(&projected, body)?;
     debug_assert_eq!(written, body.len());
+    *views = emptied(columns);
     Ok(())
 }
 
+/// `views` emptied, for views of another lifetime: its room, not its contents, outlives them.
+fn emptied<'b>(mut views: Vec<WcolColumn<'_>>) -> Vec<WcolColumn<'b>> {
+    views.clear();
+    // std collects a vector into one of the same layout in place, keeping its allocation
+    // (`frames_build_their_column_views_in_one_room` checks it).
+    views.into_iter().map(|_| unreachable!()).collect()
+}
+
 /// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.
-fn row_span(
-    view: crate::WcolBatch<'_>,
-    start: usize,
-    max_payload: usize,
-) -> WcolResult<(usize, usize)> {
+fn row_span(view: WcolBatch<'_>, start: usize, max_payload: usize) -> WcolResult<(usize, usize)> {
     let budget = max_payload.saturating_sub(DATA_BATCH_PREFIX);
     match max_rows_for_body_budget(view, start, budget) {
         Ok((rows, body)) if rows > 0 => Ok((rows, body)),
@@ -454,7 +482,7 @@ fn row_span(
     }
 }
 
-fn single_row_body_len(view: crate::WcolBatch<'_>, row: usize) -> WcolResult<usize> {
+fn single_row_body_len(view: WcolBatch<'_>, row: usize) -> WcolResult<usize> {
     projection_body_byte_len(&projection_columns_for_range(view, row, row + 1)?)
 }
 

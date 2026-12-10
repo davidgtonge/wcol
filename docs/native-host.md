@@ -1165,7 +1165,39 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      the largest row group, summed: 4.5 MiB for Q5, 25 for Q20 and Q33, which read `URL`. A
      page cannot be bounded tighter than its chunk from the footer alone. These are C's
      (`scan/`, `wcol-parquet`), and not changed here.
+   - **After round two (2026-12-10).** Commit 46de12c: C's round two, D's floors, G's grants,
+     sessions opened on the workers, and timed runs with counting off (memory from a separate
+     counted run). `npm run bench:scaling`, 5 runs. T=1, 2 and 4 in one pass per file. In that
+     pass the load rose to 4 and 5 at T=8 and 10, and DuckDB's own totals there were 8 to 44
+     per cent over the baseline's, so T=8 and 10 were run again one block at a time, each
+     started at load under 2.5: their DuckDB totals are within 6 per cent of the baseline's.
+     All 33 queries matched at every T. Totals over the 33 queries, wall ms (speedup over
+     T=1), beside the round's baseline above:
+
+     | T | 2M, 62 groups, WCOL | baseline | 2M, 62 groups, DuckDB | 6M WCOL | baseline | 6M DuckDB |
+     | --- | --- | --- | --- | --- | --- | --- |
+     | 1 | 1,861 | 1,843 | 1,370 | 6,347 | 6,368 | 4,278 |
+     | 2 | 1,026 (1.81) | 1,106 (1.67) | 937 (1.46) | 3,445 (1.84) | 4,388 (1.45) | 2,736 (1.56) |
+     | 4 | 730 (2.55) | 870 (2.12) | 673 (2.04) | 2,375 (2.67) | 2,642 (2.41) | 1,712 (2.50) |
+     | 8 | 605 (3.08) | 919 (2.01) | 499 (2.75) | 1,822 (3.48) | 2,854 (2.23) | 1,185 (3.61) |
+     | 10 | 583 (3.19) | 948 (1.94) | 496 (2.76) | 1,708 (3.72) | 2,770 (2.30) | 1,148 (3.73) |
+     | Load | 3.0 to 3.4; 2.4 to 3.5 at T=8 and 10 | | | 1.9 to 3.5; 2.4 to 4.4 at T=8 and 10 | | |
+
+     - *Scaling no longer stops at four.* On 6M WCOL reaches 3.72 times at ten against
+       DuckDB's 3.73, and its total is 1.49 times DuckDB's (2.43 in the baseline). On 2M, 62
+       groups, 3.19 against 2.76, and 1.18 times DuckDB's (1.81).
+     - *T=1 is unchanged* (within 1 per cent), so the gain is in what grows with T: the serial
+       open and the counting allocator's shared counters. Q26 at T=10 on 6M takes 47 ms,
+       against 224 under the counting allocator in the baseline and 59 with the system
+       allocator in F's copy.
+     - *What is left, at T=10* (idle / lock wait / open, summed, ms): 6M 3,377 / 199 / 1,422,
+       against 4,518 / 114 / 528 in the baseline; 2M, 62 groups, 1,154 / 42 / 736, against
+       1,372 / 49 / 255. Open time is now summed over threads opening at once. With counting
+       off it is still 2.7 times the serial open on 6M, so the counting allocator is not why
+       parallel opens are slower. From T=4 to T=10 WCOL's CPU time still grows 43 per cent
+       for the same work (8,777 to 12,536 ms on 6M), DuckDB's 33: the slower cores remain.
    - **Next:**
+     - why sessions opening at once each take about three times as long as one alone;
      - units smaller than a row group, for cores of unequal speed;
      - the per-row allocations of the top-k path (Q24 to Q26);
      - then partitions per worker.

@@ -378,10 +378,9 @@ impl ParquetScan {
         self.read_filled(ticket, bytes.len())
     }
 
-    /// The rest of read `ticket`'s buffer in the scanner, where a host reads its next bytes
-    /// directly, then reports them with [`Self::read_filled`]. The buffer stays put until the
-    /// read is done.
-    pub fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+    /// The rest of read `ticket`'s buffer in the scanner, where [`Self::complete_read`] copies
+    /// a host's bytes.
+    fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], String> {
         let (op, filled) = self.reads[self.read_at(ticket)?];
         let buffer = self
             .scanner
@@ -390,9 +389,33 @@ impl ParquetScan {
         Ok(&mut buffer[filled..])
     }
 
+    /// Lend read `ticket`'s buffer to a host that reads its bytes into the buffer's start, on
+    /// any thread, so nothing is copied after the read: [`Self::give_back`] returns it.
+    pub fn lend(&mut self, ticket: u32) -> Result<Box<[u8]>, String> {
+        match self.reads[self.read_at(ticket)?] {
+            (op, 0) => self
+                .scanner
+                .lend(op)
+                .ok_or_else(|| format!("read ticket {ticket}'s buffer is lent already")),
+            (_, filled) => Err(format!(
+                "read ticket {ticket} is {filled} bytes filled: only a whole read is lent"
+            )),
+        }
+    }
+
+    /// The host read `len` of `ticket`'s bytes into the start of `buf`, which [`Self::lend`]
+    /// lent.
+    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> Result<(), String> {
+        let (op, _) = self.reads[self.read_at(ticket)?];
+        self.scanner
+            .give_back(op, buf)
+            .map_err(|_| format!("read ticket {ticket} lent no buffer of that size"))?;
+        self.read_filled(ticket, len)
+    }
+
     /// The host wrote the next `len` of `ticket`'s bytes at the start of
     /// [`Self::read_buffer`]. The read is done once its buffer is full.
-    pub fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+    fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), String> {
         let at = self.read_at(ticket)?;
         let (op, filled) = self.reads[at];
         let size = self

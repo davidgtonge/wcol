@@ -279,8 +279,9 @@ pub struct Scanner {
     decompressor: Decompressor,
     header: Vec<u8>,
     buffers: Vec<Buffer>,
-    /// `window` buffers of `read_bytes`, back to back.
-    data: Vec<u8>,
+    /// Each buffer's `read_bytes`, owned apart, so that a host can lend one to a read on
+    /// another thread ([`Scanner::lend`]). A lent buffer's place is empty until it comes back.
+    data: Vec<Box<[u8]>>,
     next_op: u64,
     drops: u64,
     failed: Option<Error>,
@@ -355,6 +356,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),
+            bytes::<Box<[u8]>>(config.window),
             config.window.saturating_mul(config.read_bytes),
         ]),
         header: config.header_bytes,
@@ -687,6 +689,15 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
     Ok(vec)
 }
 
+/// `window` buffers of `read_bytes` each, and the list of them, allocated exactly.
+fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Box<[u8]>>, TryReserveError> {
+    let mut buffers = room(window)?;
+    for _ in 0..window {
+        buffers.push(filled(read_bytes, 0)?.into_boxed_slice());
+    }
+    Ok(buffers)
+}
+
 impl Scanner {
     /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer the
     /// scan uses. Row groups are given as the scan asks for them. A chunk this build does not
@@ -719,7 +730,7 @@ impl Scanner {
             decompressor: Decompressor::default(),
             header: filled(config.header_bytes, 0)?,
             buffers: filled(config.window, Buffer::Free)?,
-            data: filled(config.window.saturating_mul(config.read_bytes), 0)?,
+            data: read_buffers(config.window, config.read_bytes)?,
             next_op: 0,
             drops: 0,
             failed: None,
@@ -802,15 +813,40 @@ impl Scanner {
     /// it is done: the host fills it whenever the bytes arrive. A buffer is reused only once its
     /// read is done, so `None` means `op` is done or was never asked for.
     pub fn read_buffer(&mut self, op: Op) -> Option<&mut [u8]> {
-        let (b, len) = self
-            .buffers
+        let (b, len) = self.reading(op)?;
+        self.data[b].get_mut(..len)
+    }
+
+    /// Lend read `op`'s whole buffer to the host, which reads into its start on any thread and
+    /// gives it back with [`Self::give_back`] before saying the read is done. Until then the
+    /// scan holds no buffer for `op`; it never reads one that is `Reading`. `None` if `op` is
+    /// not being read, or its buffer is lent already.
+    pub fn lend(&mut self, op: Op) -> Option<Box<[u8]>> {
+        let (b, _) = self.reading(op)?;
+        Some(std::mem::take(&mut self.data[b])).filter(|buf| !buf.is_empty())
+    }
+
+    /// Take back the buffer [`Self::lend`] lent for `op`: `buf` again if `op` lent none, or it
+    /// is not the buffer's size.
+    pub fn give_back(&mut self, op: Op, buf: Box<[u8]>) -> Result<(), Box<[u8]>> {
+        match self.reading(op) {
+            Some((b, _)) if self.data[b].is_empty() && buf.len() == self.config.read_bytes => {
+                self.data[b] = buf;
+                Ok(())
+            }
+            _ => Err(buf),
+        }
+    }
+
+    /// The buffer reading `op`, and the read's length.
+    fn reading(&self, op: Op) -> Option<(usize, usize)> {
+        self.buffers
             .iter()
             .enumerate()
             .find_map(|(b, buffer)| match buffer {
                 Buffer::Reading(read) if read.op == op => Some((b, read.len)),
                 _ => None,
-            })?;
-        Some(&mut self.data[b * self.config.read_bytes..][..len])
+            })
     }
 
     /// Buffers dropped so far because the queue's head would otherwise have waited forever.
@@ -1059,10 +1095,7 @@ impl Scanner {
                     _ => None,
                 });
             let (input, input_at) = match filled {
-                Some((b, read)) => (
-                    &self.data[b * self.config.read_bytes..][..read.len],
-                    read.at,
-                ),
+                Some((b, read)) => (&self.data[b][..read.len], read.at),
                 // A column at its chunk's end that waits for a page has rows its pages do not
                 // hold: given nothing, it says so. No read would ever reach it.
                 None if at == self.chunks[k].end => (&[][..], at),

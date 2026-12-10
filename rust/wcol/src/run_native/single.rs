@@ -1,0 +1,173 @@
+//! The single-thread executor (`docs/native-host.md` section 8): one runnable task at a time,
+//! picked by tier priority or at random from a seed, with reads and spill ops completed in
+//! process, after a seeded delay in a seeded run. A seed names one interleaving: proposal
+//! §15's simulator.
+
+use std::collections::VecDeque;
+
+use super::claims::Claims;
+use super::run::{finish, park, start, wake, Enqueue};
+use super::{earliest_tier, read, Completion, Host, NativeError, Read, Run, SplitMix, Task, Wait};
+
+/// The most steps a seeded run delays a read or spill op.
+const MAX_IO_DELAY: u64 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// The runnable task of the earliest tier, then the first in plan order.
+    Tiers,
+    /// A runnable task chosen at random, with each read and spill op delayed at random.
+    Seeded(u64),
+}
+
+/// Run `tasks` to their end.
+pub(super) fn run(
+    mut tasks: Vec<Task>,
+    claims: Claims,
+    sources: &[&[u8]],
+    order: Order,
+) -> Result<Vec<Task>, NativeError> {
+    let mut sched = Sched {
+        run: vec![Run::Idle; tasks.len()],
+        tiers: tasks.iter().map(|task| task.ports.tier).collect(),
+        completions: tasks.iter().map(|_| VecDeque::new()).collect(),
+        sources,
+        claims,
+        ready: Vec::new(),
+        pending: Vec::new(),
+        clock: 0,
+        pick: match order {
+            Order::Tiers => None,
+            Order::Seeded(seed) => Some(SplitMix(seed)),
+        },
+    };
+    sched.wake(&(0..tasks.len()).collect::<Vec<_>>());
+    loop {
+        sched.deliver_due();
+        let Some(at) = sched.next_ready() else {
+            if let Some(due) = sched.pending.iter().map(|io| io.due).min() {
+                sched.clock = due;
+                continue;
+            }
+            let waiting: Vec<(u32, Wait)> = (0..tasks.len())
+                .filter(|at| sched.run[*at] != Run::Finished)
+                .map(|at| (tasks[at].id, tasks[at].wait()))
+                .collect();
+            if waiting.is_empty() {
+                return Ok(tasks);
+            }
+            return Err(NativeError::Stalled { waiting });
+        };
+        sched.clock += 1;
+        sched.run[at] = start(sched.run[at])?;
+        loop {
+            let finished = tasks[at].run_until_blocked(at, &mut sched)?;
+            let run = sched.run[at];
+            let next = if finished { finish(run)? } else { park(run)? };
+            sched.run[at] = next;
+            if next != Run::Running {
+                break;
+            }
+        }
+    }
+}
+
+/// The scheduling state, which the one thread owns.
+struct Sched<'a> {
+    run: Vec<Run>,
+    tiers: Vec<u32>,
+    completions: Vec<VecDeque<Completion>>,
+    sources: &'a [&'a [u8]],
+    claims: Claims,
+    ready: Vec<usize>,
+    pending: Vec<Pending>,
+    /// Task runs so far.
+    clock: u64,
+    /// `None` in tier order.
+    pick: Option<SplitMix>,
+}
+
+/// A completion due once the clock reaches `due`.
+struct Pending {
+    due: u64,
+    task: usize,
+    completion: Completion,
+}
+
+impl Sched<'_> {
+    fn next_ready(&mut self) -> Option<usize> {
+        let index = match &mut self.pick {
+            _ if self.ready.is_empty() => return None,
+            None => earliest_tier(&self.ready, &self.tiers)?,
+            Some(rng) => rng.below(self.ready.len() as u64) as usize,
+        };
+        Some(self.ready.swap_remove(index))
+    }
+
+    /// Queue `completion` for task `at`: now, or after a seeded delay.
+    fn complete(&mut self, at: usize, completion: Completion) {
+        let delay = match &mut self.pick {
+            None => 0,
+            Some(rng) => rng.below(MAX_IO_DELAY + 1),
+        };
+        if delay == 0 {
+            self.completions[at].push_back(completion);
+        } else {
+            self.pending.push(Pending {
+                due: self.clock + delay,
+                task: at,
+                completion,
+            });
+        }
+    }
+
+    fn deliver_due(&mut self) {
+        let clock = self.clock;
+        let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|io| io.due <= clock);
+        self.pending = later;
+        for io in due {
+            self.completions[io.task].push_back(io.completion);
+            self.wake(&[io.task]);
+        }
+    }
+}
+
+impl Host for Sched<'_> {
+    fn completions(&mut self, at: usize) -> VecDeque<Completion> {
+        std::mem::take(&mut self.completions[at])
+    }
+
+    fn wake(&mut self, tasks: &[usize]) {
+        for &at in tasks {
+            let (run, enqueue) = wake(self.run[at]);
+            self.run[at] = run;
+            if enqueue == Enqueue::Yes {
+                self.ready.push(at);
+            }
+        }
+    }
+
+    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+        self.claims.next(task)
+    }
+
+    /// One thread has no submission queue to fill.
+    fn reserve(&mut self, _at: usize) -> bool {
+        true
+    }
+
+    fn submit(&mut self, at: usize, job: Read) {
+        let completion = read(self.sources, job);
+        self.complete(at, completion);
+    }
+
+    fn spilled(&mut self, at: usize) {
+        self.complete(at, Completion::Spill);
+    }
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}

@@ -1,0 +1,165 @@
+use super::*;
+use wcol_exec::transport::stream_pool::{STEP_FINISHED, STEP_PROGRESS};
+
+/// Every slot in these tests: an edge's two buffers are this size.
+const SLOT: u32 = 64;
+
+fn echo() -> StreamPoolSession {
+    StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap()
+}
+
+/// A producer and a consumer on one edge, the consumer's slot on the edge's free queue.
+fn pair() -> (StreamPoolSession, StreamPoolSession, Out, In) {
+    let (producer, mut consumer) = (echo(), echo());
+    let free = consumer.input_take(0).unwrap();
+    let (out, into) = edge(0, 0, 1, 0, free);
+    (producer, consumer, out, into)
+}
+
+/// Write `bytes` into a session's free input slot and commit them.
+fn feed(session: &mut StreamPoolSession, bytes: &[u8]) {
+    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), session.input_ptr(0), bytes.len()) };
+    session.input_commit(0, bytes.len() as u32).unwrap();
+}
+
+/// What a session's output slot holds, taken.
+fn drain(session: &mut StreamPoolSession) -> Vec<u8> {
+    let bytes = session.output(0).to_vec();
+    if !bytes.is_empty() {
+        session.output_release(0).unwrap();
+    }
+    bytes
+}
+
+/// What an edge's queues hold, read by draining each and sending its items back in order:
+/// each full item's kind and length (0 for the end), and each free buffer's address.
+fn census(out: &Out, into: &In) -> (Vec<Option<usize>>, Vec<*const u8>) {
+    let full: Vec<Item> = std::iter::from_fn(|| into.full.try_recv().ok()).collect();
+    let free: Vec<Box<[u8]>> = std::iter::from_fn(|| out.free.try_recv().ok()).collect();
+    let kinds = full
+        .iter()
+        .map(|item| match item {
+            Item::Published(_, len) => Some(*len),
+            Item::End | Item::Absent => None,
+        })
+        .collect();
+    let at = free.iter().map(|buf| buf.as_ptr()).collect();
+    full.into_iter()
+        .for_each(|item| out.full.try_send(item).unwrap());
+    free.into_iter()
+        .for_each(|buf| into.free.try_send(buf).unwrap());
+    (kinds, at)
+}
+
+/// Both of the edge's buffers are somewhere, and in only one place: a port or a queue.
+fn assert_two_buffers(out: &Out, into: &In) -> Vec<*const u8> {
+    let (full, free) = census(out, into);
+    let published = full.iter().filter(|item| item.is_some()).count();
+    let in_ports = usize::from(!out.empty) + usize::from(!into.empty);
+    assert_eq!(
+        free.len() + published + in_ports,
+        2,
+        "buffers lost or doubled"
+    );
+    free
+}
+
+/// A stream longer than both buffers goes round the cycle in order, the same two buffers
+/// carrying it, and its end reaches the consumer only after its last byte. Each end moves only
+/// its own side, as the worker that owns its task does.
+#[test]
+fn an_edge_carries_a_stream_round_its_two_buffers() {
+    let stream: Vec<u8> = (0..1_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let (mut producer, mut consumer, mut out, mut into) = pair();
+    let mut seen = std::collections::HashSet::new();
+    let (mut fed, mut got) = (0, Vec::new());
+    for _ in 0..200 {
+        if producer.input_free(0) == 1 {
+            match stream.len() - fed {
+                0 => producer.input_end(0).map_or((), drop),
+                left => {
+                    let n = left.min(SLOT as usize - 7);
+                    feed(&mut producer, &stream[fed..fed + n]);
+                    fed += n;
+                }
+            }
+        }
+        producer.step(100);
+        out.moves(&mut producer).unwrap();
+        seen.extend(assert_two_buffers(&out, &into));
+        into.moves(&mut consumer).unwrap();
+        consumer.step(100);
+        got.extend(drain(&mut consumer));
+        into.moves(&mut consumer).unwrap();
+        seen.extend(assert_two_buffers(&out, &into));
+        if into.closed {
+            break;
+        }
+    }
+    assert!(into.closed && out.sent && out.ended);
+    assert_eq!(got, stream);
+    assert_eq!(seen.len(), 2, "the same two buffers, round and round");
+    assert_ne!(consumer.step(100) & STEP_FINISHED, 0);
+}
+
+/// A finished producer's end waits behind the buffer it last published, while the consumer
+/// still reads the one before.
+#[test]
+fn the_end_never_passes_a_published_buffer() {
+    let (mut producer, mut consumer, mut out, mut into) = pair();
+    for (round, byte) in [1u8, 2].into_iter().enumerate() {
+        feed(&mut producer, &[byte; 10]);
+        assert_ne!(producer.step(100) & STEP_PROGRESS, 0);
+        let moved = out.moves(&mut producer).unwrap();
+        assert!(moved.wake, "a published buffer wakes the consumer");
+        // The first buffer reaches the idle consumer; the second waits on the full queue.
+        assert_eq!(into.moves(&mut consumer).unwrap().carried, round == 0);
+    }
+    producer.input_end(0).unwrap();
+    assert_ne!(producer.step(100) & STEP_FINISHED, 0);
+    out.moves(&mut producer).unwrap();
+    assert_eq!(census(&out, &into).0, [Some(10), None]);
+    assert_two_buffers(&out, &into);
+    let mut got = Vec::new();
+    while !into.closed {
+        assert_eq!(consumer.input_end(0).is_err(), !into.empty);
+        consumer.step(100);
+        got.extend(drain(&mut consumer));
+        into.moves(&mut consumer).unwrap();
+        assert_two_buffers(&out, &into);
+    }
+    assert_eq!(got, [[1u8; 10], [2; 10]].concat());
+}
+
+/// An edge whose producer ends without sending a byte ends its consumer's port absent.
+#[test]
+fn an_edge_that_carried_nothing_ends_absent() {
+    let (mut producer, mut consumer, mut out, mut into) = pair();
+    producer.input_end(0).unwrap();
+    producer.step(100);
+    assert!(out.moves(&mut producer).unwrap().any);
+    assert!(into.moves(&mut consumer).unwrap().any);
+    assert!(into.closed && !out.sent);
+    // Marking it absent again is a no-op only on an absent port: an ended one refuses it.
+    assert!(consumer.input_absent(0).is_ok());
+}
+
+/// A consumer that gives back the buffer it read wakes the producer, whose port has none.
+#[test]
+fn a_buffer_given_back_wakes_the_producer() {
+    let (mut producer, mut consumer, mut out, mut into) = pair();
+    for byte in [1u8, 2] {
+        feed(&mut producer, &[byte; 10]);
+        producer.step(100);
+        out.moves(&mut producer).unwrap();
+    }
+    assert!(out.empty, "both buffers are published");
+    into.moves(&mut consumer).unwrap();
+    consumer.step(100);
+    drain(&mut consumer);
+    let moved = into.moves(&mut consumer).unwrap();
+    assert!(moved.wake && moved.carried);
+    assert!(out.moves(&mut producer).unwrap().any);
+    assert!(!out.empty);
+}

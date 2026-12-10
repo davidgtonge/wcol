@@ -1238,16 +1238,17 @@ impl StreamPoolSession {
         Err(WcolError::from("read_at on a session that reads nothing"))
     }
 
-    /// Where read `ticket`'s next bytes go: the rest of the scan's own read buffer, which a
-    /// native host reads into directly and reports with [`Self::read_filled`], so nothing is
-    /// copied after the read (copy 1). `None` for a claim, or a page copy, which keeps the
-    /// buffer the host reads into: the host gives either with [`Self::complete_read_at`].
+    /// Lend read `ticket`'s buffer, the scan's own: a native host reads the whole read into its
+    /// start, on any thread, and gives it back with [`Self::read_give_back`], so nothing is
+    /// copied after the read (copy 1). The session can step while the buffer is out, as edge
+    /// buffers move (`docs/native-host.md` §5). `None` for a claim, or a page copy, which keeps
+    /// the buffer the host reads into: the host gives either with [`Self::complete_read_at`].
     #[cfg(feature = "native")]
-    pub fn read_buffer(&mut self, ticket: u32) -> WcolResult<Option<&mut [u8]>> {
+    pub fn read_lend(&mut self, ticket: u32) -> WcolResult<Option<Box<[u8]>>> {
         match &mut self.driver {
             Driver::Scan(scan) if !CLAIM_TICKETS.contains(&ticket) => scan
                 .task
-                .read_buffer(ticket)
+                .lend_read(ticket)
                 .map(Some)
                 .map_err(|err| WcolError::msg(err.to_string())),
             Driver::Scan(_) | Driver::PageCopy(_) => Ok(None),
@@ -1255,16 +1256,16 @@ impl StreamPoolSession {
         }
     }
 
-    /// The host wrote the next `len` of read `ticket`'s bytes at the start of
-    /// [`Self::read_buffer`].
+    /// The host read `len` of read `ticket`'s bytes into the start of `buf`, which
+    /// [`Self::read_lend`] lent.
     #[cfg(feature = "native")]
-    pub fn read_filled(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
+    pub fn read_give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         let Driver::Scan(scan) = &mut self.driver else {
             return Err(WcolError::from(
-                "read_filled on a session that is not a scan",
+                "a read buffer back to a session that is not a scan",
             ));
         };
-        scan.task.read_filled(ticket, len).map_err(|err| {
+        scan.task.give_back_read(ticket, buf, len).map_err(|err| {
             self.error = Some(WcolError::msg(err.to_string()));
             WcolError::msg(err.to_string())
         })

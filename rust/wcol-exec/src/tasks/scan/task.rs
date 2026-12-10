@@ -244,15 +244,20 @@ impl ScanTask {
             .map_err(ScanTaskError::Scan)
     }
 
-    /// The rest of read `ticket`'s buffer, where the host reads its next bytes directly.
-    pub fn read_buffer(&mut self, ticket: u32) -> Result<&mut [u8], ScanTaskError> {
-        self.source.read_buffer(ticket).map_err(ScanTaskError::Scan)
+    /// Lend read `ticket`'s buffer, for the host to read the whole read into its start.
+    pub fn lend_read(&mut self, ticket: u32) -> Result<Box<[u8]>, ScanTaskError> {
+        self.source.lend(ticket).map_err(ScanTaskError::Scan)
     }
 
-    /// The host wrote the next `len` of `ticket`'s bytes into [`Self::read_buffer`].
-    pub fn read_filled(&mut self, ticket: u32, len: usize) -> Result<(), ScanTaskError> {
+    /// The host read `len` of `ticket`'s bytes into the buffer [`Self::lend_read`] lent.
+    pub fn give_back_read(
+        &mut self,
+        ticket: u32,
+        buf: Box<[u8]>,
+        len: usize,
+    ) -> Result<(), ScanTaskError> {
         self.source
-            .read_filled(ticket, len)
+            .give_back(ticket, buf, len)
             .map_err(ScanTaskError::Scan)
     }
 

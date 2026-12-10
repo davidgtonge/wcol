@@ -60,9 +60,10 @@ once:
 
 ### 2. A load queue sets the order
 
-- **Columns that need a page wait in a queue,** in the order they came to need it:
-  - at a row group's start, all its columns, in file order;
-  - later, each column whose page runs out in a batch.
+- **Columns that need a page wait in a queue,** in the order they came to need it: each
+  column the batch rule reaches without a page, or whose page runs out in a batch. None is
+  queued when a row group starts, so a column the filters leave no row to read never loads a
+  page (see "Filters first" below).
 
   The page at the queue's head loads first. A batch waiting on a column's page resumes when
   that page has loaded.
@@ -406,6 +407,52 @@ output: they get empty values, so every row has offsets for the packed pages, fi
 random files: integer and string columns, merged and unmerged predicates, filter-only or kept,
 beside a kept string column, with reads arriving late. Each rule was broken before these fixes,
 and the test fails when any one of them is.
+
+## Filters first (2026-12-10)
+
+The batch rule fills the filtered columns first, then the rest, and those read only the rows
+the filters keep:
+
+- **The fill order** (`fill_rank`): filtered numbers, which reach every row; filtered byte
+  arrays; the other byte arrays, which may cut the batch short; then the other numbers. A
+  filtered column that reads past where a later byte array stops keeps those rows, and
+  their bits, for the next batch, as before.
+- **A column passes over rows the selection dropped.** It reads only from the first row the
+  selection keeps to the last (`Selection::span`); the rows outside are added to its output
+  unread (`Output::pass`), NULL, and counted for its pages to skip (`ChunkReader::skip`). A
+  batch's mode is still chosen by its first read row, not by rows passed over.
+- **Skipped rows are not decoded.** In the page being read, `DataPage::skip` decodes only
+  what locates the next row: levels, and values without fixed positions (dictionary ids and
+  RLE booleans by their runs, deltas by their lengths, DELTA_BYTE_ARRAY values still built in
+  `previous`). A page wholly within the rows passed over is taken unread when its header is
+  parsed: never decompressed.
+- **No column loads a page before the batch rule reaches it.** A column the filters leave no
+  row to read never decompresses its dictionary or a page; its bytes are still read, as the
+  read schedule reads ahead.
+- **The read cursor moves past bytes taken unread,** after every load, so the head never waits
+  on bytes no read will bring. A row group can end with its chunks' last bytes still being
+  read, so the scan says `Done` only once no read is in flight.
+- **A row group frees every page slot when it ends.** A column that passed over the row
+  group's last rows may still hold its page, which would otherwise take room the next row
+  group's pages were sized for (2M Q36 and Q38 failed with `PageTooLarge` before).
+- **Rows kept past a batch never begin with rows passed over.** A batch ends short only after
+  a row its cutting byte-array column read, and every column filled before it read from that
+  row's first kept predecessor or earlier, so `Output::keep_from` moves read rows only
+  (asserted in debug builds).
+
+Fused predicates still run on every row a filtered column reads; a later filter passes over
+rows an earlier one dropped, which the AND would drop anyway. `Counters::rows_decoded` counts
+the rows read into outputs, summed over columns, and leaves out rows passed over.
+
+The hits subsets hold one data page per column chunk, so a page is skipped only when the
+filters keep no row of a row group in a column's chunk; within a page, rows outside the kept
+span are skipped, not decoded.
+
+`columns_after_the_filters_read_only_the_rows_they_keep` (`tests/sim.rs`) checks every kept row
+of every type and encoding beside a filter that keeps runs of rows, and that a filter keeping
+nothing decodes and decompresses what a scan of the filtered column alone does.
+`tests/page_check.rs` reads every fixture page again, passing over rows at random, and each
+row read after a skip matches the row read straight through.
 
 ## One column view (2026-12-10)
 

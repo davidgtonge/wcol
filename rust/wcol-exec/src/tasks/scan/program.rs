@@ -15,7 +15,7 @@ use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
-    chunk_columns, groups_footer, ScanFooter, ScannerSettings, Unscannable,
+    chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
 };
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_data::catalog::CatalogColumn;
@@ -78,6 +78,15 @@ impl ScanOutput {
         match self {
             Self::Combine(combines) => combines,
             Self::Rows(_) => &[],
+        }
+    }
+
+    /// How the scan holds its batches' dictionaries, which a planner sizes it for: rows
+    /// outputs keep rows past the scanner's step, and combines are done with each batch.
+    pub fn dictionaries(&self) -> Dictionaries {
+        match self {
+            Self::Rows(_) => Dictionaries::Copied,
+            Self::Combine(_) => Dictionaries::Lent,
         }
     }
 }

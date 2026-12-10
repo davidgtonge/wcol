@@ -126,6 +126,19 @@ impl DeltaInts {
         Ok(())
     }
 
+    /// Pass over the next `n` values. Each is the sum of the deltas before it, so they are
+    /// decoded, a few at a time, and dropped: as INT64 pages decode them, so that one copy of
+    /// the decoder serves both.
+    pub fn skip(&mut self, input: &[u8], mut n: usize) -> Result<(), Malformed> {
+        let mut values = [0i64; 64];
+        while n > 0 {
+            let k = n.min(values.len());
+            self.decode(input, &mut values[..k], std::convert::identity)?;
+            n -= k;
+        }
+        Ok(())
+    }
+
     /// Where the encoding ends: past the last needed miniblock, which is padded to full size.
     /// The byte-array encodings keep their next part there. Walks the block headers of a
     /// decoder that has produced nothing, decoding no values.
@@ -251,6 +264,15 @@ impl DeltaLengthBytes {
         Ok(ends.len())
     }
 
+    /// Pass over the next `n` values: only their lengths are decoded.
+    pub fn skip(&mut self, input: &[u8], n: usize) -> Result<(), Malformed> {
+        for _ in 0..n {
+            let len = self.peek(input)?.len();
+            self.next(len);
+        }
+        Ok(())
+    }
+
     /// The next value's bytes, without taking it.
     fn peek<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8], Malformed> {
         let len = self.lengths.peek(input)?;
@@ -296,12 +318,8 @@ impl DeltaBytes {
         previous: &mut [u8],
     ) -> Result<usize, Malformed> {
         for (i, slot) in ends.iter_mut().enumerate() {
-            let prefix = self.prefixes.peek(input)?;
-            if prefix > self.previous {
-                return Err(Malformed::Prefix);
-            }
+            let (prefix, suffix) = self.peek(input)?;
             // Both parts are bounded by buffers in memory, so their sum cannot overflow.
-            let suffix = self.suffixes.peek(input)?;
             let len = prefix + suffix.len();
             let kept = previous.get_mut(..len).ok_or(Malformed::ValueTooLong)?;
             let write = |out: &mut [u8]| {
@@ -311,12 +329,39 @@ impl DeltaBytes {
             if !append(bytes, used, slot, len, write) {
                 return Ok(i);
             }
-            kept[prefix..].copy_from_slice(suffix);
-            self.suffixes.next(suffix.len());
-            self.prefixes.next();
-            self.previous = len;
+            self.take(kept, prefix, suffix);
         }
         Ok(ends.len())
+    }
+
+    /// Pass over the next `n` values. A value may share the one before it, so each is still
+    /// built in `previous`, but none is appended anywhere.
+    pub fn skip(&mut self, input: &[u8], n: usize, previous: &mut [u8]) -> Result<(), Malformed> {
+        for _ in 0..n {
+            let (prefix, suffix) = self.peek(input)?;
+            let kept = previous
+                .get_mut(..prefix + suffix.len())
+                .ok_or(Malformed::ValueTooLong)?;
+            self.take(kept, prefix, suffix);
+        }
+        Ok(())
+    }
+
+    /// The next value's prefix length and suffix, without taking it.
+    fn peek<'a>(&mut self, input: &'a [u8]) -> Result<(usize, &'a [u8]), Malformed> {
+        let prefix = self.prefixes.peek(input)?;
+        if prefix > self.previous {
+            return Err(Malformed::Prefix);
+        }
+        Ok((prefix, self.suffixes.peek(input)?))
+    }
+
+    /// Take the value [`Self::peek`] gave, `kept` being the start of `previous` it fills.
+    fn take(&mut self, kept: &mut [u8], prefix: usize, suffix: &[u8]) {
+        kept[prefix..].copy_from_slice(suffix);
+        self.suffixes.next(suffix.len());
+        self.prefixes.next();
+        self.previous = kept.len();
     }
 }
 

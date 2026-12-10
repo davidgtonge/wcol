@@ -77,7 +77,7 @@ fn dictionaries_are_copied_at_their_width() {
 }
 
 /// A dictionary that fills the scanner's room, charged as the scanner charges it, takes no
-/// more than `dictionary_copy_bytes` once copied, whatever its type; and
+/// more than `Dictionaries::copy_bytes` once copied, whatever its type; and
 /// only fixed-length arrays, whose copy adds their ends, are charged twice over.
 #[test]
 fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
@@ -133,7 +133,7 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
     ];
     for (physical, entries, charge, growth) in cases {
         let copied = DictEntries::copy(entries).byte_len();
-        let charged = dictionary_copy_bytes(&footer_of(physical), charge);
+        let charged = Dictionaries::Copied.copy_bytes(&footer_of(physical), charge);
         assert!(copied <= charged, "{physical:?}: {copied} > {charged}");
         assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
     }

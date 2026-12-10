@@ -383,6 +383,25 @@ impl DataPage {
         self.read_off(rows, decoded)
     }
 
+    /// Pass over the next `rows` rows, as many as the page has left, decoding only what finding
+    /// the row after them takes: their levels, and values whose positions are not fixed.
+    /// Returns how many rows were passed over. `previous` is as for [`Self::read`]'s
+    /// [`Out::Bytes`]: a DELTA_BYTE_ARRAY value may share the one before it.
+    pub fn skip(
+        &mut self,
+        page: &[u8],
+        rows: usize,
+        previous: &mut [u8],
+    ) -> Result<usize, Malformed> {
+        let rows = rows.min(self.rows as usize);
+        let present = match &mut self.definitions {
+            Definitions::Required => rows,
+            Definitions::V1(levels) | Definitions::V2 { levels, .. } => levels.skip(page, rows)?,
+        };
+        skip_values(&mut self.values, self.physical, page, present, previous)?;
+        self.read_off(rows, present)
+    }
+
     /// The next rows a consume reads, as many as `present` holds or the page has left: their
     /// levels into `present`. Returns how many rows, and how many of them are present.
     fn levels(&mut self, page: &[u8], present: &mut [u8]) -> Result<(usize, usize), Malformed> {
@@ -682,7 +701,7 @@ fn decode(
             d.decode(page, &mut o[..n], |v| i64::from(v as i32))?
         }
         (Values::DeltaInts(d), Out::Int64(o)) if physical == P::Int64 => {
-            d.decode(page, &mut o[..n], |v| v)?
+            d.decode(page, &mut o[..n], std::convert::identity)?
         }
         (
             Values::DeltaLengthBytes(d),
@@ -702,6 +721,41 @@ fn decode(
         (values, _) => panic!("{physical:?} {values:?} values cannot go to this output"),
     }
     Ok(n)
+}
+
+/// Pass over the next `n` values: fixed-width ones by their width, the rest by decoding what
+/// locates the value after them.
+fn skip_values(
+    values: &mut Values,
+    physical: Physical,
+    page: &[u8],
+    n: usize,
+    previous: &mut [u8],
+) -> Result<(), Malformed> {
+    let fixed = |at: &mut usize, end: usize, width: usize| {
+        let len = n.checked_mul(width).ok_or(Malformed::Truncated)?;
+        crate::bytes::take(page, at, end, len).map(drop)
+    };
+    match values {
+        Values::Plain { at, end } => match physical {
+            Physical::Int32 | Physical::Float => fixed(at, *end, 4),
+            Physical::Int64 | Physical::Double => fixed(at, *end, 8),
+            Physical::FixedLenByteArray(width) => fixed(at, *end, width),
+            Physical::ByteArray => decode::plain::byte_arrays(page, at, *end, n, |_| {}).map(drop),
+            Physical::Boolean => unreachable!("PLAIN booleans are bits"),
+        },
+        Values::PlainBools { bit, end } => {
+            let last = *bit + n;
+            crate::bytes::take(page, &mut 0, *end, last.div_ceil(8))?;
+            *bit = last;
+            Ok(())
+        }
+        Values::Ids(ids) => ids.skip(page, n),
+        Values::RleBools(bools) => bools.skip(page, n),
+        Values::DeltaInts(ints) => ints.skip(page, n),
+        Values::DeltaLengthBytes(bytes) => bytes.skip(page, n),
+        Values::DeltaBytes(bytes) => bytes.skip(page, n, previous),
+    }
 }
 
 /// The rows before the present row whose value is the `k`th (from 0); all of them if there is

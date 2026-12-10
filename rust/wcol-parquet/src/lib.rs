@@ -265,9 +265,8 @@ pub struct Scanner {
     /// The first row group's columns, and its rows given in batches.
     columns: Vec<ChunkReader>,
     done: u64,
-    /// The order the batch rule fills columns in: the first `bytes_columns` hold byte arrays.
+    /// The order the batch rule fills columns in ([`fill_rank`]).
     order: Vec<usize>,
-    bytes_columns: usize,
     outputs: Vec<Output>,
     /// `string_bytes`, and each planned column's region of it in the row group being decoded.
     strings: Vec<u8>,
@@ -406,13 +405,6 @@ fn physical_tag(physical: Physical) -> i32 {
         Physical::ByteArray => 6,
         Physical::FixedLenByteArray(_) => 7,
     }
-}
-
-fn holds_bytes(physical: Physical) -> bool {
-    matches!(
-        physical,
-        Physical::ByteArray | Physical::FixedLenByteArray(_)
-    )
 }
 
 /// The page arena, dictionary and string budgets a scan of `columns` needs, from the footer
@@ -706,23 +698,17 @@ impl Scanner {
         let n = config.columns.len();
         let physical = |k: usize| physical(&footer, config.columns[k]);
         let id_room = |k: usize| id_room(&footer, config.columns[k]);
-        let is_bytes = |k: usize| holds_bytes(physical(k));
-        let mut order = room(n)?;
-        order.extend((0..n).filter(|&k| is_bytes(k)));
-        let bytes_columns = order.len();
-        order.extend((0..n).filter(|&k| !is_bytes(k)));
         let mut outputs = room(n)?;
         for k in 0..n {
             outputs.push(Output::new(physical(k), config.batch_rows, id_room(k))?);
         }
-        Ok(Self {
+        let mut scanner = Self {
             supply: Supply::Open,
             row_groups: room(config.queued_row_groups)?,
             chunks: room(n.saturating_mul(config.queued_row_groups))?,
             columns: room(n)?,
             done: 0,
-            order,
-            bytes_columns,
+            order: room(n)?,
             outputs,
             strings: filled(config.string_bytes, 0)?,
             regions: room(n)?,
@@ -743,7 +729,9 @@ impl Scanner {
             source_ns: clock::SourceNs::default(),
             footer,
             config,
-        })
+        };
+        scanner.order_columns();
+        Ok(scanner)
     }
 
     /// Compile fused filters into each column's plan. `specs` use planned column indexes. Empty
@@ -775,7 +763,19 @@ impl Scanner {
                 .map(|filter| filter.pred.clone())
                 .collect();
         }
+        self.order_columns();
         Ok(())
+    }
+
+    /// Order the batch rule's columns by [`fill_rank`], then as planned.
+    fn order_columns(&mut self) {
+        let (plans, outputs) = (&self.plans, &self.outputs);
+        let rank = |k: usize| fill_rank(!plans[k].preds.is_empty(), outputs[k].holds_bytes());
+        self.order.clear();
+        for r in 0..4 {
+            self.order
+                .extend((0..plans.len()).filter(|&k| rank(k) == r));
+        }
     }
 
     /// Whether any column is filtered, so that batches carry a selection.
@@ -892,7 +892,9 @@ impl Scanner {
                 Decode::Queued => continue,
                 Decode::Waiting => {}
             }
-            let ended = self.supply == Supply::Ended && self.row_groups.is_empty();
+            // Reads of rows passed over may still be in flight: the scan ends with none.
+            let reading = self.buffers.iter().any(|b| matches!(b, Buffer::Reading(_)));
+            let ended = self.supply == Supply::Ended && self.row_groups.is_empty() && !reading;
             return Ok(if ended { Step::Done } else { Step::Wait });
         }
     }
@@ -966,8 +968,9 @@ impl Scanner {
                 .iter()
                 .map(|&c| string_share(&self.footer, g, c));
             split(self.config.string_bytes, shares, &mut self.regions);
+            // Each column asks for its first page when the batch rule reaches it, after the
+            // filters: one whose rows they drop is never decompressed.
             self.queue.clear();
-            self.queue.extend(0..n);
             self.done = 0;
             self.fill(rows);
             return;
@@ -997,6 +1000,8 @@ impl Scanner {
             return;
         }
         self.dictionaries.clear();
+        // A column that passed over the row group's last rows may still hold its page.
+        (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
         self.row_groups.remove(0);
         self.chunks.drain(..self.config.columns.len());
         self.begin();
@@ -1075,7 +1080,11 @@ impl Scanner {
                 source_ns: Some(&mut self.source_ns),
             };
             took = true;
-            match self.columns[k].load(input, input_at, &mut cx)? {
+            let load = self.columns[k].load(input, input_at, &mut cx)?;
+            // A page passed over is taken unread, and its bytes need no read.
+            let chunk = &mut self.chunks[k];
+            chunk.cursor = chunk.cursor.max(self.columns[k].at());
+            match load {
                 Load::Ready => {
                     self.queue.remove(0);
                 }
@@ -1090,8 +1099,8 @@ impl Scanner {
         Ok(took)
     }
 
-    /// Go on with the batch rule: byte-array columns first, each to at most the rows the one
-    /// before reached, then the others to exactly the batch's rows.
+    /// Go on with the batch rule, in the fill order: byte-array columns each to at most the rows
+    /// the one before reached, the others to at least them.
     fn decode(&mut self) -> Result<Decode, Error> {
         let Progress::Filling { mut at, mut rows } = self.progress else {
             return Ok(Decode::Waiting);
@@ -1123,7 +1132,7 @@ impl Scanner {
                     // Byte arrays reach at least a row: one too long for its buffer is an
                     // error. Other columns reach every row, since their pages hold the row
                     // group's.
-                    match at < self.bytes_columns {
+                    match out.holds_bytes() {
                         true => rows = reached,
                         false if reached < rows => {
                             return Err(ColumnError {
@@ -1151,6 +1160,19 @@ impl Scanner {
         counters.string_peak = counters.string_peak.max(packed as u64);
         self.progress = Progress::Lent { rows };
         Ok(Decode::Batch(rows))
+    }
+}
+
+/// Where a column comes in the batch rule's fill order. Filters first, so that the columns after
+/// them read only the rows they keep: numbers, which reach every row, then byte arrays; then the
+/// other byte arrays, which may cut the batch short, before the numbers, which must reach what
+/// is left of it. A column that reads past the batch keeps those rows for the next.
+fn fill_rank(filtered: bool, bytes: bool) -> u8 {
+    match (filtered, bytes) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
     }
 }
 

@@ -122,6 +122,43 @@ fn read(
     read
 }
 
+/// Up to `rows` rows of data page `reader`, appended as [`read`] appends them; with `ids`, the
+/// dictionary its ids index, resolved.
+#[allow(clippy::too_many_arguments)]
+fn read_rows(
+    reader: &mut DataPage,
+    page: &[u8],
+    ids: Option<&Values>,
+    physical: Physical,
+    rows: usize,
+    cap: usize,
+    previous: &mut [u8],
+    (values, present): (&mut Values, &mut Vec<u8>),
+) -> usize {
+    let Some(dictionary) = ids else {
+        return read(
+            Some(reader),
+            page,
+            physical,
+            rows,
+            cap,
+            previous,
+            values,
+            present,
+        );
+    };
+    let (mut ids, mut flags) = (vec![9; rows], vec![9; rows]);
+    let read = reader.read(page, &mut flags, Out::Ids(&mut ids)).unwrap();
+    for (&id, &p) in ids[..read].iter().zip(&flags) {
+        match p {
+            1 => push_entry(values, dictionary, id as usize),
+            _ => push_null(values),
+        }
+    }
+    present.extend(&flags[..read]);
+    read
+}
+
 /// Leaf `leaf` of `file`, every row group, as `page.rs` decodes it; with `rewritten`, after
 /// rewriting its pages (see [`rewrite`]).
 fn decode(
@@ -189,43 +226,70 @@ fn decode(
                         Values::Float(v) => v.len(),
                         Values::Bytes { offsets, .. } => offsets.len() - 1,
                     } as u32;
-                    let mut reader =
-                        DataPage::new(&page, data, dictionary.as_ref().map(entries)).unwrap();
-                    let mut cap = [16, 4096, 1 << 16, page.len() + 1][rng.below(4) as usize];
+                    let ids = match data.encoding {
+                        Encoding::Dictionary => dictionary.as_ref(),
+                        _ => None,
+                    };
+                    let new = || DataPage::new(&page, data, dictionary.as_ref().map(entries));
+                    let mut reader = new().unwrap();
+                    let (first, mut cap) = (
+                        present.len(),
+                        [16, 4096, 1 << 16, page.len() + 1][rng.below(4) as usize],
+                    );
                     while reader.rows_left() > 0 {
                         let most = [7, 300, 40_000][rng.below(3) as usize];
                         let rows = 1 + rng.below(most) as usize;
-                        let read = if data.encoding == Encoding::Dictionary {
-                            let mut ids = vec![9; rows];
-                            let mut flags = vec![9; rows];
-                            let read = reader.read(&page, &mut flags, Out::Ids(&mut ids)).unwrap();
-                            let dictionary = dictionary.as_ref().unwrap();
-                            for (&id, &p) in ids[..read].iter().zip(&flags) {
-                                match p {
-                                    1 => push_entry(&mut values, dictionary, id as usize),
-                                    _ => push_null(&mut values),
-                                }
-                            }
-                            present.extend(&flags[..read]);
-                            read
-                        } else {
-                            let r = Some(&mut reader);
-                            read(
-                                r,
-                                &page,
-                                physical,
-                                rows,
-                                cap,
-                                &mut previous,
-                                &mut values,
-                                &mut present,
-                            )
-                        };
+                        let into = (&mut values, &mut present);
+                        let read = read_rows(
+                            &mut reader,
+                            &page,
+                            ids,
+                            physical,
+                            rows,
+                            cap,
+                            &mut previous,
+                            into,
+                        );
                         // A value larger than the buffer: give it more room.
                         if read == 0 {
                             cap *= 2;
                         }
                     }
+                    // The page again, passing over rows at random between reads: each row read
+                    // after rows passed over is the row read straight through.
+                    let (mut reader, mut row) = (new().unwrap(), first);
+                    while reader.rows_left() > 0 {
+                        let most = [3, 300][rng.below(2) as usize];
+                        let rows = 1 + rng.below(most) as usize;
+                        if rng.one_in(2) {
+                            row += reader.skip(&page, rows, &mut previous).unwrap();
+                            continue;
+                        }
+                        let (mut got, mut flags) = (empty(physical), Vec::new());
+                        let into = (&mut got, &mut flags);
+                        let read = read_rows(
+                            &mut reader,
+                            &page,
+                            ids,
+                            physical,
+                            rows,
+                            page.len() + 1,
+                            &mut previous,
+                            into,
+                        );
+                        for k in 0..read {
+                            let ours = (flags[k], oracle::value(&got, k));
+                            let want = (present[row + k], oracle::value(&values, row + k));
+                            assert_eq!(ours, want, "{}: row {}", err(chunk.row_group), row + k);
+                        }
+                        row += read;
+                    }
+                    assert_eq!(
+                        row,
+                        present.len(),
+                        "{}: rows passed over",
+                        err(chunk.row_group)
+                    );
                 }
             }
         }

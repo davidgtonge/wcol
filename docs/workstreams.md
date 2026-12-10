@@ -6,18 +6,18 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after A, C, D and E merged (2026-12-10), not pushed. B has merged since: the rows
-below note where it moved them. F measures against `main` as it is now.
+Local `main` after every workstream, A to F, merged (2026-12-10), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 37,358 lines after B (37,619 before it; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 794 pass |
+| Production Rust (`npm run loc`) | 38,095 lines (37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 801 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 869,552 bytes, 341,511 gzipped |
-| Native bench, 500k subset, one thread | 436 ms; DuckDB 273 ms (1.59 times) |
-| Native bench, 2M subset, one thread | 1,930 ms; DuckDB 1,252 ms (1.54 times) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 870,385 bytes, 341,890 gzipped |
+| Native bench, 500k subset, one thread | 424 ms; DuckDB 272 ms (1.56 times) |
+| Native bench, 2M subset, one thread | 1,840 ms; DuckDB 1,213 ms (1.52 times) |
+| Scaling, 2M subset (`npm run bench:scaling`) | WCOL 1.92 times at 4 threads, 1.71 at 8; DuckDB 2.21 and 2.88 |
 
 Both bench runs were on a quiet machine, as sums of per-query medians of three runs. On 2M, plans
 that run hash reducers take 1.85 times DuckDB's time, and the others 0.96 times. An earlier 2M
@@ -61,23 +61,29 @@ buffer cycle in `run_native`) is in `docs/native-host.md` §4 and stage 1.
 | 6 | Finaliser merge: every final group's frame held as a `Vec` | done (D) |
 | 7 | JSON output: row frames the coordinator decoded again | done for roots on the coordinator's slot (D); a row graph with two scans still places its root on a node |
 
-Frames are cut to their edge's slot (B), so every slot holds whole frames. That leaves one gap
-for F: natively an edge shrinks with its consumer's fan-in (64 KiB up to 64 inputs, 32 KiB up to
-128, 16 KiB beyond), and a reducer whose widest group no longer fits fails at open with
-`Invalid(FrameBytes)`: 65 to 128 reducers with two approximate distinct sketches, or more than
-128 with one. A reducer's output edge needs a floor of one widest group. Plain INT32, FLOAT and
+Frames are cut to their edge's slot (B), so every slot holds whole frames, and a reducer's
+output edge holds at least one widest group (F). Plain INT32, FLOAT and
 boolean values are still widened to 64 bits; that starts at row-frame encoding
 (`wcol-data/src/projection.rs`), so the row codec's readers keep `i64` and `f64`. Filter-first
 page loading (C) is on `main`.
 
-## Who owns what
+## What is left
 
-A, B, C, D and E are merged. F works now; it merges `main` into its branch before it lands.
+Every workstream has merged. What they left, in no order:
 
-| Agent | Owns | Delivers |
-| --- | --- | --- |
-| B, serialization (merged) | the reducer's output path (the reduce task's and `wcol-aggregate`'s), the WCS row codec (`wcol-data/src/wcs_row_stream/`, egress and ingress), the output side of `wcol-exec/src/transport/stream_pool.rs` (`Action::Output` and row egress into port slots) | copies 3, 4 and 5; frames cut to `edge_bytes`, so every slot holds whole frames and `input_copy_bytes` reaches 0 (native-host stage 5) |
-| F, native hosts | `wcol/src/run_native/`, the rest of `wcol-exec/src/transport/` (port budgets, the read path, the four pool calls), `EdgeTransport::Thread` in the planner, a native host command in the `wcol` crate, a scaling benchmark script | threaded executor (stage 2), planning (stage 3), the scaling benchmark (stage 4), then a multiprocess host on the same contract |
+- **The multiprocess host:** child processes over Unix sockets or pipes, the WCS wire protocol, no
+  shared memory yet, the same pipe semantics (native-host's plan after stage 4).
+- **Scaling past four threads:** scans claim whole row groups, so the subsets' 5 and 17 row groups
+  leave threads idle; past four cores this machine's slower cores halve reducer speed; sessions
+  open on one thread. `docs/native-host.md` stage 4 has F's measurements.
+- **Memory on demand (stage 6):** the budget check sums floors that overstate what tasks open with
+  by up to ten times, so a memory limit would refuse jobs that fit.
+- **Edge floors for combine scans:** past 64 scans feeding one reducer, a combine with two
+  approximate distinct sketches would fail at open, as reducers did before F's floor.
+- **Physical widths**, from row-frame encoding (above); **JSON at the root** for row graphs with
+  two scans; Workers' copy of scan reads.
+- **Larger data:** 10M and 100M subsets do not exist, and checking full hits against DuckDB needs
+  the user's yes.
 
 - A change in another agent's files: stop, and put the request in your report. The
   coordinating session passes it on.

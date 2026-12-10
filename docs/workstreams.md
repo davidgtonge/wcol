@@ -10,18 +10,20 @@ Local `main` after round one (A to F) and round two (B, C, D, F and G) merged (2
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 39,169 lines (38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 833 pass |
+| Production Rust (`npm run loc`) | 39,253 lines (38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 834 pass |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
 | Node Wasm (`node scripts/build-split-wasm.mjs node`) | 908,651 bytes, 352,619 gzipped: C's physical widths and run reads add 28,145 (880,506 before) |
-| Native bench, 500k subset, one thread | 438 ms; DuckDB 287 ms (1.53 times), load 3.3 |
-| Native bench, 2M subset, one thread | 1,971 ms; DuckDB 1,301 ms (1.52 times), load 3.1; peaks summed 2,113 MiB, largest 298 |
-| Scaling (`npm run bench:scaling`, F, quiet machine) | 6M: WCOL 2.41 times at 4 threads, 2.30 at 10; DuckDB 2.63 and 3.68. `docs/native-host.md` stage 4 |
+| Native bench, 500k subset, one thread | 410 ms; DuckDB 277 ms (1.48 times), load 4.4 falling; peaks summed 643 MiB |
+| Native bench, 2M subset, one thread | 1,904 ms; DuckDB 1,258 ms (1.51 times), load 4.0 falling; peaks summed 1,862 MiB, largest 293 |
+| Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
 | Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run; 37.5 GiB spilled; 620 MiB peak resident; 764 grants; answers match DuckDB's cached ones (Q24 by a tie, below) |
 | 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
 
-Timings are sums of per-query medians of three runs. On 2M, plans that run hash reducers take
+Timings are sums of per-query medians of three runs, timed with allocation counting off;
+peaks come from one counted run. At one thread a task opens when it first runs, after earlier
+tasks have released their memory, so peaks summed fell when G's parallel open merged. On 2M, plans that run hash reducers take
 about 1.85 times DuckDB's time, and the others under 1 time.
 
 ## Rules
@@ -89,13 +91,13 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
 - The scheduler's wake vector per dispatch: F measures its allocations; G changes it only if
   that measurement justifies it. No other scheduler changes until a measurement needs one.
 - **Merged:** B (`f18364c`); C (`ab76304`); D (`22aa7a5`, floors `159cdec`); F (`2a3ff56`); G
-  (steps 1 to 4 `53ddf03`, grants `9db18fa`).
-- **Working:** G opens sessions in parallel and times runs without the counting allocator, then
-  remeasures scaling; G now owns the two bench scripts.
+  (steps 1 to 4 `53ddf03`, grants `9db18fa`, parallel open and timing `09df54e`). G now owns
+  the two bench scripts.
 - **Left from round two's findings:**
-  - sessions open one after another before workers start, 19 to 30 per cent of the wall at 10
-    threads (F); and `native_bench`'s counting allocator costs about 1.1 µs an allocation at 10
-    threads, so timed runs understate scaling;
+  - each open takes about 2.7 times as long when ten run at once, with counting off too;
+    unexplained (G);
+  - a scan reserves for the file's largest row group, with each page bounded by its whole
+    uncompressed column chunk: 35 to 54 MiB a scan on 6M (G; C's code);
   - grants: merge fan-in is not built, and early grants can leave later reducers short in a
     small pool (Q32 and Q33 at 256 MiB);
   - Q24 to Q26 allocate per row on the top-k path (F);

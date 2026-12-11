@@ -73,7 +73,7 @@ impl TopKOp {
             .map(|key| {
                 view.columns
                     .iter()
-                    .find(|col| column_id(col) == key.column)
+                    .find(|col| col.column() == key.column)
                     .ok_or_else(|| format!("topk column {} was not decoded", key.column))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -332,14 +332,5 @@ fn cell_part<'a>(col: &'a WcolColumn<'_>, row: usize) -> Result<Part<'a>, String
                 Entry::Bytes(bytes) => Part::Bytes(bytes),
             })
         }
-    }
-}
-
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
     }
 }

@@ -7,6 +7,6 @@ mod wcol_batch;
 pub use owned_batch::OwnedWcolBatch;
 pub use values::{FloatValues, FloatVec, IntValues, IntVec};
 pub use wcol_batch::{
-    pack_utf8, utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry,
-    EntryKind, WcolBatch, WcolColumn,
+    emptied_views, pack_utf8, utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues,
+    Entries, Entry, EntryKind, WcolBatch, WcolColumn,
 };

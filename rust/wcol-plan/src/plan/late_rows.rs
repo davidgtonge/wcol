@@ -17,8 +17,8 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    catalog_from_footer, export_columns_of, lower, node_programs, plan_graph, plan_sql,
-    same_schema, scans_whole, NodeProgram,
+    export_columns_of, lower, node_programs, plan_graph, plan_sql, same_schema, scans_whole,
+    NodeProgram, Table,
 };
 use crate::plan::result::{i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
@@ -113,15 +113,16 @@ fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
     })
 }
 
-/// Whether `query` (`logical`) over `objects` reads its printed columns late: a small top-k,
+/// Whether `query` (`logical`) over `table` reads its printed columns late: a small top-k,
 /// rows that fit a row id, and printed-only columns too large to decode with the filter.
 fn worth_reading_late(
     query: &LateQuery,
     logical: &WcolLogicalPlan,
-    objects: &[(&str, &Plan)],
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<bool, String> {
+    let objects = table.objects;
     let wide: Vec<u32> = query
         .projection
         .iter()
@@ -138,7 +139,7 @@ fn worth_reading_late(
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
-    Ok(!scans_whole(logical, objects, batch_rows, config)?)
+    Ok(!scans_whole(logical, table, batch_rows, config)?)
 }
 
 /// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
@@ -158,24 +159,25 @@ fn group_bytes<'a>(
     groups.into_values()
 }
 
-/// A late query and its `SELECT` list.
-type Late = (LateQuery, Vec<OutputItem>);
+/// A late query, its `SELECT` list and the table it reads.
+type Late<'a> = (LateQuery, Vec<OutputItem>, Table<'a>);
 
 /// The late query `sql` plans to over `objects`, or `None` when one pass reads it.
-fn late_query(
+fn late_query<'a>(
     sql: &str,
-    objects: &[(&str, &Plan)],
+    objects: &'a [(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Option<Late>, String> {
+) -> Result<Option<Late<'a>>, String> {
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer)?;
     let row_id = footer.leaves.len() as u32;
     let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);
     };
-    let late = worth_reading_late(&query, &logical, objects, batch_rows, config)?;
-    Ok(late.then_some((query, output)))
+    let table = Table::new(&logical.table, objects)?;
+    let late = worth_reading_late(&query, &logical, &table, batch_rows, config)?;
+    Ok(late.then_some((query, output, table)))
 }
 
 /// `project` of the rows that pass `filter`, scanning `read` too.
@@ -245,15 +247,15 @@ pub fn plan_late_pick(
     )>,
     String,
 > {
-    let Some((query, _)) = late_query(sql, objects, batch_rows, config)? else {
+    let Some((query, _, table)) = late_query(sql, objects, batch_rows, config)? else {
         return Ok(None);
     };
-    let plan = lower(&query.pick(), objects, config.max_nodes, config)?;
+    let plan = lower(&query.pick(), &table, config.max_nodes, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
     }];
-    let exec = plan_graph(&plan, objects, batch_rows, config, &columns)?;
+    let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok(Some((exec, plan, columns)))
 }
 
@@ -279,7 +281,7 @@ pub fn plan_late_read(
     config: &PhysicalPlannerConfig,
     output: LateOutput,
 ) -> Result<(ExecutionPlan, Vec<ResultColumn>), String> {
-    let (query, items) = late_query(sql, objects, batch_rows, config)?
+    let (query, items, table) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(&items)?;
     let ids = i64_column_values(picked, query.row_id)?;
@@ -295,10 +297,9 @@ pub fn plan_late_read(
         target_row_group_rows,
     } = output
     {
-        let catalog = catalog_from_footer(same_schema(objects)?);
         steps.push(CoordinatorStep::Parquet {
             target_row_group_rows,
-            columns: export_columns_of(&query.projection, &catalog)?,
+            columns: export_columns_of(&query.projection, &table.catalog)?,
         });
     }
     let root = row_root_program(nodes.len() as u32, steps);
@@ -323,13 +324,15 @@ fn read_back_scans(
         .iter()
         .enumerate()
         .map(|(source, (_, footer))| Plan {
+            rows: footer.rows,
+            leaves: footer.leaves.clone(),
+            row_groups: footer.row_groups.clone(),
             chunks: footer
                 .chunks
                 .iter()
                 .filter(|chunk| winners.contains(&(source as u16, chunk.row_group)))
                 .cloned()
                 .collect(),
-            ..(*footer).clone()
         })
         .collect();
     let narrowed: Vec<(&str, &Plan)> = objects
@@ -344,13 +347,14 @@ fn read_back_scans(
             .max()
             .unwrap_or(0)
     };
+    let table = Table::new(&query.table, &narrowed)?;
     let groups = column_groups(
         &query.projection,
         width,
         config.late_rows.group_bytes,
         |group| {
             let logical = query.read_back(group, ids);
-            scans_whole(&logical, &narrowed, read_back_rows, config).unwrap_or(false)
+            scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
         },
     );
     // The job's scan budget, shared by the column groups: each group spreads its winning row
@@ -362,8 +366,8 @@ fn read_back_scans(
     let mut nodes: Vec<NodeProgram> = Vec::new();
     for (index, group) in groups.into_iter().enumerate() {
         let logical = query.read_back(&group, ids);
-        let plan = lower(&logical, &narrowed, holders, &group_config)?;
-        let programs = node_programs(&plan, &narrowed, read_back_rows, &group_config)?;
+        let plan = lower(&logical, &table, holders, &group_config)?;
+        let programs = node_programs(&plan, &table, read_back_rows, &group_config)?;
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;

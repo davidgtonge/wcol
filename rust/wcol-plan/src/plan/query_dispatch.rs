@@ -59,6 +59,28 @@ pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
         .collect()
 }
 
+/// A table's objects and what planning reads of their footers, derived once and lent to
+/// every plan over them: the physical planner's metadata and the tasks' catalog. A late read
+/// plans a scan for each column group it tries; deriving both for each cost more than the
+/// plans did.
+pub(crate) struct Table<'a> {
+    pub objects: &'a [(&'a str, &'a Plan)],
+    pub metadata: ParquetMetadataCatalog,
+    pub catalog: Vec<CatalogColumn>,
+}
+
+impl<'a> Table<'a> {
+    /// Table `name`, backed by `objects`, which share one schema.
+    pub fn new(name: &str, objects: &'a [(&'a str, &'a Plan)]) -> Result<Self, String> {
+        let footer = same_schema(objects)?;
+        Ok(Self {
+            objects,
+            metadata: ParquetMetadataCatalog::from_footers(name, objects),
+            catalog: catalog_from_footer(footer),
+        })
+    }
+}
+
 /// The catalog entry of a scan's row-id column (an INT64 with no nulls).
 fn row_id_catalog_column() -> CatalogColumn {
     CatalogColumn {
@@ -103,23 +125,23 @@ pub fn plan_query_job(
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
     let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
-    let plan = lower(&logical, objects, node_count, config)?;
+    let table = Table::new(&logical.table, objects)?;
+    let plan = lower(&logical, &table, node_count, config)?;
     let names: Vec<String> = footer.leaves.iter().map(|leaf| leaf.name.clone()).collect();
     let columns = result_columns(&plan, Some(output.as_slice()), &names)?;
-    let exec = plan_graph(&plan, objects, batch_rows, config, &columns)?;
+    let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
 }
 
-/// `logical` placed on slots `0..node_count` over `objects`.
+/// `logical` placed on slots `0..node_count` over `table`.
 pub(crate) fn lower(
     logical: &WcolLogicalPlan,
-    objects: &[(&str, &Plan)],
+    table: &Table<'_>,
     node_count: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, String> {
-    let metadata = ParquetMetadataCatalog::from_footers(&logical.table, objects);
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
-    lower_to_physical(logical, &metadata, &nodes, config).map_err(|err| err.to_string())
+    lower_to_physical(logical, &table.metadata, &nodes, config).map_err(|err| err.to_string())
 }
 
 /// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
@@ -189,17 +211,17 @@ fn size_groups(
 /// planning the scan reports.
 pub(crate) fn scans_whole(
     logical: &WcolLogicalPlan,
-    objects: &[(&str, &Plan)],
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<bool, String> {
-    let catalog = catalog_from_footer(same_schema(objects)?);
-    let plan = lower(logical, objects, 1, config)?;
+    let plan = lower(logical, table, 1, config)?;
     let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     Ok(node_groups(&plan)?.iter().all(|groups| {
-        let sized = |limit| size_groups(groups, None, &catalog, reads, batch_rows, held, limit);
+        let sized =
+            |limit| size_groups(groups, None, &table.catalog, reads, batch_rows, held, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
     }))
 }
@@ -244,12 +266,12 @@ fn scan_program(
     Ok(program)
 }
 
-/// The graph that runs `plan` over `objects`: the footer's answer, or its scans and what the
+/// The graph that runs `plan` over `table`: the footer's answer, or its scans and what the
 /// plan's shape runs after them. `columns` are its result columns, which an aggregate export
 /// writes.
 pub(crate) fn plan_graph(
     plan: &WcolPhysicalPlan,
-    objects: &[(&str, &Plan)],
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
@@ -260,7 +282,7 @@ pub(crate) fn plan_graph(
     }) {
         return Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?));
     }
-    let programs = node_programs(plan, objects, batch_rows, config)?;
+    let programs = node_programs(plan, table, batch_rows, config)?;
     graph(plan, programs, config, columns)
 }
 
@@ -339,14 +361,15 @@ fn parquet_step(
         .transpose()
 }
 
-/// The scan program of each node of `plan` over `objects`, sized for the scanner.
+/// The scan program of each node of `plan` over `table`, sized for the scanner.
 pub(crate) fn node_programs(
     plan: &WcolPhysicalPlan,
-    objects: &[(&str, &Plan)],
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<Vec<NodeProgram>, String> {
-    let mut catalog = catalog_from_footer(same_schema(objects)?);
+    let objects = table.objects;
+    let mut catalog = table.catalog.clone();
     let row_id = row_id_column(catalog.len()).filter(|column| {
         plan.operators.iter().any(|op| match &op.kind {
             OpKind::Decode { groups } => groups.iter().any(|group| group.columns.contains(column)),

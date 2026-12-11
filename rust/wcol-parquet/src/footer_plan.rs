@@ -90,8 +90,9 @@ fn int_stat(physical: Option<i32>, bytes: Option<&[u8]>) -> Option<i64> {
     }
 }
 
-/// Global integer min/max per leaf from footer chunk statistics, when present.
-pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[Chunk]) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+/// Global integer min/max per leaf from footer chunk statistics, when present. These take
+/// the chunks borrowed, as a table's span several footers.
+pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
     let count = leaves.len();
     let mut mins = vec![None; count];
     let mut maxs = vec![None; count];
@@ -113,48 +114,33 @@ pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[Chunk]) -> (Vec<Option<i64>>, 
 /// One optional byte bound per leaf.
 pub type LeafByteBounds = Vec<Option<Vec<u8>>>;
 
-/// Global lexicographic min/max per leaf from footer chunk statistics, when present.
-pub fn leaf_byte_bounds(leaves: &[Leaf], chunks: &[Chunk]) -> (LeafByteBounds, LeafByteBounds) {
+/// Global lexicographic min/max per leaf from footer chunk statistics, when present. Each
+/// bound is copied once, when every chunk has been seen.
+pub fn leaf_byte_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (LeafByteBounds, LeafByteBounds) {
     let count = leaves.len();
-    let mut mins: LeafByteBounds = vec![None; count];
-    let mut maxs: LeafByteBounds = vec![None; count];
+    let mut mins: Vec<Option<&[u8]>> = vec![None; count];
+    let mut maxs: Vec<Option<&[u8]>> = vec![None; count];
     for chunk in chunks {
         let index = chunk.leaf as usize;
         if index >= count {
             continue;
         }
-        if let Some(value) = &chunk.min_bytes {
-            mins[index] = Some(match mins[index].take() {
-                None => value.clone(),
-                Some(current) => {
-                    if value < &current {
-                        value.clone()
-                    } else {
-                        current
-                    }
-                }
-            });
+        if let Some(value) = chunk.min_bytes.as_deref() {
+            mins[index] = Some(mins[index].map_or(value, |current| current.min(value)));
         }
-        if let Some(value) = &chunk.max_bytes {
-            maxs[index] = Some(match maxs[index].take() {
-                None => value.clone(),
-                Some(current) => {
-                    if value > &current {
-                        value.clone()
-                    } else {
-                        current
-                    }
-                }
-            });
+        if let Some(value) = chunk.max_bytes.as_deref() {
+            maxs[index] = Some(maxs[index].map_or(value, |current| current.max(value)));
         }
     }
-    (mins, maxs)
+    let owned =
+        |bounds: Vec<Option<&[u8]>>| bounds.into_iter().map(|b| b.map(<[u8]>::to_vec)).collect();
+    (owned(mins), owned(maxs))
 }
 
 /// Largest dictionary page of each leaf, header included, or `None` when a chunk has none. A
 /// cardinality signal for keys without statistics: a few hundred distinct strings fit a small
 /// page, millions fill the writer's dictionary limit.
-pub fn leaf_dictionary_bytes(leaves: &[Leaf], chunks: &[Chunk]) -> Vec<Option<u64>> {
+pub fn leaf_dictionary_bytes(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64>> {
     (0..leaves.len())
         .map(|index| {
             let mut largest = None;
@@ -168,13 +154,14 @@ pub fn leaf_dictionary_bytes(leaves: &[Leaf], chunks: &[Chunk]) -> Vec<Option<u6
 
 /// Tightest safe distinct-count upper bound per leaf, from footer statistics. `None` means
 /// that leaf has no bound the planner should trust.
-pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[Chunk]) -> Vec<Option<u64>> {
+pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64>> {
     leaves
         .iter()
         .enumerate()
         .map(|(index, leaf)| {
             let chunks: Vec<&Chunk> = chunks
                 .iter()
+                .copied()
                 .filter(|chunk| chunk.leaf as usize == index)
                 .collect();
             if chunks.is_empty() {

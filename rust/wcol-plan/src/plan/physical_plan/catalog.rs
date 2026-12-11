@@ -92,9 +92,9 @@ impl ParquetMetadataCatalog {
         let leaves = objects
             .first()
             .map_or(&[][..], |(_, footer)| footer.leaves.as_slice());
-        let chunks: Vec<Chunk> = objects
+        let chunks: Vec<&Chunk> = objects
             .iter()
-            .flat_map(|(_, footer)| footer.chunks.iter().cloned())
+            .flat_map(|(_, footer)| &footer.chunks)
             .collect();
         let (leaf_min_i64, leaf_max_i64) = leaf_int_bounds(leaves, &chunks);
         let (leaf_min_bytes, leaf_max_bytes) = leaf_byte_bounds(leaves, &chunks);

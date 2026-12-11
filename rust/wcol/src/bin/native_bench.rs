@@ -399,6 +399,40 @@ fn report(status: &str, why: String) -> Map<String, Value> {
     map
 }
 
+/// Group tables' bytes at their fullest, summed over the tables: groups, and each part's
+/// allocated and live bytes (`wcol_aggregate::table::TableMemory`). A macro, as this crate does
+/// not depend on `wcol-aggregate` to name the type.
+macro_rules! table_memory {
+    ($m:expr) => {{
+        let m = &$m;
+        let part = |allocated: u64, live: u64| json!({ "allocated": allocated, "live": live });
+        let (total, s) = (m.total(), &m.states);
+        json!({
+            "tables": m.tables,
+            "groups": m.groups,
+            "capacity": m.capacity,
+            "total": part(total.allocated, total.live),
+            "index": part(m.index.allocated, m.index.live),
+            "index_least": m.index_least,
+            "hashes": part(m.hashes.allocated, m.hashes.live),
+            "offsets": part(m.offsets.allocated, m.offsets.live),
+            "keys": part(m.keys.allocated, m.keys.live),
+            "key_fixed": m.key_fixed,
+            "rows": part(m.rows.allocated, m.rows.live),
+            "states": {
+                "count": s.count,
+                "sum_int": s.sum_int,
+                "sum_float": s.sum_float,
+                "min_max_int": s.min_max_int,
+                "min_max_float": s.min_max_float,
+                "sketch": s.sketch,
+            },
+            "sketches": part(m.sketches.allocated, m.sketches.live),
+            "order": part(m.order.allocated, m.order.live),
+        })
+    }};
+}
+
 /// A reducer's spill counters, or their sum across reducers, as JSON: a macro, since this binary
 /// reaches `wcol_aggregate::SpillStats` only through the stats that hold it.
 macro_rules! spill {
@@ -450,6 +484,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
+    let mut task_table_groups = Vec::new();
     let mut task_kind = Vec::new();
     let mut spilled_reducers = Vec::new();
     for graph in graphs {
@@ -463,6 +498,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
             }
             task_combine_bytes.push(stats.combine.sent.bytes);
             task_reduce_bytes.push(stats.reduce.taken.bytes);
+            task_table_groups.push(stats.reduce.table.groups);
         }
     }
     let ns = |n: u64| n as f64 / 1e6;
@@ -473,6 +509,8 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         pipeline.reduce.taken,
     );
     let batch_avg = avg(scanner.batch_rows, scanner.batches);
+    let combine_table = table_memory!(pipeline.combine.table);
+    let reduce_table = table_memory!(pipeline.reduce.table);
     let mut spill = spill!(pipeline.reduce.spill);
     spill["reducers"] = json!(spilled_reducers);
     let reduce = json!({
@@ -505,6 +543,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         "input_ms": ns(pipeline.reduce_input_ns),
         "port_output_ms": ns(pipeline.reduce_output_ns),
         "spill": spill,
+        "table": reduce_table,
     });
     let mut out = json!({
         "ms": ms(wall),
@@ -527,6 +566,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
                 "frame_bytes_max": sent.bytes_max,
                 "frame_bytes_avg": avg(sent.bytes, sent.frames),
                 "flushes": pipeline.combine.flushes,
+                "table": combine_table,
             },
             "keying": {
                 "keys_built": pipeline.keying.keys_built,
@@ -572,6 +612,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     out["task_kind"] = json!(task_kind);
     out["task_combine_bytes"] = json!(task_combine_bytes);
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
+    out["task_table_groups"] = json!(task_table_groups);
     out
 }
 

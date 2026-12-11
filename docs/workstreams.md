@@ -97,7 +97,9 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   the two bench scripts.
 - **Merged in round three (2026-12-11):** D's ties (`affb75a`), B's copies and cleanup (`0928673`),
   G's accounting and footprint (`d552324`), S's spill counters and driver (`e256318`), F's reducer
-  counts (`e69376e`). M and H merge `main` and resolve before theirs.
+  counts (`e69376e`); H's table counters (`1923a57`). M merges `main` and resolves before its
+  branch. Local ClickBench in Parquet mode now exits 0 when every query exports (`51dc717`); it
+  had always exited 1.
 - **Left from round two's findings:**
   - each open takes about 2.7 times as long when ten run at once, with counting off too;
     unexplained (G);

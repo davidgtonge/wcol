@@ -1165,6 +1165,45 @@ fn clustered_runs_stay_local_under_adaptive() {
     );
 }
 
+#[test]
+fn the_table_is_counted_at_its_fullest_and_once_dropped() {
+    let s = numbers();
+    let local = number_config(16, 3);
+    let mut c = Combiner::new(local.clone()).unwrap();
+    combine(&mut c, &number_rows(5, 200, 30), 50);
+    let table = c.stats().table;
+    assert_eq!((table.tables, table.groups, table.capacity), (1, 16, 16));
+    let order = 2 * 4 * 16;
+    assert_eq!(
+        table.order,
+        table::Bytes {
+            allocated: order,
+            live: order
+        }
+    );
+    // Everything `bytes_for` counts but the partitions' starts and a forwarded row.
+    let rest = 4 * (3 + 1) + 8 * s.row_words() as u64;
+    assert_eq!(
+        table.total().allocated + rest,
+        Combiner::bytes_for(&local).unwrap() as u64
+    );
+    // A table dropped for forwarding is counted as it was; forwarding from open has none.
+    let adaptive = CombinerConfig {
+        mode: CombineMode::Adaptive,
+        ..local.clone()
+    };
+    let mut c = Combiner::new(adaptive).unwrap();
+    combine(&mut c, &number_rows(8, 200, 200), 50);
+    assert!(c.forwarding());
+    assert_eq!((c.stats().table.tables, c.stats().table.groups), (1, 16));
+    let forward = CombinerConfig {
+        mode: CombineMode::PartitionForward,
+        ..local
+    };
+    let c = Combiner::new(forward).unwrap();
+    assert_eq!(c.stats().table, TableMemory::default());
+}
+
 /// Forwarding does not allocate the group table.
 #[test]
 fn forward_skips_the_group_table() {

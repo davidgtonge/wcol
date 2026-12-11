@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after rounds one and two, and round three's D, B, G, S and F merged (2026-12-11), not pushed.
+Local `main` after rounds one and two, and round three's merges below (2026-12-11), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 39,885 lines (39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 843 pass, 3 ignored |
+| Production Rust (`npm run loc`) | 42,409 lines with M's multiprocess host (39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 875 pass, 3 ignored |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 903,385 bytes, 353,768 gzipped (908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 899,377 bytes, 352,725 gzipped (903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -97,9 +97,10 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   the two bench scripts.
 - **Merged in round three (2026-12-11):** D's ties (`affb75a`), B's copies and cleanup (`0928673`),
   G's accounting and footprint (`d552324`), S's spill counters and driver (`e256318`), F's reducer
-  counts (`e69376e`); H's table counters (`1923a57`). M merges `main` and resolves before its
-  branch. Local ClickBench in Parquet mode now exits 0 when every query exports (`51dc717`); it
-  had always exited 1.
+  counts (`e69376e`); H's table counters (`1923a57`). Local ClickBench in Parquet mode now exits 0 when every query exports (`51dc717`); it
+  had always exited 1. Then M's multiprocess host (`1c62c44`), B's planner footers, scan views and
+  one comparator (`bd3f051`), and D's top-k buffers, `FinalValues` sort and one `column_id`
+  (`18bb2c0`): allocations on the 500k bench fall from 298,172 to 148,668.
 - **Left from round two's findings:**
   - each open takes about 2.7 times as long when ten run at once, with counting off too;
     unexplained (G);

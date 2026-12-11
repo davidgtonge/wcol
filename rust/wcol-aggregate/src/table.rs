@@ -28,7 +28,7 @@
 use crate::agg::{merge_row, row_words, spans, Agg, AggError};
 use crate::bytes::le_u64;
 use crate::sketch::Arena;
-use crate::{vec_with, ConfigError, Invalid};
+use crate::{regrow, vec_with, ConfigError, Invalid};
 
 const EMPTY: u64 = u64::MAX;
 const TAG: u64 = !0xffff_ffff;
@@ -342,14 +342,7 @@ fn empty_slots(n: usize) -> Result<Vec<u64>, ConfigError> {
     Ok(slots)
 }
 
-/// Capacity for exactly `cap` items, as `bytes_for` counts them. `try_reserve_exact` counts
-/// from the length: a key arena that grows is rarely full, its next key not fitting.
-fn reserve_vec<T>(v: &mut Vec<T>, cap: usize) -> Result<(), ConfigError> {
-    v.try_reserve_exact(cap.saturating_sub(v.len()))
-        .map_err(|_| ConfigError::OutOfMemory)
-}
-
-fn grow_tick() -> Option<std::time::Instant> {
+pub(crate) fn grow_tick() -> Option<std::time::Instant> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         Some(std::time::Instant::now())
@@ -360,7 +353,7 @@ fn grow_tick() -> Option<std::time::Instant> {
     }
 }
 
-fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
+pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         start
@@ -630,9 +623,9 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, 
             let slots = slot_count(to, INDEX_FACTOR).ok_or(ConfigError::TooLarge)?;
             let rows = to.checked_mul(t.row_words).ok_or(ConfigError::TooLarge)?;
             let t0 = grow_tick();
-            reserve_vec(&mut t.rows, rows)?;
-            reserve_vec(&mut t.hashes, to)?;
-            reserve_vec(&mut t.key_offsets, to + 1)?;
+            regrow(&mut t.rows, rows)?;
+            regrow(&mut t.hashes, to)?;
+            regrow(&mut t.key_offsets, to + 1)?;
             t.groups = to;
             ns.reserve = grow_elapsed(t0);
             if slots > t.slots.len() {
@@ -651,7 +644,7 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, 
         }
         Part::Keys => {
             let t0 = grow_tick();
-            reserve_vec(&mut t.keys, to)?;
+            regrow(&mut t.keys, to)?;
             t.key_bytes = to;
             ns.reserve = grow_elapsed(t0);
             Ok(ns)

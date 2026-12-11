@@ -345,8 +345,9 @@ pub struct ReduceStats {
     pub decode_ns: u64,
     pub upsert_ns: u64,
     pub grow_ns: u64,
-    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data, no zeroing of unused
-    /// key/row capacity), EMPTY-init of new index slots, reinsert from stored hashes.
+    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data in every growing buffer,
+    /// `ws.order` and the sketch arena included, no zeroing of unused key/row capacity),
+    /// EMPTY-init of new index slots, reinsert from stored hashes.
     pub grow_reserve_ns: u64,
     pub grow_slots_ns: u64,
     pub grow_reindex_ns: u64,
@@ -1006,7 +1007,9 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {
+        let t0 = table::grow_tick();
         lengthen(&mut r.ws.order, to, 0).map_err(oom)?;
+        r.stats.grow_reserve_ns += table::grow_elapsed(t0);
     }
     let ns = table::grow(&mut r.table, part, to).map_err(oom)?;
     r.stats.grow_reserve_ns += ns.reserve;
@@ -1679,21 +1682,49 @@ pub(crate) fn vec_with<T>(capacity: usize) -> Result<Vec<T>, ConfigError> {
     Ok(v)
 }
 
-/// Lengthen `buf` to `len`, the new items `value`, keeping what it holds; unchanged if the
-/// allocator refuses. Growing a `Vec` in place lets the allocator extend the buffer rather than
-/// copy it.
+/// Room for exactly `cap` items in `v`, keeping its items; unchanged if it has the room or the
+/// allocator refuses. Every growing buffer grows through here.
+///
+/// Natively a new buffer takes a copy of the items, then the old one is freed, rather than
+/// `realloc`: macOS's allocator reallocs a buffer of a few MiB through `vm_copy` and `madvise`,
+/// at 15 to 50 ms a call once several threads grow at once, and slower with each run in a
+/// process. The old buffer is held beside the new one meanwhile, as a growth's temporary bytes
+/// count. Wasm keeps `realloc`, which dlmalloc extends in place: the copy measured worse on
+/// local ClickBench (500k rows, 2 reducers, two rounds each), the largest task's Wasm memory
+/// 1.1 MiB higher on Q9 and 0.5 MiB on Q33, and the node Wasm 1.3 KB larger.
+pub(crate) fn regrow<T: Clone>(v: &mut Vec<T>, cap: usize) -> Result<(), ConfigError> {
+    if v.capacity() >= cap {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut grown = vec_with(cap)?;
+        grown.extend_from_slice(v);
+        *v = grown;
+        Ok(())
+    }
+    // `try_reserve_exact` counts from the length: a key arena that grows is rarely full.
+    #[cfg(target_arch = "wasm32")]
+    {
+        v.try_reserve_exact(cap - v.len())
+            .map_err(|_| ConfigError::OutOfMemory)
+    }
+}
+
+/// Lengthen `buf` to `len`, the new items `value`, keeping what it holds ([`regrow`]);
+/// unchanged if the allocator refuses.
 pub(crate) fn lengthen<T: Clone>(
     buf: &mut Box<[T]>,
     len: usize,
     value: T,
 ) -> Result<(), ConfigError> {
     let mut v = std::mem::take(buf).into_vec();
-    let reserved = v.try_reserve_exact(len.saturating_sub(v.len()));
-    if reserved.is_ok() {
+    let grown = regrow(&mut v, len);
+    if grown.is_ok() {
         v.resize(len.max(v.len()), value);
     }
     *buf = v.into_boxed_slice();
-    reserved.map_err(|_| ConfigError::OutOfMemory)
+    grown
 }
 
 /// `len` copies of `value`.

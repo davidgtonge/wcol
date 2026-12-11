@@ -36,9 +36,10 @@
 //! When nothing spilled, the final pass reads the resident table instead of runs: pairs sorted
 //! as a spill sorts them, groups in table order.
 //!
-//! A ranked output that goes through the final pass takes it more than once: first offering
-//! each group to the rank ([`rank::offer`]), in rounds while long keys outgrow its arena, then
-//! sending the groups its cut admits ([`rank::admits`]).
+//! A ranked output's final pass offers each complete group to the rank ([`rank::offer`]),
+//! which keeps the records of the first in rank order; they are output once the pass ends, so
+//! the runs are read once. Only keys too long for the rank's arena take more rounds, each a
+//! pass over the runs.
 //!
 //! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
 //! match, or a run that ends partway through a record) fails the job before it is used, and so
@@ -78,10 +79,10 @@ pub struct SpillStats {
     /// Passes the host refused merge blocks for, which merged the runs the blocks they held
     /// took: fewer than `fan_in`, in more passes.
     pub blocks_refused: u64,
-    /// Passes over runs that send output: two when a rank counts the groups first.
+    /// Passes over runs that send output: one, or a rank's rounds.
     pub final_passes: u64,
-    /// Distinct keys a final pass over runs put in output frames: its groups, or its
-    /// (group, value) pairs.
+    /// Distinct keys the final passes over runs took: their groups, or their (group, value)
+    /// pairs, once a pass.
     pub output_keys: u64,
     /// The most bytes this reducer's sealed runs held at once, before discards. Summed across
     /// reducers, an upper bound on what they held at once.
@@ -295,9 +296,7 @@ pub(crate) fn output_table(r: &mut Reducer) {
             }
             table_order(&mut ws.order[..r.table.len()]);
             Sink::Output {
-                stage: Stage::Frames {
-                    cut: rank::Cut::All,
-                },
+                stage: Stage::Frames,
                 folded: None,
             }
         }
@@ -305,16 +304,14 @@ pub(crate) fn output_table(r: &mut Reducer) {
     r.phase = pass(r, Source::Table { next: 0 }, sink);
 }
 
-/// The sink of a final pass over complete groups: output frames, after counting the groups
+/// The sink of a final pass over complete groups: output frames, or the rank's first round
 /// when the query ranks.
 fn output_sink(r: &Reducer) -> Sink {
     let stage = match r.dims.rank {
         Some(_) => Stage::Counts {
             round: rank::Round::default(),
         },
-        None => Stage::Frames {
-            cut: rank::Cut::All,
-        },
+        None => Stage::Frames,
     };
     Sink::Output {
         stage,
@@ -406,6 +403,26 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
                 m.source = Source::Table { next: next + 1 };
             }
         }
+        Source::Kept { next, round, .. } if next == round.kept() => return drain(r, m),
+        Source::Kept {
+            next,
+            round,
+            inputs,
+        } => {
+            let held = match m.held {
+                Some(held) => held,
+                None => hold_kept(r, next)?,
+            };
+            m.held = Some(held);
+            if put(r, &mut m, Held::Merged(held))? {
+                m.held = None;
+                m.source = Source::Kept {
+                    next: next + 1,
+                    round,
+                    inputs,
+                };
+            }
+        }
     }
     r.phase = Phase::Merging(m);
     Ok(())
@@ -464,13 +481,7 @@ fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> 
         ws.held.key[..p.key.len()].copy_from_slice(&ws.merge[p.key.clone()]);
         hold(aggs, &mut ws.held, &ws.record, sketches)?;
         m.held = Some(p.key.len());
-        let output = matches!(
-            m.sink,
-            Sink::Output {
-                stage: Stage::Frames { .. },
-                ..
-            }
-        );
+        let output = matches!(m.sink, Sink::Output { .. });
         r.stats.spill.output_keys += u64::from(output);
     }
     r.stats.spill.read.records += 1;
@@ -510,6 +521,21 @@ fn shape(r: &Reducer) -> run::Shape {
         sketches: r.config.schema.sketches(),
         max_key: r.dims.max_key,
     }
+}
+
+/// Hold group `i` of those a ranked final pass kept, from its record, as a merge holds a run's;
+/// its key is this many bytes.
+fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
+    let shape = shape(r);
+    let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
+    let record = ws.kept[i].record(&ws.arena);
+    let p = run::parts(record, 0, shape);
+    run::get_row(&record[p.row], &mut ws.record);
+    let sketches = &record[p.sketches];
+    agg::locate_sketches(aggs, &mut ws.record, sketches);
+    ws.held.key[..p.key.len()].copy_from_slice(&record[p.key.clone()]);
+    hold(aggs, &mut ws.held, &ws.record, sketches)?;
+    Ok(p.key.len())
 }
 
 /// Hold the resident group `next` in key order, putting the held one first. A resident group is
@@ -592,52 +618,65 @@ pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Er
 }
 
 fn end_pass(r: &mut Reducer, m: Merge) {
-    let (inputs, again) = match m.source {
-        Source::Runs { inputs, .. } => (
-            inputs,
-            Source::Runs {
-                inputs,
-                opened: 0,
-                heap_len: 0,
-                last: 0,
-            },
-        ),
-        Source::Table { .. } => (0, Source::Table { next: 0 }),
+    let inputs = match m.source {
+        Source::Runs { inputs, .. } | Source::Kept { inputs, .. } => inputs,
+        Source::Table { .. } => 0,
     };
-    r.phase = match m.sink {
-        Sink::Run { run, then, .. } => Phase::Sealing {
+    let finished = Phase::Discarding {
+        left: inputs,
+        then: Then::Finish,
+    };
+    r.phase = match (m.source, m.sink) {
+        (_, Sink::Run { run, then, .. }) => Phase::Sealing {
             run,
             after: AfterSeal::Pass { inputs, then },
         },
-        // Pass B takes the same groups again, now knowing which to output; or pass A takes them
-        // again, for the groups after those it kept.
-        Sink::Output {
-            stage: Stage::Counts { mut round },
-            ..
-        } => {
+        // A rank's round has kept the first groups after the earlier rounds': output them.
+        (
+            _,
+            Sink::Output {
+                stage: Stage::Counts { round },
+                ..
+            },
+        ) => Phase::Merging(Merge {
+            source: Source::Kept {
+                next: 0,
+                round,
+                inputs,
+            },
+            sink: Sink::Output {
+                stage: Stage::Frames,
+                folded: None,
+            },
+            held: None,
+            buffered: 0,
+        }),
+        // Another round, when long keys left room for fewer than the rank keeps.
+        (Source::Kept { mut round, .. }, Sink::Output { .. }) => {
             let ws = &mut r.ws;
             let mut top = rank::Top {
                 kept: &mut ws.kept,
                 arena: &mut ws.arena,
                 ties: r.config.ties(),
             };
-            let stage = match rank::end_round(&mut top, &mut round) {
-                Some(cut) => Stage::Frames { cut },
-                None => Stage::Counts { round },
-            };
-            let sink = Sink::Output {
-                stage,
-                folded: None,
-            };
-            pass(r, again, sink)
+            match rank::end_round(&mut top, &mut round) {
+                true => finished,
+                false => {
+                    let runs = Source::Runs {
+                        inputs,
+                        opened: 0,
+                        heap_len: 0,
+                        last: 0,
+                    };
+                    let sink = Sink::Output {
+                        stage: Stage::Counts { round },
+                        folded: None,
+                    };
+                    pass(r, runs, sink)
+                }
+            }
         }
-        Sink::Output {
-            stage: Stage::Frames { .. },
-            ..
-        } => Phase::Discarding {
-            left: inputs,
-            then: Then::Finish,
-        },
+        (_, Sink::Output { .. }) => finished,
     };
 }
 
@@ -735,8 +774,8 @@ fn set_folded(m: &mut Merge, to: Option<usize>) {
 }
 
 /// Put a held group in the sink's buffer, or, when it does not fit, send the buffer instead.
-/// True when the group was put, which includes pass A observing its count and frames dropping
-/// a group the cut does not admit; the caller then lets go of it.
+/// True when the group was put, which includes a rank's round offering it; the caller then lets
+/// go of it.
 fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     let (d, n) = (r.dims, m.buffered);
     let ws = &mut r.ws;
@@ -749,8 +788,6 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
         group.sketches.bytes(),
         r.config.schema.aggs(),
     );
-    // Without a rank, the sink is a run or frames under `Cut::All`: neither reads the count.
-    let count = d.rank.map_or(0, |rank| row[rank.word]);
     let put = match &mut m.sink {
         Sink::Run { filled, .. } => {
             let record = agg::row_sketches(aggs, row, sketches);
@@ -766,21 +803,21 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             stage: Stage::Counts { round },
             ..
         } => {
+            // A rank's round runs only under a rank.
+            let count = d.rank.map_or(0, |rank| row[rank.word]);
             let mut top = rank::Top {
                 kept: &mut ws.kept,
                 arena: &mut ws.arena,
                 ties: r.config.ties(),
             };
-            rank::offer(&mut top, round, count, key);
+            let sketches = agg::row_sketches(aggs, row, sketches);
+            rank::offer(&mut top, round, count, key, row, sketches);
             return Ok(true);
         }
         Sink::Output {
-            stage: Stage::Frames { cut },
+            stage: Stage::Frames,
             ..
         } => {
-            if !rank::admits(*cut, r.config.ties(), &ws.arena, count, key) {
-                return Ok(true);
-            }
             let row = match &r.emit_from {
                 Some(from) => {
                     pad(from, row, &mut ws.padded);
@@ -848,13 +885,13 @@ fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
             );
         }
         Sink::Output {
-            stage: Stage::Frames { .. },
+            stage: Stage::Frames,
             ..
         } => output(r, n),
         Sink::Output {
             stage: Stage::Counts { .. },
             ..
-        } => return Err(Error::Internal("pass A buffers no groups")),
+        } => return Err(Error::Internal("a rank's round buffers no groups")),
     }
     Ok(())
 }

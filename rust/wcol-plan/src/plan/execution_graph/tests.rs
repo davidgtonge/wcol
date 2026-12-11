@@ -872,8 +872,8 @@ fn a_damaged_plan_wire_is_refused() {
 
 #[test]
 fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
-    // A spilled rank holds its kept groups' keys: about 130 KiB for a LIMIT 10 by a string,
-    // 236 KB for Q38's (URL, OFFSET 1000), 521 KB for Q41's (two integers, OFFSET 10000).
+    // A spilled rank holds its kept groups' records: about 130 KiB for a LIMIT 10 by a string,
+    // 252 KB for Q38's (URL, OFFSET 1000), 681 KB for Q41's (two integers, OFFSET 10000).
     let Some(reducers) = clickbench_reducers() else {
         return;
     };

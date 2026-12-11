@@ -2368,6 +2368,40 @@ fn approx_distinct_matches_the_oracle_resident_and_spilled() {
 }
 
 #[test]
+fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
+    // SUM, COUNT(*), AVG and a sketch, ranked by the count: the groups a spilled rank keeps
+    // carry their rows and sketches, so it reads its runs no more than an unranked query does.
+    let shape = Approx::A3;
+    let mut rng = Rng(31);
+    let snaps = (0..3).map(|_| sketch_snapshot(&mut rng, shape, 60, 30));
+    let (bytes, _) = stream_of(&shape.schema(), snaps.collect());
+    let output = |groups, fetch: Option<u64>| {
+        let mut c = config(shape.schema(), 1, groups, 7, 16);
+        c.limit = Limit {
+            skip: 0,
+            fetch,
+            rank: fetch.map(|_| 1),
+            ties: Vec::new(),
+        };
+        let (out, stats) = run(c, vec![bytes.clone()], 2, 5_000, NEVER).unwrap();
+        (approx_output(shape, &out).0, stats)
+    };
+    let (_, unranked) = output(10, None);
+    assert!(unranked.reads > 0, "spilled");
+    for fetch in [1, 10, 25] {
+        let (resident, stats) = output(1_000, Some(fetch));
+        assert_eq!(
+            (resident.len(), stats.reads),
+            (fetch as usize, 0),
+            "resident"
+        );
+        let (spilled, ranked) = output(10, Some(fetch));
+        assert_same(&spilled, &resident, &format!("{fetch} kept"));
+        assert_eq!(ranked.reads, unranked.reads, "{fetch} kept: runs read once");
+    }
+}
+
+#[test]
 fn a_rank_cannot_name_an_approx_distinct() {
     let mut c = config(Approx::A3.schema(), 1, 10, 0, 2);
     let rank = |rank| Limit {

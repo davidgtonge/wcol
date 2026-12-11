@@ -93,6 +93,11 @@ pub fn parts(bytes: &[u8], at: usize, shape: Shape) -> Parts {
     }
 }
 
+/// The key of the whole record at the start of `record`.
+pub fn key(record: &[u8]) -> &[u8] {
+    &record[4..][..key_len(record)]
+}
+
 /// A record's row words, from its row bytes.
 pub fn get_row(bytes: &[u8], row: &mut [u64]) {
     for (i, w) in row.iter_mut().enumerate() {

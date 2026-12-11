@@ -89,8 +89,8 @@ the final sinks.
    unfolded. Resident groups take the same final pass over the table, in table order, cut
    first by `rank::cut_table` when ranked: `spill::output_table` matches on the schema's keys
    to choose.
-5. **Ranking** (Q13) reuses the two passes: pass A observes folded counts and pass B admits
-   folded groups, over the final runs or over `ws.order`. The rank aggregate is checked against
+5. **Ranking** (Q13) reuses the rank: over the final runs it offers folded groups and outputs
+   the records it keeps; over `ws.order`, `rank::cut_table` cuts them first. The rank aggregate is checked against
    the output schema. Ties at the cutoff are cut by the group's canonical key, as for every
    ranked query.
 6. **The output header** is the engine's folded partial: the output schema, no limit, offset 0

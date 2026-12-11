@@ -3,7 +3,9 @@
 Status: approved, with the four decisions below. Built in two stages: first the labels (stage 1),
 then the top-k cut (stage 2). Decisions 1 and 4 were revised on 2026-12-10, when a LIMIT gained
 its tiebreak: ties at the cut now go in the query's order, and pass A holds keys
-([Revision: ties in the query's order](#revision-ties-in-the-querys-order)).
+([Revision: ties in the query's order](#revision-ties-in-the-querys-order)). Decision 4 was
+revised again on 2026-12-11: a spilled rank holds its kept groups' records, so its runs are read
+once.
 
 ## Why
 
@@ -84,17 +86,21 @@ ones, shorter strings first, and a NULL in the first key part before a NULL in t
   the canonical bytes.
 - **Resident**, nothing changes but the comparator: `cut_table` already chose its ties with a
   bounded heap of table ids.
-- **Spilled**, pass A keeps the `keep` first groups by (count, ties) in a bounded max-heap whose
-  keys live in an arena of `keep` keys of planned length (64 bytes a string part) plus two
-  longest keys. Pass B outputs every group up to the last one kept, in rank order. Keys longer
-  than planned leave room for fewer: pass A then keeps the first groups that fit, and goes
-  again from the last of them, until it has `keep`. A round's room holds a longest key, so each
-  round keeps at least one group. With keys of planned length there are two passes, as before.
-- **Memory**: the rank holds `keep × (8 + 24)` bytes of counts and heap entries and the arena;
+- **Spilled**, the final pass keeps the `keep` first groups by (count, ties) in a bounded
+  max-heap whose run records live in an arena of `keep` records with keys of planned length
+  (64 bytes a string part) plus two with longest keys. Once every group has passed, the kept
+  records are output as they are. Keys longer than planned leave room for fewer: a round then
+  keeps the first groups that fit, outputs them, and another goes again from the last of them,
+  until `keep` are output. A round's room holds a longest record, so each round keeps at least
+  one group. With keys of planned length the runs are read once, as without a rank (revised
+  2026-12-11; until then a second pass re-read them to output the groups up to the cut).
+- **Memory**: the rank holds `keep × (8 + 24)` bytes of counts and heap entries and the arena,
+  whose records also hold each kept group's row and sketches;
   `Reducer::rank_bytes` gives it, `bytes_for` and the floor count it, and the planner drops the
   rank past 1 MiB, as decision 3 says. A LIMIT 10 by a string key holds about 130 KiB (two
   longest keys); ClickBench's largest ranks, Q38 (URL, OFFSET 1000) and Q41 (two integers,
-  OFFSET 10000), 236 and 521 KB, so every ranked ClickBench query still ranks.
+  OFFSET 10000), 252 and 681 KB (236 and 521 KB when they held only keys), so every ranked
+  ClickBench query still ranks.
 
 ## Decisions (approved)
 
@@ -112,7 +118,9 @@ ones, shorter strings first, and a NULL in the first key part before a NULL in t
    v2 silently skipping the cut, would be a fallback.
 4. **Two passes over the final runs**, rather than holding candidate keys. It costs one extra
    read of the final runs, only when a ranked query spills. *Revised: pass A holds `keep`
-   candidate keys of planned length, and takes more rounds only for longer keys (above).*
+   candidate keys of planned length, and takes more rounds only for longer keys (above).
+   Revised again (2026-12-11): it holds their whole records, and there is no second pass.
+   Q32 spilled 8.4 GB of runs on full hits and read them twice.*
 
 ## Stages
 

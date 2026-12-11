@@ -8,23 +8,25 @@
 //! the tied ones with a bounded heap of `ties` table ids, or with one pass of smallest keys when
 //! every count is the same.
 //!
-//! Spilled groups pass by once a merge, in canonical key order. Pass A [`offer`]s each to a
-//! bounded max-heap of `keep` counts and keys, the keys in an arena ([`arena_bytes`]); pass B
-//! outputs the groups up to the last one kept ([`admits`]). The arena holds `keep` keys of
-//! planned length ([`STRING_BYTES`] a string part) and two longest keys. Longer keys leave room
-//! for fewer: pass A then keeps the first groups that fit and goes again from the last of them
-//! ([`end_round`]) until it has `keep`. A round's room holds a longest key, so each keeps one.
+//! Spilled groups pass by complete, once a merge, in canonical key order. A round [`offer`]s
+//! each to a bounded max-heap of `keep` groups, which holds their run records in an arena
+//! ([`arena_bytes`]); the records it keeps are output as they are, so the runs are read once.
+//! The arena holds `keep` records with keys of planned length ([`STRING_BYTES`] a string part)
+//! and two with longest keys. Longer keys leave room for fewer: a round then keeps the first
+//! groups that fit, and once they are output another goes again from the last of them
+//! ([`end_round`]) until `keep` are. A round's room holds a longest record, so each keeps one.
 
 use core::cmp::Ordering;
 
 use crate::agg::float_key;
 use crate::heap::{sift_down, sift_up};
 use crate::key::{self, Layout};
+use crate::run;
 use crate::schema::Schema;
 use crate::table::{retain_ids, GroupTable};
 
 /// String bytes planned for each string part of a key a spilled rank holds. Longer keys only
-/// take more rounds.
+/// take more rounds, each a pass over the runs.
 const STRING_BYTES: usize = 64;
 
 /// A LIMIT's order among groups of one count: each key part of `parts` ascending, NULLs last
@@ -201,7 +203,7 @@ fn sift_key(t: &GroupTable, ties: Ties, heap: &mut [u32], i: usize) {
     sift_down(heap, i, less);
 }
 
-/// A group a spilled rank keeps: its count, and where its key lies in the arena.
+/// A group a spilled rank keeps: its count, and where its run record lies in the arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kept {
     count: u64,
@@ -209,15 +211,22 @@ pub(crate) struct Kept {
     len: usize,
 }
 
-/// The last group the earlier rounds kept: its count, and its key's length, the key being the
-/// arena's first bytes.
+impl Kept {
+    /// Its run record, in the rank's arena.
+    pub(crate) fn record(self, arena: &[u8]) -> &[u8] {
+        &arena[self.at..][..self.len]
+    }
+}
+
+/// The last group the earlier rounds kept: its count, and its record's length, the record
+/// being the arena's first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bound {
     count: u64,
     len: usize,
 }
 
-/// Pass A of a spilled rank, as far as it has gone.
+/// A round of a spilled rank, as far as it has gone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Round {
     /// Groups kept: `kept[..len]`, a max-heap in rank order, the last kept on top.
@@ -226,11 +235,11 @@ pub(crate) struct Round {
     /// it.
     below: usize,
     low: Option<Bound>,
-    /// Keys lie in `arena[from..end]`, with holes where dropped keys lay; `from` is past `low`'s
-    /// key.
+    /// Records lie in `arena[from..end]`, with holes where dropped ones lay; `from` is past
+    /// `low`'s record.
     end: usize,
-    /// A key found room only by dropping a kept group: this round keeps none after the last it
-    /// keeps, and another round may find more.
+    /// A record found room only by dropping a kept group: this round keeps none after the last
+    /// it keeps, and another round may find more.
     full: bool,
 }
 
@@ -238,37 +247,52 @@ impl Round {
     fn from(&self) -> usize {
         self.low.map_or(0, |low| low.len)
     }
+
+    /// How many groups the round keeps, once every group is offered: the first of the rank's
+    /// `kept`, in no order.
+    pub(crate) fn kept(&self) -> usize {
+        self.len
+    }
 }
 
-/// A spilled rank's buffers, `keep` groups and their keys' arena, and the tie order.
+/// A spilled rank's buffers, `keep` groups and their records' arena, and the tie order.
 pub(crate) struct Top<'a> {
     pub(crate) kept: &'a mut [Kept],
     pub(crate) arena: &'a mut [u8],
     pub(crate) ties: Ties<'a>,
 }
 
-/// Which groups pass B outputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cut {
-    /// Every group: there are no more than `keep`, or `keep` is 0.
-    All,
-    /// The groups up to the last kept, in rank order, its key in the arena.
-    Upto(Kept),
-}
-
-/// The arena of a spilled rank keeping `keep` groups of `out`: their keys at planned length,
-/// and two longest keys, a round's bound and one key more, so that each round keeps a group.
-pub(crate) fn arena_bytes(out: &Schema, keep: usize) -> Option<usize> {
+/// The arena of a spilled rank keeping `keep` groups of `out`, their rows `row_words` words and
+/// their sketches at most `sketch_bytes`: their records with keys at planned length, and two
+/// with longest keys, a round's bound and one record more, so that each round keeps a group.
+pub(crate) fn arena_bytes(
+    out: &Schema,
+    row_words: usize,
+    sketch_bytes: usize,
+    keep: usize,
+) -> Option<usize> {
     let planned = out.key_fixed() + STRING_BYTES * out.string_parts();
-    keep.checked_mul(planned)?
-        .checked_add(out.max_key_bytes().checked_mul(2)?)
+    let record = |key: usize| {
+        let fixed = run::record_len(0, row_words, 0);
+        key.checked_add(fixed)?.checked_add(sketch_bytes)
+    };
+    keep.checked_mul(record(planned)?)?
+        .checked_add(record(out.max_key_bytes())?.checked_mul(2)?)
 }
 
-/// Pass A: offer the group of `count` keyed `key`, seen once this round.
-pub(crate) fn offer(top: &mut Top, round: &mut Round, count: u64, key: &[u8]) {
+/// Offer the complete group of `count` keyed `key`, its row `row` and sketches `sketches`, seen
+/// once this round. When the round keeps it, its run record goes in the arena.
+pub(crate) fn offer<'s>(
+    top: &mut Top,
+    round: &mut Round,
+    count: u64,
+    key: &[u8],
+    row: &[u64],
+    sketches: impl Iterator<Item = &'s [u8]> + Clone,
+) {
     let (ties, group) = (top.ties, (count, key));
     if let Some(low) = round.low {
-        if rank(ties, group, (low.count, &top.arena[..low.len])).is_le() {
+        if rank(ties, group, (low.count, run::key(&top.arena[..low.len]))).is_le() {
             return;
         }
     }
@@ -276,29 +300,28 @@ pub(crate) fn offer(top: &mut Top, round: &mut Round, count: u64, key: &[u8]) {
     if (round.len == need || round.full) && rank(ties, group, entry(top, 0)).is_ge() {
         return;
     }
+    let sketch_bytes = sketches.clone().map(<[u8]>::len).sum();
+    let len = run::record_len(key.len(), row.len(), sketch_bytes);
     let at = match round.len == need {
         true => {
             let last = pop(top, round);
-            if key.len() <= last.len {
+            if len <= last.len {
                 Some(last.at)
             } else {
                 if last.at + last.len == round.end {
                     round.end = last.at;
                 }
-                place(top, round, group)
+                place(top, round, group, len)
             }
         }
-        false => place(top, round, group),
+        false => place(top, round, group, len),
     };
     let Some(at) = at else {
         return;
     };
-    top.arena[at..][..key.len()].copy_from_slice(key);
-    top.kept[round.len] = Kept {
-        count,
-        at,
-        len: key.len(),
-    };
+    // `len` bytes at `at` are free, so the record fits exactly.
+    run::put(&mut top.arena[at..][..len], key, row, sketches);
+    top.kept[round.len] = Kept { count, at, len };
     round.len += 1;
     sift_up(
         &mut top.kept[..round.len],
@@ -307,16 +330,14 @@ pub(crate) fn offer(top: &mut Top, round: &mut Round, count: u64, key: &[u8]) {
     );
 }
 
-/// Pass A has offered every group: the cut, or `None` to offer them again, in a round that
-/// keeps those after the last this one kept.
-pub(crate) fn end_round(top: &mut Top, round: &mut Round) -> Option<Cut> {
+/// The round has offered every group, and its records are output: true when `keep` groups
+/// have been, or every group; else false, the rank set for a round that keeps the groups after
+/// the last this one kept.
+pub(crate) fn end_round(top: &mut Top, round: &mut Round) -> bool {
     let need = top.kept.len() - round.below;
-    if round.len == need {
-        return Some(Cut::Upto(top.kept[0]));
-    }
-    if !round.full {
-        // Fewer groups than `keep`, all of them kept.
-        return Some(Cut::All);
+    // `!round.full`: fewer groups than `keep`, all of them kept.
+    if round.len == need || !round.full {
+        return true;
     }
     let last = top.kept[0];
     top.arena.copy_within(last.at..last.at + last.len, 0);
@@ -330,32 +351,21 @@ pub(crate) fn end_round(top: &mut Top, round: &mut Round) -> Option<Cut> {
         end: last.len,
         full: false,
     };
-    None
-}
-
-/// Pass B: whether to output the group of `count` keyed `key`, `arena` as pass A left it.
-pub(crate) fn admits(cut: Cut, ties: Ties, arena: &[u8], count: u64, key: &[u8]) -> bool {
-    match cut {
-        Cut::All => true,
-        Cut::Upto(last) => {
-            let last = (last.count, &arena[last.at..][..last.len]);
-            rank(ties, (count, key), last).is_le()
-        }
-    }
+    false
 }
 
 /// Kept group `i`, as a count and a key.
 fn entry<'k>(top: &'k Top, i: usize) -> (u64, &'k [u8]) {
     let kept = top.kept[i];
-    (kept.count, &top.arena[kept.at..][..kept.len])
+    (kept.count, run::key(kept.record(top.arena)))
 }
 
 /// The heap order: `a` nearer the top when it ranks after `b`.
 fn later<'k>(ties: Ties<'k>, arena: &'k [u8]) -> impl Fn(Kept, Kept) -> bool + 'k {
     move |a: Kept, b: Kept| {
         let (a, b) = (
-            (a.count, &arena[a.at..][..a.len]),
-            (b.count, &arena[b.at..][..b.len]),
+            (a.count, run::key(a.record(arena))),
+            (b.count, run::key(b.record(arena))),
         );
         rank(ties, a, b).is_gt()
     }
@@ -370,12 +380,11 @@ fn pop(top: &mut Top, round: &mut Round) -> Kept {
     last
 }
 
-/// Room for `group`'s key at the arena's end. Without it, the kept keys are moved together,
-/// the last kept dropped until they leave room, unless `group` ranks after it: then `None`, and
-/// `group` is not kept. A round's room holds a longest key, so dropping every kept group would
-/// leave room.
-fn place(top: &mut Top, round: &mut Round, group: (u64, &[u8])) -> Option<usize> {
-    let len = group.1.len();
+/// Room for `group`'s record of `len` bytes at the arena's end. Without it, the kept records
+/// are moved together, the last kept dropped until they leave room, unless `group` ranks after
+/// it: then `None`, and `group` is not kept. A round's room holds a longest record, so dropping
+/// every kept group would leave room.
+fn place(top: &mut Top, round: &mut Round, group: (u64, &[u8]), len: usize) -> Option<usize> {
     if round.end + len > top.arena.len() {
         let room = top.arena.len() - round.from();
         let mut live: usize = top.kept[..round.len].iter().map(|kept| kept.len).sum();
@@ -393,13 +402,13 @@ fn place(top: &mut Top, round: &mut Round, group: (u64, &[u8])) -> Option<usize>
     Some(at)
 }
 
-/// Move the kept keys together after the bound's, in arena order, then restore the heap.
+/// Move the kept records together after the bound's, in arena order, then restore the heap.
 fn compact(top: &mut Top, round: &mut Round) {
     let kept = &mut top.kept[..round.len];
     kept.sort_unstable_by_key(|kept| kept.at);
     let mut end = round.from();
     for kept in kept.iter_mut() {
-        // Each key moves down: the keys before it lie between the bound and it.
+        // Each record moves down: the records before it lie between the bound and it.
         top.arena.copy_within(kept.at..kept.at + kept.len, end);
         kept.at = end;
         end += kept.len;
@@ -565,8 +574,16 @@ mod tests {
         keys
     }
 
-    /// The keys of the groups the spilled passes output, in the order given, keeping at least
-    /// one, with an arena of `arena` bytes; and the rounds pass A took.
+    /// The records of rows of one word, their counts.
+    const SHAPE: run::Shape = run::Shape {
+        row_words: 1,
+        sketches: 0,
+        max_key: 64,
+    };
+
+    /// The keys of the groups the spilled rounds output, in the order given, keeping at least
+    /// one, with an arena of `arena` bytes; and the rounds taken. Each record's row is its
+    /// group's.
     fn spilled(
         order: &[usize],
         groups: &[(u64, Vec<Value>, Vec<u8>)],
@@ -580,27 +597,33 @@ mod tests {
             arena: &mut arena,
             ties: Ties::new(&schema, order),
         };
-        let (mut round, mut rounds) = (Round::default(), 1);
-        let cut = loop {
+        let (mut round, mut rounds, mut keys) = (Round::default(), 1, Vec::new());
+        loop {
             for (count, _, key) in groups {
-                offer(&mut top, &mut round, *count, key);
+                offer(&mut top, &mut round, *count, key, &[*count], [].into_iter());
             }
-            match end_round(&mut top, &mut round) {
-                Some(cut) => break cut,
-                None => rounds += 1,
+            for kept in &top.kept[..round.kept()] {
+                let record = kept.record(top.arena);
+                let parts = run::parts(record, 0, SHAPE);
+                let mut row = [0];
+                run::get_row(&record[parts.row], &mut row);
+                let key = run::key(record);
+                let group = groups.iter().find(|g| g.2 == key).expect("an offered key");
+                assert_eq!(row, [group.0], "the record's row");
+                assert_eq!(parts.end, record.len(), "a whole record");
+                keys.push(key.to_vec());
             }
-        };
-        let mut keys: Vec<_> = groups
-            .iter()
-            .filter(|(count, _, key)| admits(cut, top.ties, top.arena, *count, key))
-            .map(|g| g.2.clone())
-            .collect();
+            if end_round(&mut top, &mut round) {
+                break;
+            }
+            rounds += 1;
+        }
         keys.sort();
         (keys, rounds)
     }
 
     #[test]
-    fn the_spilled_passes_output_what_a_sort_does_in_one_round_or_several() {
+    fn the_spilled_rounds_output_what_a_sort_does_in_one_round_or_several() {
         let schema = schema();
         let mut rng = Rng::new(5);
         let mut several = 0;
@@ -612,10 +635,11 @@ mod tests {
             let keep = rng.below(n as u64 + 3) as usize + 1;
             let order = ORDERS[case % ORDERS.len()];
             let expect = sorted(order, &groups, keep);
-            // The planned arena, and the least one: two of these keys, the longest, which takes
-            // rounds.
+            // The planned arena, and the least one: two records of these keys' longest, which
+            // takes rounds.
             let longest = groups.iter().map(|g| g.2.len()).max().unwrap_or(0);
-            for arena in [arena_bytes(&schema, keep).unwrap(), 2 * longest] {
+            let least = 2 * run::record_len(longest, 1, 0);
+            for arena in [arena_bytes(&schema, 1, 0, keep).unwrap(), least] {
                 let (got, rounds) = spilled(order, &groups, keep, arena);
                 assert_eq!(
                     got, expect,
@@ -628,23 +652,24 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_cut_with_no_more_groups_than_keep() {
+    fn a_round_keeps_every_group_when_there_are_no_more_than_keep() {
         let schema = schema();
         let mut rng = Rng::new(6);
         let groups = groups(&mut rng, 3, 2);
         let mut kept = vec![Kept::default(); 3];
-        let mut arena = vec![0; arena_bytes(&schema, 3).unwrap()];
+        let mut arena = vec![0; arena_bytes(&schema, 1, 0, 3).unwrap()];
         let mut top = Top {
             kept: &mut kept,
             arena: &mut arena,
             ties: Ties::new(&schema, &[]),
         };
         let mut round = Round::default();
-        assert_eq!(end_round(&mut top, &mut round), Some(Cut::All), "no groups");
+        assert!(end_round(&mut top, &mut round), "no groups");
         for (count, _, key) in &groups[..2] {
-            offer(&mut top, &mut round, *count, key);
+            offer(&mut top, &mut round, *count, key, &[*count], [].into_iter());
         }
-        assert_eq!(end_round(&mut top, &mut round), Some(Cut::All), "fewer");
+        assert_eq!(round.kept(), 2, "every group");
+        assert!(end_round(&mut top, &mut round), "fewer");
     }
 
     #[test]
@@ -660,7 +685,7 @@ mod tests {
             })
             .collect();
         let key = |i: usize| groups[i].2.clone();
-        let arena = arena_bytes(&schema, 4).unwrap();
+        let arena = arena_bytes(&schema, 1, 0, 4).unwrap();
         let mut expect = vec![key(0), key(1), key(2), key(4)];
         expect.sort();
         assert_eq!(spilled(&[0], &groups, 4, arena).0, expect);

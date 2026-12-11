@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round four's merges and F's revert, pushed to origin as `34b38e8` (2026-12-11), then round five's native table target. Rows below without a round-four figure were last measured after round three.
+Local `main` after round four's merges and F's revert, pushed to origin as `34b38e8` (2026-12-11), then round five's native table target and one-pass rank. Rows below without a round-four figure were last measured after round three.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 42,917 lines with the native table target (42,896 at `34b38e8`; 42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 889 pass, 3 ignored (886 at `34b38e8`; 888 with F's two tests) |
+| Production Rust (`npm run loc`) | 42,964 lines with the one-pass rank (42,917 with the native table target; 42,896 at `34b38e8`; 42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 890 pass, 3 ignored (886 at `34b38e8`; 888 with F's two tests) |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 901,253 bytes, 353,799 gzipped (901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 903,606 bytes, 354,862 gzipped with the one-pass rank (901,253 and 353,799 at `34b38e8`; 901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -265,6 +265,17 @@ files, so the workers wait on spill I/O, not on each other. A spilled reducer sp
 table too before its final pass, so all 100M groups are written, 84 bytes each, and read twice.
 DuckDB writes 3.5 GB at 2 GiB and 1.7 GB at 4 GiB, taking 5.2 and 3.5 s; WCOL takes 14 to 15 s
 at both. Data: `data/q32-profile/`.
+
+The one-pass rank: a spilled rank's heap holds its kept groups' run records, not just their
+keys, and outputs them when the pass ends, so the final runs are read once. Pass B, `Cut` and
+`admits` are gone. Every ranked query that spilled at 2 GiB read its runs exactly twice (Q13,
+Q16, Q31, Q32, Q33: 14.3 GB read again). Against `99ac11b`, both built with the aligned layout,
+all 33 queries at 2 GiB in three alternating rounds: 45.7 against 46.6 s, CPU 144.7 against
+156.2 s, the same spill and answers in all 198 runs; Q13 0.81, Q16 0.93, Q31 0.95. Q32 reads
+8.4 GB instead of 16.8, its final merge takes 9.9 s of thread time instead of 16.7 and its CPU
+33 s instead of 41, but its time only falls from 15.1 to 14.4 s: the second read came mostly
+from the page cache, and its workers still wait about 21 s in all on writing 8.4 GB and reading
+it once. Q38 and Q41 still rank (252 and 681 KB, under the 1 MiB limit).
 
 ## Working
 

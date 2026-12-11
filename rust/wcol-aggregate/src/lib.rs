@@ -109,8 +109,8 @@ pub struct Config {
 /// on it. Every output partial is labelled with it; inputs' own labels are ignored.
 ///
 /// A rank under a limit keeps only the `skip + fetch` first groups in rank order: the highest
-/// count first, then the tie order. It holds that many counts and keys to find them
-/// ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
+/// count first, then the tie order. It holds that many counts and keys to find them, and once
+/// groups spill, their run records ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
 /// exceeds plans the reducer without the rank: the finalizer cuts the same groups, from more of
 /// them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -496,6 +496,13 @@ enum Source {
     /// The resident groups, none of which spilled, in `ws.order` from `next`: pairs in key
     /// order, so that each group's pairs fold, and groups in table order.
     Table { next: usize },
+    /// The groups a ranked final pass over the first `inputs` runs kept, in `round`, from
+    /// `next`: their records in `ws.arena` ([`rank`]).
+    Kept {
+        next: usize,
+        round: rank::Round,
+        inputs: usize,
+    },
 }
 
 /// Sizes derived once from the config.
@@ -523,7 +530,7 @@ struct Dims {
 }
 
 /// Output only the `keep` first groups in rank order, the count being word `word` of a row;
-/// spilled, their keys are held in an arena of `arena` bytes.
+/// spilled, their records are held in an arena of `arena` bytes.
 #[derive(Clone, Copy)]
 struct Rank {
     word: usize,
@@ -610,10 +617,11 @@ enum Sink {
 /// What the final pass does with its groups.
 #[derive(Clone, Copy)]
 enum Stage {
-    /// Pass A of a ranked output: each group's count and key is offered to `ws.kept`.
+    /// A round of a ranked output: each group is offered to `ws.kept`, which keeps the records
+    /// of the first in rank order, output after the pass ([`Source::Kept`]).
     Counts { round: rank::Round },
-    /// Output frames of the groups `cut` admits.
-    Frames { cut: rank::Cut },
+    /// Output frames of every group.
+    Frames,
 }
 
 impl Sink {
@@ -741,8 +749,8 @@ struct Workspace {
     heap: Box<[spill::Entry]>,
     /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
     top: Box<[u64]>,
-    /// The first groups in rank order of a ranked final pass, and their keys' arena: their
-    /// counts, and where their keys lie in `arena` ([`rank`]). Empty without a rank.
+    /// The first groups in rank order of a ranked final pass, and their records' arena: their
+    /// counts, and where their run records lie in `arena` ([`rank`]). Empty without a rank.
     kept: Box<[rank::Kept]>,
     arena: Box<[u8]>,
 }
@@ -798,7 +806,8 @@ impl Reducer {
 
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
     /// [`Reducer::floor_bytes`] alike: `keep` counts to cut resident groups, and `keep` groups
-    /// with their keys' arena for a final pass over complete ones ([`rank`]). 0 without a cut.
+    /// with their records' arena for a final pass over complete ones ([`rank`]). 0 without a
+    /// cut.
     pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
         let per_group = size_of::<u64>() + size_of::<rank::Kept>();
         match dims(config)?.rank {
@@ -1209,7 +1218,8 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
             let keep = u64::from(label.offset) + u64::from(label.limit);
             let keep = usize::try_from(keep).map_err(|_| ConfigError::TooLarge)?;
             let word = agg::row_words(&s.aggs()[..agg]);
-            let arena = rank::arena_bytes(out, keep).ok_or(ConfigError::TooLarge)?;
+            let arena = rank::arena_bytes(out, row_words, s.max_sketch_bytes(), keep)
+                .ok_or(ConfigError::TooLarge)?;
             (keep > 0).then_some(Rank { word, keep, arena })
         }
         _ => None,

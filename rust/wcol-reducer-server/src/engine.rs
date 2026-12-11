@@ -5,6 +5,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
+use wcol_exec::transport::spill::{RunParts, RUN_PART_BYTES};
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
@@ -58,9 +59,18 @@ pub fn run(
     mut spill: LocalSpill,
 ) -> Result<Report, String> {
     let inputs = u32::try_from(edges.len()).map_err(|_| "too many inputs")?;
-    let mut session =
-        StreamPoolSession::open_graph(program, inputs, 1, INPUT_SLOT_BYTES, OUTPUT_SLOT_BYTES, 1)
-            .map_err(|e| e.to_string())?;
+    // The server takes runs as Workers' R2 does, in equal parts.
+    let parts = RunParts::Equal(RUN_PART_BYTES);
+    let mut session = StreamPoolSession::open_graph(
+        program,
+        inputs,
+        1,
+        INPUT_SLOT_BYTES,
+        OUTPUT_SLOT_BYTES,
+        1,
+        parts,
+    )
+    .map_err(|e| e.to_string())?;
     let mut ports: Vec<Port> = edges
         .into_iter()
         .map(|edge| Port {

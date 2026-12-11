@@ -21,6 +21,7 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::edge_bytes;
+use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -87,7 +88,9 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 /// until it finishes.
 fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
-    let mut pool = StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
+    let parts = RunParts::Any;
+    let mut pool =
+        StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1, parts).unwrap();
     let mut out = vec![Vec::new(); ports as usize];
     loop {
         let status = pool.step(100);
@@ -455,7 +458,9 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert_eq!(tasks.len(), 1);
     assert!(matches!(tasks[0].program, TaskProgram::Scan(_)));
     let program = tasks[0].program.encode();
-    let mut pool = StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1).unwrap();
+    let parts = RunParts::Any;
+    let mut pool =
+        StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1, parts).unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
     for _ in 0..10_000 {
@@ -1259,8 +1264,15 @@ fn range_scans_send_each_row_to_one_range() {
             let ranges_reached = ranges.iter().filter(|rows| !rows.is_empty()).count();
             assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);
             sent.extend(ranges.into_iter().flatten());
-            let short =
-                StreamPoolSession::open_graph(&program, 0, ports - 1, 64 << 10, 64 << 10, 1);
+            let short = StreamPoolSession::open_graph(
+                &program,
+                0,
+                ports - 1,
+                64 << 10,
+                64 << 10,
+                1,
+                RunParts::Any,
+            );
             assert!(short.is_err(), "{sql}: a pool short of a port opened");
         }
         sent.sort();
@@ -1620,6 +1632,66 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
     );
     assert!(ran.len() > 20, "{ran:?}");
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
+}
+
+/// Every ClickBench query whose scans combine finishes on the hits subset within the sum of its
+/// tasks' floors, the pool left empty: every growth is refused, so its reducers spill and merge
+/// with their floors' blocks, and the tables' bytes once they are released. The rows are those
+/// an unbounded budget gives, and `run_native` finds no task past its floor and grants.
+#[test]
+fn clickbench_aggregates_finish_within_their_floors() {
+    let file = hits_subset();
+    let tsv = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
+    )
+    .unwrap();
+    let (mut ran, mut differ, mut spilled) = (Vec::new(), Vec::new(), 0);
+    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
+        let sql = sql
+            .trim()
+            .trim_end_matches(';')
+            .replace("FROM hits", "FROM t");
+        let Ok(JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        }) = jobs::plan(&json_body(&sql, ""), &[&file], 4, 1024)
+        else {
+            continue;
+        };
+        if combines_in(&exec) == 0 {
+            continue;
+        }
+        let floors = check_budget(&exec, u64::MAX).unwrap();
+        let run = |budget: u64| {
+            let run = run_native(
+                &exec,
+                &[Source::Memory(&file)],
+                Order::Tiers,
+                budget,
+                |_| Vec::new(),
+            )
+            .unwrap_or_else(|err| panic!("{label} within {budget} bytes: {err}"));
+            let answer = result_json(&exec, &columns, &run.sinks[0].out, row_cap).unwrap();
+            (answer, run.spilled_bytes)
+        };
+        let ((expected, _), (answer, spill)) = (run(u64::MAX), run(floors));
+        if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
+            differ.push(format!(
+                "{label}: {sql}\n  {answer:.400}\n  {expected:.400}"
+            ));
+        }
+        spilled += spill;
+        ran.push(label);
+    }
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+    assert!(ran.len() > 20 && spilled > 0, "{spilled} bytes: {ran:?}");
 }
 
 /// Filters the scanner evaluates, INT compares (Q19 Eq, Q1 and Q7 Ne) and LIKE (Q20), give

@@ -298,7 +298,8 @@ fn clickbench_schemas() {
     }
 }
 
-/// The spill and merge blocks, which a reducer allocates at its first spill.
+/// The spill and merge blocks: a reducer allocates the spill block at its first spill, and the
+/// merge blocks its passes take.
 fn spill_blocks(config: &wcol_aggregate::Config) -> usize {
     config.io_bytes * (config.fan_in + 1)
 }

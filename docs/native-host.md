@@ -3,10 +3,11 @@
 Status (2026-12-10, local `main` after round two's B, D, F and G): the architecture stands, and
 no design round is open. Stages 0 to 3 are built and tested. Stage 4 has measured its first
 setting, workers. Stage 5's copies are out, but for Workers' scan reads. Native reads, spill
-and sink output use local files (section 5). Stage 6 is built, but for merge fan-in: a
-reducer's floor is its table at its opening size, and each growth past it is granted from the
-budget or spilled for. Stage 8's multiprocess host is built on the same edge contract
-(section 9). Outstanding: stage 7, scheduler follow-ups only where measured. [Status](#status) says what is
+and sink output use local files (section 5). Stage 6 is built: a reducer's floor is its table
+at its opening size and the fewest blocks a spill needs, and each growth past it, a merge
+pass's blocks included, is granted from the budget or done without. Stage 8's multiprocess
+host is built on the same edge contract (section 9). Outstanding: stage 7, scheduler
+follow-ups only where measured. [Status](#status) says what is
 implemented, tested and outstanding, by decision, section and stage, with today's code.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
@@ -29,7 +30,7 @@ of their day.
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/transport/stream_pool.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
-| 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table. Outstanding: merge fan-in through grants; process memory is not checked against the budget |
+| 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
 | 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `native_run` command (`wcol/src/bin/native_run.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
@@ -41,7 +42,7 @@ of their day.
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); between processes, over a link with a credit per frame (section 9) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
-| 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`); merge fan-in outstanding |
+| 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), merge blocks granted or merged without (`clickbench_aggregates_finish_within_their_floors`) |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
 | 8. One runner, two executors | Implemented, tested |
 | 9. Several processes | Implemented, tested |
@@ -54,7 +55,7 @@ of their day.
 | 3. Planning | Implemented, tested; floors overstate |
 | 4. Measure | Workers measured at 1 to 10 threads on four files, and allocations per dispatch; the other settings outstanding |
 | 5. Copies | Implemented, but for Workers' scan reads |
-| 6. More memory on demand | Implemented, tested, but for merge fan-in and a policy for small pools (early grants can leave later reducers short) |
+| 6. More memory on demand | Implemented, tested, but for a policy for small pools (early grants can leave later reducers short) |
 | 7. Scheduler follow-ups | Outstanding; nothing measured needs one (lock wait under 1 per cent) |
 | 8. Multiprocess host | Implemented, tested (section 9); shared memory not built |
 
@@ -139,8 +140,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - outputs: 8 MiB, 32 to 128 KiB each.
 - **Task memory** ([task-memory.md](../rust/wcol-aggregate/docs/task-memory.md)): one pure sum
   per task kind, each with its port slots: `reduce::task_bytes`
-  (`wcol-exec/src/tasks/reduce/config.rs`: `Reducer::bytes_for`, the spill part buffer, the
-  slots), `finalise::task_bytes`, and the scan's `scan::task::task_bytes` (stage 3).
+  (`wcol-exec/src/tasks/reduce/config.rs`: `Reducer::floor_bytes`, the spill part buffer on a
+  host that takes runs in R2's equal parts, the slots), `finalise::task_bytes`, and the scan's `scan::task::task_bytes` (stage 3).
 - **Scan sizing:** `scan_bytes` against `SCAN_BYTES_LIMIT` (60 MiB)
   (`wcol-exec/src/tasks/scan/program/scanner.rs`), and each combine's `Combiner::bytes_for`
   (`wcol-aggregate/src/combine.rs`).
@@ -420,7 +421,7 @@ fail first at an end gone (`Slot::take_task`,
 - **Workers never block on reads.** Reads go to a small pool of I/O threads through a bounded
   submission queue. Spill ops are served by the worker that steps the task, from the task's
   spill file (below): a write usually lands in the OS page cache. Moving them to the I/O
-  threads would need the session to lend its part buffer and merge block across threads.
+  threads would need the session to lend its spill and merge blocks across threads.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
   fills the place. No other worker can take the place in between.
@@ -464,14 +465,18 @@ fail first at an end gone (`Slot::take_task`,
   - It writes on the worker, as spill does. `native_job` gives a `Vec`, since a JSON root is
     decoded whole.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
-  same op codes and part size as the R2 pool driver, so v2 sees no difference. Tested by
-  `run_native_runs_a_hash_job_to_its_gathers_rows` and `run_native_reads_long_spill_runs_back`.
+  same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
+  size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
+  the reducer's writes is a part, and there is no 5 MiB part buffer, which R2's equal parts
+  need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers and the reducer server pass). Tested
+  by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`
+  and `a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part`.
   - A run has one temporary directory, `wcol-native-spill-<pid>-<n>` under `TMPDIR`
     (`run_native/spill.rs`).
   - Each task that spills appends its runs to one file there. A task writes one run at a
     time, so a run is one extent, read back by offset.
-  - A put writes the reducer's part where it lies, and a read lands in the reducer's merge
-    block: no copy.
+  - A put writes the reducer's write where it lies in its spill block
+    (`Reducer::pending_write`), and a read lands in the reducer's merge block: no copy.
   - The task's file goes when the task ends, and the directory when the run ends, or, by
     `Drop`, when it fails. A task that never spills creates nothing.
 
@@ -480,7 +485,7 @@ fail first at an end gone (`Slot::take_task`,
 - **Status:** the floor check is built: `run_native::check_budget(exec, budget)` sums every
   task's floor before any task opens, and refuses a graph over the budget with
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
-  `native_run --memory`). Grants are built, but for merge fan-in (stage 6, below). Engine memory is measured as the
+  `native_run --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
   allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), and a
   counted run checks every reservation against it (below). Process memory is reported apart
   from it (`native_bench`'s `counted.process`, below). **Open point:** the
@@ -490,9 +495,11 @@ fail first at an end gone (`Slot::take_task`,
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it, with its session's own structures, a constant
   and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
-  - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size
-    (`Reducer::floor_bytes`), its port slots and its spill part buffer. Each growth of its
-    table past that is granted (below), up to `Reducer::bytes_for`;
+  - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size, its spill
+    block and two merge blocks (`Reducer::floor_bytes`, `FLOOR_MERGE_BLOCKS`), 768 KiB at
+    today's 256 KiB blocks, and its port slots; natively no part buffer (stage 5's
+    `RunParts::Any`), which on R2 is 5 MiB a reducer, 640 MiB at 128. Each growth of its table
+    past that, and each merge block past two, is granted (below), up to `Reducer::bytes_for`;
   - a scan task: `scan::task::task_bytes`: its source, its program's row-group chunks and the
     footer it reads them by (`source_bytes`: 48 KiB for one column of full hits' 226 row
     groups, 76 KiB for two), `scan_bytes`, its combiner's `bytes_for` and keying workspace
@@ -504,8 +511,8 @@ fail first at an end gone (`Slot::take_task`,
     sort or a late read's join holds past those, or the producers' dictionaries its decoders
     keep: the counted run checks them.
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
-  consumer's input slot, already in those tasks' sums. Spill part buffers are already in
-  `task_bytes`.
+  consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
+  has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
   each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
   16 workers. Its queues carry only tasks' buffers: a read lands in its scan's own.
@@ -539,7 +546,7 @@ fail first at an end gone (`Slot::take_task`,
 What a task opens with is its floor, not its ceiling. A reducer whose table fills asks the host
 for more before it spills, and spills only if the host refuses. This is the first form of the
 proposal's redistribution (§12). Reviewed on 2026-12-06: the approach is approved, with the
-changes below folded in. **Built 2026-12-10** (stage 6), but for merge fan-in.
+changes below folded in. **Built 2026-12-10** (stage 6), merge fan-in on 2026-12-11.
 
 **Decided, outstanding (2026-12-10):** stage 6 keeps the three terms, floor, grant and budget,
 and keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
@@ -624,15 +631,28 @@ row on the subsets, the worst spiller) is the case to measure first.
   v2's allocations are already fallible (`vec_with`, `try_reserve_exact`). The budget was
   supposed to fit the machine, so a failure inside it is a wrong budget, not something to work
   around. A failed task fails the run, so nothing is left reserved.
-- **Merge fan-in.** This is likely the most valuable use of a grant.
-  - Before a merge pass, a reducer with more runs than its fan-in asks to grow its merge blocks
-    (`fan_in` × `io_bytes`).
+- **Merge fan-in.** **Built 2026-12-11.** A reducer can always spill and finish within its
+  floor: it keeps the fewest blocks that guarantee progress, one to write and two to merge
+  (`FLOOR_MERGE_BLOCKS`), and the rest of its fan-in comes by grant.
+  - Before a merge pass, a reducer holding fewer merge blocks than the pass would take,
+    `min(fan_in, runs)`, asks for the rest in one `Grow` (`Growth::Blocks`, no temporary
+    bytes). Granted, the pass takes them; refused, it merges as many runs as its blocks take,
+    two at least (`order_pass(runs, blocks)`), and asks again at the next pass. A refusal adds
+    passes, counted in `SpillStats::blocks_refused`; it never fails a run, and never waits.
+  - The passes that finish run with the table empty for good, so the table is released
+    first (`table::release`), and its bytes hold merge blocks without asking the pool. Passes
+    while receiving, at the run limit with the table full, take only the floor's two and grants.
+  - Old blocks are freed before new ones are allocated, so a pass never holds both, and the
+    per-task check holds (`clickbench_aggregates_finish_within_their_floors`, at a budget of
+    the floors alone; `a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes`).
+  - Grants stay first come, first served between reducers. An equal cap per reducer on what
+    it holds, (free + held) ÷ reducers asking, was built and measured, and not adopted (branch
+    `claude/ws-g-fair-grants`): where the pool can fund only some doublings, an equal cap
+    funds none and the memory sits idle. On full hits Q4 every one of its 128 refusals came
+    from the cap, and it spilled 481 MiB where first come, first served spilled none.
   - With 64 runs, a fan-in of 16 needs a pass of intermediate runs and then a final merge. A
     fan-in of 64 is one final merge, about 16 MiB of blocks at today's 256 KiB reads. That
-    saves a whole pass of reading and writing.
-  - It reclaims nothing from a running reducer, so it is the smallest change. It works only
-    while every run is still there to merge.
-  - **Not built yet.** The request it would send is the same `Grow`.
+    would save a whole pass of reading and writing; `fan_in` stays 16 for now.
 - **Where the pool comes from:**
   - **What no task reserved at open.** Reducers open small, at 4,096 groups (`START_GROUPS`),
     and the rest of the budget stays in the pool. A query with few groups then keeps a small
@@ -1567,10 +1587,12 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - the old index is freed before the new one is built;
      - `bytes_for` counts the one old buffer a doubling holds;
      - spill points are unchanged.
-   - **Built 2026-12-10, but for merge fan-in:** `Grow` as one more reducer host op, the pool
+   - **Built 2026-12-10:** `Grow` as one more reducer host op, the pool
      (`run_native/memory.rs`), temporary bytes returned after the growing step, and an ended
      task's floor and grants credited back once its session is dropped. A reducer's floor is
      now its table at 4,096 groups (`Reducer::floor_bytes`). Workers grants every growth.
+   - **Built 2026-12-11:** merge fan-in through the same request; the floor keeps a spill
+     block and two merge blocks (section 6).
    - Tests and measures, all **done** (section 6 has the numbers):
      - `grant` and the pool on small cases: refusals, temporary bytes returned, credits only
        on release (`run_native/memory.rs`);

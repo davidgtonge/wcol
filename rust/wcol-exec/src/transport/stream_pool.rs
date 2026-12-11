@@ -18,6 +18,7 @@ use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
 use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
 use crate::transport::spill::GrowPlan;
+use crate::transport::spill::RunParts;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::{CombineStats, OutputFrame, ReduceStats};
@@ -287,6 +288,7 @@ impl StreamPoolSession {
         )
     }
 
+    /// Open the task `program` runs, on a host whose spill runs take `parts`.
     pub fn open_graph(
         program: &[u8],
         input_ports: u32,
@@ -294,6 +296,7 @@ impl StreamPoolSession {
         input_bytes: u32,
         output_bytes: u32,
         budget_share: u32,
+        parts: RunParts,
     ) -> WcolResult<Self> {
         Self::validate_counts(input_ports, output_ports)?;
         let (op, mut body) = plan_operator(program)?;
@@ -301,8 +304,13 @@ impl StreamPoolSession {
             if output_ports == 0 {
                 return Err(WcolError::from("the reducer needs an output port"));
             }
-            let reducer =
-                ReduceTask::open(&mut body, input_ports, budget_share, output_bytes as usize)?;
+            let reducer = ReduceTask::open(
+                &mut body,
+                input_ports,
+                budget_share,
+                output_bytes as usize,
+                parts,
+            )?;
             return Self::open(
                 input_ports,
                 output_ports,
@@ -320,6 +328,7 @@ impl StreamPoolSession {
                 input_ports,
                 budget_share,
                 output_bytes as usize,
+                parts,
             )?;
             return Self::open(
                 input_ports,
@@ -1359,8 +1368,11 @@ impl StreamPoolSession {
         self.reduce_task().map_or(&[], |task| task.spill.plan())
     }
 
+    /// The part the pending run put uploads: the task's part buffer, or, when the host takes parts
+    /// of any size, the reducer's pending write where it lies in its own block.
     pub fn spill_run_upload_body(&self) -> &[u8] {
-        self.reduce_task().map_or(&[], |task| task.spill.part())
+        self.reduce_task()
+            .map_or(&[], |task| task.spill.part(task.reducer.pending_write()))
     }
 
     /// Where the host writes the pending run read. That is the reducer's own merge

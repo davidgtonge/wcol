@@ -48,7 +48,7 @@ use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::{finalise, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, SPILL_OP_GROW,
+    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, SPILL_OP_GROW,
     SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use wcol_exec::transport::stream_pool::{
@@ -72,6 +72,9 @@ use wiring::{wire, TaskPorts, Wiring};
 const STEP_WORK: u32 = 100;
 /// Tasks sharing a group target: each task opens with its own.
 const BUDGET_SHARE: u32 = 1;
+/// A run is an extent of its task's file ([`spill`]), which takes parts of any size: each part is
+/// written from the reducer's own block, with no part buffer in its floor.
+const RUN_PARTS: RunParts = RunParts::Any;
 /// What the host holds for a task besides its program, at most: its slot, run state,
 /// completion and claim queues, spill directory and share of the I/O submission queue. About
 /// 1 KiB measured.
@@ -435,10 +438,13 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         TaskProgram::Reducer(program) => {
             reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
                 .map_err(|e| format!("{e:?}"))
-                .and_then(|config| reduce::task_bytes(&config, slots).map_err(|e| format!("{e:?}")))
+                .and_then(|config| {
+                    reduce::task_bytes(&config, slots, RUN_PARTS).map_err(|e| format!("{e:?}"))
+                })
         }
         TaskProgram::Finaliser(program) => {
-            finalise::task_bytes(program, BUDGET_SHARE, slots).map_err(|e| format!("{e:?}"))
+            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS)
+                .map_err(|e| format!("{e:?}"))
         }
     }?;
     kind.checked_add(session)
@@ -827,6 +833,7 @@ impl<W> Unopened<W> {
                     self.slots.input as u32,
                     self.slots.output as u32,
                     BUDGET_SHARE,
+                    RUN_PARTS,
                 )
             })
             .map_err(|err| NativeError::Open {
@@ -1056,8 +1063,8 @@ impl<W: Write> Task<W> {
     }
 
     /// Serve the spill op the task offers, and have it completed: a growth from the pool, the
-    /// rest from its runs. A put writes the reducer's part where it lies, and a read lands in
-    /// the reducer's own block.
+    /// rest from its runs. A put writes the reducer's write where it lies in its own block
+    /// ([`RUN_PARTS`]), and a read lands in the reducer's own block.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.pending {
             return Ok(false);

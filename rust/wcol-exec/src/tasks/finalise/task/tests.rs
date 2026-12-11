@@ -22,11 +22,13 @@ use wcol_aggregate::stream::FrameKind;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
-use crate::transport::spill::RUN_PART_BYTES;
+use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 
+/// Workers' runs, in R2's equal parts.
+const R2: RunParts = RunParts::Equal(RUN_PART_BYTES);
 /// The planner's group target, a reducer's and a merging finaliser's.
 const TARGET: u64 = 16 << 20;
 
@@ -906,13 +908,15 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let p = program(q);
         let c = config(&p, TARGET, 1).unwrap();
         let reducer = Reducer::floor_bytes(&c).unwrap();
-        let floor = task_bytes(&p, 1, slots).unwrap();
+        let floor = task_bytes(&p, 1, slots, R2).unwrap();
         let pool = INPUTS * slots.input + slots.output;
         let frame = values::frame_bytes(c.schema.output());
         assert_eq!(floor, reducer + RUN_PART_BYTES + frame + pool);
+        let floor = task_bytes(&p, 1, slots, RunParts::Any).unwrap();
+        assert_eq!(floor, reducer + frame + pool);
         assert!(Reducer::new(c).is_ok());
         let slots = Slots::for_ports(1, 1);
-        let floor = task_bytes(&stream_program(q), 1, slots).unwrap();
+        let floor = task_bytes(&stream_program(q), 1, slots, R2).unwrap();
         assert_eq!(floor, slots.input + slots.output);
     }
 }
@@ -1096,7 +1100,7 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 #[test]
 fn a_row_finalisers_floor_is_its_slots_and_the_rows_it_decodes() {
     let slots = Slots::for_ports(INPUTS, 1);
-    let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
+    let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots, R2).unwrap();
     let decoded = 2 * INPUTS * slots.input;
     assert_eq!(
         floor,

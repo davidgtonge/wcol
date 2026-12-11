@@ -557,6 +557,31 @@ pub(crate) fn clear(t: &mut GroupTable) {
     t.len = 0;
 }
 
+/// Free every buffer of an empty table that nothing is put in again, and return the bytes it
+/// held, as [`bytes_for`] counts them. The table then has room for nothing, and releasing it
+/// again frees nothing.
+pub(crate) fn release(t: &mut GroupTable) -> Result<usize, ConfigError> {
+    debug_assert!(t.is_empty(), "released a table holding groups");
+    if t.groups == 0 {
+        return Ok(0);
+    }
+    let held = bytes_for(t.groups, t.key_bytes, t.sketches.capacity(), t.row_words)?;
+    *t = GroupTable {
+        row_words: t.row_words,
+        len: 0,
+        groups: 0,
+        key_bytes: 0,
+        key_offsets: Vec::new(),
+        keys: Vec::new(),
+        rows: Vec::new(),
+        hashes: Vec::new(),
+        sketches: Arena::new(0)?,
+        slots: Vec::new(),
+        fullest: t.fullest,
+    };
+    Ok(held)
+}
+
 /// Keep only the groups `keep` accepts, in id order, and rebuild the index over them. Sketches
 /// stay where they are: their slots move with their rows.
 #[cfg(test)]

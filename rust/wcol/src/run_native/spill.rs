@@ -7,8 +7,8 @@
 //!   end, and a read of a run is a read of its extent.
 //! - **One directory per run of a graph,** made at the first spill and removed when the run
 //!   ends, failed or not: nothing outlives the run.
-//! - **No copy:** a part is written from the reducer's part buffer, and a read lands in the
-//!   reducer's own merge block.
+//! - **No copy:** each of the reducer's writes is a part, written from its own spill block (a
+//!   file takes parts of any size), and a read lands in the reducer's own merge block.
 
 use std::collections::HashMap;
 use std::fs::{self, File};

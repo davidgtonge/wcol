@@ -52,6 +52,28 @@ pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
 /// equal sizes for all of them; the smallest legal part keeps the least run in Wasm memory.
 pub const RUN_PART_BYTES: usize = 5 * 1024 * 1024;
 
+/// How the host stores a run's parts, which it says when it opens a session: each host is one
+/// or the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunParts {
+    /// Every part but the last exactly this many bytes, as R2's multipart uploads take them
+    /// ([`RUN_PART_BYTES`]): the reducer's writes collect in a buffer of one part.
+    Equal(usize),
+    /// Parts of any size, as a file's extents take them: each write is a part, put from where
+    /// it lies in the reducer's own block, with no buffer.
+    Any,
+}
+
+impl RunParts {
+    /// The part buffer a reducer's spill holds once it spills.
+    pub fn buffer_bytes(self) -> usize {
+        match self {
+            RunParts::Equal(bytes) => bytes,
+            RunParts::Any => 0,
+        }
+    }
+}
+
 /// The spill session of the hash reducer for `partition`: its runs' keys are its own.
 pub fn reducer_spill_session(partition: u32) -> u64 {
     u64::from(partition) + 1

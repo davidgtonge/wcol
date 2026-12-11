@@ -1,23 +1,30 @@
 //! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time,
 //! and its growths as the host's grants (`SPILL_OP_GROW`).
 //!
-//! The reducer writes a run in pieces of its `io_bytes`. R2 takes a run as one put, or as multipart
-//! parts that are all equal and at least [`RUN_PART_BYTES`] but the last. So writes collect in one
-//! part buffer, and a full part goes to the host only once more bytes follow: the last part, sent
-//! when the reducer seals the run, is never empty. A read goes to the host with the run's length,
-//! which only the writes know. Runs are never deleted here: the host sweeps the task's runs when it
-//! ends (hosting decision 3).
+//! The reducer writes a run in pieces of its `io_bytes`, and the host says how it takes a run's
+//! parts ([`RunParts`]). R2 takes a run as one put, or as multipart parts that are all equal and
+//! at least [`RUN_PART_BYTES`](crate::transport::spill::RUN_PART_BYTES) but the last. So writes
+//! collect in one part buffer, and a full part goes to the host only once more bytes follow: the
+//! last part, sent when the reducer seals the run, is never empty. A file takes parts of any
+//! size, so each write is a part the host writes from the reducer's own block, which the
+//! reducer's pending write names ([`Reducer::pending_write`]), and the seal only commits. A read
+//! goes to the host with the run's length, which only the writes know. Runs are never deleted
+//! here: the host sweeps the task's runs when it ends (hosting decision 3).
+//!
+//! [`Reducer::pending_write`]: wcol_aggregate::Reducer::pending_write
 
 use crate::transport::spill::{
-    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, RunPutPlan,
-    RunReadPlan, RUN_PART_BYTES, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
+    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, RunParts,
+    RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
 };
 use wcol_data::error::{WcolError, WcolResult};
 
 pub(crate) struct Spill {
     session: u64,
-    /// The written run's bytes not yet sent to the host: at most one part.
+    parts: RunParts,
+    /// The written run's bytes not yet sent to the host: at most one part. Never allocated
+    /// when the host takes parts of any size.
     part: Vec<u8>,
     writing: Option<Writing>,
     /// Sealed runs and their lengths, until the reducer discards them.
@@ -60,6 +67,8 @@ pub(crate) enum Next {
 enum Then {
     /// A full part is sent: the reducer's write continues.
     Write,
+    /// The reducer's write is put from its block: the write is done.
+    Put,
     /// The last part is sent: the host commits the run.
     Commit,
     /// The run is committed: the reducer's seal is done.
@@ -71,9 +80,10 @@ enum Then {
 }
 
 impl Spill {
-    pub(crate) fn new(session: u64) -> Self {
+    pub(crate) fn new(session: u64, parts: RunParts) -> Self {
         Self {
             session,
+            parts,
             part: Vec::new(),
             writing: None,
             sealed: Vec::new(),
@@ -91,16 +101,20 @@ impl Spill {
         self.exposed.as_ref().map_or(&[], |e| &e.plan)
     }
 
-    /// The part a waiting put uploads.
-    pub(crate) fn part(&self) -> &[u8] {
-        match self.op_code() {
-            SPILL_OP_RUN_PUT => &self.part,
+    /// The part a waiting put uploads: the part buffer, or `written`, the reducer's pending
+    /// write where it lies, when every write is a part.
+    pub(crate) fn part<'a>(&'a self, written: &'a [u8]) -> &'a [u8] {
+        match (self.op_code(), self.parts) {
+            (SPILL_OP_RUN_PUT, RunParts::Equal(_)) => &self.part,
+            (SPILL_OP_RUN_PUT, RunParts::Any) => written,
             _ => &[],
         }
     }
 
     /// Take what fits the part of `bytes`, the rest of a reducer write to `run`, and say how much
-    /// that was. Nothing fits a full part: it goes to the host first.
+    /// that was. Nothing fits a full part: it goes to the host first. When every write is a part,
+    /// `bytes` is put where it lies and nothing is taken: the reducer's write is done once the
+    /// put is.
     pub(crate) fn write(&mut self, run: u64, bytes: &[u8]) -> WcolResult<usize> {
         let writing = match self.writing {
             Some(w) if w.run == run => w,
@@ -110,25 +124,34 @@ impl Spill {
                     w.run
                 )))
             }
-            None => {
-                // Allocated by the first spill only, and kept: a resident task never pays it.
-                if self.part.capacity() < RUN_PART_BYTES {
-                    self.part
-                        .try_reserve_exact(RUN_PART_BYTES)
-                        .map_err(|_| WcolError::from("no memory for a spill part"))?;
-                }
-                Writing {
-                    run,
-                    parts_sent: 0,
-                    bytes: 0,
-                }
+            None => Writing {
+                run,
+                parts_sent: 0,
+                bytes: 0,
+            },
+        };
+        let size = match self.parts {
+            RunParts::Equal(size) => size,
+            RunParts::Any => {
+                self.writing = Some(Writing {
+                    bytes: writing.bytes + bytes.len() as u64,
+                    ..writing
+                });
+                self.put(writing, bytes.len(), Then::Put)?;
+                return Ok(0);
             }
         };
-        if self.part.len() == RUN_PART_BYTES {
-            self.put(writing, false)?;
+        // Allocated by the first spill only, and kept: a resident task never pays it.
+        if self.part.capacity() < size {
+            self.part
+                .try_reserve_exact(size)
+                .map_err(|_| WcolError::from("no memory for a spill part"))?;
+        }
+        if self.part.len() == size {
+            self.put(writing, size, Then::Write)?;
             return Ok(0);
         }
-        let n = bytes.len().min(RUN_PART_BYTES - self.part.len());
+        let n = bytes.len().min(size - self.part.len());
         self.part.extend_from_slice(&bytes[..n]);
         self.writing = Some(Writing {
             bytes: writing.bytes + n as u64,
@@ -137,10 +160,16 @@ impl Spill {
         Ok(n)
     }
 
-    /// Seal `run`: its last part, then its commit.
+    /// Seal `run`: its last part, then its commit; only its commit when every write was a part.
     pub(crate) fn seal(&mut self, run: u64) -> WcolResult<()> {
-        match self.writing {
-            Some(w) if w.run == run => self.put(w, true),
+        match (self.writing, self.parts) {
+            (Some(w), RunParts::Equal(_)) if w.run == run => {
+                self.put(w, self.part.len(), Then::Commit)
+            }
+            (Some(w), RunParts::Any) if w.run == run => {
+                self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
+                Ok(())
+            }
             _ => Err(WcolError::msg(format!(
                 "the reducer sealed run {run}, which it is not writing"
             ))),
@@ -188,18 +217,21 @@ impl Spill {
             });
         }
         match then {
-            Then::Write | Then::Commit => {
+            Then::Write | Then::Put | Then::Commit => {
                 let w = self.writing()?;
                 self.writing = Some(Writing {
                     parts_sent: w.parts_sent + 1,
                     ..w
                 });
                 self.part.clear();
-                if let Then::Write = then {
-                    return Ok(Next::Continue);
+                match then {
+                    Then::Write => Ok(Next::Continue),
+                    Then::Put => Ok(Next::Done),
+                    _ => {
+                        self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
+                        Ok(Next::Host)
+                    }
                 }
-                self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
-                Ok(Next::Host)
             }
             Then::Sealed => {
                 let w = self.writing()?;
@@ -216,17 +248,18 @@ impl Spill {
             .ok_or_else(|| WcolError::from("spill put with no run being written"))
     }
 
-    fn put(&mut self, w: Writing, last: bool) -> WcolResult<()> {
+    /// Put the next part of `w`'s run, `len` bytes, `then` saying what follows: the last part
+    /// is the one the commit follows.
+    fn put(&mut self, w: Writing, len: usize, then: Then) -> WcolResult<()> {
         let plan = encode_run_put_open(&RunPutPlan {
             object_key: run_object_key(self.session, w.run),
             part: w.parts_sent + 1,
-            last,
-            byte_length: self.part.len() as u64,
+            last: matches!(then, Then::Commit),
+            byte_length: len as u64,
             // Only R2 metadata, and the reducer does not count a run's records.
             record_count: 0,
         })
         .map_err(WcolError::msg)?;
-        let then = if last { Then::Commit } else { Then::Write };
         self.expose(SPILL_OP_RUN_PUT, plan, then);
         Ok(())
     }

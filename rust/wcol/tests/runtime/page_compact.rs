@@ -7,6 +7,7 @@ use compact_parquet_thrift::encode::{
     UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
+use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -73,7 +74,8 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
     let (_, plan) = open_plan(path).unwrap();
     let file = std::fs::read(path).unwrap();
     let wire = concat_program_from_footers(&[plan]).unwrap();
-    let mut pool = StreamPoolSession::open_graph(&wire, 0, 1, 64 << 10, 64 << 10, 1).unwrap();
+    let mut pool =
+        StreamPoolSession::open_graph(&wire, 0, 1, 64 << 10, 64 << 10, 1, RunParts::Any).unwrap();
     let (mut output, mut reads) = (Vec::new(), 0);
     loop {
         let status = pool.step(100);

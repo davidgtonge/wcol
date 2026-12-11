@@ -30,6 +30,7 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::transport::port_budget::Slots;
+use crate::transport::spill::RunParts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -80,12 +81,12 @@ pub fn config(
 }
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
-/// its pool's slots, one per input and one output: a merge's as a reducer's
-/// ([`reduce::task_bytes`]) and one frame's final values ([`values::frame_bytes`]), all a
-/// merge with no sort holds of them; a stream's the slots, as each frame is read where it lies
-/// in its slot; rows' the slots and the rows they decode ([`rows_held_bytes`]). A host whose
-/// slots cut frames adds up to a frame a port: the carry allocated the first time a slot's end
-/// cuts one. Native slots hold whole frames.
+/// its pool's slots, one per input and one output: a merge's as a reducer's on a host whose
+/// runs take `parts` ([`reduce::task_bytes`]) and one frame's final values
+/// ([`values::frame_bytes`]), all a merge with no sort holds of them; a stream's the slots, as
+/// each frame is read where it lies in its slot; rows' the slots and the rows they decode
+/// ([`rows_held_bytes`]). A host whose slots cut frames adds up to a frame a port: the carry
+/// allocated the first time a slot's end cuts one. Native slots hold whole frames.
 /// A merge's row tail allocates on top of this, and so do the final values of a merge that
 /// sorts: bounded by its limit and a frame, or by its output when it sorts every group. A
 /// stream's final values are bounded by a frame.
@@ -93,13 +94,14 @@ pub fn task_bytes(
     program: &FinaliseProgram,
     budget_share: u32,
     slots: Slots,
+    parts: RunParts,
 ) -> Result<usize, FinaliseError> {
     let too_large = FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge));
     match program.input {
         FinaliseInput::Merge { spill_target, .. } => {
             let config = config(program, spill_target, budget_share)?;
             let values = values::frame_bytes(config.schema.output());
-            reduce::task_bytes(&config, slots)
+            reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
                 .checked_add(values)
                 .ok_or(too_large)
@@ -189,12 +191,14 @@ const _: () = {
 
 impl FinaliseTask {
     /// Open `program`, a finaliser of one input port per producer, on a host whose group
-    /// target is shared by `budget_share` tasks, its output slots `slot_bytes` each.
+    /// target is shared by `budget_share` tasks, its output slots `slot_bytes` each, and whose
+    /// spill runs take `parts`.
     pub(crate) fn open(
         program: &FinaliseProgram,
         input_ports: u32,
         budget_share: u32,
         slot_bytes: usize,
+        parts: RunParts,
     ) -> WcolResult<Self> {
         if program.producer_count != input_ports {
             return Err(WcolError::msg(format!(
@@ -221,7 +225,7 @@ impl FinaliseTask {
                 let config = config(program, spill_target, budget_share)?;
                 let values = FinalValues::new(config.schema.output().clone(), order)
                     .map_err(FinaliseError::Tail)?;
-                let reduce = ReduceTask::new(config, partition)?;
+                let reduce = ReduceTask::new(config, partition, parts)?;
                 Input::Merge(Box::new(Merge { reduce, values }))
             }
             FinaliseInput::Stream => {

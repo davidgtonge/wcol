@@ -18,7 +18,7 @@ use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram,
 };
-use crate::transport::spill::reducer_spill_session;
+use crate::transport::spill::{reducer_spill_session, RunParts};
 use wcol_data::error::{WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
@@ -76,12 +76,13 @@ impl ReduceTask {
     }
 
     /// Open the hash reducer program whose body `cur` is at, one input port per scan, its output
-    /// slot `slot_bytes`.
+    /// slot `slot_bytes`, its runs' parts as the host takes them.
     pub(crate) fn open(
         cur: &mut PlanCursor<'_>,
         input_ports: u32,
         budget_share: u32,
         slot_bytes: usize,
+        parts: RunParts,
     ) -> WcolResult<Self> {
         let program = decode_hash_reducer_program(cur)?;
         if program.producer_count != input_ports {
@@ -95,15 +96,15 @@ impl ReduceTask {
         let (_, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         let config =
             config(&program, budget_share, frame_bytes(slot_bytes)).map_err(unsupported)?;
-        Self::new(config, partition)
+        Self::new(config, partition, parts)
     }
 
-    /// A reducer of `config` whose spill runs are `partition`'s session's.
-    pub(crate) fn new(config: Config, partition: u32) -> WcolResult<Self> {
+    /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
+    pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
         let failed = |e| WcolError::msg(format!("the reducer did not open: {e:?}"));
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
-            spill: Spill::new(reducer_spill_session(partition)),
+            spill: Spill::new(reducer_spill_session(partition), parts),
             next: Event::Poll,
             waiting: None,
             moved: 0,

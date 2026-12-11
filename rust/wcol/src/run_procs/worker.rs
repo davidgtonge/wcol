@@ -7,7 +7,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wcol_plan::plan::execution_graph::decode_execution_plan_wire;
 use wcol_plan::plan::ExecutionPlan;
@@ -19,6 +19,7 @@ use crate::run_native::{
     outside, prepare, run_threads, Event, Events, Here, NativeError, Part, Probed, Ring, Source,
     Threads,
 };
+use crate::usage::usage;
 
 /// Serve as one process of a run, given the descriptors it inherited: `args` is the control
 /// connection's, then the connection to each process of the run, comma-separated, `-` for
@@ -225,7 +226,7 @@ fn run_part(
             .map_err(|_| NativeError::Graph("a link's thread panicked".into()))?;
         traffic.absorb(link?);
     }
-    let (cpu_time, resident_peak) = usage();
+    let usage = usage();
     let sinks = run
         .sinks
         .into_iter()
@@ -233,27 +234,10 @@ fn run_part(
         .collect();
     let measured = ProcessRun {
         memory: run.memory,
-        resident_peak,
+        resident_peak: usage.resident_peak,
         run_time: started.elapsed(),
-        cpu_time,
+        cpu_time: usage.cpu,
         traffic,
     };
     Ok((sinks, measured))
-}
-
-/// This process's CPU time, user and system, and its resident peak so far, in bytes.
-pub fn usage() -> (Duration, u64) {
-    // SAFETY: `getrusage` only writes the struct it is given, and zeroes are a valid `rusage`.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        usage
-    };
-    let time = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
-    };
-    // macOS counts the peak in bytes, Linux in KiB.
-    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
-    let resident = (usage.ru_maxrss.max(0) as u64).saturating_mul(unit);
-    (time(usage.ru_utime) + time(usage.ru_stime), resident)
 }

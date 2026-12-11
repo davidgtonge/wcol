@@ -26,7 +26,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, GraphRun};
 use wcol::run_native::{Executor, Source, Threads};
-use wcol::run_procs::{run_procs, serve, usage, Placement, Procs, ProcsRun};
+use wcol::run_procs::{run_procs, serve, Placement, Procs, ProcsRun};
+use wcol::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
@@ -185,7 +186,7 @@ fn run_on_procs(
     };
     let sources = [args.path.clone()];
     let budget = args.budget.unwrap_or(u64::MAX);
-    let (cpu, _) = usage();
+    let cpu = usage().cpu;
     let mut graphs = Vec::new();
     let ran = run_job_on(request, job, |exec| {
         let ran = run_procs(exec, &sources, &procs, budget).map_err(|err| err.to_string())?;
@@ -193,7 +194,7 @@ fn run_on_procs(
         Ok::<ProcsRun, String>(ran)
     })?;
     let mut run = Map::new();
-    run.insert("coordinator_cpu_ms".into(), json!(ms(usage().0 - cpu)));
+    run.insert("coordinator_cpu_ms".into(), json!(ms(usage().cpu - cpu)));
     run.insert("graphs".into(), Value::Array(graphs));
     Ok((ran.json, run))
 }
@@ -252,7 +253,7 @@ fn run_on_threads(
     args: &Args,
 ) -> Result<(String, Map<String, Value>), String> {
     let workers = (args.procs * args.threads) as usize;
-    let (cpu, _) = usage();
+    let cpu = usage().cpu;
     let ran = run_job(
         &[Source::File(file)],
         request,
@@ -262,8 +263,12 @@ fn run_on_threads(
     )?;
     let graphs: Vec<Value> = ran.graphs.iter().map(threads_graph).collect();
     let mut run = Map::new();
-    run.insert("cpu_ms".into(), json!(ms(usage().0 - cpu)));
-    run.insert("resident_peak_so_far_bytes".into(), json!(usage().1));
+    let usage = usage();
+    run.insert("cpu_ms".into(), json!(ms(usage.cpu - cpu)));
+    run.insert(
+        "resident_peak_so_far_bytes".into(),
+        json!(usage.resident_peak),
+    );
     run.insert("graphs".into(), Value::Array(graphs));
     Ok((ran.json, run))
 }

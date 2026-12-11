@@ -35,7 +35,7 @@ use crate::run_native::{Memory, NativeError, SinkOutput};
 
 pub use coordinator::{run_procs, start, Procs, Running};
 pub use place::{placement, Placement};
-pub use worker::{serve, usage};
+pub use worker::serve;
 
 /// A graph's run across processes.
 #[derive(Clone, Debug, PartialEq, Eq)]

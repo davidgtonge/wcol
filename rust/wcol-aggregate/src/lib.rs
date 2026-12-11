@@ -22,11 +22,15 @@
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
 //! allocates the first time a lent buffer cuts a frame. [`Reducer::new`] opens with less: a
 //! table of [`Config::start_groups`] groups, and no spill or merge blocks.
-//! [`Reducer::floor_bytes`] counts that table, and the blocks a spill needs. When the table's
-//! part runs out, [`step`] asks the host for the bytes to grow it, about doubling up to the
-//! config's size ([`Action::Grow`]). It grows only when the host grants them, and spills when
-//! the host refuses or the part is already at that size. A host that grants every growth sees
-//! the spills of a reducer opened at full size. Those blocks are allocated at the first spill.
+//! [`Reducer::floor_bytes`] counts that table, and the fewest blocks a spill needs to finish:
+//! one to write and two to merge ([`FLOOR_MERGE_BLOCKS`]). When the table's part runs out,
+//! [`step`] asks the host for the bytes to grow it, about doubling up to the config's size
+//! ([`Action::Grow`]). It grows only when the host grants them, and spills when the host
+//! refuses or the part is already at that size. A host that grants every growth sees the
+//! spills of a reducer opened at full size. The spill block is allocated at the first spill.
+//! A merge pass asks the same way for the blocks to take [`Config::fan_in`] runs: refused, it
+//! merges the runs the blocks it holds take, in more passes. Once the table is empty for good,
+//! in the passes that finish, its bytes hold merge blocks instead (`table::release`).
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
@@ -137,7 +141,8 @@ pub enum Event {
     },
     Done(Op),
     IoFailed(Op),
-    /// The host refused [`Action::Grow`] `op`: the reducer spills instead.
+    /// The host refused [`Action::Grow`] `op`: the table spills instead, or a pass merges the
+    /// runs its blocks take.
     Refused(Op),
 }
 
@@ -174,11 +179,12 @@ pub enum Action<'a> {
         op: Op,
         run: u64,
     },
-    /// Grant the bytes to grow the table's part that ran out, before it grows
-    /// (`docs/native-host.md` section 6). `extra_bytes` stay with the reducer until it is
-    /// dropped. `temporary_bytes`, the old buffer a growth holds beside its new one, are free
-    /// again once the step that grows returns: the one [`Event::Done`] `op` is given to.
-    /// [`Event::Refused`] spills instead.
+    /// Grant the bytes to grow the table's part that ran out, before it grows, or the merge
+    /// blocks a pass about to start takes its runs with (`docs/native-host.md` section 6).
+    /// `extra_bytes` stay with the reducer until it is dropped. `temporary_bytes`, the old
+    /// buffer a growth holds beside its new one, are free again once the step that grows
+    /// returns: the one [`Event::Done`] `op` is given to. [`Event::Refused`] spills instead, or
+    /// merges fewer runs a pass.
     Grow {
         op: Op,
         extra_bytes: usize,
@@ -445,6 +451,9 @@ pub struct Reducer {
     phase: Phase,
     pending: Option<(Op, Io)>,
     next_op: u64,
+    /// Merge blocks the reducer may hold: its floor's, those the host granted, and those the
+    /// table's bytes hold once it is released. A pass allocates the ones it takes.
+    blocks: usize,
     ws: Workspace,
     /// With [`Config::emit`], each of its row words: the output row's word it takes, or none.
     emit_from: Option<Box<[Option<u32>]>>,
@@ -537,6 +546,11 @@ struct Run {
 #[derive(Clone, Copy)]
 enum Phase {
     Receiving,
+    /// Waiting for the host to grant the merge blocks of a pass, which then takes the runs the
+    /// blocks it holds take, and continues `then`.
+    Opening {
+        then: Then,
+    },
     /// Writing the resident groups, in `ws.order`, as `run`; `written` are committed.
     Spilling {
         run: Run,
@@ -635,15 +649,27 @@ enum Io {
     Discard {
         run: u64,
     },
-    /// The table's `part` grows to `to`, keeping `extra` more bytes and holding `temporary`
-    /// while it grows.
+    /// `growth`, keeping `extra` more bytes and holding `temporary` while it grows.
     Grow {
-        part: Part,
-        to: usize,
+        growth: Growth,
         extra: usize,
         temporary: usize,
     },
 }
+
+/// What a granted [`Io::Grow`] grows.
+#[derive(Clone, Copy)]
+enum Growth {
+    /// The table's `part`, to `to`.
+    Table { part: Part, to: usize },
+    /// The merge blocks the reducer may hold, to this many.
+    Blocks(usize),
+}
+
+/// Merge blocks in [`Reducer::floor_bytes`]: the fewest a pass merges with, two runs into one,
+/// so that a reducer whose every growth is refused still finishes, in more passes. With the
+/// spill block, three blocks of [`Config::io_bytes`].
+pub const FLOOR_MERGE_BLOCKS: usize = 2;
 
 /// A group a pass holds while it takes contributions: its key, its row, and its sketches.
 /// When a merge finds `sketches` full, the group's sketches move to `spare`, which then holds
@@ -747,17 +773,20 @@ impl Reducer {
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        bytes(config, &d, full(config), growth_bytes(config, &d)?)
+        let (table, growth) = (full(config), growth_bytes(config, &d)?);
+        bytes(config, &d, table, growth, config.fan_in)
     }
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
-    /// buffers, but its table at the size it opens with. Each growth past it is granted
-    /// ([`Action::Grow`]), so a host that grants every one holds at most [`bytes_for`].
+    /// buffers, but its table at the size it opens with and [`FLOOR_MERGE_BLOCKS`] merge
+    /// blocks. Each growth past it is granted ([`Action::Grow`]), so a host that grants every
+    /// one holds at most [`bytes_for`].
     ///
     /// [`bytes_for`]: Reducer::bytes_for
     pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        bytes(config, &d, opening(config, &config.schema), 0)
+        let table = opening(config, &config.schema);
+        bytes(config, &d, table, 0, FLOOR_MERGE_BLOCKS)
     }
 
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
@@ -774,7 +803,8 @@ impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
-        bytes(&config, &dims, full(&config), growth_bytes(&config, &dims)?)?;
+        let growth = growth_bytes(&config, &dims)?;
+        bytes(&config, &dims, full(&config), growth, config.fan_in)?;
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
@@ -814,6 +844,7 @@ impl Reducer {
             phase: Phase::Receiving,
             pending: None,
             next_op: 0,
+            blocks: FLOOR_MERGE_BLOCKS,
             ws,
             emit_from: emit_from(&config)?,
             stats: ReduceStats::default(),
@@ -959,8 +990,7 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     issue(
         r,
         Io::Grow {
-            part,
-            to,
+            growth: Growth::Table { part, to },
             extra,
             temporary,
         },
@@ -1033,13 +1063,15 @@ fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
 }
 
 /// The bytes a reducer of `config`, whose derived sizes are `d`, holds with its table at
-/// `table` (groups, key bytes, sketch bytes) and `growth` bytes of a growing part's old buffer:
-/// the total of every buffer at its largest, each counted where it is allocated.
+/// `table` (groups, key bytes, sketch bytes), `growth` bytes of a growing part's old buffer and
+/// `merge_blocks`: the total of every buffer at its largest, each counted where it is
+/// allocated.
 fn bytes(
     config: &Config,
     d: &Dims,
     table: (usize, usize, usize),
     growth: usize,
+    merge_blocks: usize,
 ) -> Result<usize, ConfigError> {
     let s = &config.schema;
     let (groups, key_bytes, sketch_bytes) = table;
@@ -1062,7 +1094,7 @@ fn bytes(
         // `ws.order`, an id a group.
         (groups, size_of::<u32>()),
         // The merge blocks and the spill block.
-        (add(config.fan_in, 1)?, config.io_bytes),
+        (add(merge_blocks, 1)?, config.io_bytes),
         (add(config.max_runs, 1)?, size_of::<Run>()),
         (
             config.fan_in,
@@ -1283,16 +1315,29 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 return Err(Error::Io(op));
             }
         }
-        Event::Refused(op) => match r.pending {
-            Some((pending, Io::Grow { .. })) if pending == op => {
-                r.pending = None;
-                r.stats.spill.refused += 1;
-                spill::start_spill(r, Then::Receive)?;
-            }
+        Event::Refused(op) => {
+            let Some((_, io)) = r.pending.filter(|&(pending, _)| pending == op) else {
+                return Ok(());
+            };
+            r.pending = None;
             // Only a growth may be refused: a refused write or read failed.
-            Some((pending, _)) if pending == op => return Err(Error::Io(op)),
-            _ => {}
-        },
+            let Io::Grow { growth, .. } = io else {
+                return Err(Error::Io(op));
+            };
+            match (growth, r.phase) {
+                (Growth::Table { .. }, _) => {
+                    r.stats.spill.refused += 1;
+                    spill::start_spill(r, Then::Receive)?;
+                }
+                (Growth::Blocks(_), Phase::Opening { then }) => {
+                    r.stats.spill.blocks_refused += 1;
+                    spill::open_pass(r, then)?;
+                }
+                (Growth::Blocks(_), _) => {
+                    return Err(Error::Internal("merge blocks out of a pass"))
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1333,12 +1378,28 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.ws.sink.clear();
             r.frame_sent = true;
         }
-        (&mut Phase::Sealing { run, after }, Io::Seal { .. }) => spill::sealed(r, run, after),
+        (&mut Phase::Sealing { run, after }, Io::Seal { .. }) => spill::sealed(r, run, after)?,
         (Phase::Discarding { left, .. }, Io::Discard { .. }) => {
             r.runs.remove(0);
             *left -= 1;
         }
-        (Phase::Receiving, Io::Grow { part, to, .. }) => grow(r, part, to)?,
+        (
+            Phase::Receiving,
+            Io::Grow {
+                growth: Growth::Table { part, to },
+                ..
+            },
+        ) => grow(r, part, to)?,
+        (
+            &mut Phase::Opening { then },
+            Io::Grow {
+                growth: Growth::Blocks(blocks),
+                ..
+            },
+        ) => {
+            r.blocks = blocks;
+            spill::open_pass(r, then)?;
+        }
         (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
         (Phase::Closing, Io::End) => r.phase = Phase::Finished,
         _ => return Err(Error::Internal("an operation completed in another phase")),
@@ -1355,6 +1416,8 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                     return Ok(());
                 }
             }
+            // Entered only with its grant pending, and left when the grant is answered.
+            Phase::Opening { .. } => return Err(Error::Internal("a pass waits for no grant")),
             Phase::Spilling { run, written, then } => {
                 r.charge(Charge::Other);
                 spill::spill(r, run, written, then)?;
@@ -1609,7 +1672,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     if r.runs.is_empty() {
         spill::output_table(r);
     } else if r.table.is_empty() {
-        spill::start_pass(r, Then::Finish);
+        spill::start_pass(r, Then::Finish)?;
     } else {
         spill::start_spill(r, Then::Finish)?;
     }

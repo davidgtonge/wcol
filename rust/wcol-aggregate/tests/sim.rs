@@ -532,6 +532,11 @@ struct Stats {
     /// Growths the host granted, and refused.
     grows: usize,
     refused: usize,
+    /// The reducer's own counts: passes over runs, the runs they read, and the passes the host
+    /// refused merge blocks for ([`wcol_aggregate::SpillStats`]).
+    passes: u64,
+    pass_inputs: u64,
+    blocks_refused: u64,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -890,6 +895,10 @@ fn host_run(
                 Action::Finished => {
                     assert!(runs.is_empty(), "runs never discarded: {:?}", runs.keys());
                     assert!(cut || input_carried(&r) == 0, "whole frames were carried");
+                    let spill = r.stats().spill;
+                    stats.passes = spill.merged.runs + spill.final_passes;
+                    stats.pass_inputs = spill.read.runs;
+                    stats.blocks_refused = spill.blocks_refused;
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -2442,7 +2451,12 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
 fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    let c = config(grouped_schema(), 1, 50, 16, 4);
+    // As many runs at most as a pass takes: the pass that makes room for the next spill takes
+    // them all, beside the full table.
+    let c = Config {
+        max_runs: 4,
+        ..config(grouped_schema(), 1, 50, 16, 4)
+    };
     let full = Config {
         start_groups: 50,
         ..c.clone()
@@ -2452,11 +2466,14 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     let (_, grown) = run(c, vec![bytes.clone()], 1, 1_000, NEVER).unwrap();
     let (_, opened_full) = run(full, vec![bytes], 1, 1_000, NEVER).unwrap();
     assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    // Opened at full size, a reducer that spills holds all of `bytes_for`, which counts no
-    // growth. Grown to full size, it holds the same, and held an old buffer beside a new one
-    // on the way, within what its `bytes_for` adds for that.
-    assert_eq!((opened_full.peak, opened_full.held), (full_most, full_most));
-    assert_eq!(grown.held, full_most);
+    // Opened at full size, a reducer whose runs reach their limit holds all of `bytes_for`,
+    // which counts no growth, at that pass: the table, the spill block and `fan_in` merge
+    // blocks. Grown to full size, it holds the same, and held an old buffer beside a new one
+    // on the way, within what its `bytes_for` adds for that. Both end without their tables,
+    // released for the passes that finish.
+    assert_eq!(opened_full.peak, full_most);
+    assert!(opened_full.held < full_most, "{opened_full:?}");
+    assert_eq!(grown.held, opened_full.held);
     assert!(
         full_most < grown.peak && grown.peak <= most,
         "{grown:?}, {most}"
@@ -2531,6 +2548,43 @@ fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
         some.writes > 0 && none.writes >= some.writes,
         "{some:?} {none:?}"
     );
+}
+
+/// A pass the pool refuses merge blocks merges the runs the blocks it holds take, two at
+/// least: the same output, in more passes. The passes that finish release the table first,
+/// whose bytes hold blocks: refused, they still merge more than two runs at once.
+#[test]
+fn a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes() {
+    // Nearly every key is new, so a table of 8 groups spills hundreds of runs.
+    let mut rng = Rng(5);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 10, 200, 1_000_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    // With no run limit every pass finishes; with one, passes while receiving keep the table.
+    for max_runs in [10_000, 6] {
+        let mut c = config(grouped_schema(), 2, 8, 64, 16);
+        // Opened at full size, so the only growths asked for are merge blocks.
+        (c.start_groups, c.max_runs) = (c.groups, max_runs);
+        let run = |pool: isize| {
+            let (out, stats) = run_granting(c.clone(), bytes.clone(), 1, 100_000, pool);
+            let (got, passed, _) = read_output(&grouped_schema(), &out);
+            let case = format!("max_runs {max_runs}, a pool of {pool}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            stats
+        };
+        let (all, none) = (run(isize::MAX), run(0));
+        assert!(all.grows > 0 && all.blocks_refused == 0, "{all:?}");
+        assert!(none.grows == 0 && none.blocks_refused > 0, "{none:?}");
+        assert_eq!(none.refused as u64, none.blocks_refused, "{none:?}");
+        assert!(none.passes > all.passes, "{none:?} {all:?}");
+        if max_runs == 10_000 {
+            assert!(none.pass_inputs > 2 * none.passes, "{none:?}");
+        }
+    }
 }
 
 #[test]

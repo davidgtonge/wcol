@@ -97,6 +97,31 @@ The sum is now `Reducer::floor_bytes(config) + parts.buffer_bytes() + slots`
 (`reduce::task_bytes(config, slots, parts)`), the table at its opening size and its growths
 granted.
 
+## Merge blocks by grant
+
+Since built (round three). `Reducer::floor_bytes` keeps the fewest spill blocks that let a
+reducer finish: one to write and two to merge (`FLOOR_MERGE_BLOCKS`), three of `io_bytes`,
+768 KiB at 256 KiB, where it kept `fan_in + 1`, 4.25 MiB. The block size is fixed; only their
+count varies. At 128 reducers that is 96 MiB of floors where it was 544.
+
+- A merge pass wants `min(fan_in, runs)` blocks. It counts the blocks it may hold: the floor's
+  two, those granted before, and, in the passes that finish, the table's bytes: the table is
+  empty there and never filled again, so it is released first (`table::release`). It asks the
+  host for the rest in one `Grow` (`Growth::Blocks`, `extra` = missing × `io_bytes`, no
+  temporary bytes).
+- Refused, the pass merges as many runs as the blocks it holds take, two at least
+  (`order_pass(runs, blocks)`), and asks again at the next pass: more passes, never a failure
+  (`SpillStats::blocks_refused`). Passes while receiving, at the run limit with the table full,
+  have only the floor's blocks and grants.
+- A pass frees its old blocks before it allocates more, so it never holds both, and the
+  per-task check, floor plus grants, holds. `Reducer::bytes_for` is unchanged: a pass at the
+  run limit holds the full table, the spill block and `fan_in` merge blocks at once.
+- Grants stay first come, first served between reducers.
+
+**With F3** (S's report: the final pass merging the resident table, kept rather than spilled),
+the table is not released before the final pass, so that pass's blocks come from grants or the
+floor's two, as a pass while receiving's do.
+
 ## Duplication this leaves
 
 Since done: the slot is lent to v2's stream, which reads frames where they lie, and copies
@@ -116,7 +141,9 @@ hold whole frames and never cut one.
 
 - `task_bytes` equals `bytes_for` plus 5 MiB plus the slots, for 1, 2, 64 and 300 inputs.
   Since: `floor_bytes`, plus 5 MiB on R2 and nothing on a host that takes any part size, plus
-  the slots.
+  the slots. Merge blocks: a pass refused them gives the same output in more passes (the
+  reducer simulator), and every ClickBench aggregate on the hits subset finishes within the
+  sum of its floors (`clickbench_aggregates_finish_within_their_floors`).
 - `slot_kib` gives what `portKiB` gives today for 1 to 512 ports (a table test against the
   current TypeScript values).
 - The execution graph round-trips slot sizes; a plan without them is rejected, not defaulted.

@@ -1632,6 +1632,66 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
+/// Every ClickBench query whose scans combine finishes on the hits subset within the sum of its
+/// tasks' floors, the pool left empty: every growth is refused, so its reducers spill and merge
+/// with their floors' blocks, and the tables' bytes once they are released. The rows are those
+/// an unbounded budget gives, and `run_native` finds no task past its floor and grants.
+#[test]
+fn clickbench_aggregates_finish_within_their_floors() {
+    let file = hits_subset();
+    let tsv = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
+    )
+    .unwrap();
+    let (mut ran, mut differ, mut spilled) = (Vec::new(), Vec::new(), 0);
+    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
+        let sql = sql
+            .trim()
+            .trim_end_matches(';')
+            .replace("FROM hits", "FROM t");
+        let Ok(JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        }) = jobs::plan(&json_body(&sql, ""), &[&file], 4, 1024)
+        else {
+            continue;
+        };
+        if combines_in(&exec) == 0 {
+            continue;
+        }
+        let floors = check_budget(&exec, u64::MAX).unwrap();
+        let run = |budget: u64| {
+            let run = run_native(
+                &exec,
+                &[Source::Memory(&file)],
+                Order::Tiers,
+                budget,
+                |_| Vec::new(),
+            )
+            .unwrap_or_else(|err| panic!("{label} within {budget} bytes: {err}"));
+            let answer = result_json(&exec, &columns, &run.sinks[0].out, row_cap).unwrap();
+            (answer, run.spilled_bytes)
+        };
+        let ((expected, _), (answer, spill)) = (run(u64::MAX), run(floors));
+        if !same_answer(&answer, &expected, sql.contains("ORDER BY")) {
+            differ.push(format!(
+                "{label}: {sql}\n  {answer:.400}\n  {expected:.400}"
+            ));
+        }
+        spilled += spill;
+        ran.push(label);
+    }
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+    assert!(ran.len() > 20 && spilled > 0, "{spilled} bytes: {ran:?}");
+}
+
 /// Filters the scanner evaluates, INT compares (Q19 Eq, Q1 and Q7 Ne) and LIKE (Q20), give
 /// DuckDB's answers.
 #[test]

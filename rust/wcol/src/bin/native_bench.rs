@@ -412,6 +412,7 @@ macro_rules! spill {
             "read": volume(s.read.runs, s.read.records, s.read.bytes),
             "refused": s.refused,
             "at_size": s.at_size,
+            "blocks_refused": s.blocks_refused,
             "final_passes": s.final_passes,
             "output_keys": s.output_keys,
             "peak_run_bytes": s.peak_run_bytes,

@@ -5,7 +5,11 @@
 //! record cut off at a block's end waits, out of the heap, for the next read.
 //!
 //! A merge pass takes up to `fan_in` runs into a new run, or, once one pass can take every run
-//! and nothing is resident, into output frames. A min-heap of inputs picks the next record;
+//! and nothing is resident, into output frames. It takes as many as it holds merge blocks for,
+//! at least two: a pass that holds fewer than it would take asks the host for the rest first
+//! ([`start_pass`]), and merges with what it holds if refused. Fewer runs a pass is more passes,
+//! never a failure. The passes that finish, the table empty for good, release it first: its
+//! bytes hold merge blocks instead. A min-heap of inputs picks the next record;
 //! ties go to the oldest run, so the merge order is deterministic. Groups with equal keys are
 //! combined with the same [`merge_row`] that resident aggregation uses. A group goes to the
 //! sink once a different key arrives; if it does not fit the sink's buffer, the buffer is sent
@@ -50,10 +54,10 @@ use crate::key;
 use crate::rank;
 use crate::run::{self, Next};
 use crate::schema::Keys;
-use crate::table::{clear, GroupTable};
+use crate::table::{self, clear, GroupTable};
 use crate::{
-    issue, lengthen, output, AfterSeal, Error, Group, Io, Merge, Phase, Reducer, Run, Sink, Source,
-    Stage, Then,
+    filled, issue, output, AfterSeal, Error, Group, Growth, Io, Merge, Phase, Reducer, Run, Sink,
+    Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write, read and pass is issued: a failed one
@@ -71,6 +75,9 @@ pub struct SpillStats {
     /// Spills started while receiving because the table was already at its planned size.
     /// The rest of `spilled.runs` are the resident groups spilled once the streams end.
     pub at_size: u64,
+    /// Passes the host refused merge blocks for, which merged the runs the blocks they held
+    /// took: fewer than `fan_in`, in more passes.
+    pub blocks_refused: u64,
     /// Passes over runs that send output: two when a rank counts the groups first.
     pub final_passes: u64,
     /// Distinct keys a final pass over runs put in output frames: its groups, or its
@@ -96,6 +103,7 @@ impl SpillStats {
         self.read.absorb(other.read);
         self.refused += other.refused;
         self.at_size += other.at_size;
+        self.blocks_refused += other.blocks_refused;
         self.final_passes += other.final_passes;
         self.output_keys += other.output_keys;
         self.peak_run_bytes += other.peak_run_bytes;
@@ -120,17 +128,14 @@ pub(crate) struct Entry {
 }
 
 pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
-    // The first spill allocates the spill and merge blocks: a reducer that never spills
-    // never holds them. Only spills make runs, so every merge comes after.
+    // The first spill allocates the spill block: a reducer that never spills never holds it.
+    // Passes, which merge what spills make, allocate the merge blocks ([`open_pass`]).
     if r.ws.spill.is_empty() {
-        let (io, oom) = (r.config.io_bytes, |_| Error::OutOfMemory);
-        lengthen(&mut r.ws.spill, io, 0).map_err(oom)?;
-        lengthen(&mut r.ws.merge, r.config.fan_in * io, 0).map_err(oom)?;
+        r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
     }
     if r.runs.len() == r.config.max_runs {
         // At least two runs, so a pass merging them into one makes room.
-        start_pass(r, then);
-        return Ok(());
+        return start_pass(r, then);
     }
     r.charge(crate::Charge::Finalize);
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
@@ -185,7 +190,7 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
 }
 
 /// `run` is sealed: register it and release what it now holds.
-pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) {
+pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) -> Result<(), Error> {
     r.runs.push(run);
     // Most right after a pass's run is sealed, while the runs it merged are still held.
     let held = r.runs.iter().map(|run| run.bytes).sum();
@@ -196,17 +201,51 @@ pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) {
             clear(&mut r.table);
             match then {
                 Then::Receive => r.phase = Phase::Receiving,
-                Then::Finish => start_pass(r, Then::Finish),
+                Then::Finish => return start_pass(r, Then::Finish),
             }
         }
         AfterSeal::Pass { inputs, then } => r.phase = Phase::Discarding { left: inputs, then },
     }
+    Ok(())
 }
 
-/// Start a merge pass. It sends output frames only when it takes every run and no resident
+/// Start a merge pass: ask the host for the merge blocks to take as many runs as one pass may
+/// when the reducer holds fewer ([`Growth::Blocks`]), or open it. A pass that finishes, the
+/// table empty and never filled again, first releases the table, whose bytes then hold blocks.
+pub(crate) fn start_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
+    if matches!(then, Then::Finish) && r.table.is_empty() {
+        let freed = table::release(&mut r.table).map_err(|_| Error::Internal("a table's size"))?;
+        r.blocks = r.blocks.saturating_add(freed / r.config.io_bytes);
+    }
+    let wanted = r.runs.len().min(r.config.fan_in);
+    if r.blocks >= wanted {
+        return open_pass(r, then);
+    }
+    r.phase = Phase::Opening { then };
+    issue(
+        r,
+        Io::Grow {
+            growth: Growth::Blocks(wanted),
+            extra: (wanted - r.blocks) * r.config.io_bytes,
+            temporary: 0,
+        },
+    );
+    Ok(())
+}
+
+/// Open a merge pass over the runs the merge blocks the reducer holds take, allocating those
+/// it does not hold yet. It sends output frames only when it takes every run and no resident
 /// groups are still to be spilled; otherwise it writes a new run.
-pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
-    let inputs = order_pass(&mut r.runs, r.config.fan_in);
+pub(crate) fn open_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
+    let blocks = r.blocks.min(r.runs.len()).min(r.config.fan_in);
+    let len = blocks * r.config.io_bytes;
+    if r.ws.merge.len() < len {
+        // Freed before the new blocks are allocated, so the two are never held at once: a pass
+        // reads its inputs' first blocks afresh, so nothing in the old ones is kept.
+        r.ws.merge = Box::default();
+        r.ws.merge = filled(len, 0).map_err(|_| Error::OutOfMemory)?;
+    }
+    let inputs = order_pass(&mut r.runs, blocks);
     let last = matches!(then, Then::Finish) && r.table.is_empty() && inputs == r.runs.len();
     let sink = match last {
         false => {
@@ -226,6 +265,7 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
         last: 0,
     };
     r.phase = pass(r, source, sink);
+    Ok(())
 }
 
 /// Output the resident groups, none of which spilled: a final pass over the table. Pairs go in
@@ -542,7 +582,7 @@ pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Er
         start_spill(r, then)?;
     } else {
         match then {
-            Then::Finish => start_pass(r, Then::Finish),
+            Then::Finish => start_pass(r, Then::Finish)?,
             // Receiving passes only make room for a full table to spill.
             Then::Receive => return Err(Error::Internal("a pass made room for no groups")),
         }

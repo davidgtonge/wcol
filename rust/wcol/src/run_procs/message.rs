@@ -252,6 +252,7 @@ fn encode_measured(out: &mut Vec<u8>, run: &ProcessRun) {
     let Memory {
         budget,
         floors,
+        host,
         grants,
         refusals,
         granted_bytes,
@@ -261,6 +262,7 @@ fn encode_measured(out: &mut Vec<u8>, run: &ProcessRun) {
     for value in [
         budget,
         floors,
+        host,
         grants,
         refusals,
         granted_bytes,
@@ -288,6 +290,7 @@ fn decode_measured(cur: &mut PlanCursor<'_>) -> wcol_data::error::WcolResult<Pro
     let memory = Memory {
         budget: cur.u64()?,
         floors: cur.u64()?,
+        host: cur.u64()?,
         grants: cur.u64()?,
         refusals: cur.u64()?,
         granted_bytes: cur.u64()?,
@@ -411,6 +414,7 @@ mod tests {
             memory: Memory {
                 budget: 9,
                 floors: 8,
+                host: 10,
                 grants: 7,
                 refusals: 6,
                 granted_bytes: 5,

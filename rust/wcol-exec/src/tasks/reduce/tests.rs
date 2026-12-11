@@ -35,6 +35,7 @@ fn program(run: Run) -> Vec<u8> {
         skip: 0,
         fetch: run.fetch,
         rank: run.rank,
+        ties: Vec::new(),
         group_budget: 0,
         spill: Some((run.spill, 2)),
         emit_aggregates: None,

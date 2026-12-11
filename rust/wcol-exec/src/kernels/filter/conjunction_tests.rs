@@ -1,6 +1,6 @@
 use super::*;
 use wcol_data::catalog::ColumnKind;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn selected_rows(mask: &SelectionMask) -> Vec<usize> {
@@ -153,5 +153,68 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         let hits = selected_rows(&selected);
         let want: Vec<usize> = if base == 0 { vec![0, 1, 2] } else { vec![] };
         assert_eq!(hits, want, "row group {scope}");
+    }
+}
+
+/// A number filter keeps the same rows whatever width its column comes at: booleans, whose
+/// two values are each tested once, INT32 and INT64. A NULL is never kept, negated or not.
+#[test]
+fn number_filters_keep_the_same_rows_at_every_width() {
+    let catalog = [CatalogColumn {
+        name: "n".into(),
+        kind: ColumnKind::Number,
+        physical: 2,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+    }];
+    let bools = [1u8, 0, 1, 0, 1];
+    let (int32, int64) = (bools.map(i32::from), bools.map(i64::from));
+    let nulls = [1u8, 1, 0, 1, 1];
+    let compare = |op, value| Predicate::Compare {
+        column: 0,
+        op,
+        value: Literal::Int(value),
+    };
+    let cases = [
+        (compare(CmpOp::Eq, 1), vec![0, 4]),
+        (compare(CmpOp::NotEq, 1), vec![1, 3]),
+        (
+            Predicate::In {
+                column: 0,
+                values: vec![Literal::Int(0)],
+                negated: true,
+            },
+            vec![0, 4],
+        ),
+    ];
+    for (predicate, kept) in cases {
+        let widths = [
+            IntValues::Bools(&bools),
+            IntValues::I32(&int32),
+            IntValues::I64(&int64),
+        ];
+        for values in widths {
+            let mut filter =
+                BatchFilter::from_predicates(std::slice::from_ref(&predicate), &catalog)
+                    .unwrap()
+                    .unwrap();
+            let columns = [WcolColumn::I64 {
+                column: 0,
+                values,
+                nulls: &nulls,
+            }];
+            let batch = WcolBatch {
+                row_count: bools.len(),
+                dict_scope: 0,
+                columns: &columns,
+            };
+            let selected = filter.selection(&batch).unwrap();
+            assert_eq!(
+                selected_rows(&selected),
+                kept,
+                "{predicate:?} on {values:?}"
+            );
+        }
     }
 }

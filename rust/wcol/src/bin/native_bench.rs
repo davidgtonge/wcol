@@ -19,6 +19,17 @@
 //!   task's session took at open. Counting then stops for the rest of the process
 //!   ([`alloc_track::stop_counting`]), since it costs each allocation a microsecond on ten
 //!   threads at once.
+//! - **`counted.process`, the process's memory over that run as the OS counts it,** sampled
+//!   every millisecond, apart from engine memory:
+//!   - the physical footprint, the process measure: at the run's start, at its peak, and the
+//!     engine's bytes at that peak. The footprint above the engine's bytes there is the
+//!     margin: the process before the run (binary, footer, plan), the allocator's own overhead
+//!     and thread stacks, less engine memory not yet touched;
+//!   - resident pages, at the run's start and at their peak, and the reclaimable pages at that
+//!     peak (resident less footprint): pages the allocator has freed, which the OS takes back
+//!     only when it needs them, so resident does not fall when the engine frees.
+//!
+//!   `null` where the OS does not say: only macOS's is read.
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, workers' idle time,
 //!   and where the time went: opening the sessions, steps by task kind, the host's copies on
@@ -28,13 +39,14 @@
 
 use std::fs::File;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
-use wcol::run_native::{Executor, Memory, Order, Source, Threads};
+use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 
@@ -44,6 +56,8 @@ const BATCH_ROWS: u32 = 32_768;
 const ROW_CAP: u32 = 100_000;
 /// How a `Refusal` begins: a query WCOL refuses is listed, not failed.
 const REFUSAL: &str = "WCOL cannot run this job";
+/// How often the counted run samples the process's memory.
+const SAMPLE_EVERY: Duration = Duration::from_millis(1);
 
 #[derive(Deserialize)]
 struct Query {
@@ -199,26 +213,40 @@ fn counted(
         Err(why) if why.starts_with(REFUSAL) => return Err(report("refused", why)),
         Err(why) => return Err(report("plan failed", why)),
     };
-    alloc_track::reset_peak();
-    let before = alloc_track::snapshot();
-    let ran = run_job(
-        &[Source::File(file)],
-        &request,
-        &job,
-        args.executor,
-        args.budget,
-    )
-    .map_err(|why| report("run failed", why))?;
-    let after = alloc_track::snapshot();
-    let task_open_bytes: Vec<u64> = ran
-        .graphs
-        .iter()
-        .flat_map(|graph| graph.run.task_open_bytes.iter().copied())
-        .collect();
+    let ((ran, before, after), process) = sampled(|| {
+        alloc_track::reset_peak();
+        let before = alloc_track::snapshot();
+        let ran = run_job(
+            &[Source::File(file)],
+            &request,
+            &job,
+            args.executor,
+            args.budget,
+        );
+        (ran, before, alloc_track::snapshot())
+    });
+    let ran = ran.map_err(|why| report("run failed", why))?;
+    let per_task = |field: fn(&NativeRun<Vec<u8>>) -> &Vec<u64>| -> Vec<u64> {
+        ran.graphs
+            .iter()
+            .flat_map(|graph| field(&graph.run).iter().copied())
+            .collect()
+    };
+    // Every byte the engine allocates is counted in a reservation: a task's floor and grants,
+    // or the host's own. A job's peak past its graphs' reservations is memory none counted.
+    let peak = after.peak_bytes.saturating_sub(before.live_bytes) as u64;
+    let reserved = ran.graphs.iter().map(|graph| graph.run.memory.peak).max();
+    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved) {
+        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved");
+        return Err(report("run failed", why));
+    }
     let memory = json!({
-        "peak_bytes": after.peak_bytes.saturating_sub(before.live_bytes),
+        "peak_bytes": peak,
         "allocations": after.allocations - before.allocations,
-        "task_open_bytes": task_open_bytes,
+        "task_open_bytes": per_task(|run| &run.task_open_bytes),
+        "task_heap_bytes": per_task(|run| &run.task_heap_bytes),
+        "task_held_bytes": per_task(|run| &run.task_held_bytes),
+        "process": process.map(|process| process.json(before.live_bytes)),
     });
     Ok(Counted {
         body,
@@ -263,11 +291,132 @@ fn timed(
     (done, Some(counted.answer))
 }
 
+/// The process's memory over a run, as the OS counts it: the physical footprint, and resident
+/// pages, which also hold the pages the allocator has freed and the OS may take back.
+#[derive(Clone, Copy, Debug, Default)]
+struct Process {
+    footprint_start: u64,
+    footprint_peak: u64,
+    /// The live heap at the sample of highest footprint.
+    live_at_footprint_peak: usize,
+    resident_start: u64,
+    resident_peak: u64,
+    /// The footprint at the sample of highest resident.
+    footprint_at_resident_peak: u64,
+}
+
+impl Process {
+    fn sample(&mut self, (resident, footprint): (u64, u64)) {
+        if footprint > self.footprint_peak {
+            self.footprint_peak = footprint;
+            self.live_at_footprint_peak = alloc_track::snapshot().live_bytes;
+        }
+        if resident > self.resident_peak {
+            self.resident_peak = resident;
+            self.footprint_at_resident_peak = footprint;
+        }
+    }
+
+    /// The report, with engine bytes counted above `live_before`, the heap at the run's start.
+    fn json(&self, live_before: usize) -> Value {
+        json!({
+            "footprint_start_bytes": self.footprint_start,
+            "footprint_peak_bytes": self.footprint_peak,
+            "engine_at_footprint_peak_bytes":
+                self.live_at_footprint_peak.saturating_sub(live_before),
+            "resident_start_bytes": self.resident_start,
+            "resident_peak_bytes": self.resident_peak,
+            "reclaimable_at_resident_peak_bytes":
+                self.resident_peak.saturating_sub(self.footprint_at_resident_peak),
+        })
+    }
+}
+
+/// Run `work` while another thread samples the process's memory every [`SAMPLE_EVERY`], and
+/// once more when it ends: `None` where the OS does not say.
+fn sampled<T>(work: impl FnOnce() -> T) -> (T, Option<Process>) {
+    let Some((resident_start, footprint_start)) = os_memory() else {
+        return (work(), None);
+    };
+    let done = AtomicBool::new(false);
+    let (out, process) = std::thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let mut process = Process {
+                footprint_start,
+                resident_start,
+                ..Process::default()
+            };
+            while !done.load(Ordering::Relaxed) {
+                os_memory().into_iter().for_each(|now| process.sample(now));
+                std::thread::sleep(SAMPLE_EVERY);
+            }
+            process
+        });
+        let out = {
+            let _stop = Stop(&done);
+            work()
+        };
+        (out, sampler.join())
+    });
+    let process = process.ok().map(|mut process| {
+        os_memory().into_iter().for_each(|now| process.sample(now));
+        process
+    });
+    (out, process)
+}
+
+/// Sets its flag when dropped, so the sampler stops, and the scope ends, even if the run panics.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The process's resident bytes and physical footprint, from the OS.
+#[cfg(target_os = "macos")]
+fn os_memory() -> Option<(u64, u64)> {
+    // SAFETY: `proc_pid_rusage` only writes the struct it is given, and zeroes are a valid one.
+    let info = unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let buffer = (&mut info as *mut libc::rusage_info_v4).cast();
+        (libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, buffer) == 0).then_some(info)
+    }?;
+    Some((info.ri_resident_size, info.ri_phys_footprint))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_memory() -> Option<(u64, u64)> {
+    None
+}
+
 fn report(status: &str, why: String) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("status".into(), json!(status));
     map.insert("why".into(), json!(why));
     map
+}
+
+/// A reducer's spill counters, or their sum across reducers, as JSON: a macro, since this binary
+/// reaches `wcol_aggregate::SpillStats` only through the stats that hold it.
+macro_rules! spill {
+    ($s:expr) => {{
+        let s = $s;
+        let volume = |runs: u64, records: u64, bytes: u64| {
+            json!({ "runs": runs, "records": records, "bytes": bytes })
+        };
+        json!({
+            "spilled": volume(s.spilled.runs, s.spilled.records, s.spilled.bytes),
+            "merged": volume(s.merged.runs, s.merged.records, s.merged.bytes),
+            "read": volume(s.read.runs, s.read.records, s.read.bytes),
+            "refused": s.refused,
+            "at_size": s.at_size,
+            "final_passes": s.final_passes,
+            "output_keys": s.output_keys,
+            "peak_run_bytes": s.peak_run_bytes,
+        })
+    }};
 }
 
 /// A run's time, spill, and split: opening the sessions, each task kind's steps, the host's
@@ -295,15 +444,22 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
     let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
     let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
+    let host_bytes = most(|memory| memory.host).unwrap_or(0);
     let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
     let mut task_kind = Vec::new();
+    let mut spilled_reducers = Vec::new();
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
         task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
         for stats in &graph.run.task_pipeline {
+            if stats.reduce.spill.spilled.runs > 0 {
+                let mut reducer = spill!(stats.reduce.spill);
+                reducer["task"] = json!(task_combine_bytes.len());
+                spilled_reducers.push(reducer);
+            }
             task_combine_bytes.push(stats.combine.sent.bytes);
             task_reduce_bytes.push(stats.reduce.taken.bytes);
         }
@@ -316,9 +472,43 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         pipeline.reduce.taken,
     );
     let batch_avg = avg(scanner.batch_rows, scanner.batches);
+    let mut spill = spill!(pipeline.reduce.spill);
+    spill["reducers"] = json!(spilled_reducers);
+    let reduce = json!({
+        "frames": taken.frames,
+        "rows": taken.rows,
+        "bytes": taken.bytes,
+        "frame_bytes_min": taken.bytes_min,
+        "frame_bytes_max": taken.bytes_max,
+        "frame_bytes_avg": avg(taken.bytes, taken.frames),
+        "new_groups": pipeline.reduce.new_groups,
+        "old_groups": pipeline.reduce.old_groups,
+        "apply_ms": ns(pipeline.reduce.apply_ns),
+        "inspect_ms": ns(pipeline.reduce.inspect_ns),
+        "open_ms": ns(pipeline.reduce.open_ns),
+        "decode_ms": ns(pipeline.reduce.decode_ns),
+        "upsert_ms": ns(pipeline.reduce.upsert_ns),
+        "grow_ms": ns(pipeline.reduce.grow_ns),
+        "grow_reserve_ms": ns(pipeline.reduce.grow_reserve_ns),
+        "grow_slots_ms": ns(pipeline.reduce.grow_slots_ns),
+        "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
+        "release_ms": ns(pipeline.reduce.release_ns),
+        "output_ms": ns(pipeline.reduce.output_ns),
+        "finalize_ms": ns(pipeline.reduce.finalize_ns),
+        "other_ms": ns(pipeline.reduce.other_ns),
+        "accounted_ms": ns(pipeline.reduce.accounted_ns()),
+        "step_ms": ns(pipeline.reduce.step_ns),
+        "clocks": pipeline.reduce.clocks,
+        "wait_polls": pipeline.reduce_wait_polls,
+        "wait_ms": ns(pipeline.reduce_wait_ns),
+        "input_ms": ns(pipeline.reduce_input_ns),
+        "port_output_ms": ns(pipeline.reduce_output_ns),
+        "spill": spill,
+    });
     let mut out = json!({
         "ms": ms(wall),
         "floor_bytes": floor_bytes,
+        "host_bytes": host_bytes,
         "spilled_bytes": spilled,
         "idle_ms": ms(idle),
         "lock_wait_ms": ms(lock_wait),
@@ -356,36 +546,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
                 "write_ms": ns(pipeline.scan.write),
                 "resume_ms": ns(pipeline.scan.resume),
             },
-            "reduce": {
-                "frames": taken.frames,
-                "rows": taken.rows,
-                "bytes": taken.bytes,
-                "frame_bytes_min": taken.bytes_min,
-                "frame_bytes_max": taken.bytes_max,
-                "frame_bytes_avg": avg(taken.bytes, taken.frames),
-                "new_groups": pipeline.reduce.new_groups,
-                "old_groups": pipeline.reduce.old_groups,
-                "apply_ms": ns(pipeline.reduce.apply_ns),
-                "inspect_ms": ns(pipeline.reduce.inspect_ns),
-                "open_ms": ns(pipeline.reduce.open_ns),
-                "decode_ms": ns(pipeline.reduce.decode_ns),
-                "upsert_ms": ns(pipeline.reduce.upsert_ns),
-                "grow_ms": ns(pipeline.reduce.grow_ns),
-                "grow_reserve_ms": ns(pipeline.reduce.grow_reserve_ns),
-                "grow_slots_ms": ns(pipeline.reduce.grow_slots_ns),
-                "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
-                "release_ms": ns(pipeline.reduce.release_ns),
-                "output_ms": ns(pipeline.reduce.output_ns),
-                "finalize_ms": ns(pipeline.reduce.finalize_ns),
-                "other_ms": ns(pipeline.reduce.other_ns),
-                "accounted_ms": ns(pipeline.reduce.accounted_ns()),
-                "step_ms": ns(pipeline.reduce.step_ns),
-                "clocks": pipeline.reduce.clocks,
-                "wait_polls": pipeline.reduce_wait_polls,
-                "wait_ms": ns(pipeline.reduce_wait_ns),
-                "input_ms": ns(pipeline.reduce_input_ns),
-                "port_output_ms": ns(pipeline.reduce_output_ns),
-            },
+            "reduce": reduce,
             "copy": {
                 "edge_moves": graphs.iter().map(|graph| graph.run.edge_moves).sum::<u64>(),
                 "read_bytes": pipeline.read_copy_bytes,

@@ -6,19 +6,20 @@ use std::collections::BTreeMap;
 
 use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, SlotId};
 
-use crate::run_native::{tiers_and_floors, NativeError};
+use crate::run_native::{reserved, tiers, NativeError};
 
 /// A graph's tasks on its processes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     /// Each task's process, in plan order.
     pub process: Vec<u32>,
-    /// Each process's budget: its tasks' floors, and its share of what all floors leave.
+    /// Each process's budget: what it reserves, its tasks' floors and the host's structures
+    /// for them, and its share of what all processes' reservations leave.
     pub budgets: Vec<u64>,
 }
 
 /// Place `exec`'s tasks on `processes` processes and split `budget` between them: refused
-/// before any process starts when the tasks' floors, summed, exceed it.
+/// before any process starts when what the processes reserve, summed, exceeds it.
 pub fn placement(
     exec: &ExecutionPlan,
     processes: u32,
@@ -30,10 +31,9 @@ pub fn placement(
     if processes == 0 {
         return Err(NativeError::Graph("no process to run the graph".into()));
     }
-    let (tiers, floors): (Vec<u32>, Vec<u64>) = tiers_and_floors(exec)?.into_iter().unzip();
     let loads: Vec<Load> = tasks
         .iter()
-        .zip(tiers)
+        .zip(tiers(exec)?)
         .map(|(task, tier)| Load {
             slot: task.slot,
             tier,
@@ -41,7 +41,7 @@ pub fn placement(
         })
         .collect();
     let process = place(&loads, processes);
-    let budgets = split_budget(&process, &floors, processes, budget)?;
+    let budgets = split_budget(&reserved(exec, &process, processes)?, budget)?;
     Ok(Placement { process, budgets })
 }
 
@@ -95,30 +95,22 @@ fn place(tasks: &[Load], processes: u32) -> Vec<u32> {
     tasks.iter().map(|task| process_of[&task.slot]).collect()
 }
 
-/// Each process's budget: the floors of the tasks `process` puts on it, and an equal share of
-/// what all floors leave of `budget`, so the budgets sum to it. Floors that exceed it are
-/// refused.
-fn split_budget(
-    process: &[u32],
-    floors: &[u64],
-    processes: u32,
-    budget: u64,
-) -> Result<Vec<u64>, NativeError> {
-    let total = floors
+/// Each process's budget: what it `reserved`, and an equal share of what all reservations
+/// leave of `budget`, so the budgets sum to it. Reservations that exceed it are refused.
+fn split_budget(reserved: &[u64], budget: u64) -> Result<Vec<u64>, NativeError> {
+    let total = reserved
         .iter()
-        .fold(0u64, |sum, floor| sum.saturating_add(*floor));
+        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
     let spare = budget.checked_sub(total).ok_or(NativeError::OverBudget {
         floors: total,
         budget,
     })?;
-    let count = u64::from(processes);
-    let mut budgets: Vec<u64> = (0..count)
-        .map(|at| spare / count + u64::from(at < spare % count))
-        .collect();
-    for (&at, &floor) in process.iter().zip(floors) {
-        budgets[at as usize] += floor;
-    }
-    Ok(budgets)
+    let count = reserved.len() as u64;
+    Ok(reserved
+        .iter()
+        .zip(0..)
+        .map(|(&bytes, at)| bytes + spare / count + u64::from(at < spare % count))
+        .collect())
 }
 
 #[cfg(test)]
@@ -154,19 +146,18 @@ mod tests {
     }
 
     #[test]
-    fn each_process_gets_its_floors_and_an_equal_share_of_the_rest() {
-        let process = [0, 1, 1];
-        let floors = [10, 20, 30];
-        assert_eq!(split_budget(&process, &floors, 2, 100).unwrap(), [30, 70]);
-        assert_eq!(split_budget(&process, &floors, 2, 101).unwrap(), [31, 70]);
-        assert_eq!(split_budget(&process, &floors, 2, 60).unwrap(), [10, 50]);
-        let unlimited = split_budget(&process, &floors, 2, u64::MAX).unwrap();
+    fn each_process_gets_what_it_reserves_and_an_equal_share_of_the_rest() {
+        let reserved = [10, 50];
+        assert_eq!(split_budget(&reserved, 100).unwrap(), [30, 70]);
+        assert_eq!(split_budget(&reserved, 101).unwrap(), [31, 70]);
+        assert_eq!(split_budget(&reserved, 60).unwrap(), [10, 50]);
+        let unlimited = split_budget(&reserved, u64::MAX).unwrap();
         assert_eq!(unlimited[0].checked_add(unlimited[1]), Some(u64::MAX));
     }
 
     #[test]
-    fn floors_over_the_budget_are_refused() {
-        let err = split_budget(&[0, 1], &[40, 20], 2, 50).unwrap_err();
+    fn reservations_over_the_budget_are_refused() {
+        let err = split_budget(&[40, 20], 50).unwrap_err();
         assert!(matches!(
             err,
             NativeError::OverBudget {

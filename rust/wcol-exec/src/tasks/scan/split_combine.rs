@@ -33,7 +33,12 @@ pub fn reduce(
     if streams.is_empty() {
         return Err("a reducer needs a stream".into());
     }
-    let limit = Limit { skip, fetch, rank };
+    let limit = Limit {
+        skip,
+        fetch,
+        rank,
+        ties: Vec::new(),
+    };
     let output = reduce::Output {
         emit,
         ..reduce::Output::WHOLE

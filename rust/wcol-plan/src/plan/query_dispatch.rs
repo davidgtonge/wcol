@@ -15,7 +15,7 @@ use crate::plan::physical_plan::{
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames};
 use crate::plan::scans::{node_groups, node_scans, scan_output};
-use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, OutputItem};
+use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
@@ -88,6 +88,8 @@ pub fn plan_query_graph(
 /// of the graph's root that holds it.
 /// `objects` are one table's Parquet objects in job-source order (an object's index is its
 /// ReadAt source). They share one schema; the first footer gives it to the SQL frontend.
+/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]). A late read
+/// (`late_rows`) still picks its rows by the query's own keys.
 pub fn plan_query_job(
     sql: &str,
     objects: &[(&str, &Plan)],
@@ -100,6 +102,7 @@ pub fn plan_query_job(
     }
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
+    let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
     let plan = lower(&logical, objects, node_count, config)?;
     let names: Vec<String> = footer.leaves.iter().map(|leaf| leaf.name.clone()).collect();
     let columns = result_columns(&plan, Some(output.as_slice()), &names)?;

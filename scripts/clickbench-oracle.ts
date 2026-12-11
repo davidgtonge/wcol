@@ -5,8 +5,11 @@
  * - `approx_count_distinct` is computed exactly, and our estimate may be off by `tolerance`.
  *   The two engines' sketches differ, so comparing estimate with estimate checks nothing.
  * - A query with no `ORDER BY` has no row order, so rows compare as a multiset.
- * - A top-k with ties at the cut has many right answers. WCOL keeps the smallest output
- *   values among tied rows, so the oracle breaks ties by every output column in order.
+ * - A top-k with ties at the cut has many right answers. At a LIMIT, WCOL orders rows by the
+ *   query's ORDER BY keys, then by every output column in select order, ascending with NULLs
+ *   last (`break_ties_at_limit` in the planner). The oracle appends the same columns,
+ *   `, 1, 2, …, n`, which DuckDB orders the same way. A late read (a wide `SELECT … ORDER BY
+ *   … LIMIT k`, `late_rows.rs`) still picks its rows by the ORDER BY keys alone.
  * - `EventDate` is stored as days since 1970-01-01 (UINT16), and WCOL compares it with date
  *   literals as day numbers; DuckDB will not cast the literal, so it gets the day number.
  */

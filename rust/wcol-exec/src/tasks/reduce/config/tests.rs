@@ -53,6 +53,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         skip: 0,
         fetch: None,
         rank: None,
+        ties: Vec::new(),
         group_budget: 0,
         spill: Some((16 << 20, 0)),
         emit_aggregates: None,
@@ -300,13 +301,15 @@ fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_to
 fn the_limit_and_sizes_come_from_the_program() {
     let mut program = program(&[REGION], vec![agg(Kind::CountStar, None)]);
     (program.skip, program.fetch, program.rank) = (5, Some(10), Some(0));
+    program.ties = vec![0];
     let c = config(&program, 1, MAX_FRAME).unwrap();
     assert_eq!(
         c.limit,
         Limit {
             skip: 5,
             fetch: Some(10),
-            rank: Some(0)
+            rank: Some(0),
+            ties: vec![0],
         }
     );
     assert_eq!(c.inputs, 3);

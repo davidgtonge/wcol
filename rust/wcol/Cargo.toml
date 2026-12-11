@@ -101,3 +101,6 @@ path = "tests/runtime/job_plan.rs"
 name = "procs"
 path = "tests/runtime/procs.rs"
 required-features = ["native"]
+[[test]]
+name = "limit_ties"
+path = "tests/runtime/limit_ties.rs"

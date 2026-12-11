@@ -66,7 +66,7 @@ fn executors() -> [(&'static str, Executes); 2] {
 
 /// A pool for `tasks` tasks that grants every growth.
 fn unbounded(tasks: usize) -> Pool {
-    Pool::new(u64::MAX, vec![Floor::default(); tasks]).unwrap()
+    Pool::new(u64::MAX, 0, vec![Floor::default(); tasks]).unwrap()
 }
 
 /// A graph that cannot finish fails with what each task waits on, rather than hanging, on

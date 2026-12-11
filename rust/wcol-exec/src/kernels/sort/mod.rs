@@ -53,12 +53,17 @@ pub(crate) struct PlainCol {
     pub(crate) nulls: Vec<u8>,
 }
 
-/// Order every row of `batches` by `keys`.
-pub fn sort_row_batches(
-    batches: &[OwnedWcolBatch],
-    keys: &[RowSortKey],
-) -> Result<OwnedWcolBatch, String> {
-    sort_rows(batches, keys)
+impl PlainCol {
+    /// Room for `rows` more rows, their bytes aside.
+    fn reserve(&mut self, rows: usize) {
+        self.nulls.reserve(rows);
+        match &mut self.data {
+            ColData::I64(values) => values.reserve(rows),
+            ColData::F64(values) => values.reserve(rows),
+            ColData::Wide(values) => values.reserve(rows),
+            ColData::Bytes { offsets, .. } => offsets.reserve(rows),
+        }
+    }
 }
 
 pub fn sort_rows(
@@ -95,17 +100,16 @@ pub fn rows_by_id(
     ids: &[i64],
 ) -> Result<OwnedWcolBatch, String> {
     let mut groups: Vec<(Vec<u32>, Vec<&OwnedWcolBatch>)> = Vec::new();
+    let mut view = Vec::new();
     for batch in batches {
-        let mut view_buf = Vec::new();
-        let key: Vec<u32> = batch
-            .view_with(&mut view_buf)
-            .columns
-            .iter()
-            .map(column_id)
-            .collect();
-        match groups.iter_mut().find(|(seen, _)| *seen == key) {
+        let columns = batch.view_with(&mut view).columns;
+        let ids = || columns.iter().map(WcolColumn::column);
+        match groups
+            .iter_mut()
+            .find(|(seen, _)| seen.iter().copied().eq(ids()))
+        {
             Some((_, group)) => group.push(batch),
-            None => groups.push((key, vec![batch])),
+            None => groups.push((ids().collect(), vec![batch])),
         }
     }
     if groups.is_empty() && !ids.is_empty() {
@@ -132,7 +136,7 @@ pub fn rows_by_id(
             .map(|id| {
                 at.get(id)
                     .copied()
-                    .ok_or(format!("row {id} was not read back"))
+                    .ok_or_else(|| format!("row {id} was not read back"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Every group holds the row id: it goes once, with the first.
@@ -149,15 +153,21 @@ pub fn rows_by_id(
 fn plain_rows<'a>(
     batches: impl IntoIterator<Item = &'a OwnedWcolBatch> + Clone,
 ) -> Result<(Vec<PlainCol>, Vec<bool>, u32), String> {
+    let rows = batches
+        .clone()
+        .into_iter()
+        .map(|batch| batch.row_count())
+        .sum();
     let mut columns: Vec<PlainCol> = column_kinds(batches.clone())?
         .into_iter()
         .map(|(id, kind)| plain_col(id, kind))
         .collect();
-    let mut selected = Vec::new();
+    columns.iter_mut().for_each(|col| col.reserve(rows));
+    let mut selected = Vec::with_capacity(rows);
     let mut scope = 0u32;
+    let mut view_buf = Vec::new();
     for batch in batches {
-        scope = batch_scope(batch);
-        let mut view_buf = Vec::new();
+        scope = batch.dict_scope();
         let view = batch.view_with(&mut view_buf);
         if view.columns.len() != columns.len() {
             return Err("sort batches have different columns".to_string());
@@ -166,7 +176,7 @@ fn plain_rows<'a>(
         for row in 0..view.row_count {
             selected.push(mask.is_selected(row));
             for (slot, col) in view.columns.iter().enumerate() {
-                if column_id(col) != columns[slot].id {
+                if col.column() != columns[slot].id {
                     return Err("sort batches have different columns".to_string());
                 }
                 push_cell(&mut columns[slot], col, row)?;
@@ -174,11 +184,6 @@ fn plain_rows<'a>(
         }
     }
     Ok((columns, selected, scope))
-}
-
-fn batch_scope(batch: &OwnedWcolBatch) -> u32 {
-    let mut buf = Vec::new();
-    batch.view_with(&mut buf).dict_scope
 }
 
 pub(crate) fn plain_col(id: u32, kind: Resolved) -> PlainCol {
@@ -227,8 +232,8 @@ fn column_kinds<'a>(
     batches: impl IntoIterator<Item = &'a OwnedWcolBatch>,
 ) -> Result<Vec<(u32, Resolved)>, String> {
     let mut evidence: Vec<ColumnEvidence> = Vec::new();
+    let mut view_buf = Vec::new();
     for batch in batches {
-        let mut view_buf = Vec::new();
         let view = batch.view_with(&mut view_buf);
         if evidence.is_empty() {
             evidence = view
@@ -236,7 +241,7 @@ fn column_kinds<'a>(
                 .iter()
                 .map(|col| {
                     Ok(ColumnEvidence {
-                        id: column_id(col),
+                        id: col.column(),
                         kind: resolved_data(col)?,
                         saw_i64: false,
                         integer_text: true,
@@ -249,7 +254,7 @@ fn column_kinds<'a>(
             return Err("sort batches have different columns".to_string());
         }
         for (seen, col) in evidence.iter_mut().zip(view.columns) {
-            if column_id(col) != seen.id {
+            if col.column() != seen.id {
                 return Err("sort batches have different columns".to_string());
             }
             match col {
@@ -561,32 +566,22 @@ pub(crate) fn push_ordered<'a>(
                 push_wide_integer_column(out, col.id, &values, nulls)?;
             }
             ColData::Bytes { offsets, bytes } => {
+                let span = |row: usize| offsets[row] as usize..offsets[row + 1] as usize;
+                let len: usize = order.iter().map(|&row| span(row).len()).sum();
+                // The last offset is the largest: if it fits, every one does.
+                u32::try_from(len).map_err(|_| "sort string offset overflow")?;
                 let mut out_offsets = Vec::with_capacity(rows + 1);
-                let mut out_bytes = Vec::new();
+                let mut out_bytes = Vec::with_capacity(len);
                 out_offsets.push(0);
                 for &row in order {
-                    out_bytes.extend_from_slice(
-                        &bytes[offsets[row] as usize..offsets[row + 1] as usize],
-                    );
-                    out_offsets.push(
-                        u32::try_from(out_bytes.len())
-                            .map_err(|_| "sort string offset overflow")?,
-                    );
+                    out_bytes.extend_from_slice(&bytes[span(row)]);
+                    out_offsets.push(out_bytes.len() as u32);
                 }
                 out.push_utf8_column(col.id, out_offsets, out_bytes, nulls);
             }
         }
     }
     Ok(())
-}
-
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
-    }
 }
 
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact

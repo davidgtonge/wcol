@@ -42,29 +42,27 @@ impl BatchFilter {
         Ok(SelectionMask::from_words(rows, mask))
     }
 
-    /// AND these predicates onto an existing packed mask (partial fusion: fused bits first).
+    /// AND these predicates onto fused bits `words` (partial fusion: fused bits first), in the
+    /// one mask this makes.
     pub fn and_words(
         &mut self,
         batch: &WcolBatch<'_>,
         words: &[u32],
     ) -> Result<SelectionMask, String> {
-        self.and_owned_words(batch, words.to_vec())
-    }
-
-    /// [`Self::and_words`] taking ownership of the fused mask so it is not copied again.
-    pub fn and_owned_words(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        mut words: Vec<u32>,
-    ) -> Result<SelectionMask, String> {
         let rows = batch.row_count;
-        if self.filters.is_empty() {
-            return Ok(SelectionMask::from_words(rows, words));
+        let mut mask = vec![0; words_for(rows)];
+        let fused = words.len().min(mask.len());
+        mask[..fused].copy_from_slice(&words[..fused]);
+        clear_tail(&mut mask, rows);
+        if !self.filters.is_empty() {
+            wcol_predicate::evaluate_conjunction(
+                &self.filters,
+                &mut self.scratch,
+                batch,
+                &mut mask,
+            )?;
         }
-        words.resize(words_for(rows), 0);
-        clear_tail(&mut words, rows);
-        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, &mut words)?;
-        Ok(SelectionMask::from_words(rows, words))
+        Ok(SelectionMask::from_words(rows, mask))
     }
 }
 

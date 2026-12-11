@@ -104,16 +104,31 @@ fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<V
         let (ticket, source, offset, length) = pool.read_at();
         if ticket != 0 {
             pool.take_read_at();
-            let bytes = match claims.answer(source) {
-                Some(unit) => unit.to_vec(),
-                None => file[offset as usize..][..length as usize].to_vec(),
-            };
-            pool.complete_read_at(ticket, bytes).unwrap();
+            match claims.answer(source) {
+                Some(unit) => pool.complete_read_at(ticket, unit.to_vec()).unwrap(),
+                None => land_read(
+                    &mut pool,
+                    ticket,
+                    &file[offset as usize..][..length as usize],
+                ),
+            }
         } else if status & STEP_FINISHED != 0 && !drained {
             return out;
         } else {
             assert!(drained || status & STEP_PROGRESS != 0, "the scan is stuck");
         }
+    }
+}
+
+/// Give a read its bytes as a Workers host does: a scan's written where it lands, its own read
+/// buffer; a page copy's in a buffer the copy keeps.
+fn land_read(pool: &mut StreamPoolSession, ticket: u32, bytes: &[u8]) {
+    match pool.read_room(ticket, bytes.len()).unwrap() {
+        Some(room) => {
+            room.copy_from_slice(bytes);
+            pool.read_landed(ticket, bytes.len()).unwrap();
+        }
+        None => pool.complete_read_at(ticket, bytes.to_vec()).unwrap(),
     }
 }
 
@@ -462,11 +477,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         let (ticket, _, offset, len) = pool.read_at();
         if len > 0 {
             pool.take_read_at();
-            pool.complete_read_at(
-                ticket,
-                file[offset as usize..offset as usize + len as usize].to_vec(),
-            )
-            .unwrap();
+            land_read(&mut pool, ticket, &file[offset as usize..][..len as usize]);
             reads += 1;
         }
     }
@@ -2201,7 +2212,7 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
             };
             let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
             assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
-            assert_eq!(run.memory.floors, floors);
+            assert_eq!(run.memory.floors + run.memory.host, floors);
             assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
             run
         };

@@ -86,8 +86,8 @@ pub(super) fn run<W: Write>(
         }
         slots[at] = match sched.run[at] {
             Run::Finished => {
-                let end = task.end()?;
-                sched.pool.ended(at);
+                let mut end = task.end()?;
+                end.held = sched.pool.ended(at);
                 Slot::Ended(end)
             }
             _ => Slot::Parked(task),

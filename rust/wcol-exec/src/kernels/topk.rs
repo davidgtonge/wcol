@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::kernels::sort::{sort_rows, RowSortKey};
+use crate::kernels::sort::{cmp_sort_presence, sort_rows, RowSortKey};
 use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
@@ -64,43 +64,64 @@ impl TopKOp {
         if self.empty.is_none() {
             self.empty = Some(empty_like(view)?);
         }
+        if self.n == 0 {
+            return Ok(());
+        }
+        let key_columns = self
+            .keys
+            .iter()
+            .map(|key| {
+                view.columns
+                    .iter()
+                    .find(|col| column_id(col) == key.column)
+                    .ok_or_else(|| format!("topk column {} was not decoded", key.column))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for row in 0..view.row_count {
             if selected.is_none_or(|words| is_set(words, row)) {
-                self.offer(view, row)?;
+                self.offer(view, &key_columns, row)?;
             }
         }
         Ok(())
     }
 
-    fn offer(&mut self, view: &WcolBatch<'_>, row: usize) -> Result<(), String> {
-        if self.n == 0 {
-            return Ok(());
-        }
-        let parts = key_parts(view.columns, row, &self.keys)?;
-        let seq = self.seq;
-        self.seq += 1;
-        let candidate = HeapItem {
-            parts,
-            seq,
-            slot: 0,
-        };
-        if self.rows.len() < self.n {
-            let slot = self.rows.len();
+    /// Keep `row` if it is among the best `n` so far. A row is compared where it lies; only a
+    /// kept row's key and cells are copied.
+    fn offer(
+        &mut self,
+        view: &WcolBatch<'_>,
+        key_columns: &[&WcolColumn<'_>],
+        row: usize,
+    ) -> Result<(), String> {
+        let slot = if self.rows.len() < self.n {
             self.rows.push(one_row(view, row)?);
-            let mut item = candidate;
-            item.slot = slot;
-            self.heap.push(item);
-            return Ok(());
-        }
-        let worst = self.heap.peek().expect("heap holds n rows");
-        if candidate.cmp(worst) != Ordering::Less {
-            return Ok(());
-        }
-        let HeapItem { slot, .. } = self.heap.pop().expect("heap holds n rows");
-        self.rows[slot] = one_row(view, row)?;
-        let mut item = candidate;
-        item.slot = slot;
-        self.heap.push(item);
+            self.rows.len() - 1
+        } else {
+            let worst = self.heap.peek().expect("heap holds n rows");
+            // A row tied with the worst on every key arrived after it, so it loses too.
+            if cmp_row(key_columns, row, &worst.parts)? != Ordering::Less {
+                return Ok(());
+            }
+            let HeapItem { slot, .. } = self.heap.pop().expect("heap holds n rows");
+            self.rows[slot] = one_row(view, row)?;
+            slot
+        };
+        let parts = key_columns
+            .iter()
+            .zip(&self.keys)
+            .map(|(col, &key)| {
+                Ok(Piece {
+                    cell: cell_part(col, row)?.owned(),
+                    key,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        self.heap.push(HeapItem {
+            parts,
+            seq: self.seq,
+            slot,
+        });
+        self.seq += 1;
         Ok(())
     }
 
@@ -149,18 +170,48 @@ fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {
     Ok(out)
 }
 
-#[derive(Clone)]
-enum Part {
+/// One cell of a sort key, where it lies: in a batch, or in a kept row's key.
+#[derive(Clone, Copy)]
+enum Part<'a> {
     Null,
     Int(i64),
     Float(u64),
-    Bytes(Vec<u8>),
+    Bytes(&'a [u8]),
+}
+
+impl Part<'_> {
+    fn owned(self) -> Cell {
+        match self {
+            Part::Null => Cell::Null,
+            Part::Int(value) => Cell::Int(value),
+            Part::Float(key) => Cell::Float(key),
+            Part::Bytes(bytes) => Cell::Bytes(bytes.into()),
+        }
+    }
+}
+
+/// A kept row's copy of one key cell.
+enum Cell {
+    Null,
+    Int(i64),
+    Float(u64),
+    Bytes(Box<[u8]>),
+}
+
+impl Cell {
+    fn part(&self) -> Part<'_> {
+        match self {
+            Cell::Null => Part::Null,
+            Cell::Int(value) => Part::Int(*value),
+            Cell::Float(key) => Part::Float(*key),
+            Cell::Bytes(bytes) => Part::Bytes(bytes),
+        }
+    }
 }
 
 struct Piece {
-    part: Part,
-    descending: bool,
-    nulls_first: bool,
+    cell: Cell,
+    key: RowSortKey,
 }
 
 struct HeapItem {
@@ -184,7 +235,7 @@ impl PartialOrd for HeapItem {
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
         for (a, b) in self.parts.iter().zip(&other.parts) {
-            let ord = cmp_piece(a, b);
+            let ord = cmp_part(a.cell.part(), b.cell.part(), &a.key);
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -193,62 +244,38 @@ impl Ord for HeapItem {
     }
 }
 
-fn cmp_piece(a: &Piece, b: &Piece) -> Ordering {
-    let pa = !matches!(a.part, Part::Null);
-    let pb = !matches!(b.part, Part::Null);
-    match (pa, pb) {
-        (false, false) => Ordering::Equal,
-        (false, true) => {
-            if a.nulls_first {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (true, false) => {
-            if a.nulls_first {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
-        (true, true) => {
-            let ord = match (&a.part, &b.part) {
-                (Part::Int(x), Part::Int(y)) => x.cmp(y),
-                (Part::Float(x), Part::Float(y)) => x.cmp(y),
-                (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),
-                _ => Ordering::Equal,
-            };
-            if a.descending {
-                ord.reverse()
-            } else {
-                ord
-            }
-        }
-    }
-}
-
-fn key_parts(
-    columns: &[WcolColumn<'_>],
+/// `row` of `key_columns` against a kept row's key, ignoring arrival.
+fn cmp_row(
+    key_columns: &[&WcolColumn<'_>],
     row: usize,
-    keys: &[RowSortKey],
-) -> Result<Vec<Piece>, String> {
-    let mut parts = Vec::with_capacity(keys.len());
-    for key in keys {
-        let col = columns
-            .iter()
-            .find(|col| column_id(col) == key.column)
-            .ok_or_else(|| format!("topk column {} was not decoded", key.column))?;
-        parts.push(Piece {
-            part: cell_part(col, row)?,
-            descending: key.descending,
-            nulls_first: key.nulls_first,
-        });
+    kept: &[Piece],
+) -> Result<Ordering, String> {
+    for (col, piece) in key_columns.iter().zip(kept) {
+        let ord = cmp_part(cell_part(col, row)?, piece.cell.part(), &piece.key);
+        if ord != Ordering::Equal {
+            return Ok(ord);
+        }
     }
-    Ok(parts)
+    Ok(Ordering::Equal)
 }
 
-fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
+fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
+    let present = |part: &Part<'_>| !matches!(part, Part::Null);
+    cmp_sort_presence(
+        present(&a),
+        present(&b),
+        key.nulls_first,
+        key.descending,
+        || match (a, b) {
+            (Part::Int(x), Part::Int(y)) => x.cmp(&y),
+            (Part::Float(x), Part::Float(y)) => x.cmp(&y),
+            (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        },
+    )
+}
+
+fn cell_part<'a>(col: &'a WcolColumn<'_>, row: usize) -> Result<Part<'a>, String> {
     match col {
         WcolColumn::I64 { values, nulls, .. } => {
             if nulls[row] == 0 {
@@ -274,9 +301,7 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
             if nulls[row] == 0 {
                 Ok(Part::Null)
             } else {
-                Ok(Part::Bytes(
-                    utf8_span(offsets, *lengths, bytes, row).to_vec(),
-                ))
+                Ok(Part::Bytes(utf8_span(offsets, *lengths, bytes, row)))
             }
         }
         WcolColumn::DictId {
@@ -292,7 +317,7 @@ fn cell_part(col: &WcolColumn<'_>, row: usize) -> Result<Part, String> {
             Ok(match entry.ok_or("dictionary index out of range")? {
                 Entry::Int(value) => Part::Int(value),
                 Entry::Float(value) => Part::Float(float_key(value)),
-                Entry::Bytes(bytes) => Part::Bytes(bytes.to_vec()),
+                Entry::Bytes(bytes) => Part::Bytes(bytes),
             })
         }
     }

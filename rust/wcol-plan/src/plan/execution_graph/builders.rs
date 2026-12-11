@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan::refusal::Refusal;
-use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -174,13 +174,14 @@ pub(super) fn finaliser_program(
     })
 }
 
-/// The reducer's rank holds `skip + fetch` counts of 8 bytes; past this the planner gives the
-/// reducer no rank, and the finalizer cuts the same rows from more groups (`limit-and-rank.md`,
-/// decision 3).
-const RANK_BYTES: u64 = 1 << 20;
+/// The reducer's rank holds `skip + fetch` groups' counts and keys
+/// ([`wcol_aggregate::Reducer::rank_bytes`]); past this the planner gives the reducer no rank,
+/// and the finalizer cuts the same rows from more groups (`limit-and-rank.md`, decision 3).
+const RANK_BYTES: usize = 1 << 20;
 
-pub(super) fn rank_fits(skip: u64, fetch: Option<u64>) -> bool {
-    fetch.is_some_and(|fetch| skip.saturating_add(fetch).saturating_mul(8) <= RANK_BYTES)
+/// Whether the rank of `config`, a reducer's, holds at most [`RANK_BYTES`].
+pub(super) fn rank_fits(config: &wcol_aggregate::Config) -> bool {
+    wcol_aggregate::Reducer::rank_bytes(config).is_ok_and(|bytes| bytes <= RANK_BYTES)
 }
 
 /// Every scan sends its partial aggregate's states, not rows: the reducer reads only partials.
@@ -201,16 +202,21 @@ pub(super) fn hash_reducer(
     if !scans_send_partials {
         return Err(Refusal::ScansSendRows);
     }
-    let reducer = HashReducerProgram {
-        rank: reducer
-            .rank
-            .filter(|_| rank_fits(reducer.skip, reducer.fetch)),
-        ..reducer
-    };
     // Its frames' cap is its host's output slot, known when the task opens.
     let frame_bytes = wcol_aggregate::stream::MAX_FRAME;
-    wcol_exec::tasks::reduce::config(&reducer, 1, frame_bytes).map_err(Refusal::Reducer)?;
-    Ok(reducer)
+    let config = |reducer: &HashReducerProgram| {
+        wcol_exec::tasks::reduce::config(reducer, 1, frame_bytes).map_err(Refusal::Reducer)
+    };
+    if config(&reducer).is_ok_and(|config| rank_fits(&config)) {
+        return Ok(reducer);
+    }
+    let unranked = HashReducerProgram {
+        rank: None,
+        ties: Vec::new(),
+        ..reducer
+    };
+    config(&unranked)?;
+    Ok(unranked)
 }
 
 /// The program of the reducer of `partition`.
@@ -264,7 +270,11 @@ pub(crate) fn build_hash_graph(
             fetch = *limit;
         }
     }
-    let rank = rank_count_aggregate(plan);
+    // Complementary families each count part of a group: no reducer holds a whole count.
+    let (rank, ties) = match rank_count_aggregate(plan) {
+        Some((aggregate, ties)) if family_count == 1 => (Some(aggregate), ties),
+        _ => (None, Vec::new()),
+    };
     let target = config.hash_aggregate.target_group_bytes;
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
@@ -285,7 +295,8 @@ pub(crate) fn build_hash_graph(
                 aggregates: aggregates.clone(),
                 skip,
                 fetch,
-                rank: if family_count > 1 { None } else { rank },
+                rank,
+                ties: ties.clone(),
                 group_budget: hard,
                 spill: spill.then_some((target, 0)),
                 emit_aggregates: emit_aggregates.clone(),
@@ -424,11 +435,13 @@ pub(crate) fn build_row_graph(
     Ok(execution_graph(tasks, edges, coord_id, root_output))
 }
 
-/// The count aggregate a final top-k orders by.
+/// The count aggregate a final top-k orders by, and the group-by positions that order the
+/// groups tied on it ([`tie_parts`]).
 ///
-/// Only a single descending `Count` or `CountStar`, with a limit, and no `COUNT(DISTINCT)`
-/// hiding in the same aggregate. Anything else still emits every group.
-pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
+/// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by group
+/// keys, and no `COUNT(DISTINCT)` hiding in the same aggregate. Anything else still emits every
+/// group.
+pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     let mut sort_keys = None;
     let mut fetch = None;
     let mut aggregates = None;
@@ -452,11 +465,12 @@ pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
         && plan.operators.iter().any(|op| {
             matches!(&op.kind, OpKind::HashExchange { keys, .. } if keys.as_slice() == group_by)
         });
-    let keys = sort_keys?;
-    if fetch.flatten().is_none() || keys.len() != 1 || !keys[0].descending {
+    let (first, ties) = sort_keys?.split_first()?;
+    if fetch.flatten().is_none() || !first.descending {
         return None;
     }
-    let SortTarget::Aggregate(index) = keys[0].target else {
+    let ties = tie_parts(ties, group_by)?;
+    let SortTarget::Aggregate(index) = first.target else {
         return None;
     };
     let aggregates = aggregates?;
@@ -469,7 +483,34 @@ pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<u32> {
     } else {
         matches!(agg.kind, AggKind::Count | AggKind::CountStar)
     };
-    rankable.then_some(index)
+    rankable.then_some((index, ties))
+}
+
+/// The group-by positions that order a ranked count's tied groups: `ties`, the keys after the
+/// count, each a group-by column, ascending, NULLs last, until every group key is ordered. A
+/// reducer orders its ties by its own key parts, so `None` when another key comes first: an
+/// aggregate, a descending key, or a column that is no group key. A LIMIT's tiebreak over a
+/// `SELECT` list that names its keys before its other aggregates has this form. Keys after
+/// every group key decide nothing, the group keys naming a group; and groups a shorter
+/// tiebreak leaves tied print alike.
+fn tie_parts(ties: &[SortKey], group_by: &[u32]) -> Option<Vec<u32>> {
+    let mut parts: Vec<u32> = Vec::new();
+    for key in ties {
+        if parts.len() == group_by.len() {
+            break;
+        }
+        let SortTarget::Column(column) = key.target else {
+            return None;
+        };
+        let part = group_by.iter().position(|&group| group == column)? as u32;
+        if key.descending || key.nulls_first {
+            return None;
+        }
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    Some(parts)
 }
 
 pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> Result<ExecutionPlan, String> {

@@ -214,13 +214,22 @@ fn a_graph_over_its_budget_starts_no_process() {
     let (path, _, footer) = hits();
     let body = json_body("hits", HASH, ROW_CAP, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
-    let floors = check_budget(graph(&job), u64::MAX).unwrap();
-    match start(graph(&job), &[path], &procs(2), floors - 1) {
+    let exec = graph(&job);
+    let Err(NativeError::OverBudget {
+        floors: reserved, ..
+    }) = placement(exec, 2, 0)
+    else {
+        panic!("a graph reserves nothing");
+    };
+    // Each end of an edge between the processes holds its channels: two processes reserve
+    // more than one does for the whole graph.
+    assert!(reserved > check_budget(exec, u64::MAX).unwrap());
+    match start(exec, &[path], &procs(2), reserved - 1) {
         Err(ProcsError::Native(NativeError::OverBudget {
             floors: over,
             budget,
         })) => {
-            assert_eq!((over, budget), (floors, floors - 1));
+            assert_eq!((over, budget), (reserved, reserved - 1));
         }
         Err(other) => panic!("expected the budget's refusal, got {other}"),
         Ok(_) => panic!("a graph over its budget started"),
@@ -268,7 +277,7 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
         let memory = &measured.memory;
         assert_eq!(memory.budget, ran.placement.budgets[process]);
         assert!(
-            memory.floors <= memory.peak && memory.peak <= memory.budget,
+            memory.floors + memory.host <= memory.peak && memory.peak <= memory.budget,
             "{memory:?}"
         );
     }

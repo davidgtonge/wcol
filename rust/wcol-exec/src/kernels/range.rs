@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::kernels::sort::cmp_sort_presence;
 use crate::program::types::{SortKey, SortTarget};
-use wcol_data::{utf8_span, Entry, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::Literal;
 
 /// Range shuffle parameters: composite sort keys and interior split points.
@@ -57,118 +57,139 @@ impl RangePartitionPlan {
     }
 }
 
-/// One batch per partition. Empty partitions are empty batches.
+/// One batch per partition. Empty partitions are empty batches. Each row's keys are compared
+/// where they lie: partitioning allocates nothing a row.
 pub fn split_owned_batch(
     plan: &RangePartitionPlan,
     batch: &OwnedWcolBatch,
 ) -> Result<Vec<OwnedWcolBatch>, String> {
-    let parts = plan.partitions as usize;
-    let mut staging = vec![Vec::new(); parts];
-    let rows = batch.row_count();
-    if rows > 0 {
-        let mask = batch.effective_selection_mask();
-        for row in 0..rows {
-            if !mask.is_selected(row) {
-                continue;
-            }
-            let part = partition_for_row(batch, row, plan)? as usize;
-            staging[part].push(row);
-        }
+    let mut staging = vec![Vec::new(); plan.partitions as usize];
+    if batch.row_count() == 0 {
+        // An empty batch may have no columns at all.
+        return Ok(staging
+            .into_iter()
+            .map(|_| OwnedWcolBatch::empty())
+            .collect());
     }
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
-    let mut out = Vec::with_capacity(parts);
-    for indices in staging {
-        if indices.is_empty() {
-            out.push(OwnedWcolBatch::empty());
-            continue;
-        }
-        let mut part = OwnedWcolBatch::empty();
-        part.append_rows_from(&view, &indices)?;
-        out.push(part);
+    let keys = key_columns(&view, &plan.keys)?;
+    let mask = batch.effective_selection_mask();
+    for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+        staging[partition_for_row(&keys, row, plan)?].push(row);
     }
-    Ok(out)
+    staging
+        .into_iter()
+        .map(|indices| {
+            let mut part = OwnedWcolBatch::empty();
+            if !indices.is_empty() {
+                part.append_rows_from(&view, &indices)?;
+            }
+            Ok(part)
+        })
+        .collect()
 }
 
+/// Each sort key's column in `view`, in key order.
+fn key_columns<'v>(
+    view: &WcolBatch<'v>,
+    keys: &[SortKey],
+) -> Result<Vec<&'v WcolColumn<'v>>, String> {
+    keys.iter()
+        .map(|key| {
+            let SortTarget::Column(column) = key.target else {
+                return Err("range partition sort keys must be scan columns".to_string());
+            };
+            view.columns
+                .iter()
+                .find(|col| col.column() == column)
+                .ok_or_else(|| format!("range partition column {column} was not decoded"))
+        })
+        .collect()
+}
+
+/// The partition of `row`: the first whose upper split sorts after it, else the last.
 fn partition_for_row(
-    batch: &OwnedWcolBatch,
+    keys: &[&WcolColumn<'_>],
     row: usize,
     plan: &RangePartitionPlan,
-) -> Result<u32, String> {
-    let row_key = row_composite(batch, row, &plan.keys)?;
+) -> Result<usize, String> {
     for (index, split) in plan.splits.iter().enumerate() {
-        if compare_composite(&plan.keys, &row_key, split) == Ordering::Less {
-            return Ok(index as u32);
+        if cmp_row_split(keys, row, &plan.keys, split)? == Ordering::Less {
+            return Ok(index);
         }
     }
-    Ok(plan.splits.len() as u32)
+    Ok(plan.splits.len())
 }
 
-fn row_composite(
-    batch: &OwnedWcolBatch,
+/// `row`'s keys against `split`'s, as [`compare_composite`] orders two keys.
+fn cmp_row_split(
+    columns: &[&WcolColumn<'_>],
     row: usize,
     keys: &[SortKey],
-) -> Result<Vec<Option<Literal>>, String> {
-    let mut buf = Vec::new();
-    let view = batch.view_with(&mut buf);
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        let column = match key.target {
-            SortTarget::Column(column) => column,
-            SortTarget::Aggregate(_) => {
-                return Err("range partition sort keys must be scan columns".to_string());
-            }
-        };
-        let col = view
-            .columns
-            .iter()
-            .find(|col| column_id(col) == column)
-            .ok_or_else(|| format!("range partition column {column} was not decoded"))?;
-        out.push(cell_scalar(col, row)?);
+    split: &[Option<Literal>],
+) -> Result<Ordering, String> {
+    for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
+        let cell = key_cell(column, row)?;
+        let ordering = cmp_sort_presence(
+            cell.is_some(),
+            bound.is_some(),
+            key.nulls_first,
+            key.descending,
+            || match (cell, bound) {
+                (Some(cell), Some(bound)) => cell.cmp_literal(bound),
+                _ => Ordering::Equal,
+            },
+        );
+        if ordering != Ordering::Equal {
+            return Ok(ordering);
+        }
     }
-    Ok(out)
+    Ok(Ordering::Equal)
 }
 
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
+/// A key's value in one row, where it lies.
+#[derive(Clone, Copy)]
+enum KeyCell<'a> {
+    Int(i64),
+    Float(f64),
+    /// Text, compared by its bytes, as the sort compares it.
+    Bytes(&'a [u8]),
+}
+
+impl KeyCell<'_> {
+    fn cmp_literal(self, bound: &Literal) -> Ordering {
+        match (self, bound) {
+            (Self::Int(value), _) => Literal::Int(value).cmp_value(bound),
+            (Self::Float(value), _) => Literal::float(value).cmp_value(bound),
+            (Self::Bytes(bytes), Literal::Text(text)) => bytes.cmp(text.as_bytes()),
+            (Self::Bytes(_), _) => Ordering::Equal,
+        }
     }
 }
 
-fn cell_scalar(col: &WcolColumn<'_>, row: usize) -> Result<Option<Literal>, String> {
-    let present = match col {
-        WcolColumn::I64 { nulls, .. }
-        | WcolColumn::F64 { nulls, .. }
-        | WcolColumn::DictId { nulls, .. }
-        | WcolColumn::Utf8 { nulls, .. } => nulls[row] != 0,
-    };
-    if !present {
+/// `col`'s value at `row`, or `None` for a null.
+fn key_cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Option<KeyCell<'a>>, String> {
+    if col.nulls()[row] == 0 {
         return Ok(None);
     }
-    Ok(Some(match col {
-        WcolColumn::I64 { values, .. } => Literal::Int(values.get(row)),
-        WcolColumn::F64 { values, .. } => Literal::float(values.get(row)),
+    Ok(Some(match *col {
+        WcolColumn::I64 { values, .. } => KeyCell::Int(values.get(row)),
+        WcolColumn::F64 { values, .. } => KeyCell::Float(values.get(row)),
         WcolColumn::Utf8 {
             offsets,
             lengths,
             bytes,
             ..
-        } => Literal::Text(
-            String::from_utf8_lossy(utf8_span(offsets, *lengths, bytes, row)).into_owned(),
-        ),
+        } => KeyCell::Bytes(utf8_span(offsets, lengths, bytes, row)),
         WcolColumn::DictId {
             ids, dictionary, ..
-        } => {
-            let entry = dictionary.as_entries().get(ids[row] as usize);
-            match entry.ok_or("dictionary index out of range")? {
-                Entry::Int(value) => Literal::Int(value),
-                Entry::Float(value) => Literal::float(value),
-                Entry::Bytes(bytes) => Literal::Text(String::from_utf8_lossy(bytes).into_owned()),
-            }
-        }
+        } => match dictionary.as_entries().get(ids[row] as usize) {
+            Some(Entry::Int(value)) => KeyCell::Int(value),
+            Some(Entry::Float(value)) => KeyCell::Float(value),
+            Some(Entry::Bytes(bytes)) => KeyCell::Bytes(bytes),
+            None => return Err("dictionary index out of range".to_string()),
+        },
     }))
 }
 

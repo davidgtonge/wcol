@@ -9,6 +9,7 @@ use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::{frames, schema};
+use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
     agg, assert_golden, catalog, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS,
@@ -1004,10 +1005,14 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 }
 
 #[test]
-fn a_row_finalisers_floor_is_a_slot_a_producer() {
+fn a_row_finalisers_floor_is_its_slots_and_the_rows_it_decodes() {
     let slots = Slots::for_ports(INPUTS, 1);
     let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots).unwrap();
-    assert_eq!(floor, INPUTS * slots.input + slots.output);
+    let decoded = 2 * INPUTS * slots.input;
+    assert_eq!(
+        floor,
+        INPUTS * slots.input + slots.output + decoded + SINK_BYTES
+    );
 }
 
 /// A late read's row-id column in these tests.

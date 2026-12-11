@@ -15,6 +15,11 @@ use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSink
 
 use crate::tasks::scan::program::RowSend;
 
+/// What a sink, and the task writing rows through it, keep besides the rows: the egress's
+/// tables of dictionary entries and rows sent, its queue and its frame's layout, and the
+/// task's projection, steps and decoded program.
+pub(crate) const SINK_BYTES: usize = 32 << 10;
+
 /// Where rows go (`RowSend`), each holding what waits for its ports.
 pub(crate) enum RowSink {
     /// Row frames on port 0.

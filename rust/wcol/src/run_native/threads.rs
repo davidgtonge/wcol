@@ -366,9 +366,9 @@ fn work<W: Write>(shared: &Shared<W>) {
             let end = task.end();
             state = shared.lock();
             match end {
-                Ok(end) => {
+                Ok(mut end) => {
+                    end.held = state.pool.ended(at);
                     state.tasks[at] = Slot::Ended(end);
-                    state.pool.ended(at);
                 }
                 Err(error) => shared.fail(&mut state, error),
             }

@@ -14,21 +14,18 @@ impl ProjectOp {
         Ok(Self { output_ids })
     }
 
-    pub fn output_ids(&self) -> &[u32] {
-        &self.output_ids
-    }
-
     /// `view` with only the output columns, in their order: no copy.
     pub fn select<'v>(
         &self,
         view: &WcolBatch<'v>,
         columns: &'v mut Vec<WcolColumn<'v>>,
     ) -> Result<WcolBatch<'v>, String> {
+        columns.reserve_exact(self.output_ids.len());
         for id in &self.output_ids {
             let column = view
                 .columns
                 .iter()
-                .find(|col| column_id(col) == *id)
+                .find(|col| col.column() == *id)
                 .ok_or_else(|| format!("project column {id} was not decoded"))?;
             columns.push(*column);
         }
@@ -52,15 +49,6 @@ impl ProjectOp {
     }
 }
 
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,7 +56,6 @@ mod tests {
     #[test]
     fn project_drops_unlisted_columns_and_keeps_the_mask() {
         let project = ProjectOp::from_columns(vec![1, 2, 3]).unwrap();
-        assert_eq!(project.output_ids(), &[1, 2, 3]);
         let mut batch = OwnedWcolBatch::empty();
         batch.push_i64_column(0, vec![0, 2, 0, 5], vec![1, 1, 1, 1]);
         batch.push_i64_column(1, vec![10, 20, 30, 40], vec![1, 1, 1, 1]);

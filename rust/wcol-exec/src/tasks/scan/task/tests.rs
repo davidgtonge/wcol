@@ -233,6 +233,43 @@ fn rows_to_the_coordinator_open_and_first_ask_for_a_read() {
     ));
 }
 
+/// A rows output builds each batch's views of its columns in one room, allocated once.
+#[test]
+fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
+    let rows = Rows {
+        columns: vec![0, 2],
+        top_k: Some(crate::tasks::scan::program::TopK {
+            keys: vec![SortKey {
+                target: SortTarget::Column(0),
+                descending: false,
+                nulls_first: false,
+            }],
+            n: 3,
+        }),
+        send: RowSend::Coordinator,
+    };
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT).unwrap();
+    let values: Vec<i64> = (0..64).rev().collect();
+    let present = vec![1u8; values.len()];
+    let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
+        column,
+        values: IntValues::I64(&values),
+        nulls: &present,
+    });
+    let batch = WcolBatch {
+        row_count: values.len(),
+        dict_scope: 0,
+        columns: &columns,
+    };
+    output.take(&batch, None).unwrap();
+    let room = (output.views.as_ptr(), output.views.capacity());
+    assert!(room.1 >= 2, "the first batch built two views there");
+    for _ in 0..3 {
+        output.take(&batch, None).unwrap();
+        assert_eq!((output.views.as_ptr(), output.views.capacity()), room);
+    }
+}
+
 /// A Parquet sink hands each batch's bytes to its port as rows arrive, so the task holds a
 /// batch's bytes, not the file's: one file and partitioned files alike.
 #[test]

@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after rounds one and two, and round three's D, B, G, S and F merged (2026-12-11), not pushed.
+Local `main` after rounds one and two, and round three's merges below (2026-12-11), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 39,885 lines (39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 843 pass, 3 ignored |
+| Production Rust (`npm run loc`) | 42,409 lines with M's multiprocess host (39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 875 pass, 3 ignored |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 903,385 bytes, 353,768 gzipped (908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 899,377 bytes, 352,725 gzipped (903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -97,7 +97,10 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
   the two bench scripts.
 - **Merged in round three (2026-12-11):** D's ties (`affb75a`), B's copies and cleanup (`0928673`),
   G's accounting and footprint (`d552324`), S's spill counters and driver (`e256318`), F's reducer
-  counts (`e69376e`). M and H merge `main` and resolve before theirs.
+  counts (`e69376e`); H's table counters (`1923a57`). Local ClickBench in Parquet mode now exits 0 when every query exports (`51dc717`); it
+  had always exited 1. Then M's multiprocess host (`1c62c44`), B's planner footers, scan views and
+  one comparator (`bd3f051`), and D's top-k buffers, `FinalValues` sort and one `column_id`
+  (`18bb2c0`): allocations on the 500k bench fall from 298,172 to 148,668.
 - **Left from round two's findings:**
   - each open takes about 2.7 times as long when ten run at once, with counting off too;
     unexplained (G);
@@ -173,6 +176,41 @@ user approved two changes:
 - **Two memory measures:** engine memory and process resident memory stay separate in every report.
 - **Shared files:** S and D both touch `wcol-aggregate/src/spill.rs`; S's counters wait for D's
   part 2 to merge, or stay out of its rank pass.
+
+## Round four: do less work (2026-12-11)
+
+The CTO's review of round three: the remaining gap is memory policy and unnecessary work, not
+engine design. Spend this round making WCOL do less work, not making its kernels faster, and keep
+the simplicity won so far: no general-purpose buffer pools, allocator frameworks or scheduling
+abstractions, and one memory-grant mechanism for scans and reducers alike. Measure lazy spill
+reservations before more work on aggregation kernels.
+
+Memory principles:
+
+- Every task has a guaranteed floor that lets it make progress.
+- Memory above the floor goes to tasks by their actual demand.
+- Memory no task is using stays available to tasks that can use it.
+- Temporary peaks count.
+- Spill is the fallback, not the default.
+
+Fair grants (G's third commit, an equal cap per reducer) are not adopted: when the pool can fund
+64 of 128 doublings, none is granted, and the memory sits idle. Grants stay first come, first
+served. No partial table growth or other allocation policy until lazy spill reservations are
+measured.
+
+| Priority | Work | Agent | Files |
+| --- | --- | --- | --- |
+| 1 | The two accounting gaps: S10's rows finaliser holds more than its floor because its program does not carry its rows' width; a Q23 scan once went 384 bytes past its floor at 10 threads. Then the finished branches are merged | D (S10), G (Q23), coordinator | `tasks/finalise/`, the rows root program in `wcol-plan`; `run_native` |
+| 2 | Lazy spill reservations (`f2c262b`, `b2d41a3`) measured against `main` without fair grants, and merged if they help | G | as in round three |
+| 3 | Why Q33 spills more with more memory (6.8 to 7.6 GiB); then spill amplification and merge passes: a one-pass rank, the resident table merged in the final pass | S | `wcol-aggregate`'s `spill.rs`, `lib.rs`, `rank.rs`, after G's merge |
+| 4 | Scan reservations: top-k scans keep the kept rows' values, not whole dictionaries; a floor for a typical row group plus a reserve for larger ones, granted through the reducers' pool, with a scan's progress guaranteed; pages and dictionaries sized from their headers; a smaller read window only after a timed comparison | C | `wcol-parquet`, `tasks/scan` (from B this round); the pool through G |
+| 5 | Pair routing for `COUNT(DISTINCT)` (Q8, Q9): ordinary aggregates partitioned by the group, the distinct by (group, value), then one final group reduction. No new kernel | P (new) | `wcol-plan`'s physical plan |
+| 6 | Task opens: stop writing zeros into reserved memory not yet used, in safe Rust (`forbid(unsafe_code)` stays) | F | measurement; C's and G's files by request |
+| 7 | Multiprocess: count kernel socket buffers, reporting transport memory apart and in the total; review its lines for duplicated scheduling, task lifecycle and accounting; profile per-frame IPC cost before any shared memory | M | `run_procs`, `native_procs` |
+| 8 | Continuous simplification: refill an owned batch in place (D's top-k request); then an audit of duplicated host logic (single-threaded, threaded, multiprocess, Workers), memory ownership and reservation state, allocations in computational loops, conversions between physical and wire values, and instrumentation that outgrows what it measures | B | `wcol-data`; the audit reports before it changes anything |
+
+H finishes the growth fix's A/B and hands it over if it helps. Deferred: reusing a finished
+task's buffers, and shared-memory IPC. Left alone: whole pages decompressed for few kept rows.
 
 ## Working
 

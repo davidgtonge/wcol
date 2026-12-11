@@ -366,6 +366,8 @@ pub struct ReduceStats {
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
     pub spill: SpillStats,
+    /// The group table at its fullest, and the ids its spills and output sort, one a group.
+    pub table: table::TableMemory,
 }
 
 impl ReduceStats {
@@ -403,6 +405,7 @@ impl ReduceStats {
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
         self.spill.absorb(other.spill);
+        self.table.absorb(other.table);
     }
 }
 
@@ -444,6 +447,9 @@ pub struct Reducer {
     /// Filter-passed rows of every fully applied frame. Sent in the first output frame.
     passed_rows: u64,
     table: GroupTable,
+    /// The table's bytes when a finishing pass released it: what [`Reducer::stats`] reports
+    /// for a table that no longer holds them.
+    released: Option<table::TableMemory>,
     runs: Vec<Run>,
     next_run: u64,
     /// The host has taken an output frame, so later ones carry no `passed_rows`.
@@ -837,6 +843,7 @@ impl Reducer {
             frame: None,
             passed_rows: 0,
             table,
+            released: None,
             // One more than the limit: a pass registers its new run before discarding its inputs.
             runs: vec_with(config.max_runs + 1)?,
             next_run: 0,
@@ -856,7 +863,20 @@ impl Reducer {
     }
 
     pub fn stats(&self) -> ReduceStats {
-        self.stats
+        let mut table = self.released.unwrap_or_else(|| self.table_memory());
+        table.order = table::Bytes {
+            allocated: 4 * self.ws.order.len() as u64,
+            live: 4 * table.groups,
+        };
+        ReduceStats {
+            table,
+            ..self.stats
+        }
+    }
+
+    fn table_memory(&self) -> table::TableMemory {
+        let s = &self.config.schema;
+        table::memory(&self.table, s.aggs(), s.key_fixed())
     }
 
     /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:

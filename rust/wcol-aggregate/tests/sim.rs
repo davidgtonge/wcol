@@ -29,7 +29,7 @@ use wcol_aggregate::schema;
 use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
-use wcol_aggregate::table::Batch;
+use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
     input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
     Invalid, Limit, Op, OutputFrame, Reducer,
@@ -537,6 +537,8 @@ struct Stats {
     passes: u64,
     pass_inputs: u64,
     blocks_refused: u64,
+    /// What the reducer's table allocated, and its groups used, as it reported at the end.
+    table: Bytes,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -809,6 +811,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
             held: 0,
             grows: 0,
             refused: 0,
+            table: Bytes::default(),
             ..*stats
         };
         (out.clone(), spills)
@@ -899,6 +902,7 @@ fn host_run(
                     stats.passes = spill.merged.runs + spill.final_passes;
                     stats.pass_inputs = spill.read.runs;
                     stats.blocks_refused = spill.blocks_refused;
+                    stats.table = r.stats().table.total();
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -2583,6 +2587,11 @@ fn a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes() {
         assert!(none.passes > all.passes, "{none:?} {all:?}");
         if max_runs == 10_000 {
             assert!(none.pass_inputs > 2 * none.passes, "{none:?}");
+        }
+        // A table released for blocks still reports what it allocated and used.
+        for stats in [&all, &none] {
+            let table = stats.table;
+            assert!(table.live > 0 && table.allocated >= table.live, "{stats:?}");
         }
     }
 }

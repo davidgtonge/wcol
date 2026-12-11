@@ -177,7 +177,7 @@ impl PartitionedParquetEncode {
             .map(|id| {
                 view.columns
                     .iter()
-                    .find(|col| column_id(col) == *id)
+                    .find(|col| col.column() == *id)
                     .ok_or_else(|| format!("partition column {id} is not in the batch"))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -335,15 +335,6 @@ impl PartitionedParquetEncode {
         self.frames.extend_from_slice(&len.to_le_bytes());
         self.frames.extend_from_slice(bytes);
         Ok(())
-    }
-}
-
-fn column_id(col: &WcolColumn<'_>) -> u32 {
-    match col {
-        WcolColumn::I64 { column, .. }
-        | WcolColumn::F64 { column, .. }
-        | WcolColumn::DictId { column, .. }
-        | WcolColumn::Utf8 { column, .. } => *column,
     }
 }
 

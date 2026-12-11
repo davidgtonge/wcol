@@ -18,8 +18,8 @@ mod wcs_row_stream;
 pub use wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
 
 pub use batch::{
-    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry, EntryKind,
-    FloatValues, FloatVec, IntValues, IntVec, OwnedWcolBatch, WcolBatch, WcolColumn,
+    emptied_views, utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, Entry,
+    EntryKind, FloatValues, FloatVec, IntValues, IntVec, OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;

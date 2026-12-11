@@ -248,9 +248,9 @@ fn cross_slot_edges_take_the_configs_transport() {
     }
 }
 
-/// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes
-/// and four reducers; `None` when the sample is missing.
-fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
+/// Each ClickBench query's plan on the 500k sample with four nodes and four reducers, with
+/// edges between slots crossing by `cross_slot`, by label; `None` when the sample is missing.
+fn clickbench_plans(cross_slot: CrossSlot) -> Option<Vec<(String, ExecutionPlan)>> {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     if !path.exists() {
@@ -258,22 +258,38 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
         return None;
     }
     let (_, footer) = open_plan(&path).unwrap();
-    let mut config = PhysicalPlannerConfig::default();
+    let mut config = PhysicalPlannerConfig {
+        cross_slot,
+        ..PhysicalPlannerConfig::default()
+    };
     config.hash_aggregate.reducers = Some(4);
     let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
-    let mut reducers = Vec::new();
-    for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
-        let Ok((ExecutionPlan::Graph { tasks, .. }, _)) =
-            plan_query_graph(sql, "hits", &footer, 4, 8192, &config)
-        else {
-            continue;
-        };
-        let reducer = tasks.iter().find_map(|task| match &task.program {
-            TaskProgram::Reducer(reducer) => Some(reducer.clone()),
-            _ => None,
-        });
-        reducers.extend(reducer.map(|reducer| (label.to_string(), reducer)));
-    }
+    let plans = queries
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(label, sql)| {
+            let (exec, _) = plan_query_graph(sql, "hits", &footer, 4, 8192, &config).ok()?;
+            Some((label.to_string(), exec))
+        })
+        .collect();
+    Some(plans)
+}
+
+/// The hash reducer program of each ClickBench query's plan on the 500k sample with four nodes
+/// and four reducers; `None` when the sample is missing.
+fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
+    let reducers = clickbench_plans(CrossSlot::DoRpcWcs)?
+        .into_iter()
+        .filter_map(|(label, exec)| {
+            let ExecutionPlan::Graph { tasks, .. } = exec else {
+                return None;
+            };
+            tasks.into_iter().find_map(|task| match task.program {
+                TaskProgram::Reducer(reducer) => Some((label.clone(), reducer)),
+                _ => None,
+            })
+        })
+        .collect();
     Some(reducers)
 }
 
@@ -738,6 +754,85 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
         write_json_at_root(&mut colocated, &columns, 5).is_err(),
         "a root writes the json once"
     );
+}
+
+/// `exec`, encoded for a host and decoded there, is `exec`, and encodes to the same bytes.
+fn assert_round_trip(label: &str, exec: &ExecutionPlan) {
+    let wire = encode_execution_plan_wire(exec);
+    let decoded = decode_execution_plan_wire(&wire).unwrap_or_else(|err| panic!("{label}: {err}"));
+    assert_eq!(&decoded, exec, "{label}");
+    assert_eq!(encode_execution_plan_wire(&decoded), wire, "{label}");
+}
+
+#[test]
+fn every_clickbench_plan_decodes_to_itself() {
+    for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
+        let Some(plans) = clickbench_plans(cross_slot) else {
+            return;
+        };
+        let graphs = plans
+            .iter()
+            .filter(|(_, exec)| matches!(exec, ExecutionPlan::Graph { .. }))
+            .count();
+        assert!(graphs > 40, "{graphs} graphs");
+        // Ranked counts order their ties by group keys: a field the decoder must carry.
+        let tied = plans
+            .iter()
+            .filter_map(|(_, exec)| match exec {
+                ExecutionPlan::Graph { tasks, .. } => Some(tasks),
+                _ => None,
+            })
+            .flatten()
+            .filter(|task| matches!(&task.program, TaskProgram::Reducer(r) if !r.ties.is_empty()))
+            .count();
+        assert!(tied > 0, "no reducer orders its ties");
+        for (label, exec) in &plans {
+            assert_round_trip(label, exec);
+        }
+    }
+}
+
+#[test]
+fn an_export_and_a_footer_answer_decode_to_themselves() {
+    use crate::plan::output_plan::{OutputDestination, OutputFormat, OutputLayout};
+    let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
+    let output = OutputPlan {
+        format: OutputFormat::Parquet,
+        destination: OutputDestination {
+            bucket: "bucket".into(),
+            prefix: "jobs/1/".into(),
+            object_key: Some("jobs/1/out.parquet".into()),
+        },
+        layout: OutputLayout::SingleFile,
+    };
+    let finalizer = OutputFinalizer::ConcatParquet {
+        partition_order: vec![3, 1, 2],
+    };
+    let export = attach_output_plan(exec, output, finalizer).unwrap();
+    assert_eq!(
+        encode_execution_plan_wire(&export)[0],
+        WIRE_TAG_EXECUTION_GRAPH_V3
+    );
+    assert_round_trip("export", &export);
+    assert_round_trip("footer", &ExecutionPlan::Footer(vec![7, 0, 1]));
+}
+
+#[test]
+fn a_damaged_plan_wire_is_refused() {
+    let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
+    let wire = encode_execution_plan_wire(&exec);
+    for len in 0..wire.len() {
+        assert!(
+            decode_execution_plan_wire(&wire[..len]).is_err(),
+            "cut at {len}"
+        );
+    }
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    assert!(decode_execution_plan_wire(&trailing).is_err());
+    let mut tag = wire;
+    tag[0] = 9;
+    assert!(decode_execution_plan_wire(&tag).is_err());
 }
 
 #[test]

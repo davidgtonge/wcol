@@ -5,8 +5,9 @@ no design round is open. Stages 0 to 3 are built and tested. Stage 4 has measure
 setting, workers. Stage 5's copies are out, but for Workers' scan reads. Native reads, spill
 and sink output use local files (section 5). Stage 6 is built: a reducer's floor is its table
 at its opening size and the fewest blocks a spill needs, and each growth past it, a merge
-pass's blocks included, is granted from the budget or done without. Outstanding: stage 7, scheduler follow-ups only where measured; and a
-multiprocess host on the same edge contract (section 4). [Status](#status) says what is
+pass's blocks included, is granted from the budget or done without. Stage 8's multiprocess
+host is built on the same edge contract (section 9). Outstanding: stage 7, scheduler
+follow-ups only where measured. [Status](#status) says what is
 implemented, tested and outstanding, by decision, section and stage, with today's code.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
@@ -39,11 +40,12 @@ of their day.
 | 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
-| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); multiprocess edges outstanding |
+| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); between processes, over a link with a credit per frame (section 9) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), merge blocks granted or merged without (`clickbench_aggregates_finish_within_their_floors`) |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
 | 8. One runner, two executors | Implemented, tested |
+| 9. Several processes | Implemented, tested |
 
 | Stage | Status |
 | --- | --- |
@@ -55,7 +57,7 @@ of their day.
 | 5. Copies | Implemented, but for Workers' scan reads |
 | 6. More memory on demand | Implemented, tested, but for a policy for small pools (early grants can leave later reducers short) |
 | 7. Scheduler follow-ups | Outstanding; nothing measured needs one (lock wait under 1 per cent) |
-| 8. Multiprocess host | Outstanding |
+| 8. Multiprocess host | Implemented, tested (section 9); shared memory not built |
 
 ## Why
 
@@ -252,7 +254,10 @@ fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → 
 **Built** as `wcol/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
 whole run. The threaded executor records the first error (`State::failed`), sets
 `Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
-I/O in flight, before any task or lent buffer drops. Any other transition is a
+I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
+keeps its edge ends in its slot until then, so the first error is its own: a neighbour cannot
+fail first at an end gone (`Slot::take_task`,
+`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo`). Any other transition is a
 `BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
 
 - **`wake` and `park` are pure,** and stay so whatever synchronises them.
@@ -402,11 +407,11 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   | --- | --- | --- |
   | Single-threaded (`Order`) | its two buffers, whose ownership moves between the ports and the edge's queues | Implemented, tested |
   | Threaded (`Threads`) | the same, through two bounded queues (`sync_channel`, `try_send` and `try_recv` only) | Implemented, tested |
-  | Multiprocess | first bounded IPC carrying WCS frames; later the two buffers in shared memory, with buffer ids and lengths sent instead of bytes | Outstanding |
+  | Multiprocess | each process keeps one of the two buffers; a frame crosses a Unix socket once its consumer has given its buffer back (section 9). Shared memory, with buffer ids and lengths sent instead of bytes, is not built | Implemented, tested |
   | Durable Objects | a bounded stream, over RPC (`DoRpcWcs`) or fetch (`DoFetchWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
 
-  The multiprocess host shares the task and edge contract, not the scheduler: it must not add
-  complexity to the threaded host.
+  The multiprocess host shares the task and edge contract, and runs each process's part on the
+  threaded executor: the threaded host gained one event thread and a count of held ends.
 
 ### 5. Reads, claims and spill: I/O ownership
 
@@ -755,6 +760,140 @@ row on the subsets, the worst spiller) is the case to measure first.
   4 nodes (`clickbench_rows.rs`, `clickbench_aggregates_agree_on_one_two_and_four_nodes`), and
   all 33 against DuckDB at 1, 2, 4 and 8 threads by `npm run bench:scaling`, a benchmark rather
   than a test.
+
+### 9. Several processes
+
+Round three's M (2026-12-10) runs one graph across processes: `run_procs`
+(`wcol/src/run_procs/`), and the `native_procs` command, which runs ClickBench on P processes
+of T workers each (`--host threads` runs the same jobs on one process of P × T workers).
+
+- **The coordinator places, the processes run.** `placement` is a pure function of the plan
+  and the process count (`place.rs`):
+  - A slot's tasks stay together.
+  - Slots are dealt a tier at a time, scans first, the heaviest of a tier first, each to the
+    process holding the least of that tier's weight. A scan weighs its planned units, any
+    other task one. So each process gets its share of every tier, as every tier runs at once.
+  - Each scan claims units from its group's queue in its own process only: claims do not
+    cross processes.
+  - Each process's budget is what it reserves, its tasks' floors and the host's structures for
+    them (`run_native::reserved`), plus an equal share of what all reservations leave. Each
+    end of an edge between processes holds its own channels, so two processes reserve 2 KiB
+    more for each such edge than one does for the whole graph (80 KiB for a hash aggregate's
+    40). The budgets sum to the whole. Reservations over the budget are refused before any
+    process starts (`ProcsError::Native(OverBudget)`).
+- **Each process runs its part on the threaded executor** (`worker.rs`).
+  - It gets the plan as `encode_execution_plan_wire` writes it, decoded by
+    `decode_execution_plan_wire` beside the encoder, with the placement and its budget.
+  - `run_native::prepare` with `Part::Placed` builds only its tasks. It reserves only their
+    floors and its structures for them from its share, before any task opens.
+  - Counted (`alloc-track-native`), each process checks its own tasks' heaps against what they
+    held, as one process does (section 6): a task past it fails the run with its `OverHeld`.
+  - An edge between two of its tasks is a `run_native` edge. An edge to a task elsewhere keeps
+    its end here and gives the far half of its queues (`Sending`, `Receiving`) to the link to
+    that process. Where the end would wake a task, it rings the link's doorbell instead.
+  - The link wakes tasks, releases ends and fails the run through `outside`, a bounded event
+    channel the executor reads on one more thread. That thread, a count of held ends and its
+    answer to a probe are all the threaded host gained.
+- **One link per pair of processes** (`link.rs`):
+  - **A Unix socket the coordinator creates and both processes inherit.** The coordinator
+    clears close-on-exec in the child only (`pre_exec`), and closes its own copies once every
+    process has started.
+  - **One writer and one reader per link.** Messages are a nine-byte header: `Data` (a frame's
+    bytes follow), `End`, `Absent`, `Credit` and `Bye`, each naming its edge by its index
+    among the graph's edges.
+  - **Each process keeps one of an edge's two buffers:** the producer's output slot on one
+    side, the consumer's input slot on the other.
+  - **A frame crosses only once its consumer has given its buffer back.** That is a credit,
+    sent back over the link. So the reader always has a buffer to read the frame into,
+    straight from the socket.
+  - **Each edge has at most one frame on the socket.** The writer gives the producer its
+    buffer back once the frame is written.
+  - **The writer's doorbell holds one mark per edge,** so nothing on a link grows.
+  - **The end follows the data:** the writer takes an edge's end from the producer's queue only
+    once every frame before it is sent.
+  - **A frame is copied twice:** into the kernel, and out of it into the consumer's slot. In one
+    process the buffer moves instead.
+  - **Each link's socket has 1 MiB of buffer each way** (`LINK_BUFFER`). The system's default
+    for a Unix socket, 8 KiB on macOS, is smaller than one frame, so each frame crossed in many
+    writes, each waiting on the reader. This kernel memory is outside the budget: at most 2 MiB
+    a link, whatever its edges.
+- **A process that dies fails the run with its cause.**
+  - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
+    reader stops at `Bye`, and a process exits only once each peer has said it.
+  - A connection that closes before its `Bye`, or whose socket fails, fails the run in that
+    process with `NativeError::Closed`. A `Bye` while an edge to that process has not ended
+    fails it with `NativeError::Peer`, as does any other fault on the link: its consumer
+    finished without reading it all (a scan given an input, say), and nothing will take the
+    rest.
+  - A reader that fails stops its connection's writer, which would otherwise wait for credits
+    that cannot come.
+  - The coordinator reads each process's report, and gives the others ten seconds to end once
+    one has failed, then kills them. Every process is reaped.
+  - It reports the failure nearest the root (`Blame`, `coordinator.rs`), the lowest process
+    of those alike. Each failed process reports where it failed: here, on a link, or at a
+    connection that closed.
+    1. A process that ended without a report (`ProcsError::Died`, with its exit status): no
+       other process's failure kills one, since a closed socket gives an error, not a signal.
+    2. One that failed on its own: a task, the plan, the host.
+    3. One that found a fault on a link. A peer's failure can cause one: a task finds an
+       edge's other end gone once a link has failed.
+    4. One whose connection only closed: what its peer's end looks like, whatever ended it.
+    5. One it killed.
+
+    So when a process fails at a peer's early `Bye`, and the peer then finds its connection
+    closed, the run reports the `Bye`, whichever process is lower.
+- **A stall across processes fails the run** with `ProcsError::Stalled`, naming the processes
+  whose tasks wait.
+  - A crossing end may still wake a task, so a process never counts itself stalled while it
+    holds one. The coordinator judges instead, from probes.
+  - Until a process reports, the coordinator probes them all, a round at a time, 100 ms after
+    the last round ended. A process answers busy, or quiet: nothing in it moves until a
+    message comes. Quiet means its executor has no task running or ready and no read
+    outstanding, then each link's writer waits for a mark, and no message moved meanwhile.
+  - A quiet answer says whether a task still waits, and how many messages the process's links
+    have sent and taken in. A reader counts a message once it has handed on its wake or its
+    credit. The executor answers a probe under its lock, behind every event sent before it, so
+    a message counted before the probe has already woken its task.
+  - Two rounds alike, every process quiet, every message sent taken in, and a task waiting:
+    the run is stalled, and the coordinator kills every process. One round would not do: a
+    process may answer, take in a message, and send one that another counts before answering
+    (Mattern's four counters).
+  - Probing costs nothing on the hot path: no task or link does anything for it but count.
+  - **No plan builds such a stall:** graphs are acyclic and every consumer reads, and a
+    consumer that ends unread fails the run through its link (above). So the check guards the
+    host, and its tests use stand-ins: the rule and its rounds, the executor quiet behind a
+    held crossing end, and the coordinator against processes that answer stalled.
+- **Measured** (2026-12-11, 6M `hits_subset`, the 33 ClickBench queries planned for four
+  workers, no budget, best of five alternated rounds under the bench lock at load under 3):
+  - **Processes cost little:** one process of four workers takes as long as `run_native` at
+    four (2,127 against 2,110 ms in all). The smallest queries gain about 3 ms a graph, which
+    is starting the process and sending its job.
+  - **Crossings cost:** two processes of two workers take 2,349 ms against one of four's
+    2,141. The hash aggregates whose frames cross most take 1.1 to 1.3 times as long (Q32 sends
+    230 MiB in 12,864 frames: 315 against 274 ms), and use up to 1.44 times the CPU (9.9
+    against 7.9 s over all the queries). Queries that send a few frames to their root are
+    unchanged.
+  - **The link buffers mattered most:** with the system's 8 KiB, the same runs took 2,533 ms,
+    and the links spent four times as long writing and reading (Q32: 750 against 201 ms).
+  - **Placement is even:** the two processes' CPU time is within 13 per cent on every query
+    but Q37 (25 per cent, on 47 ms), though 6M's row groups read 7.8 to 30.2 MiB each. The
+    planner deals each scan's units by the bytes they read, so equal unit counts are close to
+    equal work.
+  - **Engine memory is the same split:** each process reserves about half of one process's
+    peak. Resident memory is higher by each process's own heap and binary: 1,283 against
+    1,092 MiB on Q32.
+  - **Shared memory is not built:** it would save the two copies of each frame, about 460 MiB
+    of copying on Q32, but not the wake per frame.
+- **Tested** (`wcol/tests/runtime/procs.rs`):
+  - `run_native`'s answers to every ClickBench query on the hits subset, on 1, 2 and 4
+    processes of two workers. Row order is checked as the oracle checks it.
+  - A process killed as the run starts gives `Died` with its signal, and no process is left.
+  - A consumer on another process that ends unread fails the run within five seconds, with
+    the fault it caused, not a connection closed after it.
+  - A graph over its budget starts no process.
+  - A hash aggregate on two processes splits its scans and reducers evenly, and each process
+    runs within its share of the budget.
+  - Placement, the budget split, headers, jobs and reports have unit tests.
 
 ## Zero copy, hop by hop
 
@@ -1456,11 +1595,11 @@ implemented and tested (6 without local files); 7 is the floor check without gra
 7. **Scheduler follow-ups, only where stage 4, 5 or 6 shows a need:** time slices,
    reservation, affinity, atomic run states. **Outstanding, and none needed yet:** the
    scheduler's lock is under 1 per cent of step time at eight workers.
-8. **Multiprocess host,** after stage 4 (section 4's edge table). **Outstanding.** Child
-   processes run tasks with the same pool contract; edges are bounded IPC carrying WCS frames
-   first, and later the two buffers in shared memory with buffer ids and lengths sent instead
-   of bytes. It shares the task and edge contract, not the scheduler, and must not add
-   complexity to the threaded host.
+8. **Multiprocess host,** after stage 4 (section 4's edge table). **Implemented, tested**
+   (section 9). Child processes run tasks with the same pool contract on the threaded
+   executor. Edges are bounded IPC carrying WCS frames, a credit per frame. Shared memory,
+   with buffer ids and lengths sent instead of bytes, is not built. A stall across processes
+   fails the run with `ProcsError::Stalled`.
 
 ## Tests
 
@@ -1486,6 +1625,15 @@ Status as of 2026-12-10, after each item:
 - **Stall:** a graph built to deadlock (a consumer waiting on an input no producer feeds)
   fails with `Stalled` and each task's wait reason, rather than hanging. **In place:**
   `a_stalled_graph_fails_with_each_tasks_wait`, `run_native_fails_a_graph_missing_a_producer`.
+  Across processes, the coordinator fails a run whose processes answer stalled, and an
+  executor holding a crossing end answers quiet with a task waiting
+  (`processes_stalled_across_their_links_fail_the_run_rather_than_hang`,
+  `a_probe_finds_the_executor_quiet_once_only_a_crossing_end_can_wake_a_task`); a consumer
+  elsewhere that ends unread fails the run, reported as the fault rather than as the
+  connection it closed (`a_consumer_elsewhere_that_ends_unread_fails_the_run`); and a failure
+  is blamed on the process nearest its root, whichever its number
+  (`a_failure_is_blamed_on_the_process_nearest_its_root_whichever_its_number`,
+  `a_connection_that_only_closed_is_not_blamed_over_the_fault_that_closed_it`).
 - **Values whose size is not known at open:** a group key one byte over its edge's frame fails
   with `KeyTooLong`, and one that just fits arrives whole, on the scan's edge and on a
   reducer's (`a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole`,

@@ -50,6 +50,117 @@ pub(crate) struct GroupTable {
     hashes: Vec<u64>,
     sketches: Arena,
     slots: Vec<u64>,
+    /// What the table used when it held the most groups, recorded before [`clear`] or a retain
+    /// drops them: what [`memory`] reports once it holds fewer.
+    fullest: InUse,
+}
+
+/// Groups, and the key and sketch arena bytes they use.
+#[derive(Clone, Copy, Debug, Default)]
+struct InUse {
+    groups: usize,
+    keys: usize,
+    sketches: usize,
+}
+
+/// Bytes a part of the table allocated, and those its groups used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bytes {
+    pub allocated: u64,
+    pub live: u64,
+}
+
+impl Bytes {
+    fn absorb(&mut self, other: Self) {
+        self.allocated += other.allocated;
+        self.live += other.live;
+    }
+}
+
+/// Live bytes of aggregate state rows, by kind: [`crate::agg::Agg::words`] words a group each.
+/// AVG is a SUM, which carries its count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct States {
+    pub count: u64,
+    pub sum_int: u64,
+    pub sum_float: u64,
+    pub min_max_int: u64,
+    pub min_max_float: u64,
+    /// A sketch's count and slot; its registers are in [`TableMemory::sketches`].
+    pub sketch: u64,
+}
+
+/// A table's bytes when it held the most groups, by what holds them ([`memory`]). Live is what
+/// those groups used; allocated less live is the index's headroom (it is at most half full)
+/// and capacity grown for groups that never came.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableMemory {
+    /// Tables counted.
+    pub tables: u64,
+    /// Groups held, and the groups there was room for.
+    pub groups: u64,
+    pub capacity: u64,
+    /// Index slots; live is one a group. `index_least` is the index of a table sized for
+    /// exactly these groups, so `index_least - index.live` is what the load factor costs.
+    pub index: Bytes,
+    pub index_least: u64,
+    /// Each group's key hash, and its key's end offset.
+    pub hashes: Bytes,
+    pub offsets: Bytes,
+    /// The key arena; `key_fixed` of its live bytes are keys' NULL masks, numeric parts and
+    /// string lengths, the rest string values.
+    pub keys: Bytes,
+    pub key_fixed: u64,
+    /// Aggregate state rows, and their live bytes by kind.
+    pub rows: Bytes,
+    pub states: States,
+    /// The sketch arena; live counts slots in use, those that sketches abandoned as they grew
+    /// included (less than four times the live sketches' bytes, [`crate::sketch`]).
+    pub sketches: Bytes,
+    /// The owner's group ids, sorted to flush, spill or output: not the table's, but a
+    /// group's all the same.
+    pub order: Bytes,
+}
+
+impl TableMemory {
+    pub fn absorb(&mut self, other: Self) {
+        self.tables += other.tables;
+        self.groups += other.groups;
+        self.capacity += other.capacity;
+        self.index.absorb(other.index);
+        self.index_least += other.index_least;
+        self.hashes.absorb(other.hashes);
+        self.offsets.absorb(other.offsets);
+        self.keys.absorb(other.keys);
+        self.key_fixed += other.key_fixed;
+        self.rows.absorb(other.rows);
+        let (s, o) = (&mut self.states, other.states);
+        s.count += o.count;
+        s.sum_int += o.sum_int;
+        s.sum_float += o.sum_float;
+        s.min_max_int += o.min_max_int;
+        s.min_max_float += o.min_max_float;
+        s.sketch += o.sketch;
+        self.sketches.absorb(other.sketches);
+        self.order.absorb(other.order);
+    }
+
+    /// Every part's bytes.
+    pub fn total(&self) -> Bytes {
+        let mut total = Bytes::default();
+        for part in [
+            self.index,
+            self.hashes,
+            self.offsets,
+            self.keys,
+            self.rows,
+            self.sketches,
+            self.order,
+        ] {
+            total.absorb(part);
+        }
+        total
+    }
 }
 
 /// Breakdown of [`grow`]: exclusive nanoseconds, hashes never recomputed.
@@ -129,6 +240,7 @@ impl GroupTable {
             hashes: vec_with(groups)?,
             sketches: Arena::new(sketch_bytes)?,
             slots: empty_slots(slot_count(groups, INDEX_FACTOR).ok_or(ConfigError::TooLarge)?)?,
+            fullest: InUse::default(),
         })
     }
 
@@ -364,8 +476,85 @@ fn clear_empty(aggs: &[Agg], row: &mut [u64]) {
     }
 }
 
+fn in_use(t: &GroupTable) -> InUse {
+    InUse {
+        groups: t.len,
+        keys: t.keys.len(),
+        sketches: t.sketches.used(),
+    }
+}
+
+/// Record what the table uses if it holds the most groups yet: called before groups are dropped.
+fn note_fullest(t: &mut GroupTable) {
+    if t.len > t.fullest.groups {
+        t.fullest = in_use(t);
+    }
+}
+
+/// The table's bytes: allocated as it is now, which no part shrinks, and live when it held the
+/// most groups, its rows' states split by `aggs` and its keys' fixed part `key_fixed` bytes
+/// each ([`crate::schema::Schema::key_fixed`]). The order is the owner's to fill.
+pub(crate) fn memory(t: &GroupTable, aggs: &[Agg], key_fixed: usize) -> TableMemory {
+    debug_assert_eq!(row_words(aggs), t.row_words);
+    let now = in_use(t);
+    let used = match now.groups >= t.fullest.groups {
+        true => now,
+        false => t.fullest,
+    };
+    let (n, words) = (used.groups as u64, |len: usize| 8 * len as u64);
+    let mut states = States::default();
+    for &agg in aggs {
+        let kind = match agg {
+            Agg::Count => &mut states.count,
+            Agg::SumInt => &mut states.sum_int,
+            Agg::SumFloat => &mut states.sum_float,
+            Agg::MinInt | Agg::MaxInt => &mut states.min_max_int,
+            Agg::MinFloat | Agg::MaxFloat => &mut states.min_max_float,
+            Agg::Sketch => &mut states.sketch,
+        };
+        *kind += n * words(agg.words());
+    }
+    TableMemory {
+        tables: 1,
+        groups: n,
+        capacity: t.groups as u64,
+        index: Bytes {
+            allocated: words(t.slots.len()),
+            live: words(used.groups),
+        },
+        index_least: match used.groups {
+            0 => 0,
+            g => slot_count(g, INDEX_FACTOR).map_or(0, words),
+        },
+        hashes: Bytes {
+            allocated: words(t.hashes.capacity()),
+            live: words(used.groups),
+        },
+        offsets: Bytes {
+            allocated: 4 * t.key_offsets.capacity() as u64,
+            live: 4 * (n + 1),
+        },
+        keys: Bytes {
+            allocated: t.keys.capacity() as u64,
+            live: used.keys as u64,
+        },
+        key_fixed: n * key_fixed as u64,
+        rows: Bytes {
+            allocated: words(t.rows.capacity()),
+            live: n * words(t.row_words),
+        },
+        states,
+        sketches: Bytes {
+            allocated: t.sketches.capacity() as u64,
+            live: used.sketches as u64,
+        },
+        order: Bytes::default(),
+    }
+}
+
 /// Drop every group, keeping the buffers. Arena bytes stay but are unreachable.
 pub(crate) fn clear(t: &mut GroupTable) {
+    note_fullest(t);
     t.slots.fill(EMPTY);
     t.sketches.clear();
     t.key_offsets.truncate(1);
@@ -395,6 +584,7 @@ pub(crate) fn release(t: &mut GroupTable) -> Result<usize, ConfigError> {
         hashes: Vec::new(),
         sketches: Arena::new(0)?,
         slots: Vec::new(),
+        fullest: t.fullest,
     };
     Ok(held)
 }
@@ -443,7 +633,10 @@ pub(crate) fn retain_ids(t: &mut GroupTable, ids: &mut [u32]) {
     reindex(t);
 }
 
+/// Keep the first `kept` groups. The kept ones have moved to the front, but no length has
+/// changed yet, so what the table used before is still read.
 fn compact_len(t: &mut GroupTable, kept: usize) {
+    note_fullest(t);
     t.len = kept;
     t.key_offsets.truncate(kept + 1);
     t.keys.truncate(t.key_offsets[kept] as usize);
@@ -711,6 +904,66 @@ mod tests {
     }
 
     #[test]
+    fn memory_counts_what_bytes_for_allocates_and_what_the_groups_use() {
+        let mut t = GroupTable::new(300, 300 * 14, 0, RW).unwrap();
+        upsert(&mut t, &AGGS, input(3, 2000, 300).all()).unwrap();
+        let m = memory(&t, &AGGS, 4);
+        let n = t.len() as u64;
+        assert_eq!(
+            m.total().allocated,
+            bytes_for(300, 300 * 14, 0, RW).unwrap() as u64
+        );
+        assert_eq!((m.tables, m.groups, m.capacity), (1, n, 300));
+        assert_eq!(
+            (m.keys.live, m.key_fixed),
+            (key_bytes_used(&t) as u64, 4 * n)
+        );
+        assert_eq!(
+            (m.index.live, m.hashes.live, m.offsets.live),
+            (8 * n, 8 * n, 4 * (n + 1))
+        );
+        assert_eq!(
+            m.index_least,
+            8 * slot_count(t.len(), INDEX_FACTOR).unwrap() as u64
+        );
+        // COUNT is a word and SUM three: the row.
+        let states = States {
+            count: 8 * n,
+            sum_int: 24 * n,
+            ..States::default()
+        };
+        assert_eq!((m.states, m.rows.live), (states, 32 * n));
+    }
+
+    #[test]
+    fn memory_reports_the_fullest_table_once_it_holds_fewer() {
+        let mut t = GroupTable::new(300, 300 * 14, 0, RW).unwrap();
+        upsert(&mut t, &AGGS, input(3, 2000, 300).all()).unwrap();
+        let full = memory(&t, &AGGS, 4);
+        // Fewer groups after a clear, then after keeping two: still the fullest.
+        clear(&mut t);
+        upsert(&mut t, &AGGS, input(5, 100, 20).all()).unwrap();
+        assert_eq!(memory(&t, &AGGS, 4), full);
+        retain_ids(&mut t, &mut [3, 0]);
+        assert_eq!(memory(&t, &AGGS, 4), full);
+        // More groups than ever, in a table grown for them: those, and what it holds now.
+        grow(&mut t, Part::Groups, 600).unwrap();
+        grow(&mut t, Part::Keys, 600 * 14).unwrap();
+        let more = input(7, 4000, 500);
+        assert_eq!(upsert(&mut t, &AGGS, more.all()), Ok(Consumed::All));
+        let m = memory(&t, &AGGS, 4);
+        assert!(m.groups > full.groups);
+        assert_eq!(
+            (m.groups, m.keys.live),
+            (t.len() as u64, key_bytes_used(&t) as u64)
+        );
+        assert_eq!(
+            m.total().allocated,
+            bytes_for(600, 600 * 14, 0, RW).unwrap() as u64
+        );
+    }
+
+    #[test]
     fn a_refused_growth_leaves_the_table_as_it_was() {
         let rows = input(13, 500, 100);
         let mut t = GroupTable::new(10, 1000, 16, RW).unwrap();
@@ -818,6 +1071,16 @@ mod tests {
         assert_eq!(apply(&mut t, sketched(5, 0..1)), Ok(Consumed::All));
         assert_eq!(apply(&mut t, sketched(4, 4..20)), Ok(Consumed::All));
         assert_eq!(sketches(&t, 1), sketched(4, 0..20).2);
+        // The arena's bytes in use, abandoned slots included, and each group's count and slot.
+        let m = memory(&t, &[Agg::Count, Agg::Sketch], 0);
+        assert_eq!(
+            m.sketches,
+            Bytes {
+                allocated: 1000,
+                live: t.sketches.used() as u64
+            }
+        );
+        assert_eq!((m.states.count, m.states.sketch), (8 * 3, 16 * 3));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+
 use super::*;
 
 /// Every slot in these tests: an edge's two buffers are this size.
@@ -23,6 +25,20 @@ fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
     }
 }
 
+/// An echo task whose own input, fed by no edge, held `bytes` and has ended: it writes them.
+fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
+    let mut task = echo(id, false);
+    let session = &mut task.session;
+    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
+    let at = session.input_ptr(0);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+    session.input_commit(0, bytes.len() as u32).unwrap();
+    // An input slot takes its end only once its bytes are read.
+    session.step(STEP_WORK);
+    session.input_end(0).unwrap();
+    task
+}
+
 /// Task 0 feeding task 1 on one edge, both open already.
 fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
@@ -43,7 +59,7 @@ fn executors() -> [(&'static str, Executes); 2] {
         }),
         ("threads", |tasks| {
             let pool = unbounded(tasks.len());
-            threads::run(tasks, Claims::new(&[]), pool, &[], Threads::new(3)).map(drop)
+            threads::run(tasks, Claims::new(&[]), pool, &[], Threads::new(3), None).map(drop)
         }),
     ]
 }
@@ -69,15 +85,7 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
         );
 
         // The consumer's output goes nowhere: it fills it, and waits.
-        let mut producer = echo(1, false);
-        let session = &mut producer.session;
-        // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
-        unsafe { std::ptr::copy_nonoverlapping([7u8; 10].as_ptr(), session.input_ptr(0), 10) };
-        session.input_commit(0, 10).unwrap();
-        // An input slot takes its end only once its bytes are read.
-        session.step(STEP_WORK);
-        session.input_end(0).unwrap();
-        let tasks = chain(producer, echo(2, false));
+        let tasks = chain(fed(1, &[7; 10]), echo(2, false));
         assert_eq!(
             run(tasks),
             Err(NativeError::Stalled {
@@ -85,6 +93,53 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
             }),
             "{name}"
         );
+    }
+}
+
+/// Task 0, whose program does not decode, feeding task 1 on one edge.
+fn unopenable() -> Vec<Slot<Vec<u8>>> {
+    let (out, into) = edge::edge(0, 0, 1, 0);
+    let mut consumer = echo(1, true);
+    consumer.ins.push(into);
+    let producer = Unopened {
+        id: 0,
+        program: Vec::new(),
+        ports: TaskPorts {
+            inputs: 0,
+            outputs: 1,
+            sink: false,
+            tier: 0,
+        },
+        slots: Slots {
+            input: SLOT as usize,
+            output: SLOT as usize,
+        },
+        outs: vec![out],
+        ins: Vec::new(),
+        spill: SpillDir::new().spill(0),
+        sink: None,
+    };
+    vec![Slot::Unopened(producer), Slot::Parked(consumer)]
+}
+
+/// A task that fails to open stays in its slot with its edge ends until the run has failed,
+/// so the run fails with its open, never with its consumer finding the end gone first.
+#[test]
+fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo() {
+    let mut slots = unopenable();
+    assert!(matches!(
+        slots[0].take_task(),
+        Err(NativeError::Open { task: 0, .. })
+    ));
+    assert!(matches!(slots[0], Slot::Unopened(_)));
+    for (name, run) in executors() {
+        // The consumer races the failed open on threads: run it often.
+        for _ in 0..50 {
+            match run(unopenable()) {
+                Err(NativeError::Open { task: 0, .. }) => {}
+                other => panic!("{name}: {other:?}"),
+            }
+        }
     }
 }
 
@@ -103,5 +158,185 @@ fn a_file_reads_as_its_bytes_in_memory() {
         assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
         let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
         assert!(past.contains("out of range"), "{source:?}: {past}");
+    }
+}
+
+/// Task 0 feeding task 1 on an edge that crosses to "another process": each end rings `bell`,
+/// and the transport's halves come back for a relay to move.
+fn crossing(
+    mut producer: Task<Vec<u8>>,
+    mut consumer: Task<Vec<u8>>,
+    bell: &SyncSender<()>,
+) -> (Vec<Slot<Vec<u8>>>, Sending, Receiving) {
+    let ring = |bell: SyncSender<()>| -> Ring {
+        // A full bell has a ring the relay has not taken yet, which is enough.
+        Box::new(move || {
+            let _ = bell.try_send(());
+        })
+    };
+    let (out, sending) = edge::sending(0, ring(bell.clone()));
+    let (receiving, into) = edge::receiving(0, ring(bell.clone()));
+    producer.outs.push(out);
+    consumer.ins.push(into);
+    let tasks = vec![Slot::Parked(producer), Slot::Parked(consumer)];
+    (tasks, sending, receiving)
+}
+
+/// A transport between two processes, in one: move what the producer publishes into the
+/// buffers the consumer gives back, waking each, until the stream's end has crossed. Copies,
+/// as bytes crossing processes are copied.
+fn relay(bell: Receiver<()>, sending: Sending, receiving: Receiving, events: Events) {
+    let (mut item, mut free) = (None, None);
+    while bell.recv().is_ok() {
+        loop {
+            item = item.or_else(|| sending.next().unwrap());
+            free = free.or_else(|| receiving.free().unwrap());
+            match (item.take(), free.take()) {
+                (Some(Item::Published(buf, len)), Some(mut into)) => {
+                    into[..len].copy_from_slice(&buf[..len]);
+                    sending.give_back(buf).unwrap();
+                    receiving.publish(Item::Published(into, len)).unwrap();
+                    events.send(Event::Wake(0));
+                    events.send(Event::Wake(1));
+                }
+                (Some(end @ (Item::End | Item::Absent)), _) => {
+                    receiving.publish(end).unwrap();
+                    events.send(Event::Wake(1));
+                    events.send(Event::Release);
+                    events.send(Event::Release);
+                    return;
+                }
+                (waiting, room) => {
+                    (item, free) = (waiting, room);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// An edge between two processes carries its stream through a transport outside the executor,
+/// which wakes the tasks as it moves their buffers, and the run waits for it, held, rather than
+/// stalling.
+#[test]
+fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor() {
+    let bytes: Vec<u8> = (0..60).collect();
+    let (bell_tx, bell_rx) = sync_channel(1);
+    let (tasks, sending, receiving) = crossing(fed(1, &bytes), echo(2, true), &bell_tx);
+    drop(bell_tx);
+    let (events, outside) = outside(2, 8);
+    let ended = std::thread::scope(|scope| {
+        scope.spawn(move || relay(bell_rx, sending, receiving, events));
+        let pool = unbounded(tasks.len());
+        threads::run(
+            tasks,
+            Claims::new(&[]),
+            pool,
+            &[],
+            Threads::new(2),
+            Some(outside),
+        )
+    })
+    .unwrap();
+    let ended: Vec<_> = ended.0.into_iter().map(|end| (end.id, end.sink)).collect();
+    assert_eq!(ended, [(1, None), (2, Some(bytes))]);
+}
+
+/// A probe from outside finds the executor busy while anything in it can move, quiet with a
+/// task waiting once only a crossing end can wake one, and answers nothing once it is over.
+#[test]
+fn a_probe_finds_the_executor_quiet_once_only_a_crossing_end_can_wake_a_task() {
+    let (bell, _rings) = sync_channel(1);
+    // The transport's halves stay, moving nothing, until the run is over.
+    let (tasks, _sending, _receiving) = crossing(fed(1, &[7; 10]), echo(2, true), &bell);
+    let (events, outside) = outside(2, 8);
+    let probe = |events: &Events| {
+        let (answer, probed) = sync_channel(1);
+        events
+            .send(Event::Probe(answer))
+            .then(|| probed.recv().ok())?
+    };
+    let ran = std::thread::scope(|scope| {
+        let prober = scope.spawn(move || {
+            // The producer sends its frame and its end, then the consumer waits on its input.
+            let quiet = (0..1000).any(|_| {
+                let probed = probe(&events);
+                assert_ne!(probed, None, "the run ended while a crossing end was held");
+                std::thread::sleep(Duration::from_millis(1));
+                probed == Some(Probed::Quiet { waiting: true })
+            });
+            events.send(Event::Release);
+            events.send(Event::Release);
+            (quiet, events)
+        });
+        let pool = unbounded(tasks.len());
+        let ran = threads::run(
+            tasks,
+            Claims::new(&[]),
+            pool,
+            &[],
+            Threads::new(2),
+            Some(outside),
+        );
+        (ran, prober.join().unwrap())
+    });
+    let (ran, (quiet, events)) = ran;
+    assert!(quiet, "never quiet with a task waiting");
+    assert_eq!(
+        ran.err(),
+        Some(NativeError::Stalled {
+            waiting: vec![(2, Wait::Input)]
+        })
+    );
+    assert_eq!(probe(&events), None);
+}
+
+/// While a crossing end is held, a run whose tasks all wait is not stalled: the transport may
+/// still wake one. Once each is released it is, with what each task waits on; and a transport
+/// that fails fails the run.
+#[test]
+fn a_run_stalls_only_once_its_crossing_ends_are_released() {
+    for fail in [false, true] {
+        let (bell, _rings) = sync_channel(1);
+        // The transport's halves stay, moving nothing, until the run is over.
+        let (tasks, _sending, _receiving) = crossing(fed(1, &[7; 10]), echo(2, true), &bell);
+        let (events, outside) = outside(2, 8);
+        let ran = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Hold both ends a while, as a transport would, moving nothing.
+                std::thread::sleep(Duration::from_millis(20));
+                if fail {
+                    let error = NativeError::Peer {
+                        process: 1,
+                        error: "closed".into(),
+                    };
+                    events.send(Event::Fail(error));
+                } else {
+                    events.send(Event::Release);
+                    events.send(Event::Release);
+                }
+            });
+            let pool = unbounded(tasks.len());
+            threads::run(
+                tasks,
+                Claims::new(&[]),
+                pool,
+                &[],
+                Threads::new(2),
+                Some(outside),
+            )
+        });
+        let expected = if fail {
+            NativeError::Peer {
+                process: 1,
+                error: "closed".into(),
+            }
+        } else {
+            // The producer has sent its stream's end, so it finished.
+            NativeError::Stalled {
+                waiting: vec![(2, Wait::Input)],
+            }
+        };
+        assert_eq!(ran.err(), Some(expected), "fail: {fail}");
     }
 }

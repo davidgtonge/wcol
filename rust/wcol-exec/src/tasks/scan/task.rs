@@ -3,6 +3,7 @@
 //! writes and calls again. Rows the filter drops are never copied.
 
 use std::fmt;
+use std::mem;
 
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
@@ -12,7 +13,7 @@ use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
-use wcol_data::{OwnedWcolBatch, WcolBatch};
+use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{Literal, Predicate};
 
 use super::combine::{self, CombineOutput};
@@ -81,6 +82,9 @@ pub struct ScanTask {
     phase: Phase,
     timings: Timings,
     residual_rows: u64,
+    /// Room for a lent batch's column views, built in it for each batch the scan lends and
+    /// each forwarding write: allocated once, the floor counting it ([`views_bytes`]).
+    views: Vec<WcolColumn<'static>>,
 }
 
 /// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
@@ -116,6 +120,8 @@ struct RowOutput {
     columns: ProjectOp,
     top_k: Option<TopKOp>,
     sink: RowSink,
+    /// Room for the program's columns of each batch, as [`ScanTask`]'s for the batch's.
+    views: Vec<WcolColumn<'static>>,
 }
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
@@ -176,6 +182,7 @@ impl ScanTask {
             phase: Phase::Scanning,
             timings: Timings::default(),
             residual_rows: 0,
+            views: Vec::new(),
         })
     }
 
@@ -201,50 +208,57 @@ impl ScanTask {
                     phase,
                     timings,
                     residual_rows,
+                    views: room,
                 } = self;
-                let mut views = Vec::new();
-                if let Output::Combine(combines) = output {
-                    if combines.holding() {
-                        let (batch, fused) = source
-                            .lent(&mut views)
-                            .map_err(ScanTaskError::Scan)?
-                            .ok_or(ScanTaskError::Scan("a cut batch is no longer lent".into()))?;
-                        // The filter is not run again: residual bits are kept, fused bits
-                        // stay pinned in the scanner, and computations before `active`
-                        // have already consumed this batch.
-                        combines.feed(&batch, fused).map_err(ScanTaskError::Scan)?;
-                        return Ok(Action::Progress);
-                    }
-                }
-                let started = tick();
-                let next = source.next(&mut views).map_err(ScanTaskError::Scan)?;
-                timings.source += since(started);
-                match next {
-                    Next::Read {
-                        ticket,
-                        source,
-                        offset,
-                        length,
-                    } => Ok(Action::Read {
-                        ticket,
-                        source,
-                        offset,
-                        length,
-                    }),
-                    Next::Rows(batch, fused) => {
-                        if filter.is_some() {
-                            *residual_rows += batch.row_count as u64;
+                let mut views = emptied_views(mem::take(room));
+                let action = 'scan: {
+                    if let Output::Combine(combines) = output {
+                        if combines.holding() {
+                            let (batch, fused) = source
+                                .lent(&mut views)
+                                .map_err(ScanTaskError::Scan)?
+                                .ok_or(ScanTaskError::Scan(
+                                    "a cut batch is no longer lent".into(),
+                                ))?;
+                            // The filter is not run again: residual bits are kept, fused bits
+                            // stay pinned in the scanner, and computations before `active`
+                            // have already consumed this batch.
+                            combines.feed(&batch, fused).map_err(ScanTaskError::Scan)?;
+                            break 'scan Ok(Action::Progress);
                         }
-                        take(&batch, fused, filter.as_mut(), timings, output)?;
-                        Ok(Action::Progress)
                     }
-                    Next::Stepped => Ok(Action::Progress),
-                    Next::Wait => Ok(Action::Wait),
-                    Next::Done => {
-                        *phase = Phase::Scanned;
-                        Ok(Action::Progress)
+                    let started = tick();
+                    let next = source.next(&mut views).map_err(ScanTaskError::Scan)?;
+                    timings.source += since(started);
+                    match next {
+                        Next::Read {
+                            ticket,
+                            source,
+                            offset,
+                            length,
+                        } => Ok(Action::Read {
+                            ticket,
+                            source,
+                            offset,
+                            length,
+                        }),
+                        Next::Rows(batch, fused) => {
+                            if filter.is_some() {
+                                *residual_rows += batch.row_count as u64;
+                            }
+                            take(&batch, fused, filter.as_mut(), timings, output)?;
+                            Ok(Action::Progress)
+                        }
+                        Next::Stepped => Ok(Action::Progress),
+                        Next::Wait => Ok(Action::Wait),
+                        Next::Done => {
+                            *phase = Phase::Scanned;
+                            Ok(Action::Progress)
+                        }
                     }
-                }
+                };
+                *room = emptied_views(views);
+                action
             }
         }
     }
@@ -297,7 +311,7 @@ impl ScanTask {
             Output::Rows(rows) => rows.sink.write(port, out),
             Output::Combine(combines) => {
                 // Forwarded rows are read where they lie: the batch is still lent.
-                let mut views = Vec::new();
+                let mut views = emptied_views(mem::take(&mut self.views));
                 let batch = match combines.needs_rows(port) {
                     true => self
                         .source
@@ -306,7 +320,9 @@ impl ScanTask {
                         .map(|(batch, _)| batch),
                     false => None,
                 };
-                combines.write(port, out, batch.as_ref())
+                let written = combines.write(port, out, batch.as_ref());
+                self.views = emptied_views(views);
+                written
             }
         };
         self.timings.write += since(started);
@@ -425,9 +441,9 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
 }
 
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
-/// slots: its source ([`source_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages,
-/// dictionaries and strings, and a rows output's dictionary copy and row ids); each combine's
-/// table
+/// slots: its source ([`source_bytes`]) and its room for a batch's column views
+/// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
+/// strings, and a rows output's dictionary copy and row ids); each combine's table
 /// ([`Combiner::bytes_for`]) and keying ([`combine::keying_bytes`]); or a rows output's rows
 /// ([`row_output_bytes`]).
 pub fn task_bytes(
@@ -449,6 +465,11 @@ pub fn task_bytes(
     )
     .map_err(unscannable)?
     .checked_add(source_bytes(&program.source, &footer))
+    // A batch lends each column the scan reads, and its row ids if it has them.
+    .and_then(|bytes| {
+        let lent = footer.columns.len() + usize::from(footer.row_id.is_some());
+        bytes.checked_add(views_bytes(lent))
+    })
     .ok_or_else(too_large)?;
     let rows = match &program.output {
         ScanOutput::Rows(rows) => {
@@ -502,6 +523,12 @@ fn rows_bytes(batches: usize, rows: usize, columns: usize) -> Option<usize> {
     values.checked_add(headers)?.checked_mul(columns)
 }
 
+/// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s
+/// and [`RowOutput`]'s): kept across batches, so counted in the floor.
+fn views_bytes(columns: usize) -> usize {
+    columns * size_of::<WcolColumn<'static>>()
+}
+
 /// What a scan holds of its source as it runs, sized from its parts: its row groups' chunks
 /// and its claim units as its program has them, and the footer it reads them by
 /// (`groups_footer`), each row group's chunk of each of its columns: 48 KiB for a scan of one
@@ -525,11 +552,12 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
 }
 
 /// What a rows output holds besides the scanner's copy of a row group's dictionaries, its
-/// sink's state included. Without a top-k: a batch of selected rows, copied and staged until
-/// its frames are written. With one of `n`: its rows, each a batch of its own, their sort
-/// keys, and the sorted batch it sends at the end, with their plain strings, each row's at
-/// most a batch's (the scanner's `string_bytes`); and the dictionary copies those rows keep
-/// alive, as a copied row keeps its dictionary, at most one a row group.
+/// sink's state and its room for its columns' views included. Without a top-k: a batch of
+/// selected rows, copied and staged until its frames are written. With one of `n`: its rows,
+/// each a batch of its own, their sort keys, and the sorted batch it sends at the end, with
+/// their plain strings, each row's at most a batch's (the scanner's `string_bytes`); and the
+/// dictionary copies those rows keep alive, as a copied row keeps its dictionary, at most one
+/// a row group.
 fn row_output_bytes(
     rows: &Rows,
     batch_rows: usize,
@@ -548,7 +576,8 @@ fn row_output_bytes(
             kept.checked_add(strings)?.checked_add(dictionaries)?
         }
     };
-    held.checked_add(SINK_BYTES)
+    held.checked_add(SINK_BYTES)?
+        .checked_add(views_bytes(columns))
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a
@@ -904,17 +933,23 @@ impl RowOutput {
             columns,
             top_k,
             sink,
+            views: Vec::new(),
         })
     }
 
     /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all without):
     /// to the top-k, which copies those it keeps, or copied once and queued as frames.
     fn take(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<(), String> {
-        let mut columns = Vec::new();
+        let mut columns = emptied_views(mem::take(&mut self.views));
         let view = self.columns.select(batch, &mut columns)?;
-        match self.top_k.as_mut() {
-            Some(top_k) => top_k.push_batch(&view, selected),
-            None => self.send(OwnedWcolBatch::from_view(&view, selected)?),
+        let kept = match self.top_k.as_mut() {
+            Some(top_k) => top_k.push_batch(&view, selected).map(|()| None),
+            None => OwnedWcolBatch::from_view(&view, selected).map(Some),
+        };
+        self.views = emptied_views(columns);
+        match kept? {
+            Some(rows) => self.send(rows),
+            None => Ok(()),
         }
     }
 

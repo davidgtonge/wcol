@@ -23,7 +23,7 @@ use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Group, GroupTable};
+use crate::table::{self, clear, group, Bytes, Group, GroupTable, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -98,6 +98,9 @@ pub struct CombineStats {
     pub flushes: u64,
     /// Encoded frames taken by the host.
     pub sent: FrameStats,
+    /// The table at its fullest, and the partition sort's ids. Nothing while forwarding from
+    /// open; a table dropped for forwarding is counted as it was.
+    pub table: TableMemory,
 }
 
 impl CombineStats {
@@ -108,6 +111,7 @@ impl CombineStats {
         self.updated += other.updated;
         self.flushes += other.flushes;
         self.sent.absorb(other.sent);
+        self.table.absorb(other.table);
     }
 }
 
@@ -372,9 +376,27 @@ impl Combiner {
         self.table.is_none()
     }
 
-    /// Rows applied, groups inserted vs updated, bytes of frames sent, and table flushes.
+    /// Rows applied, groups inserted vs updated, bytes of frames sent, table flushes, and the
+    /// table's bytes.
     pub fn stats(&self) -> CombineStats {
-        self.stats
+        match &self.table {
+            Some(table) => CombineStats {
+                table: self.table_memory(table),
+                ..self.stats
+            },
+            None => self.stats,
+        }
+    }
+
+    /// `table`'s bytes, with the partition sort's two ids a group.
+    fn table_memory(&self, table: &GroupTable) -> TableMemory {
+        let schema = &self.config.schema;
+        let mut memory = table::memory(table, schema.aggs(), schema.key_fixed());
+        memory.order = Bytes {
+            allocated: 4 * (self.partition.len() + self.order.len()) as u64,
+            live: 8 * memory.groups,
+        };
+        memory
     }
 
     /// Count `rows` that passed the filter: the next flush's first frame carries them.
@@ -607,7 +629,9 @@ impl Combiner {
             return;
         }
         if self.adapt_out.saturating_mul(ADAPT_ROWS) >= self.adapt_in.saturating_mul(ADAPT_GROUPS) {
-            self.table = None;
+            if let Some(table) = self.table.take() {
+                self.stats.table = self.table_memory(&table);
+            }
         }
     }
 

@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::ops::Range;
 
+use crate::batch::emptied_views;
 use crate::error::{WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
@@ -135,7 +136,7 @@ impl RowBatchWcsEgress {
                 self.enqueue_dictionary(view.dict_scope, *dictionary, *column, partition)?;
             }
         }
-        self.views = emptied(columns);
+        self.views = emptied_views(columns);
         self.staged.push_back(Staged::Rows {
             batch,
             next_row: 0,
@@ -177,7 +178,7 @@ impl RowBatchWcsEgress {
                 plain.push(*column);
             }
         }
-        self.views = emptied(columns);
+        self.views = emptied_views(columns);
         if !plain.is_empty() {
             batch.expand_dicts(&plain).map_err(WcolError::msg)?;
         }
@@ -423,7 +424,7 @@ fn lay_out_rows(
         0 => (0, projection_body_byte_len(view, 0..0)?),
         _ => row_span(view, start, max_payload)?,
     };
-    *views = emptied(columns);
+    *views = emptied_views(columns);
     let payload = DATA_BATCH_PREFIX + body;
     if payload > max_payload {
         return Err(WcolError::msg(format!(
@@ -449,16 +450,8 @@ fn write_rows(
     wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
     let written = write_projection(view, rows, body)?;
     debug_assert_eq!(written, body.len());
-    *views = emptied(columns);
+    *views = emptied_views(columns);
     Ok(())
-}
-
-/// `views` emptied, for views of another lifetime: its room, not its contents, outlives them.
-fn emptied<'b>(mut views: Vec<WcolColumn<'_>>) -> Vec<WcolColumn<'b>> {
-    views.clear();
-    // std collects a vector into one of the same layout in place, keeping its allocation
-    // (`frames_build_their_column_views_in_one_room` checks it).
-    views.into_iter().map(|_| unreachable!()).collect()
 }
 
 /// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.

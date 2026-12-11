@@ -1,6 +1,15 @@
-//! Wire encoding of an execution plan for the TypeScript host.
+//! Wire encoding of an execution plan: for the TypeScript host, and for the native host's
+//! processes, which decode the plan their coordinator planned.
 
 use super::*;
+use crate::plan::output_plan::{OutputDestination, OutputFormat, OutputLayout};
+use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::program::stream_program::{
+    plan_operator, PlanCursor, OP_FINALISE, OP_HASH_REDUCER, OP_SCAN,
+};
+use wcol_exec::tasks::finalise::decode_finalise_program;
+use wcol_exec::tasks::reduce::program::decode_hash_reducer_program;
+use wcol_exec::tasks::scan::program::decode_scan_program;
 
 /// Host wire tag: execution graph v1 (replaces legacy dispatch tags 1–3).
 pub const WIRE_TAG_EXECUTION_GRAPH_V1: u8 = 4;
@@ -80,6 +89,163 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             out
         }
     }
+}
+
+/// The plan [`encode_execution_plan_wire`] encoded as `wire`: what a host that did not plan the
+/// job runs.
+pub fn decode_execution_plan_wire(wire: &[u8]) -> Result<ExecutionPlan, String> {
+    let mut cur = PlanCursor::new(wire);
+    let plan = decode_plan(&mut cur).map_err(|err| format!("execution plan: {err}"))?;
+    if !cur.exhausted() {
+        return Err("execution plan: trailing bytes".into());
+    }
+    Ok(plan)
+}
+
+fn decode_plan(cur: &mut PlanCursor<'_>) -> WcolResult<ExecutionPlan> {
+    let (partitioned, trailer) = match cur.u8()? {
+        WIRE_TAG_FOOTER_ROWS => {
+            let len = cur.u32()? as usize;
+            return Ok(ExecutionPlan::Footer(cur.bytes(len)?.to_vec()));
+        }
+        WIRE_TAG_EXECUTION_GRAPH_V1 => (false, false),
+        WIRE_TAG_EXECUTION_GRAPH_V2 => (true, false),
+        WIRE_TAG_EXECUTION_GRAPH_V3 => (true, true),
+        tag => return Err(WcolError::msg(format!("wire tag {tag}"))),
+    };
+    let tasks = cur.list(decode_task)?;
+    let edges = cur.list(|cur| decode_edge(cur, partitioned))?;
+    let root_task_id = cur.u32()?;
+    let root_output = match cur.u8()? {
+        0 => RootOutputKind::Rows,
+        1 => RootOutputKind::Parquet,
+        2 => RootOutputKind::Json,
+        kind => return Err(WcolError::msg(format!("root output {kind}"))),
+    };
+    let (output, finalizer) = if trailer {
+        decode_output_trailer(cur)?
+    } else {
+        (None, OutputFinalizer::None)
+    };
+    Ok(ExecutionPlan::Graph {
+        tasks,
+        edges,
+        root_task_id,
+        root_output,
+        output,
+        finalizer,
+    })
+}
+
+fn decode_task(cur: &mut PlanCursor<'_>) -> WcolResult<ExecutionTask> {
+    let id = cur.u32()?;
+    let slot = SlotId(cur.u32()?);
+    let request_count = cur.u32()?;
+    let fetched_bytes = cur.u64()?;
+    let len = cur.u32()? as usize;
+    let program = decode_task_program(cur.bytes(len)?)?;
+    let work = match cur.u32()? {
+        u32::MAX => None,
+        group => Some(TaskWork {
+            group,
+            own_units: cur.list(|cur| cur.u32())?,
+        }),
+    };
+    Ok(ExecutionTask {
+        id,
+        slot,
+        program,
+        request_count,
+        fetched_bytes,
+        work,
+    })
+}
+
+fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
+    let (op, mut body) = plan_operator(program)?;
+    match op {
+        OP_SCAN => Ok(TaskProgram::Scan(decode_scan_program(&mut body)?)),
+        OP_HASH_REDUCER => Ok(TaskProgram::Reducer(decode_hash_reducer_program(
+            &mut body,
+        )?)),
+        OP_FINALISE => Ok(TaskProgram::Finaliser(decode_finalise_program(program)?)),
+        op => Err(WcolError::msg(format!("task program operator {op}"))),
+    }
+}
+
+fn decode_edge(cur: &mut PlanCursor<'_>, partitioned: bool) -> WcolResult<ExecutionEdge> {
+    let from = cur.u32()?;
+    let to = cur.u32()?;
+    let transport = match cur.u8()? {
+        0 => EdgeTransport::InProcess,
+        1 => EdgeTransport::DoRpcWcs,
+        2 => EdgeTransport::DoFetchWcs,
+        3 => EdgeTransport::Colocated,
+        4 => EdgeTransport::Thread,
+        byte => return Err(WcolError::msg(format!("edge transport {byte}"))),
+    };
+    let partition = if partitioned {
+        cur.u32()?
+    } else {
+        WHOLE_STREAM
+    };
+    Ok(ExecutionEdge {
+        from,
+        to,
+        transport,
+        partition,
+    })
+}
+
+fn decode_output_trailer(
+    cur: &mut PlanCursor<'_>,
+) -> WcolResult<(Option<OutputPlan>, OutputFinalizer)> {
+    let output = match cur.u8()? {
+        0 => None,
+        1 => Some(decode_output_plan(cur)?),
+        tag => return Err(WcolError::msg(format!("output plan tag {tag}"))),
+    };
+    let finalizer = match cur.u8()? {
+        0 => OutputFinalizer::None,
+        1 => OutputFinalizer::ConcatParquet {
+            partition_order: cur.list(|cur| cur.u32())?,
+        },
+        2 => OutputFinalizer::ConcatJson {
+            partition_order: cur.list(|cur| cur.u32())?,
+        },
+        tag => return Err(WcolError::msg(format!("output finaliser {tag}"))),
+    };
+    Ok((output, finalizer))
+}
+
+fn decode_output_plan(cur: &mut PlanCursor<'_>) -> WcolResult<OutputPlan> {
+    let format = match cur.u8()? {
+        0 => OutputFormat::Json,
+        1 => OutputFormat::Parquet,
+        tag => return Err(WcolError::msg(format!("output format {tag}"))),
+    };
+    let layout = match cur.u8()? {
+        0 => OutputLayout::SingleFile,
+        1 => OutputLayout::Partitioned,
+        2 => OutputLayout::Hive,
+        tag => return Err(WcolError::msg(format!("output layout {tag}"))),
+    };
+    let bucket = cur.str()?.to_owned();
+    let prefix = cur.str()?.to_owned();
+    let object_key = match cur.u8()? {
+        0 => None,
+        1 => Some(cur.str()?.to_owned()),
+        tag => return Err(WcolError::msg(format!("object key tag {tag}"))),
+    };
+    Ok(OutputPlan {
+        format,
+        destination: OutputDestination {
+            bucket,
+            prefix,
+            object_key,
+        },
+        layout,
+    })
 }
 
 pub(super) fn push_wire_str(out: &mut Vec<u8>, text: &str) {

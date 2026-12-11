@@ -213,7 +213,8 @@ pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) -> Result<(), 
 /// when the reducer holds fewer ([`Growth::Blocks`]), or open it. A pass that finishes, the
 /// table empty and never filled again, first releases the table, whose bytes then hold blocks.
 pub(crate) fn start_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
-    if matches!(then, Then::Finish) && r.table.is_empty() {
+    if matches!(then, Then::Finish) && r.released.is_none() && r.table.is_empty() {
+        r.released = Some(r.table_memory());
         let freed = table::release(&mut r.table).map_err(|_| Error::Internal("a table's size"))?;
         r.blocks = r.blocks.saturating_add(freed / r.config.io_bytes);
     }

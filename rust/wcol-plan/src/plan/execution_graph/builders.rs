@@ -347,7 +347,10 @@ pub(crate) fn build_hash_graph(
         .map(TaskProgram::Finaliser)
         .map_err(|refusal| refusal.to_string())
     };
-    if hash_parquet_shard_export(&steps, root_output) {
+    // A shard per partition, written from that partition alone, needs whole groups there. An
+    // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
+    // added by the one merging finaliser below.
+    if hash_parquet_shard_export(&steps, root_output) && keys == aggregate.0 {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
             let program = v2_finaliser(family_count, FinaliseInput::Stream)?;

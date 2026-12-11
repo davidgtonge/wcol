@@ -132,3 +132,21 @@ fn a_distinct_exported_as_shards_keeps_each_group_on_one_partition() {
         }
     }
 }
+
+#[test]
+fn an_ungrouped_distinct_exported_as_parquet_is_merged_into_one_count() {
+    // Each partition holds part of the one count, so no partition can write it alone.
+    let exec = parquet_export("SELECT COUNT(DISTINCT p) AS u FROM t");
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("expected graph");
+    };
+    let finalisers: Vec<(FinaliseInput, u32)> = tasks
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Finaliser(finaliser) => Some((finaliser.input, finaliser.producer_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finalisers.len(), 1, "{finalisers:?}");
+    assert!(matches!(finalisers[0], (FinaliseInput::Merge { .. }, 2)));
+}

@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use wcol_exec::program::codec::{push_u32, push_u64};
 use wcol_exec::program::stream_program::PlanCursor;
 
 use super::{ProcessRun, Traffic};
@@ -167,14 +168,14 @@ const QUIET: u8 = 3;
 impl Job {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.plan.len());
-        put_u32(&mut out, self.here);
-        put_u32(&mut out, self.threads);
-        put_u64(&mut out, self.budget);
-        put_u32(&mut out, self.place.len() as u32);
+        push_u32(&mut out, self.here);
+        push_u32(&mut out, self.threads);
+        push_u64(&mut out, self.budget);
+        push_u32(&mut out, self.place.len() as u32);
         for process in &self.place {
-            put_u32(&mut out, *process);
+            push_u32(&mut out, *process);
         }
-        put_u32(&mut out, self.sources.len() as u32);
+        push_u32(&mut out, self.sources.len() as u32);
         for source in &self.sources {
             put_bytes(&mut out, source.as_os_str().as_bytes());
         }
@@ -206,9 +207,9 @@ impl Report {
         match self {
             Report::Done { sinks, measured } => {
                 out.push(DONE);
-                put_u32(&mut out, sinks.len() as u32);
+                push_u32(&mut out, sinks.len() as u32);
                 for (task, bytes) in sinks {
-                    put_u32(&mut out, *task);
+                    push_u32(&mut out, *task);
                     put_bytes(&mut out, bytes);
                 }
                 encode_measured(&mut out, measured);
@@ -260,8 +261,8 @@ impl Told {
                 received,
             }) => {
                 let mut out = vec![QUIET, u8::from(*waiting)];
-                put_u64(&mut out, *sent);
-                put_u64(&mut out, *received);
+                push_u64(&mut out, *sent);
+                push_u64(&mut out, *received);
                 out
             }
         }
@@ -318,7 +319,7 @@ fn encode_measured(out: &mut Vec<u8>, run: &ProcessRun) {
         traffic.frames_received,
         traffic.bytes_received,
     ] {
-        put_u64(out, value);
+        push_u64(out, value);
     }
     for time in [
         run.run_time,
@@ -326,7 +327,7 @@ fn encode_measured(out: &mut Vec<u8>, run: &ProcessRun) {
         traffic.write_time,
         traffic.read_time,
     ] {
-        put_u64(out, time.as_nanos() as u64);
+        push_u64(out, time.as_nanos() as u64);
     }
 }
 
@@ -361,16 +362,8 @@ fn decode_measured(cur: &mut PlanCursor<'_>) -> wcol_data::error::WcolResult<Pro
     })
 }
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u64(out, bytes.len() as u64);
+    push_u64(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 

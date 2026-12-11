@@ -13,7 +13,8 @@ wcol-plan = { path = "../wcol-plan" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-# `native_bench` reads the process's CPU time (`getrusage`).
+# `native_bench` and `run_procs` read the process's CPU time and resident peak (`getrusage`);
+# `run_procs` keeps a child's connections open across `exec` (`fcntl`).
 libc = "0.2"
 
 [dev-dependencies]
@@ -79,6 +80,11 @@ path = "src/bin/native_run.rs"
 required-features = ["native"]
 
 [[bin]]
+name = "native_procs"
+path = "src/bin/native_procs.rs"
+required-features = ["native"]
+
+[[bin]]
 name = "native_bench"
 path = "src/bin/native_bench.rs"
 required-features = ["native", "alloc-track-native"]
@@ -91,6 +97,10 @@ path = "tests/runtime/parquet_export_graph.rs"
 [[test]]
 name = "job_plan"
 path = "tests/runtime/job_plan.rs"
+[[test]]
+name = "procs"
+path = "tests/runtime/procs.rs"
+required-features = ["native"]
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"

@@ -13,7 +13,7 @@ pub(super) struct Claims(BTreeMap<u32, Vec<(u32, VecDeque<u32>)>>);
 
 impl Claims {
     /// Every task's planned units. A task without work does not claim.
-    pub(super) fn new(tasks: &[ExecutionTask]) -> Self {
+    pub(super) fn new<'a>(tasks: impl IntoIterator<Item = &'a ExecutionTask>) -> Self {
         let mut groups: BTreeMap<u32, Vec<(u32, VecDeque<u32>)>> = BTreeMap::new();
         for task in tasks {
             if let Some(work) = &task.work {

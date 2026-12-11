@@ -146,18 +146,8 @@ pub(super) fn row_group_unit(
             .iter()
             .filter(|&&column| Some(column) != metadata.row_id_column());
         for &column in read {
-            let matches: Vec<_> = chunks
-                .iter()
-                .filter(|chunk| chunk.column == column)
-                .collect();
-            if matches.len() > 1 {
-                return Err(PlanError::DuplicateColumn {
-                    object: object.object_id.clone(),
-                    row_group,
-                    column,
-                });
-            }
-            let Some(chunk) = matches.first() else {
+            let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
+            let Some(chunk) = matches.next() else {
                 return Err(PlanError::MissingColumn {
                     table: plan.table.clone(),
                     object: object.object_id.clone(),
@@ -165,6 +155,13 @@ pub(super) fn row_group_unit(
                     column,
                 });
             };
+            if matches.next().is_some() {
+                return Err(PlanError::DuplicateColumn {
+                    object: object.object_id.clone(),
+                    row_group,
+                    column,
+                });
+            }
             range_end(chunk.offset, chunk.length)?;
             if chunk.length == 0 {
                 return Err(PlanError::EmptyRange);

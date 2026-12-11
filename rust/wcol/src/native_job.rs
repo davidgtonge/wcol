@@ -1,7 +1,8 @@
 //! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
-//! plan, so edges between slots move between threads; its graphs run through `run_native`,
-//! a late job's read-back after its pick; and its answer is the JSON a caller gets. The bench
-//! and the `native_run` command share it.
+//! plan, so edges between slots move between threads; its graphs run through `run_native`, or
+//! across processes through `run_procs`, a late job's read-back after its pick; and its answer
+//! is the JSON a caller gets. The bench and the `native_run` and `native_procs` commands share
+//! it.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -13,7 +14,8 @@ use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::run_native::{run_native, Executor, NativeRun, Source};
+use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
+use crate::run_procs::ProcsRun;
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
 /// job's root writes into memory, as its answer is decoded whole.
@@ -24,9 +26,27 @@ pub struct GraphRun {
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it: none for an answer
 /// from the footer, two for rows read late.
-pub struct JobRun {
+pub struct JobRun<G = GraphRun> {
     pub json: String,
-    pub graphs: Vec<GraphRun>,
+    pub graphs: Vec<G>,
+}
+
+/// A graph's run, on one process or across several: what a JSON job reads its answer from.
+pub trait RanGraph {
+    /// Each sink's bytes, in plan order.
+    fn sinks(&self) -> &[SinkOutput<Vec<u8>>];
+}
+
+impl RanGraph for GraphRun {
+    fn sinks(&self) -> &[SinkOutput<Vec<u8>>] {
+        &self.run.sinks
+    }
+}
+
+impl RanGraph for ProcsRun {
+    fn sinks(&self) -> &[SinkOutput<Vec<u8>>] {
+        &self.sinks
+    }
 }
 
 /// The body of a JSON job of `sql` over one Parquet `table`, of at most `row_cap` rows, planned
@@ -93,7 +113,17 @@ pub fn run_job(
     executor: Executor,
     budget: Option<u64>,
 ) -> Result<JobRun, String> {
-    let run_graph = |exec: &ExecutionPlan| run_graph(sources, exec, executor, budget);
+    run_job_on(request, job, |exec| {
+        run_graph(sources, exec, executor, budget)
+    })
+}
+
+/// Run `job`, which `request` planned, each of its graphs through `run_graph`.
+pub fn run_job_on<G: RanGraph>(
+    request: &PlanRequest<'_>,
+    job: &JobPlan,
+    mut run_graph: impl FnMut(&ExecutionPlan) -> Result<G, String>,
+) -> Result<JobRun<G>, String> {
     match job {
         JobPlan::Json {
             exec: ExecutionPlan::Footer(rows),
@@ -152,8 +182,8 @@ fn run_graph(
 }
 
 /// A JSON graph's one sink: its root.
-fn sink(graph: &GraphRun) -> Result<&[u8], String> {
-    match graph.run.sinks.as_slice() {
+fn sink(graph: &impl RanGraph) -> Result<&[u8], String> {
+    match graph.sinks() {
         [root] => Ok(&root.out),
         sinks => Err(format!("{} sinks where the root is one", sinks.len())),
     }

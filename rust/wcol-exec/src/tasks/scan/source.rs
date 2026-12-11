@@ -278,7 +278,10 @@ impl ParquetScan {
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
     /// say what it needs. `views` holds a lent batch's columns.
-    pub fn next<'s>(&'s mut self, views: &'s mut Vec<WcolColumn<'s>>) -> Result<Next<'s>, String> {
+    pub fn next<'s, 'v>(
+        &'s mut self,
+        views: &'v mut Vec<WcolColumn<'s>>,
+    ) -> Result<Next<'v>, String> {
         let event = match self.finished.pop_front() {
             Some(Finished::Done(op)) => Event::Done(op),
             Some(Finished::Failed(op)) => Event::Failed(op),
@@ -342,10 +345,10 @@ impl ParquetScan {
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to
     /// [`ParquetScan::next`]; `None` if that call lent none.
-    pub fn lent<'s>(
+    pub fn lent<'s, 'v>(
         &'s self,
-        views: &'s mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<Lent<'s>>, String> {
+        views: &'v mut Vec<WcolColumn<'s>>,
+    ) -> Result<Option<Lent<'v>>, String> {
         let Some(batch) = self.scanner.lent() else {
             return Ok(None);
         };
@@ -580,11 +583,11 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
 
 /// `batch`'s columns under their catalog ids, over the dictionary copies and the row ids that
 /// [`begin`] made for it.
-fn lend<'s>(
+fn lend<'s, 'v>(
     batch: Batch<'s>,
     lending: &'s Lending,
-    views: &'s mut Vec<WcolColumn<'s>>,
-) -> Result<WcolBatch<'s>, String> {
+    views: &'v mut Vec<WcolColumn<'s>>,
+) -> Result<WcolBatch<'v>, String> {
     let Lending {
         columns,
         row_groups,
@@ -623,7 +626,7 @@ fn lend<'s>(
             nulls: &ids.present[..batch.rows],
         });
     }
-    let views: &'s Vec<WcolColumn<'s>> = views;
+    let views: &'v [WcolColumn<'s>] = views;
     Ok(WcolBatch {
         row_count: batch.rows,
         dict_scope: file_row_group,

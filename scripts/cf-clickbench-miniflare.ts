@@ -193,6 +193,7 @@ const unsupported: string[] = [];
 const failures: string[] = [];
 const multiplexed: string[] = [];
 let ran = 0;
+let exported = 0;
 
 try {
   for (const { name: label, sql } of queries) {
@@ -223,6 +224,11 @@ try {
       console.log(JSON.stringify({ label, status: "json-too-large", wallMs: Date.now() - started }));
       continue;
     }
+    if (OUTPUT_PARQUET && /footer-only answer has no Parquet export/.test(message)) {
+      // An answer read from the footer alone has no rows to export; JSON output runs it.
+      console.log(JSON.stringify({ label, status: "footer-only", wallMs: Date.now() - started }));
+      continue;
+    }
     if (posted.status !== 200 && posted.status !== 202) {
       failures.push(`${label}: ${posted.status} ${message}`);
       console.log(JSON.stringify({ label, status: posted.status, error: message, wallMs: Date.now() - started }));
@@ -241,15 +247,16 @@ try {
         continue;
       }
     }
+    const nodeCount = record.nodeCount ?? posted.body.nodeCount ?? 0;
+    if (nodeCount > 1) multiplexed.push(label);
     if (OUTPUT_PARQUET) {
-      console.log(JSON.stringify({ label, status: "exported", wallMs: Date.now() - started, ...(await spillStatsOf(mf, posted.body.jobId ?? jobId)) }));
+      exported++;
+      console.log(JSON.stringify({ label, status: "exported", nodeCount, wallMs: Date.now() - started, ...(await spillStatsOf(mf, posted.body.jobId ?? jobId)) }));
       continue;
     }
-    const nodeCount = record.nodeCount ?? posted.body.nodeCount ?? 0;
     const oracle = oracleFor(sql);
     const ours = asText(jobRows(record));
     ran++;
-    if (nodeCount > 1) multiplexed.push(label);
     const truncated = (record.truncated ?? record.result?.truncated) === true;
     const ok = !truncated && rowsMatch(ours, await duckRows(oracle.sql), oracle);
     if (!ok) failures.push(`${label} rows ${ours.length}${truncated ? " (truncated)" : ""} do not match DuckDB`);
@@ -279,6 +286,7 @@ try {
 
 const summary = {
   ran,
+  exported,
   unsupported: unsupported.sort(),
   multiplexed,
   failures,
@@ -287,7 +295,8 @@ console.log(JSON.stringify(summary, null, 2));
 if (only.length === 0) {
   const expected = [...UNSUPPORTED].sort();
   assert(JSON.stringify(unsupported) === JSON.stringify(expected), `unsupported ${unsupported.join(",")}, expected ${expected.join(",")}`);
-  assert(ran >= 47, `ran ${ran}`);
+  const answered = OUTPUT_PARQUET ? exported : ran;
+  assert(answered >= 47, `${OUTPUT_PARQUET ? "exported" : "ran"} ${answered}`);
   assert(multiplexed.length >= 8, `only ${multiplexed.length} queries used more than one node`);
 }
 assert(failures.length === 0, failures.join("\n"));

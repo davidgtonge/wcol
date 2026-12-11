@@ -339,13 +339,11 @@ fn partial(group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> OpKind {
 }
 
 fn hash(partitions: u32) -> Operator {
-    op(
-        None,
-        OpKind::HashExchange {
-            keys: vec![1],
-            partitions,
-        },
-    )
+    hash_on(vec![1], partitions)
+}
+
+fn hash_on(keys: Vec<u32>, partitions: u32) -> Operator {
+    op(None, OpKind::HashExchange { keys, partitions })
 }
 
 fn ranges(partitions: u32, splits: Vec<Vec<Literal>>) -> Operator {
@@ -379,7 +377,7 @@ fn a_gather_scan_keeps_its_filter_and_one_combine() {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
             partitions: 1,
-            route: Route::Group,
+            route: Route::Key,
             table_bytes: 4096,
         }])
     );
@@ -387,25 +385,41 @@ fn a_gather_scan_keeps_its_filter_and_one_combine() {
 
 #[test]
 fn a_hashed_aggregate_splits_its_computations_and_their_table() {
+    // Partitioned on (group, value), Q9's shape: the ordinary states go by their group and the
+    // pairs by the whole pair, so one large group's values spread over the reducers. Partitioned
+    // on the group alone, Q13's: a pair goes with its group, which is then whole on one reducer.
     let aggregates = vec![
         agg(AggKind::CountStar, None),
         agg(AggKind::CountDistinct, Some(0)),
     ];
-    let mut operators = on_node(vec![partial(vec![1], aggregates.clone())]);
-    operators.push(hash(4));
-    let (_, output) = output(&operators).unwrap();
-    let combines = scan_computations(&[1], &aggregates)
-        .into_iter()
-        .map(|(group_by, aggregates)| Combine {
-            group_by,
-            aggregates,
-            partitions: 4,
-            route: Route::Group,
-            table_bytes: 2048,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(combines.len(), 2);
-    assert_eq!(output, ScanOutput::Combine(combines));
+    for (keys, route) in [(vec![1, 0], Route::Key), (vec![1], Route::Group)] {
+        let mut operators = on_node(vec![partial(vec![1], aggregates.clone())]);
+        operators.push(hash_on(keys, 4));
+        let (_, output) = output(&operators).unwrap();
+        let combines = scan_computations(&[1], &aggregates)
+            .into_iter()
+            .map(|(group_by, aggregates)| Combine {
+                group_by,
+                aggregates,
+                partitions: 4,
+                route,
+                table_bytes: 2048,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(combines.len(), 2);
+        assert_eq!(output, ScanOutput::Combine(combines));
+    }
+}
+
+#[test]
+fn an_ungrouped_distinct_routes_by_its_value() {
+    let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
+    let mut operators = on_node(vec![partial(vec![], aggregates)]);
+    operators.push(hash_on(vec![0], 4));
+    let (_, ScanOutput::Combine(combines)) = output(&operators).unwrap() else {
+        panic!("an aggregate that does not combine");
+    };
+    assert_eq!(combines[0].route, Route::Key);
 }
 
 #[test]

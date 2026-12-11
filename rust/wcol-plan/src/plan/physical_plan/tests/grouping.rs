@@ -150,6 +150,34 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
 }
 
 #[test]
+fn a_distinct_written_as_shards_partitions_on_the_group_alone() {
+    // Without ORDER BY or LIMIT, each partition writes its own Parquet shard: a group's values
+    // must all be on its partition, however few the groups.
+    let keys_for = |parquet_row_group_rows| {
+        let config = PhysicalPlannerConfig {
+            parquet_row_group_rows,
+            ..four_nodes_four_reducers()
+        };
+        let plan = lower_to_physical(
+            &grouped_distinct(vec![0], true),
+            &few_groups(),
+            &nodes(1),
+            &config,
+        )
+        .unwrap();
+        plan.operators
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::HashExchange { keys, .. } => Some(keys.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(keys_for(None), vec![0, 1]);
+    assert_eq!(keys_for(Some(4096)), vec![0]);
+}
+
+#[test]
 fn many_groups_partition_a_distinct_on_the_group_alone() {
     // Q13: an unbounded SearchPhrase has far more groups than reducers. Each group then
     // sits whole on one reducer, so its distinct count is final there.

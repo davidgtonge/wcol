@@ -426,6 +426,8 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         assert_eq!(combines[1].aggregates[0].kind, AggKind::CountDistinct);
         assert_eq!(combines[0].partitions, 2);
         assert_eq!(combines[1].partitions, 2);
+        // Partitioned on (a, b): the states go by their group, the pairs by the whole pair.
+        assert_eq!(combines[1].route, wcol_aggregate::combine::Route::Key);
     }
     let finaliser = root_program(&exec);
     let ExecutionPlan::Graph { edges, .. } = &exec else {
@@ -615,30 +617,35 @@ fn a_finaliser_v2_cannot_read_is_refused() {
 fn whole_group_distinct_is_ranked_on_reducers() {
     // Q13 on the hits sample: each phrase is whole on one reducer, so the reducers rank its
     // distinct count; without a rank they would send every phrase.
+    use wcol_aggregate::combine::Route;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(4);
-    let rank = |sql: &str| {
-        let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
-        builders::rank_count_aggregate(&plan)
+    // The reducers' rank, and how every scan routes its pairs.
+    let plan = |sql: &str| {
+        let (exec, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        let routes: Vec<Route> = scans(&exec)
+            .iter()
+            .flat_map(|scan| scan.output.combines().iter().map(|c| c.route))
+            .collect();
+        (builders::rank_count_aggregate(&plan), routes)
     };
-    assert_eq!(
-        rank(
-            "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
-              WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10"
-        ),
-        Some((0, vec![0]))
+    let (rank, routes) = plan(
+        "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
+          WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10",
     );
-    // RegionID groups are split across reducers: their counts are partial there.
-    assert_eq!(
-        rank(
-            "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits \
-              GROUP BY RegionID ORDER BY u DESC LIMIT 10"
-        ),
-        None
+    assert_eq!(rank, Some((0, vec![0])));
+    assert!(!routes.is_empty() && routes.iter().all(|&r| r == Route::Group));
+    // RegionID groups are few: a pair goes by (RegionID, UserID), so one large region's users
+    // spread over the reducers, and their counts are partial there.
+    let (rank, routes) = plan(
+        "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits \
+          GROUP BY RegionID ORDER BY u DESC LIMIT 10",
     );
+    assert_eq!(rank, None);
+    assert!(!routes.is_empty() && routes.iter().all(|&r| r == Route::Key));
 }
 
 #[test]

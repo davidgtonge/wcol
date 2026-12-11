@@ -246,7 +246,8 @@ pub(crate) fn build_hash_graph(
     let catalog = first.program.catalog.clone();
     let aggregate = final_aggregate(plan)?;
     // A COUNT(DISTINCT) partitions on (group, value), or on the group alone when there are
-    // enough groups (`hash_exchange_for`).
+    // enough groups or the result goes out as shards (`hash_exchange_for`). The scans route its
+    // pairs by the same keys.
     if keys != aggregate.0
         && keys != crate::plan::physical_plan::exchange_keys(&aggregate.0, &aggregate.1)
     {

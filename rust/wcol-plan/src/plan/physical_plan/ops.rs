@@ -21,7 +21,10 @@ pub(super) fn build_ops(
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
     let estimated_row_bytes = source_rows.saturating_mul(16);
-    let hash_parts = hash_exchange_for(plan, hash, estimated_groups, source_rows, metadata)?;
+    // An aggregate written without ORDER BY or LIMIT goes out as a shard per partition.
+    let shards = coordinator_export.is_some() && plan.sort.is_empty() && plan.limit.is_none();
+    let hash_parts =
+        hash_exchange_for(plan, hash, estimated_groups, source_rows, metadata, shards)?;
     let range_parts = range_exchange_for(
         plan,
         nodes.len(),

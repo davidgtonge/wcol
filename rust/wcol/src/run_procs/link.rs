@@ -21,6 +21,8 @@
 //! - **A probe can tell when nothing moves** (`docs/native-host.md` section 9): each
 //!   connection counts the messages it has sent and taken in, the reader once it has handed
 //!   one on, and its bell says whether the writer waits for a mark.
+//! - **What each frame costs is counted** ([`Traffic`]): socket calls, rings, the writer's
+//!   sleeps and the events sent to the executor, on both sides of the connection.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -60,6 +62,9 @@ struct Rung {
     marked: Vec<u32>,
     known: Known,
     writing: Writing,
+    /// Rings, and the writer's waits for one.
+    rings: u64,
+    sleeps: u64,
 }
 
 /// How the connection's writer stands.
@@ -98,6 +103,8 @@ impl Bell {
                 marked: Vec::new(),
                 known: Known::default(),
                 writing: Writing::Busy,
+                rings: 0,
+                sleeps: 0,
             }),
             bell: Condvar::new(),
             sent: AtomicU64::new(0),
@@ -107,6 +114,7 @@ impl Bell {
 
     pub fn ring(&self, edge: u32, mark: u8) {
         let mut rung = self.lock();
+        rung.rings += 1;
         let Some(marks) = rung.marks.get_mut(edge as usize) else {
             // A credit for an edge the graph lacks: the writer refuses it as one it does not
             // carry.
@@ -140,6 +148,7 @@ impl Bell {
         let mut rung = self.lock();
         while rung.marked.is_empty() && rung.known == seen {
             rung.writing = Writing::Waiting;
+            rung.sleeps += 1;
             rung = self.bell.wait(rung).unwrap_or_else(PoisonError::into_inner);
         }
         rung.writing = Writing::Busy;
@@ -164,6 +173,16 @@ impl Bell {
             Writing::Busy => false,
             Writing::Waiting => rung.marked.is_empty(),
             Writing::Stopped => true,
+        }
+    }
+
+    /// The rings, and the writer's waits for one.
+    pub fn traffic(&self) -> Traffic {
+        let rung = self.lock();
+        Traffic {
+            rings: rung.rings,
+            sleeps: rung.sleeps,
+            ..Traffic::default()
         }
     }
 
@@ -346,7 +365,7 @@ impl Writer {
                         let sent = &self.bell.sent;
                         send(&mut self.stream, &mut self.traffic, sent, peer, header, &[])?;
                         out.ended = true;
-                        self.events.send(Event::Release);
+                        tell(&self.events, &mut self.traffic, Event::Release);
                         return Ok(());
                     }
                 }
@@ -373,7 +392,7 @@ impl Writer {
             );
             out.credit = false;
             out.sending.give_back(buf).map_err(refuse)?;
-            self.events.send(Event::Wake(out.task));
+            tell(&self.events, &mut self.traffic, Event::Wake(out.task));
         }
         Ok(())
     }
@@ -400,9 +419,13 @@ fn send(
     payload: &[u8],
 ) -> Result<(), NativeError> {
     let writing = Instant::now();
-    let written = stream
+    let mut socket = Counted {
+        stream,
+        calls: &mut traffic.writes,
+    };
+    let written = socket
         .write_all(&header.encode())
-        .and_then(|()| stream.write_all(payload));
+        .and_then(|()| socket.write_all(payload));
     traffic.write_time += writing.elapsed();
     written.map_err(|err| closed(peer, format!("writing: {err}")))?;
     sent.fetch_add(1, Ordering::SeqCst);
@@ -433,7 +456,11 @@ impl Reader {
         let peer = self.peer;
         loop {
             let mut header = [0u8; HEADER];
-            self.stream.read_exact(&mut header).map_err(|err| {
+            let mut socket = Counted {
+                stream: &mut self.stream,
+                calls: &mut self.traffic.reads,
+            };
+            socket.read_exact(&mut header).map_err(|err| {
                 let error = match err.kind() {
                     io::ErrorKind::UnexpectedEof => "closed before its end".into(),
                     _ => format!("reading: {err}"),
@@ -472,7 +499,11 @@ impl Reader {
             return Err(refuse(format!("a frame of {len} bytes for {}", buf.len())));
         }
         let reading = Instant::now();
-        self.stream
+        let mut socket = Counted {
+            stream: &mut self.stream,
+            calls: &mut self.traffic.reads,
+        };
+        socket
             .read_exact(&mut buf[..len])
             .map_err(|err| closed(peer, format!("edge {edge}: reading: {err}")))?;
         self.traffic.read_time += reading.elapsed();
@@ -483,7 +514,7 @@ impl Reader {
         into.receiving
             .publish(Item::Published(buf, len))
             .map_err(refuse)?;
-        self.events.send(Event::Wake(into.task));
+        tell(&self.events, &mut self.traffic, Event::Wake(into.task));
         Ok(())
     }
 
@@ -493,10 +524,40 @@ impl Reader {
         let into = incoming(&mut self.incoming, edge).map_err(refuse)?;
         into.receiving.publish(end).map_err(refuse)?;
         into.ended = true;
-        self.events.send(Event::Wake(into.task));
-        self.events.send(Event::Release);
+        tell(&self.events, &mut self.traffic, Event::Wake(into.task));
+        tell(&self.events, &mut self.traffic, Event::Release);
         Ok(())
     }
+}
+
+/// A socket whose calls are counted: each is one system call.
+struct Counted<'a> {
+    stream: &'a mut UnixStream,
+    calls: &'a mut u64,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        *self.calls += 1;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        *self.calls += 1;
+        self.stream.read(buf)
+    }
+}
+
+/// Send the executor `event`, counted.
+fn tell(events: &Events, traffic: &mut Traffic, event: Event) {
+    traffic.events += 1;
+    events.send(event);
 }
 
 /// An edge this connection carries in that has not ended.
@@ -533,5 +594,10 @@ impl Traffic {
         self.bytes_received += other.bytes_received;
         self.write_time += other.write_time;
         self.read_time += other.read_time;
+        self.writes += other.writes;
+        self.reads += other.reads;
+        self.rings += other.rings;
+        self.sleeps += other.sleeps;
+        self.events += other.events;
     }
 }

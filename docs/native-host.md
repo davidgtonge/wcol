@@ -803,6 +803,10 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
     once every frame before it is sent.
   - **A frame is copied twice:** into the kernel, and out of it into the consumer's slot. In one
     process the buffer moves instead.
+  - **What each frame costs is counted** (`Traffic`, printed by `native_procs`): socket
+    writes and reads (each one system call), doorbell rings, the writer's sleeps (each ends in
+    a thread's wake), and wakes and releases sent to the executor (each wakes its events
+    thread if it waits).
   - **Each end of a link has 1 MiB of send buffer** (`LINK_BUFFER`), counted as transport
     (above). The system's default for a Unix socket, 8 KiB on macOS, is smaller than one frame,
     so each frame crossed in many writes, each waiting on the reader. A Unix stream's receive

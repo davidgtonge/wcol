@@ -60,7 +60,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         .map_err(NativeError::Graph)
         .and_then(|job| run_part(&job, peers, probes));
     let report = match ran {
-        Ok((sinks, measured)) => Report::Done { sinks, measured },
+        Ok((sinks, measured)) => Report::Done {
+            sinks,
+            measured: Box::new(measured),
+        },
         Err(error) => Report::failed(&error),
     };
     tell(&telling, &Told::Report(report)).map_err(|err| format!("reporting: {err}"))
@@ -214,6 +217,9 @@ fn run_part(
             .join()
             .map_err(|_| NativeError::Graph("a link's thread panicked".into()))?;
         traffic.absorb(link?);
+    }
+    for bell in &bells {
+        traffic.absorb(bell.traffic());
     }
     let usage = usage();
     let sinks = run

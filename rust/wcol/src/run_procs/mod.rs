@@ -74,6 +74,15 @@ pub struct Traffic {
     pub write_time: Duration,
     /// Time reading frames' bytes, once their header has come.
     pub read_time: Duration,
+    /// Calls writing to sockets, and reading from them: each is one system call.
+    pub writes: u64,
+    pub reads: u64,
+    /// Doorbell rings: a task here publishing or giving a buffer back, or a credit taken in.
+    pub rings: u64,
+    /// Times a writer waited for its doorbell: each ends in a thread's wake.
+    pub sleeps: u64,
+    /// Wakes and releases sent to the executor: each wakes its events thread if it waits.
+    pub events: u64,
 }
 
 /// Why a run across processes failed.

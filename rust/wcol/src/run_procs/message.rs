@@ -95,7 +95,10 @@ pub(super) type Sinks = Vec<(u32, Vec<u8>)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Report {
     /// Its tasks finished: its sinks' bytes, and what it measured.
-    Done { sinks: Sinks, measured: ProcessRun },
+    Done {
+        sinks: Sinks,
+        measured: Box<ProcessRun>,
+    },
     /// Its run failed, and where it failed.
     Failed { error: String, cause: Cause },
 }
@@ -229,7 +232,7 @@ impl Report {
             Ok::<_, wcol_data::error::WcolError>(match cur.u8()? {
                 DONE => Report::Done {
                     sinks: cur.list(|cur| Ok((cur.u32()?, take_bytes(cur)?.to_vec())))?,
-                    measured: decode_measured(&mut cur)?,
+                    measured: Box::new(decode_measured(&mut cur)?),
                 },
                 FAILED => {
                     let cause = match cur.u8()? {
@@ -318,6 +321,11 @@ fn encode_measured(out: &mut Vec<u8>, run: &ProcessRun) {
         traffic.credits_sent,
         traffic.frames_received,
         traffic.bytes_received,
+        traffic.writes,
+        traffic.reads,
+        traffic.rings,
+        traffic.sleeps,
+        traffic.events,
     ] {
         push_u64(out, value);
     }
@@ -348,6 +356,11 @@ fn decode_measured(cur: &mut PlanCursor<'_>) -> wcol_data::error::WcolResult<Pro
         credits_sent: cur.u64()?,
         frames_received: cur.u64()?,
         bytes_received: cur.u64()?,
+        writes: cur.u64()?,
+        reads: cur.u64()?,
+        rings: cur.u64()?,
+        sleeps: cur.u64()?,
+        events: cur.u64()?,
         ..Traffic::default()
     };
     let mut time = || cur.u64().map(Duration::from_nanos);
@@ -468,11 +481,16 @@ mod tests {
                 bytes_received: 5,
                 write_time: Duration::from_nanos(6),
                 read_time: Duration::from_nanos(7),
+                writes: 8,
+                reads: 9,
+                rings: 10,
+                sleeps: 11,
+                events: 12,
             },
         };
         let done = Report::Done {
             sinks: vec![(132, b"[1,2]".to_vec())],
-            measured,
+            measured: Box::new(measured),
         };
         let closed = Report::failed(&NativeError::Closed {
             process: 1,

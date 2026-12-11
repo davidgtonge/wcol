@@ -462,7 +462,7 @@ fn outcome(
             error,
         };
         match heard {
-            Heard::Report(Report::Done { sinks, measured }) => done.push((sinks, measured)),
+            Heard::Report(Report::Done { sinks, measured }) => done.push((sinks, *measured)),
             Heard::Hangup if killed[process] => causes.push((Blame::Killed, died(process))),
             Heard::Hangup => causes.push((Blame::Died, died(process))),
             Heard::Broken(error) => causes.push((Blame::Own, failed(error))),

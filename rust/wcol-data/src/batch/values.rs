@@ -120,12 +120,12 @@ impl IntVec {
         }
     }
 
-    /// Append `values`' row `row`, which must be of this width.
-    pub fn push(&mut self, values: IntValues<'_>, row: usize) -> Result<(), String> {
+    /// Append `values`' rows `rows`, which must be of this width.
+    pub fn gather(&mut self, values: IntValues<'_>, rows: &[usize]) -> Result<(), String> {
         match (self, values) {
-            (Self::I64(v), IntValues::I64(from)) => v.push(from[row]),
-            (Self::I32(v), IntValues::I32(from)) => v.push(from[row]),
-            (Self::Bools(v), IntValues::Bools(from)) => v.push(from[row]),
+            (Self::I64(v), IntValues::I64(from)) => gather(v, from, rows),
+            (Self::I32(v), IntValues::I32(from)) => gather(v, from, rows),
+            (Self::Bools(v), IntValues::Bools(from)) => gather(v, from, rows),
             _ => return Err("integer columns of different widths".to_string()),
         }
         Ok(())
@@ -180,10 +180,11 @@ impl FloatVec {
         }
     }
 
-    pub fn push(&mut self, values: FloatValues<'_>, row: usize) -> Result<(), String> {
+    /// Append `values`' rows `rows`, which must be of this width.
+    pub fn gather(&mut self, values: FloatValues<'_>, rows: &[usize]) -> Result<(), String> {
         match (self, values) {
-            (Self::F64(v), FloatValues::F64(from)) => v.push(from[row]),
-            (Self::F32(v), FloatValues::F32(from)) => v.push(from[row]),
+            (Self::F64(v), FloatValues::F64(from)) => gather(v, from, rows),
+            (Self::F32(v), FloatValues::F32(from)) => gather(v, from, rows),
             _ => return Err("float columns of different widths".to_string()),
         }
         Ok(())
@@ -209,4 +210,9 @@ impl FloatVec {
             Self::F32(v) => FloatValues::F32(v),
         }
     }
+}
+
+/// Append `from`'s rows `rows` to `to`. An iterator of known length reserves its room once.
+pub(crate) fn gather<T: Copy>(to: &mut Vec<T>, from: &[T], rows: &[usize]) {
+    to.extend(rows.iter().map(|&row| from[row]));
 }

@@ -1,7 +1,9 @@
 # LIMIT, OFFSET and ranking: design
 
 Status: approved, with the four decisions below. Built in two stages: first the labels (stage 1),
-then the top-k cut (stage 2).
+then the top-k cut (stage 2). Decisions 1 and 4 were revised on 2026-12-10, when a LIMIT gained
+its tiebreak: ties at the cut now go in the query's order, and pass A holds keys
+([Revision: ties in the query's order](#revision-ties-in-the-querys-order)).
 
 ## Why
 
@@ -67,9 +69,37 @@ Where the two passes come from:
   the groups above the threshold and the ties up to that key. The table is never sorted, and
   emitting is unchanged.
 
+## Revision: ties in the query's order
+
+A LIMIT now orders the rows tied on its ORDER BY keys by every result column in select order,
+ascending, NULLs last (`sql_parser::break_ties_at_limit`), as DuckDB does with those keys
+spelled out. The finalizer sorts by them, so a reducer that cut its ties by canonical bytes
+could drop a group the query outputs: canonical bytes put negative integers after positive
+ones, shorter strings first, and a NULL in the first key part before a NULL in the second.
+
+- **`Limit::ties`** names the key parts that order a count's ties, in the tiebreak's order. The
+  planner ranks only when the keys after the count are group keys, ascending, NULLs last, until
+  every group key is ordered (`rank_count_aggregate`). `rank::Ties` compares those parts as the
+  finalizer does (integers signed, floats in DuckDB's order, strings by bytes, NULLs last), then
+  the canonical bytes.
+- **Resident**, nothing changes but the comparator: `cut_table` already chose its ties with a
+  bounded heap of table ids.
+- **Spilled**, pass A keeps the `keep` first groups by (count, ties) in a bounded max-heap whose
+  keys live in an arena of `keep` keys of planned length (64 bytes a string part) plus two
+  longest keys. Pass B outputs every group up to the last one kept, in rank order. Keys longer
+  than planned leave room for fewer: pass A then keeps the first groups that fit, and goes
+  again from the last of them, until it has `keep`. A round's room holds a longest key, so each
+  round keeps at least one group. With keys of planned length there are two passes, as before.
+- **Memory**: the rank holds `keep × (8 + 24)` bytes of counts and heap entries and the arena;
+  `Reducer::rank_bytes` gives it, `bytes_for` and the floor count it, and the planner drops the
+  rank past 1 MiB, as decision 3 says. A LIMIT 10 by a string key holds about 130 KiB (two
+  longest keys); ClickBench's largest ranks, Q38 (URL, OFFSET 1000) and Q41 (two integers,
+  OFFSET 10000), 236 and 521 KB, so every ranked ClickBench query still ranks.
+
 ## Decisions (approved)
 
 1. **Ties at the cutoff are broken by canonical key bytes, not the engine's key order.**
+   *Revised: they go in the query's order (above).*
    Matching the engine's order would mean holding candidate keys (unbounded) or changing the
    canonical key format. The difference shows only when groups tie on count exactly at the
    cutoff. SQL leaves that choice open, and the engine's own final order among ties depends on
@@ -81,7 +111,8 @@ Where the two passes come from:
    budget, `new` fails with `TooLarge`, and the planner omits the rank instead. The alternative,
    v2 silently skipping the cut, would be a fallback.
 4. **Two passes over the final runs**, rather than holding candidate keys. It costs one extra
-   read of the final runs, only when a ranked query spills.
+   read of the final runs, only when a ranked query spills. *Revised: pass A holds `keep`
+   candidate keys of planned length, and takes more rounds only for longer keys (above).*
 
 ## Stages
 

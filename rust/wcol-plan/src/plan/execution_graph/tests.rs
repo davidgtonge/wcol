@@ -315,6 +315,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         skip: 0,
         fetch: Some(10),
         rank: Some(0),
+        ties: vec![0],
         group_budget: 1 << 20,
         spill,
         emit_aggregates: None,
@@ -341,9 +342,10 @@ fn a_reducer_ranks_only_what_fits() {
         fetch: Some(1 << 20),
         ..count_by_a(Some((1 << 20, 0)))
     };
-    assert_eq!(hash_reducer(big, true).unwrap().rank, None);
-    let small = count_by_a(Some((1 << 20, 0)));
-    assert_eq!(hash_reducer(small, true).unwrap().rank, Some(0));
+    let big = hash_reducer(big, true).unwrap();
+    assert_eq!((big.rank, big.ties), (None, vec![]));
+    let small = hash_reducer(count_by_a(Some((1 << 20, 0))), true).unwrap();
+    assert_eq!((small.rank, small.ties), (Some(0), vec![0]));
 }
 
 #[test]
@@ -359,6 +361,7 @@ fn each_partitions_reducer_spills_to_its_own_session() {
     assert_eq!(decoded.spill, Some((1 << 20, 3)));
     assert_eq!(decoded.group_by, reducer.group_by);
     assert_eq!(decoded.rank, reducer.rank);
+    assert_eq!(decoded.ties, reducer.ties);
 }
 
 #[test]
@@ -428,12 +431,17 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
 }
 
 #[test]
-fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
-    assert!(rank_fits(0, Some(10)));
-    assert!(rank_fits(31_072, Some(100_000)));
-    assert!(!rank_fits(31_073, Some(100_000)));
-    assert!(!rank_fits(u64::MAX, Some(1)));
-    assert!(!rank_fits(0, None));
+fn ranks_only_a_limit_whose_counts_and_keys_fit_a_mebibyte() {
+    let config = |fetch| {
+        let reducer = HashReducerProgram {
+            fetch,
+            ..count_by_a(Some((1 << 20, 0)))
+        };
+        wcol_exec::tasks::reduce::config(&reducer, 1, wcol_aggregate::stream::MAX_FRAME).unwrap()
+    };
+    assert!(rank_fits(&config(Some(10))));
+    assert!(rank_fits(&config(None)), "no cut holds nothing");
+    assert!(!rank_fits(&config(Some(1 << 15))));
 }
 
 #[test]
@@ -605,7 +613,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
             "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
               WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10"
         ),
-        Some(0)
+        Some((0, vec![0]))
     );
     // RegionID groups are split across reducers: their counts are partial there.
     assert_eq!(
@@ -615,6 +623,69 @@ fn whole_group_distinct_is_ranked_on_reducers() {
         ),
         None
     );
+}
+
+#[test]
+fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
+    // A LIMIT's tiebreak follows the count with every result column. Reducers order the groups
+    // tied at their threshold by their key parts, in the tiebreak's order, so they rank only
+    // when the group keys order those ties before any other aggregate or a descending key
+    // does.
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let footer = open_plan(&path).unwrap().1;
+    let mut config = PhysicalPlannerConfig::for_coordinator(32);
+    config.hash_aggregate.reducers = Some(4);
+    let rank = |sql: &str| {
+        let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        builders::rank_count_aggregate(&plan)
+    };
+    for (sql, count, ties) in [
+        (
+            "SELECT SearchPhrase, COUNT(*) AS c FROM hits GROUP BY SearchPhrase \
+              ORDER BY c DESC LIMIT 10",
+            0,
+            vec![0],
+        ),
+        (
+            "SELECT COUNT(*) AS c, SearchPhrase FROM hits GROUP BY SearchPhrase \
+              ORDER BY c DESC, SearchPhrase LIMIT 10",
+            0,
+            vec![0],
+        ),
+        (
+            "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c FROM hits GROUP BY RegionID \
+              ORDER BY c DESC LIMIT 10",
+            1,
+            vec![0],
+        ),
+        // Ties go by the select list's order, not the GROUP BY's.
+        (
+            "SELECT SearchPhrase, SearchEngineID, COUNT(*) AS c FROM hits \
+              GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10",
+            0,
+            vec![1, 0],
+        ),
+        // A key left out of the select list orders nothing: its groups print alike.
+        (
+            "SELECT SearchPhrase, COUNT(*) AS c FROM hits \
+              GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10",
+            0,
+            vec![1],
+        ),
+    ] {
+        assert_eq!(rank(sql), Some((count, ties)), "{sql}");
+    }
+    for sql in [
+        "SELECT SearchPhrase, COUNT(*) AS c FROM hits GROUP BY SearchPhrase \
+          ORDER BY c DESC, SearchPhrase DESC LIMIT 10",
+        "SELECT SUM(AdvEngineID), COUNT(*) AS c FROM hits GROUP BY RegionID \
+          ORDER BY c DESC LIMIT 10",
+        "SELECT SUM(AdvEngineID), RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID \
+          ORDER BY c DESC LIMIT 10",
+    ] {
+        assert_eq!(rank(sql), None, "{sql}");
+    }
 }
 
 #[test]
@@ -667,4 +738,25 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
         write_json_at_root(&mut colocated, &columns, 5).is_err(),
         "a root writes the json once"
     );
+}
+
+#[test]
+fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
+    // A spilled rank holds its kept groups' keys: about 130 KiB for a LIMIT 10 by a string,
+    // 236 KB for Q38's (URL, OFFSET 1000), 521 KB for Q41's (two integers, OFFSET 10000).
+    let Some(reducers) = clickbench_reducers() else {
+        return;
+    };
+    let mut ranked: Vec<&str> = reducers
+        .iter()
+        .filter(|(_, reducer)| hash_reducer(reducer.clone(), true).is_ok_and(|r| r.rank.is_some()))
+        .map(|(label, _)| label.as_str())
+        .collect();
+    ranked.sort_unstable();
+    let mut expected = vec![
+        "Q12", "Q13", "Q14", "Q15", "Q16", "Q30", "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40",
+        "Q41", "D5",
+    ];
+    expected.sort_unstable();
+    assert_eq!(ranked, expected);
 }

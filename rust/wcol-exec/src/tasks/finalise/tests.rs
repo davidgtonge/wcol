@@ -147,6 +147,7 @@ fn another_program_is_not_a_finaliser() {
         skip: 0,
         fetch: None,
         rank: None,
+        ties: Vec::new(),
         group_budget: 0,
         spill: None,
         emit_aggregates: None,

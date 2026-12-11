@@ -39,8 +39,12 @@ export interface PoolWasm {
   /** A Rust `u64`, so a `BigInt` in JS. */
   wcs_sp_read_at_offset(handle: number): bigint;
   wcs_sp_read_at_len(handle: number): number;
-  /** Takes ownership of `ptr` (a `wcs_alloc` buffer) on success and on failure. */
+  /** A claim's or a page copy's read. Takes ownership of `ptr` (a `wcs_alloc` buffer) on success and on failure. */
   wcs_sp_complete_read_at(handle: number, ticket: number, ptr: number, len: number): number;
+  /** Where a scan's read is written, its own buffer; 0 with no last error for a read that has none. */
+  wcs_sp_read_room(handle: number, ticket: number, len: number): number;
+  /** The read's bytes are written where `wcs_sp_read_room` said. */
+  wcs_sp_read_landed(handle: number, ticket: number, len: number): number;
   /** Claim the exposed ReadAt so another can be exposed while it is in flight. */
   wcs_sp_take_read_at(handle: number): void;
   wcs_sp_error_ptr(handle: number): number;
@@ -121,7 +125,7 @@ const POOL_EXPORTS = [
   "wcs_sp_in_ptr", "wcs_sp_in_free", "wcs_sp_in_commit", "wcs_sp_in_end", "wcs_sp_in_absent",
   "wcs_sp_out_len", "wcs_sp_out_ptr", "wcs_sp_out_release", "wcs_sp_out_done",
   "wcs_sp_read_at_ticket", "wcs_sp_read_at_source", "wcs_sp_read_at_offset", "wcs_sp_read_at_len",
-  "wcs_sp_complete_read_at", "wcs_sp_take_read_at", "wcs_sp_error_ptr", "wcs_sp_error_len",
+  "wcs_sp_complete_read_at", "wcs_sp_read_room", "wcs_sp_read_landed", "wcs_sp_take_read_at", "wcs_sp_error_ptr", "wcs_sp_error_len",
   "wcs_sp_spill_op", "wcs_sp_spill_append_len", "wcs_sp_spill_append_ptr",
   "wcs_sp_spill_run_upload_len", "wcs_sp_spill_run_upload_ptr", "wcs_sp_spill_read_slot", "wcs_sp_spill_complete",
   "wcs_sp_is_resident", "wcs_sp_command", "wcs_sp_response_ptr", "wcs_sp_response_len",

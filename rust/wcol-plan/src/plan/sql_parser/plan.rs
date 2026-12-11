@@ -192,6 +192,40 @@ pub fn plan_query<'a>(
     Ok((logical, output))
 }
 
+/// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result
+/// column in `SELECT` order, ascending with NULLs last, as DuckDB orders
+/// `ORDER BY …, 1, 2, …, n`. Rows tied on all of them print the same, so the LIMIT keeps the
+/// same rows whichever scan arrives first. Without a LIMIT, or an ORDER BY, the plan is as
+/// written. A result column that is already a key adds nothing.
+pub fn break_ties_at_limit(
+    mut plan: WcolLogicalPlan,
+    output: &[OutputItem],
+) -> Result<WcolLogicalPlan, PlanError> {
+    let limited = matches!(plan.limit, Some(Limit { fetch: Some(_), .. }));
+    if !limited || plan.sort.is_empty() {
+        return Ok(plan);
+    }
+    for item in output {
+        let target = match item.source {
+            OutputSource::Key(position) => plan
+                .aggregate()
+                .and_then(|agg| agg.group_by.get(position as usize))
+                .map(|&column| SortTarget::Column(column))
+                .ok_or(PlanError::Unsupported("result key is not a group key"))?,
+            OutputSource::Aggregate(index) => SortTarget::Aggregate(index),
+            OutputSource::Column(column) => SortTarget::Column(column),
+        };
+        if plan.sort.iter().all(|key| key.target != target) {
+            plan.sort.push(SortKey {
+                target,
+                descending: false,
+                nulls_first: false,
+            });
+        }
+    }
+    Ok(plan)
+}
+
 fn select_ordinal<'q, 'a>(
     ordinal: i64,
     select: &'q [super::SelectItem<'a>],
@@ -720,6 +754,57 @@ mod tests {
             vec![SortTarget::Aggregate(0), SortTarget::Column(2)]
         );
         assert_eq!(plan.columns, vec![2]);
+    }
+
+    #[test]
+    fn a_limit_breaks_ties_by_every_result_column_in_select_order() {
+        let tied = |sql| {
+            let query = parse_sql_v0(sql).unwrap();
+            let (logical, output) = plan_query(&query, &columns()).unwrap();
+            break_ties_at_limit(logical, &output).unwrap().sort
+        };
+        let key = |target, descending| SortKey {
+            target,
+            descending,
+            nulls_first: false,
+        };
+        // A result column that is already a key adds nothing.
+        assert_eq!(
+            tied("SELECT URL, Income FROM hits ORDER BY Income DESC LIMIT 3"),
+            vec![
+                key(SortTarget::Column(1), true),
+                key(SortTarget::Column(2), false)
+            ]
+        );
+        // `SELECT *` is every column, in table order.
+        assert_eq!(
+            tied("SELECT * FROM hits ORDER BY URL LIMIT 3"),
+            vec![
+                key(SortTarget::Column(2), false),
+                key(SortTarget::Column(0), false),
+                key(SortTarget::Column(1), false)
+            ]
+        );
+        // A grouped query's keys and aggregates, as the select list prints them.
+        assert_eq!(
+            tied(
+                "SELECT SUM(Income) AS s, URL, COUNT(*) AS c FROM hits GROUP BY URL \
+                  ORDER BY c DESC LIMIT 10"
+            ),
+            vec![
+                key(SortTarget::Aggregate(1), true),
+                key(SortTarget::Aggregate(0), false),
+                key(SortTarget::Column(2), false)
+            ]
+        );
+        // Without a LIMIT nothing is cut, and without an ORDER BY there is nothing to tie.
+        for sql in [
+            "SELECT URL, Income FROM hits ORDER BY Income",
+            "SELECT URL, Income FROM hits ORDER BY Income OFFSET 3",
+        ] {
+            assert_eq!(tied(sql), vec![key(SortTarget::Column(1), false)], "{sql}");
+        }
+        assert!(tied("SELECT URL FROM hits LIMIT 3").is_empty());
     }
 
     #[test]

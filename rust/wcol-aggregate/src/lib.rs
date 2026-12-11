@@ -54,6 +54,7 @@ use frame::DecodeError;
 pub use key::Layout;
 use schema::{Keys, Schema};
 use sketch::Arena;
+pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
@@ -99,21 +100,25 @@ pub struct Config {
     pub limit: Limit,
 }
 
-/// The query's LIMIT as the planner gives the reducer: rows to skip, rows to fetch, and the
-/// aggregate whose count ranks the groups (`ORDER BY count DESC`). Every output partial is
-/// labelled with it; inputs' own labels are ignored.
+/// The query's LIMIT as the planner gives the reducer: rows to skip, rows to fetch, the
+/// aggregate whose count ranks the groups (`ORDER BY count DESC`), and the order of groups tied
+/// on it. Every output partial is labelled with it; inputs' own labels are ignored.
 ///
-/// A rank under a limit keeps only the `skip + fetch` groups with the highest count, and holds
-/// that many 8-byte counts to find them, which
-/// [`Reducer::bytes_for`] counts. A host whose budget that exceeds plans the reducer without the
-/// rank: the finalizer cuts the same groups, from more of them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A rank under a limit keeps only the `skip + fetch` first groups in rank order: the highest
+/// count first, then the tie order. It holds that many counts and keys to find them
+/// ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
+/// exceeds plans the reducer without the rank: the finalizer cuts the same groups, from more of
+/// them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limit {
     pub skip: u64,
     pub fetch: Option<u64>,
     /// An index into the schema's aggregates, which must be a COUNT or COUNT(DISTINCT) of a
     /// grouped query.
     pub rank: Option<usize>,
+    /// The output's key parts that order groups of one count, each ascending with NULLs last,
+    /// as the query's ORDER BY does; groups they leave tied go by canonical key.
+    pub ties: Vec<usize>,
 }
 
 /// An operation's identity. 64 bits, so ids never repeat within a job.
@@ -314,6 +319,8 @@ pub enum Invalid {
     StartGroups,
     /// The rank names something other than a COUNT of a grouped query.
     Rank,
+    /// The tie order names a part past the output's key parts.
+    Ties,
     /// A combiner with no partitions to send to.
     Partitions,
     /// A `frame_bytes` past [`stream::MAX_FRAME`], or below a frame of one group with no string
@@ -352,6 +359,7 @@ pub struct ReduceStats {
     pub step_ns: u64,
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
+    pub spill: SpillStats,
     /// The group table at its fullest, and the ids its spills and output sort, one a group.
     pub table: table::TableMemory,
 }
@@ -390,6 +398,7 @@ impl ReduceStats {
         self.other_ns += other.other_ns;
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
+        self.spill.absorb(other.spill);
         self.table.absorb(other.table);
     }
 }
@@ -500,11 +509,13 @@ struct Dims {
     rank: Option<Rank>,
 }
 
-/// Output only the `keep` groups with the highest counts, the count being word `word` of a row.
+/// Output only the `keep` first groups in rank order, the count being word `word` of a row;
+/// spilled, their keys are held in an arena of `arena` bytes.
 #[derive(Clone, Copy)]
 struct Rank {
     word: usize,
     keep: usize,
+    arena: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -581,8 +592,8 @@ enum Sink {
 /// What the final pass does with its groups.
 #[derive(Clone, Copy)]
 enum Stage {
-    /// Pass A of a ranked output: each group's count goes into `ws.top[..len]`.
-    Counts { len: usize },
+    /// Pass A of a ranked output: each group's count and key is offered to `ws.kept`.
+    Counts { round: rank::Round },
     /// Output frames of the groups `cut` admits.
     Frames { cut: rank::Cut },
 }
@@ -698,14 +709,23 @@ struct Workspace {
     /// While merging, the inputs with a record buffered, as a min-heap of their next keys
     /// (oldest run first on ties); its length is [`Merge::heap_len`].
     heap: Box<[spill::Entry]>,
-    /// The highest counts seen by a ranked final pass A: [`Rank::keep`] of them, or none.
+    /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
     top: Box<[u64]>,
+    /// The first groups in rank order of a ranked final pass, and their keys' arena: their
+    /// counts, and where their keys lie in `arena` ([`rank`]). Empty without a rank.
+    kept: Box<[rank::Kept]>,
+    arena: Box<[u8]>,
 }
 
 impl Config {
     /// The schema of the output frames: [`Config::emit`], or the schema's output.
     pub fn written(&self) -> &Schema {
         self.emit.as_ref().unwrap_or(self.schema.output())
+    }
+
+    /// The order of groups tied on the rank's count ([`Limit::ties`]).
+    fn ties(&self) -> rank::Ties<'_> {
+        rank::Ties::new(self.schema.output(), &self.limit.ties)
     }
 
     /// The least `frame_bytes`: a frame of one widest group, as written
@@ -743,6 +763,17 @@ impl Reducer {
         bytes(config, &d, opening(config, &config.schema), 0)
     }
 
+    /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
+    /// [`Reducer::floor_bytes`] alike: `keep` counts to cut resident groups, and `keep` groups
+    /// with their keys' arena for a final pass over complete ones ([`rank`]). 0 without a cut.
+    pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
+        let per_group = size_of::<u64>() + size_of::<rank::Kept>();
+        match dims(config)?.rank {
+            Some(cut) => add(mul(cut.keep, per_group)?, cut.arena),
+            None => Ok(0),
+        }
+    }
+
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
@@ -769,6 +800,8 @@ impl Reducer {
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
+            kept: filled(dims.rank.map_or(0, |rank| rank.keep), rank::Kept::default())?,
+            arena: filled(dims.rank.map_or(0, |rank| rank.arena), 0)?,
         };
         Ok(Self {
             dims,
@@ -921,6 +954,7 @@ fn next_size(have: usize, most: usize, factor: usize) -> usize {
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     if have >= most {
+        r.stats.spill.at_size += 1;
         return spill::start_spill(r, Then::Receive);
     }
     let to = next_size(have, most, r.config.growth_factor as usize);
@@ -1038,6 +1072,8 @@ fn bytes(
             size_of::<run::Cursor>() + size_of::<spill::Entry>(),
         ),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
+        (d.rank.map_or(0, |rank| rank.keep), size_of::<rank::Kept>()),
+        (1, d.rank.map_or(0, |rank| rank.arena)),
         (1, growth),
     ];
     let total = parts
@@ -1079,11 +1115,14 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.sketch_bytes < s.max_sketch_bytes() {
         return Err(invalid(Invalid::SketchBytes));
     }
-    let limit = config.limit;
+    let limit = &config.limit;
     if let Some(rank) = limit.rank {
         if !out.grouped() || out.aggs().get(rank) != Some(&agg::Agg::Count) {
             return Err(invalid(Invalid::Rank));
         }
+    }
+    if limit.ties.iter().any(|&part| part >= out.key_parts()) {
+        return Err(invalid(Invalid::Ties));
     }
     let written = config.written();
     if config.emit.is_some() && !pads(out, written) {
@@ -1118,7 +1157,8 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
             let keep = u64::from(label.offset) + u64::from(label.limit);
             let keep = usize::try_from(keep).map_err(|_| ConfigError::TooLarge)?;
             let word = agg::row_words(&s.aggs()[..agg]);
-            (keep > 0).then_some(Rank { word, keep })
+            let arena = rank::arena_bytes(out, keep).ok_or(ConfigError::TooLarge)?;
+            (keep > 0).then_some(Rank { word, keep, arena })
         }
         _ => None,
     };
@@ -1249,6 +1289,7 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
         Event::Refused(op) => match r.pending {
             Some((pending, Io::Grow { .. })) if pending == op => {
                 r.pending = None;
+                r.stats.spill.refused += 1;
                 spill::start_spill(r, Then::Receive)?;
             }
             // Only a growth may be refused: a refused write or read failed.

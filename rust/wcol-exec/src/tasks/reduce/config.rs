@@ -93,6 +93,7 @@ pub fn config(
         skip: program.skip,
         fetch: program.fetch,
         rank: program.rank.map(|aggregate| aggregate as usize),
+        ties: program.ties.iter().map(|&part| part as usize).collect(),
     };
     let inputs = program.producer_count as usize;
     let output = Output { frame_bytes, emit };

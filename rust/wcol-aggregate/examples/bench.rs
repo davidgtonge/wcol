@@ -280,6 +280,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
         skip,
         fetch: Some(fetch),
         rank: Some(0),
+        ties: Vec::new(),
     };
     vec![
         base("few groups, hot keys", 200, 1.0),
@@ -404,7 +405,7 @@ fn main() {
             false => groups.saturating_mul(schema.max_sketch_bytes()),
         };
         let config = wcol_aggregate::Config {
-            limit: shape.limit,
+            limit: shape.limit.clone(),
             sketch_bytes,
             ..planned
         };
@@ -442,7 +443,7 @@ fn main() {
             let uncut = wcol_aggregate::Config {
                 limit: Limit {
                     rank: None,
-                    ..shape.limit
+                    ..shape.limit.clone()
                 },
                 ..config.clone()
             };

@@ -1,0 +1,268 @@
+//! A LIMIT that cuts through tied rows keeps the same rows whichever scan arrives first: after
+//! the query's own ORDER BY keys, rows compare by every result column in `SELECT` order,
+//! ascending, NULLs last, as DuckDB orders `ORDER BY …, 1, 2, …, n`
+//! (`wcol_plan::plan::sql_parser::break_ties_at_limit`). The DuckDB queries below spell that
+//! order out, as the ClickBench oracle does. A late read is the exception: it picks its rows by
+//! the query's own keys alone.
+//!
+//! `tests/fixtures/ties/duckdb_ties.parquet`, written by DuckDB: 6 144 rows in three row
+//! groups of 2 048, columns `e` BIGINT (the order key, NULL on two rows), `s` VARCHAR, `n`
+//! BIGINT, `g` VARCHAR and `x` BIGINT.
+//! - Ten rows share the smallest `e` (0) across all three row groups, their `s` in an order no
+//!   scan reads them in: '' twice, 'ab' twice, 'alpha', 'b', 'beta', 'zeta', 'Ålpha' (after
+//!   'z' in bytes) and NULL, with `n` from -7 to 9.
+//! - Four share the largest `e` (99 999), one with a NULL `s`.
+//! - Six groups of `g` ('', 'ab', 'b', 'c', 'Ålpha' and NULL) tie at `SUM(x) = 100` behind
+//!   'top' (500), each group's rows in one or two row groups, their `MIN(n)` in another order.
+//! - `k` BIGINT and `v` VARCHAR count ties where a group key's canonical bytes sort otherwise:
+//!   `k` -3, 2 and 7 three times each (negative integers after positive ones in bytes), `v`
+//!   'abc', 'b' and 'zz' (shorter strings first in bytes), and (`k`, `v`) pairs (-9, 'w'),
+//!   (1, 'x'), (1, NULL) and (NULL, 'x') twice each (bytes put the NULL `k` before the NULL
+//!   `v`). The other rows' `k` and `v` are distinct, so a reducer of a small target spills.
+
+#[path = "../common/duckdb.rs"]
+mod duckdb;
+#[path = "../common/jobs.rs"]
+mod jobs;
+
+use duckdb::duckdb_answers;
+use jobs::{executors, fixture_path, hits_subset_path, json_job, json_rows, native_answer};
+use wcol::run_native::{run_native, Source};
+use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_plan::plan::job_plan::JobPlan;
+use wcol_plan::plan::late_rows::plan_late_pick;
+use wcol_plan::plan::physical_plan::OpKind;
+use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
+
+const TIES: &str = "ties/duckdb_ties.parquet";
+
+/// Row top-k: each query, then DuckDB's with its ties broken by every result column.
+const ROWS: [(&str, &str); 6] = [
+    (
+        "SELECT s, n FROM t ORDER BY e LIMIT 5",
+        "SELECT s, n FROM t ORDER BY e, 1, 2 LIMIT 5",
+    ),
+    // Q24's shape: one printed column, filtered on itself.
+    (
+        "SELECT s FROM t WHERE s <> '' ORDER BY e LIMIT 6",
+        "SELECT s FROM t WHERE s <> '' ORDER BY e, 1 LIMIT 6",
+    ),
+    // The tenth tied row is the NULL one: NULLs last leaves it out.
+    (
+        "SELECT s FROM t ORDER BY e LIMIT 9",
+        "SELECT s FROM t ORDER BY e, 1 LIMIT 9",
+    ),
+    // Negative numbers first.
+    (
+        "SELECT n, s FROM t ORDER BY e LIMIT 3",
+        "SELECT n, s FROM t ORDER BY e, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT s, n FROM t ORDER BY e DESC LIMIT 3",
+        "SELECT s, n FROM t ORDER BY e DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT s, n FROM t ORDER BY e LIMIT 4 OFFSET 3",
+        "SELECT s, n FROM t ORDER BY e, 1, 2 LIMIT 4 OFFSET 3",
+    ),
+];
+
+/// GROUP BY top-k by a sum, which every reducer sends whole to the finaliser.
+const GROUPS: [(&str, &str); 3] = [
+    (
+        "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC LIMIT 4",
+        "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 4",
+    ),
+    // The key is not printed: ties go by the first printed column, not by the key.
+    (
+        "SELECT MIN(n) AS m, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC LIMIT 3",
+        "SELECT MIN(n) AS m, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC LIMIT 3 OFFSET 2",
+        "SELECT g, SUM(x) AS total FROM t GROUP BY g ORDER BY total DESC, 1, 2 LIMIT 3 OFFSET 2",
+    ),
+];
+
+/// GROUP BY top-k by a count, which every reducer ranks: it sends only its first groups in rank
+/// order, the count's ties going by the group keys in select order. Each query cuts through
+/// groups that canonical key bytes would order otherwise.
+const RANKED: [(&str, &str); 6] = [
+    (
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 3",
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 3",
+    ),
+    (
+        "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC LIMIT 4",
+        "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC, 1, 2, 3 LIMIT 4",
+    ),
+    // Ties go by `v`, then `k`: the select list's order, not the GROUP BY's.
+    (
+        "SELECT v, k, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC LIMIT 4",
+        "SELECT v, k, COUNT(*) AS c FROM t GROUP BY k, v ORDER BY c DESC, 1, 2, 3 LIMIT 4",
+    ),
+    (
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 2 OFFSET 2",
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, 1, 2 LIMIT 2 OFFSET 2",
+    ),
+    // The NULL group ties with 'w' at the cut: NULLs last leaves it out.
+    (
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 3 OFFSET 3",
+        "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 3 OFFSET 3",
+    ),
+];
+
+/// Two reducers whose group target is the least, so that each spills.
+const SPILLED: &str =
+    r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#;
+
+/// How many of `plan`'s tasks run `program`.
+fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
+    let JobPlan::Json {
+        exec: ExecutionPlan::Graph { tasks, .. },
+        ..
+    } = plan
+    else {
+        panic!("expected a json graph");
+    };
+    tasks.iter().filter(|task| program(&task.program)).count()
+}
+
+/// Every query of `queries` gives DuckDB's rows, in order, for each of `plans` (nodes and job
+/// hints) on every executor: tier order, seeds that pick tasks and delay reads at random, and
+/// threads.
+fn check(golden: &str, queries: &[(&str, &str)], plans: &[(u32, &str)]) {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let duck: Vec<&str> = queries.iter().map(|(_, duck)| *duck).collect();
+    let answers = duckdb_answers(&fixture_path(TIES), golden, &duck);
+    for ((sql, _), expected) in queries.iter().zip(&answers) {
+        let expected = json_rows(expected, false);
+        for &(nodes, hints) in plans {
+            let plan = json_job(&file, sql, nodes, hints);
+            for executor in executors() {
+                let rows = json_rows(&native_answer(&file, &plan, executor), false);
+                assert_eq!(rows, expected, "{sql} on {nodes}{hints}, {executor:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_row_topk_keeps_the_same_tied_rows_on_every_executor() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    // Three scans claim the three row groups, so the tied rows reach the root in the order
+    // the scans finish.
+    let scans = |sql| {
+        tasks(&json_job(&file, sql, 3, ""), |p| {
+            matches!(p, TaskProgram::Scan(_))
+        })
+    };
+    assert_eq!(scans(ROWS[0].0), 3);
+    check("limit_ties_rows", &ROWS, &[(1, ""), (3, "")]);
+}
+
+#[test]
+fn a_group_topk_keeps_the_same_tied_groups_on_every_executor() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let reducers = |sql| {
+        let plan = json_job(&file, sql, 3, r#","hashReducers":2"#);
+        tasks(&plan, |p| matches!(p, TaskProgram::Reducer(_)))
+    };
+    assert_eq!(reducers(GROUPS[0].0), 2);
+    check(
+        "limit_ties_groups",
+        &GROUPS,
+        &[(1, ""), (3, ""), (3, r#","hashReducers":2"#)],
+    );
+}
+
+#[test]
+fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let ties: [&[u32]; 6] = [&[0], &[0], &[0, 1], &[1, 0], &[0], &[0]];
+    for ((sql, _), ties) in RANKED.iter().zip(ties) {
+        let ranks = |plan: &JobPlan| {
+            let JobPlan::Json {
+                exec: ExecutionPlan::Graph { tasks, .. },
+                ..
+            } = plan
+            else {
+                panic!("expected a json graph");
+            };
+            let ranks = tasks.iter().filter_map(|task| match &task.program {
+                TaskProgram::Reducer(reducer) => Some((reducer.rank, reducer.ties.clone())),
+                _ => None,
+            });
+            ranks.collect::<Vec<_>>()
+        };
+        let ranked = vec![(Some(0), ties.to_vec()); 2];
+        assert_eq!(ranks(&json_job(&file, sql, 3, SPILLED)), ranked, "{sql}");
+    }
+    let resident = r#","hashReducers":2"#;
+    for (hints, spills) in [(resident, false), (SPILLED, true)] {
+        let JobPlan::Json { exec, .. } = json_job(&file, RANKED[0].0, 3, hints) else {
+            panic!("expected a json plan");
+        };
+        for executor in executors() {
+            let run = run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
+                Vec::new()
+            })
+            .unwrap();
+            assert_eq!(run.spilled_bytes > 0, spills, "{hints}, {executor:?}");
+        }
+    }
+    check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
+}
+
+/// A late read picks its rows by the query's own ORDER BY keys and reads back the rest. Its pick
+/// does not break ties by the result columns, which would read every printed column in the
+/// pick, the pass a late read exists to narrow: rows tied on those keys at the cut can differ
+/// from DuckDB's.
+#[test]
+fn a_late_read_picks_by_the_querys_own_keys() {
+    let (_, footer) = wcol_parquet::open_plan(&hits_subset_path()).unwrap();
+    let objects = [("hits", &footer)];
+    let config = PhysicalPlannerConfig::for_coordinator(32);
+    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let (_, plan, columns) = plan_late_pick(q23, &objects, 32_768, &config)
+        .unwrap()
+        .expect("Q23 is read late");
+    let column = |name: &str| {
+        footer
+            .leaves
+            .iter()
+            .position(|leaf| leaf.name == name)
+            .unwrap()
+    };
+    let event_time = SortKey {
+        target: SortTarget::Column(column("EventTime") as u32),
+        descending: false,
+        nulls_first: false,
+    };
+    let mut sorts = 0;
+    for op in &plan.operators {
+        match &op.kind {
+            OpKind::Sort { keys } | OpKind::TopK { keys, .. } => {
+                assert_eq!(keys, std::slice::from_ref(&event_time), "{:?}", op.kind);
+                sorts += 1;
+            }
+            OpKind::Decode { groups } => {
+                let mut decoded: Vec<&str> = groups
+                    .iter()
+                    .flat_map(|group| &group.columns)
+                    .filter(|&&leaf| leaf != columns[0].column)
+                    .map(|&leaf| footer.leaves[leaf as usize].name.as_str())
+                    .collect();
+                decoded.sort_unstable();
+                decoded.dedup();
+                assert_eq!(decoded, ["EventTime", "URL"]);
+            }
+            _ => {}
+        }
+    }
+    assert!(sorts > 0, "the pick sorts");
+}

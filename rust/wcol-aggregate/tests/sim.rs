@@ -170,9 +170,11 @@ impl Keys {
 
     /// Group `a`'s key; `rng` picks the parts that vary between nodes.
     fn key(self, rng: &mut Rng, a: usize) -> Vec<PartialKeyPart> {
-        let int = match a % 17 {
-            0 => PartialKeyPart::Null,
-            _ => PartialKeyPart::Int(a as i128),
+        // Odd groups' integers are negative: their canonical bytes sort after every positive.
+        let int = match (a % 17, a % 2) {
+            (0, _) => PartialKeyPart::Null,
+            (_, 0) => PartialKeyPart::Int(a as i128),
+            _ => PartialKeyPart::Int(-(a as i128)),
         };
         match self {
             Keys::Numeric => {
@@ -422,10 +424,12 @@ fn oracle(aggs: &[Agg], payloads: &[PartialSnapshot]) -> (Summary, u64) {
     (summary, merged.passed_rows)
 }
 
-/// The groups of `all` a reducer under `limit` outputs: with a rank
-/// and a limit below `u32::MAX`, the `offset + limit` (each clamped to `u32`) with the highest
-/// count, ties going to the smaller canonical key; every group when that is 0 or covers them.
-fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
+/// The groups of `all` a reducer under `limit` outputs: with a rank and a limit below
+/// `u32::MAX`, the `offset + limit` (each clamped to `u32`) first in rank order; every group
+/// when that is 0 or covers them. Rank order is the highest count first, then each part of the
+/// tie order ascending with NULLs last (integers signed, floats in DuckDB's order, strings by
+/// bytes), then the smaller canonical key.
+fn ranked(keys: Keys, all: &Summary, limit: &Limit) -> Summary {
     let clamp = |n: u64| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
     let (Some(rank), Some(fetch)) = (limit.rank, limit.fetch.map(clamp)) else {
         return all.clone();
@@ -436,14 +440,42 @@ fn ranked(keys: Keys, all: &Summary, limit: Limit) -> Summary {
     }
     let mut order: Vec<_> = all
         .iter()
-        .map(|(key, stats)| (std::cmp::Reverse(stats[rank].0), keys.canonical(key), key))
+        .map(|(key, stats)| {
+            let ties = tie_values(&limit.ties, key);
+            (
+                std::cmp::Reverse(stats[rank].0),
+                ties,
+                keys.canonical(key),
+                key,
+            )
+        })
         .collect();
     order.sort();
     order
         .into_iter()
         .take(keep as usize)
-        .map(|(_, _, key)| (key.clone(), all[key].clone()))
+        .map(|(.., key)| (key.clone(), all[key].clone()))
         .collect()
+}
+
+/// `key`'s parts `parts`, each as it sorts: NULL last, then its value.
+fn tie_values(parts: &[usize], key: &[PartialKeyPart]) -> Vec<(bool, i128, u64, Vec<u8>)> {
+    let value = |part: &PartialKeyPart| match part {
+        PartialKeyPart::Null => (true, 0, 0, Vec::new()),
+        PartialKeyPart::Int(v) => (false, *v, 0, Vec::new()),
+        PartialKeyPart::Float(bits) => (false, 0, float_order(*bits), Vec::new()),
+        PartialKeyPart::Bytes(b) => (false, 0, 0, b.clone()),
+    };
+    parts.iter().map(|&p| value(&key[p])).collect()
+}
+
+/// DuckDB's DOUBLE order as a `u64`, as the finalizer sorts: `-0.0` with `0.0`, NaN last.
+fn float_order(bits: u64) -> u64 {
+    let bits = one_float(f64::from_bits(bits)).to_bits();
+    match bits >> 63 {
+        1 => !bits,
+        _ => bits | 1 << 63,
+    }
 }
 
 /// The output of a reducer of `schema`: Partial frames, read as the oracle reads them, then
@@ -1394,7 +1426,12 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let limit = |skip, fetch, rank| Limit { skip, fetch, rank };
+    let limit = |skip, fetch, rank| Limit {
+        skip,
+        fetch,
+        rank,
+        ties: Vec::new(),
+    };
     let cases = [
         (Limit::default(), NO_LABEL),
         (limit(1000, Some(10), Some(0)), (10, 1000, true)),
@@ -1409,10 +1446,10 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
         // Resident, then spilling.
         for groups in [100_000, 20] {
             let mut c = config(grouped_schema(), 2, groups, 64, 4);
-            c.limit = limit;
+            c.limit = limit.clone();
             let (out, _) = run(c, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
             let (got, passed, frames) = read_output(&grouped_schema(), &out);
-            let expect = ranked(Keys::Numeric, &expect, limit);
+            let expect = ranked(Keys::Numeric, &expect, &limit);
             assert_same(&got, &expect, &format!("{limit:?}, {groups} groups"));
             assert_eq!(passed, expect_passed);
             assert_eq!(
@@ -1437,6 +1474,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         skip,
         fetch,
         rank: Some(0),
+        ties: Vec::new(),
     };
     let limits = [
         limit(0, Some(10)),
@@ -1453,9 +1491,9 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
     // Where nothing is cut (`keep` 0, a limit past `u32`, or none), nothing is held for
     // the cut.
     let unranked = config(grouped_schema(), 3, 100, 64, 8);
-    for limit in [limits[4], limits[6], limits[7]] {
+    for limit in [&limits[4], &limits[6], &limits[7]] {
         let c = Config {
-            limit,
+            limit: limit.clone(),
             ..unranked.clone()
         };
         assert_eq!(
@@ -1465,7 +1503,14 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         );
     }
     let aggs = grouped_aggs();
-    for (seed, keys) in [Keys::Numeric, Keys::Strings].into_iter().enumerate() {
+    // Each schema's tie orders: none, leaving ties to canonical bytes; every part in order;
+    // and parts out of order. Negative integers, NULLs in each part, `-0.0` and NaN, and
+    // strings of different lengths sort otherwise by their bytes.
+    let orders: [(Keys, &[&[usize]]); 2] = [
+        (Keys::Numeric, &[&[], &[0, 1], &[1, 0]]),
+        (Keys::Strings, &[&[], &[0, 1, 2], &[2, 1]]),
+    ];
+    for (seed, (keys, orders)) in orders.into_iter().enumerate() {
         let mut rng = Rng(90 + seed as u64);
         // Few rows per group, so many groups tie on count at every cutoff.
         let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 3, 200, 400)).collect();
@@ -1474,15 +1519,21 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         // (groups, io, fan_in): resident; spilled into one final pass; spilled into several.
         for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
-            for (i, &limit) in limits.iter().enumerate() {
-                let mut c = config(keys.schema(), 3, groups, io, fan_in);
-                c.limit = limit;
-                let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
-                let (got, passed, _) = read_output(&keys.schema(), &out);
-                let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
-                assert_same(&got, &ranked(keys, &all, limit), &case);
-                assert_eq!(passed, expect_passed, "{case}");
-                assert_eq!(groups < all.len(), stats.reads > 0, "{case}: spilled?");
+            for (i, limit) in limits.iter().enumerate() {
+                for &ties in orders {
+                    let limit = Limit {
+                        ties: ties.to_vec(),
+                        ..limit.clone()
+                    };
+                    let mut c = config(keys.schema(), 3, groups, io, fan_in);
+                    c.limit = limit.clone();
+                    let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
+                    let (got, passed, _) = read_output(&keys.schema(), &out);
+                    let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
+                    assert_same(&got, &ranked(keys, &all, &limit), &case);
+                    assert_eq!(passed, expect_passed, "{case}");
+                    assert_eq!(groups < all.len(), stats.reads > 0, "{case}: spilled?");
+                }
             }
         }
     }
@@ -1506,19 +1557,60 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
         skip: 0,
         fetch: Some(keep as u64),
         rank: Some(0),
+        ties: vec![0, 1],
     };
     for groups in [100_000, 300] {
         let mut c = config(grouped_schema(), 1, groups, 64, 8);
-        c.limit = limit;
+        c.limit = limit.clone();
         let (out, _) = run(c, vec![bytes.clone()], 2, 9_000, NEVER).unwrap();
         let (got, _, frames) = read_output(&grouped_schema(), &out);
         assert!(frames > 2, "{frames} frames");
         assert_same(
             &got,
-            &ranked(Keys::Numeric, &all, limit),
+            &ranked(Keys::Numeric, &all, &limit),
             &format!("{groups}"),
         );
     }
+}
+
+#[test]
+fn a_rank_whose_tied_keys_outgrow_its_arena_keeps_them_in_rounds() {
+    // Every group ties, its first part 2,000 bytes longer: 100 such keys are more than the
+    // arena plans, so a spilled pass A keeps them over several rounds, each merging the runs
+    // again.
+    let mut rng = Rng(14);
+    let mut snap = snapshot(&mut rng, Keys::Strings, 1_000, 1 << 30);
+    for group in &mut snap.groups {
+        group.stats[0] = int_stat(1, 1);
+        if let PartialKeyPart::Bytes(first) = &mut group.key[0] {
+            first.splice(0..0, [b'w'; 2_000]);
+        }
+    }
+    let schema = Keys::Strings.schema();
+    let (bytes, payloads) = stream_of(&schema, vec![snap]);
+    let (all, _) = oracle(&grouped_aggs(), &payloads);
+    let limit = |fetch| Limit {
+        skip: 0,
+        fetch: Some(fetch),
+        rank: Some(0),
+        ties: vec![2, 0, 1],
+    };
+    let mut reads = Vec::new();
+    for fetch in [1, 100] {
+        for groups in [100_000, 300] {
+            let mut c = config(schema.clone(), 1, groups, 64, 8);
+            c.limit = limit(fetch);
+            let (out, stats) = run(c, vec![bytes.clone()], 4, 9_000, NEVER).unwrap();
+            let (got, ..) = read_output(&schema, &out);
+            let expect = ranked(Keys::Strings, &all, &limit(fetch));
+            assert_same(&got, &expect, &format!("{fetch} of {groups} groups"));
+            reads.push(stats.reads);
+        }
+    }
+    let [_, one_round, _, rounds] = reads[..] else {
+        unreachable!()
+    };
+    assert!(rounds > one_round, "{rounds} reads against {one_round}");
 }
 
 #[test]
@@ -1557,15 +1649,16 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
         skip: 4,
         fetch: Some(20),
         rank: Some(1),
+        ties: Vec::new(),
     };
     for groups in [100_000, 50] {
         let mut c = config(schema.clone(), 1, groups, 64, 8);
-        c.limit = limit;
+        c.limit = limit.clone();
         let (out, _) = run(c, vec![bytes.clone()], 3, 9_000, NEVER).unwrap();
         let (got, ..) = read_output(&schema, &out);
         assert_same(
             &got,
-            &ranked(Keys::Numeric, &all, limit),
+            &ranked(Keys::Numeric, &all, &limit),
             &format!("{groups}"),
         );
     }
@@ -1905,10 +1998,13 @@ fn distinct_oracle(payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
 #[test]
 fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     let unranked = Limit::default();
+    // Ties go by the second group part, then the first: a NULL or negative integer, a float, a
+    // string.
     let top = Limit {
         skip: 3,
         fetch: Some(10),
         rank: Some(0),
+        ties: vec![1, 0],
     };
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings]
         .into_iter()
@@ -1926,14 +2022,14 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
         let (all, expect_passed, all_pairs) = distinct_oracle(&payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         let limits = match pairs.groups() {
-            Some(_) => vec![unranked, top],
-            None => vec![unranked],
+            Some(_) => vec![unranked.clone(), top.clone()],
+            None => vec![unranked.clone()],
         };
         // (groups, io, fan_in): resident; spilled into one final pass; and into several.
         for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
-            for (i, &limit) in limits.iter().enumerate() {
+            for (i, limit) in limits.iter().enumerate() {
                 let mut c = config(pairs.schema(), 3, groups, io, fan_in);
-                c.limit = limit;
+                c.limit = limit.clone();
                 let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
                 let (got, passed, _) = read_output(&pairs.schema(), &out);
                 let case = format!("{pairs:?}, {limit:?}, {groups} groups, fan_in {fan_in}");
@@ -2265,6 +2361,7 @@ fn a_rank_cannot_name_an_approx_distinct() {
         skip: 0,
         fetch: Some(10),
         rank: Some(rank),
+        ties: Vec::new(),
     };
     c.limit = rank(1);
     assert!(Reducer::bytes_for(&c).is_ok());
@@ -2317,6 +2414,7 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
                 skip: 9,
                 fetch,
                 rank: count.filter(|_| schema.grouped()),
+                ties: Vec::new(),
             };
             let opened = |c: Config| {
                 let before = live_bytes();

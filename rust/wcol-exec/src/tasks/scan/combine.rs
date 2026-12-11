@@ -553,6 +553,12 @@ fn route(group_by: &[u32]) -> Route {
     }
 }
 
+/// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
+/// ([`Combiner::bytes_for`]): a scan's floor counts both.
+pub fn keying_bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
+    Keyed::bytes(config, batch_rows)
+}
+
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner
 /// checks, and what the task opens.
 pub fn config(
@@ -912,18 +918,33 @@ fn combine_error(error: CombineError, inputs: &Inputs) -> String {
 }
 
 impl Keyed {
-    fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
+    /// The longest key a frame holds, and the bytes a segment's keys take at most.
+    fn key_room(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> (usize, usize) {
         let longest = schema.max_key_bytes_in(config.frame_bytes - HEADER_BYTES);
         let strings = match schema.string_parts() {
             0 => 0,
             _ => longest + STRING_KEY_BYTES,
         };
+        (longest, batch_rows * schema.key_fixed() + strings)
+    }
+
+    /// The most [`Keyed::new`]'s keying holds: its batch's buffers, and its dictionary-id
+    /// cache twice over, as a new one is made before the old goes (`bind`, `grow_hash`).
+    fn bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
+        let (_, keys) = Self::key_room(&config.schema, config, batch_rows);
+        // `kept`, `key_offsets`, then `key_entries`, `refs`, `ids` and `groups`.
+        let words = batch_rows.div_ceil(32) + (batch_rows + 1) + 4 * batch_rows;
+        words * size_of::<u32>() + keys + 2 * DICT_CACHE_BYTES
+    }
+
+    fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
+        let (longest, keys) = Self::key_room(schema, config, batch_rows);
         Self {
             longest,
             key_parts: schema.key_parts(),
             kept: vec![0; batch_rows.div_ceil(32)].into(),
             key_offsets: vec![0; batch_rows + 1].into(),
-            keys: vec![0; batch_rows * schema.key_fixed() + strings].into(),
+            keys: vec![0; keys].into(),
             n_keys: 0,
             key_entries: vec![NO_ENTRY; batch_rows].into(),
             refs: vec![NO_KEY; batch_rows].into(),

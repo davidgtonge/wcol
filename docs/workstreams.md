@@ -6,21 +6,22 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round one (A to F) and round two (B, C, D, F and G) merged (2026-12-10), not pushed.
+Local `main` after rounds one and two, and round three's D, B, G, S and F merged (2026-12-11), not pushed.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 39,253 lines (38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 834 pass |
+| Production Rust (`npm run loc`) | 39,885 lines (39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 843 pass, 3 ignored |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 908,651 bytes, 352,619 gzipped: C's physical widths and run reads add 28,145 (880,506 before) |
-| Native bench, 500k subset, one thread | 410 ms; DuckDB 277 ms (1.48 times), load 4.4 falling; peaks summed 643 MiB |
-| Native bench, 2M subset, one thread | 1,904 ms; DuckDB 1,258 ms (1.51 times), load 4.0 falling; peaks summed 1,862 MiB, largest 293 |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 903,385 bytes, 353,768 gzipped (908,651 after round two; 880,506 before C's widths) |
+| Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
+| Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
 | Full hits, 100M rows, 4 threads, 2 GiB budget (G) | 33/33 run; 37.5 GiB spilled; 620 MiB peak resident; 764 grants; answers match DuckDB's cached ones (Q24 by a tie, below) |
 | 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
 | Full hits against DuckDB 1.3.2, both at 2 GiB and 4 threads, planner defaults (2026-12-10, load 2 to 5.5) | 33/33 in both; WCOL 55.3 s, DuckDB 25.3 s; WCOL spilled on 14 queries (28.1 GiB written), DuckDB on 3 (6.9 GiB peak temporary files); largest resident 2,281 and 2,750 MiB. Q32 and Q33 are half of WCOL's time. Driver: one process per engine and query, killed past 6 GiB resident |
+| The same, remeasured alike (S, `scripts/native-vs-duckdb.ts`) | WCOL writes 3.9 times DuckDB's spill bytes and holds 2.5 times its peak temporary bytes. WCOL's resident over 2 GiB was freed allocator pages kept between runs; with every allocation counted (G), its engine memory peaks at 2,036 of 2,048 MiB and its footprint at 1,903 MiB |
 
 Timings are sums of per-query medians of three runs, timed with allocation counting off;
 peaks come from one counted run. At one thread a task opens when it first runs, after earlier
@@ -58,7 +59,7 @@ buffer cycle in `run_native`) is in `docs/native-host.md` §4 and stage 1.
 
 | # | Where | Status |
 | --- | --- | --- |
-| 1 | Scan reads: the host's read copied into the scanner's read buffer | done natively (A); Workers still copy through `complete_read` |
+| 1 | Scan reads: the host's read copied into the scanner's read buffer | done natively (A) and on Workers (B, `079ffbc`); one copy from the JS heap into Wasm memory stays |
 | 2 | Frame input: a port's input slot copied into the reducer's or finaliser's stream buffer | done (A, and B's frame cutting): nothing is carried |
 | 3 | Reducer output: encoded in the reducer's frame workspace, then copied into the port slot | done (B) |
 | 4 | Row egress: kept rows from an owned batch into a `Vec` per frame, then into the slot | done (B) |
@@ -94,6 +95,9 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
 - **Merged:** B (`f18364c`); C (`ab76304`); D (`22aa7a5`, floors `159cdec`); F (`2a3ff56`); G
   (steps 1 to 4 `53ddf03`, grants `9db18fa`, parallel open and timing `09df54e`). G now owns
   the two bench scripts.
+- **Merged in round three (2026-12-11):** D's ties (`affb75a`), B's copies and cleanup (`0928673`),
+  G's accounting and footprint (`d552324`), S's spill counters and driver (`e256318`), F's reducer
+  counts (`e69376e`). M and H merge `main` and resolve before theirs.
 - **Left from round two's findings:**
   - each open takes about 2.7 times as long when ten run at once, with counting off too;
     unexplained (G);
@@ -106,12 +110,19 @@ only the floors tasks open with. Measure against `main` at the commit that adds 
     chunk, so Q23's read-back is bound by decompression (C): smaller pages or page indexes;
   - a top-k scan that fits in one pass by reading ahead less is still planned with a late
     second pass (C; the planner's).
-- **Ties at a LIMIT.** The oracle breaks ties by every output column, assuming WCOL keeps the
-  smallest output values among tied rows. WCOL's row sort keeps input order among equal keys
-  (`kernels/sort/mod.rs`), so when ties straddle the cut, which rows come back can depend on
-  which scan arrives first. On full hits, Q24 (`ORDER BY EventTime LIMIT 10`) keeps 6 of 8
-  tied rows that differ from DuckDB's 6. Undecided: break ties by output columns in WCOL, or
-  have the oracle accept any rows of the tied group.
+- **Ties at a LIMIT.** WCOL's row sort keeps input order among equal keys
+  (`kernels/sort/mod.rs`), so when ties straddled the cut, which rows came back depended on
+  which scan arrived first: on full hits, Q24 (`ORDER BY EventTime LIMIT 10`) kept 6 of 8 tied
+  rows that differed from DuckDB's 6. Decided and built (D): after a LIMIT's ORDER BY keys,
+  rows compare by every result column in select order, ascending, NULLs last, as the oracle
+  orders them (`sql_parser::break_ties_at_limit`). Row top-k and the finalizer's GROUP BY top-k
+  sort by them, and reducers that rank a count cut the groups tied at their threshold in the
+  same order, resident or spilled (`limit-and-rank.md`). Q24 now matches DuckDB's rows. **One
+  path still differs: a late read** (`late_rows`, Q23's shape: a wide `SELECT` whose printed
+  columns are read back by row id) picks its rows by the query's own ORDER BY keys alone, so
+  when rows tie on those keys at the cut, which of them come back still depends on scan order
+  and can differ from DuckDB's. Breaking those ties in the pick would read every printed column,
+  the pass a late read exists to avoid. Handling it (part 3 of D's tie design) is held.
 - Not this round: the multiprocess host (after F's measurements); JSON at the root for row
   graphs with two scans; Workers' copy of scan reads.
 - **The milestone's data:** ClickBench's full `hits.parquet`, downloaded on 2026-12-10 (path
@@ -138,6 +149,20 @@ production algorithm follows a report the coordinating session has taken to the 
 | Multiprocess host | M (new) | a new module beside `run_native` and its bin | Several processes, each with several worker threads, placed by the plan; the existing pipes within a process, ordinary bounded IPC between processes. No changes to kernels or task programs. Shared memory only if measured worth it. |
 | Copies and cleanup | B | `wcol-data/`, Workers' scan-read path (copy 1 above), kernels other than `kernels/topk.rs` | The last copies, temporary allocations on hot paths outside `wcol-aggregate` and `run_native`, and redundant code; node Wasm size where it costs nothing. |
 | Ties at a LIMIT | D | `sql_parser/plan.rs`, `kernels/topk.rs`; for part 2 `rank.rs`, `spill.rs`, `lib.rs`'s `Limit`, `builders.rs` | Parts 1 and 2 of D's design. Part 3, the late read, is held by the user. |
+
+Measurement found (2026-12-11) that the reducer count is not the lever: no fixed count beats
+the default 128 on full hits, and the best count per query closes 21% of the gap to DuckDB.
+At 128 reducers, floors hold about 9.25 MiB per reducer of run and merge buffers used only when
+spilling, 1.2 GiB of the 2 GiB, and 97% of spill bytes come from reducers refused growth. The
+user approved two changes:
+
+- **G: spill buffers reserved when first needed,** with merge fan-in by grant. The floor keeps
+  the least spill capacity that guarantees progress; larger blocks and wider merges are
+  granted, and a refusal means smaller blocks and more passes, never a failed run. Design to
+  the coordinating session first; edits to `wcol-aggregate`'s `spill.rs` and `lib.rs` after
+  D's part 2 and S's counters are on `main`.
+- **H: table growth without macOS's slow `realloc` path** in `table.rs`'s `grow` (15 to 50 ms
+  per grow; 4.3 s of the default's 50.2 s on full hits). No other layout change.
 
 - **One timed run at a time.** Wrap every timed run in
   `flock /Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock …` and start it only at load
@@ -202,6 +227,19 @@ cd rust && cargo check -p wcol-node-wasm --features gzip -p wcol-coordinator-was
 ```bash
 node scripts/build-split-wasm.mjs node
 ```
+
+```bash
+node scripts/build-split-wasm.mjs coordinator
+```
+
+```bash
+cd rust && cargo build -p wcol-reducer-server
+```
+
+`tests/native-reducer.test.ts` spawns that binary; a stale one fails it with `fetch failed`.
+
+`scripts/build-workers.ts` copies the coordinator Wasm but does not build it, so `npm test` and
+local ClickBench run whatever planner was last built. Build it before them.
 
 ```bash
 RUNS=3 npm run -s bench:native -- /Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet

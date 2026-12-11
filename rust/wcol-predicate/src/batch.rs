@@ -141,7 +141,10 @@ fn retain_int(
             match values {
                 IntValues::I64(v) => retain_values(mask, v, nulls, negated, test),
                 IntValues::I32(v) => retain_values(mask, v, nulls, negated, test),
-                IntValues::Bools(v) => retain_values(mask, v, nulls, negated, test),
+                IntValues::Bools(v) => {
+                    let passes = [test(0), test(1)];
+                    retain_values(mask, v, nulls, negated, |b: u8| passes[usize::from(b != 0)])
+                }
             }
         }
         WcolColumn::DictId {

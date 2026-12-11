@@ -4,6 +4,9 @@
 # Small regression fixture written by DuckDB (see rust/wcol/tests/runtime/duckdb_fixture.rs).
 !tests/fixtures/duckdb_rle_padding.parquet
 !tests/fixtures/duckdb_nulls.parquet
+# Rows tied at a LIMIT, written by DuckDB (see rust/wcol/tests/runtime/limit_ties.rs). Kept
+# out of the top level, whose files the Parquet decoder's checks each hold goldens for.
+!tests/fixtures/ties/duckdb_ties.parquet
 # Tiny encoder fixture; several tests read it, so it must not depend on test order.
 !tests/fixtures/flat.parquet
 !tests/fixtures/legacy_encodings.parquet

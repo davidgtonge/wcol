@@ -20,6 +20,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         skip,
         fetch,
         rank,
+        ties,
         group_budget,
         spill,
         emit_aggregates,
@@ -35,6 +36,10 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         None => out.push(0),
     }
     push_u32(out, rank.unwrap_or(u32::MAX));
+    push_u32(out, ties.len() as u32);
+    for &part in ties {
+        push_u32(out, part);
+    }
     push_u64(out, *group_budget);
     match spill {
         Some((target, partition)) => {
@@ -66,6 +71,9 @@ pub struct HashReducerProgram {
     pub skip: u64,
     pub fetch: Option<u64>,
     pub rank: Option<u32>,
+    /// The group-by positions that order groups tied on the rank's count, each ascending with
+    /// NULLs last ([`wcol_aggregate::Limit::ties`]).
+    pub ties: Vec<u32>,
     pub group_budget: u64,
     /// The spill target and the partition, when spill is on.
     pub spill: Option<(u64, u32)>,
@@ -91,6 +99,9 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         u32::MAX => None,
         rank => Some(rank),
     };
+    let ties = (0..cur.u32()?)
+        .map(|_| cur.u32())
+        .collect::<WcolResult<Vec<u32>>>()?;
     let group_budget = cur.u64()?;
     let spill = match cur.u8()? {
         0 => None,
@@ -121,6 +132,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         skip,
         fetch,
         rank,
+        ties,
         group_budget,
         spill,
         emit_aggregates,

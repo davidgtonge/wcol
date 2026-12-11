@@ -281,8 +281,11 @@ pub struct Scanner {
     header: Vec<u8>,
     buffers: Vec<Buffer>,
     /// Each buffer's `read_bytes`, owned apart, so that a host can lend one to a read on
-    /// another thread ([`Scanner::lend`]). A lent buffer's place is empty until it comes back.
-    data: Vec<Box<[u8]>>,
+    /// another thread ([`Scanner::lend`]). All of it is allocated when the scanner is built,
+    /// but only as much as its reads have reached is written ([`initialised`]), so a scan does
+    /// not zero room it never reads into. A lent buffer's place has no capacity until it comes
+    /// back.
+    data: Vec<Vec<u8>>,
     next_op: u64,
     drops: u64,
     failed: Option<Error>,
@@ -359,7 +362,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),
-            bytes::<Box<[u8]>>(config.window),
+            bytes::<Vec<u8>>(config.window),
             config.window.saturating_mul(config.read_bytes),
         ]),
         header: config.header_bytes,
@@ -678,7 +681,7 @@ fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
 }
 
 /// An empty vector with room for exactly `len` items.
-fn room<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
+pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(len)?;
     Ok(vec)
@@ -692,13 +695,26 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
     Ok(vec)
 }
 
-/// `window` buffers of `read_bytes` each, and the list of them, allocated exactly.
-fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Box<[u8]>>, TryReserveError> {
+/// `window` buffers with room for `read_bytes` each, and the list of them, allocated exactly.
+fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Vec<u8>>, TryReserveError> {
     let mut buffers = room(window)?;
     for _ in 0..window {
-        buffers.push(filled(read_bytes, 0)?.into_boxed_slice());
+        buffers.push(room(read_bytes)?);
     }
     Ok(buffers)
+}
+
+/// `buf`'s first `len` bytes, zeroing any not yet written: a buffer is written up to the
+/// longest length asked of it, within the room it was built with, so this never allocates.
+/// `None` if `len` is past that room, or the buffer is lent and has none.
+fn initialised(buf: &mut Vec<u8>, len: usize) -> Option<&mut [u8]> {
+    if len > buf.capacity() || buf.capacity() == 0 {
+        return None;
+    }
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    Some(&mut buf[..len])
 }
 
 impl Scanner {
@@ -829,23 +845,27 @@ impl Scanner {
     /// read is done, so `None` means `op` is done or was never asked for.
     pub fn read_buffer(&mut self, op: Op) -> Option<&mut [u8]> {
         let (b, len) = self.reading(op)?;
-        self.data[b].get_mut(..len)
+        initialised(&mut self.data[b], len)
     }
 
-    /// Lend read `op`'s whole buffer to the host, which reads into its start on any thread and
-    /// gives it back with [`Self::give_back`] before saying the read is done. Until then the
-    /// scan holds no buffer for `op`; it never reads one that is `Reading`. `None` if `op` is
-    /// not being read, or its buffer is lent already.
-    pub fn lend(&mut self, op: Op) -> Option<Box<[u8]>> {
-        let (b, _) = self.reading(op)?;
-        Some(std::mem::take(&mut self.data[b])).filter(|buf| !buf.is_empty())
+    /// Lend read `op`'s whole buffer to the host, which reads into its first `len` bytes, the
+    /// read's length (written before it is lent), on any thread and gives it back with
+    /// [`Self::give_back`] before saying the read is done. Until then the scan holds no buffer
+    /// for `op`; it never reads one that is `Reading`. `None` if `op` is not being read, or
+    /// its buffer is lent already.
+    pub fn lend(&mut self, op: Op) -> Option<Vec<u8>> {
+        let (b, len) = self.reading(op)?;
+        initialised(&mut self.data[b], len)?;
+        Some(std::mem::take(&mut self.data[b]))
     }
 
     /// Take back the buffer [`Self::lend`] lent for `op`: `buf` again if `op` lent none, or it
-    /// is not the buffer's size.
-    pub fn give_back(&mut self, op: Op, buf: Box<[u8]>) -> Result<(), Box<[u8]>> {
+    /// does not have the buffer's room.
+    pub fn give_back(&mut self, op: Op, buf: Vec<u8>) -> Result<(), Vec<u8>> {
         match self.reading(op) {
-            Some((b, _)) if self.data[b].is_empty() && buf.len() == self.config.read_bytes => {
+            Some((b, _))
+                if self.data[b].capacity() == 0 && buf.capacity() == self.config.read_bytes =>
+            {
                 self.data[b] = buf;
                 Ok(())
             }
@@ -1310,6 +1330,23 @@ mod tests {
         assert_eq!(regions(10, &[None, Some(0), None]), [0..0, 0..0, 0..0]);
         assert_eq!(regions(7, &[Some(5), None]), [0..7, 7..7]);
         assert_eq!(regions(0, &[Some(5), Some(1)]), [0..0, 0..0]);
+    }
+
+    #[test]
+    fn a_read_buffer_is_written_only_as_far_as_its_reads_reach() {
+        let mut buf = room(8).unwrap();
+        let at = buf.as_ptr();
+        assert_eq!(initialised(&mut buf, 3).unwrap().len(), 3);
+        assert_eq!(buf.len(), 3, "the rest of its room is not written");
+        initialised(&mut buf, 3).unwrap().copy_from_slice(b"abc");
+        assert_eq!(initialised(&mut buf, 5).unwrap(), b"abc\0\0");
+        assert_eq!(initialised(&mut buf, 2).unwrap(), b"ab");
+        assert_eq!(buf.len(), 5, "a shorter read writes nothing more");
+        assert!(initialised(&mut buf, 9).is_none(), "past its room");
+        assert_eq!((buf.as_ptr(), buf.capacity()), (at, 8), "never moved");
+        let lent = std::mem::take(&mut buf);
+        assert!(initialised(&mut buf, 1).is_none(), "lent");
+        assert_eq!(lent.capacity(), 8);
     }
 
     #[test]

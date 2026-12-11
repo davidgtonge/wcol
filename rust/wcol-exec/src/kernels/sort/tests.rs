@@ -255,6 +255,30 @@ fn topk_matches_sort_then_limit_for_every_n() {
 }
 
 #[test]
+fn topk_orders_strings_as_sort_does_across_batches() {
+    // Bytes order ('ab' before 'b', 'Å' after 'z'), NULLs last, equal keys in arrival order.
+    let text = |s: &'static str| Some(s.as_bytes());
+    let batches = [
+        utf8_batch(&[0, 1, 2], &[text("b"), None, text("ab")]),
+        utf8_batch(
+            &[3, 4, 5, 6],
+            &[text("Ålpha"), text(""), text("ab"), text("z")],
+        ),
+    ];
+    let key = RowSortKey {
+        column: 1,
+        descending: false,
+        nulls_first: false,
+    };
+    let sorted = ids_of(&sort_rows(&batches, &[key]).unwrap());
+    assert_eq!(sorted, vec![4, 2, 5, 0, 6, 3, 1]);
+    for n in 0..=sorted.len() {
+        let top = TopKOp::take(vec![key], n, &batches).unwrap();
+        assert_eq!(ids_of(&top), sorted[..n], "top {n}");
+    }
+}
+
+#[test]
 fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     let big = i128::from(i64::MAX) * 3;
     let past: Vec<u8> = big.to_string().into_bytes();

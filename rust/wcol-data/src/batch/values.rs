@@ -131,6 +131,17 @@ impl IntVec {
         Ok(())
     }
 
+    /// Emptied, its room kept, if it is of `values`' width; untouched if not.
+    pub fn clear_for(&mut self, values: IntValues<'_>) -> bool {
+        match (self, values) {
+            (Self::I64(v), IntValues::I64(_)) => v.clear(),
+            (Self::I32(v), IntValues::I32(_)) => v.clear(),
+            (Self::Bools(v), IntValues::Bools(_)) => v.clear(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Zero rows `rows`: a NULL's value.
     pub fn zero(&mut self, rows: Range<usize>) {
         match self {
@@ -188,6 +199,16 @@ impl FloatVec {
             _ => return Err("float columns of different widths".to_string()),
         }
         Ok(())
+    }
+
+    /// Emptied, its room kept, if it is of `values`' width; untouched if not.
+    pub fn clear_for(&mut self, values: FloatValues<'_>) -> bool {
+        match (self, values) {
+            (Self::F64(v), FloatValues::F64(_)) => v.clear(),
+            (Self::F32(v), FloatValues::F32(_)) => v.clear(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn zero(&mut self, rows: Range<usize>) {

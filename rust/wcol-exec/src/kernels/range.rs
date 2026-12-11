@@ -84,7 +84,7 @@ pub fn split_owned_batch(
         .map(|indices| {
             let mut part = OwnedWcolBatch::empty();
             if !indices.is_empty() {
-                part.append_rows_from(&view, &indices)?;
+                part.refill_from(&view, &indices)?;
             }
             Ok(part)
         })

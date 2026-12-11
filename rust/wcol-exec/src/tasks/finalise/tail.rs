@@ -188,6 +188,6 @@ fn limit(
     let rows: Vec<usize> = (start..end).collect();
     let mut out = OwnedWcolBatch::empty();
     let mut columns = Vec::new();
-    out.append_rows_from(&batch.view_with(&mut columns), &rows)?;
+    out.refill_from(&batch.view_with(&mut columns), &rows)?;
     Ok(out)
 }

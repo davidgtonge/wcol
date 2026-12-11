@@ -86,7 +86,7 @@ impl TopKOp {
     }
 
     /// Keep `row` if it is among the best `n` so far. A row is compared where it lies; only a
-    /// kept row's key and cells are copied, its key into the one the row it evicts held.
+    /// kept row's key and cells are copied, into the key and batch of the row it evicts.
     fn offer(
         &mut self,
         view: &WcolBatch<'_>,
@@ -94,7 +94,7 @@ impl TopKOp {
         row: usize,
     ) -> Result<(), String> {
         let (slot, mut parts) = if self.rows.len() < self.n {
-            self.rows.push(one_row(view, row)?);
+            self.rows.push(OwnedWcolBatch::empty());
             (self.rows.len() - 1, Vec::with_capacity(self.keys.len()))
         } else {
             let worst = self.heap.peek().expect("heap holds n rows");
@@ -103,9 +103,10 @@ impl TopKOp {
                 return Ok(());
             }
             let HeapItem { slot, parts, .. } = self.heap.pop().expect("heap holds n rows");
-            self.rows[slot] = one_row(view, row)?;
             (slot, parts)
         };
+        // An evicted row's batch is refilled where it lies, its columns' room kept.
+        self.rows[slot].refill_from(view, &[row])?;
         for (at, (col, &key)) in key_columns.iter().zip(&self.keys).enumerate() {
             let part = cell_part(col, row)?;
             match parts.get_mut(at) {
@@ -140,12 +141,6 @@ impl TopKOp {
         self.rows.clear();
         sort_rows(&kept, &self.keys).map(Some)
     }
-}
-
-fn one_row(src: &WcolBatch<'_>, row: usize) -> Result<OwnedWcolBatch, String> {
-    let mut out = OwnedWcolBatch::empty();
-    out.append_rows_from(src, &[row])?;
-    Ok(out)
 }
 
 fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {

@@ -9,12 +9,13 @@ mod jobs;
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use jobs::{hits_subset_path, same_answer, BATCH_ROWS};
 use serde_json::Map;
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on};
 use wcol::run_native::{check_budget, Executor, NativeError, Source, Threads};
-use wcol::run_procs::{run_procs, start, Procs, ProcsError, ProcsRun};
+use wcol::run_procs::{placement, run_procs, start, Procs, ProcsError, ProcsRun};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
@@ -285,4 +286,67 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
     let expected = run_job(&[Source::File(&file)], &request, &job, threads, None).unwrap();
     let answer = run_job_on(&request, &job, |_| Ok::<_, String>(ran.clone())).unwrap();
     assert!(same_answer(&answer.json, &expected.json, false));
+}
+
+/// A consumer on another process that ends without reading its input fails the run at once,
+/// rather than leaving its producer waiting for a credit that cannot come: here a scan given
+/// another scan's output, which a scan never reads. Whether a frame reaches it before it ends
+/// or after, the run fails, well within the grace the coordinator gives processes to end.
+#[test]
+fn a_consumer_elsewhere_that_ends_unread_fails_the_run() {
+    let (path, _, footer) = hits();
+    let sql = "SELECT URL, EventTime FROM hits WHERE URL <> ''";
+    let body = json_body("hits", sql, ROW_CAP, &Map::new());
+    let job = plan(&request(&body, &footer, 3)).unwrap();
+    let exec = unread_elsewhere(graph(&job), 2);
+    for _ in 0..5 {
+        let started = Instant::now();
+        let ran = run_procs(&exec, std::slice::from_ref(&path), &procs(2), u64::MAX);
+        assert!(
+            matches!(ran, Err(ProcsError::Failed { .. })),
+            "{:?}",
+            ran.map(|_| ())
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// `exec` with one scan's edge to the root sent to another scan on another of `processes`
+/// instead, the root reading one producer fewer.
+fn unread_elsewhere(exec: &ExecutionPlan, processes: u32) -> ExecutionPlan {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("expected a graph")
+    };
+    let root = tasks
+        .iter()
+        .find(|task| matches!(task.program, TaskProgram::Finaliser(_)))
+        .unwrap()
+        .id;
+    let scans: Vec<u32> = tasks
+        .iter()
+        .filter(|task| matches!(task.program, TaskProgram::Scan(_)))
+        .map(|task| task.id)
+        .collect();
+    let at = |id: u32| tasks.iter().position(|task| task.id == id).unwrap();
+    let pairs = scans
+        .iter()
+        .flat_map(|&from| scans.iter().map(move |&to| (from, to)));
+    pairs
+        .filter(|(from, to)| from != to)
+        .find_map(|(from, to)| {
+            let mut rewired = exec.clone();
+            let ExecutionPlan::Graph { tasks, edges, .. } = &mut rewired else {
+                unreachable!()
+            };
+            let edge = edges.iter_mut().find(|e| e.from == from && e.to == root)?;
+            edge.to = to;
+            for task in tasks.iter_mut() {
+                if let TaskProgram::Finaliser(finaliser) = &mut task.program {
+                    finaliser.producer_count -= 1;
+                }
+            }
+            let process = placement(&rewired, processes, u64::MAX).unwrap().process;
+            (process[at(from)] != process[at(to)]).then_some(rewired)
+        })
+        .expect("two scans on different processes")
 }

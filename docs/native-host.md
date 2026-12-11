@@ -773,7 +773,11 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
   - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
     reader stops at `Bye`, and a process exits only once each peer has said it.
   - A connection that closes before its `Bye` fails the run in that process with
-    `NativeError::Peer`.
+    `NativeError::Peer`. So does a `Bye` while an edge to that process has not ended: its
+    consumer finished without reading it all (a scan given an input, say), and nothing will
+    take the rest.
+  - A reader that fails stops its connection's writer, which would otherwise wait for credits
+    that cannot come.
   - The coordinator reads each process's report, and gives the others ten seconds to end once
     one has failed, then kills them. Every process is reaped.
   - It reports, in this order: a process that ended without a report (`ProcsError::Died`, with

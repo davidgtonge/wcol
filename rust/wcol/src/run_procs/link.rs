@@ -13,7 +13,11 @@
 //!   producer's queue only once every frame before it is sent.
 //! - **`Bye` closes a direction.** A writer sends it once the run in its process is over and
 //!   every end it carries is sent; the reader stops at it. A connection that closes before its
-//!   `Bye` means the other process died: the run fails with [`NativeError::Peer`].
+//!   `Bye` means the other process died: the run fails with [`NativeError::Peer`]. So does a
+//!   `Bye` while an edge to that process has not ended: its consumer finished, so nothing will
+//!   take the rest.
+//! - **A reader that fails stops its writer,** which would otherwise wait for credits that
+//!   cannot come: the reader's error is the connection's.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -33,8 +37,9 @@ pub(super) const CREDITED: u8 = 2;
 /// A consumer here gave its buffer back.
 pub(super) const GAVE_BACK: u8 = 4;
 
-/// What wakes a connection's writer: a mark on each edge that has news, and the end of the run
-/// here. One mark per edge, so a bell never holds more than the graph has edges.
+/// What wakes a connection's writer: a mark on each edge that has news, the end of the run
+/// here, and its reader's end. One mark per edge, so a bell never holds more than the graph
+/// has edges.
 pub(super) struct Bell {
     rung: Mutex<Rung>,
     bell: Condvar,
@@ -45,7 +50,26 @@ struct Rung {
     marks: Vec<u8>,
     /// The edges marked, each once.
     marked: Vec<u32>,
+    known: Known,
+}
+
+/// What a connection's writer knows beyond its marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Known {
+    /// The run here is over.
     over: bool,
+    inbound: Inbound,
+}
+
+/// How the connection's reader stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Inbound {
+    #[default]
+    Reading,
+    /// It read the other process's `Bye`: every consumer there has finished.
+    SaidBye,
+    /// It failed, and fails the run with its error.
+    Broken,
 }
 
 impl Bell {
@@ -54,7 +78,7 @@ impl Bell {
             rung: Mutex::new(Rung {
                 marks: vec![0; edges],
                 marked: Vec::new(),
-                over: false,
+                known: Known::default(),
             }),
             bell: Condvar::new(),
         }
@@ -79,27 +103,29 @@ impl Bell {
 
     /// The run here is over.
     pub fn over(&self) {
-        self.lock().over = true;
+        self.lock().known.over = true;
         self.bell.notify_one();
     }
 
-    /// Wait for marks, or for the run's end unless `seen`: each marked edge and its marks,
-    /// cleared, and whether the run here is over.
-    fn wait(&self, seen: bool, into: &mut Vec<(u32, u8)>) -> bool {
+    /// The connection's reader stopped: at the other process's `Bye`, or failing.
+    fn inbound(&self, inbound: Inbound) {
+        self.lock().known.inbound = inbound;
+        self.bell.notify_one();
+    }
+
+    /// Wait for marks, or for news since `seen`: each marked edge and its marks, cleared, and
+    /// what is known now.
+    fn wait(&self, seen: Known, into: &mut Vec<(u32, u8)>) -> Known {
         let mut rung = self.lock();
-        while rung.marked.is_empty() && (seen || !rung.over) {
+        while rung.marked.is_empty() && rung.known == seen {
             rung = self.bell.wait(rung).unwrap_or_else(PoisonError::into_inner);
         }
-        let Rung {
-            marks,
-            marked,
-            over,
-        } = &mut *rung;
+        let Rung { marks, marked, .. } = &mut *rung;
         for edge in marked.drain(..) {
             let mark = marks.get_mut(edge as usize).map_or(0, std::mem::take);
             into.push((edge, mark));
         }
-        *over
+        rung.known
     }
 
     fn lock(&self) -> MutexGuard<'_, Rung> {
@@ -224,9 +250,12 @@ impl Writer {
 
     fn write(&mut self) -> Result<(), NativeError> {
         let mut marked = Vec::new();
-        let mut over = false;
+        let mut known = Known::default();
         loop {
-            over = self.bell.wait(over, &mut marked);
+            known = self.bell.wait(known, &mut marked);
+            if known.inbound == Inbound::Broken {
+                return Ok(());
+            }
             for (edge, marks) in marked.drain(..) {
                 if marks & GAVE_BACK != 0 {
                     self.send(Header::Credit { edge }, &[])?;
@@ -236,8 +265,14 @@ impl Writer {
                     self.pump(edge, marks & CREDITED != 0)?;
                 }
             }
-            if over && self.outgoing.values().all(|out| out.ended) {
-                return self.send(Header::Bye, &[]);
+            let open = self.outgoing.iter().find(|(_, out)| !out.ended);
+            match open.map(|(edge, _)| *edge) {
+                None if known.over => return self.send(Header::Bye, &[]),
+                Some(edge) if known.inbound == Inbound::SaidBye => {
+                    let error = format!("said bye before edge {edge}'s end");
+                    return Err(peer_error(self.peer, error));
+                }
+                _ => {}
             }
         }
     }
@@ -335,6 +370,10 @@ struct Reader {
 impl Reader {
     fn run(mut self) -> Result<Traffic, NativeError> {
         let read = self.read();
+        self.bell.inbound(match read {
+            Ok(()) => Inbound::SaidBye,
+            Err(_) => Inbound::Broken,
+        });
         fail_on(&self.events, read.map(|()| self.traffic))
     }
 

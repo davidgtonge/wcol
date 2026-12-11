@@ -645,8 +645,11 @@ row on the subsets, the worst spiller) is the case to measure first.
   - Old blocks are freed before new ones are allocated, so a pass never holds both, and the
     per-task check holds (`clickbench_aggregates_finish_within_their_floors`, at a budget of
     the floors alone; `a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes`).
-  - Grants stay first come, first served between reducers: fair grants are a decision of
-    their own.
+  - Grants stay first come, first served between reducers. An equal cap per reducer on what
+    it holds, (free + held) ÷ reducers asking, was built and measured, and not adopted (branch
+    `claude/ws-g-fair-grants`): where the pool can fund only some doublings, an equal cap
+    funds none and the memory sits idle. On full hits Q4 every one of its 128 refusals came
+    from the cap, and it spilled 481 MiB where first come, first served spilled none.
   - With 64 runs, a fan-in of 16 needs a pass of intermediate runs and then a final merge. A
     fan-in of 64 is one final merge, about 16 MiB of blocks at today's 256 KiB reads. That
     would save a whole pass of reading and writing; `fan_in` stays 16 for now.

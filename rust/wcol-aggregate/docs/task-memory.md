@@ -116,7 +116,9 @@ count varies. At 128 reducers that is 96 MiB of floors where it was 544.
 - A pass frees its old blocks before it allocates more, so it never holds both, and the
   per-task check, floor plus grants, holds. `Reducer::bytes_for` is unchanged: a pass at the
   run limit holds the full table, the spill block and `fan_in` merge blocks at once.
-- Grants stay first come, first served between reducers.
+- Grants stay first come, first served between reducers. An equal cap per reducer was
+  measured and not adopted: where the pool funds only some doublings, it funds none, and the
+  memory sits idle.
 
 **With F3** (S's report: the final pass merging the resident table, kept rather than spilled),
 the table is not released before the final pass, so that pass's blocks come from grants or the

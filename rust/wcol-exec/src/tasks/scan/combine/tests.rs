@@ -4,6 +4,7 @@ use std::sync::Arc;
 use wcol_data::SelectionMask;
 
 use crate::program::types::{AggExpr, AggKind};
+use wcol_aggregate::combine::Route;
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::ColumnKind;
@@ -49,6 +50,7 @@ fn combine(group_by: Vec<u32>, aggregates: Vec<AggExpr>, table_bytes: u64) -> Co
         group_by,
         aggregates,
         partitions: 2,
+        route: Route::Key,
         table_bytes,
     }
 }
@@ -127,12 +129,6 @@ fn text_is_keyed_by_its_hash_only_when_hashed() {
     assert_eq!(part(Value::Bytes(b"ab"), true), Part::Int(text_hash(b"ab")));
     assert_eq!(part(Value::Null, true), Part::Null);
     assert_eq!(part(Value::Float(2.5), false), Part::Float(2.5));
-}
-
-#[test]
-fn groups_go_by_their_group_and_keyless_partials_by_the_whole_key() {
-    assert_eq!(route(&[3]), Route::Group);
-    assert_eq!(route(&[]), Route::Key);
 }
 
 /// Unique keys fill a small table, Adaptive switches to forwarding, and later rows still
@@ -1769,13 +1765,20 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
 #[test]
 fn pair_routing_spreads_a_skewed_distinct_column_that_group_routing_concentrates() {
     let catalog = catalog();
-    let job = combine(
-        vec![0],
-        vec![agg(AggKind::CountDistinct, Some(3), 0)],
-        4 << 20,
-    );
+    let job = Combine {
+        route: Route::Group,
+        ..combine(
+            vec![0],
+            vec![agg(AggKind::CountDistinct, Some(3), 0)],
+            4 << 20,
+        )
+    };
     let mut cfg = config(&job, &catalog, SLOT).unwrap();
-    assert_eq!(cfg.route, Route::Group);
+    assert_eq!(
+        cfg.route,
+        Route::Group,
+        "the combiner routes as its program says"
+    );
     cfg.partitions = 8;
     let schema = cfg.schema.clone();
     cfg.route = Route::Group;

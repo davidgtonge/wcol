@@ -379,6 +379,7 @@ fn a_gather_scan_keeps_its_filter_and_one_combine() {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
             partitions: 1,
+            route: Route::Group,
             table_bytes: 4096,
         }])
     );
@@ -399,6 +400,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
             group_by,
             aggregates,
             partitions: 4,
+            route: Route::Group,
             table_bytes: 2048,
         })
         .collect::<Vec<_>>();

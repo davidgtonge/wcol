@@ -5,6 +5,7 @@ use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
+use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::SelectionMask;
@@ -59,6 +60,7 @@ fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
         group_by,
         aggregates: vec![count],
         partitions,
+        route: Route::Key,
         table_bytes: 1 << 20,
     }])
 }
@@ -341,6 +343,7 @@ fn computation(
         group_by,
         aggregates,
         partitions,
+        route: Route::Key,
         table_bytes,
     }
 }

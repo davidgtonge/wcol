@@ -58,6 +58,7 @@ fn count_by(column: u32, partitions: u32) -> ScanOutput {
         group_by: vec![column],
         aggregates: vec![count_star()],
         partitions,
+        route: Route::Key,
         table_bytes: 4 << 20,
     }])
 }
@@ -131,6 +132,7 @@ fn every_output_round_trips() {
             group_by,
             aggregates,
             partitions: 4,
+            route: Route::Group,
             table_bytes: 2 << 20,
         })
         .collect(),

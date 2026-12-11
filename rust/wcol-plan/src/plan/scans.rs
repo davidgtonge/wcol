@@ -10,6 +10,7 @@ use wcol_exec::tasks::scan::program::{
 
 use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
 use crate::plan::refusal::Refusal;
+use wcol_aggregate::combine::Route;
 use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
 };
@@ -397,6 +398,11 @@ pub fn scan_output(
                 Some(Exchange::Hash(partitions)) => partitions,
                 _ => 1,
             };
+            // A pair goes with its group when there is a GROUP BY.
+            let route = match group_by.is_empty() {
+                true => Route::Key,
+                false => Route::Group,
+            };
             // Several computations need several output ports. A gather scan has one port to
             // the finaliser, so it keeps a single combine.
             let parts = if partitions > 1 {
@@ -412,6 +418,7 @@ pub fn scan_output(
                         group_by,
                         aggregates,
                         partitions,
+                        route,
                         table_bytes: each,
                     })
                     .collect(),

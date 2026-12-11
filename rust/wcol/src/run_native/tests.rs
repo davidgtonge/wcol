@@ -195,6 +195,55 @@ fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor()
     assert_eq!(ended, [(1, None), (2, Some(bytes))]);
 }
 
+/// A probe from outside finds the executor busy while anything in it can move, quiet with a
+/// task waiting once only a crossing end can wake one, and answers nothing once it is over.
+#[test]
+fn a_probe_finds_the_executor_quiet_once_only_a_crossing_end_can_wake_a_task() {
+    let (bell, _rings) = sync_channel(1);
+    // The transport's halves stay, moving nothing, until the run is over.
+    let (tasks, _sending, _receiving) = crossing(fed(1, &[7; 10]), echo(2, true), &bell);
+    let (events, outside) = outside(2, 8);
+    let probe = |events: &Events| {
+        let (answer, probed) = sync_channel(1);
+        events
+            .send(Event::Probe(answer))
+            .then(|| probed.recv().ok())?
+    };
+    let ran = std::thread::scope(|scope| {
+        let prober = scope.spawn(move || {
+            // The producer sends its frame and its end, then the consumer waits on its input.
+            let quiet = (0..1000).any(|_| {
+                let probed = probe(&events);
+                assert_ne!(probed, None, "the run ended while a crossing end was held");
+                std::thread::sleep(Duration::from_millis(1));
+                probed == Some(Probed::Quiet { waiting: true })
+            });
+            events.send(Event::Release);
+            events.send(Event::Release);
+            (quiet, events)
+        });
+        let pool = unbounded(tasks.len());
+        let ran = threads::run(
+            tasks,
+            Claims::new(&[]),
+            pool,
+            &[],
+            Threads::new(2),
+            Some(outside),
+        );
+        (ran, prober.join().unwrap())
+    });
+    let (ran, (quiet, events)) = ran;
+    assert!(quiet, "never quiet with a task waiting");
+    assert_eq!(
+        ran.err(),
+        Some(NativeError::Stalled {
+            waiting: vec![(2, Wait::Input)]
+        })
+    );
+    assert_eq!(probe(&events), None);
+}
+
 /// While a crossing end is held, a run whose tasks all wait is not stalled: the transport may
 /// still wake one. Once each is released it is, with what each task waits on; and a transport
 /// that fails fails the run.

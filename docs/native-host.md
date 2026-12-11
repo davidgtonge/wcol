@@ -6,8 +6,7 @@ setting, workers. Stage 5's copies are out, but for Workers' scan reads. Native 
 and sink output use local files (section 5). Stage 6 is built, but for merge fan-in: a
 reducer's floor is its table at its opening size, and each growth past it is granted from the
 budget or spilled for. Stage 8's multiprocess host is built on the same edge contract
-(section 9), but for detecting a stall across processes. Outstanding: stage 7, scheduler
-follow-ups only where measured. [Status](#status) says what is
+(section 9). Outstanding: stage 7, scheduler follow-ups only where measured. [Status](#status) says what is
 implemented, tested and outstanding, by decision, section and stage, with today's code.
 
 It turns the "native and distributed execution architecture" proposal (2026-12-06) into a plan
@@ -45,7 +44,7 @@ of their day.
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`); merge fan-in outstanding |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
 | 8. One runner, two executors | Implemented, tested |
-| 9. Several processes | Implemented, tested; a stall whose wait crosses processes hangs instead of failing |
+| 9. Several processes | Implemented, tested |
 
 | Stage | Status |
 | --- | --- |
@@ -744,8 +743,8 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
     its end here and gives the far half of its queues (`Sending`, `Receiving`) to the link to
     that process. Where the end would wake a task, it rings the link's doorbell instead.
   - The link wakes tasks, releases ends and fails the run through `outside`, a bounded event
-    channel the executor reads on one more thread. That thread and a count of held ends are
-    all the threaded host gained.
+    channel the executor reads on one more thread. That thread, a count of held ends and its
+    answer to a probe are all the threaded host gained.
 - **One link per pair of processes** (`link.rs`):
   - **A Unix socket the coordinator creates and both processes inherit.** The coordinator
     clears close-on-exec in the child only (`pre_exec`), and closes its own copies once every
@@ -783,12 +782,27 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
   - It reports, in this order: a process that ended without a report (`ProcsError::Died`, with
     its exit status); then one that failed on its own; then one whose link failed; then one it
     killed.
-- **Not detected: a stall whose wait crosses processes.**
+- **A stall across processes fails the run** with `ProcsError::Stalled`, naming the processes
+  whose tasks wait.
   - A crossing end may still wake a task, so a process never counts itself stalled while it
-    holds one. Such a run hangs where `run_native` fails with `Stalled`.
-  - Proposed global check: each process tells the coordinator when every task it has left
-    waits only on crossing ends, and the coordinator fails the run when every process waits so
-    with nothing in flight between them.
+    holds one. The coordinator judges instead, from probes.
+  - Until a process reports, the coordinator probes them all, a round at a time, 100 ms after
+    the last round ended. A process answers busy, or quiet: nothing in it moves until a
+    message comes. Quiet means its executor has no task running or ready and no read
+    outstanding, then each link's writer waits for a mark, and no message moved meanwhile.
+  - A quiet answer says whether a task still waits, and how many messages the process's links
+    have sent and taken in. A reader counts a message once it has handed on its wake or its
+    credit. The executor answers a probe under its lock, behind every event sent before it, so
+    a message counted before the probe has already woken its task.
+  - Two rounds alike, every process quiet, every message sent taken in, and a task waiting:
+    the run is stalled, and the coordinator kills every process. One round would not do: a
+    process may answer, take in a message, and send one that another counts before answering
+    (Mattern's four counters).
+  - Probing costs nothing on the hot path: no task or link does anything for it but count.
+  - **No plan builds such a stall:** graphs are acyclic and every consumer reads, and a
+    consumer that ends unread fails the run through its link (above). So the check guards the
+    host, and its tests use stand-ins: the rule and its rounds, the executor quiet behind a
+    held crossing end, and the coordinator against processes that answer stalled.
 - **Measured** (2026-12-11, 6M `hits_subset`, the 33 ClickBench queries planned for four
   workers, no budget, best of five alternated rounds under the bench lock at load under 3):
   - **Processes cost little:** one process of four workers takes as long as `run_native` at
@@ -1390,8 +1404,8 @@ implemented and tested (6 without local files); 7 is the floor check without gra
 8. **Multiprocess host,** after stage 4 (section 4's edge table). **Implemented, tested**
    (section 9). Child processes run tasks with the same pool contract on the threaded
    executor. Edges are bounded IPC carrying WCS frames, a credit per frame. Shared memory,
-   with buffer ids and lengths sent instead of bytes, is not built. Outstanding: a stall
-   whose wait crosses processes is not detected.
+   with buffer ids and lengths sent instead of bytes, is not built. A stall across processes
+   fails the run with `ProcsError::Stalled`.
 
 ## Tests
 
@@ -1417,6 +1431,12 @@ Status as of 2026-12-10, after each item:
 - **Stall:** a graph built to deadlock (a consumer waiting on an input no producer feeds)
   fails with `Stalled` and each task's wait reason, rather than hanging. **In place:**
   `a_stalled_graph_fails_with_each_tasks_wait`, `run_native_fails_a_graph_missing_a_producer`.
+  Across processes, the coordinator fails a run whose processes answer stalled, and an
+  executor holding a crossing end answers quiet with a task waiting
+  (`processes_stalled_across_their_links_fail_the_run_rather_than_hang`,
+  `a_probe_finds_the_executor_quiet_once_only_a_crossing_end_can_wake_a_task`); a consumer
+  elsewhere that ends unread fails the run
+  (`a_consumer_elsewhere_that_ends_unread_fails_the_run`).
 - **Values whose size is not known at open:** a group key one byte over its edge's frame fails
   with `KeyTooLong`, and one that just fits arrives whole, on the scan's edge and on a
   reducer's (`a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole`,

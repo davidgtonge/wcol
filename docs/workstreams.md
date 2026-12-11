@@ -148,11 +148,6 @@ production algorithm follows a report the coordinating session has taken to the 
 - **Two memory measures:** engine memory and process resident memory stay separate in every report.
 - **Shared files:** S and D both touch `wcol-aggregate/src/spill.rs`; S's counters wait for D's
   part 2 to merge, or stay out of its rank pass.
-- **Found by M (multiprocess host):** a stall whose wait crosses processes is not detected. A
-  process never counts itself stalled while it holds a crossing end, so such a run hangs where
-  `run_native` fails with `Stalled` (`docs/native-host.md` section 9). Proposed: each process
-  tells the coordinator when every task it has left waits only on crossing ends, and the
-  coordinator fails the run when every process waits so with nothing in flight between them.
 
 ## Working
 

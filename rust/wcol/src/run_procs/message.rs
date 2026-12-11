@@ -1,6 +1,7 @@
 //! What crosses between a run's processes. On a connection between two processes: a header,
-//! and after a data header, its frame's bytes. On a process's control connection: its job,
-//! then its report, each a length and its bytes.
+//! and after a data header, its frame's bytes. On a process's control connection, each a
+//! length and its bytes: its job, then probes, each of no bytes, which it answers with how it
+//! stands, and at the end its report.
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -98,8 +99,31 @@ pub(super) enum Report {
     Failed { error: String, peer: Option<u32> },
 }
 
+/// How a process stands, as it answers a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Something here runs, or can run.
+    Busy,
+    /// Nothing here moves until a message comes: whether a task still waits for one, and the
+    /// messages its connections have sent and taken in.
+    Quiet {
+        waiting: bool,
+        sent: u64,
+        received: u64,
+    },
+}
+
+/// What a process tells the coordinator: how it stands, at each probe, then its report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Told {
+    Standing(Standing),
+    Report(Report),
+}
+
 const DONE: u8 = 0;
 const FAILED: u8 = 1;
+const BUSY: u8 = 2;
+const QUIET: u8 = 3;
 
 impl Job {
     pub fn encode(&self) -> Vec<u8> {
@@ -178,6 +202,49 @@ impl Report {
         .map_err(|err| format!("a bad report: {err}"))?;
         finished(&cur, "report")?;
         Ok(report)
+    }
+}
+
+impl Told {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Told::Report(report) => report.encode(),
+            Told::Standing(Standing::Busy) => vec![BUSY],
+            Told::Standing(Standing::Quiet {
+                waiting,
+                sent,
+                received,
+            }) => {
+                let mut out = vec![QUIET, u8::from(*waiting)];
+                put_u64(&mut out, *sent);
+                put_u64(&mut out, *received);
+                out
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if !matches!(bytes.first(), Some(&BUSY | &QUIET)) {
+            return Report::decode(bytes).map(Told::Report);
+        }
+        let mut cur = PlanCursor::new(bytes);
+        let standing = (|| {
+            Ok::<_, wcol_data::error::WcolError>(match cur.u8()? {
+                BUSY => Standing::Busy,
+                _ => Standing::Quiet {
+                    waiting: match cur.u8()? {
+                        0 => false,
+                        1 => true,
+                        other => return Err(format!("waiting {other}").into()),
+                    },
+                    sent: cur.u64()?,
+                    received: cur.u64()?,
+                },
+            })
+        })()
+        .map_err(|err| format!("a bad answer: {err}"))?;
+        finished(&cur, "answer")?;
+        Ok(Told::Standing(standing))
     }
 }
 
@@ -330,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_and_its_reports_decode_to_themselves() {
+    fn a_job_and_what_a_process_tells_decode_to_themselves() {
         let job = Job {
             here: 1,
             threads: 2,
@@ -375,8 +442,21 @@ mod tests {
             peer: None,
         };
         for report in [done, failed, own] {
+            let told = Told::Report(report.clone());
             assert_eq!(Report::decode(&report.encode()), Ok(report));
+            assert_eq!(Told::decode(&told.encode()), Ok(told));
         }
+        let quiet = Standing::Quiet {
+            waiting: true,
+            sent: 7,
+            received: 1 << 40,
+        };
+        for standing in [Standing::Busy, quiet] {
+            let told = Told::Standing(standing);
+            assert_eq!(Told::decode(&told.encode()), Ok(told));
+        }
+        assert!(Told::decode(&[QUIET, 2]).is_err());
+        assert!(Told::decode(&[BUSY, 0]).is_err());
         let mut trailing = job.encode();
         trailing.push(0);
         assert!(Job::decode(&trailing).is_err());

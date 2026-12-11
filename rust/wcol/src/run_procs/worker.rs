@@ -1,20 +1,23 @@
 //! One process of a run: it runs the tasks its job places on it on `run_native`'s threaded
-//! executor, with a link to every other process for the edges that cross to it, and reports.
+//! executor, with a link to every other process for the edges that cross to it, answers the
+//! coordinator's probes, and reports.
 
 use std::fs::File;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use wcol_plan::plan::execution_graph::decode_execution_plan_wire;
 use wcol_plan::plan::ExecutionPlan;
 
 use super::link::{Bell, Link, GAVE_BACK, PUBLISHED};
-use super::message::{read_message, write_message, Job, Report, Sinks};
+use super::message::{read_message, write_message, Job, Report, Sinks, Standing, Told};
 use super::{ProcessRun, Traffic};
 use crate::run_native::{
-    outside, prepare, run_threads, Here, NativeError, Part, Ring, Source, Threads,
+    outside, prepare, run_threads, Event, Events, Here, NativeError, Part, Probed, Ring, Source,
+    Threads,
 };
 
 /// Serve as one process of a run, given the descriptors it inherited: `args` is the control
@@ -45,14 +48,79 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let job = read_message(&mut control)
         .map_err(|err| format!("reading the job: {err}"))?
         .ok_or("the coordinator closed before sending a job")?;
+    let probes = Probes {
+        reading: control
+            .try_clone()
+            .map_err(|err| format!("reading probes: {err}"))?,
+        telling: Arc::new(Mutex::new(control)),
+    };
+    let telling = Arc::clone(&probes.telling);
     let report = match Job::decode(&job).map_err(NativeError::Graph) {
-        Ok(job) => match run_part(&job, peers) {
+        Ok(job) => match run_part(&job, peers, probes) {
             Ok((sinks, measured)) => Report::Done { sinks, measured },
             Err(error) => failed(error),
         },
         Err(error) => failed(error),
     };
-    write_message(&mut control, &report.encode()).map_err(|err| format!("reporting: {err}"))
+    tell(&telling, &Told::Report(report)).map_err(|err| format!("reporting: {err}"))
+}
+
+/// The coordinator's probes, and the control connection the answers share with the report.
+struct Probes {
+    reading: UnixStream,
+    telling: Arc<Mutex<UnixStream>>,
+}
+
+fn tell(telling: &Mutex<UnixStream>, told: &Told) -> std::io::Result<()> {
+    let mut control = telling.lock().unwrap_or_else(PoisonError::into_inner);
+    write_message(&mut *control, &told.encode())
+}
+
+/// Answer each probe with how this process stands, until the control connection closes or
+/// the process ends.
+fn answer(mut probes: Probes, events: Events, bells: Vec<Arc<Bell>>) {
+    while let Ok(Some(probe)) = read_message(&mut probes.reading) {
+        if !probe.is_empty() {
+            return;
+        }
+        let standing = Told::Standing(standing(&events, &bells));
+        if tell(&probes.telling, &standing).is_err() {
+            return;
+        }
+    }
+}
+
+/// Busy, unless nothing here moves until a message comes: the executor is quiet, then every
+/// connection's writer waits for a mark, and no message moved meanwhile. A message handed on
+/// before the first count reached the executor before the probe did.
+fn standing(events: &Events, bells: &[Arc<Bell>]) -> Standing {
+    let moved = || {
+        bells.iter().fold((0, 0), |(sent, received), bell| {
+            let (s, r) = bell.moved();
+            (sent + s, received + r)
+        })
+    };
+    let before = moved();
+    let (answer, probed) = sync_channel(1);
+    // A run that is over, or failed before it began, answers nothing: no task waits.
+    let over = Probed::Quiet { waiting: false };
+    let executor = match events.send(Event::Probe(answer)) {
+        true => probed.recv().unwrap_or(over),
+        false => over,
+    };
+    let Probed::Quiet { waiting } = executor else {
+        return Standing::Busy;
+    };
+    let idle = bells.iter().all(|bell| bell.idle());
+    let (sent, received) = moved();
+    match idle && (sent, received) == before {
+        true => Standing::Quiet {
+            waiting,
+            sent,
+            received,
+        },
+        false => Standing::Busy,
+    }
 }
 
 fn failed(error: NativeError) -> Report {
@@ -67,9 +135,14 @@ fn failed(error: NativeError) -> Report {
 }
 
 /// Run `job`'s part of its graph, its crossing edges on `peers`, each process's connection by
-/// its index: each sink's task id and bytes, and what this process measured. A failure returns
-/// at once; the links' threads end with the process.
-fn run_part(job: &Job, peers: Vec<Option<UnixStream>>) -> Result<(Sinks, ProcessRun), NativeError> {
+/// its index, answering `probes` meanwhile: each sink's task id and bytes, and what this
+/// process measured. A failure returns at once; the links' and probes' threads end with the
+/// process.
+fn run_part(
+    job: &Job,
+    peers: Vec<Option<UnixStream>>,
+    probes: Probes,
+) -> Result<(Sinks, ProcessRun), NativeError> {
     let started = Instant::now();
     let exec = decode_execution_plan_wire(&job.plan).map_err(NativeError::Graph)?;
     let ExecutionPlan::Graph { edges, .. } = &exec else {
@@ -118,7 +191,11 @@ fn run_part(job: &Job, peers: Vec<Option<UnixStream>>) -> Result<(Sinks, Process
             stream.map(|stream| Link::new(process as u32, stream, bell, events.clone()))
         })
         .collect();
-    drop(events);
+    let watched = bells.clone();
+    std::thread::Builder::new()
+        .name("probes".into())
+        .spawn(move || answer(probes, events, watched))
+        .map_err(|err| NativeError::Graph(format!("starting probes: {err}")))?;
     for crossing in crossings {
         let process = crossing.process;
         links

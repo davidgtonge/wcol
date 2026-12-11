@@ -14,9 +14,12 @@
 //! - **A process that dies fails the run with its cause:** its peers' links close before their
 //!   `Bye` and fail their runs, and the coordinator reports the process that ended without a
 //!   report, with its exit status, before the failures it caused.
-//! - **Not yet:** a stall whose wait crosses processes is not detected. A crossing end may
-//!   still wake a task, so a process never counts itself stalled while one is held, and such
-//!   a run hangs.
+//! - **A stall across processes fails the run** with [`ProcsError::Stalled`]. A crossing end
+//!   may still wake a task, so a process never counts itself stalled while one is held. The
+//!   coordinator probes instead, a round at a time: each process answers whether anything in
+//!   it can move without a message, whether a task waits, and how many messages its links
+//!   have sent and taken in. Two rounds alike, all quiet, with every message taken in, and the
+//!   run is stalled.
 
 mod coordinator;
 mod link;
@@ -84,6 +87,9 @@ pub enum ProcsError {
     Failed { process: u32, error: String },
     /// A process ended without reporting.
     Died { process: u32, status: ExitStatus },
+    /// Every process was quiet, with no message in flight between them, while tasks on
+    /// `waiting` still waited: on one another, as nothing else can move them.
+    Stalled { waiting: Vec<u32> },
 }
 
 impl fmt::Display for ProcsError {
@@ -93,6 +99,10 @@ impl fmt::Display for ProcsError {
             ProcsError::Start(error) => write!(f, "starting the processes: {error}"),
             ProcsError::Failed { process, error } => write!(f, "process {process}: {error}"),
             ProcsError::Died { process, status } => write!(f, "process {process} died: {status}"),
+            ProcsError::Stalled { waiting } => write!(
+                f,
+                "stalled: processes {waiting:?} wait, with nothing in flight between processes"
+            ),
         }
     }
 }

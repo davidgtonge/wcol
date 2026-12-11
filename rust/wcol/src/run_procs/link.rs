@@ -18,10 +18,14 @@
 //!   take the rest.
 //! - **A reader that fails stops its writer,** which would otherwise wait for credits that
 //!   cannot come: the reader's error is the connection's.
+//! - **A probe can tell when nothing moves** (`docs/native-host.md` section 9): each
+//!   connection counts the messages it has sent and taken in, the reader once it has handed
+//!   one on, and its bell says whether the writer waits for a mark.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -39,10 +43,14 @@ pub(super) const GAVE_BACK: u8 = 4;
 
 /// What wakes a connection's writer: a mark on each edge that has news, the end of the run
 /// here, and its reader's end. One mark per edge, so a bell never holds more than the graph
-/// has edges.
+/// has edges. With what the connection has moved, for a probe to read.
 pub(super) struct Bell {
     rung: Mutex<Rung>,
     bell: Condvar,
+    /// Messages the writer has written.
+    sent: AtomicU64,
+    /// Messages the reader has read and handed on.
+    received: AtomicU64,
 }
 
 struct Rung {
@@ -51,6 +59,16 @@ struct Rung {
     /// The edges marked, each once.
     marked: Vec<u32>,
     known: Known,
+    writing: Writing,
+}
+
+/// How the connection's writer stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writing {
+    Busy,
+    /// It waits for a mark or news.
+    Waiting,
+    Stopped,
 }
 
 /// What a connection's writer knows beyond its marks.
@@ -79,8 +97,11 @@ impl Bell {
                 marks: vec![0; edges],
                 marked: Vec::new(),
                 known: Known::default(),
+                writing: Writing::Busy,
             }),
             bell: Condvar::new(),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
         }
     }
 
@@ -118,14 +139,38 @@ impl Bell {
     fn wait(&self, seen: Known, into: &mut Vec<(u32, u8)>) -> Known {
         let mut rung = self.lock();
         while rung.marked.is_empty() && rung.known == seen {
+            rung.writing = Writing::Waiting;
             rung = self.bell.wait(rung).unwrap_or_else(PoisonError::into_inner);
         }
+        rung.writing = Writing::Busy;
         let Rung { marks, marked, .. } = &mut *rung;
         for edge in marked.drain(..) {
             let mark = marks.get_mut(edge as usize).map_or(0, std::mem::take);
             into.push((edge, mark));
         }
         rung.known
+    }
+
+    /// The writer has stopped: no mark will wake it again.
+    fn stopped(&self) {
+        self.lock().writing = Writing::Stopped;
+    }
+
+    /// Whether the writer waits with nothing marked, or has stopped: it moves nothing until a
+    /// task here or a credit rings.
+    pub fn idle(&self) -> bool {
+        let rung = self.lock();
+        match rung.writing {
+            Writing::Busy => false,
+            Writing::Waiting => rung.marked.is_empty(),
+            Writing::Stopped => true,
+        }
+    }
+
+    /// The messages the connection has sent, and those it has taken in.
+    pub fn moved(&self) -> (u64, u64) {
+        let sent = self.sent.load(Ordering::SeqCst);
+        (sent, self.received.load(Ordering::SeqCst))
     }
 
     fn lock(&self) -> MutexGuard<'_, Rung> {
@@ -245,6 +290,7 @@ struct Writer {
 impl Writer {
     fn run(mut self) -> Result<Traffic, NativeError> {
         let written = self.write();
+        self.bell.stopped();
         fail_on(&self.events, written.map(|()| self.traffic))
     }
 
@@ -297,7 +343,8 @@ impl Writer {
                             Item::End => Header::End { edge },
                             _ => Header::Absent { edge },
                         };
-                        send(&mut self.stream, &mut self.traffic, peer, header, &[])?;
+                        let sent = &self.bell.sent;
+                        send(&mut self.stream, &mut self.traffic, sent, peer, header, &[])?;
                         out.ended = true;
                         self.events.send(Event::Release);
                         return Ok(());
@@ -315,6 +362,7 @@ impl Writer {
             send(
                 &mut self.stream,
                 &mut self.traffic,
+                &self.bell.sent,
                 peer,
                 header,
                 &buf[..len],
@@ -334,6 +382,7 @@ impl Writer {
         send(
             &mut self.stream,
             &mut self.traffic,
+            &self.bell.sent,
             self.peer,
             header,
             payload,
@@ -341,10 +390,11 @@ impl Writer {
     }
 }
 
-/// Write `header` and its frame's bytes, timed.
+/// Write `header` and its frame's bytes, timed, and count the message `sent`.
 fn send(
     stream: &mut UnixStream,
     traffic: &mut Traffic,
+    sent: &AtomicU64,
     peer: u32,
     header: Header,
     payload: &[u8],
@@ -354,7 +404,9 @@ fn send(
         .write_all(&header.encode())
         .and_then(|()| stream.write_all(payload));
     traffic.write_time += writing.elapsed();
-    written.map_err(|err| peer_error(peer, format!("writing: {err}")))
+    written.map_err(|err| peer_error(peer, format!("writing: {err}")))?;
+    sent.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 struct Reader {
@@ -389,17 +441,19 @@ impl Reader {
                 peer_error(peer, error)
             })?;
             let header = Header::decode(&header).map_err(|error| peer_error(peer, error))?;
+            let bye = header == Header::Bye;
             match header {
                 Header::Credit { edge } => self.bell.ring(edge, CREDITED),
                 Header::Data { edge, len } => self.frame(edge, len as usize)?,
                 Header::End { edge } => self.end(edge, Item::End)?,
                 Header::Absent { edge } => self.end(edge, Item::Absent)?,
-                Header::Bye => {
-                    return match self.incoming.values().all(|into| into.ended) {
-                        true => Ok(()),
-                        false => Err(peer_error(peer, "said bye before every end".into())),
-                    }
-                }
+                Header::Bye if self.incoming.values().all(|into| into.ended) => {}
+                Header::Bye => return Err(peer_error(peer, "said bye before every end".into())),
+            }
+            // Handed on: its wake or its credit is on its way.
+            self.bell.received.fetch_add(1, Ordering::SeqCst);
+            if bye {
+                return Ok(());
             }
         }
     }

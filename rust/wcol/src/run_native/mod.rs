@@ -65,7 +65,7 @@ pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Spill, SpillDir};
 pub use threads::Threads;
-pub(crate) use threads::{outside, Event, Events, Outside};
+pub(crate) use threads::{outside, Event, Events, Outside, Probed};
 use wiring::{wire, TaskPorts, Wiring};
 
 /// Workers' work per step.

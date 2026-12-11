@@ -23,7 +23,8 @@
 //! - **Threads outside the executor** (the multiprocess host's transport, which holds the far
 //!   halves of the edges that cross to other processes) send it [`Event`]s, applied under the
 //!   lock by one more thread. A run is not stalled while any crossing end is held: one may
-//!   still wake a task.
+//!   still wake a task. Whether a stall crosses processes is the coordinator's to judge, from
+//!   each process's answer to a probe ([`Probed`]).
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -78,6 +79,17 @@ pub(crate) enum Event {
     Release,
     /// The outside failed: fail the run.
     Fail(NativeError),
+    /// Answer how the executor stands, unless the run is over.
+    Probe(SyncSender<Probed>),
+}
+
+/// How a probe from outside finds the executor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probed {
+    /// A task runs or is ready, or a read is outstanding.
+    Busy,
+    /// Nothing moves until an event from outside: whether a task is still unfinished.
+    Quiet { waiting: bool },
 }
 
 /// Where threads outside the executor send it [`Event`]s, until the run is over.
@@ -473,6 +485,19 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
                 }
             },
             Event::Fail(error) => shared.fail(&mut state, error),
+            Event::Probe(answer) => {
+                let quiet = state.running == 0
+                    && state.ready.is_empty()
+                    && state.free_places == shared.places;
+                let probed = match quiet {
+                    true => Probed::Quiet {
+                        waiting: state.unfinished > 0,
+                    },
+                    false => Probed::Busy,
+                };
+                // Its one place is the answer's: a prober that stopped waiting needs none.
+                let _ = answer.try_send(probed);
+            }
         }
     }
 }

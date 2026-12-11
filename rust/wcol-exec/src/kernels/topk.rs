@@ -86,36 +86,36 @@ impl TopKOp {
     }
 
     /// Keep `row` if it is among the best `n` so far. A row is compared where it lies; only a
-    /// kept row's key and cells are copied.
+    /// kept row's key and cells are copied, its key into the one the row it evicts held.
     fn offer(
         &mut self,
         view: &WcolBatch<'_>,
         key_columns: &[&WcolColumn<'_>],
         row: usize,
     ) -> Result<(), String> {
-        let slot = if self.rows.len() < self.n {
+        let (slot, mut parts) = if self.rows.len() < self.n {
             self.rows.push(one_row(view, row)?);
-            self.rows.len() - 1
+            (self.rows.len() - 1, Vec::with_capacity(self.keys.len()))
         } else {
             let worst = self.heap.peek().expect("heap holds n rows");
             // A row tied with the worst on every key arrived after it, so it loses too.
             if cmp_row(key_columns, row, &worst.parts)? != Ordering::Less {
                 return Ok(());
             }
-            let HeapItem { slot, .. } = self.heap.pop().expect("heap holds n rows");
+            let HeapItem { slot, parts, .. } = self.heap.pop().expect("heap holds n rows");
             self.rows[slot] = one_row(view, row)?;
-            slot
+            (slot, parts)
         };
-        let parts = key_columns
-            .iter()
-            .zip(&self.keys)
-            .map(|(col, &key)| {
-                Ok(Piece {
-                    cell: cell_part(col, row)?.owned(),
+        for (at, (col, &key)) in key_columns.iter().zip(&self.keys).enumerate() {
+            let part = cell_part(col, row)?;
+            match parts.get_mut(at) {
+                Some(piece) => piece.cell.set(part),
+                None => parts.push(Piece {
+                    cell: part.owned(),
                     key,
-                })
-            })
-            .collect::<Result<_, String>>()?;
+                }),
+            }
+        }
         self.heap.push(HeapItem {
             parts,
             seq: self.seq,
@@ -126,7 +126,7 @@ impl TopKOp {
     }
 
     /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
-    /// `None` if no batch came.
+    /// `None` if no batch came. The kept rows go into the answer: none is kept after.
     pub fn finish(&mut self) -> Result<Option<OwnedWcolBatch>, String> {
         if self.rows.is_empty() {
             return Ok(self.empty.clone());
@@ -135,8 +135,9 @@ impl TopKOp {
         items.sort_by_key(|item| item.seq);
         let kept: Vec<OwnedWcolBatch> = items
             .iter()
-            .map(|item| self.rows[item.slot].clone())
+            .map(|item| std::mem::take(&mut self.rows[item.slot]))
             .collect();
+        self.rows.clear();
         sort_rows(&kept, &self.keys).map(Some)
     }
 }
@@ -185,7 +186,7 @@ impl Part<'_> {
             Part::Null => Cell::Null,
             Part::Int(value) => Cell::Int(value),
             Part::Float(key) => Cell::Float(key),
-            Part::Bytes(bytes) => Cell::Bytes(bytes.into()),
+            Part::Bytes(bytes) => Cell::Bytes(bytes.to_vec()),
         }
     }
 }
@@ -195,10 +196,21 @@ enum Cell {
     Null,
     Int(i64),
     Float(u64),
-    Bytes(Box<[u8]>),
+    Bytes(Vec<u8>),
 }
 
 impl Cell {
+    /// Copy `part` here: into this cell's own bytes when both are strings, so a key that
+    /// replaces another reuses its room.
+    fn set(&mut self, part: Part<'_>) {
+        if let (Cell::Bytes(bytes), Part::Bytes(from)) = (&mut *self, part) {
+            bytes.clear();
+            bytes.extend_from_slice(from);
+            return;
+        }
+        *self = part.owned();
+    }
+
     fn part(&self) -> Part<'_> {
         match self {
             Cell::Null => Part::Null,

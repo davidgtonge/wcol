@@ -68,6 +68,14 @@ pub fn json_body(sql: &str, hints: &str) -> String {
     )
 }
 
+/// The JSON job body for `sql` over table `t`, its answer at most `row_cap` rows. Past the cap,
+/// an answer without ORDER BY may print any of its rows.
+pub fn capped_json_body(sql: &str, row_cap: u32) -> String {
+    format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{row_cap}}}}}"#
+    )
+}
+
 /// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).
 pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
     job(&json_body(sql, hints), &[file], nodes)

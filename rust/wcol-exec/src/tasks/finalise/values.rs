@@ -7,8 +7,9 @@
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
 //! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
 //!   by value), so the result does not depend on how groups were split across frames. An order
-//!   with no sort and no limit streams instead: each take is a frame's rows, in group-key order
-//!   within it (see [`FinalValues::streams`] for how its columns are typed);
+//!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
+//!   and under a limit, the groups within it as they land: a LIMIT without ORDER BY may return
+//!   any rows (see [`FinalValues::streams`] for how its columns are typed);
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
@@ -17,7 +18,7 @@
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
 //!   schema when there are no rows (which no step or sink sees: the tail drops empty batches).
 //!
-//! An order with a limit keeps its rows as the groups land: past twice the rows it keeps (or
+//! A sort with a limit keeps its rows as the groups land: past twice the rows it keeps (or
 //! twice [`HELD_ROWS`]) it drops all but the best, so it holds that many groups and a frame,
 //! not every group. From then on, a group that lands behind the worst row kept is dropped as it
 //! lands: it can never be among the best. Each column is still typed by every group, as above:
@@ -28,9 +29,11 @@
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::sketch;
+use wcol_aggregate::stream::MAX_PAYLOAD;
 use wcol_aggregate::table::Batch;
 
 use crate::kernels::sort::{
@@ -134,6 +137,8 @@ pub(crate) struct FinalValues {
     skip: usize,
     /// At most how many rows past `skip` the rows are; `None`: every one.
     fetch: Option<usize>,
+    /// The groups a streaming order has seen: it keeps those at `skip..skip + fetch`.
+    landed: usize,
     /// The worst row the last pass kept: a group that lands behind it is dropped as it lands.
     /// `None` before a pass, and after a take.
     worst: Option<usize>,
@@ -144,26 +149,7 @@ impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, to become rows in
     /// `order`, whose sort must be on its columns.
     pub(crate) fn new(schema: Schema, order: GroupOrder) -> Result<Self, String> {
-        let keys = (0..schema.key_parts()).map(|part| {
-            let bit = 1 << part;
-            let kind = if schema.string_keys() & bit != 0 {
-                Resolved::Bytes
-            } else if schema.float_keys() & bit != 0 {
-                Resolved::F64
-            } else {
-                Resolved::I64
-            };
-            (kind, true)
-        });
-        let aggregates = schema.aggs().iter().zip(schema.specs()).map(|(&g, spec)| {
-            let extreme = matches!(spec.kind, SUM | MIN | MAX);
-            match g {
-                Agg::Count | Agg::Sketch => (Resolved::I64, false),
-                Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
-                _ => (Resolved::F64, extreme),
-            }
-        });
-        let kinds: Vec<(Resolved, bool)> = keys.chain(aggregates).collect();
+        let kinds = kinds(&schema);
         if let Some(key) = order
             .sort
             .iter()
@@ -189,6 +175,7 @@ impl FinalValues {
             order: sort.chain(group_key).collect(),
             skip: at_most(order.skip),
             fetch: order.fetch.map(at_most),
+            landed: 0,
             worst: None,
             schema,
         })
@@ -205,7 +192,15 @@ impl FinalValues {
     /// staged for its next frame.
     pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
         let rw = self.schema.row_words();
-        for row in 0..groups.len() {
+        let rows = if self.streams() {
+            let window = |at: usize| at.saturating_sub(self.landed).min(groups.len());
+            let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
+            self.landed = self.landed.saturating_add(groups.len());
+            rows
+        } else {
+            0..groups.len()
+        };
+        for row in rows {
             let schema = &self.schema;
             let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
             for (part, column) in read_key(schema, groups.key(row)).zip(keys.iter_mut()) {
@@ -229,7 +224,7 @@ impl FinalValues {
                 }
             }
         }
-        if let Some(n) = self.kept() {
+        if let Some(n) = self.kept().filter(|_| !self.streams()) {
             if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
                 self.keep_best(n);
             }
@@ -245,10 +240,16 @@ impl FinalValues {
         let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
         let rows = std::mem::take(&mut self.rows);
         self.worst = None;
-        let end = self.kept().map_or(rows, |n| n.min(rows));
+        // A streaming order's groups are already those its limit keeps.
+        let (from, end) = if self.streams() {
+            (0, rows)
+        } else {
+            let end = self.kept().map_or(rows, |n| n.min(rows));
+            (self.skip.min(end), end)
+        };
         let mut order: Vec<usize> = (0..rows).collect();
         order.sort_unstable_by(by(&columns, &self.order));
-        let order = &order[self.skip.min(end)..end];
+        let order = &order[from..end];
         // A take that streams sees one frame's groups: a column of NULLs there may not be one
         // in every group, so it keeps the schema's type, which a Parquet sink's column takes.
         let retype = rows > 0 && !self.streams();
@@ -274,14 +275,14 @@ impl FinalValues {
     }
 
     /// Whether each frame's rows may go on as it lands: an order of groups (a query without
-    /// GROUP BY has one row) with no sort and no limit, whose rows across frames come in the
-    /// frames' order. Such a take sees one frame's groups, so a column of NULLs keeps the
-    /// schema's type rather than becoming an integer one, and a SUM is text in a frame where
-    /// some group's outgrows `i64`.
+    /// GROUP BY has one row) with no sort, whose rows across frames come in the frames' order;
+    /// under a limit, the groups that land within it. Such a take sees one frame's groups, so a
+    /// column of NULLs keeps the schema's type rather than becoming an integer one, and a SUM is
+    /// text in a frame where some group's outgrows `i64`.
     pub(crate) fn streams(&self) -> bool {
         let groups = self.schema.key_parts();
         let sorts = self.order.len() > groups;
-        groups > 0 && !sorts && self.skip == 0 && self.fetch.is_none()
+        groups > 0 && !sorts
     }
 
     /// At most how many rows the order keeps: past `skip`, at most `fetch`.
@@ -402,6 +403,66 @@ fn push_decimal_text(
     let nulls = order.iter().map(|&row| column.nulls[row]).collect();
     batch.push_utf8_column(column.id, offsets, bytes, nulls);
     Ok(())
+}
+
+/// Each column's kind, keys then aggregates, and whether it is typed as an integer when every
+/// group's value is NULL.
+fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
+    let keys = (0..schema.key_parts()).map(|part| {
+        let bit = 1 << part;
+        let kind = if schema.string_keys() & bit != 0 {
+            Resolved::Bytes
+        } else if schema.float_keys() & bit != 0 {
+            Resolved::F64
+        } else {
+            Resolved::I64
+        };
+        (kind, true)
+    });
+    let aggregates = schema.aggs().iter().zip(schema.specs()).map(|(&g, spec)| {
+        let extreme = matches!(spec.kind, SUM | MIN | MAX);
+        match g {
+            Agg::Count | Agg::Sketch => (Resolved::I64, false),
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
+            _ => (Resolved::F64, extreme),
+        }
+    });
+    keys.chain(aggregates).collect()
+}
+
+/// The longest decimal text of an `i128`, its sign included.
+const DECIMAL_TEXT: usize = 40;
+
+/// The most final values of `schema` hold at once for one frame of a reducer's output, at most
+/// [`MAX_FRAME`](wcol_aggregate::stream::MAX_FRAME): what an order with no sort holds, and what
+/// any order holds while a frame lands. A frame's rows go onto the columns, whose vectors grow
+/// by doubling, so to at most twice what they hold; then, as a take writes them out, their order
+/// and the output batch, sized to the rows, while the columns are still held. A row costs `row`
+/// bytes in all, and each byte of its text 3: twice on the columns, once in the batch. A wide
+/// SUM's output is an `i128` a row as it is read, then at most [`DECIMAL_TEXT`] bytes a row,
+/// written through a vector that grows by doubling.
+///
+/// The frame's payload bounds both: each group takes `per_group` bytes of it with the
+/// shortest key ([`frame::bytes`]), and one more for each byte of text past that. A cost linear
+/// in rows and text bytes is then largest when every group's key is the shortest, or when one
+/// group's text fills the frame.
+pub(crate) fn frame_bytes(schema: &Schema) -> usize {
+    let width = |out: bool| -> usize {
+        let cell = |kind: &(Resolved, bool)| match (kind.0, out) {
+            (Resolved::I64 | Resolved::F64, _) => 8,
+            (Resolved::Bytes, _) => size_of::<u32>(),
+            (Resolved::Wide, false) => size_of::<i128>(),
+            (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
+        };
+        kinds(schema).iter().map(|kind| 1 + cell(kind)).sum()
+    };
+    let row = 2 * width(false) + size_of::<usize>() + width(true);
+    let empty = frame::bytes(schema, 0, 0, 0);
+    let per_group = frame::bytes(schema, 1, schema.key_fixed(), 0) - empty;
+    let room = MAX_PAYLOAD - empty;
+    let shortest_keys = (row * room).div_ceil(per_group);
+    let longest_text = row + 3 * (room - per_group);
+    shortest_keys.max(longest_text)
 }
 
 fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {

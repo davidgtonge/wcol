@@ -6,7 +6,7 @@ use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
 use crate::tasks::finalise::tail::Tail;
-use crate::tasks::finalise::values::{FinalValues, GroupOrder};
+use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
@@ -413,12 +413,52 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
         },
     );
     for steps in [
-        vec![limit.clone()],
         vec![project.clone(), sort.clone(), limit.clone()],
-        vec![limit.clone(), sort.clone(), project],
-        vec![sort.clone(), sort, limit],
+        vec![sort.clone(), sort.clone(), limit],
     ] {
         assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+    }
+    for (skip, fetch) in [
+        (2, Some(12)),
+        (9000, Some(3)),
+        (5, Some(5000)),
+        (0, Some(0)),
+        (3, None),
+    ] {
+        assert_limit_keeps_any_groups(GROUPS, &inputs, skip, fetch, Vec::new());
+    }
+    assert_limit_keeps_any_groups(GROUPS, &inputs, 2, Some(12), vec![sort, project]);
+}
+
+/// A limit with no sort before it streams: its rows are `fetch` of the groups past `skip`,
+/// whichever land first (a LIMIT without ORDER BY may return any rows), each as every group's
+/// rows have it, then `rest`.
+fn assert_limit_keeps_any_groups(
+    query: Query,
+    inputs: &[Vec<u8>],
+    skip: u64,
+    fetch: Option<u64>,
+    rest: Vec<CoordinatorStep>,
+) {
+    let every = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
+    let groups = cells(&every).len();
+    let all = cells(&row_tail(rest.clone(), &[every]));
+    let mut steps = vec![CoordinatorStep::Limit { skip, fetch }];
+    steps.extend(rest.iter().cloned());
+    let p = FinaliseProgram {
+        steps: steps.clone(),
+        ..program(query)
+    };
+    let rows = cells(&v2_rows_of(&p, inputs, no_spill).unwrap());
+    let past_skip = groups.saturating_sub(skip as usize);
+    let want = fetch.map_or(past_skip, |fetch| past_skip.min(fetch as usize));
+    assert_eq!(rows.len(), want, "{steps:?}");
+    assert!(rows.iter().all(|row| all.contains(row)), "{steps:?}");
+    if rest.is_empty() {
+        let mut distinct = rows.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), rows.len(), "each group once: {steps:?}");
     }
 }
 
@@ -868,7 +908,8 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots).unwrap();
         let pool = INPUTS * slots.input + slots.output;
-        assert_eq!(floor, reducer + RUN_PART_BYTES + pool);
+        let frame = values::frame_bytes(c.schema.output());
+        assert_eq!(floor, reducer + RUN_PART_BYTES + frame + pool);
         assert!(Reducer::new(c).is_ok());
         let slots = Slots::for_ports(1, 1);
         let floor = task_bytes(&stream_program(q), 1, slots).unwrap();

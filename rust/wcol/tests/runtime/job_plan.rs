@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use duckdb::duckdb_answers;
 use jobs::{
-    executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path, job, json_body,
-    json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
+    capped_json_body, executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path,
+    job, json_body, json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
 };
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -1570,6 +1570,7 @@ fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
 /// Every ClickBench query whose scans combine, on the hits subset, gives the same rows on 1, 2
 /// and 4 nodes, with strings, floats, pairs and sketches. `npm run bench:native` checks their
 /// answers against DuckDB under the oracle's rules for ties (`scripts/clickbench-oracle.ts`).
+/// No answer is cut short: past its cap, an answer without ORDER BY may print any of its rows.
 #[test]
 fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
     let file = hits_subset();
@@ -1577,7 +1578,8 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
     )
     .unwrap();
-    let plan = |sql: &str, nodes: u32| jobs::plan(&json_body(sql, ""), &[&file], nodes, 1024);
+    let body = |sql: &str| capped_json_body(sql, 100_000);
+    let plan = |sql: &str, nodes: u32| jobs::plan(&body(sql), &[&file], nodes, 1024);
     let (mut ran, mut differ, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
         let sql = sql

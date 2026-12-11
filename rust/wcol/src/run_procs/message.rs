@@ -12,7 +12,7 @@ use std::time::Duration;
 use wcol_exec::program::stream_program::PlanCursor;
 
 use super::{ProcessRun, Traffic};
-use crate::run_native::Memory;
+use crate::run_native::{Memory, NativeError};
 
 /// A header's bytes: its kind, its edge's index among the graph's edges, and a frame's length.
 pub(super) const HEADER: usize = 9;
@@ -95,8 +95,47 @@ pub(super) type Sinks = Vec<(u32, Vec<u8>)>;
 pub(super) enum Report {
     /// Its tasks finished: its sinks' bytes, and what it measured.
     Done { sinks: Sinks, measured: ProcessRun },
-    /// Its run failed; `peer` is the process whose connection failed, when that was the cause.
-    Failed { error: String, peer: Option<u32> },
+    /// Its run failed, and where it failed.
+    Failed { error: String, cause: Cause },
+}
+
+/// Where a process's run failed, as it saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// Here: a task, the plan or the host.
+    Here = 0,
+    /// On a connection to another process: the other broke its protocol, or an edge it carries
+    /// failed ([`NativeError::Peer`]).
+    Link = 1,
+    /// A connection to another process closed or its socket failed: that process ended
+    /// ([`NativeError::Closed`]).
+    Closed = 2,
+}
+
+impl Cause {
+    fn of(error: &NativeError) -> Self {
+        match error {
+            NativeError::Peer { .. } => Cause::Link,
+            NativeError::Closed { .. } => Cause::Closed,
+            NativeError::Graph(_)
+            | NativeError::Open { .. }
+            | NativeError::Task { .. }
+            | NativeError::Stalled { .. }
+            | NativeError::Scheduler(_)
+            | NativeError::OverBudget { .. }
+            | NativeError::OverHeld { .. } => Cause::Here,
+        }
+    }
+}
+
+impl Report {
+    /// A failed run's report, with where `error` arose.
+    pub fn failed(error: &NativeError) -> Self {
+        Report::Failed {
+            error: error.to_string(),
+            cause: Cause::of(error),
+        }
+    }
 }
 
 /// How a process stands, as it answers a probe.
@@ -174,9 +213,9 @@ impl Report {
                 }
                 encode_measured(&mut out, measured);
             }
-            Report::Failed { error, peer } => {
+            Report::Failed { error, cause } => {
                 out.push(FAILED);
-                put_u32(&mut out, peer.unwrap_or(u32::MAX));
+                out.push(*cause as u8);
                 put_bytes(&mut out, error.as_bytes());
             }
         }
@@ -192,9 +231,14 @@ impl Report {
                     measured: decode_measured(&mut cur)?,
                 },
                 FAILED => {
-                    let peer = Some(cur.u32()?).filter(|&peer| peer != u32::MAX);
+                    let cause = match cur.u8()? {
+                        0 => Cause::Here,
+                        1 => Cause::Link,
+                        2 => Cause::Closed,
+                        cause => return Err(format!("failure cause {cause}").into()),
+                    };
                     let error = String::from_utf8_lossy(take_bytes(&mut cur)?).into_owned();
-                    Report::Failed { error, peer }
+                    Report::Failed { error, cause }
                 }
                 kind => return Err(format!("report kind {kind}").into()),
             })
@@ -437,15 +481,21 @@ mod tests {
             sinks: vec![(132, b"[1,2]".to_vec())],
             measured,
         };
-        let failed = Report::Failed {
-            error: "process 1: closed".into(),
-            peer: Some(1),
-        };
-        let own = Report::Failed {
-            error: "task 3: boom".into(),
-            peer: None,
-        };
-        for report in [done, failed, own] {
+        let closed = Report::failed(&NativeError::Closed {
+            process: 1,
+            error: "closed before its end".into(),
+        });
+        let link = Report::failed(&NativeError::Peer {
+            process: 2,
+            error: "said bye before edge 3's end".into(),
+        });
+        let own = Report::failed(&NativeError::Graph("task 3: boom".into()));
+        let causes = [&closed, &link, &own].map(|report| match report {
+            Report::Failed { cause, .. } => *cause,
+            Report::Done { .. } => unreachable!(),
+        });
+        assert_eq!(causes, [Cause::Closed, Cause::Link, Cause::Here]);
+        for report in [done, closed, link, own] {
             let told = Told::Report(report.clone());
             assert_eq!(Report::decode(&report.encode()), Ok(report));
             assert_eq!(Told::decode(&told.encode()), Ok(told));

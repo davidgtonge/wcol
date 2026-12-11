@@ -156,8 +156,15 @@ pub enum NativeError {
         floors: u64,
         budget: u64,
     },
-    /// The connection to another process of the run failed: it closed, or broke the protocol.
+    /// The connection to another process of the run failed here: that process broke its
+    /// protocol, or an edge it carries failed.
     Peer {
+        process: u32,
+        error: String,
+    },
+    /// The connection to another process of the run closed, or its socket failed: what that
+    /// process's end, whatever ended it, looks like from here.
+    Closed {
         process: u32,
         error: String,
     },
@@ -198,7 +205,9 @@ impl core::fmt::Display for NativeError {
                 f,
                 "task {task}'s heap reached {heap} bytes, past the {held} its floor and grants hold"
             ),
-            Self::Peer { process, error } => write!(f, "process {process}: {error}"),
+            Self::Peer { process, error } | Self::Closed { process, error } => {
+                write!(f, "process {process}: {error}")
+            }
         }
     }
 }

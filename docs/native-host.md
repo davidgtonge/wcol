@@ -800,17 +800,28 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
 - **A process that dies fails the run with its cause.**
   - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
     reader stops at `Bye`, and a process exits only once each peer has said it.
-  - A connection that closes before its `Bye` fails the run in that process with
-    `NativeError::Peer`. So does a `Bye` while an edge to that process has not ended: its
-    consumer finished without reading it all (a scan given an input, say), and nothing will
-    take the rest.
+  - A connection that closes before its `Bye`, or whose socket fails, fails the run in that
+    process with `NativeError::Closed`. A `Bye` while an edge to that process has not ended
+    fails it with `NativeError::Peer`, as does any other fault on the link: its consumer
+    finished without reading it all (a scan given an input, say), and nothing will take the
+    rest.
   - A reader that fails stops its connection's writer, which would otherwise wait for credits
     that cannot come.
   - The coordinator reads each process's report, and gives the others ten seconds to end once
     one has failed, then kills them. Every process is reaped.
-  - It reports, in this order: a process that ended without a report (`ProcsError::Died`, with
-    its exit status); then one that failed on its own; then one whose link failed; then one it
-    killed.
+  - It reports the failure nearest the root (`Blame`, `coordinator.rs`), the lowest process
+    of those alike. Each failed process reports where it failed: here, on a link, or at a
+    connection that closed.
+    1. A process that ended without a report (`ProcsError::Died`, with its exit status): no
+       other process's failure kills one, since a closed socket gives an error, not a signal.
+    2. One that failed on its own: a task, the plan, the host.
+    3. One that found a fault on a link. A peer's failure can cause one: a task finds an
+       edge's other end gone once a link has failed.
+    4. One whose connection only closed: what its peer's end looks like, whatever ended it.
+    5. One it killed.
+
+    So when a process fails at a peer's early `Bye`, and the peer then finds its connection
+    closed, the run reports the `Bye`, whichever process is lower.
 - **A stall across processes fails the run** with `ProcsError::Stalled`, naming the processes
   whose tasks wait.
   - A crossing end may still wake a task, so a process never counts itself stalled while it
@@ -857,6 +868,8 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
   - `run_native`'s answers to every ClickBench query on the hits subset, on 1, 2 and 4
     processes of two workers. Row order is checked as the oracle checks it.
   - A process killed as the run starts gives `Died` with its signal, and no process is left.
+  - A consumer on another process that ends unread fails the run within five seconds, with
+    the fault it caused, not a connection closed after it.
   - A graph over its budget starts no process.
   - A hash aggregate on two processes splits its scans and reducers evenly, and each process
     runs within its share of the budget.
@@ -1594,8 +1607,11 @@ Status as of 2026-12-10, after each item:
   executor holding a crossing end answers quiet with a task waiting
   (`processes_stalled_across_their_links_fail_the_run_rather_than_hang`,
   `a_probe_finds_the_executor_quiet_once_only_a_crossing_end_can_wake_a_task`); a consumer
-  elsewhere that ends unread fails the run
-  (`a_consumer_elsewhere_that_ends_unread_fails_the_run`).
+  elsewhere that ends unread fails the run, reported as the fault rather than as the
+  connection it closed (`a_consumer_elsewhere_that_ends_unread_fails_the_run`); and a failure
+  is blamed on the process nearest its root, whichever its number
+  (`a_failure_is_blamed_on_the_process_nearest_its_root_whichever_its_number`,
+  `a_connection_that_only_closed_is_not_blamed_over_the_fault_that_closed_it`).
 - **Values whose size is not known at open:** a group key one byte over its edge's frame fails
   with `KeyTooLong`, and one that just fits arrives whole, on the scan's edge and on a
   reducer's (`a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole`,

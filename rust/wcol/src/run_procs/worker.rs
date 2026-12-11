@@ -56,12 +56,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         telling: Arc::new(Mutex::new(control)),
     };
     let telling = Arc::clone(&probes.telling);
-    let report = match Job::decode(&job).map_err(NativeError::Graph) {
-        Ok(job) => match run_part(&job, peers, probes) {
-            Ok((sinks, measured)) => Report::Done { sinks, measured },
-            Err(error) => failed(error),
-        },
-        Err(error) => failed(error),
+    let ran = Job::decode(&job)
+        .map_err(NativeError::Graph)
+        .and_then(|job| run_part(&job, peers, probes));
+    let report = match ran {
+        Ok((sinks, measured)) => Report::Done { sinks, measured },
+        Err(error) => Report::failed(&error),
     };
     tell(&telling, &Told::Report(report)).map_err(|err| format!("reporting: {err}"))
 }
@@ -121,17 +121,6 @@ fn standing(events: &Events, bells: &[Arc<Bell>]) -> Standing {
             received,
         },
         false => Standing::Busy,
-    }
-}
-
-fn failed(error: NativeError) -> Report {
-    let peer = match &error {
-        NativeError::Peer { process, .. } => Some(*process),
-        _ => None,
-    };
-    Report::Failed {
-        error: error.to_string(),
-        peer,
     }
 }
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use wcol_plan::plan::execution_graph::encode_execution_plan_wire;
 use wcol_plan::plan::ExecutionPlan;
 
-use super::message::{read_message, write_message, Job, Report, Standing, Told};
+use super::message::{read_message, write_message, Cause, Job, Report, Standing, Told};
 use super::{placement, Placement, ProcessRun, ProcsError, ProcsRun};
 use crate::run_native::SinkOutput;
 
@@ -392,9 +392,34 @@ impl Drop for Running {
     }
 }
 
-/// The run's result from what each process said, or the cause of its failure: a process that
-/// ended without a report, then one that failed on its own, then one whose connection to
-/// another failed, then one the coordinator killed, each the first of its kind.
+/// How near the root of a failed run what a process said puts it, nearest first.
+///
+/// A process that died is never another's doing: a closed socket gives an error, not a
+/// signal, and the coordinator's own kills rank last. A process's own failure comes next,
+/// before a fault it saw on a connection, which its peer's failure can cause: a task finds an
+/// edge's other end gone once a link has failed. Last of the failures is a connection that
+/// only closed, which is what the other process's end, whatever ended it, looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Blame {
+    Died,
+    Own,
+    Link,
+    Closed,
+    Killed,
+}
+
+impl From<Cause> for Blame {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Here => Blame::Own,
+            Cause::Link => Blame::Link,
+            Cause::Closed => Blame::Closed,
+        }
+    }
+}
+
+/// The run's result from what each process said, or the cause of its failure: the nearest to
+/// its root ([`Blame`]), the lowest process of those alike.
 fn outcome(
     heard: Vec<Heard>,
     killed: &[bool],
@@ -406,7 +431,7 @@ fn outcome(
         process: process as u32,
         status: statuses[process],
     };
-    let mut causes: Vec<(u8, ProcsError)> = Vec::new();
+    let mut causes: Vec<(Blame, ProcsError)> = Vec::new();
     let mut done = Vec::with_capacity(heard.len());
     for (process, heard) in heard.into_iter().enumerate() {
         let failed = |error: String| ProcsError::Failed {
@@ -415,18 +440,16 @@ fn outcome(
         };
         match heard {
             Heard::Report(Report::Done { sinks, measured }) => done.push((sinks, measured)),
-            Heard::Hangup if killed[process] => causes.push((3, died(process))),
-            Heard::Hangup => causes.push((0, died(process))),
-            Heard::Broken(error) => causes.push((1, failed(error))),
-            Heard::Report(Report::Failed { error, peer: None }) => causes.push((1, failed(error))),
-            Heard::Report(Report::Failed {
-                error,
-                peer: Some(_),
-            }) => causes.push((2, failed(error))),
+            Heard::Hangup if killed[process] => causes.push((Blame::Killed, died(process))),
+            Heard::Hangup => causes.push((Blame::Died, died(process))),
+            Heard::Broken(error) => causes.push((Blame::Own, failed(error))),
+            Heard::Report(Report::Failed { error, cause }) => {
+                causes.push((cause.into(), failed(error)))
+            }
         }
     }
-    // `min_by_key` keeps the first of equal ranks: the lowest process.
-    if let Some((_, cause)) = causes.into_iter().min_by_key(|(rank, _)| *rank) {
+    // `min_by_key` keeps the first of equal blame: the lowest process.
+    if let Some((_, cause)) = causes.into_iter().min_by_key(|(blame, _)| *blame) {
         return Err(cause);
     }
     let mut sinks: Vec<SinkOutput<Vec<u8>>> = Vec::new();
@@ -452,6 +475,7 @@ fn outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_native::NativeError;
 
     fn quiet(waiting: bool, sent: u64, received: u64) -> Standing {
         Standing::Quiet {
@@ -536,5 +560,93 @@ mod tests {
             Some(ProcsError::Stalled { waiting: vec![1] })
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// What process `process` says when it ends as `blame`, its error naming it, and whether
+    /// the coordinator killed it.
+    fn ended(blame: Blame, process: usize) -> (Heard, bool) {
+        let failed = |cause| {
+            let error = format!("{blame:?} at {process}");
+            Heard::Report(Report::Failed { error, cause })
+        };
+        match blame {
+            Blame::Died => (Heard::Hangup, false),
+            Blame::Own => (failed(Cause::Here), false),
+            Blame::Link => (failed(Cause::Link), false),
+            Blame::Closed => (failed(Cause::Closed), false),
+            Blame::Killed => (Heard::Hangup, true),
+        }
+    }
+
+    /// The failure a run whose processes said `heard` reports.
+    fn blamed(heard: Vec<(Heard, bool)>) -> ProcsError {
+        use std::os::unix::process::ExitStatusExt;
+        let (heard, killed): (Vec<Heard>, Vec<bool>) = heard.into_iter().unzip();
+        let statuses = vec![ExitStatus::from_raw(libc::SIGKILL); heard.len()];
+        let placement = Placement {
+            process: vec![],
+            budgets: vec![],
+        };
+        match outcome(heard, &killed, &statuses, &[], &placement) {
+            Err(error) => error,
+            Ok(_) => panic!("a run with a failure succeeded"),
+        }
+    }
+
+    fn process_of(error: &ProcsError) -> u32 {
+        match error {
+            ProcsError::Failed { process, .. } | ProcsError::Died { process, .. } => *process,
+            other => panic!("not one process's failure: {other}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_is_blamed_on_the_process_nearest_its_root_whichever_its_number() {
+        let order = [
+            Blame::Died,
+            Blame::Own,
+            Blame::Link,
+            Blame::Closed,
+            Blame::Killed,
+        ];
+        for (at, &near) in order.iter().enumerate() {
+            for &far in &order[at + 1..] {
+                for near_at in [0, 1] {
+                    let blame = |process| if process == near_at { near } else { far };
+                    let heard = (0..2)
+                        .map(|process| ended(blame(process), process))
+                        .collect();
+                    let error = blamed(heard);
+                    assert_eq!(process_of(&error), near_at as u32, "{near:?} over {far:?}");
+                }
+            }
+        }
+        // Of two alike, the lower process.
+        let heard = (0..2).map(|process| ended(Blame::Link, process)).collect();
+        assert_eq!(process_of(&blamed(heard)), 0);
+    }
+
+    #[test]
+    fn a_connection_that_only_closed_is_not_blamed_over_the_fault_that_closed_it() {
+        // Process 0 finished and said bye while its edge from process 1 had not ended. Process
+        // 1 failed at that and ended, so process 0 found its connection closed before 1's bye.
+        let said = |error: NativeError| (Heard::Report(Report::failed(&error)), false);
+        let heard = vec![
+            said(NativeError::Closed {
+                process: 1,
+                error: "closed before its end".into(),
+            }),
+            said(NativeError::Peer {
+                process: 0,
+                error: "said bye before edge 3's end".into(),
+            }),
+        ];
+        match blamed(heard) {
+            ProcsError::Failed { process, error } => assert_eq!(
+                (process, error.as_str()),
+                (1, "process 0: said bye before edge 3's end")
+            ),
+            other => panic!("expected process 1's failure, got {other}"),
+        }
     }
 }

@@ -311,8 +311,10 @@ fn a_consumer_elsewhere_that_ends_unread_fails_the_run() {
     for _ in 0..5 {
         let started = Instant::now();
         let ran = run_procs(&exec, std::slice::from_ref(&path), &procs(2), u64::MAX);
+        // The cause, wherever it was seen first, not the connection it closed.
         assert!(
-            matches!(ran, Err(ProcsError::Failed { .. })),
+            matches!(&ran, Err(ProcsError::Failed { error, .. })
+                if !error.ends_with("closed before its end")),
             "{:?}",
             ran.map(|_| ())
         );

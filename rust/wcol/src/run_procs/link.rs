@@ -13,9 +13,9 @@
 //!   producer's queue only once every frame before it is sent.
 //! - **`Bye` closes a direction.** A writer sends it once the run in its process is over and
 //!   every end it carries is sent; the reader stops at it. A connection that closes before its
-//!   `Bye` means the other process died: the run fails with [`NativeError::Peer`]. So does a
-//!   `Bye` while an edge to that process has not ended: its consumer finished, so nothing will
-//!   take the rest.
+//!   `Bye` means the other process ended: the run fails with [`NativeError::Closed`]. A `Bye`
+//!   while an edge to that process has not ended fails it with [`NativeError::Peer`]: its
+//!   consumer finished, so nothing will take the rest.
 //! - **A reader that fails stops its writer,** which would otherwise wait for credits that
 //!   cannot come: the reader's error is the connection's.
 //! - **A probe can tell when nothing moves** (`docs/native-host.md` section 9): each
@@ -404,7 +404,7 @@ fn send(
         .write_all(&header.encode())
         .and_then(|()| stream.write_all(payload));
     traffic.write_time += writing.elapsed();
-    written.map_err(|err| peer_error(peer, format!("writing: {err}")))?;
+    written.map_err(|err| closed(peer, format!("writing: {err}")))?;
     sent.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
@@ -438,7 +438,7 @@ impl Reader {
                     io::ErrorKind::UnexpectedEof => "closed before its end".into(),
                     _ => format!("reading: {err}"),
                 };
-                peer_error(peer, error)
+                closed(peer, error)
             })?;
             let header = Header::decode(&header).map_err(|error| peer_error(peer, error))?;
             let bye = header == Header::Bye;
@@ -474,7 +474,7 @@ impl Reader {
         let reading = Instant::now();
         self.stream
             .read_exact(&mut buf[..len])
-            .map_err(|err| refuse(format!("reading: {err}")))?;
+            .map_err(|err| closed(peer, format!("edge {edge}: reading: {err}")))?;
         self.traffic.read_time += reading.elapsed();
         (self.traffic.frames_received, self.traffic.bytes_received) = (
             self.traffic.frames_received + 1,
@@ -510,6 +510,10 @@ fn incoming(incoming: &mut BTreeMap<u32, Incoming>, edge: u32) -> Result<&mut In
 
 fn peer_error(process: u32, error: String) -> NativeError {
     NativeError::Peer { process, error }
+}
+
+fn closed(process: u32, error: String) -> NativeError {
+    NativeError::Closed { process, error }
 }
 
 /// Fail the run with a link's error, if it is still running, and hand the result on.

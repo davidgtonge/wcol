@@ -345,8 +345,9 @@ pub struct ReduceStats {
     pub decode_ns: u64,
     pub upsert_ns: u64,
     pub grow_ns: u64,
-    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data, no zeroing of unused
-    /// key/row capacity), EMPTY-init of new index slots, reinsert from stored hashes.
+    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data in every growing buffer,
+    /// `ws.order` and the sketch arena included, no zeroing of unused key/row capacity),
+    /// EMPTY-init of new index slots, reinsert from stored hashes.
     pub grow_reserve_ns: u64,
     pub grow_slots_ns: u64,
     pub grow_reindex_ns: u64,
@@ -1006,7 +1007,9 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {
+        let t0 = table::grow_tick();
         lengthen(&mut r.ws.order, to, 0).map_err(oom)?;
+        r.stats.grow_reserve_ns += table::grow_elapsed(t0);
     }
     let ns = table::grow(&mut r.table, part, to).map_err(oom)?;
     r.stats.grow_reserve_ns += ns.reserve;

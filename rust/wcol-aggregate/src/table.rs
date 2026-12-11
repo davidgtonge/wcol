@@ -349,7 +349,7 @@ fn reserve_vec<T>(v: &mut Vec<T>, cap: usize) -> Result<(), ConfigError> {
         .map_err(|_| ConfigError::OutOfMemory)
 }
 
-fn grow_tick() -> Option<std::time::Instant> {
+pub(crate) fn grow_tick() -> Option<std::time::Instant> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         Some(std::time::Instant::now())
@@ -360,7 +360,7 @@ fn grow_tick() -> Option<std::time::Instant> {
     }
 }
 
-fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
+pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         start

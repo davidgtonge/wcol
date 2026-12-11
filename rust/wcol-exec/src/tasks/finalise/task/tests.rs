@@ -463,6 +463,54 @@ fn a_dropped_group_still_types_the_columns() {
 }
 
 #[test]
+fn a_group_dropped_as_it_lands_still_types_the_columns() {
+    // GROUP BY REGION, the smallest SUM(USER) kept. 600 groups land first, so the limit drops
+    // all but the best; the last group lands behind it and is dropped as it lands. Only that
+    // group's SUM(USER) outgrows i64 and only its PRICE is not NULL: SUM(USER) is still text
+    // and the PRICE aggregates floats.
+    let q = edge_query(&[REGION]);
+    let batch = |regions: Vec<i64>, user: i64, price: u8| {
+        let rows = regions.len();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_utf8_column(URL, vec![0; rows + 1], Vec::new(), vec![0; rows]);
+        batch.push_i64_column(REGION, regions, vec![1; rows]);
+        batch.push_i64_column(USER, vec![user; rows], vec![1; rows]);
+        batch.push_f64_column(PRICE, vec![1.5; rows], vec![price; rows]);
+        batch.set_row_count(rows).unwrap();
+        batch
+    };
+    let streams = [
+        stream_of(q, std::iter::once(batch((1..=600).collect(), 1, 0))),
+        stream_of(q, std::iter::once(batch(vec![0; 10], 1 << 60, 1))),
+    ];
+    let steps = [
+        CoordinatorStep::Sort(vec![sort(1, false)]),
+        CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(1),
+        },
+    ];
+    let schema = schema(q.group_by, &(q.aggregates)(), &catalog()).unwrap();
+    let (order, _) = GroupOrder::split(&steps).unwrap();
+    let mut values = FinalValues::new(schema, order).unwrap();
+    for stream in &streams {
+        for (kind, payload) in wcs_frames(stream) {
+            if kind == FrameKind::Partial {
+                values.push(payload).unwrap();
+            }
+        }
+    }
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(values.take().unwrap()).unwrap();
+    egress.push_end().unwrap();
+    let rows = cells(&egress.drain_to_vec().unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].ends_with(" 1"), "{rows:?}");
+    assert!(rows[0][1].starts_with("1 text"), "{rows:?}");
+    assert!(rows[0][2].starts_with("2 f64 NULL"), "{rows:?}");
+}
+
+#[test]
 fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
     let stream = scan(GROUPS, 0, 2, 2000);

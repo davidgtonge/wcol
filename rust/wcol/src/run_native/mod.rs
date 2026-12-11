@@ -757,14 +757,14 @@ struct Read {
     source: usize,
     offset: u64,
     len: usize,
-    into: Box<[u8]>,
+    into: Vec<u8>,
 }
 
 enum Completion {
     /// A read's buffer, given back with its first `len` bytes read.
     Read {
         ticket: u32,
-        buf: Box<[u8]>,
+        buf: Vec<u8>,
         len: usize,
     },
     /// The task's spill op is served, or its growth granted (`ok`) or refused.

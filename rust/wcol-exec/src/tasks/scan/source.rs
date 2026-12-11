@@ -392,7 +392,7 @@ impl ParquetScan {
 
     /// Lend read `ticket`'s buffer to a host that reads its bytes into the buffer's start, on
     /// any thread, so nothing is copied after the read: [`Self::give_back`] returns it.
-    pub fn lend(&mut self, ticket: u32) -> Result<Box<[u8]>, String> {
+    pub fn lend(&mut self, ticket: u32) -> Result<Vec<u8>, String> {
         match self.reads[self.read_at(ticket)?] {
             (op, 0) => self
                 .scanner
@@ -406,7 +406,7 @@ impl ParquetScan {
 
     /// The host read `len` of `ticket`'s bytes into the start of `buf`, which [`Self::lend`]
     /// lent.
-    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> Result<(), String> {
+    pub fn give_back(&mut self, ticket: u32, buf: Vec<u8>, len: usize) -> Result<(), String> {
         let (op, _) = self.reads[self.read_at(ticket)?];
         self.scanner
             .give_back(op, buf)

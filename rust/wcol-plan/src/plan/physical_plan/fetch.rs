@@ -2,9 +2,10 @@
 
 use super::*;
 
-pub(super) struct PieceUnit {
+/// A piece of a read, its object's id borrowed from the read.
+pub(super) struct PieceUnit<'a> {
     pub(super) node: NodeId,
-    pub(super) object_id: String,
+    pub(super) object_id: &'a str,
     pub(super) abs_offset: u64,
     pub(super) length: u64,
     pub(super) read_id: u32,
@@ -19,19 +20,23 @@ pub(super) struct OpenFetch {
     pub(super) read_ids: BTreeMap<u32, ()>,
 }
 
-pub(super) fn split_read_pieces(read: &LogicalRead, max: u64) -> Result<Vec<PieceUnit>, PlanError> {
+/// `read` cut into pieces of at most `max` bytes, to `out`.
+pub(super) fn split_read_pieces<'a>(
+    read: &'a LogicalRead,
+    max: u64,
+    out: &mut Vec<PieceUnit<'a>>,
+) -> Result<(), PlanError> {
     if read.length == 0 {
         return Err(PlanError::EmptyRange);
     }
     let cap = max.max(1);
-    let mut out = Vec::new();
     let mut read_offset = 0u64;
     let mut abs = read.offset;
     while read_offset < read.length {
         let take = (read.length - read_offset).min(cap);
         out.push(PieceUnit {
             node: read.node,
-            object_id: read.object_id.clone(),
+            object_id: &read.object_id,
             abs_offset: abs,
             length: take,
             read_id: read.id,
@@ -40,7 +45,7 @@ pub(super) fn split_read_pieces(read: &LogicalRead, max: u64) -> Result<Vec<Piec
         read_offset += take;
         abs += take;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn coalesce(
@@ -50,14 +55,14 @@ pub(super) fn coalesce(
 ) -> Result<(Vec<FetchRequest>, Vec<Vec<FetchPiece>>), PlanError> {
     let mut units = Vec::new();
     for read in reads {
-        units.extend(split_read_pieces(read, config.max_request_bytes)?);
+        split_read_pieces(read, config.max_request_bytes, &mut units)?;
     }
     let mut fetches = Vec::new();
     for node in nodes {
         let mut mine: Vec<&PieceUnit> = units.iter().filter(|unit| unit.node == *node).collect();
         mine.sort_by(|left, right| {
             left.object_id
-                .cmp(&right.object_id)
+                .cmp(right.object_id)
                 .then(left.abs_offset.cmp(&right.abs_offset))
                 .then(left.read_id.cmp(&right.read_id))
                 .then(left.read_offset.cmp(&right.read_offset))
@@ -89,7 +94,7 @@ pub(super) fn coalesce(
                 read_ids.insert(unit.read_id, ());
                 open = Some(OpenFetch {
                     node: *node,
-                    object_id: unit.object_id.clone(),
+                    object_id: unit.object_id.to_string(),
                     start: unit.abs_offset,
                     end,
                     read_ids,

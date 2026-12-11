@@ -1,11 +1,13 @@
 //! Where a graph's tasks run: which process runs each task, and each process's share of the
-//! budget. Pure: the coordinator decides, and each process runs the part it is given.
+//! budget, engine and transport. Pure: the coordinator decides, and each process runs the
+//! part it is given.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, SlotId};
 
+use super::ProcsError;
 use crate::run_native::{reserved, tiers, NativeError};
 
 /// A graph's tasks on its processes.
@@ -13,27 +15,35 @@ use crate::run_native::{reserved, tiers, NativeError};
 pub struct Placement {
     /// Each task's process, in plan order.
     pub process: Vec<u32>,
-    /// Each process's budget: what it reserves, its tasks' floors and the host's structures
-    /// for them, and its share of what all processes' reservations leave.
+    /// Each process's engine budget, its pool's: what it reserves, its tasks' floors and the
+    /// host's structures for them, and its share of what the reservations and the transport
+    /// leave.
     pub budgets: Vec<u64>,
+    /// Each process's transport memory, outside its pool: its send buffer on each of its
+    /// links, the most the kernel holds of what it has sent and its peers have not read. The
+    /// budgets and the transport sum to the run's budget.
+    pub transport: Vec<u64>,
 }
 
-/// Place `exec`'s tasks on `processes` processes and split `budget` between them: refused
-/// before any process starts when what the processes reserve, summed, exceeds it.
+/// Place `exec`'s tasks on `processes` processes, each linked to every other with `link` bytes
+/// of send buffer, and split `budget` between them: refused before any process starts when
+/// what the processes reserve and their transport, summed, exceed it.
 pub fn placement(
     exec: &ExecutionPlan,
     processes: u32,
     budget: u64,
-) -> Result<Placement, NativeError> {
+    link: u64,
+) -> Result<Placement, ProcsError> {
+    let refused = |error: &str| ProcsError::Native(NativeError::Graph(error.into()));
     let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Err(NativeError::Graph("a metadata answer runs no task".into()));
+        return Err(refused("a metadata answer runs no task"));
     };
     if processes == 0 {
-        return Err(NativeError::Graph("no process to run the graph".into()));
+        return Err(refused("no process to run the graph"));
     }
     let loads: Vec<Load> = tasks
         .iter()
-        .zip(tiers(exec)?)
+        .zip(tiers(exec).map_err(ProcsError::Native)?)
         .map(|(task, tier)| Load {
             slot: task.slot,
             tier,
@@ -41,8 +51,14 @@ pub fn placement(
         })
         .collect();
     let process = place(&loads, processes);
-    let budgets = split_budget(&reserved(exec, &process, processes)?, budget)?;
-    Ok(Placement { process, budgets })
+    let reserved = reserved(exec, &process, processes).map_err(ProcsError::Native)?;
+    let transport = vec![link * u64::from(processes - 1); processes as usize];
+    let budgets = split_budget(&reserved, &transport, budget)?;
+    Ok(Placement {
+        process,
+        budgets,
+        transport,
+    })
 }
 
 /// What placing a task needs of it.
@@ -95,16 +111,20 @@ fn place(tasks: &[Load], processes: u32) -> Vec<u32> {
     tasks.iter().map(|task| process_of[&task.slot]).collect()
 }
 
-/// Each process's budget: what it `reserved`, and an equal share of what all reservations
-/// leave of `budget`, so the budgets sum to it. Reservations that exceed it are refused.
-fn split_budget(reserved: &[u64], budget: u64) -> Result<Vec<u64>, NativeError> {
-    let total = reserved
-        .iter()
-        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
-    let spare = budget.checked_sub(total).ok_or(NativeError::OverBudget {
-        floors: total,
-        budget,
-    })?;
+/// Each process's engine budget: what it `reserved`, and an equal share of what all
+/// reservations and the processes' `transport` leave of `budget`, so that the budgets and the
+/// transport sum to it. More than the budget is refused.
+fn split_budget(reserved: &[u64], transport: &[u64], budget: u64) -> Result<Vec<u64>, ProcsError> {
+    let sum = |bytes: &[u64]| bytes.iter().fold(0u64, |sum, b| sum.saturating_add(*b));
+    let (engine, transport) = (sum(reserved), sum(transport));
+    let spare =
+        budget
+            .checked_sub(engine.saturating_add(transport))
+            .ok_or(ProcsError::OverBudget {
+                engine,
+                transport,
+                budget,
+            })?;
     let count = reserved.len() as u64;
     Ok(reserved
         .iter()
@@ -146,24 +166,23 @@ mod tests {
     }
 
     #[test]
-    fn each_process_gets_what_it_reserves_and_an_equal_share_of_the_rest() {
-        let reserved = [10, 50];
-        assert_eq!(split_budget(&reserved, 100).unwrap(), [30, 70]);
-        assert_eq!(split_budget(&reserved, 101).unwrap(), [31, 70]);
-        assert_eq!(split_budget(&reserved, 60).unwrap(), [10, 50]);
-        let unlimited = split_budget(&reserved, u64::MAX).unwrap();
-        assert_eq!(unlimited[0].checked_add(unlimited[1]), Some(u64::MAX));
+    fn each_process_gets_what_it_reserves_and_an_equal_share_of_what_transport_leaves() {
+        let (reserved, transport) = ([10, 50], [5, 5]);
+        assert_eq!(split_budget(&reserved, &transport, 110).unwrap(), [30, 70]);
+        assert_eq!(split_budget(&reserved, &transport, 111).unwrap(), [31, 70]);
+        assert_eq!(split_budget(&reserved, &transport, 70).unwrap(), [10, 50]);
+        let unlimited = split_budget(&reserved, &transport, u64::MAX).unwrap();
+        assert_eq!(unlimited[0] + unlimited[1] + 10, u64::MAX);
     }
 
     #[test]
-    fn reservations_over_the_budget_are_refused() {
-        let err = split_budget(&[40, 20], 50).unwrap_err();
-        assert!(matches!(
-            err,
-            NativeError::OverBudget {
-                floors: 60,
-                budget: 50
-            }
-        ));
+    fn reservations_and_transport_over_the_budget_are_refused_each_counted_apart() {
+        let err = split_budget(&[40, 20], &[5, 5], 69).unwrap_err();
+        let over = ProcsError::OverBudget {
+            engine: 60,
+            transport: 10,
+            budget: 69,
+        };
+        assert_eq!(err, over);
     }
 }

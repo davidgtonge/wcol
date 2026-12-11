@@ -217,6 +217,7 @@ fn procs_graph(exec: &ExecutionPlan, ran: &ProcsRun) -> Value {
                 "reserved_peak_bytes": memory.peak,
                 "grants": memory.grants,
                 "refusals": memory.refusals,
+                "transport_bytes": ran.placement.transport[at],
                 "resident_peak_bytes": process.resident_peak,
                 "run_ms": ms(process.run_time),
                 "cpu_ms": ms(process.cpu_time),
@@ -227,6 +228,11 @@ fn procs_graph(exec: &ExecutionPlan, ran: &ProcsRun) -> Value {
                 "bytes_received": traffic.bytes_received,
                 "write_ms": ms(traffic.write_time),
                 "read_ms": ms(traffic.read_time),
+                "socket_writes": traffic.writes,
+                "socket_reads": traffic.reads,
+                "rings": traffic.rings,
+                "writer_sleeps": traffic.sleeps,
+                "events": traffic.events,
             })
         })
         .collect();

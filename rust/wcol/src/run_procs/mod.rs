@@ -74,13 +74,29 @@ pub struct Traffic {
     pub write_time: Duration,
     /// Time reading frames' bytes, once their header has come.
     pub read_time: Duration,
+    /// Calls writing to sockets, and reading from them: each is one system call.
+    pub writes: u64,
+    pub reads: u64,
+    /// Doorbell rings: a task here publishing or giving a buffer back, or a credit taken in.
+    pub rings: u64,
+    /// Times a writer waited for its doorbell: each ends in a thread's wake.
+    pub sleeps: u64,
+    /// Wakes and releases sent to the executor: each wakes its events thread if it waits.
+    pub events: u64,
 }
 
 /// Why a run across processes failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcsError {
-    /// Refused before any process started: over its budget, or not a graph.
+    /// Refused before any process started: not a graph.
     Native(NativeError),
+    /// Refused before any process started: what the processes reserve, their tasks' floors
+    /// and the host's structures for them, and their links' send buffers exceed the budget.
+    OverBudget {
+        engine: u64,
+        transport: u64,
+        budget: u64,
+    },
     /// The processes could not be started.
     Start(String),
     /// A process's run failed.
@@ -96,6 +112,15 @@ impl fmt::Display for ProcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProcsError::Native(error) => write!(f, "{error}"),
+            ProcsError::OverBudget {
+                engine,
+                transport,
+                budget,
+            } => write!(
+                f,
+                "the processes reserve {engine} bytes of engine memory and {transport} of \
+                 transport, over the budget of {budget}"
+            ),
             ProcsError::Start(error) => write!(f, "starting the processes: {error}"),
             ProcsError::Failed { process, error } => write!(f, "process {process}: {error}"),
             ProcsError::Died { process, status } => write!(f, "process {process} died: {status}"),

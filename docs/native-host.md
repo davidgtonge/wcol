@@ -758,12 +758,19 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
     other task one. So each process gets its share of every tier, as every tier runs at once.
   - Each scan claims units from its group's queue in its own process only: claims do not
     cross processes.
-  - Each process's budget is what it reserves, its tasks' floors and the host's structures for
-    them (`run_native::reserved`), plus an equal share of what all reservations leave. Each
-    end of an edge between processes holds its own channels, so two processes reserve 2 KiB
-    more for each such edge than one does for the whole graph (80 KiB for a hash aggregate's
-    40). The budgets sum to the whole. Reservations over the budget are refused before any
-    process starts (`ProcsError::Native(OverBudget)`).
+  - The budget is split in two kinds (`Placement`), reported apart and summed in any total:
+    - **Transport:** each process's send buffer on each of its links, as the kernel reports it
+      (`send_buffer`, `coordinator.rs`), 1 MiB a link on macOS. It is the most the kernel
+      holds of what the process has sent and its peers have not read. The links exist before
+      placement, so the count is the kernel's, not a constant: Linux reports double what is
+      set, its own bookkeeping included.
+    - **Engine:** each process's pool. It is what the process reserves, its tasks' floors and
+      the host's structures for them (`run_native::reserved`), plus an equal share of what
+      the reservations and the transport leave. Each end of an edge between processes holds
+      its own channels, so two processes reserve 2 KiB more for each such edge than one does
+      for the whole graph (80 KiB for a hash aggregate's 40).
+    - Engine budgets and transport sum to the whole. More than the budget is refused before
+      any process starts (`ProcsError::OverBudget`, with the engine and transport apart).
 - **Each process runs its part on the threaded executor** (`worker.rs`).
   - It gets the plan as `encode_execution_plan_wire` writes it, decoded by
     `decode_execution_plan_wire` beside the encoder, with the placement and its budget.
@@ -796,10 +803,13 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
     once every frame before it is sent.
   - **A frame is copied twice:** into the kernel, and out of it into the consumer's slot. In one
     process the buffer moves instead.
-  - **Each link's socket has 1 MiB of buffer each way** (`LINK_BUFFER`). The system's default
-    for a Unix socket, 8 KiB on macOS, is smaller than one frame, so each frame crossed in many
-    writes, each waiting on the reader. This kernel memory is outside the budget: at most 2 MiB
-    a link, whatever its edges.
+  - **Each end of a link has 1 MiB of send buffer** (`LINK_BUFFER`), counted as transport
+    (above). The system's default for a Unix socket, 8 KiB on macOS, is smaller than one frame,
+    so each frame crossed in many writes, each waiting on the reader. A Unix stream's receive
+    buffer bounds nothing, so it is left at the default: on macOS, 1 MiB waits on a socket
+    with 1 MiB to send and 8 KiB to receive, and 8 KiB on one with 8 KiB to send and 1 MiB to
+    receive. Small writes pack: 1 MiB of nine-byte writes waits as well. A process's control
+    connection to the coordinator keeps the default, 8 KiB each way, uncounted.
 - **A process that dies fails the run with its cause.**
   - A writer sends `Bye` once its process's run is over and every end it carries is sent. A
     reader stops at `Bye`, and a process exits only once each peer has said it.
@@ -873,9 +883,10 @@ of T workers each (`--host threads` runs the same jobs on one process of P × T 
   - A process killed as the run starts gives `Died` with its signal, and no process is left.
   - A consumer on another process that ends unread fails the run within five seconds, with
     the fault it caused, not a connection closed after it.
-  - A graph over its budget starts no process.
-  - A hash aggregate on two processes splits its scans and reducers evenly, and each process
-    runs within its share of the budget.
+  - A graph over its budget starts no process, refused with its engine reservations and its
+    links' send buffers apart.
+  - A hash aggregate on two processes splits its scans and reducers evenly, each process runs
+    within its engine budget, and the engine budgets and the transport sum to the budget.
   - Placement, the budget split, headers, jobs and reports have unit tests.
 
 ## Zero copy, hop by hop

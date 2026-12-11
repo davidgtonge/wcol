@@ -217,6 +217,7 @@ fn procs_graph(exec: &ExecutionPlan, ran: &ProcsRun) -> Value {
                 "reserved_peak_bytes": memory.peak,
                 "grants": memory.grants,
                 "refusals": memory.refusals,
+                "transport_bytes": ran.placement.transport[at],
                 "resident_peak_bytes": process.resident_peak,
                 "run_ms": ms(process.run_time),
                 "cpu_ms": ms(process.cpu_time),

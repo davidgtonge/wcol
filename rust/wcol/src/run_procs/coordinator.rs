@@ -24,30 +24,63 @@ const GRACE: Duration = Duration::from_secs(10);
 /// How long after a round of probes the next begins, while no process has reported.
 const PROBE: Duration = Duration::from_millis(100);
 
-/// Each link's socket buffers, each way. The system's default for a Unix socket (8 KiB on
-/// macOS) is smaller than one frame, so each frame crossed in many writes, each waiting on
-/// the reader.
+/// Each end of a link's send buffer: the most the kernel holds of what one process has written
+/// and the other has not read. The system's default for a Unix socket (8 KiB on macOS) is
+/// smaller than one frame, so each frame crossed in many writes, each waiting on the reader. A
+/// Unix stream's receive buffer bounds nothing: on macOS, 1 MiB waits on a socket that has
+/// 1 MiB to send and 8 KiB to receive, and 8 KiB on one with 8 KiB to send and 1 MiB to
+/// receive.
 const LINK_BUFFER: libc::c_int = 1 << 20;
 
-/// Give `stream` [`LINK_BUFFER`] bytes of socket buffer to send and to receive.
-fn widen(stream: &UnixStream) -> io::Result<()> {
-    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        // SAFETY: `stream` owns a valid socket for the call, and the value is a c_int of the
-        // size passed.
-        let set = unsafe {
-            libc::setsockopt(
+/// Give `stream` [`LINK_BUFFER`] bytes of send buffer, and return what the kernel holds for
+/// it: Linux doubles what is set, for its own bookkeeping.
+fn send_buffer(stream: &UnixStream) -> io::Result<u64> {
+    let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `stream` owns a valid socket for the call, and the value is a c_int of the size
+    // passed.
+    let set = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&LINK_BUFFER as *const libc::c_int).cast(),
+            size,
+        )
+    };
+    let (mut held, mut len): (libc::c_int, libc::socklen_t) = (0, size);
+    // SAFETY: the kernel writes at most `len` bytes into `held`, a c_int of that size.
+    let got = set == 0
+        && unsafe {
+            libc::getsockopt(
                 stream.as_raw_fd(),
                 libc::SOL_SOCKET,
-                option,
-                (&LINK_BUFFER as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                libc::SO_SNDBUF,
+                (&mut held as *mut libc::c_int).cast(),
+                &mut len,
             )
-        };
-        if set != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        } == 0;
+    if !got {
+        return Err(io::Error::last_os_error());
     }
-    Ok(())
+    u64::try_from(held).map_err(|_| io::Error::other(format!("a send buffer of {held} bytes")))
+}
+
+/// Each process's ends of its links, `ends[a][b]` being process a's end of its link to process
+/// b, and the most the kernel holds of what one end sends.
+type Links = (Vec<Vec<Option<UnixStream>>>, u64);
+
+/// A link between each pair of `count` processes.
+fn links(count: usize) -> io::Result<Links> {
+    let mut ends: Vec<Vec<Option<UnixStream>>> = (0..count)
+        .map(|_| (0..count).map(|_| None).collect())
+        .collect();
+    let mut held = 0;
+    for (a, b) in (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b))) {
+        let (to_b, to_a) = UnixStream::pair()?;
+        held = held.max(send_buffer(&to_b)?).max(send_buffer(&to_a)?);
+        (ends[a][b], ends[b][a]) = (Some(to_b), Some(to_a));
+    }
+    Ok((ends, held))
 }
 
 /// A run's processes: the program each runs as (`native_procs`, with `--worker`), how many,
@@ -78,38 +111,28 @@ pub fn run_procs(
     start(exec, sources, procs, budget)?.wait()
 }
 
-/// Place `exec` on `procs`, refused before any process starts if its floors exceed `budget`,
-/// then start the processes, each with a connection to the coordinator and one to each other,
-/// and send each its job.
+/// Link `procs`' processes and place `exec` on them, refused before any process starts if
+/// their floors and links exceed `budget`, then start the processes, each with a connection to
+/// the coordinator and its links to the others, and send each its job.
 pub fn start(
     exec: &ExecutionPlan,
     sources: &[PathBuf],
     procs: &Procs<'_>,
     budget: u64,
 ) -> Result<Running, ProcsError> {
-    let placement = placement(exec, procs.processes, budget).map_err(ProcsError::Native)?;
+    let count = procs.processes as usize;
+    let start_error = |err: io::Error| ProcsError::Start(err.to_string());
+    let (ends, link) = links(count).map_err(start_error)?;
+    let placement = placement(exec, procs.processes, budget, link)?;
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         unreachable!("placement refuses a footer answer");
     };
-    let count = procs.processes as usize;
-    let start_error = |err: io::Error| ProcsError::Start(err.to_string());
     let (controls, theirs): (Vec<UnixStream>, Vec<UnixStream>) = (0..count)
         .map(|_| UnixStream::pair())
         .collect::<io::Result<Vec<_>>>()
         .map_err(start_error)?
         .into_iter()
         .unzip();
-    // `ends[a][b]` is process a's end of its connection to process b.
-    let mut ends: Vec<Vec<Option<UnixStream>>> = (0..count)
-        .map(|_| (0..count).map(|_| None).collect())
-        .collect();
-    for (a, b) in (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b))) {
-        let (to_b, to_a) = UnixStream::pair().map_err(start_error)?;
-        widen(&to_b)
-            .and_then(|()| widen(&to_a))
-            .map_err(start_error)?;
-        (ends[a][b], ends[b][a]) = (Some(to_b), Some(to_a));
-    }
     let mut running = Running {
         children: Vec::with_capacity(count),
         controls,
@@ -552,6 +575,7 @@ mod tests {
             placement: Placement {
                 process: Vec::new(),
                 budgets: Vec::new(),
+                transport: Vec::new(),
             },
         };
         let started = Instant::now();
@@ -586,6 +610,7 @@ mod tests {
         let placement = Placement {
             process: vec![],
             budgets: vec![],
+            transport: vec![],
         };
         match outcome(heard, &killed, &statuses, &[], &placement) {
             Err(error) => error,

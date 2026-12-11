@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use jobs::{hits_subset_path, same_answer, BATCH_ROWS};
 use serde_json::Map;
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on};
-use wcol::run_native::{check_budget, Executor, NativeError, Source, Threads};
+use wcol::run_native::{check_budget, Executor, Source, Threads};
 use wcol::run_procs::{placement, run_procs, start, Procs, ProcsError, ProcsRun};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
@@ -209,31 +209,45 @@ fn a_process_that_dies_fails_the_run_with_its_cause() {
     }
 }
 
+/// The engine's reservations and the links' send buffers, refused apart, from `start`.
+fn refused(exec: &ExecutionPlan, path: &Path, budget: u64) -> (u64, u64) {
+    match start(exec, &[path.to_path_buf()], &procs(2), budget) {
+        Err(ProcsError::OverBudget {
+            engine,
+            transport,
+            budget: refused,
+        }) => {
+            assert_eq!(refused, budget);
+            (engine, transport)
+        }
+        Err(other) => panic!("expected the budget's refusal, got {other}"),
+        Ok(_) => panic!("a graph over its budget started"),
+    }
+}
+
 #[test]
 fn a_graph_over_its_budget_starts_no_process() {
     let (path, _, footer) = hits();
     let body = json_body("hits", HASH, ROW_CAP, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
     let exec = graph(&job);
-    let Err(NativeError::OverBudget {
-        floors: reserved, ..
-    }) = placement(exec, 2, 0)
-    else {
-        panic!("a graph reserves nothing");
-    };
+    let (engine, transport) = refused(exec, &path, 0);
     // Each end of an edge between the processes holds its channels: two processes reserve
     // more than one does for the whole graph.
-    assert!(reserved > check_budget(exec, u64::MAX).unwrap());
-    match start(exec, &[path], &procs(2), reserved - 1) {
-        Err(ProcsError::Native(NativeError::OverBudget {
-            floors: over,
-            budget,
-        })) => {
-            assert_eq!((over, budget), (reserved, reserved - 1));
-        }
-        Err(other) => panic!("expected the budget's refusal, got {other}"),
-        Ok(_) => panic!("a graph over its budget started"),
-    }
+    assert!(engine > check_budget(exec, u64::MAX).unwrap());
+    // Each process's send buffer on its one link, as the kernel holds it: at least what the
+    // coordinator asks for.
+    assert!(transport >= 2 << 20, "{transport}");
+    assert_eq!(
+        placement(exec, 2, u64::MAX, transport / 2)
+            .unwrap()
+            .transport,
+        [transport / 2; 2]
+    );
+    assert_eq!(
+        refused(exec, &path, engine + transport - 1),
+        (engine, transport)
+    );
 }
 
 #[test]
@@ -272,7 +286,12 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
         "scans and reducers split evenly"
     );
     assert_eq!(zero[2] + one[2], 1);
-    assert_eq!(ran.placement.budgets.iter().sum::<u64>(), budget);
+    let transport: u64 = ran.placement.transport.iter().sum();
+    assert!(transport > 0);
+    assert_eq!(
+        ran.placement.budgets.iter().sum::<u64>() + transport,
+        budget
+    );
     for (process, measured) in ran.processes.iter().enumerate() {
         let memory = &measured.memory;
         assert_eq!(memory.budget, ran.placement.budgets[process]);
@@ -356,7 +375,7 @@ fn unread_elsewhere(exec: &ExecutionPlan, processes: u32) -> ExecutionPlan {
                     finaliser.producer_count -= 1;
                 }
             }
-            let process = placement(&rewired, processes, u64::MAX).unwrap().process;
+            let process = placement(&rewired, processes, u64::MAX, 0).unwrap().process;
             (process[at(from)] != process[at(to)]).then_some(rewired)
         })
         .expect("two scans on different processes")

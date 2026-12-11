@@ -210,7 +210,7 @@ fn float_nan_and_signed_zero_follow_float_key() {
     batch.push_i64_column(0, vec![0, 1, 2, 3], vec![1; 4]);
     batch.push_f64_column(1, vec![-0.0, f64::NAN, 1.0, 0.0], vec![1, 1, 1, 1]);
     batch.set_row_count(4).unwrap();
-    let sorted = sort_row_batches(
+    let sorted = sort_rows(
         &[batch],
         &[RowSortKey {
             column: 1,

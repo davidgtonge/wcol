@@ -40,7 +40,9 @@ pub struct PipelineStats {
     pub reduce_input_ns: u64,
     /// Nanoseconds encoding reducer output into the slot.
     pub reduce_output_ns: u64,
-    /// Bytes copied from a host's read buffer into the task's own (copy 1).
+    /// Bytes a host copied into a scan's read buffer from a buffer of its own (copy 1): on
+    /// Workers every byte a scan reads, from the JS heap into Wasm's; natively none, as reads
+    /// land there.
     pub read_copy_bytes: u64,
     /// Bytes a task copied out of its input slots: frames a slot's end cuts, which a reducer
     /// or finaliser carries (copy 2). A row finaliser reads whole frames where they lie
@@ -211,7 +213,7 @@ impl HostReader for ScanTask {
     }
 
     fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
-        ScanTask::complete_read(self, ticket, &bytes).map_err(|err| err.to_string())
+        ScanTask::answer_claim(self, ticket, &bytes).map_err(|err| err.to_string())
     }
 }
 
@@ -1226,27 +1228,61 @@ impl StreamPoolSession {
         }
     }
 
+    /// Give read `ticket` the host's own buffer: a claim's answer, or a page copy's read, which
+    /// keeps it. A scan's read lands in the scan's own buffer instead ([`Self::read_room`]).
     pub fn complete_read_at(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
         // Completion is by ticket and leaves the exposed slot alone: it may already
         // hold a newer request, which the host claims with `take_read_at`.
-        let reading: Option<&mut dyn HostReader> = match &mut self.driver {
-            Driver::Scan(scan) => {
-                if !CLAIM_TICKETS.contains(&ticket) {
-                    self.read_copy_bytes += bytes.len() as u64;
-                }
-                Some(&mut scan.task)
+        let reading: &mut dyn HostReader = match &mut self.driver {
+            Driver::Scan(scan) if CLAIM_TICKETS.contains(&ticket) => &mut scan.task,
+            Driver::Scan(_) => {
+                return Err(WcolError::from(
+                    "a scan's read lands in its own buffer: read_room or read_lend",
+                ))
             }
-            Driver::PageCopy(copy) => Some(&mut copy.task),
-            _ => None,
+            Driver::PageCopy(copy) => &mut copy.task,
+            _ => return Err(WcolError::from("read_at on a session that reads nothing")),
         };
-        if let Some(task) = reading {
-            if let Err(message) = task.complete_read(ticket, bytes) {
-                self.error = Some(WcolError::msg(message.clone()));
-                return Err(WcolError::msg(message));
-            }
-            return Ok(());
-        }
-        Err(WcolError::from("read_at on a session that reads nothing"))
+        reading.complete_read(ticket, bytes).map_err(|message| {
+            self.error = Some(WcolError::msg(message.clone()));
+            WcolError::msg(message)
+        })
+    }
+
+    /// Where the host writes read `ticket`'s `len` bytes on the session's own thread: the
+    /// scan's own read buffer, so nothing is copied after the host's write (copy 1). The host
+    /// says it wrote them with [`Self::read_landed`]; the room stays the read's until then.
+    /// `None` for a claim or a page copy, which take the host's buffer with
+    /// [`Self::complete_read_at`].
+    pub fn read_room(&mut self, ticket: u32, len: usize) -> WcolResult<Option<&mut [u8]>> {
+        let scan = match &mut self.driver {
+            Driver::Scan(scan) if !CLAIM_TICKETS.contains(&ticket) => scan,
+            Driver::Scan(_) | Driver::PageCopy(_) => return Ok(None),
+            _ => return Err(WcolError::from("read_at on a session that reads nothing")),
+        };
+        let room = scan
+            .task
+            .read_room(ticket)
+            .map_err(|err| WcolError::msg(err.to_string()))?;
+        room.get_mut(..len)
+            .map(Some)
+            .ok_or_else(|| WcolError::from("a read longer than the room its buffer has left"))
+    }
+
+    /// The host wrote `len` of read `ticket`'s bytes at the start of [`Self::read_room`],
+    /// copying them from a buffer of its own (counted in `read_copy_bytes`).
+    pub fn read_landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
+        let Driver::Scan(scan) = &mut self.driver else {
+            return Err(WcolError::from(
+                "a read landed in a session that is not a scan",
+            ));
+        };
+        self.read_copy_bytes += len as u64;
+        scan.task.read_landed(ticket, len).map_err(|err| {
+            let message = err.to_string();
+            self.error = Some(WcolError::msg(message.clone()));
+            WcolError::msg(message)
+        })
     }
 
     /// Lend read `ticket`'s buffer, the scan's own: a native host reads the whole read into its

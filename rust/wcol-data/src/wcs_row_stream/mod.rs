@@ -109,10 +109,6 @@ impl Default for RowBatchWcsEgress {
 }
 
 impl RowBatchWcsEgress {
-    pub fn stream_ended(&self) -> bool {
-        self.stream_ended
-    }
-
     pub fn has_pending_output(&self) -> bool {
         !self.staged.is_empty()
     }

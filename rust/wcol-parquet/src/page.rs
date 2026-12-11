@@ -613,7 +613,7 @@ impl DataPage {
 fn plain_values(values: &mut Values) -> (&mut usize, usize) {
     match values {
         Values::Plain { at, end } => (at, *end),
-        values => panic!("a PLAIN consume on {values:?}"),
+        _ => unreachable!("a PLAIN consume on a page of another encoding"),
     }
 }
 
@@ -713,7 +713,7 @@ fn decode(
                 previous,
             },
         ) => return d.decode(page, &mut ends[..n], data, used, previous),
-        (values, _) => panic!("{physical:?} {values:?} values cannot go to this output"),
+        _ => panic!("a page's values cannot go to this output"),
     }
     Ok(n)
 }

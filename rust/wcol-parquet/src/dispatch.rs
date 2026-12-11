@@ -81,7 +81,7 @@ pub fn consume_plain_i32(
                 Ok(n)
             }
         }
-        _ => panic!("PLAIN INT32 consume on {kernel:?}"),
+        _ => unreachable!("a PLAIN INT32 consume on a page of another kernel"),
     }
 }
 
@@ -145,7 +145,7 @@ pub fn consume_plain_i64(
                 })
             }
         }
-        _ => panic!("PLAIN INT64 consume on {kernel:?}"),
+        _ => unreachable!("a PLAIN INT64 consume on a page of another kernel"),
     }
 }
 

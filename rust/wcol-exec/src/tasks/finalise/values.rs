@@ -19,8 +19,9 @@
 //!
 //! An order with a limit keeps its rows as the groups land: past twice the rows it keeps (or
 //! twice [`HELD_ROWS`]) it drops all but the best, so it holds that many groups and a frame,
-//! not every group. Each column is still typed by every group, as above: what the dropped
-//! groups said of their columns is noted before they go.
+//! not every group. From then on, a group that lands behind the worst row kept is dropped as it
+//! lands: it can never be among the best. Each column is still typed by every group, as above:
+//! what the dropped groups said of their columns is noted before they go.
 //!
 //! A query without GROUP BY always has one row, its counts 0 and the rest NULL: the reducer
 //! outputs it.
@@ -47,8 +48,10 @@ const MAX: u8 = 5;
 const AVG: u8 = 3;
 
 /// A limit of `n` rows drops groups once it holds `2 * max(n, HELD_ROWS)`: each pass over the
-/// groups held then drops at least as many as it keeps.
-const HELD_ROWS: usize = 4096;
+/// groups held then drops at least as many as it keeps. A pass sorts the groups held; after
+/// it, only groups ahead of the worst kept are held, so in most orders passes are rare and
+/// small.
+const HELD_ROWS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValuesError {
@@ -131,6 +134,9 @@ pub(crate) struct FinalValues {
     skip: usize,
     /// At most how many rows past `skip` the rows are; `None`: every one.
     fetch: Option<usize>,
+    /// The worst row the last pass kept: a group that lands behind it is dropped as it lands.
+    /// `None` before a pass, and after a take.
+    worst: Option<usize>,
     seen: Vec<Seen>,
 }
 
@@ -183,6 +189,7 @@ impl FinalValues {
             order: sort.chain(group_key).collect(),
             skip: at_most(order.skip),
             fetch: order.fetch.map(at_most),
+            worst: None,
             schema,
         })
     }
@@ -197,10 +204,10 @@ impl FinalValues {
     /// `groups`, of the schema, read where they lie: a decoded frame's, or those a reducer has
     /// staged for its next frame.
     pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
-        let schema = &self.schema;
-        let rw = schema.row_words();
-        let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
+        let rw = self.schema.row_words();
         for row in 0..groups.len() {
+            let schema = &self.schema;
+            let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
             for (part, column) in read_key(schema, groups.key(row)).zip(keys.iter_mut()) {
                 push_part(column, part)?;
             }
@@ -209,8 +216,19 @@ impl FinalValues {
             for (((g, span), spec), column) in cells.zip(aggregates.iter_mut()) {
                 push_state(column, g, spec.kind, &words[span], groups.sketches)?;
             }
+            self.rows += 1;
+            let last = self.rows - 1;
+            if self
+                .worst
+                .is_some_and(|worst| cmp_rows(&self.columns, &self.order, last, worst).is_ge())
+            {
+                self.note(last..self.rows);
+                self.rows = last;
+                for column in &mut self.columns {
+                    truncate(column, last);
+                }
+            }
         }
-        self.rows += groups.len();
         if let Some(n) = self.kept() {
             if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
                 self.keep_best(n);
@@ -222,19 +240,15 @@ impl FinalValues {
     /// The rows the order keeps of the groups pushed since the last take, in order; the columns
     /// start again empty.
     pub(crate) fn take(&mut self) -> Result<OwnedWcolBatch, ValuesError> {
-        self.note();
+        self.note(0..self.rows);
         let seen = std::mem::replace(&mut self.seen, vec![Seen::default(); self.kinds.len()]);
         let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
         let rows = std::mem::take(&mut self.rows);
+        self.worst = None;
         let end = self.kept().map_or(rows, |n| n.min(rows));
         let mut order: Vec<usize> = (0..rows).collect();
-        let cmp = by(&columns, &self.order);
-        if end < rows {
-            order.select_nth_unstable_by(end, cmp);
-            order.truncate(end);
-        }
-        order.sort_unstable_by(cmp);
-        let order = &order[self.skip.min(end)..];
+        order.sort_unstable_by(by(&columns, &self.order));
+        let order = &order[self.skip.min(end)..end];
         // A take that streams sees one frame's groups: a column of NULLs there may not be one
         // in every group, so it keeps the schema's type, which a Parquet sink's column takes.
         let retype = rows > 0 && !self.streams();
@@ -275,13 +289,14 @@ impl FinalValues {
         self.fetch.map(|fetch| self.skip.saturating_add(fetch))
     }
 
-    /// Keep the best `n` of the rows held, fewer than there are, and note what the rest said of
-    /// their columns.
+    /// Keep the best `n` of the rows held, fewer than there are, note what the rest said of
+    /// their columns, and remember the worst kept.
     fn keep_best(&mut self, n: usize) {
-        self.note();
+        self.note(0..self.rows);
         let mut kept: Vec<usize> = (0..self.rows).collect();
-        kept.select_nth_unstable_by(n, by(&self.columns, &self.order));
-        // The best, ascending, for `retain`: marked rather than sorted, which needs no sort.
+        kept.sort_unstable_by(by(&self.columns, &self.order));
+        let worst = n.checked_sub(1).map(|last| kept[last]);
+        // The best, ascending, for `retain`: marked rather than sorted again.
         let mut keep = vec![false; self.rows];
         for &row in &kept[..n] {
             keep[row] = true;
@@ -292,18 +307,22 @@ impl FinalValues {
             retain(column, &kept);
         }
         self.rows = n;
+        self.worst = worst.map(|worst| kept.partition_point(|&row| row < worst));
     }
 
-    /// Note what the rows held say of the types of the columns that a NULL in every group, or
-    /// an integer past `i64`, retypes.
-    fn note(&mut self) {
+    /// Note what `rows` of those held say of the types of the columns that a NULL in every
+    /// group, or an integer past `i64`, retypes.
+    fn note(&mut self, rows: std::ops::Range<usize>) {
         let columns = self.columns.iter().zip(&self.kinds);
         for ((column, &(_, null_integer)), seen) in columns.zip(&mut self.seen) {
             if null_integer && !seen.present {
-                seen.present = column.nulls.iter().any(|&v| v != 0);
+                seen.present = column.nulls[rows.clone()].iter().any(|&v| v != 0);
             }
             if let ColData::Wide(values) = &column.data {
-                seen.past_i64 = seen.past_i64 || values.iter().any(|&v| i64::try_from(v).is_err());
+                let past = values[rows.clone()]
+                    .iter()
+                    .any(|&v| i64::try_from(v).is_err());
+                seen.past_i64 = seen.past_i64 || past;
             }
         }
     }
@@ -316,6 +335,20 @@ fn by<'a>(
     order: &'a [(usize, RowSortKey)],
 ) -> impl Fn(&usize, &usize) -> std::cmp::Ordering + Copy + 'a {
     move |a, b| cmp_rows(columns, order, *a, *b)
+}
+
+/// Drop the rows of `column` past its first `rows`.
+fn truncate(column: &mut PlainCol, rows: usize) {
+    column.nulls.truncate(rows);
+    match &mut column.data {
+        ColData::I64(values) => values.truncate(rows),
+        ColData::F64(values) => values.truncate(rows),
+        ColData::Wide(values) => values.truncate(rows),
+        ColData::Bytes { offsets, bytes } => {
+            offsets.truncate(rows + 1);
+            bytes.truncate(offsets[rows] as usize);
+        }
+    }
 }
 
 /// Keep the rows `kept` names, ascending, in place: each moves down to its place among them.

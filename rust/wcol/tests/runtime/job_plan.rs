@@ -21,6 +21,7 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::edge_bytes;
+use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -87,7 +88,9 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 /// until it finishes.
 fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
-    let mut pool = StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1).unwrap();
+    let parts = RunParts::Any;
+    let mut pool =
+        StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1, parts).unwrap();
     let mut out = vec![Vec::new(); ports as usize];
     loop {
         let status = pool.step(100);
@@ -455,7 +458,9 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert_eq!(tasks.len(), 1);
     assert!(matches!(tasks[0].program, TaskProgram::Scan(_)));
     let program = tasks[0].program.encode();
-    let mut pool = StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1).unwrap();
+    let parts = RunParts::Any;
+    let mut pool =
+        StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1, parts).unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
     for _ in 0..10_000 {
@@ -1259,8 +1264,15 @@ fn range_scans_send_each_row_to_one_range() {
             let ranges_reached = ranges.iter().filter(|rows| !rows.is_empty()).count();
             assert_eq!(ranges_reached, reached, "{sql}, task {}", task.id);
             sent.extend(ranges.into_iter().flatten());
-            let short =
-                StreamPoolSession::open_graph(&program, 0, ports - 1, 64 << 10, 64 << 10, 1);
+            let short = StreamPoolSession::open_graph(
+                &program,
+                0,
+                ports - 1,
+                64 << 10,
+                64 << 10,
+                1,
+                RunParts::Any,
+            );
             assert!(short.is_err(), "{sql}: a pool short of a port opened");
         }
         sent.sort();

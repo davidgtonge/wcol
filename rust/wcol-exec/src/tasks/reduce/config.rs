@@ -14,7 +14,7 @@ use crate::program::types::AggExpr;
 use crate::program::types::{check_aggregates, AggKind};
 use crate::tasks::reduce::program::HashReducerProgram;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::RUN_PART_BYTES;
+use crate::transport::spill::RunParts;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_parquet::physical_type::is_float;
 
@@ -186,16 +186,17 @@ pub fn combiner_config(
 
 /// A reducer task's floor under `config`, what it needs to make progress, spilling included
 /// (`docs/native-host.md` section 6): the reducer's own buffers with its table at its opening
-/// size ([`Reducer::floor_bytes`]), the spill part buffer, counted whether or not the task
-/// spills, and its stream pool's slots, one per input and one output
+/// size ([`Reducer::floor_bytes`]), the part buffer its spill holds on a host that takes runs
+/// in equal parts ([`RunParts::buffer_bytes`]), counted whether or not the task spills, and its
+/// stream pool's slots, one per input and one output
 /// (`wcol-aggregate/docs/task-memory.md`). Each growth of its table past that is granted
 /// (`SPILL_OP_GROW`), up to [`Reducer::bytes_for`]. Slots of whole frames, the native host's,
 /// add nothing; a transport that cuts frames, Workers', adds a carry of `MAX_FRAME` an input
 /// that cuts one.
-pub fn task_bytes(config: &Config, slots: Slots) -> Result<usize, ConfigError> {
+pub fn task_bytes(config: &Config, slots: Slots, parts: RunParts) -> Result<usize, ConfigError> {
     let inputs = config.inputs.checked_mul(slots.input);
     Reducer::floor_bytes(config)?
-        .checked_add(RUN_PART_BYTES)
+        .checked_add(parts.buffer_bytes())
         .zip(inputs)
         .and_then(|(bytes, inputs)| bytes.checked_add(inputs)?.checked_add(slots.output))
         .ok_or(ConfigError::TooLarge)

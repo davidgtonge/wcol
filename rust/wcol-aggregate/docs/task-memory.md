@@ -11,7 +11,7 @@ and nothing plans or reports the whole:
 | Term | Size | Owner today | Counted |
 | --- | --- | --- | --- |
 | v2's table, merge blocks, workspace (and a carry of one frame a stream whose slot cuts a frame, on Workers) | `Reducer::bytes_for` (the carries on top) | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
-| Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
+| Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill, on a host whose runs take R2's equal parts; none on one that takes any size (below) | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
 | Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | the TypeScript host's `INPUT_RINGS` (`port-budget.ts`); allocated by `stream_pool.rs` | no |
 | Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS`; allocated by `stream_pool.rs` | no |
 | Edge read-ahead (JS) | one per scan: 4 MiB split, 16 to 64 KiB each | `EDGE_READ_AHEAD` | no |
@@ -80,6 +80,23 @@ Nothing is rejected on this number yet: there is no isolate ceiling to check aga
 4. **Host memory is bounded, not added**: Wasm memory and JS memory are different limits.
 5. **Report only for now**: no task is rejected or resized on the sum.
 
+## Spill buffers by host
+
+Since built (round three). A reducer's spill holds a part buffer only where its host needs one,
+which the host says when it opens the session (`RunParts`, `wcol-exec/src/transport/spill.rs`):
+
+- **R2** takes a run's multipart parts equal and at least 5 MiB but the last
+  (`RunParts::Equal(RUN_PART_BYTES)`): writes collect in a 5 MiB part buffer, in the floor.
+  Workers' FFI and the reducer server pass it.
+- **A file** takes parts of any size (`RunParts::Any`): each of the reducer's writes is a part,
+  put from where it lies in its spill block (`Reducer::pending_write`), so there is no part
+  buffer and no copy. The native host passes it, and its floors drop 5 MiB a reducer: 640 MiB
+  at 128 reducers.
+
+The sum is now `Reducer::floor_bytes(config) + parts.buffer_bytes() + slots`
+(`reduce::task_bytes(config, slots, parts)`), the table at its opening size and its growths
+granted.
+
 ## Duplication this leaves
 
 Since done: the slot is lent to v2's stream, which reads frames where they lie, and copies
@@ -98,6 +115,8 @@ hold whole frames and never cut one.
 ## Tests
 
 - `task_bytes` equals `bytes_for` plus 5 MiB plus the slots, for 1, 2, 64 and 300 inputs.
+  Since: `floor_bytes`, plus 5 MiB on R2 and nothing on a host that takes any part size, plus
+  the slots.
 - `slot_kib` gives what `portKiB` gives today for 1 to 512 ports (a table test against the
   current TypeScript values).
 - The execution graph round-trips slot sizes; a plan without them is rejected, not defaulted.

@@ -14,7 +14,7 @@ use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
-use crate::transport::spill::RUN_PART_BYTES;
+use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 use crate::transport::stream_pool::{StreamPoolSession, STEP_FAILED};
 
 #[derive(Clone, Copy)]
@@ -189,6 +189,48 @@ fn assert_parts_are_r2_shaped(host: &SpillHost) {
     }
 }
 
+/// On a host whose runs take parts of any size, the native host's, each spill write is a part
+/// put from the reducer's own block: no part over a write, none last, and the same output.
+#[test]
+fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
+    let inputs = scans(GROUPS, 4, 12_000);
+    let mut r2 = SpillHost::default();
+    let expected = run_pool(&program(SPILLED), &inputs, &mut r2).unwrap();
+    let mut file = SpillHost::default();
+    let serve = |s: &mut StreamPoolSession| file.serve(s);
+    let (got, _) = testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
+    assert_eq!(got, expected);
+    let io = reducer_config(GROUPS).io_bytes;
+    assert!(file.puts.len() > r2.puts.len());
+    assert!(file
+        .puts
+        .iter()
+        .all(|&(_, _, last, len)| !last && (1..=io).contains(&len)));
+    assert_eq!(file.commits, r2.commits);
+}
+
+/// Workers opens its pools through the FFI, which takes runs in R2's equal parts: a spilling
+/// reducer's parts are R2-shaped, as with a part buffer.
+#[test]
+fn workers_ffi_opens_reducers_whose_runs_go_in_r2_parts() {
+    let program = program(SPILLED);
+    let inputs = scans(GROUPS, 4, 12_000);
+    // SAFETY: `program` outlives the call, and the handle is taken back once, here.
+    let session = unsafe {
+        let len = program.len() as u32;
+        let kib = SLOT_BYTES / 1024;
+        let handle = crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, kib, kib, 1);
+        assert!(!handle.is_null());
+        Box::from_raw(handle).0
+    };
+    let mut host = SpillHost::default();
+    let (got, _) = testutil::drive_pool(session, &inputs, |s| host.serve(s)).unwrap();
+    assert!(host.commits > 1);
+    assert_parts_are_r2_shaped(&host);
+    let expected = run_pool(&program, &inputs, &mut SpillHost::default()).unwrap();
+    assert_eq!(summarize(GROUPS, &got), summarize(GROUPS, &expected));
+}
+
 #[test]
 fn a_resident_v2_reducer_sends_every_group() {
     let (host, _) = compare("reducer_groups", RESIDENT, &scans(GROUPS, 3, 4000));
@@ -263,8 +305,9 @@ fn a_scan_that_sent_a_partition_nothing_is_an_absent_port() {
 #[test]
 fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() {
     let program = program(SPILLED);
+    let r2 = RunParts::Equal(RUN_PART_BYTES);
     let open =
-        |inputs| StreamPoolSession::open_graph(&program, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1);
+        |inputs| StreamPoolSession::open_graph(&program, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1, r2);
     assert!(open(INPUTS as u32 + 1).is_err());
     let mut s = open(INPUTS as u32).unwrap();
     let bytes = &scan(GROUPS, 0, 1, 10)[..100];

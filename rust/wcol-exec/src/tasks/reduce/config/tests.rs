@@ -237,11 +237,12 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
     }
 }
 
-/// A task's floor is the reducer's buffers with its table at its opening size, the 5 MiB part
-/// buffer whether it spills or not, and its pool's slots: one per scan, as many as split 4 MiB,
-/// and one output. Its table's growths are granted on top.
+/// A task's floor is the reducer's buffers with its table at its opening size, on R2 the 5 MiB
+/// part buffer whether it spills or not, and its pool's slots: one per scan, as many as split
+/// 4 MiB, and one output. Its table's growths are granted on top. A host whose runs take parts
+/// of any size, a file's, holds no part buffer.
 #[test]
-fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
+fn a_tasks_bytes_are_v2s_the_part_buffer_on_r2_and_the_pools_slots() {
     let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
     for (inputs, input_kib) in [(1, 64), (2, 64), (64, 64), (100, 32), (128, 32)] {
         program.producer_count = inputs as u32;
@@ -256,8 +257,10 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_and_the_pools_slots() {
         );
         let reducer = Reducer::floor_bytes(&c).unwrap();
         assert!(reducer < Reducer::bytes_for(&c).unwrap());
-        let expected = reducer + (5 << 20) + inputs * (input_kib << 10) + (128 << 10);
-        assert_eq!(task_bytes(&c, slots), Ok(expected), "{inputs} inputs");
+        let pool = inputs * (input_kib << 10) + (128 << 10);
+        let r2 = RunParts::Equal(5 << 20);
+        assert_eq!(task_bytes(&c, slots, r2), Ok(reducer + (5 << 20) + pool));
+        assert_eq!(task_bytes(&c, slots, RunParts::Any), Ok(reducer + pool));
     }
 }
 

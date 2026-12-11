@@ -14,8 +14,8 @@ use crate::program::types::{AggExpr, AggKind};
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT,
-    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, RunParts, RUN_PART_BYTES,
+    SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use crate::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
@@ -137,24 +137,37 @@ pub(crate) fn wcs_frames(bytes: &[u8]) -> impl Iterator<Item = (FrameKind, &[u8]
     })
 }
 
-/// Run `program` over `inputs` as the TypeScript host does, serving spill with `serve`: the
-/// output and each output slot's length as published, or the pool's error. An empty input is
-/// a producer that never opened its edge: the host seals the task, which marks that port
-/// absent.
+/// Run `program` over `inputs` as the TypeScript host does, its runs in R2's equal parts,
+/// serving spill with `serve`: the output and each output slot's length as published, or the
+/// pool's error.
 pub(crate) fn run_pool(
     program: &[u8],
     inputs: &[Vec<u8>],
+    serve: impl FnMut(&mut StreamPoolSession),
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    run_pool_in(RunParts::Equal(RUN_PART_BYTES), program, inputs, serve)
+}
+
+/// [`run_pool`] on a host whose runs take `parts`.
+pub(crate) fn run_pool_in(
+    parts: RunParts,
+    program: &[u8],
+    inputs: &[Vec<u8>],
+    serve: impl FnMut(&mut StreamPoolSession),
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let n = inputs.len() as u32;
+    let s = StreamPoolSession::open_graph(program, n, 1, SLOT_BYTES, OUTPUT_SLOT_BYTES, 1, parts)
+        .map_err(|e| e.to_string())?;
+    drive_pool(s, inputs, serve)
+}
+
+/// Drive open session `s` over `inputs`, as [`run_pool`] does. An empty input is a producer that
+/// never opened its edge: the host seals the task, which marks that port absent.
+pub(crate) fn drive_pool(
+    mut s: StreamPoolSession,
+    inputs: &[Vec<u8>],
     mut serve: impl FnMut(&mut StreamPoolSession),
 ) -> Result<(Vec<u8>, Vec<usize>), String> {
-    let mut s = StreamPoolSession::open_graph(
-        program,
-        inputs.len() as u32,
-        1,
-        SLOT_BYTES,
-        OUTPUT_SLOT_BYTES,
-        1,
-    )
-    .map_err(|e| e.to_string())?;
     let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
     let (mut out, mut slots) = (Vec::new(), Vec::new());
     loop {

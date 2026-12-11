@@ -17,6 +17,7 @@ use crate::ffi::memory::FfiSymbol;
 use crate::ffi::memory::{clear_last_error, set_last_error};
 use wcol_data::error::WcolError;
 
+use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 use crate::transport::stream_pool::StreamPoolSession;
 
 pub struct StreamPoolHandle(pub StreamPoolSession);
@@ -75,6 +76,8 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
             input,
             output,
             budget_share,
+            // Workers' runs are R2 objects.
+            RunParts::Equal(RUN_PART_BYTES),
         )
     });
     match opened {

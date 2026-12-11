@@ -828,6 +828,15 @@ impl Reducer {
         self.stats
     }
 
+    /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:
+    /// a host that writes them out from there reads them while the write waits.
+    pub fn pending_write(&self) -> &[u8] {
+        match self.pending {
+            Some((_, Io::Write { len, .. })) => &self.ws.spill[..len],
+            _ => &[],
+        }
+    }
+
     fn begin_step(&mut self) {
         let now = tick();
         self.step_at = now;

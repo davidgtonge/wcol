@@ -138,8 +138,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - outputs: 8 MiB, 32 to 128 KiB each.
 - **Task memory** ([task-memory.md](../rust/wcol-aggregate/docs/task-memory.md)): one pure sum
   per task kind, each with its port slots: `reduce::task_bytes`
-  (`wcol-exec/src/tasks/reduce/config.rs`: `Reducer::bytes_for`, the spill part buffer, the
-  slots), `finalise::task_bytes`, and the scan's `scan::task::task_bytes` (stage 3).
+  (`wcol-exec/src/tasks/reduce/config.rs`: `Reducer::floor_bytes`, the spill part buffer on a
+  host that takes runs in R2's equal parts, the slots), `finalise::task_bytes`, and the scan's `scan::task::task_bytes` (stage 3).
 - **Scan sizing:** `scan_bytes` against `SCAN_BYTES_LIMIT` (60 MiB)
   (`wcol-exec/src/tasks/scan/program/scanner.rs`), and each combine's `Combiner::bytes_for`
   (`wcol-aggregate/src/combine.rs`).
@@ -416,7 +416,7 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
 - **Workers never block on reads.** Reads go to a small pool of I/O threads through a bounded
   submission queue. Spill ops are served by the worker that steps the task, from the task's
   spill file (below): a write usually lands in the OS page cache. Moving them to the I/O
-  threads would need the session to lend its part buffer and merge block across threads.
+  threads would need the session to lend its spill and merge blocks across threads.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
   fills the place. No other worker can take the place in between.
@@ -460,14 +460,18 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   - It writes on the worker, as spill does. `native_job` gives a `Vec`, since a JSON root is
     decoded whole.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
-  same op codes and part size as the R2 pool driver, so v2 sees no difference. Tested by
-  `run_native_runs_a_hash_job_to_its_gathers_rows` and `run_native_reads_long_spill_runs_back`.
+  same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
+  size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
+  the reducer's writes is a part, and there is no 5 MiB part buffer, which R2's equal parts
+  need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers and the reducer server pass). Tested
+  by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`
+  and `a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part`.
   - A run has one temporary directory, `wcol-native-spill-<pid>-<n>` under `TMPDIR`
     (`run_native/spill.rs`).
   - Each task that spills appends its runs to one file there. A task writes one run at a
     time, so a run is one extent, read back by offset.
-  - A put writes the reducer's part where it lies, and a read lands in the reducer's merge
-    block: no copy.
+  - A put writes the reducer's write where it lies in its spill block
+    (`Reducer::pending_write`), and a read lands in the reducer's merge block: no copy.
   - The task's file goes when the task ends, and the directory when the run ends, or, by
     `Drop`, when it fails. A task that never spills creates nothing.
 
@@ -487,8 +491,9 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   floor once, as the task's own sum gives it, with its session's own structures, a constant
   and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
   - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size
-    (`Reducer::floor_bytes`), its port slots and its spill part buffer. Each growth of its
-    table past that is granted (below), up to `Reducer::bytes_for`;
+    (`Reducer::floor_bytes`) and its port slots; natively no part buffer (stage 5's
+    `RunParts::Any`), which on R2 is 5 MiB a reducer, 640 MiB at 128. Each growth of its table
+    past that is granted (below), up to `Reducer::bytes_for`;
   - a scan task: `scan::task::task_bytes`: its source, its program's row-group chunks and the
     footer it reads them by (`source_bytes`: 48 KiB for one column of full hits' 226 row
     groups, 76 KiB for two), `scan_bytes`, its combiner's `bytes_for` and keying workspace
@@ -500,8 +505,8 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
     sort or a late read's join holds past those, or the producers' dictionaries its decoders
     keep: the counted run checks them.
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
-  consumer's input slot, already in those tasks' sums. Spill part buffers are already in
-  `task_bytes`.
+  consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
+  has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
   each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
   16 workers. Its queues carry only tasks' buffers: a read lands in its scan's own.

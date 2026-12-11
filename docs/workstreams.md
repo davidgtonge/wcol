@@ -139,6 +139,20 @@ production algorithm follows a report the coordinating session has taken to the 
 | Copies and cleanup | B | `wcol-data/`, Workers' scan-read path (copy 1 above), kernels other than `kernels/topk.rs` | The last copies, temporary allocations on hot paths outside `wcol-aggregate` and `run_native`, and redundant code; node Wasm size where it costs nothing. |
 | Ties at a LIMIT | D | `sql_parser/plan.rs`, `kernels/topk.rs`; for part 2 `rank.rs`, `spill.rs`, `lib.rs`'s `Limit`, `builders.rs` | Parts 1 and 2 of D's design. Part 3, the late read, is held by the user. |
 
+Measurement found (2026-12-11) that the reducer count is not the lever: no fixed count beats
+the default 128 on full hits, and the best count per query closes 21% of the gap to DuckDB.
+At 128 reducers, floors hold about 9.25 MiB per reducer of run and merge buffers used only when
+spilling, 1.2 GiB of the 2 GiB, and 97% of spill bytes come from reducers refused growth. The
+user approved two changes:
+
+- **G: spill buffers reserved when first needed,** with merge fan-in by grant. The floor keeps
+  the least spill capacity that guarantees progress; larger blocks and wider merges are
+  granted, and a refusal means smaller blocks and more passes, never a failed run. Design to
+  the coordinating session first; edits to `wcol-aggregate`'s `spill.rs` and `lib.rs` after
+  D's part 2 and S's counters are on `main`.
+- **H: table growth without macOS's slow `realloc` path** in `table.rs`'s `grow` (15 to 50 ms
+  per grow; 4.3 s of the default's 50.2 s on full hits). No other layout change.
+
 - **One timed run at a time.** Wrap every timed run in
   `flock /Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock …` and start it only at load
   under 3; record the load. Builds and tests take no lock.

@@ -19,7 +19,9 @@
 //!   next step, outside it, and its temporary bytes go back under it once that step returns.
 //!   An ended task's memory is credited once its worker has freed it.
 //! - **A failed or stalled run stops every thread,** and the scope joins them all, with the
-//!   I/O in flight, before any task or lent buffer is dropped.
+//!   I/O in flight, before any task or lent buffer is dropped. A task that failed, opening or
+//!   running, keeps its edge ends until then, so the run's error is its own, not a
+//!   neighbour's at an end gone.
 //! - **Threads outside the executor** (the multiprocess host's transport, which holds the far
 //!   halves of the edges that cross to other processes) send it [`Event`]s, applied under the
 //!   lock by one more thread. A run is not stalled while any crossing end is held: one may
@@ -333,7 +335,7 @@ fn work<W: Write>(shared: &Shared<W>) {
             state.run[at] = run;
             std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
-        let slot = match held {
+        let mut slot = match held {
             Ok(slot @ (Slot::Unopened(_) | Slot::Parked(_))) => slot,
             Ok(other) => {
                 state.tasks[at] = other;
@@ -351,11 +353,13 @@ fn work<W: Write>(shared: &Shared<W>) {
         };
         state.running += 1;
         drop(state);
-        let mut task = match slot.into_task() {
+        let mut task = match slot.take_task() {
             Ok(task) => task,
             Err(error) => {
                 state = shared.lock();
                 shared.fail(&mut state, error);
+                // Its edge ends drop with the run, now that it has failed.
+                state.tasks[at] = slot;
                 state.running -= 1;
                 continue;
             }

@@ -812,10 +812,10 @@ struct Unopened<W> {
 }
 
 impl<W> Unopened<W> {
-    /// Open the task's session, on the thread that first runs it: tasks open in parallel, and
-    /// a worker starts on its first task as soon as that one is open. Every floor was reserved
-    /// before any task opened ([`prepare`]).
-    fn open(self) -> Result<Task<W>, NativeError> {
+    /// Open the task's session, on the thread that first runs it, and what opening measured:
+    /// tasks open in parallel, and a worker starts on its first task as soon as that one is
+    /// open. Every floor was reserved before any task opened ([`prepare`]).
+    fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
         let opening = Instant::now();
         let mut measured = Measured::default();
         let session = measured
@@ -833,7 +833,14 @@ impl<W> Unopened<W> {
                 task: self.id,
                 error: err.to_string(),
             })?;
-        Ok(Task {
+        measured.open_time = opening.elapsed();
+        measured.open_bytes = measured.heap.max(0) as u64;
+        Ok((session, measured))
+    }
+
+    /// The task, with its session open.
+    fn opened(self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+        Task {
             id: self.id,
             session,
             ports: self.ports,
@@ -841,12 +848,8 @@ impl<W> Unopened<W> {
             ins: self.ins,
             spill: self.spill,
             sink: self.sink,
-            measured: Measured {
-                open_time: opening.elapsed(),
-                open_bytes: measured.heap.max(0) as u64,
-                ..measured
-            },
-        })
+            measured,
+        }
     }
 }
 
@@ -860,15 +863,25 @@ impl<W> Slot<W> {
         }
     }
 
-    /// The task in a slot an executor has taken to run, opened here if it never ran.
-    fn into_task(self) -> Result<Task<W>, NativeError> {
-        match self {
-            Slot::Unopened(unopened) => unopened.open(),
-            Slot::Parked(task) => Ok(task),
-            Slot::Running | Slot::Ended(_) => Err(NativeError::Scheduler(BadTransition {
-                from: Run::Finished,
-                to: "start, while another thread holds it or once ended",
-            })),
+    /// Take the task in a slot an executor runs, opened here if it never ran, and leave the
+    /// slot `Running`. A task that fails to open stays in its slot with its edge ends, as one
+    /// that fails running stays parked with its: the run fails before they drop, so no
+    /// neighbour fails first at an end gone.
+    fn take_task(&mut self) -> Result<Task<W>, NativeError> {
+        let opened = match self {
+            Slot::Unopened(unopened) => Some(unopened.session()?),
+            Slot::Parked(_) | Slot::Running | Slot::Ended(_) => None,
+        };
+        match (std::mem::replace(self, Slot::Running), opened) {
+            (Slot::Unopened(unopened), Some(opened)) => Ok(unopened.opened(opened)),
+            (Slot::Parked(task), None) => Ok(task),
+            (taken, _) => {
+                *self = taken;
+                Err(NativeError::Scheduler(BadTransition {
+                    from: Run::Finished,
+                    to: "start, while another thread holds it or once ended",
+                }))
+            }
         }
     }
 }

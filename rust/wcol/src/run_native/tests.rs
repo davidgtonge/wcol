@@ -96,6 +96,53 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
     }
 }
 
+/// Task 0, whose program does not decode, feeding task 1 on one edge.
+fn unopenable() -> Vec<Slot<Vec<u8>>> {
+    let (out, into) = edge::edge(0, 0, 1, 0);
+    let mut consumer = echo(1, true);
+    consumer.ins.push(into);
+    let producer = Unopened {
+        id: 0,
+        program: Vec::new(),
+        ports: TaskPorts {
+            inputs: 0,
+            outputs: 1,
+            sink: false,
+            tier: 0,
+        },
+        slots: Slots {
+            input: SLOT as usize,
+            output: SLOT as usize,
+        },
+        outs: vec![out],
+        ins: Vec::new(),
+        spill: SpillDir::new().spill(0),
+        sink: None,
+    };
+    vec![Slot::Unopened(producer), Slot::Parked(consumer)]
+}
+
+/// A task that fails to open stays in its slot with its edge ends until the run has failed,
+/// so the run fails with its open, never with its consumer finding the end gone first.
+#[test]
+fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo() {
+    let mut slots = unopenable();
+    assert!(matches!(
+        slots[0].take_task(),
+        Err(NativeError::Open { task: 0, .. })
+    ));
+    assert!(matches!(slots[0], Slot::Unopened(_)));
+    for (name, run) in executors() {
+        // The consumer races the failed open on threads: run it often.
+        for _ in 0..50 {
+            match run(unopenable()) {
+                Err(NativeError::Open { task: 0, .. }) => {}
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
 /// read past the end fails as out of range from either.
 #[test]

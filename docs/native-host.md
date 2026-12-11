@@ -253,7 +253,10 @@ fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → 
 **Built** as `wcol/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
 whole run. The threaded executor records the first error (`State::failed`), sets
 `Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
-I/O in flight, before any task or lent buffer drops. Any other transition is a
+I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
+keeps its edge ends in its slot until then, so the first error is its own: a neighbour cannot
+fail first at an end gone (`Slot::take_task`,
+`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo`). Any other transition is a
 `BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
 
 - **`wake` and `park` are pure,** and stay so whatever synchronises them.

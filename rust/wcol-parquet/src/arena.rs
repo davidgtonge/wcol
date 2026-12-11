@@ -9,7 +9,7 @@
 use std::collections::TryReserveError;
 use std::ops::Range;
 
-use crate::{filled, room};
+use crate::filled;
 
 /// A page that does not fit even with every other page moved to the front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,14 +21,13 @@ pub struct TooLarge {
 }
 
 pub struct Arena {
-    /// The arena's room, all allocated when it is built; written only as far as pages have been
-    /// placed, so its length is the high-water of [`Self::end`], and room no page reached is
-    /// never touched.
     bytes: Vec<u8>,
     /// Each slot's page, if it holds one.
     pages: Vec<Option<Range<usize>>>,
     /// Where the next page goes: just past the last one placed.
     end: usize,
+    /// High-water of [`Self::end`] after a place, including pages pinned for a lent batch.
+    peak: usize,
     /// Room to sort the live slots by position when compacting, so that it allocates nothing.
     order: Vec<usize>,
 }
@@ -39,9 +38,10 @@ impl Arena {
         let mut order = Vec::new();
         order.try_reserve_exact(slots)?;
         Ok(Self {
-            bytes: room(bytes)?,
+            bytes: filled(bytes, 0)?,
             pages: filled(slots, None)?,
             end: 0,
+            peak: 0,
             order,
         })
     }
@@ -78,24 +78,19 @@ impl Arena {
     /// slot holds no page.
     pub fn place(&mut self, slot: usize, size: usize) -> Result<&mut [u8], TooLarge> {
         self.free(slot);
-        let arena = self.bytes.capacity();
-        if arena - self.end < size {
+        if self.bytes.len() - self.end < size {
             self.compact();
         }
-        if arena - self.end < size {
+        if self.bytes.len() - self.end < size {
             return Err(TooLarge {
                 page: size,
                 held: self.end,
-                arena,
+                arena: self.bytes.len(),
             });
         }
         let range = self.end..self.end + size;
         self.end = range.end;
-        // Within the room built, so this allocates nothing; pages already placed are
-        // rewritten in place.
-        if self.bytes.len() < self.end {
-            self.bytes.resize(self.end, 0);
-        }
+        self.peak = self.peak.max(self.end);
         self.pages[slot] = Some(range.clone());
         Ok(&mut self.bytes[range])
     }
@@ -107,7 +102,7 @@ impl Arena {
 
     /// Peak of [`Self::occupied`] since open.
     pub fn peak(&self) -> usize {
-        self.bytes.len()
+        self.peak
     }
 
     /// Move the live pages to the front, keeping their order. Moving them in order of position
@@ -150,7 +145,7 @@ mod tests {
         const SLOTS: usize = 6;
         let mut arena = Arena::new(1000, SLOTS).unwrap();
         let mut model: Vec<Option<Vec<u8>>> = vec![None; SLOTS];
-        let (mut rng, mut moves, mut failures, mut reached) = (Rng(7), 0, 0, 0);
+        let (mut rng, mut moves, mut failures) = (Rng(7), 0, 0);
         for generation in 0..20_000u32 {
             let slot = rng.below(SLOTS as u64) as usize;
             if rng.below(4) == 0 {
@@ -171,7 +166,6 @@ mod tests {
                             .collect();
                         page.copy_from_slice(&fill);
                         model[slot] = Some(fill);
-                        reached = reached.max(arena.end);
                         let moved = (0..SLOTS).any(|s| s != slot && arena.pages[s] != before[s]);
                         moves += usize::from(moved);
                     }
@@ -194,9 +188,6 @@ mod tests {
                     "slot {s}, step {generation}"
                 );
             }
-            // Written only as far as a page has reached, in the room it was built with.
-            assert_eq!(arena.peak(), reached, "step {generation}");
-            assert_eq!(arena.bytes.capacity(), 1000, "step {generation}");
         }
         assert!(
             moves > 1000 && failures > 1000,

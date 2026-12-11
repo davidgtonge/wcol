@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round four's merges (2026-12-11), not pushed. Rows below without a round-four figure were last measured after round three.
+Local `main` after round four's merges and F's revert (2026-12-11); origin's `main` is not moved yet. Rows below without a round-four figure were last measured after round three.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 42,932 lines after round four (42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 888 pass, 3 ignored |
+| Production Rust (`npm run loc`) | 42,896 lines after round four and F's revert (42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 886 pass, 3 ignored (888 with F's two tests) |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 901,856 bytes, 353,863 gzipped (899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 901,253 bytes, 353,799 gzipped (901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -22,6 +22,7 @@ Local `main` after round four's merges (2026-12-11), not pushed. Rows below with
 | 6M subset at a 256 MiB budget (G) | 33/33 run and match with grants (23 without) |
 | Full hits against DuckDB 1.3.2, both at 2 GiB and 4 threads, planner defaults (2026-12-10, load 2 to 5.5) | 33/33 in both; WCOL 55.3 s, DuckDB 25.3 s; WCOL spilled on 14 queries (28.1 GiB written), DuckDB on 3 (6.9 GiB peak temporary files); largest resident 2,281 and 2,750 MiB. Q32 and Q33 are half of WCOL's time. Driver: one process per engine and query, killed past 6 GiB resident |
 | The same, remeasured alike (S, `scripts/native-vs-duckdb.ts`) | WCOL writes 3.9 times DuckDB's spill bytes and holds 2.5 times its peak temporary bytes. WCOL's resident over 2 GiB was freed allocator pages kept between runs; with every allocation counted (G), its engine memory peaks at 2,036 of 2,048 MiB and its footprint at 1,903 MiB |
+| Full hits after round four, 2 GiB, 4 threads, restarted machine (2026-12-11) | 43.9 s against 60.7 s for `5c78e11` in the same rotated rounds (below); 15,283 MiB spilled, 1,106 refusals; DuckDB not rerun |
 
 Timings are sums of per-query medians of three runs, timed with allocation counting off;
 peaks come from one counted run. At one thread a task opens when it first runs, after earlier
@@ -214,19 +215,24 @@ task's buffers, and shared-memory IPC. Left alone: whole pages decompressed for 
 
 ### Merged in round four
 
-Every finished branch is on `main`, in this order: B's batch refill (`a7a321f`), D's streaming
-finaliser and its frame in the floor (`2800947`), H's growth without `realloc` (`37efb23`), M's
-transport memory and per-frame counters (`edff989`), G's lazy spill reservations (`526e47a`),
-P's pair routing (`a85bd20`), and F's opens without zeroing (`3d7e752`). Every check passes on
-the result.
+Every finished branch was merged into `main`, in this order: B's batch refill (`a7a321f`), D's
+streaming finaliser and its frame in the floor (`2800947`), H's growth without `realloc`
+(`37efb23`), M's transport memory and per-frame counters (`edff989`), G's lazy spill reservations
+(`526e47a`), P's pair routing (`a85bd20`), and F's opens without zeroing (`3d7e752`), since
+reverted. Every check passes on the result.
 
 Measured alone, lazy spill cut spill on full hits from 28,060 to 15,357 MiB and refusals from
 10,468 to 1,062, but took 87.1 s against 54.4 s, the extra time in growth that H's fix removes
-(at 64 reducers, growth's reserve time 325 s to 2.4 s). The two together, and F's change, are
-untimed: F's one pass ran 21% slower on 6M at one thread, possibly the machine. Swap reached
-8.4 GB during these runs, and one binary ran Q12 in 3.2, 7.4 and 9.7 s, so time main against
-`5c78e11` on a quiet machine before trusting any of it, and revert `3d7e752` if F's slowdown is
-real. Open: Q23's uncounted temporary in a scan step (G), final values held for a sort grown by
+(at 64 reducers, growth's reserve time 325 s to 2.4 s).
+
+Timed together on a restarted machine (full hits, 2 GiB, 4 threads, six rounds with the builds'
+order rotated, one process per query), the sums of per-query medians were 60.7 s for `5c78e11`,
+44.6 s for main and 43.9 s for main without F: 0.72 of `5c78e11`'s time. In single rounds main
+took 0.67 to 0.83 of it, most of that spread from `5c78e11`'s own 55 to 64 s. Spill fell from
+28,807 to 15,283 MiB and refusals from 7,754 to 1,106. All 594 runs gave the same answers in
+every build, and Q23 stayed within its floor in all 18 of its runs. F's change gained nothing:
+main took 0.98 to 1.03 of main-without-F's time round by round, and Q2 ran 11% slower with it
+(122 to 136 ms, its runs within 6% of each other). It is reverted. Open: Q23's uncounted temporary in a scan step (G), final values held for a sort grown by
 grant (D), S's merge plan and one-pass rank, and B's 1,050 unused lines. Fair grants stay on
 `claude/ws-g-fair-grants`. Each agent's report is in the coordinator's notes folder; their
 bench reports are in `data/agent-reports/`.

@@ -282,7 +282,7 @@ impl ScanTask {
     }
 
     /// Lend read `ticket`'s buffer, for the host to read the whole read into its start.
-    pub fn lend_read(&mut self, ticket: u32) -> Result<Vec<u8>, ScanTaskError> {
+    pub fn lend_read(&mut self, ticket: u32) -> Result<Box<[u8]>, ScanTaskError> {
         self.source.lend(ticket).map_err(ScanTaskError::Scan)
     }
 
@@ -290,7 +290,7 @@ impl ScanTask {
     pub fn give_back_read(
         &mut self,
         ticket: u32,
-        buf: Vec<u8>,
+        buf: Box<[u8]>,
         len: usize,
     ) -> Result<(), ScanTaskError> {
         self.source

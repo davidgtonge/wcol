@@ -144,7 +144,8 @@ impl InPort {
 
 /// An output port: a buffer the task writes, then publishes for the host to read or take.
 struct OutPort {
-    buf: OutBuf,
+    /// `None` while a native host holds the port's buffer.
+    buf: Option<Box<[u8]>>,
     /// Bytes the task has written into `buf`.
     len: usize,
     /// Published: the host reads or takes `buf[..len]`, and the task writes no more until the
@@ -152,23 +153,10 @@ struct OutPort {
     full: bool,
 }
 
-/// An output port's buffer.
-enum OutBuf {
-    /// Not made yet: the port's first buffer, this many bytes, is made when its task first
-    /// writes. The task's floor counts it either way, but a task opens without writing the
-    /// buffers of every port it has (a scan has one per partition), and a port it never writes
-    /// is never touched.
-    Unmade(usize),
-    Held(Box<[u8]>),
-    /// A native host holds the port's buffer.
-    #[cfg(feature = "native")]
-    Away,
-}
-
 impl OutPort {
     fn new(cap: usize) -> Self {
         Self {
-            buf: OutBuf::Unmade(cap),
+            buf: Some(vec![0; cap].into_boxed_slice()),
             len: 0,
             full: false,
         }
@@ -176,26 +164,15 @@ impl OutPort {
 
     /// Where the task writes next; `None` while the port is published or holds no buffer.
     fn room(&mut self) -> Option<&mut [u8]> {
-        if self.full {
-            return None;
-        }
-        if let OutBuf::Unmade(cap) = self.buf {
-            self.buf = OutBuf::Held(vec![0; cap].into_boxed_slice());
-        }
         match &mut self.buf {
-            OutBuf::Held(buf) => Some(&mut buf[self.len..]),
+            Some(buf) if !self.full => Some(&mut buf[self.len..]),
             _ => None,
         }
     }
 
     /// Bytes the port's buffer holds in all.
     fn cap(&self) -> usize {
-        match &self.buf {
-            OutBuf::Unmade(cap) => *cap,
-            OutBuf::Held(buf) => buf.len(),
-            #[cfg(feature = "native")]
-            OutBuf::Away => 0,
-        }
+        self.buf.as_ref().map_or(0, |buf| buf.len())
     }
 
     /// Publish what the task has written, if anything.
@@ -586,7 +563,7 @@ impl StreamPoolSession {
     pub fn output(&self, port: u32) -> &[u8] {
         match self.outputs.get(port as usize) {
             Some(OutPort {
-                buf: OutBuf::Held(buf),
+                buf: Some(buf),
                 len,
                 full: true,
             }) => &buf[..*len],
@@ -638,13 +615,7 @@ impl StreamPoolSession {
         let out = self.outputs.get_mut(port as usize).filter(|out| out.full)?;
         let len = std::mem::take(&mut out.len);
         out.full = false;
-        match std::mem::replace(&mut out.buf, OutBuf::Away) {
-            OutBuf::Held(buf) => Some((buf, len)),
-            other => {
-                out.buf = other;
-                None
-            }
-        }
+        out.buf.take().map(|buf| (buf, len))
     }
 
     /// Give `port`, which holds no buffer, a free one of the port's size.
@@ -655,7 +626,7 @@ impl StreamPoolSession {
             .outputs
             .get_mut(port as usize)
             .ok_or_else(|| WcolError::from("invalid output port"))?;
-        if !matches!(out.buf, OutBuf::Away) {
+        if out.buf.is_some() {
             return Err(WcolError::from("output port already holds a buffer"));
         }
         if buf.len() != size {
@@ -664,7 +635,7 @@ impl StreamPoolSession {
                 buf.len()
             )));
         }
-        out.buf = OutBuf::Held(buf);
+        out.buf = Some(buf);
         Ok(())
     }
 
@@ -1329,7 +1300,7 @@ impl StreamPoolSession {
     /// buffers move (`docs/native-host.md` §5). `None` for a claim, or a page copy, which keeps
     /// the buffer the host reads into: the host gives either with [`Self::complete_read_at`].
     #[cfg(feature = "native")]
-    pub fn read_lend(&mut self, ticket: u32) -> WcolResult<Option<Vec<u8>>> {
+    pub fn read_lend(&mut self, ticket: u32) -> WcolResult<Option<Box<[u8]>>> {
         match &mut self.driver {
             Driver::Scan(scan) if !CLAIM_TICKETS.contains(&ticket) => scan
                 .task
@@ -1344,7 +1315,7 @@ impl StreamPoolSession {
     /// The host read `len` of read `ticket`'s bytes into the start of `buf`, which
     /// [`Self::read_lend`] lent.
     #[cfg(feature = "native")]
-    pub fn read_give_back(&mut self, ticket: u32, buf: Vec<u8>, len: usize) -> WcolResult<()> {
+    pub fn read_give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         let Driver::Scan(scan) = &mut self.driver else {
             return Err(WcolError::from(
                 "a read buffer back to a session that is not a scan",
@@ -1452,19 +1423,6 @@ mod tests {
         assert!(StreamPoolSession::open_echo(1, 129, 64, 128).is_err());
         let none = StreamPoolSession::open_echo(1, 0, 64, 128).unwrap();
         assert!(none.outputs.is_empty());
-    }
-
-    #[test]
-    fn an_output_port_makes_its_buffer_when_its_task_first_writes() {
-        let mut s = StreamPoolSession::open_echo(2, 2, 64, 128).unwrap();
-        let unmade =
-            |s: &StreamPoolSession, port: usize| matches!(s.outputs[port].buf, OutBuf::Unmade(128));
-        assert!(unmade(&s, 0) && unmade(&s, 1), "opened without buffers");
-        commit(&mut s, 0, &[7; 10]);
-        s.step(10);
-        assert_eq!(s.output(0), &[7; 10]);
-        assert!(unmade(&s, 1), "a port its task has not written holds none");
-        assert_eq!(s.outputs[1].cap(), 128);
     }
 
     #[test]

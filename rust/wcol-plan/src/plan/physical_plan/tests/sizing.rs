@@ -104,6 +104,22 @@ fn a_row_count_fallback_estimate_is_capped_at_the_host_limit() {
 }
 
 #[test]
+fn a_native_hosts_reducers_share_three_quarters_of_its_memory() {
+    const MIB: u64 = 1024 * 1024;
+    let host = |memory| HashAggregateConfig {
+        host_memory: memory,
+        ..HashAggregateConfig::default()
+    };
+    // On Workers each reducer has its own isolate, and the planned target.
+    assert_eq!(reducer_target(&host(None), 128), 16 * MIB);
+    // 4 GiB over 128 reducers: 3 GiB of tables, 24 MiB each.
+    assert_eq!(reducer_target(&host(Some(4096 * MIB)), 128), 24 * MIB);
+    // 2 GiB's share, 12 MiB, is less than the planned target, which stays.
+    assert_eq!(reducer_target(&host(Some(2048 * MIB)), 128), 16 * MIB);
+    assert_eq!(reducer_target(&host(Some(4096 * MIB)), 16), 192 * MIB);
+}
+
+#[test]
 fn a_bounded_estimate_above_the_host_limit_is_refused_without_spill() {
     // Footer bounds put 50M groups in 100M rows: more state than 128 reducers hold.
     assert_eq!(

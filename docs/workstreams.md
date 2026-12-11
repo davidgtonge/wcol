@@ -6,12 +6,12 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round four's merges and F's revert (2026-12-11); origin's `main` is not moved yet. Rows below without a round-four figure were last measured after round three.
+Local `main` after round four's merges and F's revert, pushed to origin as `34b38e8` (2026-12-11), then round five's native table target. Rows below without a round-four figure were last measured after round three.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 42,896 lines after round four and F's revert (42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 886 pass, 3 ignored (888 with F's two tests) |
+| Production Rust (`npm run loc`) | 42,917 lines with the native table target (42,896 at `34b38e8`; 42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 889 pass, 3 ignored (886 at `34b38e8`; 888 with F's two tests) |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
 | Node Wasm (`node scripts/build-split-wasm.mjs node`) | 901,253 bytes, 353,799 gzipped (901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
@@ -236,6 +236,35 @@ main took 0.98 to 1.03 of main-without-F's time round by round, and Q2 ran 11% s
 grant (D), S's merge plan and one-pass rank, and B's 1,050 unused lines. Fair grants stay on
 `claude/ws-g-fair-grants`. Each agent's report is in the coordinator's notes folder; their
 bench reports are in `data/agent-reports/`.
+
+## Round five: write less, read once (2026-12-11)
+
+The CTO's review of round four: at 2 GiB WCOL takes 1.84 times DuckDB's time (45.7 against
+24.8 s) and at 4 GiB 2.19 times (46.4 against 21.2 s), and the largest gap is spill volume, on
+Q32 and Q33 most. Write less, read once, retain only what is needed. A narrow round: no
+scheduler redesign, no shared-memory multiprocessing. Q4, Q8 and Q9 (exact distinct counts) and
+a new profile of Q23 are a separate measurement.
+
+| Priority | Work |
+| --- | --- |
+| 1 | One-pass rank: a spilled rank keeps each kept group's whole record, so its final runs are read once, not twice |
+| 2 | Q32's 84-byte spill record broken down: keys, aggregate state, framing, anything only the resident table needs. No query-specific format |
+| With 1 | Q32's thread use, profiled (below) |
+
+The native table target (`reducer_target`): a native host's reducers share three quarters of
+its budget, so a reducer's target is 16 MiB at 2 GiB with 128 reducers and 24 MiB at 4 GiB.
+Against `34b38e8` at 4 GiB on all 33 queries (four alternating rounds), Q16 went from 3.4 to
+2.0 s, Q9 from 3.1 to 2.6 s, and spill from 13,861 to 11,748 MiB. Q32 seemed 15% slower, but
+one binary at 16 and 24 MiB in alternating pairs had 24 MiB faster in all three (medians 17.0
+and 15.7 s), and 8, 16 and 24 MiB all take 15.4 to 16.0 s: Q32 writes 8.4 GB whatever its
+tables. At 2 GiB only the five queries planned with 64 reducers change.
+
+Q32 at 2 GiB: 62 s of worker time, 41 s of CPU, 0.4 s idle and 0.05 s waiting for the
+scheduler's lock. A third of the workers' stack samples are in `pread` and `pwrite` on spill
+files, so the workers wait on spill I/O, not on each other. A spilled reducer spills its last
+table too before its final pass, so all 100M groups are written, 84 bytes each, and read twice.
+DuckDB writes 3.5 GB at 2 GiB and 1.7 GB at 4 GiB, taking 5.2 and 3.5 s; WCOL takes 14 to 15 s
+at both. Data: `data/q32-profile/`.
 
 ## Working
 

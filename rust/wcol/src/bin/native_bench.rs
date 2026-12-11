@@ -204,7 +204,7 @@ fn counted(
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
-    let body = json_body("hits", sql, ROW_CAP, &args.hints);
+    let body = json_body("hits", sql, ROW_CAP, args.budget, &args.hints);
     let request = request(&body, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);

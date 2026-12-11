@@ -138,7 +138,7 @@ fn run_query(
     worker: &std::path::Path,
     args: &Args,
 ) -> Map<String, Value> {
-    let body = json_body("hits", sql, ROW_CAP, &Map::new());
+    let body = json_body("hits", sql, ROW_CAP, args.budget, &Map::new());
     let request = PlanRequest {
         max_nodes: args.procs * args.threads,
         batch_rows: BATCH_ROWS,

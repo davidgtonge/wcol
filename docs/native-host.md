@@ -584,7 +584,12 @@ row on the subsets, the worst spiller) is the case to measure first.
   1. **Floors are reserved at open,** as above. A plan whose floors exceed the budget is a
      typed error. The rest of the budget is the pool.
   2. **A reducer whose table fills sends `Grow` before it spills,** beside `Write`, `Read` and
-     `Seal`. A table at its planned size spills without asking.
+     `Seal`. A table at its planned size spills without asking. On the native host that size
+     is the planner's target or the reducer's even share of three quarters of the budget,
+     whichever is more (`reducer_target`; the job body carries the budget as `hostMemory`).
+     With 128 reducers that is the 16 MiB target at 2 GiB and 24 MiB at 4 GiB. Before
+     2026-12-11 it was 16 MiB at any budget, so at 4 GiB WCOL held 2.5 GiB and spilled what
+     it spilled at 2 GiB.
   3. **The host answers under the scheduler's lock,** with a pure function of the pool
      (`run_native/memory.rs`). The answer is applied before the task's next step, as
      completions are.

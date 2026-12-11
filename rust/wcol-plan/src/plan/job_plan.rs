@@ -723,6 +723,12 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     if config.hash_aggregate.hard_group_bytes < config.hash_aggregate.target_group_bytes {
         config.hash_aggregate.hard_group_bytes = config.hash_aggregate.target_group_bytes;
     }
+    // A native host's budget sizes its reducers' tables, unless the job fixes their target.
+    if let Some(bytes) = value.get("hostMemory").and_then(|v| v.as_u64()) {
+        if bytes > 0 && !target_set {
+            config.hash_aggregate.host_memory = Some(bytes);
+        }
+    }
     if let Some(reducers) = value.get("hashReducers").and_then(|v| v.as_u64()) {
         if reducers > 0 {
             config.hash_aggregate.reducers = Some(reducers as u32);
@@ -791,6 +797,15 @@ mod tests {
         assert!(spill_after(r#"{"sql":"SELECT 1"}"#));
         assert!(spill_after(r#"{"groupSpill":true}"#));
         assert!(!spill_after(r#"{"groupSpill":false}"#));
+    }
+
+    #[test]
+    fn a_native_hosts_memory_sizes_its_reducers_unless_the_job_fixes_their_target() {
+        let memory = |body: &str| hinted(body).unwrap().host_memory;
+        assert_eq!(memory(r#"{"sql":"SELECT 1"}"#), None);
+        assert_eq!(memory(r#"{"host":"native","hostMemory":4096}"#), Some(4096));
+        let fixed = r#"{"host":"native","hostMemory":4096,"targetGroupBytes":2048}"#;
+        assert_eq!(memory(fixed), None);
     }
 
     #[test]

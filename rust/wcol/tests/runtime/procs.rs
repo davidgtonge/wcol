@@ -133,7 +133,7 @@ fn clickbench_answers_match_run_native_on_one_two_and_four_processes() {
         let nodes = processes * 2;
         for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
             let sql = sql.trim().trim_end_matches(';');
-            let body = json_body("hits", sql, ROW_CAP, &Map::new());
+            let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
             let request = request(&body, &footer, nodes);
             let Ok(job) = plan(&request) else {
                 continue;
@@ -190,7 +190,7 @@ fn an_order_is_checked_only_when_every_key_is_an_output() {
 #[test]
 fn a_process_that_dies_fails_the_run_with_its_cause() {
     let (path, _, footer) = hits();
-    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let body = json_body("hits", HASH, ROW_CAP, None, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
     let running = start(graph(&job), &[path], &procs(2), u64::MAX).unwrap();
     // Process 1 dies as process 0 runs, waiting on the edges from it.
@@ -228,7 +228,7 @@ fn refused(exec: &ExecutionPlan, path: &Path, budget: u64) -> (u64, u64) {
 #[test]
 fn a_graph_over_its_budget_starts_no_process() {
     let (path, _, footer) = hits();
-    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let body = json_body("hits", HASH, ROW_CAP, None, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
     let exec = graph(&job);
     let (engine, transport) = refused(exec, &path, 0);
@@ -253,7 +253,7 @@ fn a_graph_over_its_budget_starts_no_process() {
 #[test]
 fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
     let (path, file, footer) = hits();
-    let body = json_body("hits", HASH, ROW_CAP, &Map::new());
+    let body = json_body("hits", HASH, ROW_CAP, None, &Map::new());
     let request = request(&body, &footer, 4);
     let job = plan(&request).unwrap();
     let exec = graph(&job);
@@ -324,7 +324,7 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
 fn a_consumer_elsewhere_that_ends_unread_fails_the_run() {
     let (path, _, footer) = hits();
     let sql = "SELECT URL, EventTime FROM hits WHERE URL <> ''";
-    let body = json_body("hits", sql, ROW_CAP, &Map::new());
+    let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
     let job = plan(&request(&body, &footer, 3)).unwrap();
     let exec = unread_elsewhere(graph(&job), 2);
     for _ in 0..5 {

@@ -567,6 +567,34 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 }
 
 #[test]
+fn a_native_hosts_reducers_and_their_finaliser_split_its_tables() {
+    let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.host_memory = Some(4 << 30);
+    let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    // Three quarters of 4 GiB over two reducers.
+    let share = 3 << 29;
+    let reducers: Vec<&HashReducerProgram> = graph_tasks(&exec)
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Reducer(reducer) => Some(reducer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reducers.len(), 2);
+    for (partition, reducer) in (0u32..).zip(&reducers) {
+        assert_eq!(reducer.spill, Some((share, partition)));
+        assert_eq!(reducer.group_budget, share);
+    }
+    let merge = FinaliseInput::Merge {
+        spill_target: share,
+        partition: 2,
+    };
+    assert_eq!(root_program(&exec).input, merge);
+}
+
+#[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";

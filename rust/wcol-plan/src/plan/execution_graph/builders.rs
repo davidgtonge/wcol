@@ -276,7 +276,7 @@ pub(crate) fn build_hash_graph(
         Some((aggregate, ties)) if family_count == 1 => (Some(aggregate), ties),
         _ => (None, Vec::new()),
     };
-    let target = config.hash_aggregate.target_group_bytes;
+    let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate, scan_ports);
     let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
     let emit_aggregates =

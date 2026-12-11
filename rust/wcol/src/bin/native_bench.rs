@@ -268,7 +268,7 @@ fn timed(
     let request = request(&counted.body, footer, args);
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
-        let (started, cpu) = (Instant::now(), usage().cpu);
+        let (started, cpu, paged) = (Instant::now(), usage().cpu, paging());
         let ran = match run_job(
             &[Source::File(file)],
             &request,
@@ -282,6 +282,9 @@ fn timed(
         let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
         let mut timed = timing(wall, &ran.graphs);
         timed["cpu_ms"] = json!(ms(cpu));
+        timed["paging"] = paged
+            .zip(paging())
+            .map_or(Value::Null, |(at, to)| to.since(at));
         runs.push(timed);
     }
     let mut done = Map::new();
@@ -392,6 +395,60 @@ fn os_memory() -> Option<(u64, u64)> {
     None
 }
 
+/// The machine's paging counters, in pages: every process's paging moves them, so a run's
+/// deltas say what the machine was doing while it ran, not what the run cost.
+#[derive(Clone, Copy)]
+struct Paging([u64; 6]);
+
+impl Paging {
+    const NAMES: [&'static str; 6] = [
+        "pageins",
+        "pageouts",
+        "compressions",
+        "decompressions",
+        "swapins",
+        "swapouts",
+    ];
+
+    fn since(&self, at: Paging) -> Value {
+        let deltas = Self::NAMES.iter().zip(self.0.iter().zip(at.0));
+        Value::Object(
+            deltas
+                .map(|(name, (to, at))| (name.to_string(), json!(to.saturating_sub(at))))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn paging() -> Option<Paging> {
+    // SAFETY: `host_statistics64` writes at most `count` words of the struct it is given, and
+    // zeroes are a valid one. The host port is this task's own; `mach_host_self` is
+    // deprecated in libc for the mach2 crate, which this crate does not use.
+    let s = unsafe {
+        let mut s: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        let out = (&mut s as *mut libc::vm_statistics64).cast();
+        let read = libc::host_statistics64(host, libc::HOST_VM_INFO64, out, &mut count);
+        (read == libc::KERN_SUCCESS).then_some(s)
+    }?;
+    Some(Paging([
+        s.pageins,
+        s.pageouts,
+        s.compressions,
+        s.decompressions,
+        s.swapins,
+        s.swapouts,
+    ]))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn paging() -> Option<Paging> {
+    None
+}
+
 fn report(status: &str, why: String) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("status".into(), json!(status));
@@ -482,10 +539,13 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
     let host_bytes = most(|memory| memory.host).unwrap_or(0);
     let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
+    let ns = |n: u64| n as f64 / 1e6;
     let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
     let mut task_table_groups = Vec::new();
+    let mut task_table_bytes = Vec::new();
+    let mut task_grow_ms = Vec::new();
     let mut task_kind = Vec::new();
     let mut spilled_reducers = Vec::new();
     for graph in graphs {
@@ -500,9 +560,10 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
             task_combine_bytes.push(stats.combine.sent.bytes);
             task_reduce_bytes.push(stats.reduce.taken.bytes);
             task_table_groups.push(stats.reduce.table.groups);
+            task_table_bytes.push(stats.reduce.table.total().allocated);
+            task_grow_ms.push(ns(stats.reduce.grow_ns));
         }
     }
-    let ns = |n: u64| n as f64 / 1e6;
     let avg = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
     let (scanner, sent, taken) = (
         &pipeline.scanner,
@@ -614,6 +675,8 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     out["task_combine_bytes"] = json!(task_combine_bytes);
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
     out["task_table_groups"] = json!(task_table_groups);
+    out["task_table_bytes"] = json!(task_table_bytes);
+    out["task_grow_ms"] = json!(task_grow_ms);
     out
 }
 

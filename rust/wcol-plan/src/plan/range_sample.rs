@@ -1,6 +1,7 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
 use crate::plan::physical_plan::ParquetMetadataCatalog;
+use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
 
@@ -33,7 +34,7 @@ fn boundaries_from_samples(
     if samples.is_empty() {
         return Err("sort-key sample is empty".into());
     }
-    samples.sort_by(|left, right| compare_composite(keys, left, right));
+    samples.sort_by(|left, right| compare_composite(keys, left, right, |value| Some(value)));
     let splits_needed = (partitions - 1) as usize;
     let mut splits = Vec::with_capacity(splits_needed);
     for index in 1..=splits_needed {
@@ -152,47 +153,6 @@ fn text_quantile_from_ndv(column: usize, t: f64, metadata: &ParquetMetadataCatal
         .max(2);
     let rank = ((t * ndv as f64).floor() as u64).min(ndv - 1);
     format!("wcol/q/{rank:016x}")
-}
-
-fn compare_composite(keys: &[SortKey], left: &[Literal], right: &[Literal]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    for (index, key) in keys.iter().enumerate() {
-        let ordering = scalar_key_cmp(key, left.get(index), right.get(index));
-        if ordering != Ordering::Equal {
-            return if key.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-        }
-    }
-    Ordering::Equal
-}
-
-fn scalar_key_cmp(
-    key: &SortKey,
-    left: Option<&Literal>,
-    right: Option<&Literal>,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => {
-            if key.nulls_first {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (Some(_), None) => {
-            if key.nulls_first {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
-        (Some(left), Some(right)) => left.cmp_value(right),
-    }
 }
 
 #[cfg(test)]

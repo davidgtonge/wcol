@@ -268,7 +268,9 @@ fn quantile_splits(
             let key = split_at(sorted, row, keys);
             let increases = match splits.last() {
                 None => true,
-                Some(previous) => compare_composite(keys, previous, &key) == Ordering::Less,
+                Some(previous) => {
+                    compare_composite(keys, previous, &key, Option::as_ref) == Ordering::Less
+                }
             };
             if increases {
                 splits.push(key);
@@ -294,7 +296,7 @@ fn split_at(sorted: &OwnedWcolBatch, row: usize, keys: &[SortKey]) -> Vec<Option
 fn compare_rows(keys: &[SortKey], left: &Row, right: &Row) -> Ordering {
     let left_opts: Vec<Option<Literal>> = left.iter().copied().map(cell_scalar).collect();
     let right_opts: Vec<Option<Literal>> = right.iter().copied().map(cell_scalar).collect();
-    compare_composite(keys, &left_opts, &right_opts)
+    compare_composite(keys, &left_opts, &right_opts, Option::as_ref)
 }
 
 fn cell_scalar(cell: Cell) -> Option<Literal> {

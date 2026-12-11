@@ -45,7 +45,8 @@ impl RangePartitionPlan {
             }
         }
         for index in 1..splits.len() {
-            if compare_composite(&keys, &splits[index - 1], &splits[index]) != Ordering::Less {
+            let (left, right) = (&splits[index - 1], &splits[index]);
+            if compare_composite(&keys, left, right, Option::as_ref) != Ordering::Less {
                 return Err("range partition splits are not strictly increasing".to_string());
             }
         }
@@ -193,22 +194,26 @@ fn key_cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Option<KeyCell<'a>>,
     }))
 }
 
-fn compare_composite(
+/// Two composite keys in `keys`' order, as the sort orders rows: split points, and the
+/// planner's footer samples it picks them from. `value` reads a component; `None` is a NULL,
+/// as is a component past a key's end.
+pub fn compare_composite<T>(
     keys: &[SortKey],
-    left: &[Option<Literal>],
-    right: &[Option<Literal>],
+    left: &[T],
+    right: &[T],
+    value: impl Fn(&T) -> Option<&Literal>,
 ) -> Ordering {
     for (index, key) in keys.iter().enumerate() {
+        let left = left.get(index).and_then(&value);
+        let right = right.get(index).and_then(&value);
         let ordering = cmp_sort_presence(
-            left.get(index).and_then(|value| value.as_ref()).is_some(),
-            right.get(index).and_then(|value| value.as_ref()).is_some(),
+            left.is_some(),
+            right.is_some(),
             key.nulls_first,
             key.descending,
-            || {
-                left[index]
-                    .as_ref()
-                    .expect("present")
-                    .cmp_value(right[index].as_ref().expect("present"))
+            || match (left, right) {
+                (Some(left), Some(right)) => left.cmp_value(right),
+                _ => Ordering::Equal,
             },
         );
         if ordering != Ordering::Equal {

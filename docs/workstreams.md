@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after rounds one and two, and round three's merges below (2026-12-11), not pushed.
+Local `main` after round four's merges (2026-12-11), not pushed. Rows below without a round-four figure were last measured after round three.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 42,409 lines with M's multiprocess host (39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 875 pass, 3 ignored |
+| Production Rust (`npm run loc`) | 42,932 lines after round four (42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 888 pass, 3 ignored |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 899,377 bytes, 352,725 gzipped (903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 901,856 bytes, 353,863 gzipped (899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -211,6 +211,25 @@ measured.
 
 H finishes the growth fix's A/B and hands it over if it helps. Deferred: reusing a finished
 task's buffers, and shared-memory IPC. Left alone: whole pages decompressed for few kept rows.
+
+### Merged in round four
+
+Every finished branch is on `main`, in this order: B's batch refill (`a7a321f`), D's streaming
+finaliser and its frame in the floor (`2800947`), H's growth without `realloc` (`37efb23`), M's
+transport memory and per-frame counters (`edff989`), G's lazy spill reservations (`526e47a`),
+P's pair routing (`a85bd20`), and F's opens without zeroing (`3d7e752`). Every check passes on
+the result.
+
+Measured alone, lazy spill cut spill on full hits from 28,060 to 15,357 MiB and refusals from
+10,468 to 1,062, but took 87.1 s against 54.4 s, the extra time in growth that H's fix removes
+(at 64 reducers, growth's reserve time 325 s to 2.4 s). The two together, and F's change, are
+untimed: F's one pass ran 21% slower on 6M at one thread, possibly the machine. Swap reached
+8.4 GB during these runs, and one binary ran Q12 in 3.2, 7.4 and 9.7 s, so time main against
+`5c78e11` on a quiet machine before trusting any of it, and revert `3d7e752` if F's slowdown is
+real. Open: Q23's uncounted temporary in a scan step (G), final values held for a sort grown by
+grant (D), S's merge plan and one-pass rank, and B's 1,050 unused lines. Fair grants stay on
+`claude/ws-g-fair-grants`. Each agent's report is in the coordinator's notes folder; their
+bench reports are in `data/agent-reports/`.
 
 ## Working
 

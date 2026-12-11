@@ -15,10 +15,10 @@ impl ProjectOp {
     }
 
     /// `view` with only the output columns, in their order: no copy.
-    pub fn select<'v>(
+    pub fn select<'a, 'v>(
         &self,
-        view: &WcolBatch<'v>,
-        columns: &'v mut Vec<WcolColumn<'v>>,
+        view: &WcolBatch<'a>,
+        columns: &'v mut Vec<WcolColumn<'a>>,
     ) -> Result<WcolBatch<'v>, String> {
         columns.reserve_exact(self.output_ids.len());
         for id in &self.output_ids {

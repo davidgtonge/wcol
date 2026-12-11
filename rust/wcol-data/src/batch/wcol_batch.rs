@@ -421,4 +421,11 @@ pub struct WcolBatch<'a> {
     pub columns: &'a [WcolColumn<'a>],
 }
 
-impl<'a> WcolBatch<'a> {}
+/// `views` emptied, for views of another lifetime: its room, not its contents, outlives them.
+/// Whoever builds a batch's column views again and again keeps one room for them this way.
+pub fn emptied_views<'b>(mut views: Vec<WcolColumn<'_>>) -> Vec<WcolColumn<'b>> {
+    views.clear();
+    // std collects a vector into one of the same layout in place, keeping its allocation
+    // (`frames_build_their_column_views_in_one_room` checks it).
+    views.into_iter().map(|_| unreachable!()).collect()
+}

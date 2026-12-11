@@ -8,7 +8,7 @@ use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::TopKOp;
-use crate::program::types::SortTarget;
+use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
@@ -16,14 +16,19 @@ use wcol_data::{OwnedWcolBatch, WcolBatch};
 use wcol_predicate::{Literal, Predicate};
 
 use super::combine::{self, CombineOutput};
-use super::program::{RowSend, Rows, ScanOutput, ScanProgram};
+use super::program::ingest::{IngestGroup, IngestGroupChunk};
+use super::program::{RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use super::source::{Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
-use crate::tasks::scan::program::scanner::{scan_bytes, Unscannable};
+use crate::tasks::row_sink::SINK_BYTES;
+use crate::tasks::scan::program::scanner::{
+    scan_bytes, scan_config, Dictionaries, ScanFooter, Unscannable,
+};
 use crate::transport::port_budget::{port_bytes, Slots, OUTPUT_SLOTS};
 use wcol_aggregate::combine::Combiner;
+use wcol_parquet::footer::Chunk;
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,11 +424,12 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
         })
 }
 
-/// Everything a scan of `program` holds before it runs, the floor a host reserves, with its
-/// pool's `outputs` slots: the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
-/// strings, and a rows output's dictionary copy and row ids), and each combine's table
-/// ([`Combiner::bytes_for`]). A rows output's batch, and a top-k's rows, allocate on top, as
-/// a finaliser's rows do.
+/// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
+/// slots: its source ([`source_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages,
+/// dictionaries and strings, and a rows output's dictionary copy and row ids); each combine's
+/// table
+/// ([`Combiner::bytes_for`]) and keying ([`combine::keying_bytes`]); or a rows output's rows
+/// ([`row_output_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -441,7 +447,20 @@ pub fn task_bytes(
         program.batch_rows as usize,
         program.output.dictionaries(),
     )
-    .map_err(unscannable)?;
+    .map_err(unscannable)?
+    .checked_add(source_bytes(&program.source, &footer))
+    .ok_or_else(too_large)?;
+    let rows = match &program.output {
+        ScanOutput::Rows(rows) => {
+            let batch_rows = program.batch_rows as usize;
+            let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
+            let copy = Dictionaries::Copied.copy_bytes(&footer.footer, config.dictionary_bytes);
+            let row_groups = footer.footer.row_groups.len();
+            row_output_bytes(rows, batch_rows, config.string_bytes, copy, row_groups)
+                .ok_or_else(too_large)?
+        }
+        ScanOutput::Combine(_) => 0,
+    };
     let tables = program
         .output
         .combines()
@@ -451,13 +470,85 @@ pub fn task_bytes(
                 .map_err(ScanTaskError::Combine)?;
             let table = Combiner::bytes_for(&config)
                 .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
-            sum.checked_add(table).ok_or_else(too_large)
+            let keying = combine::keying_bytes(&config, program.batch_rows as usize);
+            sum.checked_add(table)
+                .and_then(|sum| sum.checked_add(keying))
+                .ok_or_else(too_large)
         })?;
     slots
         .output
         .checked_mul(outputs)
-        .and_then(|slots| slots.checked_add(scanner)?.checked_add(tables))
+        .and_then(|slots| {
+            slots
+                .checked_add(scanner)?
+                .checked_add(tables)?
+                .checked_add(rows)
+        })
         .ok_or_else(too_large)
+}
+
+/// Bytes a copied row takes in each column at most, besides its strings: its value or
+/// dictionary id, its null byte and its string offset, eight bytes each.
+const ROW_VALUE_BYTES: usize = 24;
+/// Bytes a batch of copied rows takes in each column besides its values: the column, its
+/// vectors and its dictionary handle.
+const BATCH_COLUMN_BYTES: usize = 128;
+
+/// The most `batches` batches holding `rows` copied rows in all take, `columns` columns each,
+/// besides their strings (`OwnedWcolBatch`): what a floor counts for rows a task holds.
+fn rows_bytes(batches: usize, rows: usize, columns: usize) -> Option<usize> {
+    let values = rows.checked_mul(ROW_VALUE_BYTES)?;
+    let headers = batches.checked_mul(BATCH_COLUMN_BYTES)?;
+    values.checked_add(headers)?.checked_mul(columns)
+}
+
+/// What a scan holds of its source as it runs, sized from its parts: its row groups' chunks
+/// and its claim units as its program has them, and the footer it reads them by
+/// (`groups_footer`), each row group's chunk of each of its columns: 48 KiB for a scan of one
+/// column of full hits' 226 row groups, 76 KiB for two.
+fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
+    let groups = source.groups.len();
+    let chunks: usize = source.groups.iter().map(|group| group.chunks.len()).sum();
+    let unit_groups: usize = source
+        .claim_units
+        .iter()
+        .map(|unit| unit.row_groups.len())
+        .sum();
+    let program = groups * size_of::<IngestGroup>()
+        + chunks * size_of::<IngestGroupChunk>()
+        + source.claim_units.len() * size_of::<ClaimUnit>()
+        + unit_groups * size_of::<u32>();
+    // A footer row group's rows and its row group in the file, and its chunks.
+    let read = groups * (size_of::<u64>() + size_of::<u32>())
+        + groups * footer.columns.len() * size_of::<Chunk>();
+    program + read
+}
+
+/// What a rows output holds besides the scanner's copy of a row group's dictionaries, its
+/// sink's state included. Without a top-k: a batch of selected rows, copied and staged until
+/// its frames are written. With one of `n`: its rows, each a batch of its own, their sort
+/// keys, and the sorted batch it sends at the end, with their plain strings, each row's at
+/// most a batch's (the scanner's `string_bytes`); and the dictionary copies those rows keep
+/// alive, as a copied row keeps its dictionary, at most one a row group.
+fn row_output_bytes(
+    rows: &Rows,
+    batch_rows: usize,
+    string_bytes: usize,
+    copy: usize,
+    row_groups: usize,
+) -> Option<usize> {
+    let columns = rows.columns.len();
+    let held = match &rows.top_k {
+        None => rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?,
+        Some(top) => {
+            let n = usize::try_from(top.n).ok()?;
+            let kept = rows_bytes(n.checked_add(1)?, n.checked_mul(3)?, columns)?;
+            let strings = n.checked_mul(2)?.checked_mul(string_bytes)?;
+            let dictionaries = n.min(row_groups).checked_mul(copy)?;
+            kept.checked_add(strings)?.checked_add(dictionaries)?
+        }
+    };
+    held.checked_add(SINK_BYTES)
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a

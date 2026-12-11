@@ -66,6 +66,18 @@ use wiring::{wire, TaskPorts, Wiring};
 const STEP_WORK: u32 = 100;
 /// Tasks sharing a group target: each task opens with its own.
 const BUDGET_SHARE: u32 = 1;
+/// What the host holds for a task besides its program, at most: its slot, run state,
+/// completion and claim queues, spill directory and share of the I/O submission queue. About
+/// 1 KiB measured.
+const TASK_HOST_BYTES: u64 = 2 << 10;
+/// What an edge's two bounded channels and their ends take, at most. About 1.5 KiB measured.
+const EDGE_HOST_BYTES: u64 = 2 << 10;
+/// What a task's session holds itself besides what its kind counts, at most: its decoded
+/// program's header, its pool's state, its counters. About 4 KiB measured.
+const SESSION_BYTES: usize = 8 << 10;
+/// What a session holds for each of its ports besides the port's slot, at most. About 32
+/// bytes measured.
+const PORT_BYTES: usize = 64;
 
 /// The writer a task with no outgoing edge wrote its output to, as it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +111,15 @@ pub struct NativeRun<W> {
     /// tables and slots that dominate a task's memory. Zero unless the counting allocator
     /// counts ([`alloc_track`]).
     pub task_open_bytes: Vec<u64>,
+    /// The most heap each task's session held, counted around its own calls (its open, steps
+    /// and completions) on whichever thread made them, in plan order. Zero unless the counting
+    /// allocator counts; edge buffers changing hands between tasks are the host's moves, not
+    /// counted.
+    pub task_heap_bytes: Vec<u64>,
+    /// The most each task held of the budget, in plan order: its floor, its grants, and the
+    /// most temporary bytes at once. A counted run fails if a task's heap passed it
+    /// ([`NativeError::OverHeld`]).
+    pub task_held_bytes: Vec<u64>,
     /// Combiner and reducer traffic of each task, in plan order.
     pub task_pipeline: Vec<PipelineStats>,
     /// The budget, the floors reserved from it, and the growths granted from the rest.
@@ -123,10 +144,18 @@ pub enum NativeError {
         waiting: Vec<(u32, Wait)>,
     },
     Scheduler(BadTransition),
-    /// The tasks' floors, summed, exceed the host's budget: nothing opened.
+    /// The tasks' floors and the host's own structures, summed, exceed the host's budget:
+    /// nothing opened.
     OverBudget {
         floors: u64,
         budget: u64,
+    },
+    /// Counted, a task's heap passed what it held of the budget, its floor and grants: memory
+    /// the budget did not count.
+    OverHeld {
+        task: u32,
+        heap: u64,
+        held: u64,
     },
 }
 
@@ -152,7 +181,11 @@ impl core::fmt::Display for NativeError {
             Self::Scheduler(bad) => write!(f, "scheduler: {bad:?}"),
             Self::OverBudget { floors, budget } => write!(
                 f,
-                "the tasks' floors are {floors} bytes, over the host's budget of {budget}"
+                "the tasks' floors and the host's structures are {floors} bytes, over the host's budget of {budget}"
+            ),
+            Self::OverHeld { task, heap, held } => write!(
+                f,
+                "task {task}'s heap reached {heap} bytes, past the {held} its floor and grants hold"
             ),
         }
     }
@@ -244,7 +277,7 @@ pub fn run_native<W: Write + Send>(
     };
     let run = finish_run(tasks, waited, memory);
     spill_dir.remove().map_err(NativeError::Graph)?;
-    Ok(run)
+    run
 }
 
 /// Time threads waited: for a task to run, and for the scheduler's lock.
@@ -254,15 +287,39 @@ struct Waited {
     lock: Duration,
 }
 
-/// `exec`'s tasks' floors, summed, if within `budget`: what the host reserves before it opens
-/// any task (`docs/native-host.md` section 6). Each floor counts its task's slots, so an edge,
-/// its producer's output slot and its consumer's input slot, is not counted again.
+/// `exec`'s tasks' floors and the host's own structures, summed, if within `budget`: what the
+/// host reserves before it opens any task (`docs/native-host.md` section 6). Each floor counts
+/// its task's slots, so an edge, its producer's output slot and its consumer's input slot, is
+/// not counted again.
 pub fn check_budget(exec: &ExecutionPlan, budget: u64) -> Result<u64, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    Ok(Pool::new(budget, floors(tasks, &wiring)?)?.memory().floors)
+    let (_, pool) = reserve(tasks, &wiring, budget)?;
+    Ok(pool.memory().floors + pool.memory().host)
+}
+
+/// Each task's encoded program, and the pool left once the host's own structures and every
+/// task's floor are reserved from `budget`.
+fn reserve(
+    tasks: &[ExecutionTask],
+    wiring: &Wiring,
+    budget: u64,
+) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
+    let programs: Vec<Vec<u8>> = tasks.iter().map(|task| task.program.encode()).collect();
+    let host = host_bytes(&programs, wiring.wires.len());
+    Ok((programs, Pool::new(budget, host, floors(tasks, wiring)?)?))
+}
+
+/// What the host holds itself (section 6): each task's encoded program and scheduling state,
+/// and each edge's channels. Every buffer they carry is a task's, counted in its floor.
+fn host_bytes(programs: &[Vec<u8>], edges: usize) -> u64 {
+    let encoded: u64 = programs
+        .iter()
+        .map(|program| program.capacity() as u64)
+        .sum();
+    encoded + programs.len() as u64 * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES
 }
 
 /// Each task's floor, in plan order, and the part of it in its output slots.
@@ -285,9 +342,10 @@ fn floors(tasks: &[ExecutionTask], wiring: &Wiring) -> Result<Vec<Floor>, Native
 }
 
 /// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
-/// and asks for each growth (section 6).
+/// and asks for each growth (section 6). Each also holds its session's own structures.
 fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, String> {
-    match program {
+    let session = (ports.inputs as usize + ports.outputs as usize) * PORT_BYTES + SESSION_BYTES;
+    let kind = match program {
         TaskProgram::Scan(program) => {
             scan::task::task_bytes(program, slots, ports.outputs as usize)
                 .map_err(|e| e.to_string())
@@ -300,20 +358,23 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         TaskProgram::Finaliser(program) => {
             finalise::task_bytes(program, BUDGET_SHARE, slots).map_err(|e| format!("{e:?}"))
         }
-    }
+    }?;
+    kind.checked_add(session)
+        .ok_or_else(|| "the task's floor is larger than memory".into())
 }
 
-/// A graph's tasks, none open yet, with its scans' claim queues and the pool left once every
-/// task's floor is reserved.
+/// A graph's tasks, none open yet, with its scans' claim queues and the pool left once the
+/// host's structures and every task's floor are reserved.
 struct Prepared<W> {
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
 }
 
-/// Reserve every task's floor from `budget`, so a graph refused opens nothing, then make each
-/// task of `exec`, its ports the size of its edges and a sink with its writer, and give each
-/// edge's ends to its tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
+/// Reserve the host's structures and every task's floor from `budget`, so a graph refused
+/// opens nothing, then make each task of `exec`, its ports the size of its edges and a sink
+/// with its writer, and give each edge's ends to its tasks. A task opens on the thread that
+/// first runs it ([`Unopened::open`]).
 fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,
@@ -324,14 +385,15 @@ fn prepare<W: Write>(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let pool = Pool::new(budget, floors(tasks, &wiring)?)?;
+    let (programs, pool) = reserve(tasks, &wiring, budget)?;
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()
+        .zip(programs)
         .zip(wiring.tasks)
         .zip(wiring.slots)
-        .map(|((task, ports), slots)| Unopened {
+        .map(|(((task, program), ports), slots)| Unopened {
             id: task.id,
-            program: task.program.encode(),
+            program,
             slots,
             outs: Vec::new(),
             ins: Vec::new(),
@@ -352,8 +414,13 @@ fn prepare<W: Write>(
     })
 }
 
-/// What the run measured, from its tasks' ends in plan order, and each sink's writer.
-fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> NativeRun<W> {
+/// What the run measured, from its tasks' ends in plan order, and each sink's writer: an error
+/// if, counted, a task's heap passed what it held of the budget.
+fn finish_run<W>(
+    tasks: Vec<Ended<W>>,
+    waited: Waited,
+    memory: Memory,
+) -> Result<NativeRun<W>, NativeError> {
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -365,10 +432,22 @@ fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> Native
         lock_wait: waited.lock,
         pipeline: PipelineStats::default(),
         task_open_bytes: Vec::with_capacity(tasks.len()),
+        task_heap_bytes: Vec::with_capacity(tasks.len()),
+        task_held_bytes: Vec::with_capacity(tasks.len()),
         task_pipeline: Vec::with_capacity(tasks.len()),
         memory,
     };
     for task in tasks {
+        let heap = task.measured.heap_peak;
+        if heap > task.held {
+            return Err(NativeError::OverHeld {
+                task: task.id,
+                heap,
+                held: task.held,
+            });
+        }
+        run.task_heap_bytes.push(heap);
+        run.task_held_bytes.push(task.held);
         run.pipeline.absorb(task.pipeline);
         run.task_pipeline.push(task.pipeline);
         run.open_time += task.measured.open_time;
@@ -381,7 +460,7 @@ fn finish_run<W>(tasks: Vec<Ended<W>>, waited: Waited, memory: Memory) -> Native
             run.sinks.push(SinkOutput { task: task.id, out });
         }
     }
-    run
+    Ok(run)
 }
 
 /// A task in an executor's table. The table is allocated once and its slots are replaced in
@@ -425,6 +504,26 @@ struct Measured {
     edge_moves: u64,
     /// Heap this session added when it opened.
     open_bytes: u64,
+    /// What the session's own calls have allocated less what they freed, and the most that
+    /// reached: counted only while the counting allocator counts.
+    heap: isize,
+    heap_peak: u64,
+}
+
+impl Measured {
+    /// Make one of the session's own calls, counting what it allocates and frees, on this
+    /// thread, as the task's heap. A run not counted reads no counter.
+    fn heap<T>(&mut self, call: impl FnOnce() -> T) -> T {
+        if !alloc_track::counting() {
+            return call();
+        }
+        let mark = alloc_track::thread_mark();
+        let out = call();
+        let peak = self.heap + (alloc_track::thread_peak() - mark);
+        self.heap += alloc_track::thread_bytes() - mark;
+        self.heap_peak = self.heap_peak.max(peak.max(0) as u64);
+        out
+    }
 }
 
 /// A task that ended: what it measured, and a sink's writer, flushed. Its session, edge ends
@@ -432,6 +531,8 @@ struct Measured {
 struct Ended<W> {
     id: u32,
     measured: Measured,
+    /// The most it held of the budget, as the pool gives it once the task ended.
+    held: u64,
     pipeline: PipelineStats,
     spilled_bytes: u64,
     sink: Option<W>,
@@ -451,38 +552,27 @@ struct Task<W> {
     measured: Measured,
 }
 
-/// A read a task submitted, by source and byte range, and where its bytes land.
+/// A read a task submitted, by source and byte range, and the task's own buffer it lands in,
+/// lent until the read completes.
 struct Read {
     ticket: u32,
     source: usize,
     offset: u64,
     len: usize,
-    into: Landing,
-}
-
-enum Landing {
-    /// The task's own buffer, lent until the read completes.
-    Lent(Box<[u8]>),
-    /// A buffer the read allocates and the task keeps: a page copy's.
-    Owned,
+    into: Box<[u8]>,
 }
 
 enum Completion {
+    /// A read's buffer, given back with its first `len` bytes read.
     Read {
         ticket: u32,
-        landed: Landed,
+        buf: Box<[u8]>,
+        len: usize,
     },
     /// The task's spill op is served, or its growth granted (`ok`) or refused.
-    Spill {
-        ok: bool,
-    },
+    Spill { ok: bool },
     /// The I/O operation failed.
     Failed(String),
-}
-
-enum Landed {
-    Lent(Box<[u8]>, usize),
-    Owned(Vec<u8>),
 }
 
 /// What a task's run needs from the executor running it. The run itself, its session's steps
@@ -529,20 +619,22 @@ impl<W> Unopened<W> {
     /// before any task opened ([`prepare`]).
     fn open(self) -> Result<Task<W>, NativeError> {
         let opening = Instant::now();
-        let before = alloc_track::thread_bytes();
-        let session = StreamPoolSession::open_graph(
-            &self.program,
-            self.ports.inputs,
-            self.ports.outputs,
-            self.slots.input as u32,
-            self.slots.output as u32,
-            BUDGET_SHARE,
-        )
-        .map_err(|err| NativeError::Open {
-            task: self.id,
-            error: err.to_string(),
-        })?;
-        let open_bytes = alloc_track::thread_bytes().saturating_sub(before).max(0) as u64;
+        let mut measured = Measured::default();
+        let session = measured
+            .heap(|| {
+                StreamPoolSession::open_graph(
+                    &self.program,
+                    self.ports.inputs,
+                    self.ports.outputs,
+                    self.slots.input as u32,
+                    self.slots.output as u32,
+                    BUDGET_SHARE,
+                )
+            })
+            .map_err(|err| NativeError::Open {
+                task: self.id,
+                error: err.to_string(),
+            })?;
         Ok(Task {
             id: self.id,
             session,
@@ -553,8 +645,8 @@ impl<W> Unopened<W> {
             sink: self.sink,
             measured: Measured {
                 open_time: opening.elapsed(),
-                open_bytes,
-                ..Measured::default()
+                open_bytes: measured.heap.max(0) as u64,
+                ..measured
             },
         })
     }
@@ -610,6 +702,7 @@ impl<W: Write> Task<W> {
         Ok(Ended {
             id,
             measured,
+            held: 0,
             pipeline,
             spilled_bytes,
             sink,
@@ -624,7 +717,7 @@ impl<W: Write> Task<W> {
             let mut progress = self.apply(host.completions(at))?;
             progress |= self.move_edges(&mut wakes)?;
             let stepped = Instant::now();
-            let status = self.session.step(STEP_WORK);
+            let status = self.measured.heap(|| self.session.step(STEP_WORK));
             self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
                 let error = self.session.error().unwrap_or("failed").to_string();
@@ -657,18 +750,14 @@ impl<W: Write> Task<W> {
     fn apply(&mut self, completions: VecDeque<Completion>) -> Result<bool, NativeError> {
         let applied = !completions.is_empty();
         for completion in completions {
+            let session = &mut self.session;
             let done = match completion {
-                Completion::Read {
-                    ticket,
-                    landed: Landed::Lent(buf, len),
-                } => self.session.read_give_back(ticket, buf, len),
-                Completion::Read {
-                    ticket,
-                    landed: Landed::Owned(bytes),
-                } => self.session.complete_read_at(ticket, bytes),
+                Completion::Read { ticket, buf, len } => self
+                    .measured
+                    .heap(|| session.read_give_back(ticket, buf, len)),
                 Completion::Spill { ok } => {
                     self.spill.pending = false;
-                    self.session.complete_spill(ok)
+                    self.measured.heap(|| session.complete_spill(ok))
                 }
                 Completion::Failed(error) => return Err(task_error(self.id, error)),
             };
@@ -725,8 +814,9 @@ impl<W: Write> Task<W> {
             self.session.take_read_at();
             let unit = host.claim(self.id).map_err(fail)?;
             let bytes = unit.unwrap_or(NO_UNIT).to_le_bytes().to_vec();
-            self.session
-                .complete_read_at(ticket, bytes)
+            let session = &mut self.session;
+            self.measured
+                .heap(|| session.complete_read_at(ticket, bytes))
                 .map_err(|err| fail(err.to_string()))?;
             return Ok(true);
         }
@@ -737,9 +827,10 @@ impl<W: Write> Task<W> {
             return Ok(false);
         }
         self.session.take_read_at();
+        // Only a page copy reads into no buffer of its own, and none runs natively.
         let into = match self.session.read_lend(ticket) {
-            Ok(Some(buf)) => Landing::Lent(buf),
-            Ok(None) => Landing::Owned,
+            Ok(Some(buf)) => buf,
+            Ok(None) => return Err(fail("a read with no buffer of its own to land in".into())),
             Err(err) => return Err(fail(err.to_string())),
         };
         let read = Read {
@@ -833,24 +924,16 @@ fn read(sources: &[Source], read: Read) -> Completion {
     let Some(&from) = sources.get(source) else {
         return Completion::Failed(format!("read of source {source}, which the run lacks"));
     };
-    let landed = match into {
-        Landing::Lent(mut buf) => match buf.get_mut(..len) {
-            Some(room) => from
-                .read_exact_at(room, offset)
-                .map(|()| Landed::Lent(buf, len)),
-            None => Err(format!(
-                "a {len}-byte read into a {}-byte buffer",
-                buf.len()
-            )),
-        },
-        Landing::Owned => {
-            let mut bytes = vec![0; len];
-            from.read_exact_at(&mut bytes, offset)
-                .map(|()| Landed::Owned(bytes))
-        }
+    let mut buf = into;
+    let read = match buf.get_mut(..len) {
+        Some(room) => from.read_exact_at(room, offset),
+        None => Err(format!(
+            "a {len}-byte read into a {}-byte buffer",
+            buf.len()
+        )),
     };
-    match landed {
-        Ok(landed) => Completion::Read { ticket, landed },
+    match read {
+        Ok(()) => Completion::Read { ticket, buf, len },
         Err(why) => Completion::Failed(format!("source {source}: {why}")),
     }
 }

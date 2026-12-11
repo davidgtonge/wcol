@@ -441,9 +441,9 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
   single-thread executor. The scanner's read window bounds how many are in flight, as on
   Workers.
   - A scan's read lands in its own read buffer: the session lends it with the read
-    (`StreamPoolSession::read_lend`, `Landing::Lent`), the I/O thread fills it, and the
-    completion gives it back (`read_give_back`), so the host copies nothing (copy 1). A page
-    copy's read allocates a `Vec` of the read's length (`Landing::Owned`).
+    (`StreamPoolSession::read_lend`), the I/O thread fills it, and the completion gives it
+    back (`read_give_back`), so the host copies nothing (copy 1). Only a page copy reads into
+    no buffer of its own, and none runs natively: a read with no buffer lent fails the run.
   - The bins open the file and read its footer once, from its tail. Nothing reads the whole
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
@@ -476,33 +476,55 @@ I/O in flight, before any task or lent buffer drops. Any other transition is a
 - **Status:** the floor check is built: `run_native::check_budget(exec, budget)` sums every
   task's floor before any task opens, and refuses a graph over the budget with
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
-  `native_run --memory`). Grants are outstanding (stage 6, below). Engine memory is measured as
-  the allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), but
-  no test checks it against a budget; process memory is not reported yet. **Open point:** the
+  `native_run --memory`). Grants are built, but for merge fan-in (stage 6, below). Engine memory is measured as the
+  allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), and a
+  counted run checks every reservation against it (below). Process memory is reported apart
+  from it (`native_bench`'s `counted.process`, below). **Open point:** the
   floors overstate what tasks open with, by up to ten times on 500k at four workers (Q8: 521
   MiB of floors, a 56 MiB peak), because a reducer's floor counts its group table at its
   planned target. Which floor each kind declares is decided with stage 6.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
-  floor once, as the task's own sum gives it (`run_native::floor`):
+  floor once, as the task's own sum gives it, with its session's own structures, a constant
+  and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
   - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size
     (`Reducer::floor_bytes`), its port slots and its spill part buffer. Each growth of its
     table past that is granted (below), up to `Reducer::bytes_for`;
-  - a scan task: `scan::task::task_bytes`: `scan_bytes`, its combiner's `bytes_for` or its row
-    output's buffers, and its output slots;
-  - the finaliser: `finalise::task_bytes`, a merging one's reducer floored as a reducer's, and
-    its slots.
+  - a scan task: `scan::task::task_bytes`: its source, its program's row-group chunks and the
+    footer it reads them by (`source_bytes`: 48 KiB for one column of full hits' 226 row
+    groups, 76 KiB for two), `scan_bytes`, its combiner's `bytes_for` and keying workspace
+    (`combine::keying_bytes`) or its row output's rows, a top-k's and the dictionary copies
+    they keep included (`row_output_bytes`), and its output slots;
+  - the finaliser: `finalise::task_bytes`, a merging one's reducer floored as a reducer's, a
+    rows one's rows decoded from its slots and its sink (`rows_held_bytes`), and its slots.
+    A rows finaliser's program does not carry its rows' width, so no floor counts the rows a
+    sort or a late read's join holds past those, or the producers' dictionaries its decoders
+    keep: the counted run checks them.
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. Spill part buffers are already in
   `task_bytes`.
-- **The host adds only what no task owns:** a page copy's completed reads in flight (each a
-  `Vec`; a scan's read lands in its own buffer) and its queues. These are not counted yet.
+- **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
+  each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
+  16 workers. Its queues carry only tasks' buffers: a read lands in its scan's own.
+- **A counted run checks every reservation.** Each task's heap is measured around its own
+  calls (open, steps, completions), as edge buffers move between tasks in host code, and
+  checked when it ends against what it held: its floor, its grants and the most temporary
+  bytes it held at once (`Pool::ended`). Past it, the run fails with `NativeError::OverHeld`.
+  `native_bench` fails a job whose engine peak passes what its graphs reserved, and reports
+  each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
+  nothing.
 - **A plan over budget is a typed error.** Nothing falls back, and nothing shrinks to fit.
 - **Two measurements, reported apart:**
   - **engine memory:** floors plus grants, which the host checks and must never exceed;
   - **process memory:** engine memory plus thread stacks, allocator overhead, runtime metadata
     and everything else the process holds, as the OS reports it.
 
-  They differ, and both are reported. Only engine memory is a budget.
+  They differ, and both are reported. Only engine memory is a budget. `native_bench`'s counted
+  run samples the process every millisecond (`counted.process`). Process memory is the
+  physical footprint: its peak, and the engine's bytes there, whose difference is the margin
+  (the process before the run, allocator overhead and stacks, less engine memory not yet
+  touched). Resident pages are reported beside it, with the reclaimable pages at their peak,
+  resident less footprint: on macOS resident does not fall when the engine frees, because the
+  allocator marks freed pages reclaimable and the OS takes them back only when it needs them.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and
@@ -616,7 +638,7 @@ row on the subsets, the worst spiller) is the case to measure first.
   - **Each allocation is credited back only when it is freed:** a task's floor, grants and any
     temporary bytes when it ends and its session is dropped, but for its output slots. Its
     consumers may still hold those, and give them back to be freed only later, so they stay
-    counted until the run ends. A completed read is not counted yet (above).
+    counted until the run ends. A read in flight is its scan's own buffer, in its floor.
 - **Limits:**
   - **A table much bigger than the CPU cache makes every lookup slower.** Growth is for
     avoiding a spill, not a goal of its own.

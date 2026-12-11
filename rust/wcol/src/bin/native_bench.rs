@@ -398,6 +398,27 @@ fn report(status: &str, why: String) -> Map<String, Value> {
     map
 }
 
+/// A reducer's spill counters, or their sum across reducers, as JSON: a macro, since this binary
+/// reaches `wcol_aggregate::SpillStats` only through the stats that hold it.
+macro_rules! spill {
+    ($s:expr) => {{
+        let s = $s;
+        let volume = |runs: u64, records: u64, bytes: u64| {
+            json!({ "runs": runs, "records": records, "bytes": bytes })
+        };
+        json!({
+            "spilled": volume(s.spilled.runs, s.spilled.records, s.spilled.bytes),
+            "merged": volume(s.merged.runs, s.merged.records, s.merged.bytes),
+            "read": volume(s.read.runs, s.read.records, s.read.bytes),
+            "refused": s.refused,
+            "at_size": s.at_size,
+            "final_passes": s.final_passes,
+            "output_keys": s.output_keys,
+            "peak_run_bytes": s.peak_run_bytes,
+        })
+    }};
+}
+
 /// A run's time, spill, and split: opening the sessions, each task kind's steps, the host's
 /// copies on edges, and the rest of the wall time.
 fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
@@ -429,10 +450,16 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
     let mut task_kind = Vec::new();
+    let mut spilled_reducers = Vec::new();
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
         task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
         for stats in &graph.run.task_pipeline {
+            if stats.reduce.spill.spilled.runs > 0 {
+                let mut reducer = spill!(stats.reduce.spill);
+                reducer["task"] = json!(task_combine_bytes.len());
+                spilled_reducers.push(reducer);
+            }
             task_combine_bytes.push(stats.combine.sent.bytes);
             task_reduce_bytes.push(stats.reduce.taken.bytes);
         }
@@ -445,6 +472,8 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         pipeline.reduce.taken,
     );
     let batch_avg = avg(scanner.batch_rows, scanner.batches);
+    let mut spill = spill!(pipeline.reduce.spill);
+    spill["reducers"] = json!(spilled_reducers);
     let mut out = json!({
         "ms": ms(wall),
         "floor_bytes": floor_bytes,
@@ -515,6 +544,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
                 "wait_ms": ns(pipeline.reduce_wait_ns),
                 "input_ms": ns(pipeline.reduce_input_ns),
                 "port_output_ms": ns(pipeline.reduce_output_ns),
+                "spill": spill,
             },
             "copy": {
                 "edge_moves": graphs.iter().map(|graph| graph.run.edge_moves).sum::<u64>(),

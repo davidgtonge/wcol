@@ -54,6 +54,7 @@ use frame::DecodeError;
 pub use key::Layout;
 use schema::{Keys, Schema};
 use sketch::Arena;
+pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
@@ -358,6 +359,7 @@ pub struct ReduceStats {
     pub step_ns: u64,
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
+    pub spill: SpillStats,
 }
 
 impl ReduceStats {
@@ -394,6 +396,7 @@ impl ReduceStats {
         self.other_ns += other.other_ns;
         self.step_ns += other.step_ns;
         self.clocks += other.clocks;
+        self.spill.absorb(other.spill);
     }
 }
 
@@ -939,6 +942,7 @@ fn next_size(have: usize, most: usize, factor: usize) -> usize {
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     if have >= most {
+        r.stats.spill.at_size += 1;
         return spill::start_spill(r, Then::Receive);
     }
     let to = next_size(have, most, r.config.growth_factor as usize);
@@ -1273,6 +1277,7 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
         Event::Refused(op) => match r.pending {
             Some((pending, Io::Grow { .. })) if pending == op => {
                 r.pending = None;
+                r.stats.spill.refused += 1;
                 spill::start_spill(r, Then::Receive)?;
             }
             // Only a growth may be refused: a refused write or read failed.

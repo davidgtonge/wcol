@@ -56,6 +56,60 @@ use crate::{
     Stage, Then,
 };
 
+/// What a reducer's spill moved, counted as each write, read and pass is issued: a failed one
+/// fails the job, so nothing counted is undone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpillStats {
+    /// Runs spilled from the table: the groups written to them and their bytes.
+    pub spilled: Volume,
+    /// Runs merge passes wrote, one a pass: the groups merged into them and their bytes.
+    pub merged: Volume,
+    /// Runs passes read, each once a pass: the records taken from them and the bytes read.
+    pub read: Volume,
+    /// Spills started while receiving because the host refused to grow the table.
+    pub refused: u64,
+    /// Spills started while receiving because the table was already at its planned size.
+    /// The rest of `spilled.runs` are the resident groups spilled once the streams end.
+    pub at_size: u64,
+    /// Passes over runs that send output: two when a rank counts the groups first.
+    pub final_passes: u64,
+    /// Distinct keys a final pass over runs put in output frames: its groups, or its
+    /// (group, value) pairs.
+    pub output_keys: u64,
+    /// The most bytes this reducer's sealed runs held at once, before discards. Summed across
+    /// reducers, an upper bound on what they held at once.
+    pub peak_run_bytes: u64,
+}
+
+/// Runs, records and bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Volume {
+    pub runs: u64,
+    pub records: u64,
+    pub bytes: u64,
+}
+
+impl SpillStats {
+    pub fn absorb(&mut self, other: Self) {
+        self.spilled.absorb(other.spilled);
+        self.merged.absorb(other.merged);
+        self.read.absorb(other.read);
+        self.refused += other.refused;
+        self.at_size += other.at_size;
+        self.final_passes += other.final_passes;
+        self.output_keys += other.output_keys;
+        self.peak_run_bytes += other.peak_run_bytes;
+    }
+}
+
+impl Volume {
+    fn absorb(&mut self, other: Self) {
+        self.runs += other.runs;
+        self.records += other.records;
+        self.bytes += other.bytes;
+    }
+}
+
 /// A merge input in the heap, and where its next record's key lies in the merge blocks: found
 /// once per record, so that comparisons need not parse records.
 #[derive(Clone, Copy, Default)]
@@ -80,6 +134,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
     }
     r.charge(crate::Charge::Finalize);
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
+    r.stats.spill.spilled.runs += 1;
     r.phase = Phase::Spilling {
         run: new_run(r),
         written: 0,
@@ -115,6 +170,9 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
             "a group does not fit an empty spill buffer",
         ));
     }
+    let spilled = &mut r.stats.spill.spilled;
+    spilled.records += groups as u64;
+    spilled.bytes += filled as u64;
     issue(
         r,
         Io::Write {
@@ -129,6 +187,10 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
 /// `run` is sealed: register it and release what it now holds.
 pub(crate) fn sealed(r: &mut Reducer, run: Run, after: AfterSeal) {
     r.runs.push(run);
+    // Most right after a pass's run is sealed, while the runs it merged are still held.
+    let held = r.runs.iter().map(|run| run.bytes).sum();
+    let peak = &mut r.stats.spill.peak_run_bytes;
+    *peak = (*peak).max(held);
     match after {
         AfterSeal::Spill(then) => {
             clear(&mut r.table);
@@ -147,11 +209,14 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) {
     let inputs = order_pass(&mut r.runs, r.config.fan_in);
     let last = matches!(then, Then::Finish) && r.table.is_empty() && inputs == r.runs.len();
     let sink = match last {
-        false => Sink::Run {
-            run: new_run(r),
-            filled: 0,
-            then,
-        },
+        false => {
+            r.stats.spill.merged.runs += 1;
+            Sink::Run {
+                run: new_run(r),
+                filled: 0,
+                then,
+            }
+        }
         true => output_sink(r),
     };
     let source = Source::Runs {
@@ -256,6 +321,9 @@ pub(crate) fn order_pass(runs: &mut [Run], fan_in: usize) -> usize {
 fn pass(r: &mut Reducer, source: Source, sink: Sink) -> Phase {
     if let Source::Runs { inputs, .. } = source {
         r.ws.inputs[..inputs].fill(run::Cursor::default());
+        let stats = &mut r.stats.spill;
+        stats.read.runs += inputs as u64;
+        stats.final_passes += u64::from(matches!(sink, Sink::Output { .. }));
     }
     Phase::Merging(Merge {
         source,
@@ -355,7 +423,16 @@ fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> 
         ws.held.key[..p.key.len()].copy_from_slice(&ws.merge[p.key.clone()]);
         hold(aggs, &mut ws.held, &ws.record, sketches)?;
         m.held = Some(p.key.len());
+        let output = matches!(
+            m.sink,
+            Sink::Output {
+                stage: Stage::Frames { .. },
+                ..
+            }
+        );
+        r.stats.spill.output_keys += u64::from(output);
     }
+    r.stats.spill.read.records += 1;
     r.ws.inputs[c].pos = p.end - base;
     Ok(true)
 }
@@ -536,6 +613,7 @@ fn read_block(r: &mut Reducer, c: usize) {
     let io = r.config.io_bytes;
     let block = &mut r.ws.merge[c * io..][..io];
     let (keep, len) = run::refill(block, cursor, run.bytes);
+    r.stats.spill.read.bytes += len as u64;
     issue(
         r,
         Io::Read {
@@ -715,14 +793,19 @@ fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
 fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
     let n = m.buffered;
     match m.sink {
-        Sink::Run { run, filled, .. } => issue(
-            r,
-            Io::Write {
-                run: run.id,
-                len: filled,
-                groups: n,
-            },
-        ),
+        Sink::Run { run, filled, .. } => {
+            let merged = &mut r.stats.spill.merged;
+            merged.records += n as u64;
+            merged.bytes += filled as u64;
+            issue(
+                r,
+                Io::Write {
+                    run: run.id,
+                    len: filled,
+                    groups: n,
+                },
+            );
+        }
         Sink::Output {
             stage: Stage::Frames { .. },
             ..

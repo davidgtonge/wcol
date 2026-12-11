@@ -31,7 +31,7 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
-use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Route};
+use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
 use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 
@@ -543,16 +543,6 @@ fn hash_probe(tag: u128, packed: &[u128], slots: &[Slot], mask: usize) -> Option
     None
 }
 
-/// A group's reducer: by its group's key when there is a GROUP BY, so every reducer holds
-/// whole groups (a pair goes with its group); by the whole key otherwise, so a COUNT(DISTINCT)
-/// alone spreads its values over the reducers.
-fn route(group_by: &[u32]) -> Route {
-    match group_by.is_empty() {
-        true => Route::Key,
-        false => Route::Group,
-    }
-}
-
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
 /// ([`Combiner::bytes_for`]): a scan's floor counts both.
 pub fn keying_bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
@@ -572,7 +562,7 @@ pub fn config(
         schema,
         budget,
         combine.partitions,
-        route(&combine.group_by),
+        combine.route,
         frame_bytes(slot_bytes),
     )
 }

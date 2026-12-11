@@ -1,6 +1,7 @@
 //! Execution graph shape for hash shard export and range-sort parquet.
 
 use std::path::PathBuf;
+use wcol_aggregate::combine::Route;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{
@@ -19,16 +20,17 @@ fn duckdb_footer() -> Plan {
     plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap()
 }
 
-#[test]
-fn hash_parquet_without_order_by_emits_export_shards() {
-    let footer = duckdb_footer();
-    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d","output":{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":999999999},"hashReducers":2}"#;
+/// `sql` over the NULL fixture, written as Parquet through two hash reducers.
+fn parquet_export(sql: &str) -> ExecutionPlan {
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"{sql}","output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":999999999}},"hashReducers":2}}"#
+    );
     let request = JobRequest::Parquet {
         source: NamedObject {
             table: "t".into(),
             locations: vec![ObjectLocation::Url("http://x/t.parquet".into())],
         },
-        sql: Some("SELECT d, COUNT(*) AS c FROM t GROUP BY d".into()),
+        sql: Some(sql.into()),
         bucket: "output".into(),
         prefix: "out/".into(),
         partition_by: vec![],
@@ -36,10 +38,16 @@ fn hash_parquet_without_order_by_emits_export_shards() {
         target_row_group_rows: 4096,
         idempotency_key: None,
     };
-    let planned = plan_job(&request, &[footer], 2, 1024, None, Some(2), body).unwrap();
+    let planned = plan_job(&request, &[duckdb_footer()], 2, 1024, None, Some(2), &body).unwrap();
     let JobPlan::Parquet { exec, .. } = planned else {
         panic!("expected parquet job plan");
     };
+    exec
+}
+
+#[test]
+fn hash_parquet_without_order_by_emits_export_shards() {
+    let exec = parquet_export("SELECT d, COUNT(*) AS c FROM t GROUP BY d");
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -94,4 +102,51 @@ fn ordered_parquet_scan_plans_range_exchange() {
         plan_range_exchange(&plan).is_some(),
         "multi-node ordered parquet should plan range exchange"
     );
+}
+
+#[test]
+fn a_distinct_exported_as_shards_keeps_each_group_on_one_partition() {
+    // A shard's finaliser reads one partition of each reducer family: a group's distinct values
+    // must all be there, so the scans route pairs by their group, not by the whole pair.
+    let exec = parquet_export("SELECT d, COUNT(DISTINCT p) AS u, COUNT(*) AS c FROM t GROUP BY d");
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("expected graph");
+    };
+    let finalisers: Vec<FinaliseInput> = tasks
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Finaliser(finaliser) => Some(finaliser.input),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finalisers,
+        vec![FinaliseInput::Stream; 2],
+        "one shard per partition"
+    );
+    for task in tasks {
+        if let TaskProgram::Scan(scan) = &task.program {
+            let combines = scan.output.combines();
+            assert_eq!(combines.len(), 2, "ordinary states and pairs");
+            assert!(combines.iter().all(|c| c.route == Route::Group));
+        }
+    }
+}
+
+#[test]
+fn an_ungrouped_distinct_exported_as_parquet_is_merged_into_one_count() {
+    // Each partition holds part of the one count, so no partition can write it alone.
+    let exec = parquet_export("SELECT COUNT(DISTINCT p) AS u FROM t");
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("expected graph");
+    };
+    let finalisers: Vec<(FinaliseInput, u32)> = tasks
+        .iter()
+        .filter_map(|task| match &task.program {
+            TaskProgram::Finaliser(finaliser) => Some((finaliser.input, finaliser.producer_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finalisers.len(), 1, "{finalisers:?}");
+    assert!(matches!(finalisers[0], (FinaliseInput::Merge { .. }, 2)));
 }

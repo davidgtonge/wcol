@@ -10,6 +10,7 @@ use wcol_exec::tasks::scan::program::{
 
 use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
 use crate::plan::refusal::Refusal;
+use wcol_aggregate::combine::Route;
 use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
 };
@@ -315,9 +316,23 @@ fn claim_units_of(part: &Part<'_>) -> Vec<ClaimUnit> {
     units
 }
 
+/// What picks a COUNT(DISTINCT) pair's reducer, as the hash exchange on `keys` partitions: by
+/// its group alone when the keys are the GROUP BY (each reducer then holds whole groups and can
+/// rank their counts), else by the whole (group, value) pair, so one large group's values
+/// spread over the reducers. A computation without pairs goes to the same reducer either way.
+fn route(keys: &[u32], group_by: &[u32]) -> Route {
+    match !group_by.is_empty() && keys == group_by {
+        true => Route::Group,
+        false => Route::Key,
+    }
+}
+
 /// Where a plan's exchange sends the scans' output.
 enum Exchange<'p> {
-    Hash(u32),
+    Hash {
+        keys: &'p [u32],
+        partitions: u32,
+    },
     Range {
         keys: &'p [SortKey],
         partitions: u32,
@@ -374,7 +389,10 @@ pub fn scan_output(
         }
     }
     let exchange = operators.iter().find_map(|op| match &op.kind {
-        OpKind::HashExchange { partitions, .. } => Some(Exchange::Hash(*partitions)),
+        OpKind::HashExchange { keys, partitions } => Some(Exchange::Hash {
+            keys,
+            partitions: *partitions,
+        }),
         OpKind::RangeExchange {
             keys,
             partitions,
@@ -393,9 +411,9 @@ pub fn scan_output(
             return refuse("a partial aggregate with a row step");
         }
         (Some((group_by, aggregates)), hash) => {
-            let partitions = match hash {
-                Some(Exchange::Hash(partitions)) => partitions,
-                _ => 1,
+            let (partitions, route) = match hash {
+                Some(Exchange::Hash { keys, partitions }) => (partitions, route(keys, group_by)),
+                _ => (1, Route::Key),
             };
             // Several computations need several output ports. A gather scan has one port to
             // the finaliser, so it keeps a single combine.
@@ -412,12 +430,13 @@ pub fn scan_output(
                         group_by,
                         aggregates,
                         partitions,
+                        route,
                         table_bytes: each,
                     })
                     .collect(),
             )
         }
-        (None, Some(Exchange::Hash(_))) => {
+        (None, Some(Exchange::Hash { .. })) => {
             return refuse("raw rows hashed to reducers; scans combine");
         }
         (None, ranges) => {

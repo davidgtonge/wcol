@@ -2,6 +2,7 @@
 //! reducer.
 
 use crate::program::types::AggExpr;
+use wcol_aggregate::combine::Route;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::CatalogColumn;
@@ -26,6 +27,7 @@ pub(crate) fn scan_stream(
         group_by: group_by.to_vec(),
         aggregates: aggregates.to_vec(),
         partitions: 1,
+        route: Route::Key,
         table_bytes: TABLE_BYTES,
     };
     let batches: Vec<_> = batches.into_iter().collect();

@@ -18,11 +18,12 @@ use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
 };
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
+use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 1;
+const SCAN_WIRE_VERSION: u8 = 2;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -134,6 +135,10 @@ pub struct Combine {
     pub aggregates: Vec<AggExpr>,
     /// The reducers its groups go to, one port each; 1 when scans feed the finaliser directly.
     pub partitions: u32,
+    /// What picks a COUNT(DISTINCT) pair's reducer: its group alone, so each reducer holds whole
+    /// groups, or the whole (group, value) pair, so one large group's values spread. The planner
+    /// sets it from the hash exchange's keys. Without pairs, both pick the same reducer.
+    pub route: Route,
     /// The bytes its combiner may hold.
     pub table_bytes: u64,
 }
@@ -292,6 +297,10 @@ fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {
         encode_agg(agg, out);
     }
     push_u32(out, combine.partitions);
+    out.push(match combine.route {
+        Route::Key => 0,
+        Route::Group => 1,
+    });
     push_u64(out, combine.table_bytes);
 }
 
@@ -302,10 +311,16 @@ fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
     if partitions == 0 {
         return Err(LogicalWireError::UnknownTag);
     }
+    let route = match read_u8(cur)? {
+        0 => Route::Key,
+        1 => Route::Group,
+        _ => return Err(LogicalWireError::UnknownTag),
+    };
     Ok(Combine {
         group_by,
         aggregates,
         partitions,
+        route,
         table_bytes: read_u64(cur)?,
     })
 }

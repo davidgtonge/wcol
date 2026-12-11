@@ -80,8 +80,9 @@ pub fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
 
 /// Groups a reducer must own on average before a `COUNT(DISTINCT)` partitions on the group
 /// alone. Below it (Q8/Q9 by RegionID) one large group's values would all reach one reducer,
-/// so the counted value joins the keys. Above it (Q13 by SearchPhrase) each group is complete
-/// on one reducer, its count is final there, and reducers can rank before the finalizer.
+/// so the counted value joins the keys and the scans route each pair by both. Above it (Q13 by
+/// SearchPhrase) each group is complete on one reducer, its count is final there, and reducers
+/// can rank before the finalizer.
 pub(super) const GROUP_ONLY_DISTINCT_MIN_GROUPS: u64 = 4096;
 
 /// Dictionary pages below this mark a key with few values. A string key has no footer bound,
@@ -109,12 +110,16 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
 
+/// The hash exchange of an aggregate: its keys and partitions, or `None` for the gather plan.
+/// `shards`: the result is written as one Parquet shard per partition, so a partition must hold
+/// whole groups.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
     estimated_groups: u64,
     source_rows: u64,
     metadata: &ParquetMetadataCatalog,
+    shards: bool,
 ) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
@@ -182,14 +187,14 @@ pub(super) fn hash_exchange_for(
     }
     // Few-valued keys (Q10/Q11 by MobilePhoneModel) keep the value in the keys: grouping
     // alone would put each large model's users on one reducer.
-    let group_only = keys.len() > agg.group_by.len()
-        && !agg.group_by.is_empty()
-        && !agg
-            .group_by
-            .iter()
-            .all(|key| few_valued_key(*key, metadata))
+    let many_groups = !agg
+        .group_by
+        .iter()
+        .all(|key| few_valued_key(*key, metadata))
         && estimated_distinct_groups(&agg.group_by, metadata, source_rows)
             >= u64::from(reducers).saturating_mul(GROUP_ONLY_DISTINCT_MIN_GROUPS);
+    let group_only =
+        keys.len() > agg.group_by.len() && !agg.group_by.is_empty() && (shards || many_groups);
     let keys = if group_only {
         agg.group_by.clone()
     } else {

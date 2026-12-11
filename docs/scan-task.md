@@ -457,7 +457,11 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   stream per scan and partition that could have stayed absent.
 - **Routing:** by the group's key when there is a GROUP BY, so each reducer holds whole
   groups and a pair goes with its group (what a stream finaliser or a shard export needs);
-  by the whole key otherwise, so a lone COUNT(DISTINCT) spreads its values.
+  by the whole key otherwise, so a lone COUNT(DISTINCT) spreads its values. (2026-12-11:
+  `Combine.route` carries it, set by the planner from the hash exchange's keys. A grouped
+  COUNT(DISTINCT) partitioned on (group, value), Q8 to Q11, routes each pair by the whole pair,
+  so one large group's values spread over the reducers and the finaliser adds their counts;
+  one partitioned on the group alone, Q13 or a shard export, routes it by its group.)
 - **The planner.** `v2_scan_program` sizes the combiner at the engine combiner's budget
   (`COMBINER_FLUSH_BYTES`, 4 MiB) and asks `scan_task::task::check`, which builds the
   combiner's config on the slots the host will give (`port_bytes(OUTPUT_SLOTS, partitions)`),

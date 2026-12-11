@@ -33,7 +33,8 @@ Checked in `wcol-engine` and `wcol-plan`:
   as an integer (`text_distinct` in `ops/query/batch/mod.rs`). So Q5 and S2 arrive with integer
   keys.
 - **The scans combine** whenever v2 reduces (option b in `hosting.md`), so v2 only receives
-  partials. The combiners already route pair partials by the exchange's keys.
+  partials. The combiners route pair partials by the exchange's keys: each scan's `Combine`
+  carries its `Route`, the whole pair or its group, which the planner sets from them.
 
 ## What the engine does
 

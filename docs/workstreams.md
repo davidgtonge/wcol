@@ -177,6 +177,41 @@ user approved two changes:
 - **Shared files:** S and D both touch `wcol-aggregate/src/spill.rs`; S's counters wait for D's
   part 2 to merge, or stay out of its rank pass.
 
+## Round four: do less work (2026-12-11)
+
+The CTO's review of round three: the remaining gap is memory policy and unnecessary work, not
+engine design. Spend this round making WCOL do less work, not making its kernels faster, and keep
+the simplicity won so far: no general-purpose buffer pools, allocator frameworks or scheduling
+abstractions, and one memory-grant mechanism for scans and reducers alike. Measure lazy spill
+reservations before more work on aggregation kernels.
+
+Memory principles:
+
+- Every task has a guaranteed floor that lets it make progress.
+- Memory above the floor goes to tasks by their actual demand.
+- Memory no task is using stays available to tasks that can use it.
+- Temporary peaks count.
+- Spill is the fallback, not the default.
+
+Fair grants (G's third commit, an equal cap per reducer) are not adopted: when the pool can fund
+64 of 128 doublings, none is granted, and the memory sits idle. Grants stay first come, first
+served. No partial table growth or other allocation policy until lazy spill reservations are
+measured.
+
+| Priority | Work | Agent | Files |
+| --- | --- | --- | --- |
+| 1 | The two accounting gaps: S10's rows finaliser holds more than its floor because its program does not carry its rows' width; a Q23 scan once went 384 bytes past its floor at 10 threads. Then the finished branches are merged | D (S10), G (Q23), coordinator | `tasks/finalise/`, the rows root program in `wcol-plan`; `run_native` |
+| 2 | Lazy spill reservations (`f2c262b`, `b2d41a3`) measured against `main` without fair grants, and merged if they help | G | as in round three |
+| 3 | Why Q33 spills more with more memory (6.8 to 7.6 GiB); then spill amplification and merge passes: a one-pass rank, the resident table merged in the final pass | S | `wcol-aggregate`'s `spill.rs`, `lib.rs`, `rank.rs`, after G's merge |
+| 4 | Scan reservations: top-k scans keep the kept rows' values, not whole dictionaries; a floor for a typical row group plus a reserve for larger ones, granted through the reducers' pool, with a scan's progress guaranteed; pages and dictionaries sized from their headers; a smaller read window only after a timed comparison | C | `wcol-parquet`, `tasks/scan` (from B this round); the pool through G |
+| 5 | Pair routing for `COUNT(DISTINCT)` (Q8, Q9): ordinary aggregates partitioned by the group, the distinct by (group, value), then one final group reduction. No new kernel | P (new) | `wcol-plan`'s physical plan |
+| 6 | Task opens: stop writing zeros into reserved memory not yet used, in safe Rust (`forbid(unsafe_code)` stays) | F | measurement; C's and G's files by request |
+| 7 | Multiprocess: count kernel socket buffers, reporting transport memory apart and in the total; review its lines for duplicated scheduling, task lifecycle and accounting; profile per-frame IPC cost before any shared memory | M | `run_procs`, `native_procs` |
+| 8 | Continuous simplification: refill an owned batch in place (D's top-k request); then an audit of duplicated host logic (single-threaded, threaded, multiprocess, Workers), memory ownership and reservation state, allocations in computational loops, conversions between physical and wire values, and instrumentation that outgrows what it measures | B | `wcol-data`; the audit reports before it changes anything |
+
+H finishes the growth fix's A/B and hands it over if it helps. Deferred: reusing a finished
+task's buffers, and shared-memory IPC. Left alone: whole pages decompressed for few kept rows.
+
 ## Working
 
 - Work in your own worktree and branch. Commit one area at a time; end each message with the

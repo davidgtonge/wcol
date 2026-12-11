@@ -74,7 +74,7 @@ pub(super) fn run<W: Write>(
         };
         sched.clock += 1;
         sched.run[at] = start(sched.run[at])?;
-        let mut task = std::mem::replace(&mut slots[at], Slot::Running).into_task()?;
+        let mut task = slots[at].take_task()?;
         loop {
             let finished = task.run_until_blocked(at, &mut sched)?;
             let run = sched.run[at];

@@ -47,6 +47,7 @@ use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
+use wcol::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 
@@ -267,7 +268,7 @@ fn timed(
     let request = request(&counted.body, footer, args);
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
-        let (started, cpu) = (Instant::now(), cpu_time());
+        let (started, cpu) = (Instant::now(), usage().cpu);
         let ran = match run_job(
             &[Source::File(file)],
             &request,
@@ -278,7 +279,7 @@ fn timed(
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why), None),
         };
-        let (wall, cpu) = (started.elapsed(), cpu_time().saturating_sub(cpu));
+        let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
         let mut timed = timing(wall, &ran.graphs);
         timed["cpu_ms"] = json!(ms(cpu));
         runs.push(timed);
@@ -631,20 +632,6 @@ fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::C
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),
     })
-}
-
-/// CPU time this process has used, every thread's, in user and system mode.
-fn cpu_time() -> Duration {
-    // SAFETY: `getrusage` only writes the struct it is given, and zeroes are a valid `rusage`.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        usage
-    };
-    let time = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
-    };
-    time(usage.ru_utime) + time(usage.ru_stime)
 }
 
 fn ms(time: Duration) -> f64 {

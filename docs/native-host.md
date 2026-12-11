@@ -1220,11 +1220,139 @@ implemented and tested (6 without local files); 7 is the floor check without gra
        off it is still 2.7 times the serial open on 6M, so the counting allocator is not why
        parallel opens are slower. From T=4 to T=10 WCOL's CPU time still grows 43 per cent
        for the same work (8,777 to 12,536 ms on 6M), DuckDB's 33: the slower cores remain.
+   - **Reducer counts (round three, 2026-12-11).** Measurement only, no planner change.
+     `npm run bench:partitions` (`scripts/native-partitions.ts`) runs each of the 15
+     aggregation queries that plan hash reducers (Q4, Q5, Q8 to Q16, Q30 to Q33) at the
+     planner's default and at `{"hashReducers": N}` for N = 4, 8, 16, 32 and 64, at T=4 and a
+     2 GiB budget: 3 runs on full hits, 5 on 6M. Every run was under the brief's `flock`, with
+     the load checked inside the lock (1.9 to 3.0 at start), and every answer matched the
+     default's. The default is 128 reducer tasks for all 15 queries. Q9 has two families, so N
+     gives it 2N tasks, and its default is 2 × 64.
+     Each count ran twice:
+     - at the planner's table target of 16 MiB per reducer, so N reducers hold at most
+       N × 16 MiB of groups before they spill;
+     - with the budget split evenly (`targetGroupBytes` = 2 GiB / N).
+
+     At 128 the two coincide, so the default ran in both passes: the same plan twice.
+     Full hits, summed over the 15 queries (time, growth, spill, grants), or the range or
+     largest over them (floors, peaks):
+
+     | Reducers | Target | Time, s (median) | Fastest, s | Growth, s | Spill, GiB | Floors, MiB | Grants / refusals | Engine peak, MiB | Footprint, MiB | Resident, MiB |
+     | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+     | default (128) | 16 MiB | 50.2 | 48.1 | 4.3 | 28.2 | 1,446–1,617 | 12,172 / 7,688 | 2,045 | 1,937 | 2,469 |
+     | 4 | 16 MiB | 84.5 | 83.6 | 0.1 | 36.6 | 197–309 | 663 / 0 | 367 | 361 | 551 |
+     | 8 | 16 MiB | 70.1 | 66.4 | 0.2 | 31.8 | 237–351 | 1,277 / 0 | 473 | 446 | 784 |
+     | 16 | 16 MiB | 68.4 | 62.3 | 4.2 | 28.1 | 319–500 | 2,480 / 0 | 686 | 654 | 1,336 |
+     | 32 | 16 MiB | 64.9 | 53.8 | 13.8 | 25.0 | 481–829 | 4,870 / 0 | 1,111 | 1,098 | 1,756 |
+     | 64 | 16 MiB | 63.7 | 53.6 | 45.7 | 17.2 | 805–1,477 | 9,340 / 41 | 1,963 | 1,981 | 2,437 |
+     | 4 | budget / N | 61.8 | 61.0 | 2.6 | 14.1 | 197–309 | 1,126 / 32 | 1,959 | 1,954 | 2,590 |
+     | 8 | budget / N | 56.1 | 54.4 | 3.2 | 14.3 | 237–351 | 1,993 / 61 | 1,999 | 1,961 | 2,545 |
+     | 16 | budget / N | 60.1 | 52.6 | 9.9 | 14.4 | 319–500 | 3,475 / 133 | 2,038 | 2,084 | 2,800 |
+     | 32 | budget / N | 67.3 | 58.8 | 54.0 | 15.1 | 481–829 | 5,900 / 389 | 2,042 | 2,057 | 3,072 |
+     | 64 | budget / N | 75.1 | 62.0 | 81.1 | 16.5 | 805–1,477 | 9,522 / 1,587 | 2,045 | 2,104 | 2,469 |
+
+     Growth is time in table growth, summed over tasks. Footprint is `ri_phys_footprint`.
+     Resident over 2 GiB is macOS keeping freed pages between runs in one process, not engine
+     memory. The largest floors at 64 are Q9's 128 tasks.
+     - *At 128, floors take most of the budget.* The default's reducers reserve 1.4 to 1.6 GiB
+       of floors, about 9.25 MiB each in run and merge buffers used only when spilling (G).
+       That leaves 0.4 to 0.6 GiB for tables. Every query with more groups than that spills
+       and is refused grants: 7,688 refusals over the 15. At 4 to 16 reducers, floors are 0.2
+       to 0.5 GiB.
+     - *At the planned target, fewer reducers are slower.* Four reducers hold 64 MiB of groups,
+       so they spill more (36.6 GiB against 28.2) and leave threads idle. At every count below
+       128 the total is 1.27 to 1.68 times the default's.
+     - *With the budget split, fewer reducers spill half as much* (14.1 GiB at 4 against 28.2).
+       Five queries stop spilling altogether: Q12, Q14 and Q30 at every split count, and Q4 and
+       Q15 at 4 to 16. Q33 falls to 0.66 of the default's time, Q12, Q14 and Q15 to 0.72 to
+       0.76, and Q31 to 0.82.
+     - *Less spill is not always faster.*
+       - Q32 has 100 M groups. At any split count it spills 7.8 GiB against 13.1 at the
+         default, yet takes 21.2 to 26.2 s against 16.7. With 4 to 16 reducers the last merges
+         are few and large: idle time, summed, is 12.6 to 41.9 s against 0.4 to 0.6.
+       - Q4 has no spill at 4 to 16 with the split, yet is slower than the default with its
+         0.5 GiB of spill. Upserts take 1.7 to 2.1 s, summed, against 1.1 in the default's
+         16 MiB tables.
+     - *Table growth hits a slow path on macOS.* Growing tables of a few MiB on four threads at
+       once sends the system allocator's `realloc` (its medium zone) through `vm_copy` and
+       `madvise`.
+       - It costs 15 to 50 ms per grow, and grows worse with each run in one process.
+       - Growth summed is 45.7 s at 64 reducers with the planned target and 81.1 s with the
+         split, against 4.3 s at the default.
+       - It strikes unevenly. One plan, Q33's default, took 12.3 s in one pass and 20.0 s in
+         the other: 3.5 against 13.8 s of growth.
+       - So above 16 reducers the counts are not compared fairly.
+       - It belongs to the native host's allocator (G) and `grow` in `table.rs` (H).
+       - Workers' Wasm allocator does not take this path.
+     - *Best count per query on full hits* (median ms; groups are the fewest new groups at any
+       setting, exact where some setting did not spill):
+
+       | Query | Groups, M | Default: ms, spill MiB, refusals | Best: N, target | ms | Spill, MiB | Refusals | Of default | DuckDB ms |
+       | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+       | Q4 | 17.6 | 1,572, 502, 192 | default | 1,572 | 502 | 192 | 1.00 | 442 |
+       | Q5 | 6.0 | 914, 0, 0 | default | 893 | 0 | 0 | 0.98 | 644 |
+       | Q8 | 18.0 | 2,279, 745, 125 | 64, 16 MiB | 2,217 | 541 | 0 | 0.97 | 582 |
+       | Q9 | 18.0 | 2,672, 735, 41 | default | 2,672 | 735 | 41 | 1.00 | 797 |
+       | Q10 | 1.2 | 283, 48, 0 | default | 283 | 48 | 0 | 1.00 | 177 |
+       | Q11 | 1.2 | 321, 50, 0 | 64, 16 MiB | 293 | 50 | 0 | 0.91 | 193 |
+       | Q12 | 6.0 | 1,156, 533, 144 | 16, budget / N | 826 | 0 | 0 | 0.72 | 694 |
+       | Q13 | 10.7 | 1,984, 954, 268 | default | 1,984 | 954 | 268 | 1.00 | 1,061 |
+       | Q14 | 6.5 | 1,274, 593, 124 | 4, budget / N | 944 | 0 | 0 | 0.74 | 768 |
+       | Q15 | 17.6 | 1,767, 502, 192 | 8, budget / N | 1,351 | 0 | 0 | 0.76 | 555 |
+       | Q16 | 25.1 | 3,529, 1,379, 723 | default | 3,487 | 1,380 | 723 | 0.99 | 1,767 |
+       | Q30 | 5.7 | 1,430, 500, 132 | 16, budget / N | 1,195 | 0 | 0 | 0.84 | 856 |
+       | Q31 | 13.2 | 1,994, 1,055, 274 | 8, budget / N | 1,632 | 527 | 4 | 0.82 | 930 |
+       | Q32 | 100.0 | 16,722, 13,463, 2,589 | default | 16,722 | 13,463 | 2,589 | 1.00 | 5,319 |
+       | Q33 | 20.2 | 12,315, 7,776, 2,884 | 32, budget / N | 8,151 | 3,920 | 116 | 0.66 | 6,629 |
+       | Sum | | 50,211 | | 44,224 | | | 0.88 | 21,414 |
+
+       Where the best is the default but faster than the first column, it is the same plan's
+       second pass.
+     - *No one simple rule does better than the default, as measured.* Summed over the 15
+       queries:
+       - Reducers equal to threads (4): 1.68 of the default's time at the planned target, 1.23
+         with the split.
+       - Sized by groups (groups × 384 B / 16 MiB, rounded up to a power of two from 4 to 64):
+         1.27 at the planned target, 1.50 with the split. On full hits it picks 64 for 13
+         queries and 32 for Q10 and Q11.
+       - The best fixed count is 8 with the split, at 1.12.
+       - With growth taken out (fastest run minus growth / 4, an estimate that flatters the
+         larger tables), 32 with the split would be 0.96 and sized by groups 0.89.
+     - *Gap to DuckDB:* over these 15 queries WCOL's default takes 50.2 s and DuckDB 21.4 (the
+       brief's runs at the same budget). Picking the best of the 11 settings for each query
+       gives 44.2 s, closing 21 per cent of the gap (19 by fastest runs). That is a per-query
+       choice of the fastest of 11 noisy samples, so it flatters a little. No fixed count
+       closes any of the gap.
+     - *6M* (5 runs): the default takes 1,905 ms over the 15 queries.
+       - Four reducers with the split take 1,781 (0.93), and 8 take 1,785.
+       - At the planned target every smaller count is slower: 2.6 to 5.3 s.
+       - The best per query is 1,557 (0.82).
+       - Q32 takes 334 ms at 4 with the split, against 489 to 536 at the default, with no
+         spill against 315 MiB.
+     - *Grants against table occupancy.* These samples come from a probe in a scratch copy,
+       never committed: one sample per grant, refusal and spill put, with pool free, floors,
+       grants held, and each table's `groups` and `capacity` (H's names), taken when a reducer
+       asks to grow. It costs 36 to 239 ns a sample, at most 0.84 ms a query, so it does not
+       move the timings. Full hits, Q4, Q13 and Q31 to Q33, one run per setting:
+       - At the default, refusals start once floors plus grants reach the budget (2,044 to
+         2,048 MiB reserved), after 154 to 389 ms. Q33 is the exception: 0.9 s in one pass and
+         6.9 s in the other, since grants go first come, first served. By then 429 to 600 MiB of
+         grants are held, and that stays flat for the rest of the run. The tables that had
+         asked were 51 to 100 per cent full.
+       - With 8 or 32 reducers and the budget split, grants reach 1.4 to 1.7 GiB before the
+         first refusal. Refusals come once a doubling no longer fits (1,880 to 2,048 MiB
+         reserved): 4 to 190 of them, against 192 to 5,694 at the default.
+       - At the planned target, 8 or 32 reducers hold a flat N × 16 MiB (102 to 516 MiB) with
+         no refusals: their tables reach the target and spill.
+       - So grants against occupancy do not pick the count. What decides is the budget left
+         once N floors are reserved, and the target each reducer may grow to. If a lasting
+         counter is wanted, it is pool free and floors at each refusal, in G's files.
+     - Every cell, the probe series and the probe's diff are in F's round-three notes,
+       outside the repo; the reports are in `data/native-partitions/` (not committed).
    - **Next:**
      - why sessions opening at once each take about three times as long as one alone;
      - units smaller than a row group, for cores of unequal speed;
-     - the per-row allocations of the top-k path (Q24 to Q26);
-     - then partitions per worker.
+     - the per-row allocations of the top-k path (Q24 to Q26).
      - Full hits needs the user's OK for the DuckDB oracle.
    - **Data:**
      - `hits_subset_500k` for correctness and per-kernel profiles;
@@ -1233,9 +1361,11 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - synthetic data skewed on purpose: one heavy key, a few heavy partitions;
      - all under the same memory budgets.
      - Full hits only with the user's OK.
-   - **Settings, varied in this order** (only workers is measured; the rest are outstanding):
+   - **Settings, varied in this order** (workers and partitions are measured; the rest are
+     outstanding):
      - workers: 1, 2, 4, 8, and every core (all measured; every core is 10);
-     - partitions per worker: 1, 2, 4;
+     - partitions per worker: 1 to 16, as reducer counts 4 to 64 at T=4 (measured in round
+       three, above);
      - port buffer size: ceilings and totals ×1, ×4;
      - combiner table size, cache-sized against today's;
      - reducer table size: Q32 at 16 MiB, at 256 MiB and with no spill, to price a spill.

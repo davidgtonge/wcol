@@ -6,7 +6,7 @@ use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
 use crate::tasks::finalise::tail::Tail;
-use crate::tasks::finalise::values::{FinalValues, GroupOrder};
+use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
@@ -908,7 +908,8 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots).unwrap();
         let pool = INPUTS * slots.input + slots.output;
-        assert_eq!(floor, reducer + RUN_PART_BYTES + pool);
+        let frame = values::frame_bytes(c.schema.output());
+        assert_eq!(floor, reducer + RUN_PART_BYTES + frame + pool);
         assert!(Reducer::new(c).is_ok());
         let slots = Slots::for_ports(1, 1);
         let floor = task_bytes(&stream_program(q), 1, slots).unwrap();

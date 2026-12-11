@@ -277,6 +277,23 @@ all 33 queries at 2 GiB in three alternating rounds: 45.7 against 46.6 s, CPU 14
 from the page cache, and its workers still wait about 21 s in all on writing 8.4 GB and reading
 it once. Q38 and Q41 still rank (252 and 681 KB, under the 1 MiB limit).
 
+Q32's 84-byte spill record (`run.rs`): a 4-byte key length; the key, a 4-byte NULL mask and
+WatchID and ClientIP at 8 bytes each (20); the row, 7 words (56): COUNT(*) 1, and SUM(IsRefresh)
+and AVG(ResolutionWidth) 3 each, a count and an `i128`; and a 4-byte check. Nothing only the
+resident table needs is written: no hashes, slots or offsets. The waste is encoding. Every word
+takes 8 bytes, and Q32's are mostly 0, 1 or a few thousand: the two sums' high words are 0, and
+three counts hold the same 1. The key length repeats what the key's own bytes give
+(`Layout::len_of`). The check is per record, where a block could carry one. Other spilling
+queries at 2 GiB: Q8 and Q9 40 bytes a pair (two canonical keys, 24, and a count), Q16 56 (UserID
+and a SearchPhrase averaging about 24 bytes), Q13 93, Q33 197 (a URL averaging about 180).
+
+Not yet decided: row words written as variable-length integers by aggregate state (counts and
+integer sums as varints, floats as they are), and no key length. That is one record format for
+every query, and would take Q32 from 84 to about 30 bytes, Q8 and Q9 from 40 to about 29 and
+Q16 from 56 to about 45, and barely change Q33, whose URLs are the bytes. Frames from scans to
+reducers carry the same 8-byte words (80 bytes a row for Q32, 8.0 GB), but they are the pipe
+contract, and out of this round.
+
 ## Working
 
 - Work in your own worktree and branch. Commit one area at a time; end each message with the

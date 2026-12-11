@@ -104,3 +104,8 @@ required-features = ["native"]
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "limit_stream"
+path = "tests/runtime/limit_stream.rs"
+required-features = ["native"]

@@ -7,8 +7,9 @@
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
 //! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
 //!   by value), so the result does not depend on how groups were split across frames. An order
-//!   with no sort and no limit streams instead: each take is a frame's rows, in group-key order
-//!   within it (see [`FinalValues::streams`] for how its columns are typed);
+//!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
+//!   and under a limit, the groups within it as they land: a LIMIT without ORDER BY may return
+//!   any rows (see [`FinalValues::streams`] for how its columns are typed);
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
@@ -17,7 +18,7 @@
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
 //!   schema when there are no rows (which no step or sink sees: the tail drops empty batches).
 //!
-//! An order with a limit keeps its rows as the groups land: past twice the rows it keeps (or
+//! A sort with a limit keeps its rows as the groups land: past twice the rows it keeps (or
 //! twice [`HELD_ROWS`]) it drops all but the best, so it holds that many groups and a frame,
 //! not every group. From then on, a group that lands behind the worst row kept is dropped as it
 //! lands: it can never be among the best. Each column is still typed by every group, as above:
@@ -134,6 +135,8 @@ pub(crate) struct FinalValues {
     skip: usize,
     /// At most how many rows past `skip` the rows are; `None`: every one.
     fetch: Option<usize>,
+    /// The groups a streaming order has seen: it keeps those at `skip..skip + fetch`.
+    landed: usize,
     /// The worst row the last pass kept: a group that lands behind it is dropped as it lands.
     /// `None` before a pass, and after a take.
     worst: Option<usize>,
@@ -189,6 +192,7 @@ impl FinalValues {
             order: sort.chain(group_key).collect(),
             skip: at_most(order.skip),
             fetch: order.fetch.map(at_most),
+            landed: 0,
             worst: None,
             schema,
         })
@@ -205,7 +209,15 @@ impl FinalValues {
     /// staged for its next frame.
     pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
         let rw = self.schema.row_words();
-        for row in 0..groups.len() {
+        let rows = if self.streams() {
+            let window = |at: usize| at.saturating_sub(self.landed).min(groups.len());
+            let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
+            self.landed = self.landed.saturating_add(groups.len());
+            rows
+        } else {
+            0..groups.len()
+        };
+        for row in rows {
             let schema = &self.schema;
             let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
             for (part, column) in read_key(schema, groups.key(row)).zip(keys.iter_mut()) {
@@ -229,7 +241,7 @@ impl FinalValues {
                 }
             }
         }
-        if let Some(n) = self.kept() {
+        if let Some(n) = self.kept().filter(|_| !self.streams()) {
             if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
                 self.keep_best(n);
             }
@@ -245,10 +257,16 @@ impl FinalValues {
         let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
         let rows = std::mem::take(&mut self.rows);
         self.worst = None;
-        let end = self.kept().map_or(rows, |n| n.min(rows));
+        // A streaming order's groups are already those its limit keeps.
+        let (from, end) = if self.streams() {
+            (0, rows)
+        } else {
+            let end = self.kept().map_or(rows, |n| n.min(rows));
+            (self.skip.min(end), end)
+        };
         let mut order: Vec<usize> = (0..rows).collect();
         order.sort_unstable_by(by(&columns, &self.order));
-        let order = &order[self.skip.min(end)..end];
+        let order = &order[from..end];
         // A take that streams sees one frame's groups: a column of NULLs there may not be one
         // in every group, so it keeps the schema's type, which a Parquet sink's column takes.
         let retype = rows > 0 && !self.streams();
@@ -274,14 +292,14 @@ impl FinalValues {
     }
 
     /// Whether each frame's rows may go on as it lands: an order of groups (a query without
-    /// GROUP BY has one row) with no sort and no limit, whose rows across frames come in the
-    /// frames' order. Such a take sees one frame's groups, so a column of NULLs keeps the
-    /// schema's type rather than becoming an integer one, and a SUM is text in a frame where
-    /// some group's outgrows `i64`.
+    /// GROUP BY has one row) with no sort, whose rows across frames come in the frames' order;
+    /// under a limit, the groups that land within it. Such a take sees one frame's groups, so a
+    /// column of NULLs keeps the schema's type rather than becoming an integer one, and a SUM is
+    /// text in a frame where some group's outgrows `i64`.
     pub(crate) fn streams(&self) -> bool {
         let groups = self.schema.key_parts();
         let sorts = self.order.len() > groups;
-        groups > 0 && !sorts && self.skip == 0 && self.fetch.is_none()
+        groups > 0 && !sorts
     }
 
     /// At most how many rows the order keeps: past `skip`, at most `fetch`.

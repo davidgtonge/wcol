@@ -118,7 +118,7 @@ fn grouped_aggs() -> [Agg; 6] {
 }
 
 /// The key a group of a node's partial has.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Keys {
     /// (int, float), as [`grouped_schema`].
     Numeric,
@@ -2004,11 +2004,12 @@ fn shared_count_schema() -> Schema {
     shared
 }
 
-/// `snap` with integer values of every width's range and both signs: sums that need `i128`.
-fn wide_values(rng: &mut Rng, mut snap: PartialSnapshot) -> PartialSnapshot {
+/// `snap` with integer values of the first `widths` of four ranges, a byte's to near `i64`'s,
+/// and both signs: all four make sums that need `i128`.
+fn wide_values(rng: &mut Rng, mut snap: PartialSnapshot, widths: usize) -> PartialSnapshot {
     for group in &mut snap.groups {
         let count = group.stats[0].count;
-        let magnitude = match rng.below(4) {
+        let magnitude = match rng.below(widths) {
             0 => rng.below(100) as i64,
             1 => rng.below(1 << 20) as i64,
             2 => rng.below(1 << 40) as i64,
@@ -2030,32 +2031,46 @@ fn wide_values(rng: &mut Rng, mut snap: PartialSnapshot) -> PartialSnapshot {
 
 /// Integer states that start at a byte widen as values of every width and sign arrive, a few
 /// keys taking most rows, NULLs among them: through grants, through refusals that spill and
-/// refit the emptied table, and within the floor's own room. Spilled groups of one width merge
-/// with those of another. The output is the oracle's however the host answers.
+/// refit the emptied table, and within the floor's own room, under packed and canonical keys.
+/// A table that grew and then spilled refits at its opening size. Spilled groups of one width
+/// merge with those of another. The output is the oracle's however the host answers.
 #[test]
 fn widening_columns_match_the_oracle_through_grants_and_refusals() {
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schemas = match keys {
+            Keys::Numeric => vec![grouped_schema(), shared_count_schema()],
+            Keys::Strings => vec![keys.schema()],
+        };
+        widening_matches_the_oracle(keys, &schemas);
+    }
+}
+
+/// The widening test over groups of `keys`, planned with each of `schemas`.
+fn widening_matches_the_oracle(keys: Keys, schemas: &[Schema]) {
     let mut rng = Rng(21);
     let streams: Vec<_> = (0..2)
         .map(|_| {
-            // Every other frame's groups come from five keys.
+            // Every other frame's groups come from five keys. The first half's values fit a
+            // byte, so a table can grow and spill before a column widens: emptied, it refits.
             let snaps = (0..8).map(|f| {
                 let distinct = if f % 2 == 0 { 5 } else { 2000 };
-                let snap = snapshot(&mut rng, Keys::Numeric, 150, distinct);
-                wide_values(&mut rng, snap)
+                let snap = snapshot(&mut rng, keys, 150, distinct);
+                wide_values(&mut rng, snap, if f < 4 { 1 } else { 4 })
             });
-            stream_of(&grouped_schema(), snaps.collect())
+            stream_of(&keys.schema(), snaps.collect())
         })
         .collect();
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    for schema in [grouped_schema(), shared_count_schema()] {
+    for schema in schemas {
         for (groups, io, fan_in) in [(100_000, 64, 8), (40, 16, 4)] {
-            for pool in [isize::MAX, 2_000, 0] {
+            // 20,000 bytes let a table grow, then refuse it, spilling it before it widens.
+            for pool in [isize::MAX, 20_000, 2_000, 0] {
                 let c = config(schema.clone(), 2, groups, io, fan_in);
                 let (out, stats) = run_granting(c, bytes.clone(), 3, 500, pool);
-                let (got, passed, _) = read_output(&grouped_schema(), &out);
-                let case = format!("{groups} groups, a pool of {pool}: {stats:?}");
+                let (got, passed, _) = read_output(&keys.schema(), &out);
+                let case = format!("{keys:?}, {groups} groups, a pool of {pool}: {stats:?}");
                 assert_same(&got, &expect, &case);
                 assert_eq!(passed, expect_passed, "{case}");
                 assert!(stats.widenings > 0, "{case}");

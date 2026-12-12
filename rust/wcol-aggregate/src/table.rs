@@ -170,7 +170,12 @@ impl Keys {
                 offsets, hashes, ..
             } => {
                 regrow(hashes, groups)?;
-                regrow(offsets, groups + 1)
+                regrow(offsets, groups + 1)?;
+                // Released, the offsets lost their leading 0 with their buffer.
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                Ok(())
             }
         }
     }
@@ -820,9 +825,9 @@ pub(crate) fn clear(t: &mut GroupTable) {
     t.len = 0;
 }
 
-/// Free every buffer of an empty table that nothing is put in again, and return the bytes it
-/// held, as [`bytes_for`] counts them. The table then has room for nothing, and releasing it
-/// again frees nothing.
+/// Free every buffer of an empty table, and return the bytes it held, as [`bytes_for`] counts
+/// them. The table then has room for nothing until it grows again, and releasing it again
+/// frees nothing.
 pub(crate) fn release(t: &mut GroupTable) -> Result<usize, ConfigError> {
     debug_assert!(t.is_empty(), "released a table holding groups");
     if t.groups == 0 {
@@ -1357,6 +1362,29 @@ mod tests {
         assert_eq!(groups(&used), groups(&fresh));
         assert_eq!(key_bytes_used(&used), key_bytes_used(&fresh));
         assert!(!groups(&used).contains_key(&[0; 40][..]));
+    }
+
+    /// A refit releases its emptied table and grows it again ([`release`]): it then holds keys
+    /// as a new table does, canonical or packed.
+    #[test]
+    fn a_released_table_grown_again_behaves_like_a_new_one() {
+        let inputs = [
+            (CANONICAL.clone(), input(13, 500, 40)),
+            (packed(), canonical_input(13, 500, 40)),
+        ];
+        for (packing, rows) in inputs {
+            let mut t = open(64, 64 * 20, 0, &AGGS, &packing).unwrap();
+            upsert(&mut t, rows.batch(0..100)).unwrap();
+            clear(&mut t);
+            assert!(release(&mut t).unwrap() > 0);
+            for (part, to) in [(Part::Groups, 64), (Part::Keys, 64 * 20)] {
+                grow(&mut t, part, to).unwrap();
+            }
+            upsert(&mut t, rows.all()).unwrap();
+            let mut fresh = open(64, 64 * 20, 0, &AGGS, &packing).unwrap();
+            upsert(&mut fresh, rows.all()).unwrap();
+            assert_eq!(unpacked(&t, &packing), unpacked(&fresh, &packing));
+        }
     }
 
     #[test]

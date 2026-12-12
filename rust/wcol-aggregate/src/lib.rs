@@ -98,8 +98,8 @@ pub struct Config {
     /// Bytes of resident sketches at most, at least a longest sketch of each
     /// approx_count_distinct; a spill also starts when a row's sketches need more.
     pub sketch_bytes: usize,
-    /// Bytes per spill write and per merge read, at least one longest run record (a longest
-    /// key and a row).
+    /// Bytes per spill write and per merge read: a run's header and a block of one longest
+    /// group (a longest key and a row) at least ([`Config::min_io_bytes`]).
     pub io_bytes: usize,
     /// Runs merged at once, at least 2. More runs than this are merged in several passes.
     pub fan_in: usize,
@@ -116,7 +116,7 @@ pub struct Config {
 ///
 /// A rank under a limit keeps only the `skip + fetch` first groups in rank order: the highest
 /// count first, then the tie order. It holds that many counts and keys to find them, and once
-/// groups spill, their run records ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
+/// groups spill, their records ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
 /// exceeds plans the reducer without the rank: the finalizer cuts the same groups, from more of
 /// them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -271,8 +271,8 @@ pub enum Error {
     },
     NoSuchStream(usize),
     Aggregate(AggError),
-    /// A spill run read back holds a key longer than any group's or a record whose check does
-    /// not match, or ends partway through a record.
+    /// A spill run read back holds a block whose check does not match or whose varying bytes
+    /// are not framed as a run's, groups out of key order, or ends partway through a block.
     CorruptRun(u64),
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
@@ -320,7 +320,7 @@ pub enum Invalid {
     KeyBytes,
     /// `key_bytes` is past what `u32` arena offsets reach.
     KeyArena,
-    /// `io_bytes` is below the longest run record.
+    /// `io_bytes` is below [`Config::min_io_bytes`].
     IoBytes,
     /// `sketch_bytes` is below a longest sketch of each aggregate that has one.
     SketchBytes,
@@ -503,9 +503,9 @@ struct Merge {
 enum Source {
     /// The first `inputs` runs, which [`spill::order_pass`] chose, and in a final pass the
     /// resident groups, from `resident` in `ws.order`, sorted by key: the newest input, after
-    /// the runs on equal keys. The pass takes records once every input's first block has been
-    /// read (`opened` of them); `heap_len` of them have a record buffered. While a group is
-    /// held, `last` is the input of the record taken last, `inputs` for a resident group.
+    /// the runs on equal keys. The pass takes groups once every input's first read is in
+    /// (`opened` of them); `heap_len` of them have a group buffered. While a group is held,
+    /// `last` is the input of the group taken last, `inputs` for a resident group.
     Runs {
         inputs: usize,
         opened: usize,
@@ -631,9 +631,13 @@ enum Then {
 /// Where a pass puts its groups.
 #[derive(Clone, Copy)]
 enum Sink {
-    /// A new run, the bytes of records buffered in `ws.spill` for it, and what the pass makes
-    /// room for: resuming receiving, or finishing.
-    Run { run: Run, filled: usize, then: Then },
+    /// A new run, the block being written for it in `ws.spill`, and what the pass makes room
+    /// for: resuming receiving, or finishing.
+    Run {
+        run: Run,
+        fill: run::Fill,
+        then: Then,
+    },
     /// The final pass's output. Only it folds pairs: `folded` is the group the held pairs fold
     /// into, in `ws.folded` (its key this many bytes).
     Output { stage: Stage, folded: Option<usize> },
@@ -758,36 +762,37 @@ struct Workspace {
     /// Resident group ids: sorted by key while spilling and to output pairs, in table order to
     /// output groups.
     order: Box<[u32]>,
-    /// One spill write. Empty until the first spill.
+    /// One spill write: a block, after its run's header for a run's first. Empty until the
+    /// first spill.
     spill: Box<[u8]>,
-    /// One read block per merge input. Empty until the first spill.
+    /// One read buffer per merge input, holding a longest block. Empty until the first spill.
     merge: Box<[u8]>,
     /// The merge's current group.
     held: Group,
     /// The group a final pass folds pairs into. Empty unless rows are pairs.
     folded: Group,
-    /// The row of the run record being merged; its sketches stay in the record.
+    /// The row of the run's group being merged; its sketches stay in its block.
     record: Box<[u64]>,
-    /// A group's states as a record holds them: a run's at its widths, a rank's as its row's
-    /// words ([`rank::put_words`]).
+    /// A group's states end to end: a run's at its widths ([`run::state`]), a rank's as its
+    /// row's words ([`rank::put_words`]).
     state: Box<[u8]>,
     /// The widths of each merge input's run, then of the run being written: one byte a column
     /// ([`columns::Layout::put_state`]). Meaningful only while spilling or merging.
     widths: Box<[u8]>,
-    /// What the records of each merge input's run hold, then the run being written's.
+    /// What the groups of each merge input's run hold, then the run being written's.
     shapes: Box<[run::Shape]>,
     /// An output row padded to [`Config::emit`]. Empty without one.
     padded: Box<[u64]>,
     /// Each merge input's place in its run, one per run in the pass. Meaningful only while
     /// merging.
     inputs: Box<[run::Cursor]>,
-    /// While merging, the inputs with a record buffered, as a min-heap of their next keys
+    /// While merging, the inputs with a group buffered, as a min-heap of their next keys
     /// (oldest run first on ties); its length is [`Merge::heap_len`].
     heap: Box<[spill::Entry]>,
     /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
     top: Box<[u64]>,
     /// The first groups in rank order of a ranked final pass, and their records' arena: their
-    /// counts, and where their run records lie in `arena` ([`rank`]). Empty without a rank.
+    /// counts, and where their records lie in `arena` ([`rank`]). Empty without a rank.
     kept: Box<[rank::Kept]>,
     arena: Box<[u8]>,
 }
@@ -810,15 +815,20 @@ impl Config {
         frame::least_bytes(self.written())
     }
 
-    /// The least `io_bytes` for `schema`: a run's header and one longest record, every column
-    /// at its widest, which a run's first block holds.
+    /// The least `io_bytes` for `schema`: a run's header and a block of one longest group,
+    /// every column at its widest, which a run's first read holds.
     pub fn min_io_bytes(schema: &Schema) -> usize {
         let layout = schema.columns();
-        let (key, state) = (
+        let shape = run::Shape {
+            key: schema.run_key(),
+            state: layout.group_bytes(Widths::Widest),
+            sketches: schema.sketches(),
+        };
+        let longest = run::block_len(
+            shape,
             schema.max_stored_key_bytes(),
-            layout.group_bytes(Widths::Widest),
+            schema.max_sketch_bytes(),
         );
-        let longest = run::record_len(schema.run_key(), key, state, schema.max_sketch_bytes());
         run::header_len(layout.columns()) + longest
     }
 }
@@ -1572,15 +1582,15 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         }
         (
             Phase::Merging(Merge {
-                sink: Sink::Run { run, filled, .. },
+                sink: Sink::Run { run, fill, .. },
                 buffered,
                 ..
             }),
             Io::Write { len, .. },
         ) => {
-            // A pass's write takes its whole buffer.
+            // A pass's write takes its whole block.
             run.bytes += len as u64;
-            (*filled, *buffered) = (0, 0);
+            (*fill, *buffered) = (fill.after(), 0);
         }
         (
             Phase::Merging(m),

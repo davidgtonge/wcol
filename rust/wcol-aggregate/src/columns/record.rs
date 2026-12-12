@@ -1,7 +1,9 @@
-//! A group's states as a run record holds them: each column's value at the run's width for it,
+//! A group's states as a run holds them: each column's value at the run's width for it,
 //! little-endian, and a float state or sketch as its two words. A count shared by several
 //! aggregates is written once. A MIN or MAX state that has seen no values is written as 0, which
-//! every width holds.
+//! every width holds. A run's block holds them a column at a time ([`Columns::gather`]); a group's
+//! states end to end, as [`Layout::put_state`] and [`Layout::get_state`] take them, are what a
+//! block holds of one group ([`crate::run`]).
 //!
 //! A run's header describes its columns, each by its kind and width ([`Layout::describe`]), and
 //! a merge reads a run only at widths these columns take ([`Layout::described`]). A merge's own

@@ -1,18 +1,20 @@
 //! Spilling and merging, as reducer phases.
 //!
-//! A run is the groups of one spill sorted by stored key, as [`run`] records after the run's
+//! A run is the groups of one spill sorted by stored key, in [`run`] blocks after the run's
 //! header. A table's run holds each state column at the table's width for it; a pass's run at
 //! the widths that hold any group it can make from its inputs' ([`crate::columns`]). A pass
 //! reads each input's widths from its header, and a header that does not describe these
-//! columns at widths they take fails the job. Runs are written a buffer of whole records at a
-//! time and read through one block per merge input; a record cut off at a block's end waits,
-//! out of the heap, for the next read.
+//! columns at widths they take fails the job. Runs are written a block at a time: a spill
+//! gathers each column's values of the block's groups into its region, and a pass puts each
+//! group it makes. They are read through one buffer per merge input, the groups taken where
+//! they lie in a whole block; a block cut off at the buffer's end waits, out of the heap, for
+//! the next read.
 //!
 //! A merge pass takes up to `fan_in` runs into a new run, or, after the streams end and when one
 //! pass can take every run, into output frames. It takes as many as it holds merge blocks for,
 //! at least two: a pass that holds fewer than it would take asks the host for the rest first
 //! ([`start_pass`]), and merges with what it holds if refused. Fewer runs a pass is more passes,
-//! never a failure. A min-heap of inputs picks the next record; ties go to the oldest run, so
+//! never a failure. A min-heap of inputs picks the next group; ties go to the oldest run, so
 //! the merge order is deterministic. Groups with equal keys are
 //! combined with the same [`merge_row`] that resident aggregation uses. A group goes to the
 //! sink once a different key arrives; if it does not fit the sink's buffer, the buffer is sent
@@ -25,8 +27,8 @@
 //! passes that finish, the table empty for good, release it first: its bytes hold merge blocks
 //! instead.
 //!
-//! A record's sketches are read where they lie in its merge block; a held group copies them
-//! into its own arena ([`crate::Group`]).
+//! A group's sketches are read where they lie in its block; a held group copies them into its
+//! own arena ([`crate::Group`]).
 //!
 //! A run counts only once the host has sealed it. Until then, what it holds is still held
 //! elsewhere: the resident groups are cleared, or a pass's inputs discarded, only after the
@@ -47,13 +49,14 @@
 //! as a spill sorts them, groups in table order.
 //!
 //! A ranked output's final pass offers each complete group to the rank ([`rank::offer`]),
-//! which keeps the records of the first in rank order; they are output once the pass ends, so
-//! the runs are read once. Only keys too long for the rank's arena take more rounds, each a
+//! which keeps records of the first in rank order; they are output once the pass ends, so the
+//! runs are read once. Only keys too long for the rank's arena take more rounds, each a
 //! pass over the runs.
 //!
-//! A record [`run::next`] calls corrupt (a key longer than any group's, a check that does not
-//! match, or a run that ends partway through a record) fails the job before it is used, and so
-//! does a record out of merge order, which a block read from the wrong place gives.
+//! A block [`run::next`] calls corrupt (one longer than a buffer holds, a check that does not
+//! match, varying bytes not framed as a run's, or a run that ends partway through a block)
+//! fails the job before any of its groups is used, and so does a group out of merge order,
+//! which a block read from the wrong place gives.
 
 use core::cmp::Ordering;
 
@@ -64,8 +67,8 @@ use crate::heap::{sift_down, sift_up};
 use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::rank;
-use crate::run::{self, Next};
-use crate::schema::Keys;
+use crate::run::{self, Next, Shape};
+use crate::schema::{Keys, Schema};
 use crate::table::{self, clear, GroupTable};
 use crate::{
     filled, issue, output, AfterSeal, Error, Group, Growth, Io, Merge, Phase, Reducer, Run, Sink,
@@ -80,7 +83,7 @@ pub struct SpillStats {
     pub spilled: Volume,
     /// Runs merge passes wrote, one a pass: the groups merged into them and their bytes.
     pub merged: Volume,
-    /// Runs passes read, each once a pass: the records taken from them and the bytes read.
+    /// Runs passes read, each once a pass: the groups taken from them and the bytes read.
     pub read: Volume,
     /// Spills started while receiving because the host refused to grow the table.
     pub refused: u64,
@@ -101,7 +104,7 @@ pub struct SpillStats {
     pub peak_run_bytes: u64,
 }
 
-/// Runs, records and bytes.
+/// Runs, groups (`records`) and bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Volume {
     pub runs: u64,
@@ -131,8 +134,8 @@ impl Volume {
     }
 }
 
-/// A merge input in the heap, and where its next record's key lies in the merge blocks: found
-/// once per record, so that comparisons need not parse records.
+/// A merge input in the heap, and where its next group's key lies in the merge buffers: found
+/// once per group, so that comparisons need not find it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Entry {
     input: usize,
@@ -174,36 +177,33 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
         };
         return Ok(());
     }
-    let mut filled = match written {
-        0 => put_header(r),
-        _ => 0,
-    };
-    let (out, mut groups) = (widths_at(r, r.config.fan_in), 0);
-    let (s, ws) = (&r.config.schema, &mut r.ws);
+    if run.bytes == 0 {
+        put_header(r);
+    }
+    let (at, room, out) = (block_at(r, run), room(r), widths_at(r, r.config.fan_in));
+    let (s, ws, table) = (&r.config.schema, &mut r.ws, &r.table);
     let (widths, shape) = (&ws.widths[out], ws.shapes[r.config.fan_in]);
-    for &id in &ws.order[written..len] {
-        let (key, row) = (r.table.key(id as usize), &mut ws.record);
-        r.table.row(id as usize, row);
-        if !s.columns().put_state(widths, row, &mut ws.state) {
-            return Err(Error::Internal(
-                "a group's states do not fit its table's widths",
-            ));
-        }
-        let (state, sketches) = (
-            &ws.state[..shape.state],
-            agg::row_sketches(s.aggs(), row, r.table.sketches()),
-        );
-        match run::put(&mut ws.spill[filled..], shape.key, key, state, sketches) {
-            Some(record) => (filled, groups) = (filled + record, groups + 1),
-            None => break,
-        }
-    }
-    // The buffer holds a longest record, so every write takes at least one group.
+    let ids = &ws.order[written..len];
+    let groups = fitting(table, s, shape, room, ids, &mut ws.record);
+    // A block holds a longest group, so every write takes at least one.
     if groups == 0 {
-        return Err(Error::Internal(
-            "a group does not fit an empty spill buffer",
-        ));
+        return Err(Error::Internal("a group does not fit an empty block"));
     }
+    let (ids, block) = (&ids[..groups], &mut ws.spill[at..at + room]);
+    let mut fill = run::Fill::new(groups);
+    for &id in ids {
+        let row = &mut ws.record;
+        if shape.sketches > 0 {
+            table.row(id as usize, row);
+        }
+        let sketches = agg::row_sketches(s.aggs(), row, table.sketches());
+        run::put_key(block, shape, &mut fill, table.key(id as usize), sketches);
+    }
+    for c in 0..widths.len() {
+        let region = run::column_mut(block, shape, widths, groups, c);
+        table.states().gather(c, ids, region);
+    }
+    let filled = at + run::finish(block, shape, widths, fill);
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
@@ -282,7 +282,7 @@ pub(crate) fn open_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
             r.stats.spill.merged.runs += 1;
             let sink = Sink::Run {
                 run: new_run(r),
-                filled: 0,
+                fill: run::Fill::default(),
                 then,
             };
             (sink, None)
@@ -528,47 +528,49 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
     Ok(())
 }
 
-/// Take input `c`'s next record: merge it into the held group if their keys are equal, or else
+/// Take input `c`'s next group: merge it into the held group if their keys are equal, or else
 /// put the held group and hold this one. False, having taken nothing, when putting the held
 /// group sent the buffer instead.
 ///
-/// Records leave the heap in strictly increasing (key, input) order, as every run is sorted by
-/// key and a read waits for its block. A record that is not after the one taken last was read
+/// Groups leave the heap in strictly increasing (key, input) order, as every run is sorted by
+/// key and a read waits for its block. A group that is not after the one taken last was read
 /// from the wrong place, such as an earlier block: the run is corrupt, as merging it would
-/// count its groups twice.
+/// count it twice.
 fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
-    let base = c * r.config.io_bytes;
-    // An input in the heap has a whole record at its position.
-    let p = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, r.ws.shapes[c]);
+    // An input in the heap is at a group of a whole block.
+    let key = entry(r, c).key();
     if let (Some(held), Source::Runs { last, .. }) = (m.held, m.source) {
-        let order = key::cmp(&r.ws.merge[p.key.clone()], &r.ws.held.key[..held]);
+        let order = key::cmp(&r.ws.merge[key.clone()], &r.ws.held.key[..held]);
         if order.then(c.cmp(&last)) != Ordering::Greater {
             return Err(Error::CorruptRun(r.runs[c].id));
         }
     }
     let same = m
         .held
-        .is_some_and(|held| r.ws.held.key[..held] == r.ws.merge[p.key.clone()]);
+        .is_some_and(|held| r.ws.held.key[..held] == r.ws.merge[key.clone()]);
     if !same && m.held.is_some() && !put_held(r, m)? {
         return Ok(false);
     }
-    let (at, s) = (widths_at(r, c), &r.config.schema);
-    let (ws, aggs) = (&mut r.ws, s.aggs());
-    let state = &ws.merge[p.state.clone()];
-    s.columns().get_state(&ws.widths[at], state, &mut ws.record);
-    let sketches = &ws.merge[p.sketches.clone()];
+    let (at, s, cursor) = (widths_at(r, c), &r.config.schema, r.ws.inputs[c]);
+    let (shape, start) = (r.ws.shapes[c], c * r.config.io_bytes + cursor.pos);
+    let (ws, aggs, (n, i)) = (&mut r.ws, s.aggs(), (cursor.block.n, cursor.group));
+    let b = &ws.merge[start..start + cursor.block.len];
+    run::state(b, shape, &ws.widths[at.clone()], n, i, &mut ws.state);
+    s.columns()
+        .get_state(&ws.widths[at], &ws.state, &mut ws.record);
+    let sketches = &b[run::sketches(b, shape, n, i)];
     agg::locate_sketches(aggs, &mut ws.record, sketches);
     if same {
         merge_into(aggs, &mut ws.held, &ws.record, sketches)?;
     } else {
-        ws.held.key[..p.key.len()].copy_from_slice(&ws.merge[p.key.clone()]);
+        ws.held.key[..key.len()].copy_from_slice(&ws.merge[key.clone()]);
         hold(aggs, &mut ws.held, &ws.record, sketches)?;
-        m.held = Some(p.key.len());
+        m.held = Some(key.len());
         let output = matches!(m.sink, Sink::Output { .. });
         r.stats.spill.output_keys += u64::from(output);
     }
     r.stats.spill.read.records += 1;
-    r.ws.inputs[c].pos = p.end - base;
+    r.ws.inputs[c].group += 1;
     Ok(true)
 }
 
@@ -605,8 +607,8 @@ fn widths_at(r: &Reducer, c: usize) -> core::ops::Range<usize> {
 }
 
 /// Write the header of the run being written, at its widths in `ws.widths`, at the start of the
-/// spill block, and set what its records hold: the header's length.
-fn put_header(r: &mut Reducer) -> usize {
+/// spill block, and set what its groups hold.
+fn put_header(r: &mut Reducer) {
     let (out, s) = (widths_at(r, r.config.fan_in), &r.config.schema);
     let ws = &mut r.ws;
     let widths = &ws.widths[out.clone()];
@@ -614,12 +616,60 @@ fn put_header(r: &mut Reducer) -> usize {
     // `state` holds a row's words, and a column takes at least one.
     let columns = &mut ws.state[..2 * out.len()];
     s.columns().describe(widths, columns);
-    run::put_header(&mut ws.spill, s.run_key(), columns)
+    run::put_header(&mut ws.spill, s.run_key(), columns);
 }
 
-/// Input `c`'s first block has been read: take its run's widths from the run's header, and its
-/// records from after it. A header that does not describe these columns at widths they take
-/// is a corrupt run.
+/// Where the next block of `run` goes in the spill block: after the run's header, when it is the
+/// run's first.
+fn block_at(r: &Reducer, run: Run) -> usize {
+    match run.bytes {
+        0 => run::header_len(r.config.schema.columns().columns()),
+        _ => 0,
+    }
+}
+
+/// The most bytes a block takes: a merge input's buffer, less a run's header, which the first
+/// read also holds.
+fn room(r: &Reducer) -> usize {
+    r.config.io_bytes - run::header_len(r.config.schema.columns().columns())
+}
+
+/// How many of the resident groups `ids`, from the first, a block of `room` bytes holds; `row`
+/// takes each one's states, to find its sketches.
+fn fitting(
+    table: &GroupTable,
+    s: &Schema,
+    shape: Shape,
+    room: usize,
+    ids: &[u32],
+    row: &mut [u64],
+) -> usize {
+    let (fixed, mut used) = (shape.fixed(), run::HEAD);
+    if !shape.varies() {
+        return ids.len().min((room - used) / fixed.max(1));
+    }
+    for (n, &id) in ids.iter().enumerate() {
+        let id = id as usize;
+        let sketch_bytes = match shape.sketches {
+            0 => 0,
+            _ => {
+                table.row(id, row);
+                agg::row_sketches(s.aggs(), row, table.sketches())
+                    .map(<[u8]>::len)
+                    .sum()
+            }
+        };
+        used += fixed + run::varying(shape, table.key(id).len(), sketch_bytes);
+        if used > room {
+            return n;
+        }
+    }
+    ids.len()
+}
+
+/// Input `c`'s first read is in: take its run's widths from the run's header, and its blocks
+/// from after it. A header that does not describe these columns at widths they take is a
+/// corrupt run.
 fn open_input(r: &mut Reducer, c: usize) -> Result<(), Error> {
     let (at, s, io) = (widths_at(r, c), &r.config.schema, r.config.io_bytes);
     let (ws, corrupt) = (&mut r.ws, Error::CorruptRun(r.runs[c].id));
@@ -641,20 +691,21 @@ fn open_input(r: &mut Reducer, c: usize) -> Result<(), Error> {
 /// Hold group `i` of those a ranked final pass kept, from its record, as a merge holds a run's;
 /// its key is this many bytes.
 fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
-    let shape = rank::shape(r.dims.row_words, r.config.schema.sketches());
     let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
     let record = ws.kept[i].record(&ws.arena);
-    let p = run::parts(record, 0, shape);
-    rank::get_words(&record[p.state], &mut ws.record);
-    let sketches = &record[p.sketches];
+    let (key, (state, sketches)) = (
+        rank::record_key(record),
+        rank::record_parts(record, r.dims.row_words),
+    );
+    rank::get_words(state, &mut ws.record);
     agg::locate_sketches(aggs, &mut ws.record, sketches);
-    ws.held.key[..p.key.len()].copy_from_slice(&record[p.key.clone()]);
+    ws.held.key[..key.len()].copy_from_slice(key);
     hold(aggs, &mut ws.held, &ws.record, sketches)?;
-    Ok(p.key.len())
+    Ok(key.len())
 }
 
 /// Take the resident group `next` in `ws.order`: merge it into the held group if their keys
-/// are equal, which only a run's record can make them, or else put the held group and hold
+/// are equal, which only a run's group can make them, or else put the held group and hold
 /// this one. False, having taken nothing, when putting the held group sent the buffer instead.
 fn take_resident(r: &mut Reducer, m: &mut Merge, next: usize) -> Result<bool, Error> {
     let id = r.ws.order[next] as usize;
@@ -680,12 +731,12 @@ fn take_resident(r: &mut Reducer, m: &mut Merge, next: usize) -> Result<bool, Er
     Ok(true)
 }
 
-/// Input `c`, at the top of the heap of `heap_len`, has moved past a record: sift it down if its
-/// block holds another whole one, or else take it out of the heap until its next block arrives,
-/// if any. The heap's new length.
+/// Input `c`, at the top of the heap of `heap_len`, has moved past a group: sift it down if its
+/// buffer holds another, or else take it out of the heap until its next block arrives, if any.
+/// The heap's new length.
 fn advance_input(r: &mut Reducer, mut heap_len: usize, c: usize) -> Result<usize, Error> {
     let next = next(r, c);
-    if next == Next::Record {
+    if let Next::Block(_) = next {
         r.ws.heap[0] = entry(r, c);
     } else {
         heap_len -= 1;
@@ -695,12 +746,12 @@ fn advance_input(r: &mut Reducer, mut heap_len: usize, c: usize) -> Result<usize
     match next {
         Next::Refill => read_block(r, c),
         Next::Corrupt => return Err(Error::CorruptRun(r.runs[c].id)),
-        Next::Record | Next::Exhausted => {}
+        Next::Block(_) | Next::Exhausted => {}
     }
     Ok(heap_len)
 }
 
-/// Input `c`'s block has just been read: add it to the heap if it holds a record.
+/// Input `c`'s buffer has just been read into: add it to the heap if it holds a group.
 pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(), Error> {
     let Source::Runs {
         opened, heap_len, ..
@@ -714,14 +765,14 @@ pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(),
     }
     *opened = (*opened).max(c + 1);
     match next(r, c) {
-        Next::Record => {
+        Next::Block(_) => {
             r.ws.heap[*heap_len] = entry(r, c);
             sift_up(&mut r.ws.heap[..=*heap_len], *heap_len, less(&r.ws.merge));
             *heap_len += 1;
         }
         Next::Exhausted => {}
-        // A read fills the block or ends the run, and a block holds a longest record.
-        Next::Refill => return Err(Error::Internal("a read left no whole record")),
+        // A read fills the buffer or ends the run, and a buffer holds a longest block.
+        Next::Refill => return Err(Error::Internal("a read left no whole block")),
         Next::Corrupt => return Err(Error::CorruptRun(r.runs[c].id)),
     }
     Ok(())
@@ -803,12 +854,22 @@ fn end_pass(r: &mut Reducer, m: Merge) {
     };
 }
 
-/// What input `c`'s block holds next.
-fn next(r: &Reducer, c: usize) -> Next {
-    let cursor = r.ws.inputs[c];
-    let unread = &r.ws.merge[c * r.config.io_bytes..][cursor.pos..cursor.end];
-    let more = cursor.fetched < r.runs[c].bytes;
-    run::next(unread, more, r.ws.shapes[c])
+/// Whether input `c` has a group to take: the next of its block's, or else the first of the
+/// next block, once its buffer holds that whole.
+fn next(r: &mut Reducer, c: usize) -> Next {
+    let (room, io, run_bytes) = (room(r), r.config.io_bytes, r.runs[c].bytes);
+    let cursor = &mut r.ws.inputs[c];
+    if cursor.group < cursor.block.n {
+        return Next::Block(cursor.block);
+    }
+    cursor.pos += cursor.block.len;
+    (cursor.block, cursor.group) = (run::Block::default(), 0);
+    let unread = &r.ws.merge[c * io..][cursor.pos..cursor.end];
+    let next = run::next(unread, cursor.fetched < run_bytes, r.ws.shapes[c], room);
+    if let Next::Block(block) = next {
+        cursor.block = block;
+    }
+    next
 }
 
 fn read_block(r: &mut Reducer, c: usize) {
@@ -829,14 +890,22 @@ fn read_block(r: &mut Reducer, c: usize) {
     );
 }
 
-/// Input `c`'s heap entry, for the whole record at its position.
+/// Input `c`'s heap entry, for the group at its place.
 fn entry(r: &Reducer, c: usize) -> Entry {
-    let at = c * r.config.io_bytes + r.ws.inputs[c].pos;
-    let key = run::parts(&r.ws.merge, at, r.ws.shapes[c]).key;
+    let cursor = r.ws.inputs[c];
+    let start = c * r.config.io_bytes + cursor.pos;
+    let b = &r.ws.merge[start..start + cursor.block.len];
+    let key = run::key(b, r.ws.shapes[c], cursor.block.n, cursor.group);
     Entry {
         input: c,
-        key_start: key.start,
-        key_end: key.end,
+        key_start: start + key.start,
+        key_end: start + key.end,
+    }
+}
+
+impl Entry {
+    fn key(self) -> core::ops::Range<usize> {
+        self.key_start..self.key_end
     }
 }
 
@@ -907,18 +976,22 @@ fn set_folded(m: &mut Merge, to: Option<usize>) {
 /// True when the group was put, which includes a rank's round offering it; the caller then lets
 /// go of it.
 fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
-    if let (Sink::Run { run, filled, .. }, Source::Runs { inputs, .. }) = (&mut m.sink, m.source) {
-        if run.bytes == 0 && *filled == 0 {
+    if let (Sink::Run { run, fill, .. }, Source::Runs { inputs, .. }) = (&m.sink, m.source) {
+        if run.bytes == 0 && fill.n == 0 {
             // Every input is open before the first group is put.
             let (end, out) = (widths_at(r, inputs).start, widths_at(r, r.config.fan_in));
             let (merged, written) = r.ws.widths.split_at_mut(out.start);
             let columns = r.config.schema.columns();
             columns.merged(&merged[..end], &mut written[..out.len()]);
-            *filled = put_header(r);
+            put_header(r);
         }
     }
     let (d, n, s) = (r.dims, m.buffered, &r.config.schema);
-    let (fan_in, out) = (r.config.fan_in, widths_at(r, r.config.fan_in));
+    let (fan_in, out, room) = (r.config.fan_in, widths_at(r, r.config.fan_in), room(r));
+    let at = match m.sink {
+        Sink::Run { run, .. } => block_at(r, run),
+        Sink::Output { .. } => 0,
+    };
     let ws = &mut r.ws;
     let (key, group) = match which {
         Held::Merged(len) => (&ws.held.key[..len], &ws.held),
@@ -926,24 +999,25 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     };
     let (row, sketches, aggs) = (&group.row[..], group.sketches.bytes(), s.aggs());
     let put = match &mut m.sink {
-        Sink::Run { filled, .. } => {
-            let shape = ws.shapes[fan_in];
-            if !s.columns().put_state(&ws.widths[out], row, &mut ws.state) {
+        Sink::Run { fill, .. } => {
+            let (shape, widths) = (ws.shapes[fan_in], &ws.widths[out]);
+            if !s.columns().put_state(widths, row, &mut ws.state) {
                 return Err(Error::Internal(
                     "a merged group's states do not fit its run's widths",
                 ));
             }
-            let (state, record) = (
-                &ws.state[..shape.state],
-                agg::row_sketches(aggs, row, sketches),
-            );
-            match run::put(&mut ws.spill[*filled..], shape.key, key, state, record) {
-                Some(len) => {
-                    *filled += len;
-                    true
-                }
-                None => false,
+            let sketches = agg::row_sketches(aggs, row, sketches);
+            let var = run::varying(shape, key.len(), sketches.clone().map(<[u8]>::len).sum());
+            if fill.n == 0 {
+                let average = if fill.average == 0 { var } else { fill.average };
+                fill.cap = run::cap(shape, room, var, average);
             }
+            let fits = fill.fits(shape, room, var);
+            if fits {
+                let (block, state) = (&mut ws.spill[at..at + room], &ws.state[..shape.state]);
+                run::put(block, shape, widths, fill, key, state, sketches);
+            }
+            fits
         }
         Sink::Output {
             stage: Stage::Counts { round },
@@ -1000,11 +1074,11 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
     if put {
         m.buffered += 1;
     } else if n == 0 {
-        // An empty spill block takes a longest record, and an empty frame a group's row and
-        // sketches at their largest: only a key longer than a frame holds fits neither.
+        // An empty block takes a longest group, and an empty frame a group's row and sketches
+        // at their largest: only a key longer than a frame holds fits neither.
         return Err(match m.sink {
             Sink::Output { .. } => Error::KeyTooLong,
-            Sink::Run { .. } => Error::Internal("a record does not fit an empty spill block"),
+            Sink::Run { .. } => Error::Internal("a group does not fit an empty block"),
         });
     } else {
         flush(r, m)?;
@@ -1022,7 +1096,11 @@ fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
 fn flush(r: &mut Reducer, m: &Merge) -> Result<(), Error> {
     let n = m.buffered;
     match m.sink {
-        Sink::Run { run, filled, .. } => {
+        Sink::Run { run, fill, .. } => {
+            let (at, room, out) = (block_at(r, run), room(r), widths_at(r, r.config.fan_in));
+            let ws = &mut r.ws;
+            let (block, shape) = (&mut ws.spill[at..at + room], ws.shapes[r.config.fan_in]);
+            let filled = at + run::finish(block, shape, &ws.widths[out], fill);
             let merged = &mut r.stats.spill.merged;
             merged.records += n as u64;
             merged.bytes += filled as u64;

@@ -12,7 +12,7 @@
 //!
 //! `approx_count_distinct` keeps a [`Agg::Sketch`]: its count, and the [`Slot`] where its
 //! sketch, in the encoding `sketch.rs` defines, lies in the bytes of the row's holder: a frame's
-//! payload, a run record, or the [`Arena`] of a table or a group. Rows stay a fixed number of
+//! payload, a run block, or the [`Arena`] of a table or a group. Rows stay a fixed number of
 //! words; sketches cost what they encode in ([sparse sketches](../docs/sparse-sketches.md)). A
 //! row whose sketch merges needs its holder's arena, and the source's bytes.
 
@@ -141,7 +141,7 @@ pub fn sketch_in<'a>(w: &[u64], bytes: &'a [u8]) -> &'a [u8] {
     }
 }
 
-/// `row`'s sketches in its holder's `bytes`, in aggregate order: what a run record holds.
+/// `row`'s sketches in its holder's `bytes`, in aggregate order: what a run's group holds.
 pub fn row_sketches<'a>(
     aggs: &'a [Agg],
     row: &'a [u64],

@@ -10,8 +10,8 @@
 //!
 //! Spilled groups pass by complete, once a merge, in canonical key order. A round [`offer`]s
 //! each to a bounded max-heap of `keep` groups, which holds their records in an arena
-//! ([`arena_bytes`]): framed as a run's are, each key after its length ([`FRAMING`]), and the
-//! state a row's words ([`put_words`]). The records it keeps are output as they are, so the
+//! ([`arena_bytes`]): each its key after the key's length, its row's words ([`put_words`]),
+//! then its sketches ([`record_len`]). The records it keeps are output as they are, so the
 //! runs are read once.
 //! The arena holds `keep` records with keys of planned length ([`STRING_BYTES`] a string part)
 //! and two with longest keys. Longer keys leave room for fewer: a round then keeps the first
@@ -21,11 +21,10 @@
 use core::cmp::Ordering;
 
 use crate::agg::float_key;
-use crate::bytes::le_u64;
+use crate::bytes::{le_u32, le_u64};
 use crate::heap::{sift_down, sift_up};
 use crate::key::{self, Layout};
 use crate::pack::{Packing, MAX_FIXED};
-use crate::run;
 use crate::schema::Schema;
 use crate::table::{retain_ids, GroupTable};
 
@@ -33,17 +32,42 @@ use crate::table::{retain_ids, GroupTable};
 /// take more rounds, each a pass over the runs.
 const STRING_BYTES: usize = 64;
 
-/// How a rank's records frame their keys: each after its length, as a kept key is a table's,
-/// or for pairs a folded group's, whose length is not a run's.
-pub(crate) const FRAMING: run::Key = run::Key::Varies { max: usize::MAX };
+/// The length of a kept group's record: its key's length (a little-endian `u32`) and its `key`
+/// bytes, its row's words, `state` bytes ([`put_words`]), then its sketches' encodings,
+/// `sketch_bytes`. Every key goes after its length, as a kept key is a table's, or for pairs a
+/// folded group's, whose length is not a run's.
+pub(crate) fn record_len(key: usize, state: usize, sketch_bytes: usize) -> usize {
+    4 + key + state + sketch_bytes
+}
 
-/// What a rank's records hold: a row of `row_words` words and `sketches` sketches.
-pub(crate) fn shape(row_words: usize, sketches: usize) -> run::Shape {
-    run::Shape {
-        key: FRAMING,
-        state: 8 * row_words,
-        sketches,
+/// Write the record of `key`, `state` and `sketches` over `out`, which is its length.
+fn put_record<'a>(
+    out: &mut [u8],
+    key: &[u8],
+    state: &[u8],
+    sketches: impl Iterator<Item = &'a [u8]>,
+) {
+    let (len, rest) = out.split_at_mut(4);
+    len.copy_from_slice(&(key.len() as u32).to_le_bytes());
+    let (key_bytes, rest) = rest.split_at_mut(key.len());
+    key_bytes.copy_from_slice(key);
+    let (state_bytes, mut rest) = rest.split_at_mut(state.len());
+    state_bytes.copy_from_slice(state);
+    for sketch in sketches {
+        let (into, after) = rest.split_at_mut(sketch.len());
+        into.copy_from_slice(sketch);
+        rest = after;
     }
+}
+
+/// The key of a kept group's record.
+pub(crate) fn record_key(record: &[u8]) -> &[u8] {
+    &record[4..][..le_u32(record, 0) as usize]
+}
+
+/// The row's words and the sketches of a kept group's record of rows of `row_words` words.
+pub(crate) fn record_parts(record: &[u8], row_words: usize) -> (&[u8], &[u8]) {
+    record[4 + le_u32(record, 0) as usize..].split_at(8 * row_words)
 }
 
 /// `row`'s words as a rank's record holds them, in `out`'s first `8 * row.len()` bytes.
@@ -247,7 +271,7 @@ fn sift_key(t: &GroupTable, ties: Ties, heap: &mut [u32], i: usize) {
     sift_down(heap, i, less);
 }
 
-/// A group a spilled rank keeps: its count, and where its run record lies in the arena.
+/// A group a spilled rank keeps: its count, and where its record lies in the arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kept {
     count: u64,
@@ -256,7 +280,7 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    /// Its run record, in the rank's arena.
+    /// Its record, in the rank's arena.
     pub(crate) fn record(self, arena: &[u8]) -> &[u8] {
         &arena[self.at..][..self.len]
     }
@@ -317,8 +341,8 @@ pub(crate) fn arena_bytes(
 ) -> Option<usize> {
     let planned = out.key_fixed() + STRING_BYTES * out.string_parts();
     let record = |key: usize| {
-        let fixed = run::record_len(FRAMING, 0, 8 * row_words, 0);
-        key.checked_add(fixed)?.checked_add(sketch_bytes)
+        key.checked_add(record_len(0, 8 * row_words, 0))?
+            .checked_add(sketch_bytes)
     };
     keep.checked_mul(record(planned)?)?
         .checked_add(record(out.max_key_bytes())?.checked_mul(2)?)
@@ -337,7 +361,7 @@ pub(crate) fn offer<'s>(
 ) {
     let (ties, group) = (top.ties, (count, key));
     if let Some(low) = round.low {
-        let low_key = run::key(&top.arena[..low.len], FRAMING);
+        let low_key = record_key(&top.arena[..low.len]);
         if rank(ties, group, (low.count, low_key)).is_le() {
             return;
         }
@@ -347,7 +371,7 @@ pub(crate) fn offer<'s>(
         return;
     }
     let sketch_bytes = sketches.clone().map(<[u8]>::len).sum();
-    let len = run::record_len(FRAMING, key.len(), state.len(), sketch_bytes);
+    let len = record_len(key.len(), state.len(), sketch_bytes);
     let at = match round.len == need {
         true => {
             let last = pop(top, round);
@@ -366,7 +390,7 @@ pub(crate) fn offer<'s>(
         return;
     };
     // `len` bytes at `at` are free, so the record fits exactly.
-    run::put(&mut top.arena[at..][..len], FRAMING, key, state, sketches);
+    put_record(&mut top.arena[at..][..len], key, state, sketches);
     top.kept[round.len] = Kept { count, at, len };
     round.len += 1;
     sift_up(
@@ -403,15 +427,15 @@ pub(crate) fn end_round(top: &mut Top, round: &mut Round) -> bool {
 /// Kept group `i`, as a count and a key.
 fn entry<'k>(top: &'k Top, i: usize) -> (u64, &'k [u8]) {
     let kept = top.kept[i];
-    (kept.count, run::key(kept.record(top.arena), FRAMING))
+    (kept.count, record_key(kept.record(top.arena)))
 }
 
 /// The heap order: `a` nearer the top when it ranks after `b`.
 fn later<'k>(ties: Ties<'k>, arena: &'k [u8]) -> impl Fn(Kept, Kept) -> bool + 'k {
     move |a: Kept, b: Kept| {
         let (a, b) = (
-            (a.count, run::key(a.record(arena), FRAMING)),
-            (b.count, run::key(b.record(arena), FRAMING)),
+            (a.count, record_key(a.record(arena))),
+            (b.count, record_key(b.record(arena))),
         );
         rank(ties, a, b).is_gt()
     }
@@ -644,13 +668,13 @@ mod tests {
             }
             for kept in &top.kept[..round.kept()] {
                 let record = kept.record(top.arena);
-                let parts = run::parts(record, 0, shape(1, 0));
+                let (state, sketches) = record_parts(record, 1);
                 let mut row = [0];
-                get_words(&record[parts.state], &mut row);
-                let key = run::key(record, FRAMING);
+                get_words(state, &mut row);
+                let key = record_key(record);
                 let group = groups.iter().find(|g| g.2 == key).expect("an offered key");
                 assert_eq!(row, [group.0], "the record's row");
-                assert_eq!(parts.end, record.len(), "a whole record");
+                assert!(sketches.is_empty(), "a whole record");
                 keys.push(key.to_vec());
             }
             if end_round(&mut top, &mut round) {
@@ -678,7 +702,7 @@ mod tests {
             // The planned arena, and the least one: two records of these keys' longest, which
             // takes rounds.
             let longest = groups.iter().map(|g| g.2.len()).max().unwrap_or(0);
-            let least = 2 * run::record_len(FRAMING, longest, 8, 0);
+            let least = 2 * record_len(longest, 8, 0);
             for arena in [arena_bytes(&schema, 1, 0, keep).unwrap(), least] {
                 let (got, rounds) = spilled(order, &groups, keep, arena);
                 assert_eq!(

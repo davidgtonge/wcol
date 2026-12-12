@@ -118,7 +118,7 @@ pub struct Slot {
 
 impl Slot {
     /// The sketch in `range` of its holder's bytes, which a `u32` reaches (a frame's payload, a
-    /// run record's sketches): nothing to grow into.
+    /// run group's sketches): nothing to grow into.
     pub fn of(range: core::ops::Range<usize>) -> Self {
         Self {
             at: range.start as u32,

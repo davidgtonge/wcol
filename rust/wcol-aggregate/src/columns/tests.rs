@@ -328,6 +328,50 @@ fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
 }
 
 #[test]
+fn a_gathered_column_holds_what_each_groups_states_put_there() {
+    let mut rng = Rng::new(43);
+    for shared in [[false; 6], SHARED] {
+        let layout = Layout::new(&AGGS, &shared);
+        let groups = 40;
+        let mut c = Columns::new(&layout, groups, Widths::Narrowest).unwrap();
+        c.extend(groups);
+        let mut arena = Arena::new(0).unwrap();
+        // A third of the groups take no values: their MIN and MAX hold their identities.
+        for _ in 0..200 {
+            let g = 3 * rng.below(groups as u64 / 3) as u32;
+            let row = partial(1 + rng.below(9), value(&mut rng) >> rng.below(64));
+            loop {
+                match c.merge(&[g], &row, &mut arena, &[]).unwrap() {
+                    Merged::All => break,
+                    Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, groups).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let mut widths = vec![0; c.columns()];
+        c.widths(&mut widths);
+        let ids: Vec<u32> = (0..groups as u32)
+            .rev()
+            .step_by(2)
+            .chain([7, 7, 0])
+            .collect();
+        let (mut row, mut state) = (vec![0; c.row_words()], vec![0; Layout::state_len(&widths)]);
+        let mut at = 0;
+        for (column, &w) in widths.iter().enumerate() {
+            let w = usize::from(w);
+            let mut gathered = vec![0xa5; ids.len() * w];
+            c.gather(column, &ids, &mut gathered);
+            for (&id, got) in ids.iter().zip(gathered.chunks_exact(w)) {
+                c.row(id as usize, &mut row);
+                assert!(layout.put_state(&widths, &row, &mut state));
+                assert_eq!(got, &state[at..at + w], "column {column}, group {id}");
+            }
+            at += w;
+        }
+    }
+}
+
+#[test]
 fn a_merges_run_holds_any_group_its_inputs_make() {
     // Columns: COUNT(*)'s count, then SUM's count and value, MIN's count and value, and a
     // float sum's words.

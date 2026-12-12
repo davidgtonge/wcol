@@ -210,6 +210,8 @@ trait Value: Copy + Ord {
     const GREATEST: Self;
     fn get(self) -> i128;
     fn fit(v: i128) -> Option<Self>;
+    /// This value little-endian, over `out`, which is its width.
+    fn put_le(self, out: &mut [u8]);
 
     /// What a state of `op` that has seen no values holds.
     fn identity(op: Op) -> Self {
@@ -235,6 +237,10 @@ macro_rules! values {
             fn fit(v: i128) -> Option<Self> {
                 <$t>::try_from(v).ok()
             }
+            #[inline]
+            fn put_le(self, out: &mut [u8]) {
+                out.copy_from_slice(&self.to_le_bytes());
+            }
         }
     )*};
 }
@@ -253,6 +259,10 @@ impl Value for u64 {
     #[inline]
     fn fit(v: i128) -> Option<Self> {
         (0..=i128::from(MAX_COUNT)).contains(&v).then_some(v as u64)
+    }
+    #[inline]
+    fn put_le(self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
     }
 }
 
@@ -646,6 +656,30 @@ impl Columns {
         }
     }
 
+    /// Column `c`'s values of groups `ids`, at its width, little-endian and end to end in `out`:
+    /// a run block's region of the column ([`crate::run`]). An empty MIN or MAX state goes as
+    /// 0, as [`Layout::put_state`] writes it.
+    pub(crate) fn gather(&self, c: usize, ids: &[u32], out: &mut [u8]) {
+        let count = match self.layout.ops[c] {
+            Op::Min | Op::Max => self.layout.places.iter().find_map(|&place| match place {
+                Place::Int { count, value } if value == c => Some(&self.stores[count]),
+                _ => None,
+            }),
+            _ => None,
+        };
+        match (&self.stores[c], count) {
+            (Store::Values(v), None) => each!(v, v => gather(v, ids, out)),
+            (Store::Values(v), Some(count)) => each!(v, v => gather_seen(v, count, ids, out)),
+            (Store::Words(w), _) => {
+                for (to, &id) in out.chunks_exact_mut(16).zip(ids) {
+                    let words = &w[at_words(id as usize)];
+                    to[..8].copy_from_slice(&words[0].to_le_bytes());
+                    to[8..].copy_from_slice(&words[1].to_le_bytes());
+                }
+            }
+        }
+    }
+
     /// Group `id`'s count in the state whose words start at `word`.
     pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
         let a = self.layout.at.iter().position(|&w| w == word);
@@ -966,6 +1000,24 @@ impl Columns {
 }
 
 /// Where a group's state lies in a column of words.
+/// The values of groups `ids`, little-endian and end to end in `out`.
+fn gather<T: Value>(v: &[T], ids: &[u32], out: &mut [u8]) {
+    for (to, &id) in out.chunks_exact_mut(size_of::<T>()).zip(ids) {
+        v[id as usize].put_le(to);
+    }
+}
+
+/// As [`gather`], but 0 for each group `count` says has seen no values.
+fn gather_seen<T: Value>(v: &[T], count: &Store, ids: &[u32], out: &mut [u8]) {
+    for (to, &id) in out.chunks_exact_mut(size_of::<T>()).zip(ids) {
+        let value = match count.int(id as usize) {
+            0 => T::ZERO,
+            _ => v[id as usize],
+        };
+        value.put_le(to);
+    }
+}
+
 fn at_words(g: usize) -> Range<usize> {
     2 * g..2 * g + 2
 }

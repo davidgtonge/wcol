@@ -123,7 +123,7 @@ enum Keys {
     /// (int, float), as [`grouped_schema`].
     Numeric,
     /// (string, int, string), as [`string_schema`]: NULLs and empty strings, values sharing
-    /// prefixes, and now and then a value of 3,000 bytes, so run records vary in length.
+    /// prefixes, and now and then a value of 3,000 bytes, so run blocks vary in what they hold.
     Strings,
 }
 
@@ -1032,15 +1032,16 @@ fn host_run(
     panic!("not finished after {MAX_STEPS} steps");
 }
 
-/// A config whose spill writes and merge reads are `io` bytes more than one longest run record.
-/// Numeric keys make every record one length, so most `io` cut records at block ends. The key
+/// A config whose spill writes and merge reads are `io` bytes more than a run's header and a
+/// block of one longest group. Numeric keys make every group one length, so most `io` cut blocks
+/// at buffer ends. The key
 /// and sketch arenas hold `groups` longest keys and sketches, or 4 MiB if less (every test's
 /// keys and sketches fit that easily), so groups run out first; the cap keeps string schemas,
 /// with 64 KiB longest keys, and sketches, 16 KiB longest, small.
 fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize) -> Config {
     let (max_key, max_sketches) = (schema.max_key_bytes(), schema.max_sketch_bytes());
     let arena = |longest: usize| groups.saturating_mul(longest).min(4 << 20).max(longest);
-    let record = Config::min_io_bytes(&schema);
+    let least = Config::min_io_bytes(&schema);
     Config {
         inputs,
         frame_bytes: MAX_FRAME,
@@ -1051,7 +1052,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
         growth_factor: 2,
         key_bytes: arena(max_key),
         sketch_bytes: arena(max_sketches),
-        io_bytes: record.saturating_add(io),
+        io_bytes: least.saturating_add(io),
         fan_in,
         max_runs: 10_000,
         limit: Limit::default(),
@@ -1208,12 +1209,8 @@ fn a_corrupt_run_fails_the_reducer() {
         run_tampered(c, vec![bytes.clone()], 3, 1_000, NEVER, tamper, AS_ASKED)
     };
     assert!(attempt(INTACT).is_ok());
-    // Run 0's header or records, changed in place: the run keeps its length.
-    fn key_len(b: &mut [u8], len: fn(usize, usize) -> usize) {
-        let len = len(b.len(), state_bytes(b)) as u32;
-        b[HEADER..HEADER + 4].copy_from_slice(&len.to_le_bytes());
-    }
-    let cases: [(Tamper, &str); 5] = [
+    // Run 0's header or blocks, changed in place: the run keeps its length.
+    let cases: [(Tamper, &str); 4] = [
         (
             |run, b| {
                 if run == 0 {
@@ -1225,60 +1222,69 @@ fn a_corrupt_run_fails_the_reducer() {
         (
             |run, b| {
                 if run == 0 {
-                    key_len(b, |_, _| u32::MAX as usize)
+                    set_payload(b, HEADER, u32::MAX);
                 }
             },
-            "a key longer than any",
-        ),
-        (
-            // Header, then length, key, states and check: one byte more than the run holds.
-            |run, b| {
-                if run == 0 {
-                    key_len(b, |len, state| len + 1 - HEADER - 8 - state)
-                }
-            },
-            "a record past the run's end",
+            "a block longer than a buffer holds",
         ),
         (
             |run, b| {
                 if run == 0 {
-                    b[HEADER + 5] ^= 1;
+                    let last = blocks(b).pop().unwrap();
+                    set_payload(b, last.start, (last.len() - BLOCK_HEAD + 1) as u32);
                 }
             },
-            "a changed bit that still parses",
+            "a block past the run's end",
         ),
         (
-            // Each record passes its check: only the order gives the second away.
             |run, b| {
                 if run == 0 {
-                    let first = HEADER..HEADER + 8 + key_of(b) + state_bytes(b);
-                    b.copy_within(first.clone(), first.end);
+                    b[HEADER + BLOCK_HEAD + 5] ^= 1;
                 }
             },
-            "a record repeating the one before it",
+            "a changed bit of a block",
         ),
     ];
     for (tamper, case) in cases {
         assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
     }
+    // Run 0's second block a copy of its first: each block passes its check, so only the
+    // order gives the second away. Numeric groups, a few a block, make runs of many blocks of
+    // one length.
+    let repeat: Tamper = |run, b| {
+        if run == 0 {
+            let blocks = blocks(b);
+            let (first, second) = (blocks[0].clone(), blocks[1].clone());
+            assert_eq!(first.len(), second.len());
+            b.copy_within(first, second.start);
+        }
+    };
+    let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
+    let c = config(Keys::Numeric.schema(), 1, 20, 0, 4);
+    let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, repeat, AS_ASKED);
+    assert_eq!(
+        got.err(),
+        Some(Error::CorruptRun(0)),
+        "a block repeating the one before it"
+    );
 }
 
 #[test]
-fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
-    // The last record of run 0 changed: found only after earlier records of the run were taken
-    // from its block, or after refills.
+fn a_corrupt_block_past_the_first_is_caught_in_the_merge() {
+    // The last byte of run 0 changed: found only once earlier groups of the run were taken,
+    // from its earlier blocks or from the last block's buffer.
     let last: Tamper = |run, b| {
         if run == 0 {
             *b.last_mut().unwrap() ^= 1;
         }
     };
-    // Numeric records through blocks of under two records: the last one arrives after refills.
+    // Numeric groups through buffers of under two groups: the last block arrives after refills.
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 100, 4);
     let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, last, AS_ASKED);
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "after refills");
-    // A string-keyed run that fits one block: the last record follows others in it.
+    // A string-keyed run that fits one buffer: the last block follows others in it.
     let (bytes, _) = input(&mut rng, Keys::Strings, 2, 100, 400);
     let mut c = config(Keys::Strings.schema(), 1, 20, 0, 4);
     c.key_bytes = Keys::Strings.schema().max_key_bytes();
@@ -1290,26 +1296,35 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
 /// each of its eight state columns (COUNT's count, each integer SUM and MAX's count and value,
 /// and the three float states).
 const HEADER: usize = 8 + 2 * 8;
+/// Bytes of a block's head: its check, group count, payload length and encoding.
+const BLOCK_HEAD: usize = 13;
 
-/// Bytes of a group's states in the run `b`, as its header's widths give them.
-fn state_bytes(b: &[u8]) -> usize {
-    b[4..HEADER - 4].chunks(2).map(|c| usize::from(c[1])).sum()
+/// Where each block of the run `b` lies.
+fn blocks(b: &[u8]) -> Vec<core::ops::Range<usize>> {
+    let mut at = HEADER;
+    core::iter::from_fn(|| {
+        let payload = u32::from_le_bytes(b.get(at + 8..at + 12)?.try_into().unwrap());
+        let block = at..at + BLOCK_HEAD + payload as usize;
+        at = block.end;
+        Some(block)
+    })
+    .collect()
 }
 
-/// The length of the key of the first record of `b`, a run of keys that vary.
-fn key_of(b: &[u8]) -> usize {
-    u32::from_le_bytes(b[HEADER..HEADER + 4].try_into().unwrap()) as usize
+/// Make the block at `at` say its payload is `len` bytes.
+fn set_payload(b: &mut [u8], at: usize, len: u32) {
+    b[at + 8..at + 12].copy_from_slice(&len.to_le_bytes());
 }
 
 #[test]
 fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
-    // Numeric records through blocks of a longest record: a read from an earlier offset gives
-    // bytes that fail their record's check, or, were they a record's, its order.
-    let record = Config::min_io_bytes(&Keys::Numeric.schema());
+    // Numeric groups through buffers of a longest block: a read from an earlier offset gives
+    // bytes that fail their block's check, or, were they a block's, its order.
+    let least = Config::min_io_bytes(&Keys::Numeric.schema());
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 0, 4);
-    assert_eq!(c.io_bytes, record);
+    assert_eq!(c.io_bytes, least);
     let attempt = |read_at: ReadAt| {
         run_tampered(
             c.clone(),
@@ -1324,9 +1339,9 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
     assert!(attempt(AS_ASKED).is_ok());
     // Run 0's reads after its second read the second's bytes again.
     let replay: ReadAt = |run, offset| {
-        let record = Config::min_io_bytes(&Keys::Numeric.schema());
-        match run == 0 && offset > record {
-            true => record,
+        let least = Config::min_io_bytes(&Keys::Numeric.schema());
+        match run == 0 && offset > least {
+            true => least,
             false => offset,
         }
     };
@@ -2544,7 +2559,7 @@ fn approx_distinct_matches_the_oracle_resident_and_spilled() {
         assert_eq!(tags, if pairs { [].into() } else { [0, 1].into() });
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         // (groups, io, fan_in, max_chunk, least arena): resident, whole and fragmented;
-        // spilled into one final pass; into several, records cut at every block; and spilled
+        // spilled into one final pass; into several, blocks cut at every buffer; and spilled
         // for want of sketch bytes, the arena holding only one row's longest sketches.
         let cases = [
             (1_000, 64, 8, 1 << 20, false),
@@ -3018,7 +3033,7 @@ fn a_start_outside_one_to_groups_is_invalid() {
 }
 
 #[test]
-fn a_config_below_the_longest_key_or_record_is_invalid() {
+fn a_config_below_the_longest_key_or_block_is_invalid() {
     let schema = Keys::Strings.schema();
     let fits = config(schema.clone(), 1, 4, 0, 2);
     assert!(Reducer::bytes_for(&fits).is_ok());

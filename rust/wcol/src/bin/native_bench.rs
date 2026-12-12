@@ -498,12 +498,15 @@ macro_rules! spill {
         let volume = |runs: u64, records: u64, bytes: u64| {
             json!({ "runs": runs, "records": records, "bytes": bytes })
         };
+        let triggers = |t: [u64; 4]| {
+            json!({ "groups": t[0], "keys": t[1], "sketches": t[2], "widen": t[3] })
+        };
         json!({
             "spilled": volume(s.spilled.runs, s.spilled.records, s.spilled.bytes),
             "merged": volume(s.merged.runs, s.merged.records, s.merged.bytes),
             "read": volume(s.read.runs, s.read.records, s.read.bytes),
-            "refused": s.refused,
-            "at_size": s.at_size,
+            "refused": triggers([s.refused.groups, s.refused.keys, s.refused.sketches, s.refused.widen]),
+            "at_size": triggers([s.at_size.groups, s.at_size.keys, s.at_size.sketches, s.at_size.widen]),
             "blocks_refused": s.blocks_refused,
             "final_passes": s.final_passes,
             "output_keys": s.output_keys,
@@ -595,6 +598,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
         "widenings": pipeline.reduce.widenings,
         "widen_ms": ns(pipeline.reduce.widen_ns),
+        "refits": pipeline.reduce.refits,
         "release_ms": ns(pipeline.reduce.release_ns),
         "output_ms": ns(pipeline.reduce.output_ns),
         "finalize_ms": ns(pipeline.reduce.finalize_ns),

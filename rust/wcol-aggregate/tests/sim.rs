@@ -920,7 +920,7 @@ fn host_run(
                     stats.passes = spill.merged.runs + spill.final_passes;
                     stats.pass_inputs = spill.read.runs;
                     stats.blocks_refused = spill.blocks_refused;
-                    (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size);
+                    (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size.total());
                     stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
                     stats.widenings = r.stats().widenings;

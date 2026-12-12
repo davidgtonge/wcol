@@ -369,6 +369,8 @@ pub struct ReduceStats {
     /// [`grow_ns`].
     pub widenings: u64,
     pub widen_ns: u64,
+    /// Widenings of an empty table that held too few bytes for them, which gave up room to fit.
+    pub refits: u64,
     pub release_ns: u64,
     pub output_ns: u64,
     pub finalize_ns: u64,
@@ -413,6 +415,7 @@ impl ReduceStats {
         self.grow_reindex_ns += other.grow_reindex_ns;
         self.widenings += other.widenings;
         self.widen_ns += other.widen_ns;
+        self.refits += other.refits;
         self.release_ns += other.release_ns;
         self.output_ns += other.output_ns;
         self.finalize_ns += other.finalize_ns;
@@ -1091,7 +1094,7 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
         }
     };
     if to <= have {
-        r.stats.spill.at_size += 1;
+        *r.stats.spill.at_size.of(part) += 1;
         return spill::start_spill(r, Then::Receive);
     }
     let (t, packing) = (&r.table, r.config.schema.packing());
@@ -1130,7 +1133,7 @@ fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     }
     let need = widened_held(r, w)?;
     if need > r.dims.most_held {
-        r.stats.spill.at_size += 1;
+        r.stats.spill.at_size.widen += 1;
         return spill::start_spill(r, Then::Receive);
     }
     let temporary = r.table.states().column_bytes(w.column);
@@ -1164,6 +1167,7 @@ fn widened_held(r: &Reducer, w: Widen) -> Result<usize, Error> {
 /// which the floor holds at any widths.
 fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if widened_held(r, w)? > r.held {
+        r.stats.refits += 1;
         r.charge(Charge::Release);
         let oom = |_| Error::OutOfMemory;
         table::release(&mut r.table).map_err(oom)?;
@@ -1547,8 +1551,12 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 return Err(Error::Io(op));
             };
             match (growth, r.phase) {
-                (Growth::Table { .. } | Growth::Widen(_), _) => {
-                    r.stats.spill.refused += 1;
+                (Growth::Table { part, .. }, _) => {
+                    *r.stats.spill.refused.of(part) += 1;
+                    spill::start_spill(r, Then::Receive)?;
+                }
+                (Growth::Widen(_), _) => {
+                    r.stats.spill.refused.widen += 1;
                     spill::start_spill(r, Then::Receive)?;
                 }
                 (Growth::Blocks(_), Phase::Opening { then }) => {

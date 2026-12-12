@@ -69,7 +69,7 @@ use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next, Shape};
 use crate::schema::{Keys, Schema};
-use crate::table::{self, clear, GroupTable};
+use crate::table::{self, clear, GroupTable, Part};
 use crate::{
     filled, issue, output, AfterSeal, Error, Group, Growth, Io, Merge, Phase, Reducer, Run, Sink,
     Source, Stage, Then,
@@ -86,11 +86,11 @@ pub struct SpillStats {
     /// Runs passes read, each once a pass: the groups taken from them and the bytes read.
     pub read: Volume,
     /// Spills started while receiving because the host refused to grow the table.
-    pub refused: u64,
+    pub refused: Triggers,
     /// Spills started while receiving because the table was already at its planned size.
     /// The rest of `spilled.runs` are resident groups spilled once the streams end, the host
     /// having refused the merge blocks to keep them.
-    pub at_size: u64,
+    pub at_size: Triggers,
     /// Passes the host refused merge blocks for, which merged the runs the blocks they held
     /// took: fewer than `fan_in`, in more passes.
     pub blocks_refused: u64,
@@ -102,6 +102,38 @@ pub struct SpillStats {
     /// The most bytes this reducer's sealed runs held at once, before discards. Summed across
     /// reducers, an upper bound on what they held at once.
     pub peak_run_bytes: u64,
+}
+
+/// Spills started while receiving, by what the full table needed: room for more groups, key
+/// bytes or sketch bytes, or a wider state column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Triggers {
+    pub groups: u64,
+    pub keys: u64,
+    pub sketches: u64,
+    pub widen: u64,
+}
+
+impl Triggers {
+    pub fn total(&self) -> u64 {
+        self.groups + self.keys + self.sketches + self.widen
+    }
+
+    /// The spills for want of the table's `part`.
+    pub(crate) fn of(&mut self, part: Part) -> &mut u64 {
+        match part {
+            Part::Groups => &mut self.groups,
+            Part::Keys => &mut self.keys,
+            Part::Sketches => &mut self.sketches,
+        }
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.groups += other.groups;
+        self.keys += other.keys;
+        self.sketches += other.sketches;
+        self.widen += other.widen;
+    }
 }
 
 /// Runs, groups (`records`) and bytes.
@@ -117,8 +149,8 @@ impl SpillStats {
         self.spilled.absorb(other.spilled);
         self.merged.absorb(other.merged);
         self.read.absorb(other.read);
-        self.refused += other.refused;
-        self.at_size += other.at_size;
+        self.refused.absorb(other.refused);
+        self.at_size.absorb(other.at_size);
         self.blocks_refused += other.blocks_refused;
         self.final_passes += other.final_passes;
         self.output_keys += other.output_keys;

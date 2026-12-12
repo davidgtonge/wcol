@@ -1083,15 +1083,8 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let fits = |to| Ok::<_, Error>(size(to)? <= r.dims.most_held);
     let to = match fits(to)? {
         true => to,
-        false => {
-            // The table at `have` fits, so the largest size that does is in `have..to`.
-            let (mut fit, mut over) = (have, to);
-            while over - fit > 1 {
-                let mid = fit + (over - fit) / 2;
-                *(if fits(mid)? { &mut fit } else { &mut over }) = mid;
-            }
-            fit
-        }
+        // The table at `have` fits.
+        false => largest(have, to, fits)?,
     };
     if to <= have {
         *r.stats.spill.at_size.of(part) += 1;
@@ -1131,7 +1124,7 @@ fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if r.table.is_empty() {
         return refit(r, w);
     }
-    let need = widened_held(r, w)?;
+    let need = widened_held(r, w, r.table.capacity(Part::Groups))?;
     if need > r.dims.most_held {
         r.stats.spill.at_size.widen += 1;
         return spill::start_spill(r, Then::Receive);
@@ -1148,41 +1141,75 @@ fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     Ok(())
 }
 
-/// The bytes the table and `ws.order` hold once `w` widens its column. `Overflow` when no
-/// width holds what the row needs, which the merge has ruled out.
-fn widened_held(r: &Reducer, w: Widen) -> Result<usize, Error> {
+/// The bytes the table and `ws.order` hold once `w` widens its column, with room for `groups`
+/// and its arenas as they are. `Overflow` when no width holds what the row needs, which the
+/// merge has ruled out.
+fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
     let t = &r.table;
     let state_bytes = t.states().widened_bytes(w);
     let state_bytes = state_bytes.ok_or(Error::Aggregate(AggError::Overflow))?;
-    let table = (
-        t.capacity(Part::Groups),
-        t.capacity(Part::Keys),
-        t.capacity(Part::Sketches),
-    );
+    let table = (groups, t.capacity(Part::Keys), t.capacity(Part::Sketches));
     held(&r.config, table, state_bytes).map_err(|_| Error::Internal("a widening's size"))
 }
 
-/// Widen a column of the empty table's states, which needs no temporary bytes: in place when
-/// the table then holds no more than the reducer does, or else reopened at its opening size,
-/// which the floor holds at any widths.
+/// Widen a column of the empty table's states, which needs no temporary bytes. A spill empties
+/// the table but keeps the room it holds: when the wider column would take the table past what
+/// the reducer holds, the table first gives up the fewest groups that make it fit, its key and
+/// sketch arenas kept. Only when those leave too little at its opening groups does it reopen
+/// at its opening size, which the floor holds at any widths.
 fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
-    if widened_held(r, w)? > r.held {
-        r.stats.refits += 1;
-        r.charge(Charge::Release);
-        let oom = |_| Error::OutOfMemory;
-        table::release(&mut r.table).map_err(oom)?;
-        let (groups, keys, sketches) = opening(&r.config, &r.config.schema);
-        r.ws.order = Box::default();
-        r.ws.order = filled(groups, 0).map_err(oom)?;
-        for (part, to) in [
-            (Part::Groups, groups),
-            (Part::Keys, keys),
-            (Part::Sketches, sketches),
-        ] {
-            table::grow(&mut r.table, part, to).map_err(oom)?;
+    let have = r.table.capacity(Part::Groups);
+    let fits = |groups| Ok::<_, Error>(widened_held(r, w, groups)? <= r.held);
+    if fits(have)? {
+        return widen(r, w);
+    }
+    let (least, ..) = opening(&r.config, &r.config.schema);
+    let shrunk = match least < have && fits(least)? {
+        true => Some(largest(least, have, fits)?),
+        false => None,
+    };
+    r.stats.refits += 1;
+    r.charge(Charge::Release);
+    match shrunk {
+        Some(groups) => {
+            let oom = |_| Error::OutOfMemory;
+            table::shrink_groups(&mut r.table, groups).map_err(oom)?;
+            r.ws.order = Box::default();
+            r.ws.order = filled(groups, 0).map_err(oom)?;
         }
+        None => reopen(r)?,
     }
     widen(r, w)
+}
+
+/// Release the empty table and open it again at its opening size.
+fn reopen(r: &mut Reducer) -> Result<(), Error> {
+    let oom = |_| Error::OutOfMemory;
+    table::release(&mut r.table).map_err(oom)?;
+    let (groups, keys, sketches) = opening(&r.config, &r.config.schema);
+    r.ws.order = Box::default();
+    r.ws.order = filled(groups, 0).map_err(oom)?;
+    for (part, to) in [
+        (Part::Groups, groups),
+        (Part::Keys, keys),
+        (Part::Sketches, sketches),
+    ] {
+        table::grow(&mut r.table, part, to).map_err(oom)?;
+    }
+    Ok(())
+}
+
+/// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not.
+fn largest(
+    mut fit: usize,
+    mut over: usize,
+    fits: impl Fn(usize) -> Result<bool, Error>,
+) -> Result<usize, Error> {
+    while over - fit > 1 {
+        let mid = fit + (over - fit) / 2;
+        *(if fits(mid)? { &mut fit } else { &mut over }) = mid;
+    }
+    Ok(fit)
 }
 
 /// Widen a column of the table's states, as the host granted or an empty table refits.

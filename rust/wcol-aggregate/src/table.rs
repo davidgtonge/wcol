@@ -150,6 +150,19 @@ impl Keys {
         }
     }
 
+    /// Room for `groups` groups' keys of an empty store, and no more: their offsets and hashes,
+    /// or for packed keys the keys, freed and then allocated again, so the two are never held
+    /// at once. A key arena keeps its room.
+    fn shrink_groups(&mut self, groups: usize) -> Result<(), ConfigError> {
+        match self {
+            Keys::Fixed { bytes, .. } => *bytes = Vec::new(),
+            Keys::Var {
+                offsets, hashes, ..
+            } => (*offsets, *hashes) = (Vec::new(), Vec::new()),
+        }
+        self.grow_groups(groups)
+    }
+
     /// Bytes the keys of `groups` groups use.
     fn used(&self) -> usize {
         match self {
@@ -941,6 +954,31 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, 
     }
 }
 
+/// Give the empty table room for `to` groups, fewer than it has, its key and sketch arenas
+/// kept: what an emptied table gives up so that a column widens within the bytes it holds.
+/// A refusal leaves the table with too little room to be used again, which holds because
+/// `OutOfMemory` ends its reducer.
+pub(crate) fn shrink_groups(t: &mut GroupTable, to: usize) -> Result<(), ConfigError> {
+    debug_assert!(
+        t.is_empty() && to <= t.groups,
+        "shrank a table holding groups"
+    );
+    let slots = slot_count(to).ok_or(ConfigError::TooLarge)?;
+    // Each buffer is freed before its smaller one is allocated: nothing in them is kept.
+    t.states.release();
+    t.states.reserve(to)?;
+    t.keys.shrink_groups(to)?;
+    t.groups = to;
+    if slots < t.index.tags.len() {
+        t.index = Index {
+            tags: Vec::new(),
+            ids: Vec::new(),
+        };
+        t.index = Index::new(slots)?;
+    }
+    Ok(())
+}
+
 /// Widen a column to take what [`Consumed::Narrow`] stopped at, keeping its room for the
 /// table's groups ([`Columns::widen`]): its old values are held beside the new while they are
 /// copied, unless the table is empty.
@@ -1382,6 +1420,31 @@ mod tests {
             }
             upsert(&mut t, rows.all()).unwrap();
             let mut fresh = open(64, 64 * 20, 0, &AGGS, &packing).unwrap();
+            upsert(&mut fresh, rows.all()).unwrap();
+            assert_eq!(unpacked(&t, &packing), unpacked(&fresh, &packing));
+        }
+    }
+
+    /// A refit gives up groups of its emptied table ([`shrink_groups`]), keeping its key arena:
+    /// it then holds keys as a new table of that many groups does, canonical or packed.
+    #[test]
+    fn a_shrunk_table_behaves_like_a_new_one() {
+        let inputs = [
+            (CANONICAL.clone(), input(13, 500, 40)),
+            (packed(), canonical_input(13, 500, 40)),
+        ];
+        for (packing, rows) in inputs {
+            let mut t = open(128, 64 * 20, 0, &AGGS, &packing).unwrap();
+            upsert(&mut t, rows.batch(0..100)).unwrap();
+            let keys = t.capacity(Part::Keys);
+            clear(&mut t);
+            shrink_groups(&mut t, 48).unwrap();
+            assert_eq!(t.capacity(Part::Groups), 48);
+            if packing == CANONICAL {
+                assert_eq!(t.capacity(Part::Keys), keys);
+            }
+            upsert(&mut t, rows.all()).unwrap();
+            let mut fresh = open(48, 64 * 20, 0, &AGGS, &packing).unwrap();
             upsert(&mut fresh, rows.all()).unwrap();
             assert_eq!(unpacked(&t, &packing), unpacked(&fresh, &packing));
         }

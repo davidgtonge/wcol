@@ -2047,7 +2047,7 @@ fn wide_values(rng: &mut Rng, mut snap: PartialSnapshot, widths: usize) -> Parti
 /// Integer states that start at a byte widen as values of every width and sign arrive, a few
 /// keys taking most rows, NULLs among them: through grants, through refusals that spill and
 /// refit the emptied table, and within the floor's own room, under packed and canonical keys.
-/// A table that grew and then spilled refits at its opening size. Spilled groups of one width
+/// A table that grew and then spilled refits within the bytes it holds. Spilled groups of one width
 /// merge with those of another. The output is the oracle's however the host answers.
 #[test]
 fn widening_columns_match_the_oracle_through_grants_and_refusals() {

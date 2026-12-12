@@ -4,16 +4,22 @@
 //! written a buffer of whole records at a time and read through one block per merge input; a
 //! record cut off at a block's end waits, out of the heap, for the next read.
 //!
-//! A merge pass takes up to `fan_in` runs into a new run, or, once one pass can take every run
-//! and nothing is resident, into output frames. It takes as many as it holds merge blocks for,
+//! A merge pass takes up to `fan_in` runs into a new run, or, after the streams end and when one
+//! pass can take every run, into output frames. It takes as many as it holds merge blocks for,
 //! at least two: a pass that holds fewer than it would take asks the host for the rest first
 //! ([`start_pass`]), and merges with what it holds if refused. Fewer runs a pass is more passes,
-//! never a failure. The passes that finish, the table empty for good, release it first: its
-//! bytes hold merge blocks instead. A min-heap of inputs picks the next record;
-//! ties go to the oldest run, so the merge order is deterministic. Groups with equal keys are
+//! never a failure. A min-heap of inputs picks the next record; ties go to the oldest run, so
+//! the merge order is deterministic. Groups with equal keys are
 //! combined with the same [`merge_row`] that resident aggregation uses. A group goes to the
 //! sink once a different key arrives; if it does not fit the sink's buffer, the buffer is sent
 //! first. After a pass the merged runs are discarded.
+//!
+//! The groups still resident when the streams end are not written: the final pass sorts them
+//! and takes them from memory, as one more input, the newest. So a reducer writes only what its
+//! table could not hold. Kept, they hold their table's bytes, and the passes ask the host for
+//! their merge blocks. Refused, the resident groups spill as the earlier ones did, and the
+//! passes that finish, the table empty for good, release it first: its bytes hold merge blocks
+//! instead.
 //!
 //! A record's sketches are read where they lie in its merge block; a held group copies them
 //! into its own arena ([`crate::Group`]).
@@ -74,7 +80,8 @@ pub struct SpillStats {
     /// Spills started while receiving because the host refused to grow the table.
     pub refused: u64,
     /// Spills started while receiving because the table was already at its planned size.
-    /// The rest of `spilled.runs` are the resident groups spilled once the streams end.
+    /// The rest of `spilled.runs` are resident groups spilled once the streams end, the host
+    /// having refused the merge blocks to keep them.
     pub at_size: u64,
     /// Passes the host refused merge blocks for, which merged the runs the blocks they held
     /// took: fewer than `fan_in`, in more passes.
@@ -236,8 +243,8 @@ pub(crate) fn start_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
 }
 
 /// Open a merge pass over the runs the merge blocks the reducer holds take, allocating those
-/// it does not hold yet. It sends output frames only when it takes every run and no resident
-/// groups are still to be spilled; otherwise it writes a new run.
+/// it does not hold yet. It sends output frames, the resident groups merged in, only when it
+/// finishes and takes every run; otherwise it writes a new run.
 pub(crate) fn open_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
     let blocks = r.blocks.min(r.runs.len()).min(r.config.fan_in);
     let len = blocks * r.config.io_bytes;
@@ -248,26 +255,37 @@ pub(crate) fn open_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
         r.ws.merge = filled(len, 0).map_err(|_| Error::OutOfMemory)?;
     }
     let inputs = order_pass(&mut r.runs, blocks);
-    let last = matches!(then, Then::Finish) && r.table.is_empty() && inputs == r.runs.len();
-    let sink = match last {
+    let last = matches!(then, Then::Finish) && inputs == r.runs.len();
+    let (sink, resident) = match last {
         false => {
             r.stats.spill.merged.runs += 1;
-            Sink::Run {
+            let sink = Sink::Run {
                 run: new_run(r),
                 filled: 0,
                 then,
-            }
+            };
+            (sink, None)
         }
-        true => output_sink(r),
+        true => {
+            r.charge(crate::Charge::Finalize);
+            sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
+            (output_sink(r), Some(0))
+        }
     };
-    let source = Source::Runs {
+    r.phase = pass(r, runs(inputs, resident), sink);
+    Ok(())
+}
+
+/// A pass over the first `inputs` runs, and the resident groups from `resident`, from their
+/// start.
+fn runs(inputs: usize, resident: Option<usize>) -> Source {
+    Source::Runs {
         inputs,
         opened: 0,
         heap_len: 0,
+        resident,
         last: 0,
-    };
-    r.phase = pass(r, source, sink);
-    Ok(())
+    }
 }
 
 /// Output the resident groups, none of which spilled: a final pass over the table. Pairs go in
@@ -379,24 +397,38 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
             read_block(r, opened);
             return Ok(());
         }
-        Source::Runs { heap_len: 0, .. } => return drain(r, m),
         Source::Runs {
             inputs,
             opened,
             heap_len,
+            resident,
             ..
-        } => {
-            let c = r.ws.heap[0].input;
-            if take_record(r, &mut m, c)? {
-                let heap_len = advance_input(r, heap_len, c)?;
-                m.source = Source::Runs {
-                    inputs,
-                    opened,
-                    heap_len,
-                    last: c,
-                };
+        } => match first_input(r, heap_len, resident) {
+            None => return drain(r, m),
+            Some(Input::Run(c)) => {
+                if take_record(r, &mut m, c)? {
+                    let heap_len = advance_input(r, heap_len, c)?;
+                    m.source = Source::Runs {
+                        inputs,
+                        opened,
+                        heap_len,
+                        resident,
+                        last: c,
+                    };
+                }
             }
-        }
+            Some(Input::Resident(next)) => {
+                if take_resident(r, &mut m, next)? {
+                    m.source = Source::Runs {
+                        inputs,
+                        opened,
+                        heap_len,
+                        resident: Some(next + 1),
+                        last: inputs,
+                    };
+                }
+            }
+        },
         Source::Table { next } if next == r.table.len() => return drain(r, m),
         Source::Table { next } => {
             if take_resident(r, &mut m, next)? {
@@ -426,6 +458,34 @@ pub(crate) fn merge(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
     }
     r.phase = Phase::Merging(m);
     Ok(())
+}
+
+/// Where a pass over runs takes its next group from.
+enum Input {
+    /// The run at the top of the heap.
+    Run(usize),
+    /// The resident group at this place in `ws.order`.
+    Resident(usize),
+}
+
+/// The input whose next group comes first in key order, the heap's run on equal keys as it is
+/// older; none once every input is exhausted. Every run not exhausted is in the heap, as a
+/// pass waits for each read it issues.
+fn first_input(r: &Reducer, heap_len: usize, resident: Option<usize>) -> Option<Input> {
+    let resident = resident.filter(|&next| next < r.table.len());
+    let run = (heap_len > 0).then(|| r.ws.heap[0]);
+    match (run, resident) {
+        (Some(e), Some(next)) => {
+            let group = r.table.key(r.ws.order[next] as usize);
+            Some(match key::cmp(&r.ws.merge[e.key_start..e.key_end], group) {
+                Ordering::Greater => Input::Resident(next),
+                _ => Input::Run(e.input),
+            })
+        }
+        (Some(e), None) => Some(Input::Run(e.input)),
+        (None, Some(next)) => Some(Input::Resident(next)),
+        (None, None) => None,
+    }
 }
 
 /// Every input is exhausted: put the held group, then the folded one, send the buffer, then end
@@ -538,18 +598,29 @@ fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
     Ok(p.key.len())
 }
 
-/// Hold the resident group `next` in key order, putting the held one first. A resident group is
-/// complete, so it never merges into the held one. False, having taken nothing, when putting the
-/// held group sent the buffer instead.
+/// Take the resident group `next` in `ws.order`: merge it into the held group if their keys
+/// are equal, which only a run's record can make them, or else put the held group and hold
+/// this one. False, having taken nothing, when putting the held group sent the buffer instead.
 fn take_resident(r: &mut Reducer, m: &mut Merge, next: usize) -> Result<bool, Error> {
-    if m.held.is_some() && !put_held(r, m)? {
+    let id = r.ws.order[next] as usize;
+    let same = m
+        .held
+        .is_some_and(|held| r.ws.held.key[..held] == *r.table.key(id));
+    if !same && m.held.is_some() && !put_held(r, m)? {
         return Ok(false);
     }
-    let id = r.ws.order[next] as usize;
-    let (key, aggs) = (r.table.key(id), r.config.schema.aggs());
-    r.ws.held.key[..key.len()].copy_from_slice(key);
-    hold(aggs, &mut r.ws.held, r.table.row(id), r.table.sketches())?;
-    m.held = Some(key.len());
+    let (ws, table, aggs) = (&mut r.ws, &r.table, r.config.schema.aggs());
+    let (key, row) = (table.key(id), table.row(id));
+    if same {
+        merge_into(aggs, &mut ws.held, row, table.sketches())?;
+    } else {
+        ws.held.key[..key.len()].copy_from_slice(key);
+        hold(aggs, &mut ws.held, row, table.sketches())?;
+        m.held = Some(key.len());
+        // Counted as a run's record is: in the final pass over runs.
+        let runs = matches!(m.source, Source::Runs { .. });
+        r.stats.spill.output_keys += u64::from(runs);
+    }
     Ok(true)
 }
 
@@ -597,21 +668,19 @@ pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(),
 }
 
 /// Discard the runs the last pass merged, at the front of the runs, then continue: spill the
-/// resident groups if the pass made room for them, merge again, or close once every run has
-/// been merged into the output.
+/// full table the pass made room for, merge again, or close once every run has been merged
+/// into the output.
 pub(crate) fn discard(r: &mut Reducer, left: usize, then: Then) -> Result<(), Error> {
     if left > 0 {
         let run = r.runs[0].id;
         issue(r, Io::Discard { run });
     } else if r.runs.is_empty() {
         r.phase = Phase::Closing;
-    } else if !r.table.is_empty() {
-        start_spill(r, then)?;
     } else {
         match then {
-            Then::Finish => start_pass(r, Then::Finish)?,
-            // Receiving passes only make room for a full table to spill.
+            Then::Receive if !r.table.is_empty() => start_spill(r, then)?,
             Then::Receive => return Err(Error::Internal("a pass made room for no groups")),
+            Then::Finish => start_pass(r, then)?,
         }
     }
     Ok(())
@@ -662,17 +731,11 @@ fn end_pass(r: &mut Reducer, m: Merge) {
             match rank::end_round(&mut top, &mut round) {
                 true => finished,
                 false => {
-                    let runs = Source::Runs {
-                        inputs,
-                        opened: 0,
-                        heap_len: 0,
-                        last: 0,
-                    };
                     let sink = Sink::Output {
                         stage: Stage::Counts { round },
                         folded: None,
                     };
-                    pass(r, runs, sink)
+                    pass(r, runs(inputs, Some(0)), sink)
                 }
             }
         }

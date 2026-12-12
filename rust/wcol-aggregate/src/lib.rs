@@ -29,8 +29,9 @@
 //! refuses or the part is already at that size. A host that grants every growth sees the
 //! spills of a reducer opened at full size. The spill block is allocated at the first spill.
 //! A merge pass asks the same way for the blocks to take [`Config::fan_in`] runs: refused, it
-//! merges the runs the blocks it holds take, in more passes. Once the table is empty for good,
-//! in the passes that finish, its bytes hold merge blocks instead (`table::release`).
+//! merges the runs the blocks it holds take, in more passes. The groups still resident when the
+//! streams end stay in the table for the final pass; once the table is empty for good, its bytes
+//! hold merge blocks instead (`table::release`).
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
@@ -484,13 +485,16 @@ struct Merge {
 /// Where a pass's groups come from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// The first `inputs` runs, which [`spill::order_pass`] chose. The pass takes records once
-    /// every input's first block has been read (`opened` of them); `heap_len` of them have a
-    /// record buffered. While a group is held, `last` is the input of the record taken last.
+    /// The first `inputs` runs, which [`spill::order_pass`] chose, and in a final pass the
+    /// resident groups, from `resident` in `ws.order`, sorted by key: the newest input, after
+    /// the runs on equal keys. The pass takes records once every input's first block has been
+    /// read (`opened` of them); `heap_len` of them have a record buffered. While a group is
+    /// held, `last` is the input of the record taken last, `inputs` for a resident group.
     Runs {
         inputs: usize,
         opened: usize,
         heap_len: usize,
+        resident: Option<usize>,
         last: usize,
     },
     /// The resident groups, none of which spilled, in `ws.order` from `next`: pairs in key
@@ -597,9 +601,12 @@ enum AfterSeal {
     Pass { inputs: usize, then: Then },
 }
 
+/// What a reducer does once a spill or pass is done.
 #[derive(Clone, Copy)]
 enum Then {
+    /// Take input again: a pass while receiving makes room for the full table to spill.
     Receive,
+    /// Merge the runs into the output, the resident groups beside them from memory.
     Finish,
 }
 
@@ -1364,7 +1371,15 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 }
                 (Growth::Blocks(_), Phase::Opening { then }) => {
                     r.stats.spill.blocks_refused += 1;
-                    spill::open_pass(r, then)?;
+                    match then {
+                        // Kept beside the blocks held, the resident groups would cost a pass
+                        // for every few runs. Spilled, their table's bytes hold the blocks
+                        // instead. At the run limit, a pass with the blocks held makes room.
+                        Then::Finish if !r.table.is_empty() && r.runs.len() < r.config.max_runs => {
+                            spill::start_spill(r, then)?
+                        }
+                        _ => spill::open_pass(r, then)?,
+                    }
                 }
                 (Growth::Blocks(_), _) => {
                     return Err(Error::Internal("merge blocks out of a pass"))
@@ -1683,7 +1698,8 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
     Ok(())
 }
 
-/// Every stream has ended: output the resident groups, or spill them and merge every run.
+/// Every stream has ended: output the resident groups, or merge every run and them into the
+/// output.
 fn finish(r: &mut Reducer) -> Result<(), Error> {
     r.charge(Charge::Other);
     let schema = &r.config.schema;
@@ -1704,10 +1720,8 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     }
     if r.runs.is_empty() {
         spill::output_table(r);
-    } else if r.table.is_empty() {
-        spill::start_pass(r, Then::Finish)?;
     } else {
-        spill::start_spill(r, Then::Finish)?;
+        spill::start_pass(r, Then::Finish)?;
     }
     Ok(())
 }

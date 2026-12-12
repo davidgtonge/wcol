@@ -644,9 +644,11 @@ row on the subsets, the worst spiller) is the case to measure first.
     bytes). Granted, the pass takes them; refused, it merges as many runs as its blocks take,
     two at least (`order_pass(runs, blocks)`), and asks again at the next pass. A refusal adds
     passes, counted in `SpillStats::blocks_refused`; it never fails a run, and never waits.
-  - The passes that finish run with the table empty for good, so the table is released
-    first (`table::release`), and its bytes hold merge blocks without asking the pool. Passes
-    while receiving, at the run limit with the table full, take only the floor's two and grants.
+  - The passes that finish keep the table: its groups still resident when the streams end
+    are merged from memory, as the final pass's newest input, not spilled (built 2026-12-12).
+    So they ask for their blocks as passes while receiving do, at the run limit with the table
+    full. Refused, the resident groups spill as before, and the table, empty for good, is
+    released first (`table::release`): its bytes hold merge blocks without asking the pool.
   - Old blocks are freed before new ones are allocated, so a pass never holds both, and the
     per-task check holds (`clickbench_aggregates_finish_within_their_floors`, at a budget of
     the floors alone; `a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes`).

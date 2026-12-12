@@ -32,7 +32,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MA
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
     input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
-    Invalid, Limit, Op, OutputFrame, Reducer,
+    Invalid, Limit, Op, OutputFrame, Reducer, FLOOR_MERGE_BLOCKS,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -537,6 +537,11 @@ struct Stats {
     passes: u64,
     pass_inputs: u64,
     blocks_refused: u64,
+    /// Runs spilled from the table, those of a table at its planned size, and the groups
+    /// written to them.
+    spills: u64,
+    at_size: u64,
+    spilled_groups: u64,
     /// What the reducer's table allocated, and its groups used, as it reported at the end.
     table: Bytes,
 }
@@ -902,6 +907,8 @@ fn host_run(
                     stats.passes = spill.merged.runs + spill.final_passes;
                     stats.pass_inputs = spill.read.runs;
                     stats.blocks_refused = spill.blocks_refused;
+                    (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size);
+                    stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
                     return Ok((out, stats));
                 }
@@ -2507,10 +2514,10 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     // Opened at full size, a reducer whose runs reach their limit holds all of `bytes_for`,
     // which counts no growth, at that pass: the table, the spill block and `fan_in` merge
     // blocks. Grown to full size, it holds the same, and held an old buffer beside a new one
-    // on the way, within what its `bytes_for` adds for that. Both end without their tables,
-    // released for the passes that finish.
+    // on the way, within what its `bytes_for` adds for that. Both end holding it all, their
+    // last groups merged from the table.
     assert_eq!(opened_full.peak, full_most);
-    assert!(opened_full.held < full_most, "{opened_full:?}");
+    assert_eq!(opened_full.held, full_most);
     assert_eq!(grown.held, opened_full.held);
     assert!(
         full_most < grown.peak && grown.peak <= most,
@@ -2586,6 +2593,46 @@ fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
         some.writes > 0 && none.writes >= some.writes,
         "{some:?} {none:?}"
     );
+}
+
+/// The groups resident when the streams end are merged from the table, not written: every run
+/// is a table spilled at its planned size. Refused the merge blocks to merge beside them, they
+/// spill as the earlier ones did, one run more, and the output is the same.
+#[test]
+fn the_last_resident_groups_merge_from_memory_unless_their_blocks_are_refused() {
+    // Nearly every key is new, so a table of 100 groups spills a few runs, fewer than a pass
+    // takes, and holds some groups when the streams end.
+    let mut rng = Rng(9);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 150, 1_000_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let mut c = config(grouped_schema(), 2, 100, 64, 16);
+    // Opened at full size, so the only growths asked for are merge blocks.
+    c.start_groups = c.groups;
+    let run = |pool: isize| {
+        let (out, stats) = run_granting(c.clone(), bytes.clone(), 4, 100_000, pool);
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        assert_same(&got, &expect, &format!("a pool of {pool}"));
+        assert_eq!(passed, expect_passed, "a pool of {pool}");
+        stats
+    };
+    let (kept, spilled) = (run(isize::MAX), run(0));
+    assert!(
+        kept.spills > FLOOR_MERGE_BLOCKS as u64,
+        "asks for blocks: {kept:?}"
+    );
+    assert!(kept.spills < 16 && kept.passes == 1, "one pass: {kept:?}");
+    assert_eq!(kept.blocks_refused, 0, "{kept:?}");
+    assert_eq!(kept.spills, kept.at_size, "{kept:?}");
+    assert!(kept.spilled_groups < expect.len() as u64, "{kept:?}");
+    assert_eq!(spilled.blocks_refused, 1, "{spilled:?}");
+    assert_eq!(spilled.spills, spilled.at_size + 1, "{spilled:?}");
+    assert_eq!(spilled.at_size, kept.at_size, "{spilled:?}");
+    assert!(spilled.spilled_groups > kept.spilled_groups, "{spilled:?}");
+    assert!(spilled.reads > kept.reads, "{spilled:?} {kept:?}");
 }
 
 /// A pass the pool refuses merge blocks merges the runs the blocks it holds take, two at

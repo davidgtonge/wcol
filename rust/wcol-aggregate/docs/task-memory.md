@@ -105,24 +105,24 @@ reducer finish: one to write and two to merge (`FLOOR_MERGE_BLOCKS`), three of `
 count varies. At 128 reducers that is 96 MiB of floors where it was 544.
 
 - A merge pass wants `min(fan_in, runs)` blocks. It counts the blocks it may hold: the floor's
-  two, those granted before, and, in the passes that finish, the table's bytes: the table is
-  empty there and never filled again, so it is released first (`table::release`). It asks the
-  host for the rest in one `Grow` (`Growth::Blocks`, `extra` = missing × `io_bytes`, no
-  temporary bytes).
+  two, those granted before, and, once the table is empty for good, the table's bytes: it is
+  released first (`table::release`). It asks the host for the rest in one `Grow`
+  (`Growth::Blocks`, `extra` = missing × `io_bytes`, no temporary bytes).
 - Refused, the pass merges as many runs as the blocks it holds take, two at least
   (`order_pass(runs, blocks)`), and asks again at the next pass: more passes, never a failure
   (`SpillStats::blocks_refused`). Passes while receiving, at the run limit with the table full,
   have only the floor's blocks and grants.
+- The groups still resident when the streams end are not spilled (built 2026-12-12): the final
+  pass sorts them and merges them from the table, as its newest input. So the passes that
+  finish keep the table and ask for their blocks as a pass while receiving does. Refused, the
+  resident groups spill as before, and the table's bytes then hold the blocks: kept beside the
+  floor's two, they would cost a pass for every two runs.
 - A pass frees its old blocks before it allocates more, so it never holds both, and the
   per-task check, floor plus grants, holds. `Reducer::bytes_for` is unchanged: a pass at the
   run limit holds the full table, the spill block and `fan_in` merge blocks at once.
 - Grants stay first come, first served between reducers. An equal cap per reducer was
   measured and not adopted: where the pool funds only some doublings, it funds none, and the
   memory sits idle.
-
-**With F3** (S's report: the final pass merging the resident table, kept rather than spilled),
-the table is not released before the final pass, so that pass's blocks come from grants or the
-floor's two, as a pass while receiving's do.
 
 ## Duplication this leaves
 

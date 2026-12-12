@@ -6,15 +6,15 @@ baseline to measure against. `AGENTS.md` applies in full.
 
 ## The baseline
 
-Local `main` after round four's merges and F's revert, pushed to origin as `34b38e8` (2026-12-11), then round five's native table target and one-pass rank. Rows below without a round-four figure were last measured after round three.
+Local `main` after round four's merges and F's revert, pushed to origin as `34b38e8` (2026-12-11), then round five's native table target, one-pass rank and kept last table. Rows below without a round-four figure were last measured after round three.
 
 | Measure | Value |
 | --- | --- |
-| Production Rust (`npm run loc`) | 42,964 lines with the one-pass rank (42,917 with the native table target; 42,896 at `34b38e8`; 42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
-| Rust tests (`cargo test --workspace --features wcol/native`) | 890 pass, 3 ignored (886 at `34b38e8`; 888 with F's two tests) |
+| Production Rust (`npm run loc`) | 43,013 lines with the kept last table (42,964 with the one-pass rank; 42,917 with the native table target; 42,896 at `34b38e8`; 42,932 with F; 42,409 after round three with M's multiprocess host; 39,885 before it; 39,253 after round two; 38,095 after round one; 37,154 before the workstreams) |
+| Rust tests (`cargo test --workspace --features wcol/native`) | 891 pass, 3 ignored (890 with the one-pass rank; 886 at `34b38e8`; 888 with F's two tests) |
 | `npm run lint:rust` (fmt and clippy, warnings denied) | passes |
 | `npm test` | 152 pass, 1 skipped |
-| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 903,606 bytes, 354,862 gzipped with the one-pass rank (901,253 and 353,799 at `34b38e8`; 901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
+| Node Wasm (`node scripts/build-split-wasm.mjs node`) | 905,159 bytes, 355,504 gzipped with the kept last table (903,606 and 354,862 with the one-pass rank; 901,253 and 353,799 at `34b38e8`; 901,856 with F; 899,377 after round three; 903,385 before B's and D's second items; 908,651 after round two; 880,506 before C's widths) |
 | Native bench, 500k subset, one thread | 407 ms; DuckDB 277 ms (1.47 times), load 3.0; peaks summed 649 MiB |
 | Native bench, 2M subset, one thread | 1,917 ms; DuckDB 1,465 ms (1.31 times; DuckDB ran 1,258 at round two's close, so compare WCOL's own times), load 3.0; peaks summed 1,910 MiB, largest 293 |
 | Scaling (`npm run bench:scaling`, G, load under 2.5) | At 10 threads, 6M: WCOL 1,708 ms, 3.72 times one thread (2.30 before round two); DuckDB 1,148 ms, 3.73. 2M with 62 row groups: 583 ms, 3.19 times (1.94); DuckDB 496 ms, 2.76. `docs/native-host.md` stage 4 |
@@ -293,6 +293,22 @@ every query, and would take Q32 from 84 to about 30 bytes, Q8 and Q9 from 40 to 
 Q16 from 56 to about 45, and barely change Q33, whose URLs are the bytes. Frames from scans to
 reducers carry the same 8-byte words (80 bytes a row for Q32, 8.0 GB), but they are the pipe
 contract, and out of this round.
+
+The kept last table (2026-12-12): a reducer that has spilled no longer spills the groups still
+resident when the streams end. The final pass sorts them and merges them from the table as its
+newest input, so a reducer writes only what its table could not hold. Kept, the table holds its
+bytes, and the passes that finish ask the pool for their merge blocks; refused, the table spills
+as before and its bytes hold the blocks (`the_last_resident_groups_merge_from_memory_unless_their_blocks_are_refused`).
+Against `d8134bd`, both built with the aligned layout, all 33 queries at 2 GiB in four
+alternating rounds: 43.0 against 44.7 s (each round 0.95 to 0.97), the same CPU, spill 13,672
+against 15,294 MiB, the same answers in all 264 runs and no swapping. Every spilling query wrote
+less: Q16 0.68, Q31 0.70, Q13 0.87, Q8 0.89, Q9 0.91, Q32 0.92, Q33 0.95; Q33 took 0.89 of the
+time, Q31 0.93, Q32 0.95. The pool refused no merge blocks. The saving is what the last table
+happens to hold: Q32 wrote 91.5M of its 100M groups at both 2 and 4 GiB (7.7 GB), as at 4 GiB
+each reducer spills three full 24 MiB tables and its last holds about 28% of one. Spilling only
+part of a full table, keeping the rest of its hash range resident to the end, would make the
+spill follow the excess over the budget whatever the sizes; not started. Data:
+`data/q32-resident/`, `data/native-ab/2026-12-12T05-54-43-771Z`.
 
 ## Working
 

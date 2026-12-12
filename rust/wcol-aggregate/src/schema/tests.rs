@@ -85,3 +85,50 @@ fn read_key_gives_back_what_put_key_wrote() {
     assert_eq!(back, [Part::Float(0.0)]);
     assert!(matches!(back[0], Part::Float(v) if v.is_sign_positive()));
 }
+
+#[test]
+fn proofs_that_do_not_fit_their_schema_are_rejected() {
+    // GROUP BY (int, float): COUNT(*), SUM.
+    let s = || Schema::new(2, 0b10, 0, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap();
+    assert_eq!(
+        s().proofs(),
+        &Proofs {
+            key_widths: vec![8, 8],
+            nullable_keys: 0b11,
+            counts_rows: vec![true, false],
+        },
+        "nothing proven but COUNT(*)"
+    );
+    let proofs = |key_widths: Vec<u8>, counts_rows: Vec<bool>| Proofs {
+        key_widths,
+        nullable_keys: 0,
+        counts_rows,
+    };
+    assert!(s()
+        .with_proofs(proofs(vec![4, 8], vec![true, true]))
+        .is_ok());
+    let invalid = Err(ConfigError::Invalid(Invalid::Proofs));
+    for wrong in [
+        proofs(vec![4], vec![true, true]),
+        proofs(vec![3, 8], vec![true, true]),
+        proofs(vec![4, 4], vec![true, true]),
+        proofs(vec![4, 8], vec![true]),
+    ] {
+        assert_eq!(s().with_proofs(wrong).map(drop), invalid);
+    }
+    let nulls_past_the_parts = Proofs {
+        nullable_keys: 0b100,
+        ..proofs(vec![4, 8], vec![true, true])
+    };
+    assert_eq!(s().with_proofs(nulls_past_the_parts).map(drop), invalid);
+    let pairs = Schema::new(2, 0, 0, vec![spec(COUNT_DISTINCT, Agg::Count)]).unwrap();
+    let distinct = pairs.with_proofs(proofs(vec![8, 8], vec![true]));
+    assert_eq!(distinct.map(drop), invalid, "a COUNT(DISTINCT) folds");
+    let count = Schema::new(1, 0, 0, vec![spec(1, Agg::Count)]).unwrap();
+    let column = count.with_proofs(proofs(vec![8], vec![true]));
+    assert_eq!(
+        column.map(drop),
+        invalid,
+        "folded, a COUNT(DISTINCT) is a COUNT"
+    );
+}

@@ -349,7 +349,9 @@ fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
         (query(&[URL], users), Some(0)),
     ];
     for (i, (query, rank)) in queries.into_iter().enumerate() {
-        let inputs = scans(query, 3, 6000);
+        // Q5's hashed URL pairs pack small: more of them, so that the smallest table spills.
+        let distinct = if i == 1 { 24_000 } else { 6000 };
+        let inputs = scans(query, 3, distinct);
         for run in [RESIDENT, SPILLED] {
             let run = Run {
                 query,
@@ -358,7 +360,8 @@ fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
                 ..run
             };
             let (host, _) = compare(&format!("reducer_distinct_{i}"), run, &inputs);
-            assert_eq!(host.puts.is_empty(), run.spill == RESIDENT.spill);
+            let spilled = run.spill == SPILLED.spill;
+            assert_eq!(!host.puts.is_empty(), spilled, "query {i}, spilled {spilled}");
         }
     }
 }

@@ -43,6 +43,7 @@ mod fold;
 pub mod frame;
 mod heap;
 mod key;
+pub mod pack;
 mod rank;
 mod run;
 pub mod schema;
@@ -88,7 +89,8 @@ pub struct Config {
     /// How many times a full part grows: 2 doubles. Values below 2 are treated as 2.
     pub growth_factor: u8,
     /// Bytes of resident keys at most, at least [`Schema::max_key_bytes`]; a spill also
-    /// starts when a new group's key does not fit them.
+    /// starts when a new group's key does not fit them. Only keys with a string part are held
+    /// in an arena: packed keys take their length a group ([`Schema::packing`]).
     pub key_bytes: usize,
     /// Bytes of resident sketches at most, at least a longest sketch of each
     /// approx_count_distinct; a spill also starts when a row's sketches need more.
@@ -299,6 +301,8 @@ pub enum Invalid {
     Empty,
     /// An aggregate's wire kind and state disagree.
     AggregateState,
+    /// [`schema::Proofs`] that do not fit their schema.
+    Proofs,
     /// One row cannot fit a frame.
     RowTooLarge,
     /// A COUNT(DISTINCT) with no key part to be its value.
@@ -770,7 +774,8 @@ impl Config {
 
     /// The order of groups tied on the rank's count ([`Limit::ties`]).
     fn ties(&self) -> rank::Ties<'_> {
-        rank::Ties::new(self.schema.output(), &self.limit.ties)
+        let packing = self.schema.output_packing();
+        rank::Ties::new(self.schema.output(), &self.limit.ties, packing)
     }
 
     /// The least `frame_bytes`: a frame of one widest group, as written
@@ -782,7 +787,7 @@ impl Config {
     /// The least `io_bytes` for `schema`: one longest run record.
     pub fn min_io_bytes(schema: &Schema) -> usize {
         let sketches = schema.max_sketch_bytes();
-        run::record_len(schema.max_key_bytes(), schema.row_words(), sketches)
+        run::record_len(schema.max_stored_key_bytes(), schema.row_words(), sketches)
     }
 }
 
@@ -834,7 +839,7 @@ impl Reducer {
             streams.push(StreamState::new(Box::default()));
         }
         let (groups, key_bytes, sketch_bytes) = opening(&config, s);
-        let table = GroupTable::new(groups, key_bytes, sketch_bytes, rw)?;
+        let table = GroupTable::new(groups, key_bytes, sketch_bytes, rw, s.packing())?;
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
@@ -843,7 +848,7 @@ impl Reducer {
             order: filled(groups, 0)?,
             spill: Box::default(),
             merge: Box::default(),
-            held: Group::new(Some(dims.max_key), s)?,
+            held: Group::new(Some(held_key(&dims)), s)?,
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             padded: filled(padded_words(&config), 0)?,
@@ -1037,10 +1042,10 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 
 /// The bytes growing the table's `part` to `to` keeps, its buffers and `ws.order` counted as
 /// [`bytes`] counts them, and the old buffer it holds beside its new one while it moves
-/// ([`table::largest_buffer`]). `ws.order` grows first, alone, and is smaller than the key
-/// offsets; the index is freed before its new one is allocated.
+/// ([`table::largest_buffer`]) or `ws.order`'s, which grows first, alone; the index is freed
+/// before its new one is allocated.
 fn growth(r: &Reducer, part: Part, to: usize) -> Result<(usize, usize), ConfigError> {
-    let t = &r.table;
+    let (t, packing) = (&r.table, r.config.schema.packing());
     let now = (
         t.capacity(Part::Groups),
         t.capacity(Part::Keys),
@@ -1052,14 +1057,29 @@ fn growth(r: &Reducer, part: Part, to: usize) -> Result<(usize, usize), ConfigEr
         Part::Sketches => (now.0, now.1, to),
     };
     let held = |(groups, keys, sketches)| {
-        let table = table::bytes_for(groups, keys, sketches, r.dims.row_words)?;
+        let table = table::bytes_for(groups, keys, sketches, r.dims.row_words, packing)?;
         add(table, mul(groups, size_of::<u32>())?)
     };
     let extra = held(grown)?
         .checked_sub(held(now)?)
         .ok_or(ConfigError::TooLarge)?;
-    let temporary = table::largest_buffer(part, t.capacity(part), r.dims.row_words)?;
+    let temporary = old_buffer(part, t.capacity(part), r.dims.row_words, packing)?;
     Ok((extra, temporary))
+}
+
+/// The largest buffer growing `part` from `n` holds beside its new one: the table's, or for
+/// groups `ws.order`'s, an id a group.
+fn old_buffer(
+    part: Part,
+    n: usize,
+    row_words: usize,
+    packing: &pack::Packing,
+) -> Result<usize, ConfigError> {
+    let order = match part {
+        Part::Groups => mul(n, size_of::<u32>())?,
+        Part::Keys | Part::Sketches => 0,
+    };
+    Ok(table::largest_buffer(part, n, row_words, packing)?.max(order))
 }
 
 /// Grow the table's `part` to `to`, as the host granted, with `ws.order`, which holds an id
@@ -1083,9 +1103,8 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
 
 /// The old buffer a growth holds beside its new one, at its largest. Buffers grow one at a
 /// time, each from at most half its part's size, rounded up ([`next_size`]), so this is the
-/// largest buffer of a part that grows, at that size; `ws.order` is smaller than the key
-/// offsets, and the index is freed before its new one is allocated. Nothing, when no part
-/// grows.
+/// largest buffer of a part that grows, at that size, `ws.order` included; the index is freed
+/// before its new one is allocated. Nothing, when no part grows.
 fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     let (groups, keys, sketches) = opening(config, &config.schema);
     [
@@ -1097,7 +1116,12 @@ fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     .filter(|&(part, open)| open < most(config, part))
     .try_fold(0, |largest, (part, _)| {
         let from = most(config, part).div_ceil(2);
-        Ok(largest.max(table::largest_buffer(part, from, d.row_words)?))
+        Ok(largest.max(old_buffer(
+            part,
+            from,
+            d.row_words,
+            config.schema.packing(),
+        )?))
     })
 }
 
@@ -1118,7 +1142,7 @@ fn bytes(
         (config.inputs, size_of::<StreamState>()),
         (
             1,
-            table::bytes_for(groups, key_bytes, sketch_bytes, d.row_words)?,
+            table::bytes_for(groups, key_bytes, sketch_bytes, d.row_words, s.packing())?,
         ),
         // A decoded slice's key offsets and rows, and an output frame's keys and sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
@@ -1128,7 +1152,7 @@ fn bytes(
         // `record`, `padded` and `emit_from`.
         (1, mul(d.row_words, 8)?),
         (padded_words(config), 8 + size_of::<Option<u32>>()),
-        (1, group_bytes(Some(d.max_key), s)?),
+        (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
         // `ws.order`, an id a group.
         (groups, size_of::<u32>()),
@@ -1154,6 +1178,11 @@ fn bytes(
 }
 
 /// Bytes [`Group::new`] allocates.
+/// The held group's key bytes: a stored key, or a rank's kept folded one.
+fn held_key(d: &Dims) -> usize {
+    d.max_key.max(d.folded_key.unwrap_or(0))
+}
+
 fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
     let (key, words, sketches) = group_sizes(key, schema);
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)
@@ -1173,8 +1202,8 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         return Err(invalid(Invalid::StartGroups));
     }
     let (s, out) = (&config.schema, config.schema.output());
-    let (row_words, max_key, fixed_key) = (s.row_words(), s.max_key_bytes(), s.key_fixed());
-    if config.key_bytes < max_key {
+    let (row_words, max_key, fixed_key) = (s.row_words(), s.max_stored_key_bytes(), s.key_fixed());
+    if config.key_bytes < s.max_key_bytes() {
         return Err(invalid(Invalid::KeyBytes));
     }
     if config.io_bytes < Config::min_io_bytes(s) {
@@ -1896,7 +1925,8 @@ mod tests {
                         {
                             let (mut have, most) = (open, most(&config, part));
                             while have < most {
-                                let old = table::largest_buffer(part, have, rw).unwrap();
+                                let old =
+                                    old_buffer(part, have, rw, config.schema.packing()).unwrap();
                                 assert!(
                                     full + old <= bytes,
                                     "{part:?} from {have} of {most}, opened at {open}"

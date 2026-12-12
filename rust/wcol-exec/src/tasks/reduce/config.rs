@@ -5,7 +5,7 @@
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer};
 
@@ -16,7 +16,7 @@ use crate::tasks::reduce::program::HashReducerProgram;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::RunParts;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_parquet::physical_type::is_float;
+use wcol_parquet::physical_type::{is_float, INT32};
 
 /// Bytes per spill write and per merge read.
 const IO_BYTES: usize = 256 * 1024;
@@ -131,8 +131,9 @@ pub(crate) fn sized_config(
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
     let target = usize::try_from(target).unwrap_or(usize::MAX);
     let rw = schema.row_words();
-    let (groups, key_bytes, sketch_bytes) =
-        table_size(&schema, target, |g, k, s| table::bytes_for(g, k, s, rw));
+    let (groups, key_bytes, sketch_bytes) = table_size(&schema, target, |g, k, s| {
+        table::bytes_for(g, k, s, rw, schema.packing())
+    });
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         schema,
@@ -282,7 +283,42 @@ pub fn schema(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Schema::new(keys.len(), float_keys, string_keys, specs).map_err(Unsupported::Config)
+    Schema::new(keys.len(), float_keys, string_keys, specs)
+        .and_then(|schema| schema.with_proofs(proofs(&keys, aggregates, catalog)))
+        .map_err(Unsupported::Config)
+}
+
+/// What the catalog proves of a job's values ([`Proofs`]): an INT32 key part fits 4 bytes, a
+/// column whose definition level is 0 (REQUIRED) is never NULL, and a SUM, MIN, MAX or sketch
+/// of such a column, plus its constant, counts every row, as COUNT(*) does. Any other key part
+/// takes 8 bytes: a hashed text value is an 8-byte integer. No COUNT of a column counts rows:
+/// folded, a COUNT(DISTINCT) is one ([`folded`]).
+fn proofs(keys: &[&CatalogColumn], aggregates: &[AggExpr], catalog: &[CatalogColumn]) -> Proofs {
+    let key_widths = keys
+        .iter()
+        .map(|c| match c.physical {
+            INT32 => 4,
+            _ => 8,
+        })
+        .collect();
+    let required = |id: Option<u32>| {
+        id.and_then(|id| catalog.get(id as usize))
+            .is_some_and(|c| c.max_def == 0)
+    };
+    let counts_rows = aggregates
+        .iter()
+        .map(|agg| match agg.kind {
+            AggKind::CountStar => true,
+            AggKind::Count | AggKind::CountDistinct => false,
+            _ => required(agg.column),
+        })
+        .collect();
+    let nullable = keys.iter().enumerate().filter(|(_, c)| c.max_def > 0);
+    Proofs {
+        key_widths,
+        nullable_keys: nullable.fold(0, |mask, (part, _)| mask | 1 << part),
+        counts_rows,
+    }
 }
 
 /// The most groups, and their key and sketch arenas, for which `bytes` (of groups, key bytes

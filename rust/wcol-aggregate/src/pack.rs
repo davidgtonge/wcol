@@ -1,0 +1,263 @@
+//! How a table holds its keys: as their canonical bytes ([`crate::key`]), or packed.
+//!
+//! A key with no string part has one length, and many of its bytes are known before any is
+//! read: a NULL mask's high bytes are zero, and all of it when the plan proves no key part is
+//! ever NULL; an INT32 part's high bytes repeat its sign ([`crate::schema::Proofs`]). A packed
+//! key keeps each field's low bytes only: the mask's `ceil(parts / 8)`, or none, and each
+//! numeric part's proven width. Floats stay whole.
+//!
+//! Packing keeps what the table, its runs and their merges need of canonical keys:
+//! - equality: a field's dropped bytes follow from its kept ones, so two keys pack the same
+//!   exactly when they are the same;
+//! - order: a canonical integer is two's complement compared as unsigned bytes, and cutting
+//!   two of them to the same low bytes keeps their order (negative after non-negative in
+//!   both); every key has the same fields, so packed keys compare field by field, as
+//!   canonical ones do. Runs sorted by packed bytes merge as before.
+//!
+//! A key whose field does not fit its packed width breaks a proof: [`Packing::pack`] refuses
+//! it rather than store another key.
+
+/// The most bytes of a key with no string part: a pair's two masks and 32 numeric parts.
+pub const MAX_FIXED: usize = 8 + 8 * 32;
+
+/// The most fields of a key with no string part: a pair's two masks and 32 numeric parts.
+const MAX_FIELDS: usize = 2 + 32;
+
+/// One field of a canonical key with no string part: `canonical` bytes there, its last
+/// `packed` bytes stored. The dropped bytes are zero, or for a `signed` field copies of the
+/// stored bytes' sign bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field {
+    canonical: u8,
+    packed: u8,
+    signed: bool,
+}
+
+impl Field {
+    /// A NULL mask of `parts` key parts, none of which may be NULL unless `nullable`.
+    pub fn mask(parts: usize, nullable: bool) -> Self {
+        Self {
+            canonical: 4,
+            packed: if nullable { parts.div_ceil(8) as u8 } else { 0 },
+            signed: false,
+        }
+    }
+
+    /// A numeric part whose values fit `width` bytes as signed integers: 8 for a float.
+    pub fn numeric(width: u8) -> Self {
+        Self {
+            canonical: 8,
+            packed: width,
+            signed: true,
+        }
+    }
+
+    /// The byte the dropped ones repeat, given the stored ones.
+    fn fill(self, stored: &[u8]) -> u8 {
+        match stored.first() {
+            Some(&top) if self.signed && top >= 0x80 => 0xff,
+            _ => 0,
+        }
+    }
+}
+
+/// How a table stores keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packing {
+    /// Each key as its canonical bytes, of any length: some key part is a string.
+    Canonical,
+    /// Each key packed to one length.
+    Fixed(Fixed),
+}
+
+/// Keys of one length: their canonical fields, the first `count` of `fields`, each cut to its
+/// packed width. Held in place, so a table's copy allocates nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fixed {
+    fields: [Field; MAX_FIELDS],
+    count: usize,
+    len: usize,
+    canonical: usize,
+}
+
+/// The keys of [`Packing::Canonical`].
+pub static CANONICAL: Packing = Packing::Canonical;
+
+impl Fixed {
+    /// Keys of `fields`: at most a pair's two masks and 32 numeric parts, as a schema has.
+    pub fn new(fields: &[Field]) -> Self {
+        assert!(fields.len() <= MAX_FIELDS, "{} key fields", fields.len());
+        let mut held = [Field::numeric(8); MAX_FIELDS];
+        held[..fields.len()].copy_from_slice(fields);
+        Self {
+            fields: held,
+            count: fields.len(),
+            len: fields.iter().map(|f| usize::from(f.packed)).sum(),
+            canonical: fields.iter().map(|f| usize::from(f.canonical)).sum(),
+        }
+    }
+
+    fn fields(&self) -> &[Field] {
+        &self.fields[..self.count]
+    }
+
+    /// Every packed key's length.
+    pub fn key_len(&self) -> usize {
+        self.len
+    }
+
+    /// Pack the canonical `key` into the start of `out`. `None` when a field does not fit its
+    /// width, or `key` is not as long as the fields.
+    pub fn pack(&self, key: &[u8], out: &mut [u8]) -> Option<()> {
+        if key.len() != self.canonical {
+            return None;
+        }
+        let (mut at, mut to) = (0, 0);
+        for &f in self.fields() {
+            let field = &key[at..at + usize::from(f.canonical)];
+            let (dropped, kept) = field.split_at(usize::from(f.canonical - f.packed));
+            let fill = f.fill(kept);
+            if dropped.iter().any(|&b| b != fill) {
+                return None;
+            }
+            out[to..to + kept.len()].copy_from_slice(kept);
+            at += field.len();
+            to += kept.len();
+        }
+        Some(())
+    }
+
+    /// Write the canonical key that `packed` holds at the start of `out`.
+    fn unpack(&self, packed: &[u8], out: &mut [u8]) {
+        let (mut at, mut to) = (0, 0);
+        for &f in self.fields() {
+            let kept = &packed[at..at + usize::from(f.packed)];
+            let field = &mut out[to..to + usize::from(f.canonical)];
+            let (dropped, rest) = field.split_at_mut(usize::from(f.canonical - f.packed));
+            dropped.fill(f.fill(kept));
+            rest.copy_from_slice(kept);
+            at += kept.len();
+            to += field.len();
+        }
+    }
+}
+
+impl Packing {
+    /// The canonical key `stored` holds: itself, or unpacked in `out`.
+    pub fn unpack<'a>(&self, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &'a [u8] {
+        match self {
+            Self::Canonical => stored,
+            Self::Fixed(fixed) => {
+                fixed.unpack(stored, out);
+                &out[..fixed.canonical]
+            }
+        }
+    }
+
+    /// Write the canonical key `stored` holds at the start of `out`, returning its length.
+    pub fn unpack_into(&self, stored: &[u8], out: &mut [u8]) -> usize {
+        match self {
+            Self::Canonical => out[..stored.len()].copy_from_slice(stored),
+            Self::Fixed(fixed) => fixed.unpack(stored, out),
+        }
+        self.canonical_len(stored)
+    }
+
+    /// The length of the canonical key `stored` holds.
+    pub fn canonical_len(&self, stored: &[u8]) -> usize {
+        match self {
+            Self::Canonical => stored.len(),
+            Self::Fixed(fixed) => fixed.canonical,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key;
+    use crate::testutil::Rng;
+
+    /// A pair of (INT32 nullable, float) and an INT64 value, as canonical bytes.
+    fn canonical(mask: u32, int: i64, float: f64, value_mask: u32, value: i64) -> Vec<u8> {
+        let mut key = mask.to_be_bytes().to_vec();
+        key.extend(int.to_be_bytes());
+        key.extend(float.to_bits().to_be_bytes());
+        key.extend(value_mask.to_be_bytes());
+        key.extend(value.to_be_bytes());
+        key
+    }
+
+    fn fixed() -> Fixed {
+        Fixed::new(&[
+            Field::mask(2, true),
+            Field::numeric(4),
+            Field::numeric(8),
+            Field::mask(1, false),
+            Field::numeric(8),
+        ])
+    }
+
+    fn pack(f: &Fixed, key: &[u8]) -> Option<Vec<u8>> {
+        let mut out = [0; MAX_FIXED];
+        f.pack(key, &mut out).map(|()| out[..f.key_len()].to_vec())
+    }
+
+    #[test]
+    fn packed_keys_unpack_to_their_canonical_bytes_and_keep_their_order() {
+        let f = fixed();
+        assert_eq!(f.key_len(), 1 + 4 + 8 + 8);
+        let p = Packing::Fixed(f.clone());
+        let mut rng = Rng::new(7);
+        let ints = [0, 1, -1, 127, -128, 255, i32::MAX as i64, i32::MIN as i64];
+        let floats = [0.0, -1.5, 2.0, f64::MAX];
+        let keys: Vec<Vec<u8>> = (0..400)
+            .map(|i| {
+                let x = rng.next();
+                let null = x.is_multiple_of(5);
+                let int = if null { 0 } else { ints[i % ints.len()] };
+                let value = (x >> 8) as i64 - (1 << 40);
+                canonical(u32::from(null), int, floats[i % 4], 0, value)
+            })
+            .collect();
+        let packed: Vec<Vec<u8>> = keys.iter().map(|k| pack(&f, k).unwrap()).collect();
+        for (k, s) in keys.iter().zip(&packed) {
+            let mut out = [0; MAX_FIXED];
+            assert_eq!(p.unpack(s, &mut out), &k[..]);
+            assert_eq!(p.canonical_len(s), k.len());
+        }
+        for (a, pa) in keys.iter().zip(&packed) {
+            for (b, pb) in keys.iter().zip(&packed) {
+                assert_eq!(key::cmp(pa, pb), key::cmp(a, b), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_breaks_a_proof_is_refused() {
+        let f = fixed();
+        let fits = canonical(0b10, i32::MIN as i64, 1.0, 0, -5);
+        assert!(pack(&f, &fits).is_some());
+        for broken in [
+            canonical(0, i32::MAX as i64 + 1, 1.0, 0, 0),
+            canonical(0, i32::MIN as i64 - 1, 1.0, 0, 0),
+            canonical(0x100, 0, 1.0, 0, 0),
+            canonical(0, 0, 1.0, 1, 0),
+        ] {
+            assert_eq!(pack(&f, &broken), None, "{broken:?}");
+        }
+        assert_eq!(pack(&f, &fits[..fits.len() - 1]), None, "short");
+        let mut long = fits.clone();
+        long.push(0);
+        assert_eq!(pack(&f, &long), None, "long");
+    }
+
+    #[test]
+    fn canonical_keys_are_stored_as_they_are() {
+        let key = b"\0\0\0\0\0\0\0\x02ab";
+        let mut out = [0; MAX_FIXED];
+        assert_eq!(CANONICAL.unpack(key, &mut out), &key[..]);
+        assert_eq!(CANONICAL.unpack_into(key, &mut out), key.len());
+        assert_eq!(&out[..key.len()], key);
+    }
+}

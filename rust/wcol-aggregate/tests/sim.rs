@@ -529,9 +529,10 @@ struct Stats {
     peak: isize,
     /// The bytes it held at the end.
     held: isize,
-    /// Growths the host granted, and refused.
+    /// Growths the host granted, and refused, and the bytes it granted them to keep.
     grows: usize,
     refused: usize,
+    granted: isize,
     /// The reducer's own counts: passes over runs, the runs they read, and the passes the host
     /// refused merge blocks for ([`wcol_aggregate::SpillStats`]).
     passes: u64,
@@ -816,6 +817,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
             held: 0,
             grows: 0,
             refused: 0,
+            granted: 0,
             table: Bytes::default(),
             ..*stats
         };
@@ -959,6 +961,7 @@ fn host_run(
             event = if extra + temporary <= pool - granted {
                 (granted, lent) = (granted + extra, temporary);
                 stats.grows += 1;
+                stats.granted = granted;
                 Event::Done(op)
             } else {
                 stats.refused += 1;
@@ -1891,6 +1894,56 @@ fn an_overflowing_sum_fails_the_reducer() {
     );
 }
 
+/// [`grouped_schema`] whose integer key part the plan proves fits `width` bytes.
+fn narrow_schema(width: u8) -> Schema {
+    let schema = grouped_schema();
+    let specs: Vec<AggSpec> = KINDS
+        .map(|(kind, column, agg)| AggSpec { kind, column, agg })
+        .to_vec();
+    let proofs = schema::Proofs {
+        key_widths: vec![width, 8],
+        ..schema::Proofs::none(2, &specs)
+    };
+    let narrow = schema.with_proofs(proofs).unwrap();
+    // A one-byte NULL bitmap, the integer at `width`, the float's 8, of today's 20.
+    assert_eq!(narrow.max_stored_key_bytes(), 1 + usize::from(width) + 8);
+    narrow
+}
+
+/// Keys packed to the plan's widths spill, merge and come out as canonical ones do: integers of
+/// both signs and NULLs in one byte, then two. A value past its width fails the job.
+#[test]
+fn narrow_keys_match_the_oracle_across_spills() {
+    for (width, distinct) in [(1, 120), (2, 3000)] {
+        let mut rng = Rng(width.into());
+        let streams: Vec<_> = (0..3)
+            .map(|_| input(&mut rng, Keys::Numeric, 4, 150, distinct))
+            .collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        for (seed, &(groups, io, fan_in, chunk)) in
+            [(100_000, 64, 8, 7), (3, 1, 3, 64), (50, 16, 4, 40)]
+                .iter()
+                .enumerate()
+        {
+            let c = config(narrow_schema(width), 3, groups, io, fan_in);
+            let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 1, chunk);
+            let (got, passed, _) = read_output(&grouped_schema(), &out);
+            assert_same(&got, &expect, &format!("width {width} groups {groups}"));
+            assert_eq!(passed, expect_passed);
+            assert_eq!(groups < expect.len(), stats.writes > 0, "{stats:?}");
+        }
+    }
+    let mut rng = Rng(9);
+    let (wide, _) = input(&mut rng, Keys::Numeric, 2, 150, 300);
+    let c = config(narrow_schema(1), 1, 100_000, 64, 8);
+    assert_eq!(
+        run(c, vec![wide], 1, 100, NEVER).err(),
+        Some(Error::Aggregate(AggError::Unproven))
+    );
+}
+
 // --- COUNT(DISTINCT) ---------------------------------------------------------------------------
 
 /// COUNT(DISTINCT) of the last key part, beside COUNT(*), SUM(int) and MIN(float) as in Q9.
@@ -2582,8 +2635,7 @@ fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
         stats
     };
     let all = run(isize::MAX);
-    let used = all.held - Reducer::floor_bytes(&c).unwrap() as isize;
-    let (some, none) = (run(used / 2), run(0));
+    let (some, none) = (run(all.granted / 2), run(0));
     assert!(all.grows > 0 && all.refused == 0, "{all:?}");
     assert!(some.grows > 0 && some.refused > 0, "{some:?}");
     assert!(none.grows == 0 && none.refused > 0, "{none:?}");

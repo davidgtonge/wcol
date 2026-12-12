@@ -58,6 +58,7 @@ use crate::fold;
 use crate::frame;
 use crate::heap::{sift_down, sift_up};
 use crate::key;
+use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next};
 use crate::schema::Keys;
@@ -798,9 +799,16 @@ enum Held {
 /// the held pair into its group instead, putting the folded group first if the pair is of
 /// another. True when the held group was taken; false, having taken nothing, when the buffer
 /// was sent instead.
+///
+/// A pair folds by its canonical parts: a packed one is unpacked, the folded group's key being
+/// canonical.
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
-    let value_at = r.config.schema.pair_value_at(&r.ws.held.key[..held]);
+    let (schema, mut unpacked) = (&r.config.schema, [0; MAX_FIXED]);
+    let pair = schema
+        .packing()
+        .unpack(&r.ws.held.key[..held], &mut unpacked);
+    let value_at = schema.pair_value_at(pair);
     let (Sink::Output { folded, .. }, Some(value_at)) = (m.sink, value_at) else {
         let put = put(r, m, Held::Merged(held))?;
         if put {
@@ -808,15 +816,15 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
         }
         return Ok(put);
     };
-    let ws = &r.ws;
-    let same = folded == Some(value_at) && ws.folded.key[..value_at] == ws.held.key[..value_at];
+    let same = folded == Some(value_at) && r.ws.folded.key[..value_at] == pair[..value_at];
     if let Some(folded) = folded.filter(|_| !same) {
         if !put(r, m, Held::Folded(folded))? {
             return Ok(false);
         }
     }
     let (ws, schema) = (&mut r.ws, &r.config.schema);
-    let (pair, held) = (&ws.held.key[..held], &mut ws.held.row);
+    let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
+    let held = &mut ws.held.row;
     fold::contribute(schema, pair, value_at, held);
     let (held, sketches) = (&ws.held.row, ws.held.sketches.bytes());
     if same {
@@ -895,6 +903,7 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
                 keys: &mut ws.keys,
                 rows: &mut ws.rows,
                 sketches: &mut ws.sink,
+                packing: r.config.schema.output_packing(),
             };
             let fits = frame::stage(
                 r.config.written(),

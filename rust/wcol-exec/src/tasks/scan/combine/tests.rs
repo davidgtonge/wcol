@@ -1529,12 +1529,13 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     assert_eq!(merged, once);
 }
 
+/// A budget a little past the least table's: room for a few dozen packed pairs.
 fn least_table_bytes(job: &Combine, catalog: &[CatalogColumn]) -> u64 {
     let small = config(job, catalog, SLOT).err();
     let Some(Unsupported::Budget(least)) = small else {
         panic!("{small:?}");
     };
-    least as u64 + 4096
+    least as u64 + 1024
 }
 
 /// Drive `output` over `batch` `times`, draining through a buffer smaller than a frame so

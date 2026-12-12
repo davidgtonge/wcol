@@ -25,7 +25,7 @@ reducer_approx_1 160901 5fde2ff955fa90ed
 reducer_approx_2 162633 645f7977eb41e429
 reducer_approx_3 35844 1bbbab31a76ac691
 reducer_distinct_0 23 ceba145c1dcd38bf
-reducer_distinct_1 23 f6004623294c5f29
+reducer_distinct_1 23 e205b205a7337a90
 reducer_distinct_2 113 8cc677a525de02eb
 reducer_distinct_3 393 69b5859b5bf5fc27
 reducer_distinct_4 267586 512d232d4a028971

@@ -21,6 +21,7 @@ use core::cmp::Ordering;
 use crate::agg::float_key;
 use crate::heap::{sift_down, sift_up};
 use crate::key::{self, Layout};
+use crate::pack::{Packing, MAX_FIXED};
 use crate::run;
 use crate::schema::Schema;
 use crate::table::{retain_ids, GroupTable};
@@ -36,16 +37,29 @@ const STRING_BYTES: usize = 64;
 pub(crate) struct Ties<'a> {
     out: &'a Schema,
     parts: &'a [usize],
+    packing: &'a Packing,
 }
 
 impl<'a> Ties<'a> {
     /// The order of the groups of `out`, a grouped schema, whose key parts each of `parts` is
-    /// one of ([`crate::Config::limit`]).
-    pub(crate) fn new(out: &'a Schema, parts: &'a [usize]) -> Self {
-        Self { out, parts }
+    /// one of ([`crate::Config::limit`]), their keys stored as `packing` says.
+    pub(crate) fn new(out: &'a Schema, parts: &'a [usize], packing: &'a Packing) -> Self {
+        Self {
+            out,
+            parts,
+            packing,
+        }
     }
 
+    /// The order of two stored keys, by their canonical parts.
     pub(crate) fn cmp(self, a: &[u8], b: &[u8]) -> Ordering {
+        if self.parts.is_empty() {
+            // Stored keys keep the canonical order ([`crate::pack`]).
+            return key::cmp(a, b);
+        }
+        let (mut a_out, mut b_out) = ([0; MAX_FIXED], [0; MAX_FIXED]);
+        let a = self.packing.unpack(a, &mut a_out);
+        let b = self.packing.unpack(b, &mut b_out);
         let layout = self.out.group_layout();
         for &p in self.parts {
             let bit = 1 << p;
@@ -423,6 +437,7 @@ fn compact(top: &mut Top, round: &mut Round) {
 mod tests {
     use super::*;
     use crate::agg::Agg;
+    use crate::pack::CANONICAL;
     use crate::schema::{put_key, AggSpec, Part};
     use crate::table::upsert;
     use crate::testutil::{Groups, Rng};
@@ -520,7 +535,7 @@ mod tests {
         let parts: Vec<_> = (0..300).map(|_| random_parts(&mut rng)).collect();
         let keys: Vec<_> = parts.iter().map(|p| key_of(&schema, p)).collect();
         for order in ORDERS {
-            let ties = Ties::new(&schema, order);
+            let ties = Ties::new(&schema, order, &CANONICAL);
             for (a, b) in (0..parts.len()).zip(parts.len() / 2..) {
                 let (a, b) = (a, b % parts.len());
                 let expect = rule(order, (&parts[a], &keys[a]), (&parts[b], &keys[b]));
@@ -530,7 +545,7 @@ mod tests {
         }
         // Where the bytes disagree: -1 after 1, "b" before "ab", a NULL first part before a
         // NULL second one.
-        let ties = Ties::new(&schema, &[0, 1]);
+        let ties = Ties::new(&schema, &[0, 1], &CANONICAL);
         let key = |a, b| key_of(&schema, &[a, b, Value::Null, Value::Null]);
         let (one, minus) = (Value::Int(1), Value::Int(-1));
         let (ab, b) = (Value::Str(b"ab".to_vec()), Value::Str(b"b".to_vec()));
@@ -595,7 +610,7 @@ mod tests {
         let mut top = Top {
             kept: &mut kept,
             arena: &mut arena,
-            ties: Ties::new(&schema, order),
+            ties: Ties::new(&schema, order, &CANONICAL),
         };
         let (mut round, mut rounds, mut keys) = (Round::default(), 1, Vec::new());
         loop {
@@ -661,7 +676,7 @@ mod tests {
         let mut top = Top {
             kept: &mut kept,
             arena: &mut arena,
-            ties: Ties::new(&schema, &[]),
+            ties: Ties::new(&schema, &[], &CANONICAL),
         };
         let mut round = Round::default();
         assert!(end_round(&mut top, &mut round), "no groups");
@@ -701,7 +716,7 @@ mod tests {
             rows.push(key, &[*count]);
         }
         let n = groups.len();
-        let mut t = GroupTable::new(n.max(1), n * 64 + 64, 0, 1).unwrap();
+        let mut t = GroupTable::new(n.max(1), n * 64 + 64, 0, 1, &CANONICAL).unwrap();
         upsert(&mut t, &[Agg::Count], rows.all()).unwrap();
         t
     }
@@ -719,7 +734,7 @@ mod tests {
             let expect = sorted(order, &groups, keep);
             let mut t = table(&groups);
             let (mut heap, mut ids, mut last) = (vec![0; keep], vec![0; n], vec![0; 64]);
-            let ties = Ties::new(&schema, order);
+            let ties = Ties::new(&schema, order, &CANONICAL);
             cut_table(&mut t, 0, ties, &mut heap, &mut ids, &mut last);
             let mut got: Vec<_> = (0..t.len()).map(|id| t.key(id).to_vec()).collect();
             got.sort();

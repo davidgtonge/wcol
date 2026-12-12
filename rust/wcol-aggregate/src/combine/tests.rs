@@ -87,7 +87,7 @@ fn summary(s: &Schema, t: &GroupTable) -> Summary {
 
 /// One table big enough for every group, with `batches` merged into it.
 fn merged<'a>(s: &Schema, batches: impl IntoIterator<Item = Batch<'a>>) -> Summary {
-    let mut t = GroupTable::new(4096, 1 << 20, 32 << 20, s.row_words()).unwrap();
+    let mut t = GroupTable::new(4096, 1 << 20, 32 << 20, s.row_words(), &CANONICAL).unwrap();
     for batch in batches {
         assert_eq!(upsert(&mut t, s.aggs(), batch), Ok(Consumed::All));
     }

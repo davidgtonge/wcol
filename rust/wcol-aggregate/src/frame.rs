@@ -23,6 +23,7 @@ use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
+use crate::pack::{Packing, CANONICAL};
 use crate::schema::{are_integer_keys, is_canonical_key, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
@@ -174,12 +175,14 @@ pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize 
 }
 
 /// A frame being filled group by group, in buffers its sender owns: its first rows' key
-/// offsets (from 0), keys and rows, and their sketches.
+/// offsets (from 0), canonical keys and rows, and their sketches. The keys [`stage`] is given
+/// are stored as `packing` says.
 pub struct Staged<'a> {
     pub key_offsets: &'a mut [u32],
     pub keys: &'a mut [u8],
     pub rows: &'a mut [u64],
     pub sketches: &'a mut Arena,
+    pub packing: &'a Packing,
 }
 
 /// Add the group `key`, `row` (its sketches in `sketches`) to `frame`, which holds `n` rows of
@@ -196,12 +199,12 @@ pub fn stage(
     sketches: &[u8],
 ) -> Result<bool, sketch::Full> {
     let start = frame.key_offsets[n] as usize;
-    let end = start + key.len();
+    let end = start + frame.packing.canonical_len(key);
     let sketch_bytes = frame.sketches.used() + row_sketch_bytes(schema, row, sketches);
     if !fits(schema, payload, n + 1, end, sketch_bytes) {
         return Ok(false);
     }
-    frame.keys[start..end].copy_from_slice(key);
+    frame.packing.unpack_into(key, &mut frame.keys[start..]);
     // `end` is within a payload.
     frame.key_offsets[n + 1] = end as u32;
     let rw = schema.row_words();
@@ -216,7 +219,12 @@ pub fn stage(
 pub trait Rows {
     /// How many groups.
     fn count(&self) -> usize;
+    /// Group `i`'s key, stored as [`Rows::packing`] says.
     fn key(&self, i: usize) -> &[u8];
+    /// How the keys are stored: canonical unless the source packs them.
+    fn packing(&self) -> &Packing {
+        &CANONICAL
+    }
     /// Group `i`'s states, `words` of them, and the bytes their sketch slots point into: read
     /// where they lie, or written into the source's own scratch.
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]);
@@ -242,7 +250,7 @@ pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
     let (sketched, rw) = (has_sketches(schema), schema.row_words());
     let (mut keys, mut sketches) = (0, 0);
     for n in 0..rows.count() {
-        keys += rows.key(n).len();
+        keys += rows.packing().canonical_len(rows.key(n));
         if sketched {
             let (row, arena) = rows.row(n, rw);
             sketches += row_sketch_bytes(schema, row, arena);
@@ -264,7 +272,9 @@ pub fn encode(
     mut rows: impl Rows,
 ) -> usize {
     let (n, rw) = (rows.count(), schema.row_words());
-    let key_len = (0..n).map(|i| rows.key(i).len()).sum();
+    let key_len = (0..n)
+        .map(|i| rows.packing().canonical_len(rows.key(i)))
+        .sum();
     // Read only for sketches: a row written into scratch is then written once.
     let sketch_bytes = match has_sketches(schema) {
         false => 0,
@@ -297,9 +307,9 @@ pub fn encode(
     let mut end = 0;
     offset_bytes[..4].fill(0);
     for (i, o) in offset_bytes[4..].chunks_exact_mut(4).enumerate() {
-        let key = rows.key(i);
-        key_bytes[end..end + key.len()].copy_from_slice(key);
-        end += key.len();
+        end += rows
+            .packing()
+            .unpack_into(rows.key(i), &mut key_bytes[end..]);
         // Within a payload.
         o.copy_from_slice(&(end as u32).to_le_bytes());
     }

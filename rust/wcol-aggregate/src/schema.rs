@@ -7,6 +7,7 @@ use core::ops::Range;
 use crate::agg::{self, Agg};
 use crate::frame;
 use crate::key::{self, Layout};
+use crate::pack::{Field, Fixed, Packing, CANONICAL};
 use crate::sketch::MAX_SKETCH;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
@@ -15,6 +16,7 @@ use crate::{ConfigError, Invalid};
 /// (group, value) pair, the value being the last key part.
 pub const COUNT_DISTINCT: u8 = 7;
 
+const KIND_COUNT_STAR: u8 = 0;
 const KIND_COUNT: u8 = 1;
 
 /// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
@@ -29,6 +31,39 @@ pub struct Schema {
     specs: Vec<AggSpec>,
     aggs: Vec<Agg>,
     keys: Keys,
+    proofs: Proofs,
+    packing: Packing,
+}
+
+/// What the plan proves of a job's values, which lets a reducer's table hold its groups in
+/// fewer bytes. Nothing proven, a numeric key part takes 8 bytes, any key part may be NULL, and
+/// only COUNT(*) counts every row ([`Proofs::none`]).
+///
+/// A wrong proof is caught, not trusted: a key part past its width, a NULL key part, or an
+/// aggregate whose count differs from its rows' fails the job rather than merging wrongly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proofs {
+    /// Bytes each key part's values fit as a signed integer: 1, 2, 4 or 8, one a key part. A
+    /// float part's is 8, and a string part's is not read.
+    pub key_widths: Vec<u8>,
+    /// Bit `p` set when key part `p` may be NULL.
+    pub nullable_keys: u32,
+    /// Whether each aggregate counts exactly its rows: COUNT(*), or a SUM, MIN, MAX or sketch
+    /// of a column that is never NULL, so it counts the same rows as COUNT(*). A table keeps
+    /// one count for every aggregate that does. Never a COUNT of a column: a COUNT(DISTINCT)
+    /// counts values, and folded, it is a COUNT of its column.
+    pub counts_rows: Vec<bool>,
+}
+
+impl Proofs {
+    /// Nothing proven but what the aggregates' kinds say: COUNT(*) counts every row.
+    pub fn none(key_parts: usize, specs: &[AggSpec]) -> Self {
+        Self {
+            key_widths: vec![8; key_parts],
+            nullable_keys: parts_mask(key_parts),
+            counts_rows: specs.iter().map(|s| s.kind == KIND_COUNT_STAR).collect(),
+        }
+    }
 }
 
 /// What a row's key is.
@@ -85,14 +120,18 @@ impl Schema {
         }
         let keys = keys(key_parts, float_keys, string_keys, &specs)?;
         let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
-        let schema = Self {
+        let proofs = Proofs::none(key_parts, &specs);
+        let mut schema = Self {
             key_parts,
             float_keys,
             string_keys,
             specs,
             aggs,
             keys,
+            proofs,
+            packing: Packing::Canonical,
         };
+        schema.packing = schema.packing_of();
         if !frame::fits(
             &schema,
             MAX_PAYLOAD,
@@ -103,6 +142,77 @@ impl Schema {
             return Err(ConfigError::Invalid(Invalid::RowTooLarge));
         }
         Ok(schema)
+    }
+
+    /// This schema with what the plan proves of its values. `Proofs` unless there is a width
+    /// of 1, 2, 4 or 8 for each key part, 8 for a float, and a count proof for each aggregate,
+    /// none for a COUNT(DISTINCT).
+    ///
+    /// A schema of pairs passes the proofs of its group parts and other aggregates on to the
+    /// schema of its output.
+    pub fn with_proofs(mut self, proofs: Proofs) -> Result<Self, ConfigError> {
+        let widths =
+            proofs.key_widths.len() == self.key_parts
+                && proofs.key_widths.iter().enumerate().all(|(part, &w)| {
+                    matches!(w, 1 | 2 | 4 | 8) && (w == 8 || !self.is_float(part))
+                });
+        let nullable = proofs.nullable_keys & !parts_mask(self.key_parts) == 0;
+        let counts = proofs.counts_rows.len() == self.specs.len()
+            && self
+                .specs
+                .iter()
+                .zip(&proofs.counts_rows)
+                .all(|(s, &rows)| !rows || !matches!(s.kind, KIND_COUNT | COUNT_DISTINCT));
+        if !(widths && nullable && counts) {
+            return Err(ConfigError::Invalid(Invalid::Proofs));
+        }
+        if let Keys::Pairs { output, .. } = &mut self.keys {
+            let groups = output.key_parts;
+            let folded = Proofs {
+                key_widths: proofs.key_widths[..groups].to_vec(),
+                nullable_keys: proofs.nullable_keys & parts_mask(groups),
+                counts_rows: proofs.counts_rows.clone(),
+            };
+            **output = output.as_ref().clone().with_proofs(folded)?;
+        }
+        self.proofs = proofs;
+        self.packing = self.packing_of();
+        Ok(self)
+    }
+
+    pub fn proofs(&self) -> &Proofs {
+        &self.proofs
+    }
+
+    /// How a table of this schema stores its keys ([`crate::pack`]).
+    pub fn packing(&self) -> &Packing {
+        &self.packing
+    }
+
+    /// How the keys a reducer of this schema outputs are held until a frame unpacks them: as
+    /// its table stores them, or, for pairs, folded into canonical group keys.
+    pub fn output_packing(&self) -> &Packing {
+        match self.keys {
+            Keys::Groups(_) => &self.packing,
+            Keys::Pairs { .. } => &CANONICAL,
+        }
+    }
+
+    /// Canonical keys when some part is a string; otherwise each segment's mask and numeric
+    /// parts at the widths [`Schema::proofs`] gives.
+    fn packing_of(&self) -> Packing {
+        if self.string_keys != 0 {
+            return Packing::Canonical;
+        }
+        let (widths, nullable) = (&self.proofs.key_widths, self.proofs.nullable_keys);
+        let fields = self.segments().into_iter().flat_map(|(_, parts)| {
+            let segment = parts_mask(parts.end) & !parts_mask(parts.start);
+            let null = nullable & segment != 0;
+            let mask = (!parts.is_empty()).then(|| Field::mask(parts.len(), null));
+            mask.into_iter()
+                .chain(parts.map(|p| Field::numeric(widths[p])))
+        });
+        Packing::Fixed(Fixed::new(&fields.collect::<Vec<_>>()))
     }
 
     pub fn aggs(&self) -> &[Agg] {
@@ -195,6 +305,15 @@ impl Schema {
         self.max_key_bytes_in(MAX_PAYLOAD)
     }
 
+    /// The longest key as a table, and its spill runs, store it ([`Schema::packing`]): every
+    /// packed key's length, or the longest canonical key.
+    pub fn max_stored_key_bytes(&self) -> usize {
+        match &self.packing {
+            Packing::Fixed(fixed) => fixed.key_len(),
+            Packing::Canonical => self.max_key_bytes(),
+        }
+    }
+
     /// The longest key a frame of `payload` bytes holds, its row's sketches at their largest.
     /// Without string parts every key is [`Schema::key_fixed`] long, whatever the payload.
     pub fn max_key_bytes_in(&self, payload: usize) -> usize {
@@ -252,6 +371,14 @@ impl Schema {
 
     pub(crate) fn is_float(&self, part: usize) -> bool {
         (self.float_keys >> part) & 1 == 1
+    }
+}
+
+/// Bits `0..parts` set.
+fn parts_mask(parts: usize) -> u32 {
+    match parts {
+        32.. => u32::MAX,
+        _ => (1 << parts) - 1,
     }
 }
 

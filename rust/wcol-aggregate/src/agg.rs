@@ -78,6 +78,9 @@ pub enum AggError {
     Overflow,
     /// A state's type does not match its aggregate.
     Mismatch,
+    /// A key breaks what the plan proved of it ([`crate::schema::Proofs`]): a part wider than
+    /// its width, or NULL where no part may be. Nothing was changed.
+    Unproven,
     /// The destination's arena has no room for the row's sketches to grow. Nothing in the row
     /// or the arena was changed: the holder spills, or moves its sketches, and merges again.
     Full,

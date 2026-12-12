@@ -223,7 +223,7 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
         let c = config(&program, share, MAX_FRAME).unwrap();
         let s = &c.schema;
         let table = |groups, keys, sketches| {
-            table::bytes_for(groups, keys, sketches, s.row_words()).unwrap()
+            table::bytes_for(groups, keys, sketches, s.row_words(), s.packing()).unwrap()
         };
         assert!(table(c.groups, c.key_bytes, c.sketch_bytes) <= target);
         let next_keys = key_bytes(s, c.groups + 1);
@@ -273,7 +273,14 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     assert!(c.key_bytes >= c.schema.max_key_bytes());
     assert!(c.sketch_bytes >= c.schema.max_sketch_bytes());
     let row_words = c.schema.row_words();
-    let table = table::bytes_for(c.groups, c.key_bytes, c.sketch_bytes, row_words).unwrap();
+    let table = table::bytes_for(
+        c.groups,
+        c.key_bytes,
+        c.sketch_bytes,
+        row_words,
+        c.schema.packing(),
+    )
+    .unwrap();
     assert!(table <= MIN_TARGET as usize);
 }
 
@@ -487,4 +494,42 @@ fn a_shared_isolate_divides_the_spill_budget() {
         16 << 20,
         "no share is the whole isolate"
     );
+}
+
+#[test]
+fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row() {
+    let mut catalog = catalog();
+    catalog[REGION as usize].max_def = 0;
+    catalog[PRICE as usize].max_def = 0;
+    let aggregates = [
+        agg(Kind::CountStar, None),
+        agg(Kind::Sum, Some(PRICE)),
+        agg(Kind::Sum, Some(USER)),
+        agg(Kind::Max, Some(REGION)),
+    ];
+    let proofs = |group_by: &[u32]| {
+        schema(group_by, &aggregates, &catalog)
+            .unwrap()
+            .proofs()
+            .clone()
+    };
+    let p = proofs(&[USER, REGION]);
+    assert_eq!(p.key_widths, [8, 4], "INT64 and INT32");
+    assert_eq!(
+        p.nullable_keys, 0b01,
+        "UserID may be NULL, RegionID never is"
+    );
+    let counted = [true, true, false, true];
+    assert_eq!(p.counts_rows, counted, "SUM(UserID) may skip rows");
+    let counts = [
+        agg(Kind::CountDistinct, Some(REGION)),
+        agg(Kind::CountStar, None),
+        agg(Kind::Count, Some(PRICE)),
+    ];
+    let pairs = schema(&[USER], &counts, &catalog).unwrap();
+    let counted = [false, true, false];
+    assert_eq!(pairs.proofs().counts_rows, counted, "only COUNT(*)");
+    assert_eq!(pairs.proofs().key_widths, [8, 4], "the value is a key part");
+    assert_eq!(pairs.output().proofs().key_widths, [8], "the group's parts");
+    assert_eq!(pairs.output().proofs().counts_rows, counted);
 }

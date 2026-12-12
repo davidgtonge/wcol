@@ -21,9 +21,10 @@
 use crate::agg::{update, update_sketches, Agg, AggError, Input};
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
+use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, Group, GroupTable, TableMemory};
+use crate::table::{self, clear, group, Bytes, Group, GroupTable, Refused, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -58,7 +59,8 @@ pub struct CombinerConfig {
     /// Groups the table holds, at least 1.
     pub groups: usize,
     /// Bytes of keys the table holds, at least the longest key a frame of `frame_bytes` holds
-    /// ([`Schema::max_key_bytes_in`] its payload).
+    /// ([`Schema::max_key_bytes_in`] its payload). Only keys with a string part are held in an
+    /// arena: packed keys take their length a group ([`Schema::packing`]).
     pub key_bytes: usize,
     /// Bytes of sketches the table holds, at least [`Schema::max_sketch_bytes`].
     pub sketch_bytes: usize,
@@ -212,6 +214,7 @@ enum Run<'a> {
     Table {
         table: &'a GroupTable,
         ids: &'a [u32],
+        packing: &'a Packing,
     },
     Forwarded {
         rows: &'a Forwarded<'a>,
@@ -225,9 +228,14 @@ impl Run<'_> {
     /// The first `n` of the run: what one frame holds.
     fn take(self, n: usize) -> Self {
         match self {
-            Run::Table { table, ids } => Run::Table {
+            Run::Table {
+                table,
+                ids,
+                packing,
+            } => Run::Table {
                 table,
                 ids: &ids[..n],
+                packing,
             },
             Run::Forwarded {
                 rows,
@@ -253,16 +261,23 @@ impl Rows for Run<'_> {
 
     fn key(&self, i: usize) -> &[u8] {
         match self {
-            Run::Table { table, ids } => table.key(ids[i] as usize),
+            Run::Table { table, ids, .. } => table.key(ids[i] as usize),
             Run::Forwarded { rows, ids, .. } => {
                 rows.key_of(ids[i]).expect("keys checked when forwarded")
             }
         }
     }
 
+    fn packing(&self) -> &Packing {
+        match self {
+            Run::Table { packing, .. } => packing,
+            Run::Forwarded { .. } => &CANONICAL,
+        }
+    }
+
     fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
         match self {
-            Run::Table { table, ids } => (table.row(ids[i] as usize), table.sketches()),
+            Run::Table { table, ids, .. } => (table.row(ids[i] as usize), table.sketches()),
             Run::Forwarded {
                 rows,
                 ids,
@@ -330,7 +345,13 @@ impl Combiner {
         let rw = config.schema.row_words();
         let table = match starts_forward(config) {
             true => 0,
-            false => table::bytes_for(config.groups, config.key_bytes, config.sketch_bytes, rw)?,
+            false => table::bytes_for(
+                config.groups,
+                config.key_bytes,
+                config.sketch_bytes,
+                rw,
+                config.schema.packing(),
+            )?,
         };
         (|| {
             let ids = config
@@ -353,6 +374,7 @@ impl Combiner {
                 config.key_bytes,
                 config.sketch_bytes,
                 rw,
+                config.schema.packing(),
             )?),
         };
         Ok(Self {
@@ -508,7 +530,8 @@ impl Combiner {
                     self.stats.inserted += 1;
                     id as u32
                 }
-                Err(_) => return Ok(i),
+                Err(Refused::Full(_)) => return Ok(i),
+                Err(Refused::Unproven) => return Err(CombineError::Agg(AggError::Unproven)),
             };
         }
         Ok(n)
@@ -596,8 +619,14 @@ impl Combiner {
         let rows = self.stats.rows - self.adapt_seen;
         self.adapt_seen = self.stats.rows;
         self.stats.flushes += 1;
+        let mut canonical = [0; MAX_FIXED];
         for id in 0..n {
-            self.partition[id] = partition_of(&self.config, table.key(id));
+            let key = self
+                .config
+                .schema
+                .packing()
+                .unpack(table.key(id), &mut canonical);
+            self.partition[id] = partition_of(&self.config, key);
         }
         sort_by_partition(
             &self.partition[..n],
@@ -685,6 +714,7 @@ impl Combiner {
             (Source::Table { .. }, _) => Run::Table {
                 table: self.table.as_ref().expect("a table drain has its table"),
                 ids,
+                packing: schema.packing(),
             },
             (Source::Forwarded, Some(rows)) => Run::Forwarded {
                 rows,

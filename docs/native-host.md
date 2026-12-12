@@ -596,11 +596,39 @@ row on the subsets, the worst spiller) is the case to measure first.
      typed error. The rest of the budget is the pool.
   2. **A reducer whose table fills sends `Grow` before it spills,** beside `Write`, `Read` and
      `Seal`. A table at its planned size spills without asking. On the native host that size
-     is the planner's target or the reducer's even share of three quarters of the budget,
-     whichever is more (`reducer_target`; the job body carries the budget as `hostMemory`).
-     With 128 reducers that is the 16 MiB target at 2 GiB and 24 MiB at 4 GiB. Before
-     2026-12-11 it was 16 MiB at any budget, so at 4 GiB WCOL held 2.5 GiB and spilled what
-     it spilled at 2 GiB.
+     is the table's share of the pool, sized when the host opens the graph (built 2026-12-12,
+     step 2 of the reducer memory plan):
+     - **Share** = (budget − floors − host − moves) ÷ tables, a pure function
+       (`memory::share`) of the planned floors, the host's own bytes, room for moves and the
+       count of tables, each reducer's and a merging finaliser's. A table's floor counts its
+       4,096-group opening table, not its share, so the floors come first.
+     - **Each table is sized to its share** (`reduce::share_target`, `run_native::reserve`):
+       the most groups whose growth past the planned floor fits the share, as
+       `Reducer::bytes_for` counts it less the move's old buffer (`Reducer::growth_bytes`). The
+       program's spill target is lowered to that table's bytes, and the floors are summed again
+       from the sized programs. A share too small for the least table leaves the table as
+       planned, asking for each growth from what the pool has free.
+     - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the
+       step that grows, within one run of the task on one worker, so at most one move a worker
+       is held at once. The host keeps room for that many of the largest: it sizes every table
+       at the share with no room for moves, takes the largest move, and sizes them again at
+       the share past that room. A table's move only shrinks with its share, so the room holds
+       the moves of the tables as sized. (A first build held each table's move inside its own
+       share. With 128 reducers that left a quarter of the pool idle, and Q32 at 4 GiB, whose
+       781K groups a reducer the planned 24 MiB held, spilled at 747K and took 12.1 s against
+       5.9.)
+     - So every table grown to its share, with a move on each worker, fits the pool: no growth
+       within a share is refused, whatever order the reducers grow in
+       (`every_reducer_grown_to_its_share_draws_no_refusal`,
+       `run_native_grows_each_table_to_its_share_and_spills_past_it`). Merge blocks past the
+       floor's come from what the pool has free, first come, first served: scans' floors once
+       they end, and shares not grown into.
+     - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
+       `reducer_target`), unless the job fixes `targetGroupBytes`, which the host then only
+       lowers to the share. Workers are unchanged: a Durable Object reserves its planned size.
+     - Before step 2 the size was the planner's target or an even share of three quarters of
+       the budget, whichever was more (`HOST_TABLE_QUARTERS`, removed), and before 2026-12-11,
+       16 MiB at any budget.
   3. **The host answers under the scheduler's lock,** with a pure function of the pool
      (`run_native/memory.rs`). The answer is applied before the task's next step, as
      completions are.
@@ -663,7 +691,8 @@ row on the subsets, the worst spiller) is the case to measure first.
   - Old blocks are freed before new ones are allocated, so a pass never holds both, and the
     per-task check holds (`clickbench_aggregates_finish_within_their_floors`, at a budget of
     the floors alone; `a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes`).
-  - Grants stay first come, first served between reducers. An equal cap per reducer on what
+  - Grants stay first come, first served between reducers, beneath each table's share (step
+    2, above). An equal cap per reducer on what
     it holds, (free + held) ÷ reducers asking, was built and measured, and not adopted (branch
     `claude/ws-g-fair-grants`): where the pool can fund only some doublings, an equal cap
     funds none and the memory sits idle. On full hits Q4 every one of its 128 refusals came

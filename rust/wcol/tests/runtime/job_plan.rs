@@ -2151,6 +2151,7 @@ fn many_scans_carry_their_widest_group() {
 
 /// The host sums each task's floor before it opens any, and refuses a graph over its budget
 /// with the sum (`docs/native-host.md` section 6): a hash job's scans, reducers and finaliser.
+/// Within it, each table is sized to its share, none at the floors, and holds no more.
 #[test]
 fn a_graph_over_the_budget_is_refused_with_its_floors() {
     let file = fixture();
@@ -2161,7 +2162,7 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     let floors = check_budget(&exec, Order::Tiers, u64::MAX).unwrap();
     // Every task holds at least its slots: three scans of two ports, two reducers, a root.
     assert!(floors > 6 * 64 * 1024, "{floors}");
-    assert_eq!(check_budget(&exec, Order::Tiers, floors).unwrap(), floors);
+    assert!(check_budget(&exec, Order::Tiers, floors).unwrap() <= floors);
     assert!(matches!(
         check_budget(&exec, Order::Tiers, floors - 1),
         Err(NativeError::OverBudget { floors: sum, budget }) if sum == floors && budget == floors - 1
@@ -2255,18 +2256,19 @@ fn run_native_carries_streams_longer_than_a_slot() {
     }
 }
 
-/// A reducer whose table fills grows from the pool, what the floors leave of the budget, and
-/// spills where the pool refuses (`docs/native-host.md` section 6): the same rows either way,
-/// and never more reserved than the budget. A budget under the floors opens nothing, not even
-/// a sink's writer, though tasks open on the workers that first run them.
+/// The host sizes each reducer's table to its share of the pool, what the floors leave of the
+/// budget, and a table grows from the pool up to its share, then spills (`docs/native-host.md`
+/// section 6): every table grown to its share draws no refusal, the rows are the same at any
+/// budget, and never more is reserved than the budget. A budget under the floors opens nothing,
+/// not even a sink's writer, though tasks open on the workers that first run them.
 #[test]
-fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
+fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
     let file = big_fixture(200_000);
     let sql = "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY v LIMIT 5 OFFSET 123456";
     let expected =
         r#"{"columns":["v","c"],"rows":[[123456,1],[123457,1],[123458,1],[123459,1],[123460,1]]}"#;
     let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":16777216}}"#
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true}}"#
     );
     let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();
@@ -2291,8 +2293,16 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
             };
             let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
             assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
-            assert_eq!(run.memory.floors + run.memory.host, floors);
+            let reserved = check_budget(&exec, executor, budget).unwrap();
+            assert_eq!(run.memory.floors + run.memory.host, reserved);
+            assert!(reserved <= floors, "{executor:?}, a budget of {budget}");
             assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
+            // A table within its share is never refused a growth.
+            let spill = run.pipeline.reduce.spill;
+            assert_eq!(
+                spill.refused, 0,
+                "{executor:?}, a budget of {budget}: {spill:?}"
+            );
             run
         };
         let mut asked = false;
@@ -2316,11 +2326,15 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
         assert!(memory.grants > 0 && memory.refusals == 0, "{memory:?}");
         assert_eq!(all.spilled_bytes, 0, "{executor:?}");
         assert!(all.spill_wait.is_zero(), "{executor:?}");
-        // Half of what the growths took at most, and none: some are refused, and spill, each
-        // put and read on the I/O pool, or inline on the single-thread executor.
+        // Half of what the growths took at most, and none: the tables spill at their shares,
+        // each put and read on the I/O pool, or inline on the single-thread executor.
         for budget in [floors + (memory.peak - floors) / 2, floors] {
             let some = run(budget);
-            assert!(some.memory.refusals > 0, "{executor:?}: {:?}", some.memory);
+            let spill = some.pipeline.reduce.spill;
+            assert!(
+                spill.at_size > 0,
+                "{executor:?}, a budget of {budget}: {spill:?}"
+            );
             assert!(some.spilled_bytes > 0, "{executor:?}, a budget of {budget}");
             assert!(
                 !some.spill_wait.is_zero(),

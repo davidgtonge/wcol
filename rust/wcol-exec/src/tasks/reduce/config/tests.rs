@@ -238,6 +238,65 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
     }
 }
 
+/// A table sized to a share holds the most groups, no more than planned, whose growth past the
+/// planned floor fits the share, the old buffer of its move into its largest size apart, which
+/// it reports; its target gives that table back, and its floor is no more than the planned
+/// floor and the share. A share too small for the least table leaves the table as planned.
+#[test]
+fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
+    let count = || vec![agg(Kind::CountStar, None), agg(Kind::Sum, Some(PRICE))];
+    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let cases = [
+        (&[REGION, USER][..], count()),
+        (&[USER, URL], count()),
+        (&[REGION], sketches()),
+    ];
+    for (group_by, aggregates) in cases {
+        let mut program = program(group_by, aggregates);
+        let planned = config(&program, 1, MAX_FRAME).unwrap();
+        let floor = Reducer::floor_bytes(&planned).unwrap() as u64;
+        let blocks = (planned.fan_in - FLOOR_MERGE_BLOCKS) * planned.io_bytes;
+        let moves = |c: &Config| Reducer::growth_bytes(c).unwrap() as u64;
+        let most = |c: &Config| (Reducer::bytes_for(c).unwrap() - blocks) as u64 - moves(c);
+        let with_groups = |c: &Config, groups: usize| Config {
+            groups,
+            start_groups: groups.min(START_GROUPS),
+            key_bytes: key_bytes(&c.schema, groups),
+            sketch_bytes: sketch_bytes(&c.schema, groups),
+            ..c.clone()
+        };
+        for share in [0, 256 << 10, 1 << 20, 4 << 20] {
+            let shared = share_target(&planned, share).unwrap().unwrap();
+            program.spill = Some((shared.target, 0));
+            let sized = config(&program, 1, MAX_FRAME).unwrap();
+            assert!(sized.groups <= planned.groups, "{group_by:?}, {share}");
+            assert!(most(&sized) <= floor + share, "{group_by:?}, {share}");
+            assert_eq!(shared.move_bytes, moves(&sized), "{group_by:?}, {share}");
+            let floor_sized = Reducer::floor_bytes(&sized).unwrap() as u64;
+            assert!(floor_sized <= floor + share, "{group_by:?}, {share}");
+            let more = with_groups(&sized, sized.groups + 1);
+            assert!(most(&more) > floor + share, "{group_by:?}, {share}");
+        }
+        // A share past the planned table's growth gives the planned table.
+        let shared = share_target(&planned, u64::MAX).unwrap().unwrap();
+        program.spill = Some((shared.target, 0));
+        let table = |c: &Config| (c.groups, c.key_bytes, c.sketch_bytes);
+        assert_eq!(
+            table(&config(&program, 1, MAX_FRAME).unwrap()),
+            table(&planned)
+        );
+    }
+    // The least table: a share of none holds it only if it does not grow past its floor.
+    let mut program = program(&[REGION], count());
+    program.spill = Some((MIN_TARGET, 0));
+    let least = config(&program, 1, MAX_FRAME).unwrap();
+    let blocks = (least.fan_in - FLOOR_MERGE_BLOCKS) * least.io_bytes;
+    let grows =
+        Reducer::bytes_for(&least).unwrap() - blocks - Reducer::growth_bytes(&least).unwrap()
+            > Reducer::floor_bytes(&least).unwrap();
+    assert_eq!(share_target(&least, 0).unwrap().is_none(), grows);
+}
+
 /// A task's floor is the reducer's buffers with its table at its opening size, on R2 the 5 MiB
 /// part buffer whether it spills or not, and its pool's slots: one per scan, as many as split
 /// 4 MiB, and one output. Its table's growths are granted on top. A host whose runs take parts

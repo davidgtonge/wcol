@@ -55,7 +55,7 @@ fn a_limit_without_order_ends_its_producers_cleanly_on_threads_and_processes() {
     let path = hits_subset_path();
     let file = File::open(&path).expect("hits sample");
     let footer = footer(&file).unwrap();
-    let body = json_body("hits", GROUPS, ROW_CAP, None, &Map::new());
+    let body = json_body("hits", GROUPS, ROW_CAP, &Map::new());
     let every_request = request(&body, &footer);
     let every_job = plan(&every_request).unwrap();
     let every = run_job(
@@ -75,7 +75,7 @@ fn a_limit_without_order_ends_its_producers_cleanly_on_threads_and_processes() {
     };
     for (limit, want) in [(" LIMIT 5", 5), (" LIMIT 7 OFFSET 3", 7)] {
         let sql = format!("{GROUPS}{limit}");
-        let body = json_body("hits", &sql, ROW_CAP, None, &Map::new());
+        let body = json_body("hits", &sql, ROW_CAP, &Map::new());
         let request = request(&body, &footer);
         let job = plan(&request).unwrap();
         let JobPlan::Json { exec, .. } = &job else {

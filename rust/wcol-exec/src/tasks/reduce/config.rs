@@ -7,7 +7,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths};
+use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths, FLOOR_MERGE_BLOCKS};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
@@ -130,10 +130,8 @@ pub(crate) fn sized_config(
     output: Output,
 ) -> Result<Config, Unsupported> {
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
-    let target = usize::try_from(target).unwrap_or(usize::MAX);
-    let narrowest = schema.state_bytes(Widths::Narrowest);
-    let (groups, key_bytes, sketch_bytes) = table_size(&schema, target, |g, k, s| {
-        table::bytes_for(g, k, s, narrowest, schema.packing())
+    let (groups, key_bytes, sketch_bytes) = table_size(&schema, as_usize(target), |g, k, s| {
+        target_bytes(&schema, g, k, s)
     });
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
@@ -152,6 +150,85 @@ pub(crate) fn sized_config(
     };
     Reducer::bytes_for(&config).map_err(Unsupported::Config)?;
     Ok(config)
+}
+
+/// A reducer's table sized to a share of the pool: its spill target, and the old buffer its
+/// largest move holds beside its new one ([`Reducer::growth_bytes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedTable {
+    pub target: u64,
+    pub move_bytes: u64,
+}
+
+/// The largest table, no larger than the one `planned` was sized to, a reducer of `planned`'s
+/// schema may hold when it may grow `share` bytes past `planned`'s floor (`docs/native-host.md`
+/// section 6): its floor and its table's growth past it, as [`Reducer::bytes_for`] counts them,
+/// within `planned`'s [`Reducer::floor_bytes`] and `share`. Neither the move's old buffer,
+/// held only while the table moves, nor merge blocks past the floor's are in it: the host
+/// holds room for the moves its workers may make at once, and a merge asks for blocks from
+/// what the host has free. `None` when not even the least table [`sized_config`] gives fits,
+/// and the table is left as planned.
+///
+/// [`sized_config`] of the target gives the table back: it holds the most groups whose table
+/// bytes fit a target, and the target is those of the groups chosen.
+pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>, ConfigError> {
+    let schema = &planned.schema;
+    let limit = (Reducer::floor_bytes(planned)? as u64).saturating_add(share);
+    let at = |groups: usize| Config {
+        groups,
+        start_groups: groups.min(START_GROUPS),
+        key_bytes: key_bytes(schema, groups),
+        sketch_bytes: sketch_bytes(schema, groups),
+        ..planned.clone()
+    };
+    // What the reducer holds past its merge blocks and its move: `bytes_for`, less the blocks
+    // the floor does not hold and the move's old buffer.
+    let blocks = planned.fan_in.saturating_sub(FLOOR_MERGE_BLOCKS) * planned.io_bytes;
+    let fits = |groups: usize| -> Result<bool, ConfigError> {
+        let config = at(groups);
+        let most = Reducer::bytes_for(&config)?
+            .saturating_sub(blocks)
+            .saturating_sub(Reducer::growth_bytes(&config)?);
+        Ok(most as u64 <= limit)
+    };
+    let (least, ..) = table_size(schema, as_usize(MIN_TARGET), |g, k, s| {
+        target_bytes(schema, g, k, s)
+    });
+    if !fits(least)? {
+        return Ok(None);
+    }
+    // `fits` holds at `least`; the result is a count at which it holds, the most where it
+    // holds up to some count and fails above it.
+    let (mut lo, mut hi) = (least, planned.groups.max(least));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let target = target_bytes(schema, lo, key_bytes(schema, lo), sketch_bytes(schema, lo))?;
+    Ok(Some(SharedTable {
+        target: target as u64,
+        move_bytes: Reducer::growth_bytes(&at(lo))? as u64,
+    }))
+}
+
+/// A table's bytes as a spill target counts them: its groups, key bytes and sketch bytes,
+/// every group's states at their narrowest.
+fn target_bytes(
+    schema: &Schema,
+    groups: usize,
+    key_bytes: usize,
+    sketch_bytes: usize,
+) -> Result<usize, ConfigError> {
+    let narrowest = schema.state_bytes(Widths::Narrowest);
+    table::bytes_for(groups, key_bytes, sketch_bytes, narrowest, schema.packing())
+}
+
+fn as_usize(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 /// The config of a scan's combiner that holds at most `budget` bytes in all
@@ -331,13 +408,13 @@ fn table_size(
     target: usize,
     mut bytes: impl FnMut(usize, usize, usize) -> Result<usize, ConfigError>,
 ) -> (usize, usize, usize) {
-    let sketch_bytes = |groups: usize| {
-        let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
-        planned.max(schema.max_sketch_bytes())
-    };
     let mut fits = |groups: usize| {
-        bytes(groups, key_bytes(schema, groups), sketch_bytes(groups))
-            .is_ok_and(|bytes| bytes <= target)
+        bytes(
+            groups,
+            key_bytes(schema, groups),
+            sketch_bytes(schema, groups),
+        )
+        .is_ok_and(|bytes| bytes <= target)
     };
     // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`, or the
     // floor `lo` when nothing fits.
@@ -354,7 +431,14 @@ fn table_size(
             hi = mid - 1;
         }
     }
-    (lo, key_bytes(schema, lo), sketch_bytes(lo))
+    (lo, key_bytes(schema, lo), sketch_bytes(schema, lo))
+}
+
+/// The sketch arena planned for `groups` groups: [`SKETCH_BYTES`] a group for each approx
+/// distinct, and at least one group's longest sketches.
+fn sketch_bytes(schema: &Schema, groups: usize) -> usize {
+    let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
+    planned.max(schema.max_sketch_bytes())
 }
 
 /// The key arena planned for `groups` groups: a fixed key's bytes a group, and with string

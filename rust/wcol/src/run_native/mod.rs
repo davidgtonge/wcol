@@ -294,7 +294,7 @@ pub fn run_native<W: Write + Send>(
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
     let executor = executor.into();
-    let (prepared, _) = prepare(exec, budget, Part::Whole, io_places(executor), sink)?;
+    let (prepared, _) = prepare(exec, budget, Part::Whole, executor, sink)?;
     match executor {
         Executor::Single(order) => {
             let Prepared {
@@ -344,6 +344,15 @@ fn io_places(executor: Executor) -> usize {
     }
 }
 
+/// The growths an executor's tasks may move at once: one a worker, as a growth's old buffer is
+/// held only within the step that grows, on the worker that runs it.
+fn movers(executor: Executor) -> u64 {
+    match executor {
+        Executor::Single(_) => 1,
+        Executor::Threads(threads) => threads.workers.max(1) as u64,
+    }
+}
+
 /// `exec`'s tasks' floors and the host's own structures, summed, if within `budget`: what the
 /// host reserves before it opens any task on `executor` (`docs/native-host.md` section 6), its
 /// I/O queue's places included. Each floor counts its task's slots, so an edge, its producer's
@@ -357,55 +366,159 @@ pub fn check_budget(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let places = io_places(executor.into());
-    let (_, pool) = reserve(tasks, &wiring, |_| true, places, budget)?;
+    let (_, pool) = reserve(tasks, &wiring, |_| true, executor.into(), budget)?;
     Ok(pool.memory().floors + pool.memory().host)
 }
 
-/// The encoded program of each task `here` takes (by plan index), and the pool left once the
-/// host's own structures for them and their floors are reserved from `budget`. The host holds
-/// both channels of every edge with an end here: a crossing edge's far half is the link's;
-/// and an I/O submission queue of `places` places.
+/// The encoded program of each task `here` takes (by plan index), its table sized to its share
+/// of `budget`, and the pool left once the host's own structures for them and their floors are
+/// reserved from `budget`. The host holds both channels of every edge with an end here: a
+/// crossing edge's far half is the link's; and `executor`'s I/O submission queue.
+///
+/// Every table's share comes from the planned floors (section 6, [`memory::share`]): a table's
+/// floor counts its opening size, not its share. Each sized table's floor and growth fit its
+/// planned floor and its share ([`reduce::share_target`]), so the sized floors fit the budget,
+/// and the pool holds every table grown to its share at once, with one move a worker beside
+/// them. Each move is the largest at the share past no move's room: a table's move only shrinks
+/// with its share, so the room taken from that share holds the moves of the tables sized to
+/// what is left.
 fn reserve(
     tasks: &[ExecutionTask],
     wiring: &Wiring,
     here: impl Fn(usize) -> bool,
-    places: usize,
+    executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let programs: Vec<Vec<u8>> = (0..tasks.len())
-        .filter(|&at| here(at))
-        .map(|at| tasks[at].program.encode())
-        .collect();
+    let mine: Vec<usize> = (0..tasks.len()).filter(|&at| here(at)).collect();
     let edges = wiring
         .wires
         .iter()
         .filter(|wire| here(wire.from) || here(wire.to))
         .count();
-    let floors = floors(tasks, wiring)?
-        .into_iter()
-        .enumerate()
-        .filter(|&(at, _)| here(at))
-        .map(|(_, floor)| floor)
+    let opened = |at: usize| {
+        move |error| NativeError::Open {
+            task: tasks[at].id,
+            error,
+        }
+    };
+    let planned = mine
+        .iter()
+        .map(|&at| task_floor(&tasks[at].program, &wiring.tasks[at], wiring.slots[at]))
+        .zip(&mine)
+        .map(|(floor, &at)| floor.map_err(opened(at)))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A sized program encodes as its planned one does: only a spill target changes.
+    let encoded = mine.iter().map(|&at| tasks[at].program.encode().capacity());
+    let places = io_places(executor);
+    let host = host_bytes(encoded, edges, places);
+    let floors = planned
+        .iter()
+        .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
+    let tables = mine
+        .iter()
+        .map(|&at| table_config(&tasks[at].program, wiring.slots[at]).map_err(opened(at)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = tables.iter().flatten().count() as u64;
+    let over = NativeError::OverBudget {
+        floors: floors.saturating_add(host),
+        budget,
+    };
+    let sized = |share: u64| -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
+        mine.iter()
+            .zip(&tables)
+            .map(|(&at, config)| match config {
+                Some(config) => {
+                    reduce::share_target(config, share).map_err(|e| opened(at)(format!("{e:?}")))
+                }
+                None => Ok(None),
+            })
+            .collect()
+    };
+    let whole = memory::share(budget, floors, host, 0, count).ok_or(over)?;
+    let most_move = sized(whole)?
+        .iter()
+        .flatten()
+        .map(|table| table.move_bytes)
+        .max()
+        .unwrap_or(0);
+    let moves = movers(executor).saturating_mul(most_move);
+    let share = memory::share(budget, floors, host, moves, count).unwrap_or(0);
+    let programs: Vec<TaskProgram> = mine
+        .iter()
+        .zip(sized(share)?)
+        .map(|(&at, table)| match table {
+            Some(table) => with_target(&tasks[at].program, table.target),
+            None => tasks[at].program.clone(),
+        })
         .collect();
-    let host = host_bytes(&programs, edges, places);
+    let floors = mine
+        .iter()
+        .zip(&programs)
+        .map(|(&at, program)| {
+            task_floor(program, &wiring.tasks[at], wiring.slots[at]).map_err(opened(at))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let programs: Vec<Vec<u8>> = programs.iter().map(|program| program.encode()).collect();
+    let host = host_bytes(programs.iter().map(Vec::capacity), edges, places);
     Ok((programs, Pool::new(budget, host, floors)?))
 }
 
-/// What the host holds itself (section 6): each task's encoded program and scheduling state,
-/// each edge's channels, and the I/O pool's submission queue, a job a place. Every buffer they
-/// carry is a task's, counted in its floor: the I/O pool holds no buffer of its own, only the
-/// scans' read buffers and the reducers' blocks lent to its jobs.
-fn host_bytes(programs: &[Vec<u8>], edges: usize, places: usize) -> u64 {
-    let encoded: u64 = programs
-        .iter()
-        .map(|program| program.capacity() as u64)
-        .sum();
+/// The config of the table `program`'s task holds, which the host sizes to a share: a
+/// reducer's that spills, or a merging finaliser's; `None` for any other task.
+fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, String> {
+    match program {
+        TaskProgram::Reducer(reducer) if reducer.spill.is_some() => {
+            reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
+                .map(Some)
+                .map_err(|e| format!("{e:?}"))
+        }
+        TaskProgram::Finaliser(finaliser) => match finaliser.input {
+            finalise::FinaliseInput::Merge { spill_target, .. } => {
+                finalise::config(finaliser, spill_target, BUDGET_SHARE)
+                    .map(Some)
+                    .map_err(|e| format!("{e:?}"))
+            }
+            finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
+        },
+        TaskProgram::Reducer(_) | TaskProgram::Scan(_) => Ok(None),
+    }
+}
+
+/// `program` with its table's spill target `target`, a program [`table_config`] gives a table.
+fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
+    match program {
+        TaskProgram::Reducer(reducer) => {
+            TaskProgram::Reducer(reduce::program::HashReducerProgram {
+                spill: reducer.spill.map(|(_, partition)| (target, partition)),
+                ..reducer.clone()
+            })
+        }
+        TaskProgram::Finaliser(finaliser) => match finaliser.input {
+            finalise::FinaliseInput::Merge { partition, .. } => {
+                TaskProgram::Finaliser(finalise::FinaliseProgram {
+                    input: finalise::FinaliseInput::Merge {
+                        spill_target: target,
+                        partition,
+                    },
+                    ..finaliser.clone()
+                })
+            }
+            finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => program.clone(),
+        },
+        TaskProgram::Scan(_) => program.clone(),
+    }
+}
+
+/// What the host holds itself (section 6): each task's encoded program, `programs` the bytes of
+/// each, and scheduling state, each edge's channels, and the I/O pool's submission queue, a job
+/// a place. Every buffer they carry is a task's, counted in its floor: the I/O pool holds no buffer
+/// of its own, only the scans' read buffers and the reducers' blocks lent to its jobs.
+fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize) -> u64 {
+    let (count, encoded) = programs.fold((0u64, 0u64), |(count, bytes), program| {
+        (count + 1, bytes + program as u64)
+    });
     let queue = places * size_of::<(usize, Io)>();
-    encoded
-        + programs.len() as u64 * TASK_HOST_BYTES
-        + edges as u64 * EDGE_HOST_BYTES
-        + queue as u64
+    encoded + count * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES + queue as u64
 }
 
 /// Each of `exec`'s tasks' tier, in plan order: its longest path from a scan.
@@ -432,29 +545,20 @@ pub(crate) fn reserved(
     (0..processes)
         .map(|process| {
             let here = |at| place[at] == process;
-            let (_, pool) = reserve(tasks, &wiring, here, IO_PLACES, u64::MAX)?;
+            // Unbounded, a budget sizes no table below its plan: only the queue's places count.
+            let executor = Executor::Threads(Threads::new(1));
+            let (_, pool) = reserve(tasks, &wiring, here, executor, u64::MAX)?;
             Ok(pool.memory().floors + pool.memory().host)
         })
         .collect()
 }
 
-/// Each task's floor, in plan order, and the part of it in its output slots.
-fn floors(tasks: &[ExecutionTask], wiring: &Wiring) -> Result<Vec<Floor>, NativeError> {
-    let wired = wiring.tasks.iter().zip(&wiring.slots);
-    tasks
-        .iter()
-        .zip(wired)
-        .map(|(task, (ports, slots))| {
-            let bytes = floor(&task.program, ports, *slots).map_err(|error| NativeError::Open {
-                task: task.id,
-                error,
-            })?;
-            Ok(Floor {
-                bytes: bytes as u64,
-                outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
-            })
-        })
-        .collect()
+/// A task's floor, and the part of it in its output slots.
+fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<Floor, String> {
+    Ok(Floor {
+        bytes: floor(program, ports, slots)? as u64,
+        outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+    })
 }
 
 /// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
@@ -541,7 +645,7 @@ impl Part<'_> {
     }
 }
 
-/// Reserve the host's structures, an I/O submission queue of `places` places among them, and
+/// Reserve the host's structures, `executor`'s I/O submission queue among them, and
 /// the floor of every task `part` puts here from `budget` ([`reserve`]), so a part refused opens
 /// nothing, then make each task, its ports the size of its edges and a sink with its writer, and
 /// give each edge's ends to its tasks: both, between two tasks here, or one, and the transport's
@@ -551,7 +655,7 @@ pub(crate) fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,
     mut part: Part<'_>,
-    places: usize,
+    executor: Executor,
     mut sink: impl FnMut(u32) -> W,
 ) -> Result<(Prepared<W>, Vec<Crossing>), NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
@@ -578,7 +682,7 @@ pub(crate) fn prepare<W: Write>(
         })
         .collect();
     let mine = |at: &usize| local[*at].is_some();
-    let (programs, pool) = reserve(tasks, &wiring, |at| mine(&at), places, budget)?;
+    let (programs, pool) = reserve(tasks, &wiring, |at| mine(&at), executor, budget)?;
     let spill_dir = SpillDir::new();
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()

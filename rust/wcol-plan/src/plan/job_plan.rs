@@ -15,7 +15,7 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig};
+use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, Tables};
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -696,11 +696,14 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     };
     // A job planned for the native host moves its cross-slot edges between threads. Workers
     // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
-    match value.get("host") {
-        None => {}
-        Some(host) if host.as_str() == Some("native") => config.cross_slot = CrossSlot::Thread,
+    let native = match value.get("host") {
+        None => false,
+        Some(host) if host.as_str() == Some("native") => {
+            config.cross_slot = CrossSlot::Thread;
+            true
+        }
         Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
-    }
+    };
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
     if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -723,11 +726,10 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     if config.hash_aggregate.hard_group_bytes < config.hash_aggregate.target_group_bytes {
         config.hash_aggregate.hard_group_bytes = config.hash_aggregate.target_group_bytes;
     }
-    // A native host's budget sizes its reducers' tables, unless the job fixes their target.
-    if let Some(bytes) = value.get("hostMemory").and_then(|v| v.as_u64()) {
-        if bytes > 0 && !target_set {
-            config.hash_aggregate.host_memory = Some(bytes);
-        }
+    // A native host sizes its reducers' tables when it opens the graph, unless the job fixes
+    // their target.
+    if native && !target_set {
+        config.hash_aggregate.tables = Tables::HostShare;
     }
     if let Some(reducers) = value.get("hashReducers").and_then(|v| v.as_u64()) {
         if reducers > 0 {
@@ -800,12 +802,12 @@ mod tests {
     }
 
     #[test]
-    fn a_native_hosts_memory_sizes_its_reducers_unless_the_job_fixes_their_target() {
-        let memory = |body: &str| hinted(body).unwrap().host_memory;
-        assert_eq!(memory(r#"{"sql":"SELECT 1"}"#), None);
-        assert_eq!(memory(r#"{"host":"native","hostMemory":4096}"#), Some(4096));
-        let fixed = r#"{"host":"native","hostMemory":4096,"targetGroupBytes":2048}"#;
-        assert_eq!(memory(fixed), None);
+    fn a_native_host_sizes_its_reducers_tables_unless_the_job_fixes_their_target() {
+        let tables = |body: &str| hinted(body).unwrap().tables;
+        assert_eq!(tables(r#"{"sql":"SELECT 1"}"#), Tables::Planned);
+        assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
+        let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
+        assert_eq!(tables(fixed), Tables::Planned);
     }
 
     #[test]

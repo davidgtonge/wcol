@@ -16,8 +16,8 @@ use super::link::{Bell, Link, GAVE_BACK, PUBLISHED};
 use super::message::{read_message, write_message, Job, Report, Sinks, Standing, Told};
 use super::{ProcessRun, Traffic};
 use crate::run_native::{
-    outside, prepare, run_threads, Event, Events, Here, NativeError, Part, Probed, Ring, Source,
-    Threads,
+    outside, prepare, run_threads, Event, Events, Executor, Here, NativeError, Part, Probed, Ring,
+    Source, Threads,
 };
 use crate::usage::usage;
 
@@ -173,8 +173,8 @@ fn run_part(
         ring: &mut ring,
     };
     let threads = Threads::new(job.threads as usize);
-    let places = threads.io_places;
-    let (prepared, crossings) = prepare(&exec, job.budget, part, places, |_| Vec::new())?;
+    let executor = Executor::Threads(threads);
+    let (prepared, crossings) = prepare(&exec, job.budget, part, executor, |_| Vec::new())?;
     // Each crossing end wakes its task, and is released once, a frame or an end at a time.
     let (events, outside) = outside(crossings.len(), 2 * crossings.len());
     let mut links: Vec<Option<Link>> = peers

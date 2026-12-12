@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::refusal::Refusal;
-use crate::plan::{plan_query_graph, CrossSlot, PhysicalPlannerConfig};
+use crate::plan::{plan_query_graph, CrossSlot, PhysicalPlannerConfig, Tables};
 use std::path::PathBuf;
 use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
 use wcol_exec::program::types::NodeId;
@@ -567,14 +567,14 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 }
 
 #[test]
-fn a_native_hosts_reducers_and_their_finaliser_split_its_tables() {
+fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
-    config.hash_aggregate.host_memory = Some(4 << 30);
+    config.hash_aggregate.tables = Tables::HostShare;
     let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
-    // Three quarters of 4 GiB over two reducers.
-    let share = 3 << 29;
+    // No target of the plan's own: the host lowers it to each table's share.
+    let share = u64::MAX;
     let reducers: Vec<&HashReducerProgram> = graph_tasks(&exec)
         .iter()
         .filter_map(|task| match &task.program {

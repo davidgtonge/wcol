@@ -133,13 +133,13 @@ pub(crate) fn cut_table(
     if k == 0 || n <= k {
         return;
     }
-    let first = t.row(0)[word];
+    let first = t.count(word, 0);
     let mut all_equal = true;
     let mut obs = 0;
     let mut selected = 0;
     let mut cutoff_len = 0;
     for id in 0..n {
-        let count = t.row(id)[word];
+        let count = t.count(word, id);
         if count != first {
             all_equal = false;
         }
@@ -157,7 +157,7 @@ pub(crate) fn cut_table(
     let threshold = heap[0];
     let mut above = 0;
     for id in 0..n {
-        if t.row(id)[word] > threshold {
+        if t.count(word, id) > threshold {
             ids[above] = id as u32;
             above += 1;
         }
@@ -165,7 +165,7 @@ pub(crate) fn cut_table(
     let mut selected = 0;
     let mut cutoff_len = 0;
     for id in 0..n {
-        if t.row(id)[word] == threshold {
+        if t.count(word, id) == threshold {
             let tied = &mut ids[above..k];
             selected = consider_first(t, ties, tied, selected, last, &mut cutoff_len, id);
         }
@@ -439,8 +439,7 @@ mod tests {
     use crate::agg::Agg;
     use crate::pack::CANONICAL;
     use crate::schema::{put_key, AggSpec, Part};
-    use crate::table::upsert;
-    use crate::testutil::{Groups, Rng};
+    use crate::testutil::{open, upsert, Groups, Rng};
     use core::cmp::Reverse;
 
     /// (int, string, float, int) keys, the string a string part: the parts a tie order reads.
@@ -716,8 +715,8 @@ mod tests {
             rows.push(key, &[*count]);
         }
         let n = groups.len();
-        let mut t = GroupTable::new(n.max(1), n * 64 + 64, 0, 1, &CANONICAL).unwrap();
-        upsert(&mut t, &[Agg::Count], rows.all()).unwrap();
+        let mut t = open(n.max(1), n * 64 + 64, 0, &[Agg::Count], &CANONICAL).unwrap();
+        upsert(&mut t, rows.all()).unwrap();
         t
     }
 

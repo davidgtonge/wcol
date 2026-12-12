@@ -7,8 +7,8 @@ use crate::frame::{decode_rows, open};
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
-use crate::table::{upsert, Batch, Consumed};
-use crate::testutil::{spec, Groups, Rng};
+use crate::table::{Batch, Consumed};
+use crate::testutil::{self, row_of, spec, upsert, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
 fn schema() -> Schema {
@@ -74,7 +74,7 @@ type Summary = BTreeMap<Vec<u8>, (Vec<u64>, Vec<Vec<u8>>)>;
 fn summary(s: &Schema, t: &GroupTable) -> Summary {
     (0..t.len())
         .map(|id| {
-            let mut row = t.row(id).to_vec();
+            let mut row = row_of(t, id);
             let mut sketches = Vec::new();
             for (_, span) in agg::spans(s.aggs()).filter(|(g, _)| *g == Agg::Sketch) {
                 sketches.push(agg::sketch_in(&row[span.clone()], t.sketches()).to_vec());
@@ -87,9 +87,9 @@ fn summary(s: &Schema, t: &GroupTable) -> Summary {
 
 /// One table big enough for every group, with `batches` merged into it.
 fn merged<'a>(s: &Schema, batches: impl IntoIterator<Item = Batch<'a>>) -> Summary {
-    let mut t = GroupTable::new(4096, 1 << 20, 32 << 20, s.row_words(), &CANONICAL).unwrap();
+    let mut t = testutil::open(4096, 1 << 20, 32 << 20, s.aggs(), &CANONICAL).unwrap();
     for batch in batches {
-        assert_eq!(upsert(&mut t, s.aggs(), batch), Ok(Consumed::All));
+        assert_eq!(upsert(&mut t, batch), Ok(Consumed::All));
     }
     summary(s, &t)
 }
@@ -1181,8 +1181,9 @@ fn the_table_is_counted_at_its_fullest_and_once_dropped() {
             live: order
         }
     );
-    // Everything `bytes_for` counts but the partitions' starts and a forwarded row.
-    let rest = 4 * (3 + 1) + 8 * s.row_words() as u64;
+    // Everything `bytes_for` counts but the partitions' starts, a forwarded row and the list
+    // of the table's columns.
+    let rest = 4 * (3 + 1) + 8 * s.row_words() as u64 + s.columns().heap_bytes() as u64;
     assert_eq!(
         table.total().allocated + rest,
         Combiner::bytes_for(&local).unwrap() as u64

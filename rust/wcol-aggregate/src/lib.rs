@@ -37,6 +37,7 @@
 
 pub mod agg;
 mod bytes;
+mod columns;
 pub mod combine;
 mod encode;
 mod fold;
@@ -55,6 +56,8 @@ pub mod table;
 mod testutil;
 
 use agg::AggError;
+use columns::Widen;
+pub use columns::Widths;
 pub use combine::CombineStats;
 use frame::DecodeError;
 pub use key::Layout;
@@ -362,6 +365,10 @@ pub struct ReduceStats {
     pub grow_reserve_ns: u64,
     pub grow_slots_ns: u64,
     pub grow_reindex_ns: u64,
+    /// Columns of the table's states widened to hold a row, and the time it took, within
+    /// [`grow_ns`].
+    pub widenings: u64,
+    pub widen_ns: u64,
     pub release_ns: u64,
     pub output_ns: u64,
     pub finalize_ns: u64,
@@ -404,6 +411,8 @@ impl ReduceStats {
         self.grow_reserve_ns += other.grow_reserve_ns;
         self.grow_slots_ns += other.grow_slots_ns;
         self.grow_reindex_ns += other.grow_reindex_ns;
+        self.widenings += other.widenings;
+        self.widen_ns += other.widen_ns;
         self.release_ns += other.release_ns;
         self.output_ns += other.output_ns;
         self.finalize_ns += other.finalize_ns;
@@ -453,6 +462,9 @@ pub struct Reducer {
     /// Filter-passed rows of every fully applied frame. Sent in the first output frame.
     passed_rows: u64,
     table: GroupTable,
+    /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
+    /// every column at its widest, and the extra bytes of every growth the host granted.
+    held: usize,
     /// The table's bytes when a finishing pass released it: what [`Reducer::stats`] reports
     /// for a table that no longer holds them.
     released: Option<table::TableMemory>,
@@ -517,6 +529,8 @@ enum Source {
 #[derive(Clone, Copy)]
 struct Dims {
     row_words: usize,
+    /// The most bytes the table and `ws.order` hold ([`most_held`]).
+    most_held: usize,
     /// The longest key.
     max_key: usize,
     /// Most rows per output frame, and per decoded slice of an input frame.
@@ -688,6 +702,8 @@ enum Io {
 enum Growth {
     /// The table's `part`, to `to`.
     Table { part: Part, to: usize },
+    /// A column of the table's states, to hold what a row needs.
+    Widen(Widen),
     /// The merge blocks the reducer may hold, to this many.
     Blocks(usize),
 }
@@ -736,6 +752,8 @@ struct Workspace {
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     rows: Box<[u64]>,
+    /// The groups of a decoded slice's rows ([`upsert`]).
+    ids: Box<[u32]>,
     sink: Arena,
     /// Resident group ids: sorted by key while spilling and to output pairs, in table order to
     /// output groups.
@@ -800,20 +818,24 @@ impl Reducer {
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        let (table, growth) = (full(config), growth_bytes(config, &d)?);
-        bytes(config, &d, table, growth, config.fan_in)
+        bytes(
+            config,
+            &d,
+            d.most_held,
+            growth_bytes(config)?,
+            config.fan_in,
+        )
     }
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
-    /// buffers, but its table at the size it opens with and [`FLOOR_MERGE_BLOCKS`] merge
-    /// blocks. Each growth past it is granted ([`Action::Grow`]), so a host that grants every
+    /// buffers, but its table at the size it opens with, every column of its states at its
+    /// widest so that it holds any row, and [`FLOOR_MERGE_BLOCKS`] merge blocks. Each growth past it is granted ([`Action::Grow`]), so a host that grants every
     /// one holds at most [`bytes_for`].
     ///
     /// [`bytes_for`]: Reducer::bytes_for
     pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        let table = opening(config, &config.schema);
-        bytes(config, &d, table, 0, FLOOR_MERGE_BLOCKS)
+        bytes(config, &d, floor_held(config)?, 0, FLOOR_MERGE_BLOCKS)
     }
 
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
@@ -831,19 +853,21 @@ impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
-        let growth = growth_bytes(&config, &dims)?;
-        bytes(&config, &dims, full(&config), growth, config.fan_in)?;
+        let growth = growth_bytes(&config)?;
+        bytes(&config, &dims, dims.most_held, growth, config.fan_in)?;
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
             streams.push(StreamState::new(Box::default()));
         }
         let (groups, key_bytes, sketch_bytes) = opening(&config, s);
-        let table = GroupTable::new(groups, key_bytes, sketch_bytes, rw, s.packing())?;
+        let states = (s.columns(), Widths::Narrowest);
+        let table = GroupTable::new(groups, key_bytes, sketch_bytes, states, s.packing())?;
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
             rows: filled(dims.slice_words, 0)?,
+            ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(groups, 0)?,
             spill: Box::default(),
@@ -865,6 +889,7 @@ impl Reducer {
             frame: None,
             passed_rows: 0,
             table,
+            held: floor_held(&config)?,
             released: None,
             // One more than the limit: a pass registers its new run before discarding its inputs.
             runs: vec_with(config.max_runs + 1)?,
@@ -897,8 +922,7 @@ impl Reducer {
     }
 
     fn table_memory(&self) -> table::TableMemory {
-        let s = &self.config.schema;
-        table::memory(&self.table, s.aggs(), s.key_fixed())
+        table::memory(&self.table, self.config.schema.key_fixed())
     }
 
     /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:
@@ -1019,16 +1043,34 @@ fn next_size(have: usize, most: usize, factor: usize) -> usize {
     to
 }
 
-/// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`];
-/// spill when it is at the config's size already, and only a spill makes room.
+/// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
+/// or the largest size short of it that the table and `ws.order` hold in [`most_held`]; spill
+/// when that is no larger, and only a spill makes room.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
-    if have >= most {
+    let to = next_size(have, most, r.config.growth_factor as usize);
+    let size = |to| held_at(r, part, to).map_err(|_| Error::Internal("a growth's size"));
+    let fits = |to| Ok::<_, Error>(size(to)? <= r.dims.most_held);
+    let to = match fits(to)? {
+        true => to,
+        false => {
+            // The table at `have` fits, so the largest size that does is in `have..to`.
+            let (mut fit, mut over) = (have, to);
+            while over - fit > 1 {
+                let mid = fit + (over - fit) / 2;
+                *(if fits(mid)? { &mut fit } else { &mut over }) = mid;
+            }
+            fit
+        }
+    };
+    if to <= have {
         r.stats.spill.at_size += 1;
         return spill::start_spill(r, Then::Receive);
     }
-    let to = next_size(have, most, r.config.growth_factor as usize);
-    let (extra, temporary) = growth(r, part, to).map_err(|_| Error::Internal("a growth's size"))?;
+    let (t, packing) = (&r.table, r.config.schema.packing());
+    let temporary = old_buffer(part, have, t.states().largest(), packing)
+        .map_err(|_| Error::Internal("a growth's size"))?;
+    let extra = size(to)?.saturating_sub(r.held);
     issue(
         r,
         Io::Grow {
@@ -1040,46 +1082,101 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     Ok(())
 }
 
-/// The bytes growing the table's `part` to `to` keeps, its buffers and `ws.order` counted as
-/// [`bytes`] counts them, and the old buffer it holds beside its new one while it moves
-/// ([`table::largest_buffer`]) or `ws.order`'s, which grows first, alone; the index is freed
-/// before its new one is allocated.
-fn growth(r: &Reducer, part: Part, to: usize) -> Result<(usize, usize), ConfigError> {
-    let (t, packing) = (&r.table, r.config.schema.packing());
-    let now = (
+/// The bytes the table and `ws.order` hold with the table's `part` at `to`, the rest as it is.
+fn held_at(r: &Reducer, part: Part, to: usize) -> Result<usize, ConfigError> {
+    let capacity = |p| if p == part { to } else { r.table.capacity(p) };
+    let table = (
+        capacity(Part::Groups),
+        capacity(Part::Keys),
+        capacity(Part::Sketches),
+    );
+    held(&r.config, table, r.table.states().group_bytes())
+}
+
+/// Ask the host for the bytes to widen a column of the table's states to hold the row a merge
+/// stopped at ([`Consumed::Narrow`]), the old column held beside the new while it is copied;
+/// spill when the wider table would hold more than [`most_held`]. An empty table [`refit`]s
+/// instead: so a spill, at the most or refused, lets the row apply.
+fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
+    if r.table.is_empty() {
+        return refit(r, w);
+    }
+    let need = widened_held(r, w)?;
+    if need > r.dims.most_held {
+        r.stats.spill.at_size += 1;
+        return spill::start_spill(r, Then::Receive);
+    }
+    let temporary = r.table.states().column_bytes(w.column);
+    issue(
+        r,
+        Io::Grow {
+            growth: Growth::Widen(w),
+            extra: need.saturating_sub(r.held),
+            temporary,
+        },
+    );
+    Ok(())
+}
+
+/// The bytes the table and `ws.order` hold once `w` widens its column. `Overflow` when no
+/// width holds what the row needs, which the merge has ruled out.
+fn widened_held(r: &Reducer, w: Widen) -> Result<usize, Error> {
+    let t = &r.table;
+    let state_bytes = t.states().widened_bytes(w);
+    let state_bytes = state_bytes.ok_or(Error::Aggregate(AggError::Overflow))?;
+    let table = (
         t.capacity(Part::Groups),
         t.capacity(Part::Keys),
         t.capacity(Part::Sketches),
     );
-    let grown = match part {
-        Part::Groups => (to, now.1, now.2),
-        Part::Keys => (now.0, to, now.2),
-        Part::Sketches => (now.0, now.1, to),
-    };
-    let held = |(groups, keys, sketches)| {
-        let table = table::bytes_for(groups, keys, sketches, r.dims.row_words, packing)?;
-        add(table, mul(groups, size_of::<u32>())?)
-    };
-    let extra = held(grown)?
-        .checked_sub(held(now)?)
-        .ok_or(ConfigError::TooLarge)?;
-    let temporary = old_buffer(part, t.capacity(part), r.dims.row_words, packing)?;
-    Ok((extra, temporary))
+    held(&r.config, table, state_bytes).map_err(|_| Error::Internal("a widening's size"))
 }
 
-/// The largest buffer growing `part` from `n` holds beside its new one: the table's, or for
-/// groups `ws.order`'s, an id a group.
+/// Widen a column of the empty table's states, which needs no temporary bytes: in place when
+/// the table then holds no more than the reducer does, or else reopened at its opening size,
+/// which the floor holds at any widths.
+fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
+    if widened_held(r, w)? > r.held {
+        r.charge(Charge::Release);
+        let oom = |_| Error::OutOfMemory;
+        table::release(&mut r.table).map_err(oom)?;
+        let (groups, keys, sketches) = opening(&r.config, &r.config.schema);
+        r.ws.order = Box::default();
+        r.ws.order = filled(groups, 0).map_err(oom)?;
+        for (part, to) in [
+            (Part::Groups, groups),
+            (Part::Keys, keys),
+            (Part::Sketches, sketches),
+        ] {
+            table::grow(&mut r.table, part, to).map_err(oom)?;
+        }
+    }
+    widen(r, w)
+}
+
+/// Widen a column of the table's states, as the host granted or an empty table refits.
+fn widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
+    r.charge(Charge::Grow);
+    let t0 = table::grow_tick();
+    table::widen(&mut r.table, w).map_err(|_| Error::OutOfMemory)?;
+    r.stats.widenings += 1;
+    r.stats.widen_ns += table::grow_elapsed(t0);
+    Ok(())
+}
+
+/// The largest buffer growing `part` from `n` holds beside its new one: the table's, its widest
+/// state column `column` bytes a group, or for groups `ws.order`'s, an id a group.
 fn old_buffer(
     part: Part,
     n: usize,
-    row_words: usize,
+    column: usize,
     packing: &pack::Packing,
 ) -> Result<usize, ConfigError> {
     let order = match part {
         Part::Groups => mul(n, size_of::<u32>())?,
         Part::Keys | Part::Sketches => 0,
     };
-    Ok(table::largest_buffer(part, n, row_words, packing)?.max(order))
+    Ok(table::largest_buffer(part, n, column, packing)?.max(order))
 }
 
 /// Grow the table's `part` to `to`, as the host granted, with `ws.order`, which holds an id
@@ -1101,12 +1198,15 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The old buffer a growth holds beside its new one, at its largest. Buffers grow one at a
-/// time, each from at most half its part's size, rounded up ([`next_size`]), so this is the
-/// largest buffer of a part that grows, at that size, `ws.order` included; the index is freed
-/// before its new one is allocated. Nothing, when no part grows.
-fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
-    let (groups, keys, sketches) = opening(config, &config.schema);
+/// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
+/// grow one at a time, each from at most half its part's size, rounded up ([`next_size`]), so
+/// a growth's is the largest buffer of a part that grows, at that size, `ws.order` included;
+/// the index is freed before its new one is allocated. A widening holds the column it widens,
+/// at most the config's groups at the width it widens from.
+fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
+    let (s, (groups, keys, sketches)) = (&config.schema, opening(config, &config.schema));
+    let widest = s.columns().largest(Widths::Widest);
+    let widening = mul(config.groups, s.columns().widened_from())?;
     [
         (Part::Groups, groups),
         (Part::Keys, keys),
@@ -1114,38 +1214,60 @@ fn growth_bytes(config: &Config, d: &Dims) -> Result<usize, ConfigError> {
     ]
     .into_iter()
     .filter(|&(part, open)| open < most(config, part))
-    .try_fold(0, |largest, (part, _)| {
+    .try_fold(widening, |largest, (part, _)| {
         let from = most(config, part).div_ceil(2);
-        Ok(largest.max(old_buffer(
-            part,
-            from,
-            d.row_words,
-            config.schema.packing(),
-        )?))
+        Ok(largest.max(old_buffer(part, from, widest, s.packing())?))
     })
 }
 
-/// The bytes a reducer of `config`, whose derived sizes are `d`, holds with its table at
-/// `table` (groups, key bytes, sketch bytes), `growth` bytes of a growing part's old buffer and
+/// The bytes the table and `ws.order` hold at `table` (groups, key bytes, sketch bytes), a
+/// group's states `state_bytes`.
+fn held(
+    config: &Config,
+    table: (usize, usize, usize),
+    state_bytes: usize,
+) -> Result<usize, ConfigError> {
+    let (groups, keys, sketches) = table;
+    let packing = config.schema.packing();
+    let table = table::bytes_for(groups, keys, sketches, state_bytes, packing)?;
+    add(table, mul(groups, size_of::<u32>())?)
+}
+
+/// The most bytes the table and `ws.order` hold: the config's size with every column of its
+/// states at its narrowest, or the floor's ([`floor_held`]), whichever is more. A table whose
+/// columns widen holds fewer groups: what it holds is bounded in bytes, not in groups.
+fn most_held(config: &Config) -> Result<usize, ConfigError> {
+    let narrowest = config.schema.columns().group_bytes(Widths::Narrowest);
+    Ok(held(config, full(config), narrowest)?.max(floor_held(config)?))
+}
+
+/// The bytes the floor holds for the table and `ws.order`: the table at its opening size with
+/// every column at its widest, so it holds a row at any widths.
+fn floor_held(config: &Config) -> Result<usize, ConfigError> {
+    let widest = config.schema.columns().group_bytes(Widths::Widest);
+    held(config, opening(config, &config.schema), widest)
+}
+
+/// The bytes a reducer of `config`, whose derived sizes are `d`, holds with `held` bytes of
+/// its table and `ws.order` ([`held`]), `growth` bytes of a growing part's old buffer and
 /// `merge_blocks`: the total of every buffer at its largest, each counted where it is
 /// allocated.
 fn bytes(
     config: &Config,
     d: &Dims,
-    table: (usize, usize, usize),
+    held: usize,
     growth: usize,
     merge_blocks: usize,
 ) -> Result<usize, ConfigError> {
     let s = &config.schema;
-    let (groups, key_bytes, sketch_bytes) = table;
     let parts = [
         (config.inputs, size_of::<StreamState>()),
-        (
-            1,
-            table::bytes_for(groups, key_bytes, sketch_bytes, d.row_words, s.packing())?,
-        ),
-        // A decoded slice's key offsets and rows, and an output frame's keys and sketches.
+        (1, held),
+        (1, s.columns().heap_bytes()),
+        // A decoded slice's key offsets, groups and rows, and an output frame's keys and
+        // sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
+        (d.frame_rows, size_of::<u32>()),
         (1, d.slice_keys),
         (d.slice_words, 8),
         (1, d.sink_sketches),
@@ -1154,8 +1276,6 @@ fn bytes(
         (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
-        // `ws.order`, an id a group.
-        (groups, size_of::<u32>()),
         // The merge blocks and the spill block.
         (add(merge_blocks, 1)?, config.io_bytes),
         (add(config.max_runs, 1)?, size_of::<Run>()),
@@ -1275,6 +1395,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     };
     Ok(Dims {
         row_words,
+        most_held: most_held(config)?,
         max_key,
         frame_rows,
         slice_words,
@@ -1394,7 +1515,7 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 return Err(Error::Io(op));
             };
             match (growth, r.phase) {
-                (Growth::Table { .. }, _) => {
+                (Growth::Table { .. } | Growth::Widen(_), _) => {
                     r.stats.spill.refused += 1;
                     spill::start_spill(r, Then::Receive)?;
                 }
@@ -1460,13 +1581,14 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.runs.remove(0);
             *left -= 1;
         }
-        (
-            Phase::Receiving,
-            Io::Grow {
-                growth: Growth::Table { part, to },
-                ..
-            },
-        ) => grow(r, part, to)?,
+        (Phase::Receiving, Io::Grow { growth, extra, .. }) => {
+            r.held += extra;
+            match growth {
+                Growth::Table { part, to } => grow(r, part, to)?,
+                Growth::Widen(w) => widen(r, w)?,
+                Growth::Blocks(_) => return Err(Error::Internal("merge blocks while receiving")),
+            }
+        }
         (
             &mut Phase::Opening { then },
             Io::Grow {
@@ -1681,15 +1803,15 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         sketches: f.header.sketches(payload),
     };
     let before = r.table.len();
-    let (applied, full) = match upsert(&mut r.table, r.config.schema.aggs(), batch) {
-        Ok(Consumed::All) => (to - from, None),
+    let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let applied = match consumed {
+        Consumed::All => to - from,
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
-        // table takes any row.
-        Ok(Consumed::Full(0, _)) if r.table.is_empty() => {
+        // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
+        Consumed::Full(0, _) if r.table.is_empty() => {
             return Err(Error::Internal("an empty table took no row"))
         }
-        Ok(Consumed::Full(n, part)) => (n, Some(part)),
-        Err(error) => return Err(Error::Aggregate(error)),
+        Consumed::Full(n, _) | Consumed::Narrow(n, _) => n,
     };
     let new = r.table.len().saturating_sub(before);
     r.stats.new_groups += new as u64;
@@ -1698,10 +1820,11 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         next: f.next + applied,
         ..f
     });
-    match full {
-        // An empty table takes any row, so a spill lets the frame advance.
-        Some(part) => ask_to_grow(r, part),
-        None => Ok(()),
+    // An empty table takes any row, so a spill lets the frame advance.
+    match consumed {
+        Consumed::All => Ok(()),
+        Consumed::Full(_, part) => ask_to_grow(r, part),
+        Consumed::Narrow(_, w) => ask_to_widen(r, w),
     }
 }
 
@@ -1745,7 +1868,8 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
             rows: zeros,
             sketches: &[],
         };
-        upsert(&mut r.table, schema.aggs(), one).map_err(Error::Aggregate)?;
+        // Empty states fit any widths.
+        upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
     if r.runs.is_empty() {
         spill::output_table(r);

@@ -5,6 +5,7 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg};
+use crate::columns;
 use crate::frame;
 use crate::key::{self, Layout};
 use crate::pack::{Field, Fixed, Packing, CANONICAL};
@@ -33,6 +34,8 @@ pub struct Schema {
     keys: Keys,
     proofs: Proofs,
     packing: Packing,
+    /// The columns a table holds its states in, which [`Proofs::counts_rows`] shapes.
+    columns: columns::Layout,
 }
 
 /// What the plan proves of a job's values, which lets a reducer's table hold its groups in
@@ -121,6 +124,7 @@ impl Schema {
         let keys = keys(key_parts, float_keys, string_keys, &specs)?;
         let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
         let proofs = Proofs::none(key_parts, &specs);
+        let columns = columns::Layout::new(&aggs, &proofs.counts_rows);
         let mut schema = Self {
             key_parts,
             float_keys,
@@ -130,6 +134,7 @@ impl Schema {
             keys,
             proofs,
             packing: Packing::Canonical,
+            columns,
         };
         schema.packing = schema.packing_of();
         if !frame::fits(
@@ -175,6 +180,7 @@ impl Schema {
             };
             **output = output.as_ref().clone().with_proofs(folded)?;
         }
+        self.columns = columns::Layout::new(&self.aggs, &proofs.counts_rows);
         self.proofs = proofs;
         self.packing = self.packing_of();
         Ok(self)
@@ -182,6 +188,17 @@ impl Schema {
 
     pub fn proofs(&self) -> &Proofs {
         &self.proofs
+    }
+
+    /// Bytes a group's aggregate states take in a table, every column at `widths`: a reducer's
+    /// opens at the narrowest, and holds the most groups while they stay so.
+    pub fn state_bytes(&self, widths: columns::Widths) -> usize {
+        self.columns.group_bytes(widths)
+    }
+
+    /// The columns a table of this schema holds its states in ([`crate::columns`]).
+    pub(crate) fn columns(&self) -> &columns::Layout {
+        &self.columns
     }
 
     /// How a table of this schema stores its keys ([`crate::pack`]).

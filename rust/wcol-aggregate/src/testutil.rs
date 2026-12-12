@@ -6,10 +6,38 @@ use core::ops::Range;
 #[path = "../tests/common/hll.rs"]
 pub mod hll;
 
-use crate::agg::{self, Agg};
+use crate::agg::{self, Agg, AggError};
+use crate::columns::{Layout, Widths};
+use crate::pack::Packing;
 use crate::schema::AggSpec;
 use crate::sketch::Slot;
-use crate::table::Batch;
+use crate::table::{self, Batch, Consumed, GroupTable};
+use crate::ConfigError;
+
+/// A table of `aggs`' states, every column at its widest, as rows of a table took them.
+pub fn open(
+    groups: usize,
+    key_bytes: usize,
+    sketch_bytes: usize,
+    aggs: &[Agg],
+    packing: &Packing,
+) -> Result<GroupTable, ConfigError> {
+    let states = (&Layout::new(aggs, &[]), Widths::Widest);
+    GroupTable::new(groups, key_bytes, sketch_bytes, states, packing)
+}
+
+/// [`table::upsert`], with ids of its own.
+pub fn upsert(t: &mut GroupTable, batch: Batch) -> Result<Consumed, AggError> {
+    let mut ids = vec![0; batch.len()];
+    table::upsert(t, batch, &mut ids)
+}
+
+/// Group `id`'s states as a row.
+pub fn row_of(t: &GroupTable, id: usize) -> Vec<u64> {
+    let mut row = vec![0; t.states().row_words()];
+    t.row(id, &mut row);
+    row
+}
 
 /// A xorshift generator: deterministic, so a failing case runs the same again.
 pub struct Rng(u64);

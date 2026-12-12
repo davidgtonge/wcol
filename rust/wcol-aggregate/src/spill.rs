@@ -169,11 +169,12 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
         return Ok(());
     }
     let (mut filled, mut groups) = (0, 0);
-    let aggs = r.config.schema.aggs();
-    for &id in &r.ws.order[written..len] {
-        let (key, row) = (r.table.key(id as usize), r.table.row(id as usize));
+    let (aggs, ws) = (r.config.schema.aggs(), &mut r.ws);
+    for &id in &ws.order[written..len] {
+        let (key, row) = (r.table.key(id as usize), &mut ws.record);
+        r.table.row(id as usize, row);
         let sketches = agg::row_sketches(aggs, row, r.table.sketches());
-        match run::put(&mut r.ws.spill[filled..], key, row, sketches) {
+        match run::put(&mut ws.spill[filled..], key, row, sketches) {
             Some(record) => (filled, groups) = (filled + record, groups + 1),
             None => break,
         }
@@ -611,12 +612,13 @@ fn take_resident(r: &mut Reducer, m: &mut Merge, next: usize) -> Result<bool, Er
         return Ok(false);
     }
     let (ws, table, aggs) = (&mut r.ws, &r.table, r.config.schema.aggs());
-    let (key, row) = (table.key(id), table.row(id));
+    let key = table.key(id);
+    table.row(id, &mut ws.record);
     if same {
-        merge_into(aggs, &mut ws.held, row, table.sketches())?;
+        merge_into(aggs, &mut ws.held, &ws.record, table.sketches())?;
     } else {
         ws.held.key[..key.len()].copy_from_slice(key);
-        hold(aggs, &mut ws.held, row, table.sketches())?;
+        hold(aggs, &mut ws.held, &ws.record, table.sketches())?;
         m.held = Some(key.len());
         // Counted as a run's record is: in the final pass over runs.
         let runs = matches!(m.source, Source::Runs { .. });

@@ -223,7 +223,8 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
         let c = config(&program, share, MAX_FRAME).unwrap();
         let s = &c.schema;
         let table = |groups, keys, sketches| {
-            table::bytes_for(groups, keys, sketches, s.row_words(), s.packing()).unwrap()
+            let narrowest = s.state_bytes(Widths::Narrowest);
+            table::bytes_for(groups, keys, sketches, narrowest, s.packing()).unwrap()
         };
         assert!(table(c.groups, c.key_bytes, c.sketch_bytes) <= target);
         let next_keys = key_bytes(s, c.groups + 1);
@@ -272,12 +273,11 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     assert!(c.groups >= 1);
     assert!(c.key_bytes >= c.schema.max_key_bytes());
     assert!(c.sketch_bytes >= c.schema.max_sketch_bytes());
-    let row_words = c.schema.row_words();
     let table = table::bytes_for(
         c.groups,
         c.key_bytes,
         c.sketch_bytes,
-        row_words,
+        c.schema.state_bytes(Widths::Narrowest),
         c.schema.packing(),
     )
     .unwrap();

@@ -1,0 +1,268 @@
+use super::*;
+use crate::agg::{merge_row, row_words, write_at, IntRows, State};
+use crate::testutil::Rng;
+
+/// COUNT(*), SUM, MIN and MAX of an integer column, and SUM and MAX of a float one.
+const AGGS: [Agg; 6] = [
+    Agg::Count,
+    Agg::SumInt,
+    Agg::MinInt,
+    Agg::MaxInt,
+    Agg::SumFloat,
+    Agg::MaxFloat,
+];
+
+/// The integer column has no NULLs: COUNT(*) and its SUM, MIN and MAX count alike.
+const SHARED: [bool; 6] = [true, true, true, true, false, false];
+
+/// A partial row of `count` values of `v`, every state empty when `count` is 0.
+fn partial(count: u64, v: i64) -> Vec<u64> {
+    let mut row = vec![0; row_words(&AGGS)];
+    let (n, v) = (count, if count == 0 { 0 } else { v });
+    write_at(&AGGS, &mut row, 0, State::Count(n)).unwrap();
+    let sum = i128::from(v) * i128::from(n);
+    for (a, value) in [(1, sum), (2, v.into()), (3, v.into())] {
+        write_at(&AGGS, &mut row, a, State::Int { count: n, value }).unwrap();
+    }
+    for (a, value) in [(4, v as f64 * n as f64), (5, v as f64)] {
+        write_at(&AGGS, &mut row, a, State::Float { count: n, value }).unwrap();
+    }
+    row
+}
+
+/// A value of one of every width's range, of either sign.
+fn value(rng: &mut Rng) -> i64 {
+    let magnitude = match rng.below(5) {
+        0 => rng.below(100),
+        1 => rng.below(1 << 14),
+        2 => rng.below(1 << 30),
+        3 => rng.below(1 << 50),
+        _ => i64::MAX as u64 - rng.below(1000),
+    } as i64;
+    match rng.below(2) {
+        0 => magnitude,
+        _ => -magnitude,
+    }
+}
+
+/// Each group's row as merging `rows` in order into rows leaves it.
+fn oracle(groups: usize, rows: &[(u32, Vec<u64>)]) -> Vec<Vec<u64>> {
+    let mut expect = vec![vec![0; row_words(&AGGS)]; groups];
+    let mut none = Arena::new(0).unwrap();
+    for (g, row) in rows {
+        merge_row(&AGGS, &mut expect[*g as usize], &mut none, row, &[]).unwrap();
+    }
+    expect
+}
+
+fn rows_of(c: &Columns, groups: usize) -> Vec<Vec<u64>> {
+    let rw = c.row_words();
+    let mut rows = vec![0; groups * rw];
+    c.rows(&mut rows, rw);
+    rows.chunks(rw).map(<[u64]>::to_vec).collect()
+}
+
+#[test]
+fn widths_are_the_narrowest_that_hold_a_value() {
+    let counts = [(255, 1), (256, 2), (65_536, 4), (1 << 32, 8)];
+    for (v, width) in counts {
+        assert_eq!(width_of(Op::Count, v), Some(width), "count {v}");
+    }
+    assert_eq!(width_of(Op::Count, i128::from(MAX_COUNT)), Some(8));
+    assert_eq!(width_of(Op::Count, i128::from(MAX_COUNT) + 1), None);
+    let values = [
+        (127, 1),
+        (-128, 1),
+        (128, 2),
+        (-129, 2),
+        (1 << 31, 8),
+        (i64::MIN.into(), 8),
+        (i128::from(i64::MAX) + 1, 16),
+        (i128::MIN, 16),
+    ];
+    for (v, width) in values {
+        for op in [Op::Sum, Op::Min, Op::Max] {
+            assert_eq!(width_of(op, v), Some(width), "{op:?} {v}");
+        }
+    }
+}
+
+#[test]
+fn integer_aggregates_that_count_alike_share_one_count() {
+    let unshared = Layout::new(&AGGS, &[]);
+    // COUNT, then SUM, MIN and MAX each a count and a value, then two float states.
+    assert_eq!(unshared.group_bytes(Widths::Narrowest), 7 + 2 * 16);
+    assert_eq!(unshared.group_bytes(Widths::Widest), 8 + 3 * 24 + 2 * 16);
+    let shared = Layout::new(&AGGS, &SHARED);
+    assert_eq!(shared.group_bytes(Widths::Narrowest), 4 + 2 * 16);
+    assert_eq!(shared.group_bytes(Widths::Widest), 8 + 3 * 16 + 2 * 16);
+    // One aggregate alone keeps its count.
+    let one = Layout::new(&[Agg::SumInt, Agg::SumFloat], &[true, false]);
+    assert_eq!(one.group_bytes(Widths::Narrowest), 2 + 16);
+}
+
+/// The row that makes a column widen applies once: each batch stops at the first row a column
+/// cannot take, every column then holding exactly the rows before it, and resumes there once
+/// that column is wider. Skewed groups, NULLs, and values of every width and sign.
+#[test]
+fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
+    for (seed, counts_rows) in [(1, &[][..]), (2, &SHARED[..])] {
+        let layout = Layout::new(&AGGS, counts_rows);
+        let (groups, n, rw) = (40, 3000, row_words(&AGGS));
+        let mut rng = Rng::new(seed);
+        let rows: Vec<(u32, Vec<u64>)> = (0..n)
+            .map(|_| {
+                // Half the rows go to two groups.
+                let g = match rng.below(2) {
+                    0 => rng.below(2),
+                    _ => rng.below(groups as u64),
+                };
+                (g as u32, partial(rng.below(4), value(&mut rng)))
+            })
+            .collect();
+        let ids: Vec<u32> = rows.iter().map(|(g, _)| *g).collect();
+        let words: Vec<u64> = rows.iter().flat_map(|(_, row)| row.clone()).collect();
+        let mut c = Columns::new(&layout, groups, Widths::Narrowest).unwrap();
+        c.extend(groups);
+        let mut arena = Arena::new(0).unwrap();
+        let (mut from, mut widened) = (0, 0);
+        while from < n {
+            let end = (from + 100).min(n);
+            let batch = (&ids[from..end], &words[from * rw..end * rw]);
+            match c.merge(batch.0, batch.1, &mut arena, &[]).unwrap() {
+                Merged::All => from = end,
+                Merged::Stopped(k, Stop::Widen(w)) => {
+                    let case = format!("seed {seed}, stopped at {}", from + k);
+                    let prefix = oracle(groups, &rows[..from + k]);
+                    assert_eq!(rows_of(&c, groups), prefix, "{case}");
+                    assert!(c.widened_bytes(w).unwrap() > c.group_bytes(), "{case}");
+                    c.widen(w, groups).unwrap();
+                    (from, widened) = (from + k, widened + 1);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(rows_of(&c, groups), oracle(groups, &rows));
+        // Counts reach two bytes, sums sixteen, MIN and MAX eight, each column straight to the
+        // width it needs; the float states are two words.
+        let counts = c.layout.ops.iter().filter(|&&op| op == Op::Count).count();
+        assert_eq!(
+            c.group_bytes(),
+            2 * counts + 16 + 8 + 8 + 2 * 16,
+            "seed {seed}"
+        );
+        assert!(widened >= counts + 3, "{widened} widenings");
+        assert_eq!(c.allocated(), groups * c.group_bytes());
+    }
+}
+
+/// A MIN or MAX column holds its width's identity for a state with no values: widened, the
+/// state takes the new width's, so a later value is its first.
+#[test]
+fn a_widened_min_or_max_keeps_its_empty_states_empty() {
+    let layout = Layout::new(&AGGS, &[]);
+    let mut c = Columns::new(&layout, 2, Widths::Narrowest).unwrap();
+    c.extend(2);
+    let mut arena = Arena::new(0).unwrap();
+    let mut merge = |c: &mut Columns, g: u32, v: i64| loop {
+        match c.merge(&[g], &partial(1, v), &mut arena, &[]).unwrap() {
+            Merged::All => break,
+            Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, 2).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    merge(&mut c, 0, 5);
+    merge(&mut c, 0, 1000);
+    merge(&mut c, 1, 500);
+    let rows = [
+        (0, partial(1, 5)),
+        (0, partial(1, 1000)),
+        (1, partial(1, 500)),
+    ];
+    assert_eq!(rows_of(&c, 2), oracle(2, &rows));
+}
+
+#[test]
+fn an_overflowing_row_fails_the_merge_with_the_rows_before_it_applied() {
+    let layout = Layout::new(&AGGS, &[]);
+    let rw = row_words(&AGGS);
+    let mut huge = partial(1, 0);
+    agg::set_int(&mut huge[1..], i128::MAX);
+    for widths in [Widths::Narrowest, Widths::Widest] {
+        let mut c = Columns::new(&layout, 2, widths).unwrap();
+        c.extend(2);
+        let mut arena = Arena::new(0).unwrap();
+        let mut merged = c.merge(&[0], &huge, &mut arena, &[]);
+        while let Ok(Merged::Stopped(0, Stop::Widen(w))) = merged {
+            c.widen(w, 2).unwrap();
+            merged = c.merge(&[0], &huge, &mut arena, &[]);
+        }
+        assert_eq!(merged, Ok(Merged::All));
+        // Group 1 takes a row, then group 0's sum passes `i128::MAX`.
+        let rows = [partial(1, 7), partial(1, 1), partial(1, 9)].concat();
+        let before = rows_of(&c, 2);
+        assert_eq!(
+            c.merge(&[1, 0, 1], &rows, &mut arena, &[]),
+            Err(AggError::Overflow)
+        );
+        let after = rows_of(&c, 2);
+        assert_eq!(after[0], before[0], "{widths:?}");
+        assert_eq!(
+            after[1],
+            oracle(2, &[(1, rows[..rw].to_vec())])[1],
+            "{widths:?}"
+        );
+    }
+    // A count past `MAX_COUNT` too.
+    let mut c = Columns::new(&Layout::new(&[Agg::Count], &[]), 1, Widths::Widest).unwrap();
+    c.extend(1);
+    let mut arena = Arena::new(0).unwrap();
+    assert_eq!(
+        c.merge(&[0], &[MAX_COUNT], &mut arena, &[]),
+        Ok(Merged::All)
+    );
+    assert_eq!(
+        c.merge(&[0], &[1], &mut arena, &[]),
+        Err(AggError::Overflow)
+    );
+    assert_eq!(c.count(0, 0), MAX_COUNT);
+}
+
+#[test]
+fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
+    let layout = Layout::new(&AGGS, &SHARED);
+    let mut c = Columns::new(&layout, 1, Widths::Widest).unwrap();
+    c.extend(1);
+    let mut arena = Arena::new(0).unwrap();
+    let mut row = partial(3, 4);
+    write_at(&AGGS, &mut row, 2, State::Int { count: 2, value: 4 }).unwrap();
+    assert_eq!(
+        c.merge(&[0], &row, &mut arena, &[]),
+        Err(AggError::Unproven)
+    );
+    assert_eq!(rows_of(&c, 1), oracle(1, &[]));
+    // A NULL among the kept rows of a shared aggregate's input, not among the dropped ones.
+    let values = [5i64, 6, 7];
+    let int = |present| Input::Int {
+        values: IntRows::I64(&values),
+        present,
+    };
+    let inputs = |present| {
+        [
+            (Input::Rows, 0),
+            (int(present), 0),
+            (int(present), 0),
+            (int(present), 0),
+        ]
+    };
+    let ints = Layout::new(&AGGS[..4], &SHARED[..4]);
+    let mut c = Columns::new(&ints, 1, Widths::Widest).unwrap();
+    c.extend(1);
+    let groups = [0, NO_GROUP, 0];
+    assert_eq!(c.update(&groups, &inputs(&[1, 0, 1])), Ok(()));
+    assert_eq!(c.count(0, 0), 2);
+    assert_eq!(
+        c.update(&groups, &inputs(&[0, 1, 1])),
+        Err(AggError::Unproven)
+    );
+}

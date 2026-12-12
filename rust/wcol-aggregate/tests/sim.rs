@@ -32,7 +32,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MA
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
     input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
-    Invalid, Limit, Op, OutputFrame, Reducer, FLOOR_MERGE_BLOCKS,
+    Invalid, Limit, Op, OutputFrame, Reducer, Widths, FLOOR_MERGE_BLOCKS,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -213,7 +213,7 @@ fn int_stat(count: u64, v: i64) -> PartialStat {
         count,
         flags: if count == 0 { 0 } else { INT_FLAGS },
         sum_i: i128::from(v) * i128::from(count),
-        sum_f: (v * count as i64) as f64,
+        sum_f: v as f64 * count as f64,
         min_i: v.into(),
         max_i: v.into(),
         min_f: if count == 0 { f64::NAN } else { v as f64 },
@@ -545,6 +545,8 @@ struct Stats {
     spilled_groups: u64,
     /// What the reducer's table allocated, and its groups used, as it reported at the end.
     table: Bytes,
+    /// Columns of the table's states it widened.
+    widenings: u64,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -802,13 +804,19 @@ fn on_host_thread(
         .unwrap_or_else(|panic| panic::resume_unwind(panic))
 }
 
-/// [`run`] `c`, whose table grows, and the same config opened at full size: they must spill
-/// alike, the same runs and the same output. The grown run's.
+/// [`run`] `c`, whose table grows, and the same config opened at full size: they must output
+/// the same groups, and unless a column of their states widened, spill alike, the same runs
+/// and the same output. A table whose columns widen holds what it holds in bytes: grown, it
+/// stops short of the groups one opened at full size holds at its floor's widths, so it spills
+/// sooner. The grown run's.
 fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (Vec<u8>, Stats) {
-    let full = Config {
-        start_groups: c.groups,
-        ..c.clone()
-    };
+    let (schema, full) = (
+        c.schema.clone(),
+        Config {
+            start_groups: c.groups,
+            ..c.clone()
+        },
+    );
     let grown = run(c, inputs.clone(), seed, max_chunk, NEVER).unwrap();
     let opened_full = run(full, inputs, seed, max_chunk, NEVER).unwrap();
     let alike = |(out, stats): &(Vec<u8>, Stats)| {
@@ -823,11 +831,14 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
         };
         (out.clone(), spills)
     };
-    assert_eq!(
-        alike(&grown),
-        alike(&opened_full),
-        "grown and opened at full size"
-    );
+    let case = "grown and opened at full size";
+    match grown.1.widenings + opened_full.1.widenings {
+        0 => assert_eq!(alike(&grown), alike(&opened_full), "{case}"),
+        _ => {
+            let output = |(out, _): &(Vec<u8>, Stats)| read_output(&schema, out).0;
+            assert_same(&output(&grown), &output(&opened_full), case);
+        }
+    }
     grown
 }
 
@@ -912,6 +923,7 @@ fn host_run(
                     (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size);
                     stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
+                    stats.widenings = r.stats().widenings;
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -1944,6 +1956,87 @@ fn narrow_keys_match_the_oracle_across_spills() {
     );
 }
 
+/// [`grouped_schema`], its integer column proven never NULL: COUNT(*), SUM(int) and MAX(int)
+/// count alike, so the table holds one count for the three.
+fn shared_count_schema() -> Schema {
+    let specs: Vec<AggSpec> = KINDS
+        .map(|(kind, column, agg)| AggSpec { kind, column, agg })
+        .to_vec();
+    let proofs = schema::Proofs {
+        counts_rows: KINDS.map(|(_, column, _)| column != 2).to_vec(),
+        ..schema::Proofs::none(2, &specs)
+    };
+    let shared = grouped_schema().with_proofs(proofs).unwrap();
+    let narrowest = |s: &Schema| s.state_bytes(Widths::Narrowest);
+    assert_eq!(narrowest(&shared) + 2, narrowest(&grouped_schema()));
+    shared
+}
+
+/// `snap` with integer values of every width's range and both signs: sums that need `i128`.
+fn wide_values(rng: &mut Rng, mut snap: PartialSnapshot) -> PartialSnapshot {
+    for group in &mut snap.groups {
+        let count = group.stats[0].count;
+        let magnitude = match rng.below(4) {
+            0 => rng.below(100) as i64,
+            1 => rng.below(1 << 20) as i64,
+            2 => rng.below(1 << 40) as i64,
+            _ => i64::MAX - rng.below(1000) as i64,
+        };
+        let v = if rng.below(2) == 0 {
+            magnitude
+        } else {
+            -magnitude
+        };
+        for (stat, (_, _, agg)) in group.stats.iter_mut().zip(KINDS) {
+            if matches!(agg, Agg::SumInt | Agg::MaxInt) {
+                *stat = int_stat(count, v);
+            }
+        }
+    }
+    snap
+}
+
+/// Integer states that start at a byte widen as values of every width and sign arrive, a few
+/// keys taking most rows, NULLs among them: through grants, through refusals that spill and
+/// refit the emptied table, and within the floor's own room. Spilled groups of one width merge
+/// with those of another. The output is the oracle's however the host answers.
+#[test]
+fn widening_columns_match_the_oracle_through_grants_and_refusals() {
+    let mut rng = Rng(21);
+    let streams: Vec<_> = (0..2)
+        .map(|_| {
+            // Every other frame's groups come from five keys.
+            let snaps = (0..8).map(|f| {
+                let distinct = if f % 2 == 0 { 5 } else { 2000 };
+                let snap = snapshot(&mut rng, Keys::Numeric, 150, distinct);
+                wide_values(&mut rng, snap)
+            });
+            stream_of(&grouped_schema(), snaps.collect())
+        })
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    for schema in [grouped_schema(), shared_count_schema()] {
+        for (groups, io, fan_in) in [(100_000, 64, 8), (40, 16, 4)] {
+            for pool in [isize::MAX, 2_000, 0] {
+                let c = config(schema.clone(), 2, groups, io, fan_in);
+                let (out, stats) = run_granting(c, bytes.clone(), 3, 500, pool);
+                let (got, passed, _) = read_output(&grouped_schema(), &out);
+                let case = format!("{groups} groups, a pool of {pool}: {stats:?}");
+                assert_same(&got, &expect, &case);
+                assert_eq!(passed, expect_passed, "{case}");
+                assert!(stats.widenings > 0, "{case}");
+                assert_eq!(
+                    stats.writes > 0,
+                    groups < expect.len() || pool < isize::MAX,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 // --- COUNT(DISTINCT) ---------------------------------------------------------------------------
 
 /// COUNT(DISTINCT) of the last key part, beside COUNT(*), SUM(int) and MIN(float) as in Q9.
@@ -2530,17 +2623,38 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
                 drop(r);
                 opened
             };
-            // Opened at full size, a reducer holds all of `bytes_for` but the spill and merge
-            // blocks; one that grows opens with less.
-            let blocks = (c.io_bytes * (c.fan_in + 1)) as isize;
+            // Opened at full size, a reducer holds all of its floor but the spill and merge
+            // blocks and its columns' room to widen: its floor holds them at their widest.
+            // `bytes_for` adds the merge blocks of a pass, and the old column a widening holds
+            // beside its new one, when a column may widen. One that grows opens with less.
+            let io_bytes = c.io_bytes;
+            let io = |blocks: usize| (io_bytes * blocks) as isize;
             let full = Config {
                 start_groups: groups,
                 ..c.clone()
             };
+            let (widest, narrowest) = (
+                schema.state_bytes(Widths::Widest) as isize,
+                schema.state_bytes(Widths::Narrowest) as isize,
+            );
+            let floor = Reducer::floor_bytes(&full).unwrap() as isize;
+            let room = groups as isize * (widest - narrowest);
+            assert_eq!(
+                opened(full.clone()) + room,
+                floor - io(FLOOR_MERGE_BLOCKS + 1)
+            );
             let most = Reducer::bytes_for(&full).unwrap() as isize;
-            assert_eq!(opened(full), most - blocks);
+            let blocks = floor + io(c.fan_in - FLOOR_MERGE_BLOCKS);
+            match room {
+                0 => assert_eq!(most, blocks),
+                _ => assert!(most > blocks, "{most} of {blocks}"),
+            }
+            let fan_in = c.fan_in;
             let small = opened(c);
-            assert!(small < most - blocks || groups == 1, "{small} of {most}");
+            assert!(
+                small < most - io(fan_in + 1) || groups == 1,
+                "{small} of {most}"
+            );
         }
     }
 }
@@ -2564,18 +2678,16 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     let (_, grown) = run(c, vec![bytes.clone()], 1, 1_000, NEVER).unwrap();
     let (_, opened_full) = run(full, vec![bytes], 1, 1_000, NEVER).unwrap();
     assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    // Opened at full size, a reducer whose runs reach their limit holds all of `bytes_for`,
-    // which counts no growth, at that pass: the table, the spill block and `fan_in` merge
-    // blocks. Grown to full size, it holds the same, and held an old buffer beside a new one
-    // on the way, within what its `bytes_for` adds for that. Both end holding it all, their
-    // last groups merged from the table.
-    assert_eq!(opened_full.peak, full_most);
-    assert_eq!(opened_full.held, full_most);
-    assert_eq!(grown.held, opened_full.held);
+    // Opened at full size, a reducer whose runs reach their limit holds at that pass its
+    // table, at the widths its columns reached, the spill block and `fan_in` merge blocks:
+    // within `bytes_for`, which also counts the old column a widening holds beside its new
+    // one. Grown, it holds old buffers beside new ones on the way, within what its
+    // `bytes_for` adds for that ([`a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns`]).
     assert!(
-        full_most < grown.peak && grown.peak <= most,
-        "{grown:?}, {most}"
+        opened_full.peak <= full_most,
+        "{opened_full:?}, {full_most}"
     );
+    assert!(grown.peak <= most, "{grown:?}, {most}");
 }
 
 #[test]
@@ -2733,7 +2845,14 @@ fn a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes() {
 fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    let mut r = Reducer::new(config(grouped_schema(), 1, 500, 16, 4)).unwrap();
+    let c = config(grouped_schema(), 1, 500, 16, 4);
+    // Its floor but the spill and merge blocks, which nothing here allocates: what it opened
+    // with, and its columns' room to widen in its opening table.
+    let floor =
+        (Reducer::floor_bytes(&c).unwrap() - (FLOOR_MERGE_BLOCKS + 1) * c.io_bytes) as isize;
+    let before = live_bytes();
+    let mut r = Reducer::new(c).unwrap();
+    let mut held = live_bytes() - before;
     let mut host = Host {
         fed: vec![0],
         ended: vec![false],
@@ -2743,24 +2862,26 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
         cut: false,
         carries: 0,
     };
-    let (mut event, mut granted) = (Event::Poll, None);
+    let (mut event, mut granted, mut extras) = (Event::Poll, None, 0);
     let (mut growths, mut held_old) = (0, 0);
     while growths < 6 {
         let before = live_bytes();
         reset_peak();
         let action = step(&mut r, event);
         let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
-        if let Some((extra, temporary)) = granted.take() {
-            assert!(kept <= extra, "kept {kept} bytes of {extra} granted");
-            assert!(
-                peak <= extra + temporary,
-                "held {peak} of {extra} + {temporary}"
-            );
-            // The old buffer is held beside the new one only within the step.
-            held_old += usize::from(peak > extra);
-        } else {
-            assert!(peak <= 0, "allocated {peak} bytes with nothing granted");
-        }
+        let (extra, temporary) = granted.take().unwrap_or((0, 0));
+        extras += extra;
+        assert!(
+            held + kept <= floor + extras,
+            "kept {kept} bytes of {extra} granted, beside {held} of a floor of {floor} and {extras}"
+        );
+        assert!(
+            held + peak <= floor + extras + temporary,
+            "held {peak} bytes of {extra} + {temporary} granted, beside {held}"
+        );
+        // The old buffer is held beside the new one only within the step.
+        held_old += usize::from(temporary > 0 && peak > kept);
+        held += kept;
         event = match action {
             Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
             Action::Grow {

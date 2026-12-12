@@ -7,7 +7,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer};
+use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
@@ -118,8 +118,9 @@ impl Output {
 
 /// The reducer config of a reducer of `schema` reading `inputs` streams, its group target the
 /// planned `spill_target` shared by `budget_share` tasks, writing `output`: a reducer's, or a
-/// merging finaliser's. The target buys the group table; merge blocks and run records are
-/// fixed, and [`Reducer::bytes_for`] of the result counts them all.
+/// merging finaliser's. The target buys the group table, its groups counted at their narrowest
+/// states: a table whose columns widen holds fewer in the same bytes. Merge blocks and run
+/// records are fixed, and [`Reducer::bytes_for`] of the result counts them all.
 pub(crate) fn sized_config(
     schema: Schema,
     inputs: usize,
@@ -130,9 +131,9 @@ pub(crate) fn sized_config(
 ) -> Result<Config, Unsupported> {
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
     let target = usize::try_from(target).unwrap_or(usize::MAX);
-    let rw = schema.row_words();
+    let narrowest = schema.state_bytes(Widths::Narrowest);
     let (groups, key_bytes, sketch_bytes) = table_size(&schema, target, |g, k, s| {
-        table::bytes_for(g, k, s, rw, schema.packing())
+        table::bytes_for(g, k, s, narrowest, schema.packing())
     });
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),

@@ -1634,10 +1634,15 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
     println!("{} ClickBench aggregates: {ran:?}", ran.len());
 }
 
+/// Reducer tables of the least target, which the hits subset's groups outgrow: a table holds
+/// what its bytes hold, so the default target holds every group the subset has.
+const SMALL_TABLES: &str = r#","groupSpill":true,"targetGroupBytes":2048"#;
+
 /// Every ClickBench query whose scans combine finishes on the hits subset within the sum of its
-/// tasks' floors, the pool left empty: every growth is refused, so its reducers spill and merge
-/// with their floors' blocks, and the tables' bytes once they are released. The rows are those
-/// an unbounded budget gives, and `run_native` finds no task past its floor and grants.
+/// tasks' floors, its reducers' tables at the least target: the pool holds only what tasks that
+/// ended freed, so its reducers spill and merge with their floors' blocks, and the tables'
+/// bytes once they are released. The rows are those an unbounded budget gives, and
+/// `run_native` finds no task past its floor and grants.
 #[test]
 fn clickbench_aggregates_finish_within_their_floors() {
     let file = hits_subset();
@@ -1656,7 +1661,7 @@ fn clickbench_aggregates_finish_within_their_floors() {
             columns,
             row_cap,
             ..
-        }) = jobs::plan(&json_body(&sql, ""), &[&file], 4, 1024)
+        }) = jobs::plan(&json_body(&sql, SMALL_TABLES), &[&file], 4, 1024)
         else {
             continue;
         };
@@ -1737,7 +1742,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
     for (hints, spills) in [
         (r#","hashReducers":2"#, false),
         (
-            r#","hashReducers":4,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#,
+            r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#,
             true,
         ),
     ] {

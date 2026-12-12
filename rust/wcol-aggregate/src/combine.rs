@@ -18,7 +18,8 @@
 //! the same one. The hash is xxh3, seeded: independent of the table's own index hash, so a
 //! reducer's groups do not crowd its table's slots.
 
-use crate::agg::{update, update_sketches, Agg, AggError, Input};
+use crate::agg::{Agg, AggError, Input};
+use crate::columns::Widths;
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
@@ -152,7 +153,8 @@ pub struct Combiner {
     starts: Box<[u32]>,
     /// Frames waiting to be taken; `None` while filling.
     drain: Drain,
-    /// One forwarded row's partial, encoded on its way into the frame.
+    /// One forwarded row's partial, or one group's row read out of the table, on its way into
+    /// the frame.
     row: Box<[u64]>,
     stats: CombineStats,
     /// The rows applied at the last flush, so Adaptive sees this filling's rows.
@@ -215,6 +217,8 @@ enum Run<'a> {
         table: &'a GroupTable,
         ids: &'a [u32],
         packing: &'a Packing,
+        /// A group's row, read out of the table's columns on its way into the frame.
+        scratch: &'a mut [u64],
     },
     Forwarded {
         rows: &'a Forwarded<'a>,
@@ -232,10 +236,12 @@ impl Run<'_> {
                 table,
                 ids,
                 packing,
+                scratch,
             } => Run::Table {
                 table,
                 ids: &ids[..n],
                 packing,
+                scratch,
             },
             Run::Forwarded {
                 rows,
@@ -277,7 +283,15 @@ impl Rows for Run<'_> {
 
     fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
         match self {
-            Run::Table { table, ids, .. } => (table.row(ids[i] as usize), table.sketches()),
+            Run::Table {
+                table,
+                ids,
+                scratch,
+                ..
+            } => {
+                table.row(ids[i] as usize, scratch);
+                (scratch, table.sketches())
+            }
             Run::Forwarded {
                 rows,
                 ids,
@@ -342,15 +356,15 @@ impl Combiner {
     /// The bytes [`Combiner::new`] allocates for `config`, or why it would fail.
     pub fn bytes_for(config: &CombinerConfig) -> Result<usize, ConfigError> {
         payload(config)?;
-        let rw = config.schema.row_words();
+        let (s, rw) = (&config.schema, config.schema.row_words());
         let table = match starts_forward(config) {
             true => 0,
             false => table::bytes_for(
                 config.groups,
                 config.key_bytes,
                 config.sketch_bytes,
-                rw,
-                config.schema.packing(),
+                s.columns().group_bytes(Widths::Widest),
+                s.packing(),
             )?,
         };
         (|| {
@@ -359,7 +373,15 @@ impl Combiner {
                 .checked_mul(2)?
                 .checked_add(config.partitions as usize + 1)?
                 .checked_mul(4)?;
-            table.checked_add(ids)?.checked_add(rw.checked_mul(8)?)
+            let columns = if table > 0 {
+                s.columns().heap_bytes()
+            } else {
+                0
+            };
+            table
+                .checked_add(ids)?
+                .checked_add(rw.checked_mul(8)?)?
+                .checked_add(columns)
         })()
         .ok_or(ConfigError::TooLarge)
     }
@@ -373,7 +395,7 @@ impl Combiner {
                 config.groups,
                 config.key_bytes,
                 config.sketch_bytes,
-                rw,
+                (config.schema.columns(), Widths::Widest),
                 config.schema.packing(),
             )?),
         };
@@ -413,7 +435,7 @@ impl Combiner {
     /// `table`'s bytes, with the partition sort's two ids a group.
     fn table_memory(&self, table: &GroupTable) -> TableMemory {
         let schema = &self.config.schema;
-        let mut memory = table::memory(table, schema.aggs(), schema.key_fixed());
+        let mut memory = table::memory(table, schema.key_fixed());
         memory.order = Bytes {
             allocated: 4 * (self.partition.len() + self.order.len()) as u64,
             live: 8 * memory.groups,
@@ -500,7 +522,7 @@ impl Combiner {
 
     /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`:
     /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`. New
-    /// groups are inserted with every state empty, zero words. Returns how many leading keys have
+    /// groups are inserted with every state empty. Returns how many leading keys have
     /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
     /// and asks again for the rest. Ids stay a group's until the next flush.
     pub fn group_ids(
@@ -514,32 +536,35 @@ impl Combiner {
         }
         self.check_keys(key_offsets)?;
         let n = key_offsets.len().saturating_sub(1);
-        let rw = self.config.schema.row_words();
         let Some(table) = self.table.as_mut() else {
             return Err(CombineError::Internal("group ids are for local combining"));
         };
+        let mut grouped = n;
         for (i, id) in ids[..n].iter_mut().enumerate() {
             let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-            *id = match group(table, key, None) {
+            *id = match group(table, key) {
                 Ok(Group::Old(id)) => {
                     self.stats.updated += 1;
                     id as u32
                 }
                 Ok(Group::New(id)) => {
-                    table.states_mut().0[id * rw..][..rw].fill(0);
                     self.stats.inserted += 1;
                     id as u32
                 }
-                Err(Refused::Full(_)) => return Ok(i),
+                Err(Refused::Full(_)) => {
+                    grouped = i;
+                    break;
+                }
                 Err(Refused::Unproven) => return Err(CombineError::Agg(AggError::Unproven)),
             };
         }
-        Ok(n)
+        table.fill_states();
+        Ok(grouped)
     }
 
     /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
     /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
-    /// constant added to its values ([`crate::agg::update`]). Returns how many leading rows were
+    /// constant added to its values ([`crate::columns::Columns::update`]). Returns how many leading rows were
     /// applied, each wholly: fewer than all when the sketches' arena is full, the rest
     /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
     /// terminal: the batch's earlier rows were applied.
@@ -555,19 +580,20 @@ impl Combiner {
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
-        let rw = self.config.schema.row_words();
-        let (rows, arena) = self
+        let (states, arena) = self
             .table
             .as_mut()
             .ok_or(CombineError::Internal("updates are for local combining"))?
             .states_mut();
         // Sketches first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.contains(&Agg::Sketch) {
-            true => update_sketches(aggs, rows, rw, arena, groups, inputs),
+            true => states.update_sketches(arena, groups, inputs),
             false => Ok(groups.len()),
         };
         let n = n.map_err(CombineError::Agg)?;
-        update(aggs, rows, rw, &groups[..n], inputs).map_err(CombineError::Agg)?;
+        states
+            .update(&groups[..n], inputs)
+            .map_err(CombineError::Agg)?;
         self.stats.rows += groups[..n]
             .iter()
             .filter(|&&g| g != crate::agg::NO_GROUP)
@@ -715,6 +741,7 @@ impl Combiner {
                 table: self.table.as_ref().expect("a table drain has its table"),
                 ids,
                 packing: schema.packing(),
+                scratch: &mut self.row,
             },
             (Source::Forwarded, Some(rows)) => Run::Forwarded {
                 rows,

@@ -163,7 +163,7 @@ pub fn locate_sketches(aggs: &[Agg], row: &mut [u64], bytes: &[u8]) {
 }
 
 /// A sketch state's slot, unless the state is empty.
-fn slot(w: &[u64]) -> Option<Slot> {
+pub(crate) fn slot(w: &[u64]) -> Option<Slot> {
     (w[0] != 0).then(|| Slot::from_word(w[1]))
 }
 
@@ -260,7 +260,7 @@ pub(crate) fn write_at(
 }
 
 /// The only ways [`apply`] could fail.
-fn check(agg: Agg, d: &[u64], s: &[u64]) -> Result<(), AggError> {
+pub(crate) fn check(agg: Agg, d: &[u64], s: &[u64]) -> Result<(), AggError> {
     if d[0] == 0 || s[0] == 0 {
         return Ok(());
     }
@@ -273,7 +273,7 @@ fn check(agg: Agg, d: &[u64], s: &[u64]) -> Result<(), AggError> {
     Ok(())
 }
 
-fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
+pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
     if s[0] == 0 {
         return;
     }
@@ -356,11 +356,13 @@ macro_rules! by_width {
     (FloatRows, $rows:expr, |$v:ident| $body:expr) => {
         match $rows {
             #[allow(clippy::useless_conversion)]
-            FloatRows::F64($v) => $body,
-            FloatRows::F32($v) => $body,
+            $crate::agg::FloatRows::F64($v) => $body,
+            $crate::agg::FloatRows::F32($v) => $body,
         }
     };
 }
+
+pub(crate) use by_width;
 
 impl IntRows<'_> {
     /// Row `i`'s value. Panics past the last, as a slice index does.
@@ -491,7 +493,7 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
 /// The runs of `groups`: each a group and its rows, from one of the group's rows up to the next
 /// row of another. A run's other rows are [`NO_GROUP`]'s, so it folds in registers and writes
 /// its group's state once; a keyless batch is one run ([`sole_run`]).
-fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+pub(crate) fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
     let sole = sole_run(groups);
     let mut start = if sole.is_some() { groups.len() } else { 0 };
     let each = core::iter::from_fn(move || {
@@ -523,32 +525,32 @@ fn sole_run(groups: &[u32]) -> Option<(usize, Range<usize>)> {
 }
 
 /// A run's present values of one input, which its COUNTs and integer SUMs, MINs and MAXes share,
-/// each adding its offset ([`apply_ints`]). Only what they [`Need`] is folded; the rest is left
+/// each adding its offset ([`crate::columns::Columns::update`]). Only what they [`Need`] is folded; the rest is left
 /// at its start.
 #[derive(Clone, Copy)]
-struct Ints {
-    count: u64,
-    sum: i128,
-    min: i64,
-    max: i64,
+pub(crate) struct Ints {
+    pub count: u64,
+    pub sum: i128,
+    pub min: i64,
+    pub max: i64,
 }
 
 /// What the aggregates sharing an input need of a run besides its count.
 #[derive(Clone, Copy, Default)]
-struct Need {
+pub(crate) struct Need {
     sum: bool,
     min_max: bool,
 }
 
 impl Need {
-    fn of(agg: Agg) -> Self {
+    pub(crate) fn of(agg: Agg) -> Self {
         Self {
             sum: agg == Agg::SumInt,
             min_max: matches!(agg, Agg::MinInt | Agg::MaxInt),
         }
     }
 
-    fn and(self, other: Self) -> Self {
+    pub(crate) fn and(self, other: Self) -> Self {
         Self {
             sum: self.sum | other.sum,
             min_max: self.min_max | other.min_max,
@@ -557,7 +559,7 @@ impl Need {
 }
 
 /// The [`Ints`] of `input` over a run's `rows`: a column with no integer values counts alone.
-fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
+pub(crate) fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
     use Input::*;
     let groups = &groups[rows.clone()];
     match input {
@@ -592,7 +594,7 @@ fn fold_needed(need: Need, groups: &[u32], present: &[u8], value: impl Fn(usize)
 }
 
 /// No values yet: the start of every fold.
-const NO_INTS: Ints = Ints {
+pub(crate) const NO_INTS: Ints = Ints {
     count: 0,
     sum: 0,
     min: i64::MAX,
@@ -642,111 +644,8 @@ fn fold_ints<const SUM: bool, const MIN_MAX: bool>(
     f
 }
 
-/// Group state `w` of `agg`, a COUNT or integer SUM, MIN or MAX, with a run's `f`, each value
-/// plus `offset`: what merging the run's one-value partials would leave, exactly. `Overflow`,
-/// `w` unchanged, when its count would pass [`MAX_COUNT`] or its sum not fit; a run's sum is
-/// checked once, so values whose running sum leaves `i128` and comes back are not refused.
-fn apply_ints(agg: Agg, w: &mut [u64], f: Ints, offset: i8) -> Result<(), AggError> {
-    if f.count == 0 {
-        return Ok(());
-    }
-    let count = w[0].checked_add(f.count).filter(|&c| c <= MAX_COUNT);
-    let count = count.ok_or(AggError::Overflow)?;
-    let k = i128::from(offset);
-    let run = match agg {
-        Agg::SumInt => f.sum + k * i128::from(f.count),
-        Agg::MinInt => i128::from(f.min) + k,
-        Agg::MaxInt => i128::from(f.max) + k,
-        _ => {
-            w[0] = count;
-            return Ok(());
-        }
-    };
-    let value = match (w[0], agg) {
-        (0, _) => run,
-        (_, Agg::SumInt) => int_at(w).checked_add(run).ok_or(AggError::Overflow)?,
-        (_, Agg::MinInt) => int_at(w).min(run),
-        _ => int_at(w).max(run),
-    };
-    w[0] = count;
-    set_int(w, value);
-    Ok(())
-}
-
-/// Update every aggregate of `aggs` but sketches ([`update_sketches`]) in group `groups[i]`'s
-/// row with row `i`'s value of its input plus its offset, `inputs` one per aggregate: what
-/// merging each row's one-value partials in row order would leave. The states are at
-/// [`spans`] of rows of `row_words` in `rows`.
-///
-/// Each run of a group's rows ([`runs`]) folds in registers and writes its states once. COUNTs
-/// and integer SUMs, MINs and MAXes of the same input, the same slices, fold it once between
-/// them: SUM(c), SUM(c + 1), … read `c` once. A float SUM adds in row order from the stored
-/// sum, so its bits are merging's.
-///
-/// `Mismatch`, nothing changed, as [`check_inputs`]. `Overflow` when a count would pass
-/// [`MAX_COUNT`] or an integer sum not fit: that state unchanged, but the batch's earlier runs
-/// and other aggregates applied, so it is terminal.
-pub fn update(
-    aggs: &[Agg],
-    rows: &mut [u64],
-    row_words: usize,
-    groups: &[u32],
-    inputs: &[(Input, i8)],
-) -> Result<(), AggError> {
-    use Input::*;
-    check_inputs(aggs, inputs)?;
-    let ints = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
-    let states = || spans(aggs).zip(inputs);
-    for (a, ((agg, span), &(input, offset))) in states().enumerate() {
-        let at = |g: usize| g * row_words + span.start..g * row_words + span.end;
-        match input {
-            _ if agg == Agg::Sketch => {}
-            Float { values, present } if !ints(agg) => by_width!(FloatRows, values, |v| {
-                floats(agg, rows, at, groups, present, offset, |i| f64::from(v[i]))
-            })?,
-            FloatDict {
-                ids,
-                entries,
-                present,
-            } if !ints(agg) => floats(agg, rows, at, groups, present, offset, |i| {
-                entries.get(ids[i] as usize)
-            })?,
-            _ => {
-                let shares = |b: Agg, other: Input| ints(b) && same(other, input);
-                // The first aggregate of an input folds it for every one.
-                if states()
-                    .take(a)
-                    .any(|((b, _), &(other, _))| shares(b, other))
-                {
-                    continue;
-                }
-                let sharing = || {
-                    let rest = states().skip(a);
-                    rest.filter(|((b, _), &(other, _))| shares(*b, other))
-                };
-                // Found once a batch, not a run: a run is often one row.
-                let need = sharing().fold(Need::default(), |n, ((b, _), _)| n.and(Need::of(b)));
-                let alone = sharing().nth(1).is_none();
-                for (g, run) in runs(groups) {
-                    let f = fold(input, need, groups, run);
-                    let row = &mut rows[g * row_words..][..row_words];
-                    match alone {
-                        true => apply_ints(agg, &mut row[span.clone()], f, offset)?,
-                        false => {
-                            for ((b, span), &(_, offset)) in sharing() {
-                                apply_ints(b, &mut row[span], f, offset)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether two inputs are the same slices, so the aggregates reading them share a fold.
-fn same(a: Input, b: Input) -> bool {
+pub(crate) fn same(a: Input, b: Input) -> bool {
     use core::ptr::eq;
     use Input::*;
     match (a, b) {
@@ -794,9 +693,9 @@ fn same(a: Input, b: Input) -> bool {
     }
 }
 
-/// [`update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row `i`'s value `value(i)`:
+/// [`crate::columns::Columns::update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row `i`'s value `value(i)`:
 /// each run folds from the stored state in row order and writes it once, its count checked.
-fn floats(
+pub(crate) fn floats(
     agg: Agg,
     rows: &mut [u64],
     at: impl Fn(usize) -> Range<usize>,
@@ -844,7 +743,7 @@ fn floats(
 
 /// Row `i`'s value of `input` as a sketch hashes it, `None` when NULL: an integer as it is, a
 /// float by its order key. `Mismatch` for an input with no values.
-fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
+pub(crate) fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
     use Input::*;
     let (present, value) = match input {
         Int { values, present } => (present, values.get(i)),
@@ -864,61 +763,9 @@ fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
     Ok((present[i] != 0).then_some(value))
 }
 
-/// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s sketch, for each sketch
-/// aggregate `a` of `aggs`, in `arena`; `inputs` has one per aggregate, as [`update`] takes
-/// them, and the others are not read, nor a sketch's offset: a sketch counts values as they
-/// are. A row's sketches insert all or none, as [`merge_row`] merges them, so this returns how
-/// many leading rows were applied: fewer than all when the next row's sketches need more of
-/// `arena` than is left, nothing of that row changed.
-///
-/// `Overflow` as [`update`], and `Mismatch` for a sketch of an input with no values.
-pub fn update_sketches(
-    aggs: &[Agg],
-    rows: &mut [u64],
-    row_words: usize,
-    arena: &mut Arena,
-    groups: &[u32],
-    inputs: &[(Input, i8)],
-) -> Result<usize, AggError> {
-    check_inputs(aggs, inputs)?;
-    let sketches = || {
-        let spans = spans(aggs).zip(inputs);
-        spans.filter_map(|((agg, span), &(input, _))| (agg == Agg::Sketch).then_some((span, input)))
-    };
-    for (i, &g) in groups.iter().enumerate() {
-        if g == NO_GROUP {
-            continue;
-        }
-        let row = &mut rows[g as usize * row_words..][..row_words];
-        let mut growth = 0;
-        for (span, input) in sketches() {
-            let Some(v) = sketched(input, i)? else {
-                continue;
-            };
-            let w = &row[span];
-            if w[0] == MAX_COUNT {
-                return Err(AggError::Overflow);
-            }
-            growth += sketch::growth(arena, slot(w), &sketch::of_value(v));
-        }
-        if growth > sketch::room(arena) {
-            return Ok(i);
-        }
-        for (span, input) in sketches() {
-            if let Some(v) = sketched(input, i)? {
-                let w = &mut row[span];
-                let merged = sketch::merge(arena, slot(w), &sketch::of_value(v));
-                w[1] = merged.expect("room for the row's sketches").word();
-                w[0] += 1;
-            }
-        }
-    }
-    Ok(groups.len())
-}
-
 /// Merge sketch state `s`, its sketch in `sketches`, into `d`, its sketch in `arena`, which
 /// [`merge_row`] checked has room.
-fn apply_sketch(d: &mut [u64], arena: &mut Arena, s: &[u64], sketches: &[u8]) {
+pub(crate) fn apply_sketch(d: &mut [u64], arena: &mut Arena, s: &[u64], sketches: &[u8]) {
     if s[0] == 0 {
         return;
     }
@@ -928,11 +775,11 @@ fn apply_sketch(d: &mut [u64], arena: &mut Arena, s: &[u64], sketches: &[u8]) {
     d[0] += s[0];
 }
 
-fn int_at(w: &[u64]) -> i128 {
+pub(crate) fn int_at(w: &[u64]) -> i128 {
     ((u128::from(w[2]) << 64) | u128::from(w[1])) as i128
 }
 
-fn set_int(w: &mut [u64], value: i128) {
+pub(crate) fn set_int(w: &mut [u64], value: i128) {
     w[1] = value as u64;
     w[2] = ((value as u128) >> 64) as u64;
 }
@@ -980,8 +827,39 @@ pub(crate) fn canonical(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::{Columns, Layout};
     use crate::testutil::hll::Hll;
     use crate::testutil::Rng;
+
+    /// A combiner's update of `rows`, `rw` words each: loaded into columns at their widest,
+    /// updated, and read back as rows.
+    fn update(
+        aggs: &[Agg],
+        rows: &mut [u64],
+        rw: usize,
+        groups: &[u32],
+        inputs: &[(Input, i8)],
+    ) -> Result<(), AggError> {
+        let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
+        let result = c.update(groups, inputs);
+        c.rows(rows, rw);
+        result
+    }
+
+    /// [`update`]'s sketches.
+    fn update_sketches(
+        aggs: &[Agg],
+        rows: &mut [u64],
+        rw: usize,
+        arena: &mut Arena,
+        groups: &[u32],
+        inputs: &[(Input, i8)],
+    ) -> Result<usize, AggError> {
+        let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
+        let result = c.update_sketches(arena, groups, inputs);
+        c.rows(rows, rw);
+        result
+    }
 
     #[test]
     fn dictionary_entries_read_at_their_width() {

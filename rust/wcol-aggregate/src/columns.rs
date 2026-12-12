@@ -1,0 +1,1134 @@
+//! A table's aggregate states as columns: each aggregate's count, an integer SUM, MIN or MAX's
+//! value, and a float state or sketch as the two words a row holds it in. Every group's value of
+//! a column is at that column's one width. An integer column of a reducer's table opens at one
+//! byte and widens, on its own, to the narrowest width that holds what it must take: widths
+//! belong to columns, not to groups. Integer aggregates the plan proves count exactly
+//! COUNT(*)'s rows share one count column ([`crate::schema::Proofs::counts_rows`]).
+//!
+//! A batch of partials merges a column at a time, each column's loop compiled for its width, so
+//! a row pays no width check and no kernel exists for a combination of widths. A batch stops at
+//! the first row some column cannot take at its width, every column then holding exactly the
+//! rows before it ([`Merged::Stopped`]): the caller widens that column, or spills, and resumes
+//! at that row, so each row applies once. A scan's combiner keeps its columns at their widest
+//! and updates them from raw inputs ([`Columns::update`]).
+//!
+//! An integer state that has seen no values holds its operation's identity: 0 for a count or a
+//! sum, and the width's greatest or least value for a MIN or MAX. So no column reads another to
+//! know whether a state is empty, except a MIN or MAX column as it widens. A state is read out
+//! as a row holds it ([`Columns::row`]): empty, every word zero, when its count is 0.
+
+use core::ops::Range;
+
+use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
+use crate::sketch::{self, Arena};
+use crate::table::States;
+use crate::{regrow, vec_with, ConfigError};
+
+/// How a column's values combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Count,
+    Sum,
+    Min,
+    Max,
+    /// A float state or a sketch: two words a group, as a row holds them.
+    Words(Agg),
+}
+
+impl Op {
+    fn adds(self) -> bool {
+        matches!(self, Op::Count | Op::Sum)
+    }
+
+    fn extreme(self) -> bool {
+        matches!(self, Op::Min | Op::Max)
+    }
+}
+
+/// Where an aggregate's state is: its columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Count(usize),
+    Int { count: usize, value: usize },
+    Words(usize),
+}
+
+/// The widths a table's columns open at: a reducer's narrowest, which widen as values need,
+/// or a combiner's widest, which never do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Widths {
+    Narrowest,
+    Widest,
+}
+
+/// Bytes a group of an `op` column takes at `widths`.
+fn width(op: Op, widths: Widths) -> usize {
+    match (op, widths) {
+        (Op::Words(_), _) => 16,
+        (_, Widths::Narrowest) => 1,
+        (Op::Count, Widths::Widest) => 8,
+        (_, Widths::Widest) => 16,
+    }
+}
+
+/// The bytes an `op` column needs to hold `v`; `None` past its widest. A count holds at most
+/// [`MAX_COUNT`].
+fn width_of(op: Op, v: i128) -> Option<usize> {
+    let fits = |bytes: u32| match op {
+        Op::Count if bytes == 8 => (0..=i128::from(MAX_COUNT)).contains(&v),
+        Op::Count => (0..1 << (8 * bytes)).contains(&v),
+        _ if bytes == 16 => true,
+        _ => (-(1 << (8 * bytes - 1))..1 << (8 * bytes - 1)).contains(&v),
+    };
+    let widths: &[u32] = match op {
+        Op::Count => &[1, 2, 4, 8],
+        _ => &[1, 2, 4, 8, 16],
+    };
+    widths.iter().find(|&&b| fits(b)).map(|&b| b as usize)
+}
+
+/// A schema's state columns: what each holds, and where each aggregate's state is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    aggs: Vec<Agg>,
+    ops: Vec<Op>,
+    /// The row word each column takes a partial's values from: its aggregate's first, or for
+    /// the shared count, the first sharing aggregate's.
+    feeds: Vec<usize>,
+    places: Vec<Place>,
+    /// Each aggregate's first word in a row.
+    at: Vec<usize>,
+    /// The aggregates whose count is the shared column, the first feeding it: empty unless two
+    /// or more integer aggregates count exactly COUNT(*)'s rows.
+    shared: Vec<usize>,
+}
+
+impl Layout {
+    /// The columns of `aggs`, the integer ones `counts_rows` marks sharing a count when there
+    /// are two or more: a float state or sketch keeps its count in its own words.
+    pub(crate) fn new(aggs: &[Agg], counts_rows: &[bool]) -> Self {
+        let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
+        let sharing: Vec<usize> = (0..aggs.len())
+            .filter(|&a| counts_rows.get(a) == Some(&true) && integer(aggs[a]))
+            .collect();
+        let shared = match sharing.len() {
+            0 | 1 => Vec::new(),
+            _ => sharing,
+        };
+        let at: Vec<usize> = agg::spans(aggs).map(|(_, span)| span.start).collect();
+        let (mut ops, mut feeds, mut places) = (Vec::new(), Vec::new(), Vec::new());
+        let mut push = |op, feed| {
+            ops.push(op);
+            feeds.push(feed);
+            ops.len() - 1
+        };
+        let mut shared_count = None;
+        for (a, &agg) in aggs.iter().enumerate() {
+            if !integer(agg) {
+                places.push(Place::Words(push(Op::Words(agg), at[a])));
+                continue;
+            }
+            let count = match (shared.contains(&a), shared_count) {
+                (true, Some(column)) => column,
+                (true, None) => *shared_count.insert(push(Op::Count, at[a])),
+                (false, _) => push(Op::Count, at[a]),
+            };
+            let op = match agg {
+                Agg::Count => None,
+                Agg::SumInt => Some(Op::Sum),
+                Agg::MinInt => Some(Op::Min),
+                _ => Some(Op::Max),
+            };
+            places.push(match op {
+                None => Place::Count(count),
+                Some(op) => Place::Int {
+                    count,
+                    value: push(op, at[a]),
+                },
+            });
+        }
+        Self {
+            aggs: aggs.to_vec(),
+            ops,
+            feeds,
+            places,
+            at,
+            shared,
+        }
+    }
+
+    /// Bytes a group's states take with every column at `widths`.
+    pub(crate) fn group_bytes(&self, widths: Widths) -> usize {
+        self.ops.iter().map(|&op| width(op, widths)).sum()
+    }
+
+    /// Bytes a group of the widest column takes at `widths`: what growing the groups copies at
+    /// most, a column at a time.
+    pub(crate) fn largest(&self, widths: Widths) -> usize {
+        let each = self.ops.iter().map(|&op| width(op, widths));
+        each.max().unwrap_or(0)
+    }
+
+    /// Bytes a group of the widest column a widening copies: a count widens from at most 4, a
+    /// value from 8. 0 without an integer column.
+    pub(crate) fn widened_from(&self) -> usize {
+        let from = self.ops.iter().map(|op| match op {
+            Op::Count => 4,
+            Op::Sum | Op::Min | Op::Max => 8,
+            Op::Words(_) => 0,
+        });
+        from.max().unwrap_or(0)
+    }
+
+    /// Words a row of these states takes ([`agg::spans`]).
+    pub(crate) fn row_words(&self) -> usize {
+        agg::row_words(&self.aggs)
+    }
+
+    /// Bytes a table's copy of this layout and its list of columns allocate, whatever its
+    /// groups: a clone allocates each list's length.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let column = size_of::<Op>() + size_of::<usize>() + size_of::<Store>();
+        let agg = size_of::<Agg>() + size_of::<Place>() + size_of::<usize>();
+        self.ops.len() * column + self.aggs.len() * agg + self.shared.len() * size_of::<usize>()
+    }
+
+    /// Whether aggregate `a` adds to its count column: it has one of its own, or feeds the
+    /// shared one.
+    fn feeds_count(&self, a: usize) -> bool {
+        let sharing = self.shared.iter().position(|&b| b == a);
+        sharing.is_none_or(|p| p == 0)
+    }
+}
+
+/// An integer type a column holds, read and written as `i128`.
+trait Value: Copy + Ord {
+    const ZERO: Self;
+    const LEAST: Self;
+    const GREATEST: Self;
+    fn get(self) -> i128;
+    fn fit(v: i128) -> Option<Self>;
+
+    /// What a state of `op` that has seen no values holds.
+    fn identity(op: Op) -> Self {
+        match op {
+            Op::Min => Self::GREATEST,
+            Op::Max => Self::LEAST,
+            _ => Self::ZERO,
+        }
+    }
+}
+
+macro_rules! values {
+    ($($t:ty),*) => {$(
+        impl Value for $t {
+            const ZERO: Self = 0;
+            const LEAST: Self = <$t>::MIN;
+            const GREATEST: Self = <$t>::MAX;
+            #[inline]
+            fn get(self) -> i128 {
+                i128::from(self)
+            }
+            #[inline]
+            fn fit(v: i128) -> Option<Self> {
+                <$t>::try_from(v).ok()
+            }
+        }
+    )*};
+}
+
+values!(u8, u16, u32, i8, i16, i32, i64, i128);
+
+/// Only counts are `u64`, and none passes [`MAX_COUNT`]: partials carry counts as `i64`.
+impl Value for u64 {
+    const ZERO: Self = 0;
+    const LEAST: Self = 0;
+    const GREATEST: Self = MAX_COUNT;
+    #[inline]
+    fn get(self) -> i128 {
+        i128::from(self)
+    }
+    #[inline]
+    fn fit(v: i128) -> Option<Self> {
+        (0..=i128::from(MAX_COUNT)).contains(&v).then_some(v as u64)
+    }
+}
+
+/// One integer column's values, every group's at one width: unsigned for counts, signed for
+/// SUM, MIN and MAX values.
+#[derive(Debug)]
+enum Values {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+    I8(Vec<i8>),
+    I16(Vec<i16>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    I128(Vec<i128>),
+}
+
+/// `$body` with `$v` bound to the vector a [`Values`] holds: one match outside a loop, so the
+/// loop is compiled for each width.
+macro_rules! each {
+    ($values:expr, $v:ident => $body:expr) => {
+        match $values {
+            Values::U8($v) => $body,
+            Values::U16($v) => $body,
+            Values::U32($v) => $body,
+            Values::U64($v) => $body,
+            Values::I8($v) => $body,
+            Values::I16($v) => $body,
+            Values::I32($v) => $body,
+            Values::I64($v) => $body,
+            Values::I128($v) => $body,
+        }
+    };
+}
+
+impl Values {
+    /// An `op` column `width` bytes a group, with room for `groups`.
+    fn new(op: Op, width: usize, groups: usize) -> Result<Self, ConfigError> {
+        Ok(match (op, width) {
+            (Op::Count, 1) => Values::U8(vec_with(groups)?),
+            (Op::Count, 2) => Values::U16(vec_with(groups)?),
+            (Op::Count, 4) => Values::U32(vec_with(groups)?),
+            (Op::Count, _) => Values::U64(vec_with(groups)?),
+            (_, 1) => Values::I8(vec_with(groups)?),
+            (_, 2) => Values::I16(vec_with(groups)?),
+            (_, 4) => Values::I32(vec_with(groups)?),
+            (_, 8) => Values::I64(vec_with(groups)?),
+            _ => Values::I128(vec_with(groups)?),
+        })
+    }
+
+    /// This column's width, empty and with room for nothing.
+    fn emptied(&self) -> Self {
+        match self {
+            Values::U8(_) => Values::U8(Vec::new()),
+            Values::U16(_) => Values::U16(Vec::new()),
+            Values::U32(_) => Values::U32(Vec::new()),
+            Values::U64(_) => Values::U64(Vec::new()),
+            Values::I8(_) => Values::I8(Vec::new()),
+            Values::I16(_) => Values::I16(Vec::new()),
+            Values::I32(_) => Values::I32(Vec::new()),
+            Values::I64(_) => Values::I64(Vec::new()),
+            Values::I128(_) => Values::I128(Vec::new()),
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Values::U8(_) | Values::I8(_) => 1,
+            Values::U16(_) | Values::I16(_) => 2,
+            Values::U32(_) | Values::I32(_) => 4,
+            Values::U64(_) | Values::I64(_) => 8,
+            Values::I128(_) => 16,
+        }
+    }
+
+    fn get(&self, i: usize) -> i128 {
+        each!(self, v => v[i].get())
+    }
+
+    /// These values `width` bytes wide, with room for `groups`: an empty MIN or MAX state, one
+    /// `empty` says, at the new width's identity.
+    fn widened(
+        &self,
+        op: Op,
+        width: usize,
+        groups: usize,
+        empty: impl Fn(usize) -> bool,
+    ) -> Result<Self, ConfigError> {
+        let mut wider = Values::new(op, width, groups)?;
+        let n = each!(self, v => v.len());
+        each!(&mut wider, w => {
+            for i in 0..n {
+                w.push(match op {
+                    Op::Min | Op::Max if empty(i) => Value::identity(op),
+                    _ => Value::fit(self.get(i)).expect("a wider column holds every value"),
+                });
+            }
+        });
+        Ok(wider)
+    }
+}
+
+/// A column's storage.
+#[derive(Debug)]
+enum Store {
+    Values(Values),
+    /// Two words a group.
+    Words(Vec<u64>),
+}
+
+impl Store {
+    /// Bytes a group.
+    fn width(&self) -> usize {
+        match self {
+            Store::Values(v) => v.width(),
+            Store::Words(_) => 16,
+        }
+    }
+
+    fn allocated(&self) -> usize {
+        match self {
+            Store::Values(v) => each!(v, v => v.capacity()) * v.width(),
+            Store::Words(w) => w.capacity() * 8,
+        }
+    }
+
+    fn int(&self, id: usize) -> i128 {
+        match self {
+            Store::Values(v) => v.get(id),
+            Store::Words(w) => i128::from(w[2 * id]),
+        }
+    }
+}
+
+/// A column that must widen to hold `need` before the row a batch stopped at can apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Widen {
+    pub column: usize,
+    pub need: i128,
+}
+
+/// What a batch's merge applied: every row, or the rows before the first that needs `Stop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Merged {
+    All,
+    Stopped(usize, Stop),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Widen(Widen),
+    /// The row's sketches need more of the arena than is left.
+    Sketches,
+}
+
+/// Why a column stopped adding at a row: its total, which does not fit the column, or none
+/// when it overflows `i128`.
+struct Halt(usize, Option<i128>);
+
+/// Partials laid out as rows of `rw` words, an aggregate's state at its words in each.
+#[derive(Clone, Copy)]
+struct Partials<'a> {
+    words: &'a [u64],
+    rw: usize,
+}
+
+impl Partials<'_> {
+    #[inline]
+    fn count(self, i: usize, w: usize) -> u64 {
+        self.words[i * self.rw + w]
+    }
+
+    /// Row `i`'s integer value at `w`: 0 when its state is empty, whose words may be stale.
+    #[inline]
+    fn value(self, i: usize, w: usize) -> i128 {
+        let s = &self.words[i * self.rw + w..];
+        match s[0] {
+            0 => 0,
+            _ => agg::int_at(s),
+        }
+    }
+
+    fn state(&self, i: usize, w: usize) -> &[u64] {
+        &self.words[i * self.rw + w..][..2]
+    }
+
+    /// What an adding column `op` fed from `w` takes from row `i`.
+    #[inline]
+    fn addend(self, op: Op, w: usize, i: usize) -> i128 {
+        match op {
+            Op::Sum => self.value(i, w),
+            _ => i128::from(self.count(i, w)),
+        }
+    }
+}
+
+/// Add each of `rows`' `value` into its group `ids[i]`, in row order, stopping before the first
+/// whose total `T` does not hold.
+fn add_rows<T: Value>(
+    col: &mut [T],
+    ids: &[u32],
+    rows: Range<usize>,
+    value: impl Fn(usize) -> i128,
+) -> Result<(), Halt> {
+    for i in rows {
+        let at = &mut col[ids[i] as usize];
+        let total = at.get().checked_add(value(i)).ok_or(Halt(i, None))?;
+        *at = T::fit(total).ok_or(Halt(i, Some(total)))?;
+    }
+    Ok(())
+}
+
+/// Take back what [`add_rows`] added of `rows`, the last first, so every state passes back
+/// through values it held.
+fn take_back_rows<T: Value>(
+    col: &mut [T],
+    ids: &[u32],
+    rows: Range<usize>,
+    value: impl Fn(usize) -> i128,
+) {
+    for i in rows.rev() {
+        let at = &mut col[ids[i] as usize];
+        *at = T::fit(at.get() - value(i)).expect("a value the state held before");
+    }
+}
+
+/// The first of `rows` with a value, that `col`'s type does not hold, and that value.
+fn first_unfit<T: Value>(
+    _col: &[T],
+    rows: Range<usize>,
+    present: impl Fn(usize) -> bool,
+    value: impl Fn(usize) -> i128,
+) -> Option<(usize, i128)> {
+    let values = rows.filter(|&i| present(i)).map(|i| (i, value(i)));
+    values.into_iter().find(|&(_, v)| T::fit(v).is_none())
+}
+
+/// Each of `rows`' values, where present, into its group's least (`MIN`) or greatest:
+/// [`first_unfit`] found none that `T` does not hold.
+fn extreme_rows<T: Value, const MIN: bool>(
+    col: &mut [T],
+    ids: &[u32],
+    rows: Range<usize>,
+    present: impl Fn(usize) -> bool,
+    value: impl Fn(usize) -> i128,
+) {
+    for i in rows.filter(|&i| present(i)) {
+        let v = T::fit(value(i)).expect("checked to fit");
+        let at = &mut col[ids[i] as usize];
+        *at = if MIN { (*at).min(v) } else { (*at).max(v) };
+    }
+}
+
+/// Runs an update folds before applying them: each column's loop then runs over a chunk, and
+/// the folds stay on the stack.
+const CHUNK: usize = 256;
+
+pub(crate) struct Columns {
+    layout: Layout,
+    stores: Vec<Store>,
+}
+
+impl Columns {
+    /// Columns of `layout` at `widths`, with room for `groups`.
+    pub(crate) fn new(layout: &Layout, groups: usize, widths: Widths) -> Result<Self, ConfigError> {
+        let store = |op: Op| match op {
+            Op::Words(_) => Ok(Store::Words(vec_with(
+                groups.checked_mul(2).ok_or(ConfigError::TooLarge)?,
+            )?)),
+            _ => Ok(Store::Values(Values::new(op, width(op, widths), groups)?)),
+        };
+        let mut stores = vec_with(layout.ops.len())?;
+        for &op in &layout.ops {
+            stores.push(store(op)?);
+        }
+        Ok(Self {
+            layout: layout.clone(),
+            stores,
+        })
+    }
+
+    /// Free every column's values, keeping its width.
+    pub(crate) fn release(&mut self) {
+        for store in &mut self.stores {
+            *store = match store {
+                Store::Values(v) => Store::Values(v.emptied()),
+                Store::Words(_) => Store::Words(Vec::new()),
+            };
+        }
+    }
+
+    /// Bytes a group's states take at the columns' widths now.
+    pub(crate) fn group_bytes(&self) -> usize {
+        self.stores.iter().map(Store::width).sum()
+    }
+
+    /// Bytes a group of the widest column takes now.
+    pub(crate) fn largest(&self) -> usize {
+        self.stores.iter().map(Store::width).max().unwrap_or(0)
+    }
+
+    /// Bytes the columns allocated.
+    pub(crate) fn allocated(&self) -> usize {
+        self.stores.iter().map(Store::allocated).sum()
+    }
+
+    /// How many columns hold the states.
+    #[cfg(test)]
+    pub(crate) fn columns(&self) -> usize {
+        self.stores.len()
+    }
+
+    /// Bytes column `c` allocated: what widening it holds beside its new values.
+    pub(crate) fn column_bytes(&self, c: usize) -> usize {
+        self.stores[c].allocated()
+    }
+
+    /// Bytes a group takes once `w` widens its column; `None` when no width holds its need.
+    pub(crate) fn widened_bytes(&self, w: Widen) -> Option<usize> {
+        let to = width_of(self.layout.ops[w.column], w.need)?;
+        Some(self.group_bytes() - self.stores[w.column].width() + to)
+    }
+
+    /// Give the groups up to `len` empty states: each integer column its identity, words zero.
+    pub(crate) fn extend(&mut self, len: usize) {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
+            match store {
+                Store::Values(v) => each!(v, v => v.resize(len, Value::identity(op))),
+                Store::Words(w) => w.resize(2 * len, 0),
+            }
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        for store in &mut self.stores {
+            match store {
+                Store::Values(v) => each!(v, v => v.truncate(len)),
+                Store::Words(w) => w.truncate(2 * len),
+            }
+        }
+    }
+
+    /// Room for `groups`, a column at a time.
+    pub(crate) fn reserve(&mut self, groups: usize) -> Result<(), ConfigError> {
+        for store in &mut self.stores {
+            match store {
+                Store::Values(v) => each!(v, v => regrow(v, groups)?),
+                Store::Words(w) => regrow(w, groups.checked_mul(2).ok_or(ConfigError::TooLarge)?)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Move group `ids[k]` to `k`, for each `k`; `ids` increase, so a group is read before it
+    /// is written over. The caller truncates.
+    pub(crate) fn retain(&mut self, ids: &[u32]) {
+        for store in &mut self.stores {
+            match store {
+                Store::Values(v) => each!(v, v => {
+                    for (kept, &id) in ids.iter().enumerate() {
+                        v[kept] = v[id as usize];
+                    }
+                }),
+                Store::Words(w) => {
+                    for (kept, &id) in ids.iter().enumerate() {
+                        w.copy_within(at_words(id as usize), 2 * kept);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Group `id`'s states as a row of [`agg::spans`] holds them: an empty one all zeros.
+    pub(crate) fn row(&self, id: usize, out: &mut [u64]) {
+        let s = &self.stores;
+        for (&place, &w) in self.layout.places.iter().zip(&self.layout.at) {
+            match place {
+                Place::Count(c) => out[w] = s[c].int(id) as u64,
+                Place::Int { count, value } => {
+                    let n = s[count].int(id) as u64;
+                    out[w] = n;
+                    agg::set_int(&mut out[w..], if n == 0 { 0 } else { s[value].int(id) });
+                }
+                Place::Words(c) => {
+                    let Store::Words(words) = &s[c] else { continue };
+                    out[w..w + 2].copy_from_slice(&words[at_words(id)]);
+                }
+            }
+        }
+    }
+
+    /// Group `id`'s count in the state whose words start at `word`.
+    pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
+        let a = self.layout.at.iter().position(|&w| w == word);
+        match a.map(|a| self.layout.places[a]) {
+            Some(Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) => {
+                self.stores[c].int(id) as u64
+            }
+            None => 0,
+        }
+    }
+
+    /// Words a row of these states takes.
+    pub(crate) fn row_words(&self) -> usize {
+        self.layout.row_words()
+    }
+
+    /// Merge partial row `i` of `partials`, rows as [`agg::spans`] lays them out, into group `ids[i]`, for each
+    /// `i`; their sketches are in `sketches`, the groups' in `arena`. Stops at the first row a
+    /// column cannot take at its width, or whose sketches do not fit `arena`, every column then
+    /// holding exactly the rows before it.
+    ///
+    /// `Unproven` when aggregates sharing a count do not count alike, nothing applied; and
+    /// `Overflow` when a row's count or sum would pass the widest, the rows before it applied
+    /// and it and later rows not. Both are terminal.
+    pub(crate) fn merge(
+        &mut self,
+        ids: &[u32],
+        partials: &[u64],
+        arena: &mut Arena,
+        sketches: &[u8],
+    ) -> Result<Merged, AggError> {
+        let (layout, stores) = (&self.layout, &mut self.stores);
+        let p = Partials {
+            words: partials,
+            rw: layout.row_words(),
+        };
+        check_shared(layout, p, ids.len())?;
+        let (mut end, mut stop, mut overflow) = (ids.len(), None, false);
+        // A MIN or MAX holds one of its values, so whether each fits is known before any
+        // column changes.
+        for (c, store) in stores.iter().enumerate() {
+            let (op, w) = (layout.ops[c], layout.feeds[c]);
+            let Store::Values(v) = store else { continue };
+            if !op.extreme() {
+                continue;
+            }
+            let present = |i| p.count(i, w) != 0;
+            if let Some((i, need)) =
+                each!(v, v => first_unfit(v, 0..end, present, |i| p.value(i, w)))
+            {
+                (end, stop) = (i, Some(Stop::Widen(Widen { column: c, need })));
+            }
+        }
+        // Counts and sums add up: each column takes what it can, and the columns before it
+        // give back the rows past where it stopped.
+        for c in 0..stores.len() {
+            let (op, w) = (layout.ops[c], layout.feeds[c]);
+            let Store::Values(v) = &mut stores[c] else {
+                continue;
+            };
+            if !op.adds() {
+                continue;
+            }
+            let value = |i| p.addend(op, w, i);
+            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, ids, 0..end, value)) {
+                take_back(layout, &mut stores[..c], ids, p, i..end);
+                let widen = total.filter(|&need| width_of(op, need).is_some());
+                overflow = widen.is_none();
+                stop = widen.map(|need| Stop::Widen(Widen { column: c, need }));
+                end = i;
+            }
+        }
+        let applied = merge_words(layout, stores, ids, p, arena, sketches, end)?;
+        if applied < end {
+            take_back(layout, stores, ids, p, applied..end);
+            (end, stop, overflow) = (applied, Some(Stop::Sketches), false);
+        }
+        for (c, store) in stores.iter_mut().enumerate() {
+            let (op, w) = (layout.ops[c], layout.feeds[c]);
+            let Store::Values(v) = store else { continue };
+            let present = |i| p.count(i, w) != 0;
+            let value = |i| p.value(i, w);
+            match op {
+                Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, 0..end, present, value)),
+                Op::Max => each!(v, v => extreme_rows::<_, false>(v, ids, 0..end, present, value)),
+                _ => {}
+            }
+        }
+        Ok(match (overflow, stop) {
+            (true, _) => return Err(AggError::Overflow),
+            (false, None) => Merged::All,
+            (false, Some(stop)) => Merged::Stopped(end, stop),
+        })
+    }
+
+    /// Widen column `w.column` to the narrowest width that holds `w.need`, with room for
+    /// `groups`. A MIN or MAX's empty states, those whose count is 0, take the new identity.
+    /// The old values are held beside the new while they are copied; a column of no groups
+    /// frees its old room first.
+    pub(crate) fn widen(&mut self, w: Widen, groups: usize) -> Result<(), ConfigError> {
+        let (c, op) = (w.column, self.layout.ops[w.column]);
+        let to = width_of(op, w.need).ok_or(ConfigError::TooLarge)?;
+        if let Store::Values(old) = &mut self.stores[c] {
+            if each!(&*old, v => v.is_empty()) {
+                *old = old.emptied();
+            }
+        }
+        let count = self.layout.places.iter().find_map(|&place| match place {
+            Place::Int { count, value } if value == c => Some(count),
+            _ => None,
+        });
+        let Store::Values(old) = &self.stores[c] else {
+            return Err(ConfigError::TooLarge);
+        };
+        let empty = |i| count.is_some_and(|n| self.stores[n].int(i) == 0);
+        let wider = old.widened(op, to, groups, empty)?;
+        self.stores[c] = Store::Values(wider);
+        Ok(())
+    }
+
+    /// Live bytes of `len` groups' states, by the kind of aggregate each column is: a shared
+    /// count is the first sharing aggregate's.
+    pub(crate) fn kinds(&self, len: u64) -> States {
+        let (layout, mut states) = (&self.layout, States::default());
+        for (a, (&agg, &place)) in layout.aggs.iter().zip(&layout.places).enumerate() {
+            let count = |c| layout.feeds_count(a).then_some(c);
+            let columns = match place {
+                Place::Count(c) => [count(c), None],
+                Place::Int { count: c, value } => [count(c), Some(value)],
+                Place::Words(c) => [Some(c), None],
+            };
+            let kind = match agg {
+                Agg::Count => &mut states.count,
+                Agg::SumInt => &mut states.sum_int,
+                Agg::SumFloat => &mut states.sum_float,
+                Agg::MinInt | Agg::MaxInt => &mut states.min_max_int,
+                Agg::MinFloat | Agg::MaxFloat => &mut states.min_max_float,
+                Agg::Sketch => &mut states.sketch,
+            };
+            *kind += len
+                * columns
+                    .iter()
+                    .flatten()
+                    .map(|&c| self.stores[c].width() as u64)
+                    .sum::<u64>();
+        }
+        states
+    }
+
+    /// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s sketch, for each sketch
+    /// aggregate `a`, in `arena`: [`Columns::update`]'s sketches, which a scan's combiner
+    /// applies first. A row's sketches insert all or none, so this returns how many leading
+    /// rows were applied: fewer than all when the next row's sketches need more of `arena`
+    /// than is left, nothing of that row changed. A sketch counts values as they are, without
+    /// its offset.
+    ///
+    /// `Overflow` past [`MAX_COUNT`], and `Mismatch` for inputs that are not the aggregates'.
+    pub(crate) fn update_sketches(
+        &mut self,
+        arena: &mut Arena,
+        groups: &[u32],
+        inputs: &[(Input, i8)],
+    ) -> Result<usize, AggError> {
+        let (layout, stores) = (&self.layout, &mut self.stores);
+        agg::check_inputs(&layout.aggs, inputs)?;
+        let sketched = || {
+            let each = layout.places.iter().zip(&layout.aggs).zip(inputs);
+            each.filter_map(|((&place, &agg), &(input, _))| match place {
+                Place::Words(c) if agg == Agg::Sketch => Some((c, input)),
+                _ => None,
+            })
+        };
+        for (i, &g) in groups.iter().enumerate() {
+            if g == NO_GROUP {
+                continue;
+            }
+            let at = at_words(g as usize);
+            let mut growth = 0;
+            for (c, input) in sketched() {
+                let (Some(v), Store::Words(words)) = (agg::sketched(input, i)?, &stores[c]) else {
+                    continue;
+                };
+                let w = &words[at.clone()];
+                if w[0] == MAX_COUNT {
+                    return Err(AggError::Overflow);
+                }
+                growth += sketch::growth(arena, agg::slot(w), &sketch::of_value(v));
+            }
+            if growth > sketch::room(arena) {
+                return Ok(i);
+            }
+            for (c, input) in sketched() {
+                let (Some(v), Store::Words(words)) = (agg::sketched(input, i)?, &mut stores[c])
+                else {
+                    continue;
+                };
+                let w = &mut words[at.clone()];
+                let merged = sketch::merge(arena, agg::slot(w), &sketch::of_value(v));
+                w[1] = merged.expect("room for the row's sketches").word();
+                w[0] += 1;
+            }
+        }
+        Ok(groups.len())
+    }
+
+    /// Update every aggregate but sketches ([`Columns::update_sketches`]) in group
+    /// `groups[i]` with row `i`'s value of its input plus its offset, `inputs` one per
+    /// aggregate: what merging each row's one-value partials in row order would leave. A
+    /// scan's combiner's columns are at their widest, which hold every count up to
+    /// [`MAX_COUNT`] and every `i128`.
+    ///
+    /// Each run of a group's rows ([`agg::runs`]) folds in registers. COUNTs and integer SUMs,
+    /// MINs and MAXes of the same input fold it once between them, a chunk of runs at a time,
+    /// and each column then applies the chunk's folds in a loop of its own. A float SUM adds
+    /// in row order from the stored sum, so its bits are merging's.
+    ///
+    /// `Mismatch` as [`agg::check_inputs`], or for columns not at their widest; `Unproven` when
+    /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
+    /// count would pass [`MAX_COUNT`] or an integer sum not fit, that state unchanged but the
+    /// batch's earlier runs and other aggregates applied, so it is terminal.
+    pub(crate) fn update(
+        &mut self,
+        groups: &[u32],
+        inputs: &[(Input, i8)],
+    ) -> Result<(), AggError> {
+        use Input::*;
+        let (layout, stores) = (&self.layout, &mut self.stores);
+        let aggs = &layout.aggs;
+        agg::check_inputs(aggs, inputs)?;
+        check_present(layout, groups, inputs)?;
+        let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
+        let shares = |b: usize, input| integer(aggs[b]) && agg::same(inputs[b].0, input);
+        for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
+            let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
+                agg::floats(agg, rows, at_words, groups, present, offset, value)
+            };
+            match layout.places[a] {
+                Place::Words(_) if agg == Agg::Sketch => {}
+                Place::Words(c) => {
+                    let Store::Words(rows) = &mut stores[c] else {
+                        return Err(AggError::Mismatch);
+                    };
+                    match input {
+                        Float { values, present } => agg::by_width!(FloatRows, values, |v| {
+                            floats(rows, &|i| f64::from(v[i]), present)
+                        })?,
+                        FloatDict {
+                            ids,
+                            entries,
+                            present,
+                        } => floats(rows, &|i| entries.get(ids[i] as usize), present)?,
+                        _ => return Err(AggError::Mismatch),
+                    }
+                }
+                // The first aggregate of an input folds it for every one.
+                _ if (0..a).any(|b| shares(b, input)) => {}
+                _ => {
+                    let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
+                    let need =
+                        sharing().fold(agg::Need::default(), |n, b| n.and(agg::Need::of(aggs[b])));
+                    let mut folds = [(0, agg::NO_INTS); CHUNK];
+                    let mut runs = agg::runs(groups).peekable();
+                    while runs.peek().is_some() {
+                        let mut k = 0;
+                        for (g, run) in runs.by_ref().take(CHUNK) {
+                            folds[k] = (g, agg::fold(input, need, groups, run));
+                            k += 1;
+                        }
+                        for b in sharing() {
+                            apply_folds(layout, stores, b, &folds[..k], inputs[b].1)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as
+    /// they are: sketch slots point where the rows' do.
+    #[cfg(test)]
+    pub(crate) fn of_rows(layout: &Layout, rows: &[u64], rw: usize) -> Self {
+        let n = rows.len() / rw;
+        let mut c = Columns::new(layout, n, Widths::Widest).expect("room");
+        c.extend(n);
+        for (a, &place) in layout.places.iter().enumerate() {
+            for id in 0..n {
+                let s = &rows[id * rw + layout.at[a]..];
+                let (count, value) = match place {
+                    Place::Words(w) => {
+                        if let Store::Words(words) = &mut c.stores[w] {
+                            words[at_words(id)].copy_from_slice(&s[..2]);
+                        }
+                        continue;
+                    }
+                    Place::Count(count) => (count, None),
+                    Place::Int { count, value } => (count, Some(value)),
+                };
+                let (counts, values) = widest(&mut c.stores, count, value).expect("widest");
+                if layout.feeds_count(a) {
+                    counts[id] = s[0];
+                }
+                if let (Some(values), true) = (values, s[0] != 0) {
+                    values[id] = agg::int_at(s);
+                }
+            }
+        }
+        c
+    }
+
+    /// Test-only: every group's states as rows of `rw` words.
+    #[cfg(test)]
+    pub(crate) fn rows(&self, rows: &mut [u64], rw: usize) {
+        for (id, row) in rows.chunks_exact_mut(rw).enumerate() {
+            self.row(id, row);
+        }
+    }
+}
+
+/// Where a group's state lies in a column of words.
+fn at_words(g: usize) -> Range<usize> {
+    2 * g..2 * g + 2
+}
+
+/// `Unproven` unless every aggregate sharing a count counts each of `n` rows as the first does.
+fn check_shared(layout: &Layout, p: Partials, n: usize) -> Result<(), AggError> {
+    let Some((&first, rest)) = layout.shared.split_first() else {
+        return Ok(());
+    };
+    let at = &layout.at;
+    let alike = |a: usize| (0..n).all(|i| p.count(i, at[a]) == p.count(i, at[first]));
+    rest.iter()
+        .all(|&a| alike(a))
+        .then_some(())
+        .ok_or(AggError::Unproven)
+}
+
+/// Give back `rows` from every adding column of `stores`, the columns from the first.
+fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, rows: Range<usize>) {
+    for (c, store) in stores.iter_mut().enumerate() {
+        let (op, w) = (layout.ops[c], layout.feeds[c]);
+        let Store::Values(v) = store else { continue };
+        if op.adds() {
+            let value = |i| p.addend(op, w, i);
+            each!(v, v => take_back_rows(v, ids, rows.clone(), value));
+        }
+    }
+}
+
+/// Merge the float states and sketches of rows up to `end`, a row at a time, as
+/// [`agg::merge_row`] merges a row: how many rows, fewer than `end` when the next row's
+/// sketches need more of `arena` than is left.
+fn merge_words(
+    layout: &Layout,
+    stores: &mut [Store],
+    ids: &[u32],
+    p: Partials,
+    arena: &mut Arena,
+    sketches: &[u8],
+    end: usize,
+) -> Result<usize, AggError> {
+    let words = || {
+        let ops = layout.ops.iter().zip(&layout.feeds).enumerate();
+        ops.filter_map(|(c, (&op, &w))| match op {
+            Op::Words(agg) => Some((c, agg, w)),
+            _ => None,
+        })
+    };
+    if words().next().is_none() {
+        return Ok(end);
+    }
+    for (i, &id) in ids[..end].iter().enumerate() {
+        let at = at_words(id as usize);
+        let mut growth = 0;
+        for (c, agg, w) in words() {
+            let (Store::Words(d), s) = (&stores[c], p.state(i, w)) else {
+                continue;
+            };
+            let d = &d[at.clone()];
+            agg::check(agg, d, s)?;
+            if agg == Agg::Sketch && s[0] != 0 {
+                growth += sketch::growth(arena, agg::slot(d), agg::sketch_in(s, sketches));
+            }
+        }
+        if growth > sketch::room(arena) {
+            return Ok(i);
+        }
+        for (c, agg, w) in words() {
+            let (Store::Words(d), s) = (&mut stores[c], p.state(i, w)) else {
+                continue;
+            };
+            let d = &mut d[at.clone()];
+            match agg {
+                Agg::Sketch => agg::apply_sketch(d, arena, s, sketches),
+                _ => agg::apply(agg, d, s),
+            }
+        }
+    }
+    Ok(end)
+}
+
+/// `Unproven` unless each aggregate sharing a count has a value on every kept row.
+fn check_present(layout: &Layout, groups: &[u32], inputs: &[(Input, i8)]) -> Result<(), AggError> {
+    use Input::*;
+    let kept_present = |present: &[u8]| {
+        let rows = groups.iter().zip(present);
+        rows.fold(true, |all, (&g, &p)| all & ((g == NO_GROUP) | (p != 0)))
+    };
+    let proven = layout.shared.iter().all(|&a| match inputs[a].0 {
+        Rows => true,
+        Present(present)
+        | Int { present, .. }
+        | Float { present, .. }
+        | IntDict { present, .. }
+        | FloatDict { present, .. } => kept_present(present),
+    });
+    proven.then_some(()).ok_or(AggError::Unproven)
+}
+
+/// Apply a chunk's `folds`, each a group and its run's fold, to aggregate `a`'s widest columns,
+/// each value plus `offset`: a shared count only from the aggregate that feeds it. A state that
+/// would overflow is left as it was.
+fn apply_folds(
+    layout: &Layout,
+    stores: &mut [Store],
+    a: usize,
+    folds: &[(usize, agg::Ints)],
+    offset: i8,
+) -> Result<(), AggError> {
+    let (count, value) = match layout.places[a] {
+        Place::Count(c) => (c, None),
+        Place::Int { count, value } => (count, Some(value)),
+        Place::Words(_) => return Err(AggError::Mismatch),
+    };
+    let (agg, feeds, k) = (layout.aggs[a], layout.feeds_count(a), i128::from(offset));
+    let (counts, mut values) = widest(stores, count, value)?;
+    for &(g, f) in folds.iter().filter(|(_, f)| f.count > 0) {
+        let n = match feeds {
+            true => counts[g].checked_add(f.count).filter(|&n| n <= MAX_COUNT),
+            false => Some(counts[g]),
+        };
+        let n = n.ok_or(AggError::Overflow)?;
+        if let Some(values) = values.as_deref_mut() {
+            let at = &mut values[g];
+            *at = match agg {
+                Agg::SumInt => at
+                    .checked_add(f.sum + k * i128::from(f.count))
+                    .ok_or(AggError::Overflow)?,
+                Agg::MinInt => (*at).min(i128::from(f.min) + k),
+                _ => (*at).max(i128::from(f.max) + k),
+            };
+        }
+        counts[g] = n;
+    }
+    Ok(())
+}
+
+/// Count column `count` and value column `value` of `stores`, both at their widest: `Mismatch`
+/// if not.
+fn widest(
+    stores: &mut [Store],
+    count: usize,
+    value: Option<usize>,
+) -> Result<(&mut [u64], Option<&mut [i128]>), AggError> {
+    let (counts, values) = match value {
+        Some(v) if v > count => {
+            let (low, high) = stores.split_at_mut(v);
+            (&mut low[count], Some(&mut high[0]))
+        }
+        Some(v) => {
+            let (low, high) = stores.split_at_mut(count);
+            (&mut high[0], Some(&mut low[v]))
+        }
+        None => (&mut stores[count], None),
+    };
+    let Store::Values(Values::U64(counts)) = counts else {
+        return Err(AggError::Mismatch);
+    };
+    let values = match values {
+        Some(Store::Values(Values::I128(values))) => Some(&mut values[..]),
+        Some(_) => return Err(AggError::Mismatch),
+        None => None,
+    };
+    Ok((counts, values))
+}
+
+#[cfg(test)]
+mod tests;

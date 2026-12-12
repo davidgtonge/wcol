@@ -124,6 +124,25 @@ count varies. At 128 reducers that is 96 MiB of floors where it was 544.
   measured and not adopted: where the pool funds only some doublings, it funds none, and the
   memory sits idle.
 
+## Columns that widen by grant
+
+Built 2026-12-12 (`columns.rs`). A group's states are columns of one width each, opened at the
+narrowest: a count at one byte, an integer SUM, MIN or MAX at one, float states and sketches at
+two words. A table's bytes are what its columns hold, so the same bytes hold more groups.
+
+- A merge stops at the first row a column cannot take, every column holding exactly the rows
+  before it (`Merged::Stopped`). The table forgets the groups that row's batch made from there,
+  and the reducer asks the host for the wider column (`Growth::Widen`, `extra` = the table's
+  added bytes, `temporary` = the old column while it is copied). Granted, it widens and
+  resumes at that row; refused, it spills and resumes there. No row is applied twice.
+- Growth is capped by bytes, not groups: the most a reducer holds is its table at full size
+  and narrowest widths, or the floor's table at its widest, whichever is more.
+- The floor holds the opening table with every column at its widest (an `i128` sum included),
+  so a table emptied by a spill can always take the row that stopped it. An empty table widens
+  without temporary bytes: its old column is freed first.
+- A table opened at full size can widen in place where a grown one has reached its byte cap,
+  so the two no longer spill alike once columns widen (`tests/sim.rs`, `run_grown`).
+
 ## Duplication this leaves
 
 Since done: the slot is lent to v2's stream, which reads frames where they lie, and copies

@@ -98,6 +98,7 @@ fn float_value(input: Input<'_>, row: usize) -> Result<Option<f64>, AggError> {
 mod tests {
     use super::*;
     use crate::agg::{self, FloatRows, IntRows};
+    use crate::columns::{Columns, Layout};
 
     fn present(n: usize) -> Vec<u8> {
         vec![1; n]
@@ -114,8 +115,9 @@ mod tests {
             agg::merge_row(aggs, &mut encoded_table, &mut arena, &encoded, &[]).unwrap();
         }
         let mut updated = vec![0u64; rw];
-        let groups = vec![0u32; n];
-        agg::update(aggs, &mut updated, rw, &groups, inputs).unwrap();
+        let mut columns = Columns::of_rows(&Layout::new(aggs, &[]), &updated, rw);
+        columns.update(&vec![0u32; n], inputs).unwrap();
+        columns.rows(&mut updated, rw);
         assert_eq!(encoded_table, updated, "{aggs:?}");
     }
 

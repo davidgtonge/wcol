@@ -1,5 +1,5 @@
 //! The threaded executor (`docs/native-host.md` sections 2, 3 and 5): workers that each run a
-//! task until it is blocked, and I/O threads that run its reads.
+//! task until it is blocked, and the I/O pool, threads that run its reads and spill ops.
 //!
 //! - **One mutex guards the scheduling state:** the run states, the ready queue, each task's
 //!   completions, the claim queues, and the I/O submission queue with its places. A state
@@ -10,11 +10,11 @@
 //!   opens its session, outside the lock, so tasks open in parallel and a worker starts as soon
 //!   as its first task is open. A task that finishes is ended by its worker, outside the lock,
 //!   and only its end goes back: its memory is freed before it counts as finished.
-//! - **A place in the submission queue is reserved before a read is taken.** A task that finds
-//!   none is not given the read, waits for room and parks; a freed place wakes every waiting
-//!   task. The read's buffer, the scan's own, is lent with the read and comes back with its
+//! - **A place in the submission queue is reserved before I/O is taken.** A task that finds
+//!   none is not given the read or spill op, waits for room and parks; a freed place wakes every
+//!   waiting task. The op's buffer, the scan's or the reducer's own, is lent with it until its
 //!   completion, which the worker that next runs the task applies. An I/O thread never touches
-//!   a session.
+//!   a session, and a worker never waits on a file: a task whose op is out parks.
 //! - **The pool answers growths under the mutex** ([`super::memory`]); the task grows in its
 //!   next step, outside it, and its temporary bytes go back under it once that step returns.
 //!   An ended task's memory is credited once its worker has freed it.
@@ -42,32 +42,39 @@ use super::claims::Claims;
 use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
 use super::{
-    earliest_tier, ended, read, task_error, Completion, Ended, Host, NativeError, Read, Run, Slot,
+    earliest_tier, ended, run_io, task_error, Completion, Ended, Host, Io, NativeError, Run, Slot,
     Source, SplitMix, Task, Wait, Waited,
 };
+
+/// Places in the I/O submission queue by default: eight scans' read windows (`fetch_depth`).
+pub const IO_PLACES: usize = 64;
+
+/// I/O threads by default. Measured on full hits with four workers on an M4 (2026-12-12): one,
+/// two and four threads gave the spilling queries 35.5, 33.9 and 32.7 s at 1 GiB, and Q33's
+/// workers sat idle 19.2, 11.2 and 6.8 s, waiting on spill puts and reads.
+pub const IO_THREADS: usize = 4;
 
 /// The threaded executor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Threads {
     /// Workers that run tasks.
     pub workers: usize,
-    /// I/O threads that run reads.
+    /// I/O threads that run reads and spill ops: the I/O pool.
     pub io: usize,
-    /// Places in the I/O submission queue: reads reserved, queued or in flight.
+    /// Places in the I/O submission queue: reads and spill ops reserved, queued or in flight.
     pub io_places: usize,
-    /// Delay each read by a random time under the duration, from the seed: storage that
-    /// answers late and out of order, as the single-thread executor's seeded order does.
+    /// Delay each op by a random time under the duration, from the seed: storage that answers
+    /// late and out of order, as the single-thread executor's seeded order does.
     pub io_jitter: Option<(u64, Duration)>,
 }
 
 impl Threads {
-    /// `workers` workers, with reads on two I/O threads and room for 64 in flight: eight scans'
-    /// read windows (`fetch_depth`).
+    /// `workers` workers, with I/O on [`IO_THREADS`] threads and [`IO_PLACES`] places.
     pub fn new(workers: usize) -> Self {
         Self {
             workers,
-            io: 2,
-            io_places: 64,
+            io: IO_THREADS,
+            io_places: IO_PLACES,
             io_jitter: None,
         }
     }
@@ -157,7 +164,7 @@ pub(super) fn run<W: Write + Send>(
             completions: (0..count).map(|_| VecDeque::new()).collect(),
             claims,
             pool,
-            submitted: VecDeque::new(),
+            submitted: VecDeque::with_capacity(places),
             free_places: places,
             waiting_for_room: Vec::new(),
             running: 0,
@@ -213,7 +220,7 @@ struct Shared<'a, W> {
     state: Mutex<State<W>>,
     /// Idle workers wait here for a ready task.
     workers: Condvar,
-    /// Idle I/O threads wait here for a read.
+    /// Idle I/O threads wait here for I/O.
     io: Condvar,
     /// A completion waits for the task: read without the lock, so a step need not take it to
     /// find none; set and cleared under it. A completion also wakes its task, so one missed
@@ -238,9 +245,9 @@ struct State<W> {
     completions: Vec<VecDeque<Completion>>,
     claims: Claims,
     pool: Pool,
-    /// Reads submitted, which no I/O thread has taken yet.
-    submitted: VecDeque<(usize, Read)>,
-    /// Free places in the submission queue: reads reserved, queued or in flight hold the rest.
+    /// I/O submitted, which no I/O thread has taken yet: at most a place each, so allocated once.
+    submitted: VecDeque<(usize, Io)>,
+    /// Free places in the submission queue: I/O reserved, queued or in flight holds the rest.
     free_places: usize,
     /// Tasks that found no place: a freed place wakes them all.
     waiting_for_room: Vec<usize>,
@@ -424,8 +431,8 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
     format!("panicked: {}", message.unwrap_or("?"))
 }
 
-/// An I/O thread: run each submitted read, outside the lock, then queue its completion, wake
-/// its task, and free its place, waking every task that waited for room.
+/// An I/O thread: run each submitted read or spill op, outside the lock, then queue its
+/// completion, wake its task, and free its place, waking every task that waited for room.
 fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
     let mut state = shared.lock();
     loop {
@@ -444,9 +451,9 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
             let most = most.as_nanos().min(u64::MAX as u128) as u64;
             std::thread::sleep(Duration::from_nanos(rng.below(most + 1)));
         }
-        // A panicking read still returns its place and wakes its task, which then fails.
-        let completion = catch_unwind(AssertUnwindSafe(|| read(shared.sources, job)))
-            .unwrap_or_else(|panic| Completion::Failed(format!("read {}", panicked(&*panic))));
+        // Panicking I/O still returns its place and wakes its task, which then fails.
+        let completion = catch_unwind(AssertUnwindSafe(|| run_io(shared.sources, job)))
+            .unwrap_or_else(|panic| Completion::Failed(format!("I/O {}", panicked(&*panic))));
         state = shared.lock();
         state.completions[at].push_back(completion);
         shared.pending[at].store(true, Ordering::Release);
@@ -544,22 +551,27 @@ impl<W> Host for Worker<'_, '_, W> {
         false
     }
 
-    fn submit(&mut self, at: usize, job: Read) {
+    fn submit(&mut self, at: usize, job: Io) {
         self.shared.lock().submitted.push_back((at, job));
         self.shared.io.notify_one();
     }
 
-    /// The worker served the op from the task's spill file, so it is done: its task, running,
-    /// applies the completion at its next pass, which the op's progress guarantees.
+    /// The op needs no I/O, so it is done: its task, running, applies the completion at its
+    /// next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
-        self.shared.lock().completions[at].push_back(Completion::Spill { ok: true });
+        let done = Completion::Spill {
+            ok: true,
+            waited: Duration::ZERO,
+        };
+        self.shared.lock().completions[at].push_back(done);
         self.shared.pending[at].store(true, Ordering::Release);
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> bool {
         let mut state = self.shared.lock();
         let ok = state.pool.grant(at, plan);
-        state.completions[at].push_back(Completion::Spill { ok });
+        let waited = Duration::ZERO;
+        state.completions[at].push_back(Completion::Spill { ok, waited });
         self.shared.pending[at].store(true, Ordering::Release);
         ok
     }

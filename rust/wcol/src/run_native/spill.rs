@@ -5,17 +5,23 @@
 //! - **A run is one extent of its task's file.** A task writes one run at a time (the reducer
 //!   seals a run before it starts the next), so a run's parts arrive in order at the file's
 //!   end, and a read of a run is a read of its extent.
+//! - **The worker plans, the I/O pool writes and reads.** [`Spill`] places each put and read in
+//!   the file on the worker that takes the op, and the I/O pool runs it ([`SpillIo`]), so no
+//!   worker waits on a file. The first put makes the file, on the I/O thread that runs it.
 //! - **One directory per run of a graph,** made at the first spill and removed when the run
 //!   ends, failed or not: nothing outlives the run.
-//! - **No copy:** each of the reducer's writes is a part, written from its own spill block (a
-//!   file takes parts of any size), and a read lands in the reducer's own merge block.
+//! - **No copy:** a put is written from the reducer's own spill block, and a read lands in its
+//!   own merge block ([`Lent`]). Buffered `pwrite` and `pread`, no `fsync`: a run lives only
+//!   as long as its task.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// The run's spill directory, under the system's temporary directory (`TMPDIR`), made by the
 /// first task that spills: a run that never spills names it and nothing more. [`SpillDir::remove`]
@@ -40,9 +46,10 @@ impl SpillDir {
     /// Task `id`'s runs, kept in this directory.
     pub fn spill(&self, id: u32) -> Spill {
         Spill {
-            run: self.run,
-            task: id,
-            file: None,
+            file: Arc::new(RunFile {
+                path: dir(self.run).join(format!("task-{id}.runs")),
+                file: OnceLock::new(),
+            }),
             runs: HashMap::new(),
             bytes: 0,
             pending: false,
@@ -80,14 +87,12 @@ fn remove(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// A task's spill runs, in its file of its run's directory, made at its first put.
+/// A task's spill runs: where each lies in its file, which its first put makes.
 pub(super) struct Spill {
-    run: u64,
-    task: u32,
-    file: Option<File>,
+    file: Arc<RunFile>,
     /// Each run's extent: where it starts in the file, and how long it is.
     runs: HashMap<String, (u64, u64)>,
-    /// Bytes in the file: where the next part goes.
+    /// Bytes placed in the file: where the next part goes.
     pub bytes: u64,
     /// An op is served, and waits for its completion.
     pub pending: bool,
@@ -96,63 +101,64 @@ pub(super) struct Spill {
 }
 
 impl Spill {
-    /// Append `part` to run `key`, which must be the run written last.
-    pub fn put(&mut self, key: &str, part: &[u8]) -> Result<(), String> {
+    /// Place a part of `len` bytes at the end of run `key`, which must be the run written last:
+    /// the put that writes `from` there.
+    pub fn put(&mut self, key: &str, from: Lent) -> Result<SpillIo, String> {
         let end = self.bytes;
         let (start, len) = self.runs.get(key).copied().unwrap_or((end, 0));
         if start + len != end {
             return Err(format!("run {key} is written to after another run"));
         }
-        self.file()?
-            .write_all_at(part, end)
-            .map_err(|err| format!("spill write of run {key}: {err}"))?;
-        let grown = part.len() as u64;
+        let grown = from.len as u64;
         self.runs.insert(key.to_string(), (start, len + grown));
         self.bytes += grown;
-        Ok(())
+        Ok(SpillIo::Put {
+            file: Arc::clone(&self.file),
+            at: end,
+            from,
+        })
     }
 
-    /// Fill `buf` from run `key` at `offset`.
-    pub fn read(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let out_of_range = || {
-            format!(
-                "read of run {key} at {offset}+{} is out of range",
-                buf.len()
-            )
-        };
-        let (start, len) = self.runs.get(key).copied().ok_or_else(out_of_range)?;
-        let (Some(file), true) = (&self.file, offset + buf.len() as u64 <= len) else {
+    /// The read that fills `into` from run `key` at `offset`.
+    pub fn read(&self, key: &str, offset: u64, into: Lent) -> Result<SpillIo, String> {
+        let len = into.len as u64;
+        let out_of_range = || format!("read of run {key} at {offset}+{len} is out of range");
+        let (start, run) = self.runs.get(key).copied().ok_or_else(out_of_range)?;
+        if offset.checked_add(len).is_none_or(|end| end > run) {
             return Err(out_of_range());
-        };
-        file.read_exact_at(buf, start + offset)
-            .map_err(|err| format!("spill read of run {key}: {err}"))
+        }
+        Ok(SpillIo::Read {
+            file: Arc::clone(&self.file),
+            at: start + offset,
+            into,
+        })
     }
 
-    /// The task has ended: remove its file, the host's sweep of its runs (hosting decision 3),
-    /// and say how many bytes it spilled.
+    /// The task has ended, with no op out: remove its file, the host's sweep of its runs
+    /// (hosting decision 3), and say how many bytes it spilled.
     pub fn end(self) -> Result<u64, String> {
-        if self.file.is_some() {
-            let path = self.path();
-            drop(self.file);
-            fs::remove_file(&path)
-                .map_err(|err| format!("spill file {}: {err}", path.display()))?;
+        if self.file.file.get().is_some() {
+            let path = &self.file.path;
+            fs::remove_file(path).map_err(|err| format!("spill file {}: {err}", path.display()))?;
         }
         Ok(self.bytes)
     }
+}
 
-    fn path(&self) -> PathBuf {
-        dir(self.run).join(format!("task-{}.runs", self.task))
-    }
+/// A task's spill file, made by the first put that runs. A task has one spill op out at a
+/// time, so no two threads make it at once.
+pub(super) struct RunFile {
+    path: PathBuf,
+    file: OnceLock<File>,
+}
 
-    fn file(&mut self) -> Result<&File, String> {
-        let file = match self.file.take() {
-            Some(file) => file,
-            None => {
-                let path = self.path();
-                create(&path).map_err(|err| format!("spill file {}: {err}", path.display()))?
-            }
-        };
-        Ok(self.file.insert(file))
+impl RunFile {
+    fn file(&self) -> std::io::Result<&File> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        let made = create(&self.path)?;
+        Ok(self.file.get_or_init(|| made))
     }
 }
 
@@ -166,6 +172,66 @@ fn create(path: &Path) -> std::io::Result<File> {
         .write(true)
         .create_new(true)
         .open(path)
+}
+
+/// Bytes of a reducer's own block, which the host holds while the spill op naming them is
+/// out: the pending put's write in its spill block, or the pending read's room in its merge
+/// block (`StreamPoolSession::spill_run_upload_body`, `spill_run_read_slot`). The reducer
+/// cannot reach them until the op completes: its session steps no reducer while a spill op
+/// waits on the host (`step_reduce`), and the host keeps the session until every op it took
+/// has completed (a task with an op out never finishes; a failed run joins the I/O threads
+/// before it drops any task).
+pub(super) struct Lent {
+    at: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the bytes are the I/O thread's alone while the op is out (see `Lent`), and a block
+// is plain memory any thread may read and write.
+unsafe impl Send for Lent {}
+
+impl Lent {
+    /// `len` bytes at `at`, which the session lends until it completes the op.
+    pub fn new(at: *mut u8, len: usize) -> Result<Self, String> {
+        let at = NonNull::new(at).ok_or("a spill op lent no bytes")?;
+        Ok(Self { at, len })
+    }
+}
+
+/// A spill op the I/O pool runs: a put from, or a read into, a reducer's own block.
+pub(super) enum SpillIo {
+    Put {
+        file: Arc<RunFile>,
+        at: u64,
+        from: Lent,
+    },
+    Read {
+        file: Arc<RunFile>,
+        at: u64,
+        into: Lent,
+    },
+}
+
+impl SpillIo {
+    /// Write or read the file, on whichever thread runs it.
+    pub fn run(self) -> Result<(), String> {
+        match self {
+            // SAFETY: the bytes are lent for the op ([`Lent`]), which this is.
+            SpillIo::Put { file, at, from } => {
+                let bytes = unsafe { std::slice::from_raw_parts(from.at.as_ptr(), from.len) };
+                file.file()
+                    .and_then(|f| f.write_all_at(bytes, at))
+                    .map_err(|err| format!("spill write at {at}: {err}"))
+            }
+            // SAFETY: as for a put; the read alone writes them until it completes.
+            SpillIo::Read { file, at, into } => {
+                let bytes = unsafe { std::slice::from_raw_parts_mut(into.at.as_ptr(), into.len) };
+                file.file()
+                    .and_then(|f| f.read_exact_at(bytes, at))
+                    .map_err(|err| format!("spill read at {at}: {err}"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

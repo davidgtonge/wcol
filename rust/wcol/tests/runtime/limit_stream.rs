@@ -81,7 +81,7 @@ fn a_limit_without_order_ends_its_producers_cleanly_on_threads_and_processes() {
         let JobPlan::Json { exec, .. } = &job else {
             panic!("{sql}: expected a JSON job");
         };
-        let budget = check_budget(exec, u64::MAX).unwrap() + (64 << 20);
+        let budget = check_budget(exec, threads(), u64::MAX).unwrap() + (64 << 20);
         let on_threads = run_job(
             &[Source::File(&file)],
             &request,

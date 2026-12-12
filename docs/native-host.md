@@ -416,12 +416,13 @@ fail first at an end gone (`Slot::take_task`,
 ### 5. Reads, claims and spill: I/O ownership
 
 - **Status:** built and tested, in `threads.rs` (`io`, the submission queue in
-  `State::submitted`, `Threads::io_places`) and `Task::run_until_blocked` (`Host::reserve`,
-  then the read taken, then `Host::submit`).
-- **Workers never block on reads.** Reads go to a small pool of I/O threads through a bounded
-  submission queue. Spill ops are served by the worker that steps the task, from the task's
-  spill file (below): a write usually lands in the OS page cache. Moving them to the I/O
-  threads would need the session to lend its spill and merge blocks across threads.
+  `State::submitted`, `Threads::io` and `Threads::io_places`) and `Task::run_until_blocked`
+  (`Host::reserve`, then the read or spill op taken, then `Host::submit`). Spill puts and reads
+  moved to the I/O threads on 2026-12-12 (workstream E, part one).
+- **Workers never block on reads or spill.** Reads and spill puts and reads go to one small
+  pool of I/O threads (`Threads::io`, four by default, `IO_THREADS`; `native_bench --io`)
+  through one bounded submission queue (`IO_PLACES`, 64). The task that offered the op waits
+  on it, and the worker runs another ready task; the completion queues the task again.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
   fills the place. No other worker can take the place in between.
@@ -440,8 +441,8 @@ fail first at an end gone (`Slot::take_task`,
   cancellation is confirmed.**
   - A failed or cancelled job waits for its outstanding I/O before dropping any session or
     buffer.
-  - This is what lets reads land in a scan's own buffers, without any other part of the task
-    being touched by another thread.
+  - This is what lets reads land in a scan's own buffers, and spill go from and to a reducer's
+    own blocks, without any other part of the task being touched by another thread.
 - **Reads:** `pread` on the job's file (`Source::File`), on an I/O thread, or inline on the
   single-thread executor. The scanner's read window bounds how many are in flight, as on
   Workers.
@@ -462,8 +463,7 @@ fail first at an end gone (`Slot::take_task`,
   - Each published output buffer is written and released at once, so no sink grows a buffer of
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
-  - It writes on the worker, as spill does. `native_job` gives a `Vec`, since a JSON root is
-    decoded whole.
+  - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
@@ -477,12 +477,22 @@ fail first at an end gone (`Slot::take_task`,
     time, so a run is one extent, read back by offset.
   - A put writes the reducer's write where it lies in its spill block
     (`Reducer::pending_write`), and a read lands in the reducer's merge block: no copy.
-  - The task's file goes when the task ends, and the directory when the run ends, or, by
-    `Drop`, when it fails. A task that never spills creates nothing.
+  - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
+    (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
+    file and offset, under the task (`Spill::put`, `Spill::read`), and lends the I/O thread the
+    block the op names (`spill::Lent`). The reducer cannot reach the block until the
+    completion is applied: the session steps no reducer while its spill op is pending
+    (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
+    needs no I/O, and completes on the worker.
+  - A task's file is created by the first put that reaches an I/O thread. The task's file goes
+    when the task ends, and the directory when the run ends, or, by `Drop`, when it fails. A
+    task that never spills creates nothing.
+  - The time each op is out, from its submission to its completion, is summed as the run's
+    `spill_wait` (`native_bench`'s `spill_wait_ms`).
 
 ### 6. Memory: a floor reserved at open, more on demand, each byte counted once
 
-- **Status:** the floor check is built: `run_native::check_budget(exec, budget)` sums every
+- **Status:** the floor check is built: `run_native::check_budget(exec, executor, budget)` sums every
   task's floor before any task opens, and refuses a graph over the budget with
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
   `native_run --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
@@ -515,7 +525,8 @@ fail first at an end gone (`Slot::take_task`,
   has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
   each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
-  16 workers. Its queues carry only tasks' buffers: a read lands in its scan's own.
+  16 workers, and its I/O submission queue's places. Its queues carry only tasks' buffers: a
+  read lands in its scan's own, and a spill op goes from and to its reducer's own blocks.
 - **A counted run checks every reservation.** Each task's heap is measured around its own
   calls (open, steps, completions), as edge buffers move between tasks in host code, and
   checked when it ends against what it held: its floor, its grants and the most temporary

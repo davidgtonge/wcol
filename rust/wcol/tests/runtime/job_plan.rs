@@ -1668,7 +1668,7 @@ fn clickbench_aggregates_finish_within_their_floors() {
         if combines_in(&exec) == 0 {
             continue;
         }
-        let floors = check_budget(&exec, u64::MAX).unwrap();
+        let floors = check_budget(&exec, Order::Tiers, u64::MAX).unwrap();
         let run = |budget: u64| {
             let run = run_native(
                 &exec,
@@ -1917,7 +1917,7 @@ fn many_reducers_carry_their_widest_group() {
             expected,
             "{reducers}"
         );
-        let floors = check_budget(exec, u64::MAX).unwrap();
+        let floors = check_budget(exec, Order::Tiers, u64::MAX).unwrap();
         // The root alone holds a slot of at least 32 KiB for each reducer.
         assert!(
             floors > u64::from(reducers) * (32 << 10),
@@ -2143,7 +2143,7 @@ fn many_scans_carry_their_widest_group() {
         let JobPlan::Json { exec, .. } = &plan else {
             panic!("expected json");
         };
-        let floors = check_budget(exec, u64::MAX).unwrap();
+        let floors = check_budget(exec, Order::Tiers, u64::MAX).unwrap();
         // Each of the two reducers holds a slot of more than 32 KiB for each scan.
         assert!(floors > 2 * scans as u64 * (32 << 10), "{scans}: {floors}");
     }
@@ -2158,12 +2158,12 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
         panic!("expected json");
     };
-    let floors = check_budget(&exec, u64::MAX).unwrap();
+    let floors = check_budget(&exec, Order::Tiers, u64::MAX).unwrap();
     // Every task holds at least its slots: three scans of two ports, two reducers, a root.
     assert!(floors > 6 * 64 * 1024, "{floors}");
-    assert_eq!(check_budget(&exec, floors).unwrap(), floors);
+    assert_eq!(check_budget(&exec, Order::Tiers, floors).unwrap(), floors);
     assert!(matches!(
-        check_budget(&exec, floors - 1),
+        check_budget(&exec, Order::Tiers, floors - 1),
         Err(NativeError::OverBudget { floors: sum, budget }) if sum == floors && budget == floors - 1
     ));
 }
@@ -2279,8 +2279,8 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
     else {
         panic!("expected json");
     };
-    let floors = check_budget(&exec, u64::MAX).unwrap();
     for executor in executors() {
+        let floors = check_budget(&exec, executor, u64::MAX).unwrap();
         let run = |budget: u64| {
             let run = run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
                 Vec::new()
@@ -2315,11 +2315,17 @@ fn run_native_grows_reducers_from_the_pool_and_spills_where_refused() {
         let memory = all.memory;
         assert!(memory.grants > 0 && memory.refusals == 0, "{memory:?}");
         assert_eq!(all.spilled_bytes, 0, "{executor:?}");
-        // Half of what the growths took at most, and none: some are refused, and spill.
+        assert!(all.spill_wait.is_zero(), "{executor:?}");
+        // Half of what the growths took at most, and none: some are refused, and spill, each
+        // put and read on the I/O pool, or inline on the single-thread executor.
         for budget in [floors + (memory.peak - floors) / 2, floors] {
             let some = run(budget);
             assert!(some.memory.refusals > 0, "{executor:?}: {:?}", some.memory);
             assert!(some.spilled_bytes > 0, "{executor:?}, a budget of {budget}");
+            assert!(
+                !some.spill_wait.is_zero(),
+                "{executor:?}, a budget of {budget}"
+            );
         }
     }
 }

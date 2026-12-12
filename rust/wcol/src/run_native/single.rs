@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::time::Duration;
 
 use wcol_exec::transport::spill::GrowPlan;
 
@@ -12,7 +13,7 @@ use super::claims::Claims;
 use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, Enqueue};
 use super::{
-    earliest_tier, ended, read, Completion, Ended, Host, NativeError, Read, Run, Slot, Source,
+    earliest_tier, ended, run_io, Completion, Ended, Host, Io, NativeError, Run, Slot, Source,
     SplitMix, Wait,
 };
 
@@ -182,18 +183,20 @@ impl Host for Sched<'_> {
         true
     }
 
-    fn submit(&mut self, at: usize, job: Read) {
-        let completion = read(self.sources, job);
+    fn submit(&mut self, at: usize, job: Io) {
+        let completion = run_io(self.sources, job);
         self.complete(at, completion);
     }
 
     fn spilled(&mut self, at: usize) {
-        self.complete(at, Completion::Spill { ok: true });
+        let waited = Duration::ZERO;
+        self.complete(at, Completion::Spill { ok: true, waited });
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> bool {
         let ok = self.pool.grant(at, plan);
-        self.complete(at, Completion::Spill { ok });
+        let waited = Duration::ZERO;
+        self.complete(at, Completion::Spill { ok, waited });
         ok
     }
 

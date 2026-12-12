@@ -172,7 +172,9 @@ fn run_part(
         here: job.here,
         ring: &mut ring,
     };
-    let (prepared, crossings) = prepare(&exec, job.budget, part, |_| Vec::new())?;
+    let threads = Threads::new(job.threads as usize);
+    let places = threads.io_places;
+    let (prepared, crossings) = prepare(&exec, job.budget, part, places, |_| Vec::new())?;
     // Each crossing end wakes its task, and is released once, a frame or an end at a time.
     let (events, outside) = outside(crossings.len(), 2 * crossings.len());
     let mut links: Vec<Option<Link>> = peers
@@ -203,7 +205,6 @@ fn run_part(
         .map(Link::start)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| NativeError::Graph(format!("starting a link: {err}")))?;
-    let threads = Threads::new(job.threads as usize);
     let run = run_threads(prepared, &sources, threads, Some(outside))?;
     for bell in &bells {
         bell.over();

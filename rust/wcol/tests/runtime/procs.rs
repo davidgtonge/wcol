@@ -234,7 +234,7 @@ fn a_graph_over_its_budget_starts_no_process() {
     let (engine, transport) = refused(exec, &path, 0);
     // Each end of an edge between the processes holds its channels: two processes reserve
     // more than one does for the whole graph.
-    assert!(engine > check_budget(exec, u64::MAX).unwrap());
+    assert!(engine > check_budget(exec, Threads::new(2), u64::MAX).unwrap());
     // Each process's send buffer on its one link, as the kernel holds it: at least what the
     // coordinator asks for.
     assert!(transport >= 2 << 20, "{transport}");
@@ -257,7 +257,7 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
     let request = request(&body, &footer, 4);
     let job = plan(&request).unwrap();
     let exec = graph(&job);
-    let floors = check_budget(exec, u64::MAX).unwrap();
+    let floors = check_budget(exec, Threads::new(2), u64::MAX).unwrap();
     let budget = floors + (64 << 20);
     let ran: ProcsRun = run_procs(exec, &[path], &procs(2), budget).unwrap();
     let ExecutionPlan::Graph { tasks, .. } = exec else {

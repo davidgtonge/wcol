@@ -593,6 +593,8 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         "grow_reserve_ms": ns(pipeline.reduce.grow_reserve_ns),
         "grow_slots_ms": ns(pipeline.reduce.grow_slots_ns),
         "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
+        "widenings": pipeline.reduce.widenings,
+        "widen_ms": ns(pipeline.reduce.widen_ns),
         "release_ms": ns(pipeline.reduce.release_ns),
         "output_ms": ns(pipeline.reduce.output_ns),
         "finalize_ms": ns(pipeline.reduce.finalize_ns),

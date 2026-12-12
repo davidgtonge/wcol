@@ -5,7 +5,10 @@
  *   npx tsx scripts/native-vs-duckdb.ts <file.parquet>
  *
  * Env: `ONLY` (`Q32,Q33`), `RUNS` (2), `THREADS` (4), `BUDGET_GIB` (2), `KILL_GIB` (6),
- * `ORACLE_CACHE` (`data/oracle-cache`), `SPILL_ROOT` (a directory in the system's temporary one).
+ * `ORACLE_CACHE` (`data/oracle-cache`), `SPILL_ROOT` (a directory in the system's temporary one),
+ * `DUCKDB` (`skip` runs WCOL alone, as where DuckDB has not been cleared to run on the file),
+ * `NATIVE_BENCH` (a `native_bench` built elsewhere, such as a baseline's, run instead of this
+ * checkout's).
  *
  * Every engine process is measured the same way, with no allocator environment variables
  * (`Malloc*`, `MALLOC_*`): any inherited ones are dropped, so each engine runs on its own
@@ -54,6 +57,7 @@ const RUNS = Number(process.env.RUNS ?? 2);
 const THREADS = Number(process.env.THREADS ?? 4);
 const BUDGET_GIB = Number(process.env.BUDGET_GIB ?? 2);
 const KILL_GIB = Number(process.env.KILL_GIB ?? 6);
+const DUCKDB = process.env.DUCKDB !== "skip";
 const MIN_FREE_GIB = 20;
 const POLL_MS = 100;
 const TIMEOUT_MS = 15 * 60_000;
@@ -226,9 +230,11 @@ const queries = clickbenchQueries(ROOT).filter((query) => only.size === 0 || onl
 assert(queries.length > 0, "no queries selected");
 
 const rust = path.join(ROOT, "rust");
-execFileSync("cargo", ["build", "--release", "-p", "wcol", "--features", "native,alloc-track-native", "--bin", "native_bench"], { cwd: rust, stdio: "inherit" });
+if (process.env.NATIVE_BENCH === undefined) {
+  execFileSync("cargo", ["build", "--release", "-p", "wcol", "--features", "native,alloc-track-native", "--bin", "native_bench"], { cwd: rust, stdio: "inherit" });
+}
 const target = process.env.CARGO_TARGET_DIR ?? path.join(rust, "target");
-const nativeBench = path.join(target, "release/native_bench");
+const nativeBench = process.env.NATIVE_BENCH ?? path.join(target, "release/native_bench");
 const launch = launcher(target);
 fs.mkdirSync(SPILL_ROOT, { recursive: true });
 const wcolTemp = path.join(SPILL_ROOT, "wcol");
@@ -265,7 +271,16 @@ for (const query of queries) {
   const oracle = oracleFor(query.sql);
   const expected = cachedAnswer(oracle.sql);
   const verdict = expected === undefined ? "uncached" : rowsMatch(asText(report.answer.rows), expected, oracle) ? "match" : "differs";
-  type Run = { ms: number; spilled_bytes: number; grants: number; refusals: number; granted_bytes: number; task_kind: string[] };
+  type Run = {
+    ms: number;
+    cpu_ms?: number;
+    idle_ms?: number;
+    spilled_bytes: number;
+    grants: number;
+    refusals: number;
+    granted_bytes: number;
+    task_kind: string[];
+  };
   const runs = report.runs as (Run & { pipeline: { combine: unknown; reduce: unknown } })[];
   const fastest = runs.reduce((best, run) => (run.ms < best.ms ? run : best));
 
@@ -276,14 +291,14 @@ for (const query of queries) {
     ".mode csv",
     ...Array.from({ length: RUNS }, () => `${duckSql(query.sql).trim().replace(/;$/, "")};`),
   ].join("\n");
-  const duck = await watched(launch, "duckdb", [], script + "\n", duckTemp, engineEnv());
-  const times = [...duck.stdout.matchAll(/Run Time \(s\): real ([\d.]+)/g)].map((m) => Number(m[1]) * 1000);
-  const duckError = /Error:[^\n]*/.exec(duck.stdout + duck.stderr)?.[0];
-  const duckStatus = duck.killed ? "killed" : duckError ? "error" : times.length === RUNS ? "ok" : "failed";
+  const duck = DUCKDB ? await watched(launch, "duckdb", [], script + "\n", duckTemp, engineEnv()) : undefined;
+  const times = [...(duck?.stdout ?? "").matchAll(/Run Time \(s\): real ([\d.]+)/g)].map((m) => Number(m[1]) * 1000);
+  const duckError = duck && /Error:[^\n]*/.exec(duck.stdout + duck.stderr)?.[0];
+  const duckStatus = !duck ? "skipped" : duck.killed ? "killed" : duckError ? "error" : times.length === RUNS ? "ok" : "failed";
   const duckMs = times.length > 0 ? Math.min(...times) : null;
 
   const wcolOs = perExecution(wcol.usage, runs.length + 1);
-  const duckOs = perExecution(duck.usage, times.length);
+  const duckOs = perExecution(duck?.usage, times.length);
   const row = {
     name: query.name,
     load,
@@ -303,19 +318,22 @@ for (const query of queries) {
       refusals: fastest.refusals,
       grantedBytes: fastest.granted_bytes,
       reducers: fastest.task_kind.filter((kind) => kind === "reducer").length,
+      // The process's CPU time, and workers' time with no task to run, summed across them.
+      cpuMs: fastest.cpu_ms ?? null,
+      idleMs: fastest.idle_ms ?? null,
       // The fastest run's combiner and reducer traffic, the reducers' spill counters among it.
       combine: fastest.pipeline.combine,
       reduce: fastest.pipeline.reduce,
     },
     duckdb: {
       status: duckStatus,
-      why: duck.killed ?? duckError ?? null,
+      why: duck?.killed ?? duckError ?? null,
       ms: duckMs,
       runs: times,
       executions: times.length,
-      footprintPeakBytes: duck.usage?.footprintPeakBytes ?? null,
-      maxRssBytes: duck.usage?.maxRssBytes ?? null,
-      tempPeakBytes: duck.tempPeakBytes,
+      footprintPeakBytes: duck?.usage?.footprintPeakBytes ?? null,
+      maxRssBytes: duck?.usage?.maxRssBytes ?? null,
+      tempPeakBytes: duck?.tempPeakBytes ?? null,
       os: duckOs,
     },
   };
@@ -326,10 +344,10 @@ for (const query of queries) {
   console.log(
     `${query.name.padEnd(4)} load ${load}  wcol ${fastest.ms.toFixed(0).padStart(6)} ms ${memory(wcol.usage)}` +
       ` temp ${mib(wcol.tempPeakBytes).padStart(6)} written ${os_(wcolOs)} spilled ${mib(fastest.spilled_bytes)} ${verdict}` +
-      `  |  duckdb ${duckStatus} ${duckMs === null ? "-" : duckMs.toFixed(0).padStart(6)} ms ${memory(duck.usage)}` +
-      ` temp ${mib(duck.tempPeakBytes).padStart(6)} written ${os_(duckOs)}${duck.killed || duckError ? `  (${duck.killed ?? duckError})` : ""}`,
+      `  |  duckdb ${duckStatus} ${duckMs === null ? "-" : duckMs.toFixed(0).padStart(6)} ms ${memory(duck?.usage)}` +
+      ` temp ${mib(duck?.tempPeakBytes ?? 0).padStart(6)} written ${os_(duckOs)}${duck?.killed || duckError ? `  (${duck?.killed ?? duckError})` : ""}`,
   );
-  if (duck.killed?.startsWith("free disk")) break;
+  if (duck?.killed?.startsWith("free disk")) break;
 }
 fs.rmSync(SPILL_ROOT, { recursive: true, force: true });
 console.log(`results: ${out}`);

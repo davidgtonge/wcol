@@ -24,6 +24,8 @@ use crate::sketch::{self, Arena};
 use crate::table::States;
 use crate::{regrow, vec_with, ConfigError};
 
+mod record;
+
 /// How a column's values combine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {

@@ -768,6 +768,14 @@ struct Workspace {
     folded: Group,
     /// The row of the run record being merged; its sketches stay in the record.
     record: Box<[u64]>,
+    /// A group's states as a record holds them: a run's at its widths, a rank's as its row's
+    /// words ([`rank::put_words`]).
+    state: Box<[u8]>,
+    /// The widths of each merge input's run, then of the run being written: one byte a column
+    /// ([`columns::Layout::put_state`]). Meaningful only while spilling or merging.
+    widths: Box<[u8]>,
+    /// What the records of each merge input's run hold, then the run being written's.
+    shapes: Box<[run::Shape]>,
     /// An output row padded to [`Config::emit`]. Empty without one.
     padded: Box<[u64]>,
     /// Each merge input's place in its run, one per run in the pass. Meaningful only while
@@ -802,10 +810,16 @@ impl Config {
         frame::least_bytes(self.written())
     }
 
-    /// The least `io_bytes` for `schema`: one longest run record.
+    /// The least `io_bytes` for `schema`: a run's header and one longest record, every column
+    /// at its widest, which a run's first block holds.
     pub fn min_io_bytes(schema: &Schema) -> usize {
-        let sketches = schema.max_sketch_bytes();
-        run::record_len(schema.max_stored_key_bytes(), schema.row_words(), sketches)
+        let layout = schema.columns();
+        let (key, state) = (
+            schema.max_stored_key_bytes(),
+            layout.group_bytes(Widths::Widest),
+        );
+        let longest = run::record_len(schema.run_key(), key, state, schema.max_sketch_bytes());
+        run::header_len(layout.columns()) + longest
     }
 }
 
@@ -875,6 +889,9 @@ impl Reducer {
             held: Group::new(Some(held_key(&dims)), s)?,
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
+            state: filled(8 * rw, 0)?,
+            widths: filled((config.fan_in + 1) * s.columns().columns(), 0)?,
+            shapes: filled(config.fan_in + 1, s.run_shape(&[]))?,
             padded: filled(padded_words(&config), 0)?,
             inputs: filled(config.fan_in, run::Cursor::default())?,
             heap: filled(config.fan_in, spill::Entry::default())?,
@@ -1271,8 +1288,8 @@ fn bytes(
         (1, d.slice_keys),
         (d.slice_words, 8),
         (1, d.sink_sketches),
-        // `record`, `padded` and `emit_from`.
-        (1, mul(d.row_words, 8)?),
+        // `record` and `state`, `padded` and `emit_from`.
+        (2, mul(d.row_words, 8)?),
         (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
@@ -1282,6 +1299,11 @@ fn bytes(
         (
             config.fan_in,
             size_of::<run::Cursor>() + size_of::<spill::Entry>(),
+        ),
+        // Each run's widths and shape, the merge's inputs' and the one written.
+        (
+            add(config.fan_in, 1)?,
+            s.columns().columns() + size_of::<run::Shape>(),
         ),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<rank::Kept>()),

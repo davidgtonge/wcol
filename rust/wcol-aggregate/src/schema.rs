@@ -9,6 +9,7 @@ use crate::columns;
 use crate::frame;
 use crate::key::{self, Layout};
 use crate::pack::{Field, Fixed, Packing, CANONICAL};
+use crate::run;
 use crate::sketch::MAX_SKETCH;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
@@ -199,6 +200,25 @@ impl Schema {
     /// The columns a table of this schema holds its states in ([`crate::columns`]).
     pub(crate) fn columns(&self) -> &columns::Layout {
         &self.columns
+    }
+
+    /// How a spill run's records frame this schema's stored keys: without string parts, every
+    /// key is one length and goes without it.
+    pub(crate) fn run_key(&self) -> run::Key {
+        let max = self.max_stored_key_bytes();
+        match self.string_parts() {
+            0 => run::Key::Fixed(max),
+            _ => run::Key::Varies { max },
+        }
+    }
+
+    /// What a spill run's records hold, its states at `widths` ([`columns::Layout::put_state`]).
+    pub(crate) fn run_shape(&self, widths: &[u8]) -> run::Shape {
+        run::Shape {
+            key: self.run_key(),
+            state: columns::Layout::state_len(widths),
+            sketches: self.sketches(),
+        }
     }
 
     /// How a table of this schema stores its keys ([`crate::pack`]).

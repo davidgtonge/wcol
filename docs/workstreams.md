@@ -294,6 +294,12 @@ Q16 from 56 to about 45, and barely change Q33, whose URLs are the bytes. Frames
 reducers carry the same 8-byte words (80 bytes a row for Q32, 8.0 GB), but they are the pipe
 contract, and out of this round.
 
+Decided instead (2026-12-12, with the compact table): a record is the stored key, without its
+length where every key is one length, each state column at its run's width, and the check. A
+run's header records its columns' kinds and widths once, and a merge rejects a run whose header
+does not describe its columns. A table's run takes the table's widths; a pass's run, widths that
+hold any sum of its inputs'. Q32: a 12-byte packed key and 4 bytes of states, 20 bytes a record.
+
 The kept last table (2026-12-12): a reducer that has spilled no longer spills the groups still
 resident when the streams end. The final pass sorts them and merges them from the table as its
 newest input, so a reducer writes only what its table could not hold. Kept, the table holds its

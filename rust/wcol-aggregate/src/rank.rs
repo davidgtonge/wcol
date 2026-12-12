@@ -9,8 +9,10 @@
 //! every count is the same.
 //!
 //! Spilled groups pass by complete, once a merge, in canonical key order. A round [`offer`]s
-//! each to a bounded max-heap of `keep` groups, which holds their run records in an arena
-//! ([`arena_bytes`]); the records it keeps are output as they are, so the runs are read once.
+//! each to a bounded max-heap of `keep` groups, which holds their records in an arena
+//! ([`arena_bytes`]): framed as a run's are, each key after its length ([`FRAMING`]), and the
+//! state a row's words ([`put_words`]). The records it keeps are output as they are, so the
+//! runs are read once.
 //! The arena holds `keep` records with keys of planned length ([`STRING_BYTES`] a string part)
 //! and two with longest keys. Longer keys leave room for fewer: a round then keeps the first
 //! groups that fit, and once they are output another goes again from the last of them
@@ -19,6 +21,7 @@
 use core::cmp::Ordering;
 
 use crate::agg::float_key;
+use crate::bytes::le_u64;
 use crate::heap::{sift_down, sift_up};
 use crate::key::{self, Layout};
 use crate::pack::{Packing, MAX_FIXED};
@@ -29,6 +32,33 @@ use crate::table::{retain_ids, GroupTable};
 /// String bytes planned for each string part of a key a spilled rank holds. Longer keys only
 /// take more rounds, each a pass over the runs.
 const STRING_BYTES: usize = 64;
+
+/// How a rank's records frame their keys: each after its length, as a kept key is a table's,
+/// or for pairs a folded group's, whose length is not a run's.
+pub(crate) const FRAMING: run::Key = run::Key::Varies { max: usize::MAX };
+
+/// What a rank's records hold: a row of `row_words` words and `sketches` sketches.
+pub(crate) fn shape(row_words: usize, sketches: usize) -> run::Shape {
+    run::Shape {
+        key: FRAMING,
+        state: 8 * row_words,
+        sketches,
+    }
+}
+
+/// `row`'s words as a rank's record holds them, in `out`'s first `8 * row.len()` bytes.
+pub(crate) fn put_words(row: &[u64], out: &mut [u8]) {
+    for (bytes, w) in out.chunks_exact_mut(8).zip(row) {
+        bytes.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// The row a rank's record holds in `state`.
+pub(crate) fn get_words(state: &[u8], row: &mut [u64]) {
+    for (i, w) in row.iter_mut().enumerate() {
+        *w = le_u64(state, 8 * i);
+    }
+}
 
 /// A LIMIT's order among groups of one count: each key part of `parts` ascending, NULLs last
 /// (integers signed, floats in DuckDB's order, strings by bytes), as the finalizer sorts them;
@@ -287,26 +317,28 @@ pub(crate) fn arena_bytes(
 ) -> Option<usize> {
     let planned = out.key_fixed() + STRING_BYTES * out.string_parts();
     let record = |key: usize| {
-        let fixed = run::record_len(0, row_words, 0);
+        let fixed = run::record_len(FRAMING, 0, 8 * row_words, 0);
         key.checked_add(fixed)?.checked_add(sketch_bytes)
     };
     keep.checked_mul(record(planned)?)?
         .checked_add(record(out.max_key_bytes())?.checked_mul(2)?)
 }
 
-/// Offer the complete group of `count` keyed `key`, its row `row` and sketches `sketches`, seen
-/// once this round. When the round keeps it, its run record goes in the arena.
+/// Offer the complete group of `count` keyed `key`, its row's words `state` ([`put_words`])
+/// and sketches `sketches`, seen once this round. When the round keeps it, its record goes in
+/// the arena.
 pub(crate) fn offer<'s>(
     top: &mut Top,
     round: &mut Round,
     count: u64,
     key: &[u8],
-    row: &[u64],
+    state: &[u8],
     sketches: impl Iterator<Item = &'s [u8]> + Clone,
 ) {
     let (ties, group) = (top.ties, (count, key));
     if let Some(low) = round.low {
-        if rank(ties, group, (low.count, run::key(&top.arena[..low.len]))).is_le() {
+        let low_key = run::key(&top.arena[..low.len], FRAMING);
+        if rank(ties, group, (low.count, low_key)).is_le() {
             return;
         }
     }
@@ -315,7 +347,7 @@ pub(crate) fn offer<'s>(
         return;
     }
     let sketch_bytes = sketches.clone().map(<[u8]>::len).sum();
-    let len = run::record_len(key.len(), row.len(), sketch_bytes);
+    let len = run::record_len(FRAMING, key.len(), state.len(), sketch_bytes);
     let at = match round.len == need {
         true => {
             let last = pop(top, round);
@@ -334,7 +366,7 @@ pub(crate) fn offer<'s>(
         return;
     };
     // `len` bytes at `at` are free, so the record fits exactly.
-    run::put(&mut top.arena[at..][..len], key, row, sketches);
+    run::put(&mut top.arena[at..][..len], FRAMING, key, state, sketches);
     top.kept[round.len] = Kept { count, at, len };
     round.len += 1;
     sift_up(
@@ -371,15 +403,15 @@ pub(crate) fn end_round(top: &mut Top, round: &mut Round) -> bool {
 /// Kept group `i`, as a count and a key.
 fn entry<'k>(top: &'k Top, i: usize) -> (u64, &'k [u8]) {
     let kept = top.kept[i];
-    (kept.count, run::key(kept.record(top.arena)))
+    (kept.count, run::key(kept.record(top.arena), FRAMING))
 }
 
 /// The heap order: `a` nearer the top when it ranks after `b`.
 fn later<'k>(ties: Ties<'k>, arena: &'k [u8]) -> impl Fn(Kept, Kept) -> bool + 'k {
     move |a: Kept, b: Kept| {
         let (a, b) = (
-            (a.count, run::key(a.record(arena))),
-            (b.count, run::key(b.record(arena))),
+            (a.count, run::key(a.record(arena), FRAMING)),
+            (b.count, run::key(b.record(arena), FRAMING)),
         );
         rank(ties, a, b).is_gt()
     }
@@ -588,13 +620,6 @@ mod tests {
         keys
     }
 
-    /// The records of rows of one word, their counts.
-    const SHAPE: run::Shape = run::Shape {
-        row_words: 1,
-        sketches: 0,
-        max_key: 64,
-    };
-
     /// The keys of the groups the spilled rounds output, in the order given, keeping at least
     /// one, with an arena of `arena` bytes; and the rounds taken. Each record's row is its
     /// group's.
@@ -614,14 +639,15 @@ mod tests {
         let (mut round, mut rounds, mut keys) = (Round::default(), 1, Vec::new());
         loop {
             for (count, _, key) in groups {
-                offer(&mut top, &mut round, *count, key, &[*count], [].into_iter());
+                let state = count.to_le_bytes();
+                offer(&mut top, &mut round, *count, key, &state, [].into_iter());
             }
             for kept in &top.kept[..round.kept()] {
                 let record = kept.record(top.arena);
-                let parts = run::parts(record, 0, SHAPE);
+                let parts = run::parts(record, 0, shape(1, 0));
                 let mut row = [0];
-                run::get_row(&record[parts.row], &mut row);
-                let key = run::key(record);
+                get_words(&record[parts.state], &mut row);
+                let key = run::key(record, FRAMING);
                 let group = groups.iter().find(|g| g.2 == key).expect("an offered key");
                 assert_eq!(row, [group.0], "the record's row");
                 assert_eq!(parts.end, record.len(), "a whole record");
@@ -652,7 +678,7 @@ mod tests {
             // The planned arena, and the least one: two records of these keys' longest, which
             // takes rounds.
             let longest = groups.iter().map(|g| g.2.len()).max().unwrap_or(0);
-            let least = 2 * run::record_len(longest, 1, 0);
+            let least = 2 * run::record_len(FRAMING, longest, 8, 0);
             for arena in [arena_bytes(&schema, 1, 0, keep).unwrap(), least] {
                 let (got, rounds) = spilled(order, &groups, keep, arena);
                 assert_eq!(
@@ -680,7 +706,14 @@ mod tests {
         let mut round = Round::default();
         assert!(end_round(&mut top, &mut round), "no groups");
         for (count, _, key) in &groups[..2] {
-            offer(&mut top, &mut round, *count, key, &[*count], [].into_iter());
+            offer(
+                &mut top,
+                &mut round,
+                *count,
+                key,
+                &count.to_le_bytes(),
+                [].into_iter(),
+            );
         }
         assert_eq!(round.kept(), 2, "every group");
         assert!(end_round(&mut top, &mut round), "fewer");

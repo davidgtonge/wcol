@@ -1,8 +1,12 @@
 //! Spilling and merging, as reducer phases.
 //!
-//! A run is the groups of one spill sorted by canonical key, as [`run`] records. Runs are
-//! written a buffer of whole records at a time and read through one block per merge input; a
-//! record cut off at a block's end waits, out of the heap, for the next read.
+//! A run is the groups of one spill sorted by stored key, as [`run`] records after the run's
+//! header. A table's run holds each state column at the table's width for it; a pass's run at
+//! the widths that hold any group it can make from its inputs' ([`crate::columns`]). A pass
+//! reads each input's widths from its header, and a header that does not describe these
+//! columns at widths they take fails the job. Runs are written a buffer of whole records at a
+//! time and read through one block per merge input; a record cut off at a block's end waits,
+//! out of the heap, for the next read.
 //!
 //! A merge pass takes up to `fan_in` runs into a new run, or, after the streams end and when one
 //! pass can take every run, into output frames. It takes as many as it holds merge blocks for,
@@ -148,6 +152,8 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
     }
     r.charge(crate::Charge::Finalize);
     sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
+    let at = widths_at(r, r.config.fan_in);
+    r.table.states().widths(&mut r.ws.widths[at]);
     r.stats.spill.spilled.runs += 1;
     r.phase = Phase::Spilling {
         run: new_run(r),
@@ -168,13 +174,26 @@ pub(crate) fn spill(r: &mut Reducer, run: Run, written: usize, then: Then) -> Re
         };
         return Ok(());
     }
-    let (mut filled, mut groups) = (0, 0);
-    let (aggs, ws) = (r.config.schema.aggs(), &mut r.ws);
+    let mut filled = match written {
+        0 => put_header(r),
+        _ => 0,
+    };
+    let (out, mut groups) = (widths_at(r, r.config.fan_in), 0);
+    let (s, ws) = (&r.config.schema, &mut r.ws);
+    let (widths, shape) = (&ws.widths[out], ws.shapes[r.config.fan_in]);
     for &id in &ws.order[written..len] {
         let (key, row) = (r.table.key(id as usize), &mut ws.record);
         r.table.row(id as usize, row);
-        let sketches = agg::row_sketches(aggs, row, r.table.sketches());
-        match run::put(&mut ws.spill[filled..], key, row, sketches) {
+        if !s.columns().put_state(widths, row, &mut ws.state) {
+            return Err(Error::Internal(
+                "a group's states do not fit its table's widths",
+            ));
+        }
+        let (state, sketches) = (
+            &ws.state[..shape.state],
+            agg::row_sketches(s.aggs(), row, r.table.sketches()),
+        );
+        match run::put(&mut ws.spill[filled..], shape.key, key, state, sketches) {
             Some(record) => (filled, groups) = (filled + record, groups + 1),
             None => break,
         }
@@ -520,7 +539,7 @@ fn drain(r: &mut Reducer, mut m: Merge) -> Result<(), Error> {
 fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> {
     let base = c * r.config.io_bytes;
     // An input in the heap has a whole record at its position.
-    let p = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, shape(r));
+    let p = run::parts(&r.ws.merge, base + r.ws.inputs[c].pos, r.ws.shapes[c]);
     if let (Some(held), Source::Runs { last, .. }) = (m.held, m.source) {
         let order = key::cmp(&r.ws.merge[p.key.clone()], &r.ws.held.key[..held]);
         if order.then(c.cmp(&last)) != Ordering::Greater {
@@ -533,8 +552,10 @@ fn take_record(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<bool, Error> 
     if !same && m.held.is_some() && !put_held(r, m)? {
         return Ok(false);
     }
-    let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
-    run::get_row(&ws.merge[p.row.clone()], &mut ws.record);
+    let (at, s) = (widths_at(r, c), &r.config.schema);
+    let (ws, aggs) = (&mut r.ws, s.aggs());
+    let state = &ws.merge[p.state.clone()];
+    s.columns().get_state(&ws.widths[at], state, &mut ws.record);
     let sketches = &ws.merge[p.sketches.clone()];
     agg::locate_sketches(aggs, &mut ws.record, sketches);
     if same {
@@ -576,23 +597,55 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
     })
 }
 
-/// What the runs' records hold.
-fn shape(r: &Reducer) -> run::Shape {
-    run::Shape {
-        row_words: r.dims.row_words,
-        sketches: r.config.schema.sketches(),
-        max_key: r.dims.max_key,
+/// Where run `c`'s widths are in `ws.widths`: a merge input's, or at `fan_in` the run being
+/// written's.
+fn widths_at(r: &Reducer, c: usize) -> core::ops::Range<usize> {
+    let columns = r.config.schema.columns().columns();
+    c * columns..(c + 1) * columns
+}
+
+/// Write the header of the run being written, at its widths in `ws.widths`, at the start of the
+/// spill block, and set what its records hold: the header's length.
+fn put_header(r: &mut Reducer) -> usize {
+    let (out, s) = (widths_at(r, r.config.fan_in), &r.config.schema);
+    let ws = &mut r.ws;
+    let widths = &ws.widths[out.clone()];
+    ws.shapes[r.config.fan_in] = s.run_shape(widths);
+    // `state` holds a row's words, and a column takes at least one.
+    let columns = &mut ws.state[..2 * out.len()];
+    s.columns().describe(widths, columns);
+    run::put_header(&mut ws.spill, s.run_key(), columns)
+}
+
+/// Input `c`'s first block has been read: take its run's widths from the run's header, and its
+/// records from after it. A header that does not describe these columns at widths they take
+/// is a corrupt run.
+fn open_input(r: &mut Reducer, c: usize) -> Result<(), Error> {
+    let (at, s, io) = (widths_at(r, c), &r.config.schema, r.config.io_bytes);
+    let (ws, corrupt) = (&mut r.ws, Error::CorruptRun(r.runs[c].id));
+    let cursor = &mut ws.inputs[c];
+    let block = &ws.merge[c * io..][cursor.pos..cursor.end];
+    let columns = s.columns().columns();
+    let description = run::header(block, s.run_key(), columns).ok_or(corrupt)?;
+    if !s
+        .columns()
+        .described(description, &mut ws.widths[at.clone()])
+    {
+        return Err(corrupt);
     }
+    ws.shapes[c] = s.run_shape(&ws.widths[at]);
+    cursor.pos += run::header_len(columns);
+    Ok(())
 }
 
 /// Hold group `i` of those a ranked final pass kept, from its record, as a merge holds a run's;
 /// its key is this many bytes.
 fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
-    let shape = shape(r);
+    let shape = rank::shape(r.dims.row_words, r.config.schema.sketches());
     let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
     let record = ws.kept[i].record(&ws.arena);
     let p = run::parts(record, 0, shape);
-    run::get_row(&record[p.row], &mut ws.record);
+    rank::get_words(&record[p.state], &mut ws.record);
     let sketches = &record[p.sketches];
     agg::locate_sketches(aggs, &mut ws.record, sketches);
     ws.held.key[..p.key.len()].copy_from_slice(&record[p.key.clone()]);
@@ -655,6 +708,10 @@ pub(crate) fn push_input(r: &mut Reducer, m: &mut Merge, c: usize) -> Result<(),
     else {
         return Err(Error::Internal("a read for no run"));
     };
+    // Inputs are opened in turn, each by its first read.
+    if c >= *opened {
+        open_input(r, c)?;
+    }
     *opened = (*opened).max(c + 1);
     match next(r, c) {
         Next::Record => {
@@ -751,7 +808,7 @@ fn next(r: &Reducer, c: usize) -> Next {
     let cursor = r.ws.inputs[c];
     let unread = &r.ws.merge[c * r.config.io_bytes..][cursor.pos..cursor.end];
     let more = cursor.fetched < r.runs[c].bytes;
-    run::next(unread, more, shape(r))
+    run::next(unread, more, r.ws.shapes[c])
 }
 
 fn read_block(r: &mut Reducer, c: usize) {
@@ -775,7 +832,7 @@ fn read_block(r: &mut Reducer, c: usize) {
 /// Input `c`'s heap entry, for the whole record at its position.
 fn entry(r: &Reducer, c: usize) -> Entry {
     let at = c * r.config.io_bytes + r.ws.inputs[c].pos;
-    let key = run::parts(&r.ws.merge, at, shape(r)).key;
+    let key = run::parts(&r.ws.merge, at, r.ws.shapes[c]).key;
     Entry {
         input: c,
         key_start: key.start,
@@ -850,21 +907,37 @@ fn set_folded(m: &mut Merge, to: Option<usize>) {
 /// True when the group was put, which includes a rank's round offering it; the caller then lets
 /// go of it.
 fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
-    let (d, n) = (r.dims, m.buffered);
+    if let (Sink::Run { run, filled, .. }, Source::Runs { inputs, .. }) = (&mut m.sink, m.source) {
+        if run.bytes == 0 && *filled == 0 {
+            // Every input is open before the first group is put.
+            let (end, out) = (widths_at(r, inputs).start, widths_at(r, r.config.fan_in));
+            let (merged, written) = r.ws.widths.split_at_mut(out.start);
+            let columns = r.config.schema.columns();
+            columns.merged(&merged[..end], &mut written[..out.len()]);
+            *filled = put_header(r);
+        }
+    }
+    let (d, n, s) = (r.dims, m.buffered, &r.config.schema);
+    let (fan_in, out) = (r.config.fan_in, widths_at(r, r.config.fan_in));
     let ws = &mut r.ws;
     let (key, group) = match which {
         Held::Merged(len) => (&ws.held.key[..len], &ws.held),
         Held::Folded(len) => (&ws.folded.key[..len], &ws.folded),
     };
-    let (row, sketches, aggs) = (
-        &group.row[..],
-        group.sketches.bytes(),
-        r.config.schema.aggs(),
-    );
+    let (row, sketches, aggs) = (&group.row[..], group.sketches.bytes(), s.aggs());
     let put = match &mut m.sink {
         Sink::Run { filled, .. } => {
-            let record = agg::row_sketches(aggs, row, sketches);
-            match run::put(&mut ws.spill[*filled..], key, row, record) {
+            let shape = ws.shapes[fan_in];
+            if !s.columns().put_state(&ws.widths[out], row, &mut ws.state) {
+                return Err(Error::Internal(
+                    "a merged group's states do not fit its run's widths",
+                ));
+            }
+            let (state, record) = (
+                &ws.state[..shape.state],
+                agg::row_sketches(aggs, row, sketches),
+            );
+            match run::put(&mut ws.spill[*filled..], shape.key, key, state, record) {
                 Some(len) => {
                     *filled += len;
                     true
@@ -883,8 +956,12 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
                 arena: &mut ws.arena,
                 ties: r.config.ties(),
             };
-            let sketches = agg::row_sketches(aggs, row, sketches);
-            rank::offer(&mut top, round, count, key, row, sketches);
+            let (state, sketches) = (
+                &mut ws.state[..8 * row.len()],
+                agg::row_sketches(aggs, row, sketches),
+            );
+            rank::put_words(row, state);
+            rank::offer(&mut top, round, count, key, state, sketches);
             return Ok(true);
         }
         Sink::Output {

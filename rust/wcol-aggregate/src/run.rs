@@ -1,15 +1,18 @@
 //! Spill run records, and reading a run through a fixed block.
 //!
-//! A record is one group: its key's length (`u32`, little-endian), the key's canonical bytes,
-//! the row's words (little-endian), its sketches' encodings in aggregate order (the empty
-//! sketch for an empty state), then a check of all of those (`u32`, little-endian). A
-//! sketch's length follows from its first bytes ([`sketch::framed_len`]), so a record's length
-//! is [`record_len`] of its key's and its sketches'. Only keys are ever compared, so the
-//! framing's byte order is free. The row's sketch slots are left as they were: a reader points
-//! them at the record's sketches ([`crate::agg::locate_sketches`]).
+//! A run opens with a header: its keys' framing, each state column's kind and width
+//! ([`crate::columns::Layout::describe`]), and a check of those. A record is one group: its key
+//! (after its length, a little-endian `u32`, unless every key is one length), its states at the
+//! run's widths, its sketches' encodings in aggregate order (the empty sketch for an empty
+//! state), then a check of all of those (`u32`, little-endian). A sketch's length follows from
+//! its first bytes ([`sketch::framed_len`]), so a record's length is [`record_len`] of its
+//! key's, its states' and its sketches'. Only keys are ever compared, so the framing's byte
+//! order is free. A reader points the row's sketch slots at the record's sketches
+//! ([`crate::agg::locate_sketches`]).
 //!
-//! The check catches a run whose bytes changed in storage before any of its records is used. It
-//! guards against accidental corruption, not against deliberate tampering.
+//! The checks catch a run whose bytes changed in storage before any of its records is used,
+//! and the header a run read with another layout's widths. They guard against accidental
+//! corruption, not against deliberate tampering.
 //!
 //! A run is read through one block per merge input. [`next`] says what the block's unread bytes
 //! hold: a whole record, the start of one whose rest is still in the run, nothing more, or
@@ -22,41 +25,69 @@ use core::ops::Range;
 use crate::bytes::{le_u32, le_u64};
 use crate::sketch;
 
-/// What a run's records hold: rows of `row_words` words with `sketches` sketches, and keys of
-/// at most `max_key` bytes.
-#[derive(Clone, Copy, Debug)]
+/// How a run frames its keys: each the same length, or each after its own length, at most
+/// `max` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Fixed(usize),
+    Varies { max: usize },
+}
+
+impl Key {
+    /// Bytes of a key's length before it.
+    fn prefix(self) -> usize {
+        match self {
+            Key::Fixed(_) => 0,
+            Key::Varies { .. } => 4,
+        }
+    }
+
+    /// The header's word for this framing.
+    fn word(self) -> u32 {
+        match self {
+            // Keys are at most a frame payload long, so their length fits a `u32`.
+            Key::Fixed(len) => len as u32,
+            Key::Varies { .. } => u32::MAX,
+        }
+    }
+}
+
+/// What a run's records hold: keys framed as `key`, `state` bytes of states and `sketches`
+/// sketches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
-    pub row_words: usize,
+    pub key: Key,
+    pub state: usize,
     pub sketches: usize,
-    pub max_key: usize,
 }
 
-/// The length of a record whose key is `key_len` bytes, row `row_words` words and sketches
-/// `sketch_bytes` bytes; for the longest key and sketches, the longest record.
-pub fn record_len(key_len: usize, row_words: usize, sketch_bytes: usize) -> usize {
-    8 + key_len + 8 * row_words + sketch_bytes
+/// The length of a record whose key is `key_len` bytes framed as `key`, states `state` bytes
+/// and sketches `sketch_bytes` bytes; for the longest of each, the longest record.
+pub fn record_len(key: Key, key_len: usize, state: usize, sketch_bytes: usize) -> usize {
+    key.prefix() + key_len + state + sketch_bytes + 4
 }
 
-/// Write a record of `key`, `row` and `sketches` at the start of `out`, returning its length,
-/// or `None` when it does not fit.
+/// Write a record of `key`, framed as `framing`, `state` and `sketches` at the start of
+/// `out`, returning its length, or `None` when it does not fit.
 pub fn put<'a>(
     out: &mut [u8],
+    framing: Key,
     key: &[u8],
-    row: &[u64],
+    state: &[u8],
     sketches: impl Iterator<Item = &'a [u8]> + Clone,
 ) -> Option<usize> {
+    debug_assert!(matches!(framing, Key::Varies { .. }) || framing == Key::Fixed(key.len()));
     let sketch_bytes = sketches.clone().map(<[u8]>::len).sum();
-    let len = record_len(key.len(), row.len(), sketch_bytes);
+    let len = record_len(framing, key.len(), state.len(), sketch_bytes);
     let (body, tail) = out.get_mut(..len)?.split_at_mut(len - 4);
-    let (head, rest) = body.split_at_mut(4);
-    // Keys are at most a frame payload long, so their length fits a `u32`.
-    head.copy_from_slice(&(key.len() as u32).to_le_bytes());
+    let (head, rest) = body.split_at_mut(framing.prefix());
+    if let Key::Varies { .. } = framing {
+        head.copy_from_slice(&(key.len() as u32).to_le_bytes());
+    }
     let (key_bytes, rest) = rest.split_at_mut(key.len());
     key_bytes.copy_from_slice(key);
-    let (words, mut rest) = rest.split_at_mut(8 * row.len());
-    for (bytes, w) in words.chunks_exact_mut(8).zip(row) {
-        bytes.copy_from_slice(&w.to_le_bytes());
-    }
+    let (state_bytes, mut rest) = rest.split_at_mut(state.len());
+    state_bytes.copy_from_slice(state);
     for sketch in sketches {
         let (into, after) = rest.split_at_mut(sketch.len());
         into.copy_from_slice(sketch);
@@ -66,11 +97,36 @@ pub fn put<'a>(
     Some(len)
 }
 
+/// Bytes of the header of a run whose states have `columns` columns.
+pub fn header_len(columns: usize) -> usize {
+    8 + 2 * columns
+}
+
+/// Write a run's header at the start of `out`, its keys framed as `key` and its columns as
+/// `columns` describes them, returning its length.
+pub fn put_header(out: &mut [u8], key: Key, columns: &[u8]) -> usize {
+    let len = header_len(columns.len() / 2);
+    let (body, tail) = out[..len].split_at_mut(len - 4);
+    body[..4].copy_from_slice(&key.word().to_le_bytes());
+    body[4..].copy_from_slice(columns);
+    tail.copy_from_slice(&check(body).to_le_bytes());
+    len
+}
+
+/// The column description of the header at the start of `bytes`, a run's of keys framed as
+/// `key` and states of `columns` columns; `None` when it is not one.
+pub fn header(bytes: &[u8], key: Key, columns: usize) -> Option<&[u8]> {
+    let len = header_len(columns);
+    let (body, tail) = bytes.get(..len)?.split_at(len - 4);
+    let whole = le_u32(body, 0) == key.word() && check(body).to_le_bytes() == tail;
+    whole.then(|| &body[4..])
+}
+
 /// Where a whole record's parts lie in the bytes holding it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parts {
     pub key: Range<usize>,
-    pub row: Range<usize>,
+    pub state: Range<usize>,
     pub sketches: Range<usize>,
     /// Where the record after it starts.
     pub end: usize,
@@ -78,31 +134,24 @@ pub struct Parts {
 
 /// Where the parts of the whole record at `at` lie in `bytes`.
 pub fn parts(bytes: &[u8], at: usize, shape: Shape) -> Parts {
-    let key = at + 4..at + 4 + key_len(&bytes[at..]);
-    let row = key.end..key.end + 8 * shape.row_words;
-    let mut end = row.end;
+    let key = at + shape.key.prefix()..at + shape.key.prefix() + key_len(&bytes[at..], shape.key);
+    let state = key.end..key.end + shape.state;
+    let mut end = state.end;
     for _ in 0..shape.sketches {
         // A whole record's sketches are framed as `next` checked.
         end += sketch::len(&bytes[end..]);
     }
     Parts {
         key,
-        row: row.clone(),
-        sketches: row.end..end,
+        state: state.clone(),
+        sketches: state.end..end,
         end: end + 4,
     }
 }
 
-/// The key of the whole record at the start of `record`.
-pub fn key(record: &[u8]) -> &[u8] {
-    &record[4..][..key_len(record)]
-}
-
-/// A record's row words, from its row bytes.
-pub fn get_row(bytes: &[u8], row: &mut [u64]) {
-    for (i, w) in row.iter_mut().enumerate() {
-        *w = le_u64(bytes, 8 * i);
-    }
+/// The key of the whole record at the start of `record`, its keys framed as `framing`.
+pub fn key(record: &[u8], framing: Key) -> &[u8] {
+    &record[framing.prefix()..][..key_len(record, framing)]
 }
 
 /// What a block's unread bytes start with.
@@ -197,8 +246,13 @@ fn check(bytes: &[u8]) -> u32 {
         .wrapping_sub(by_position.wrapping_mul(2))
 }
 
-fn key_len(record: &[u8]) -> usize {
-    le_u32(record, 0) as usize
+/// The length of the key of the record at the start of `record`; for a framing that gives
+/// each its own, only once those bytes are there.
+fn key_len(record: &[u8], framing: Key) -> usize {
+    match framing {
+        Key::Fixed(len) => len,
+        Key::Varies { .. } => le_u32(record, 0) as usize,
+    }
 }
 
 /// Framing no valid run holds.
@@ -207,13 +261,15 @@ struct Corrupt;
 /// Where the record at the start of `bytes` ends, from its framing; `None` while the framing
 /// is not all there.
 fn record_end(bytes: &[u8], shape: Shape) -> Result<Option<usize>, Corrupt> {
-    let Some(key) = bytes.get(..4).map(|_| key_len(bytes)) else {
-        return Ok(None);
+    let key = match shape.key {
+        Key::Fixed(len) => len,
+        Key::Varies { max } => match bytes.get(..4) {
+            None => return Ok(None),
+            Some(_) if key_len(bytes, shape.key) > max => return Err(Corrupt),
+            Some(_) => key_len(bytes, shape.key),
+        },
     };
-    if key > shape.max_key {
-        return Err(Corrupt);
-    }
-    let mut end = 4 + key + 8 * shape.row_words;
+    let mut end = shape.key.prefix() + key + shape.state;
     for _ in 0..shape.sketches {
         let Some(head) = bytes.get(end..end + sketch::HEAD) else {
             return Ok(None);
@@ -230,14 +286,36 @@ mod tests {
 
     const ROW_WORDS: usize = 2;
     const MAX_KEY: usize = 40;
+    const STATE: usize = 8 * ROW_WORDS;
     const SHAPE: Shape = Shape {
-        row_words: ROW_WORDS,
+        key: Key::Varies { max: MAX_KEY },
+        state: STATE,
         sketches: 0,
-        max_key: MAX_KEY,
     };
     const NONE: core::iter::Empty<&[u8]> = core::iter::empty();
 
     type Record = (Vec<u8>, [u64; ROW_WORDS]);
+
+    /// A row's words as a record's state bytes, and back.
+    fn state(row: &[u64; ROW_WORDS]) -> [u8; STATE] {
+        let mut out = [0; STATE];
+        for (bytes, w) in out.chunks_exact_mut(8).zip(row) {
+            bytes.copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn row(bytes: &[u8]) -> [u64; ROW_WORDS] {
+        [le_u64(bytes, 0), le_u64(bytes, 8)]
+    }
+
+    fn put_row(out: &mut [u8], key: &[u8], row: &[u64; ROW_WORDS]) -> Option<usize> {
+        put(out, SHAPE.key, key, &state(row), NONE)
+    }
+
+    fn len_of(key: usize, sketch_bytes: usize) -> usize {
+        record_len(SHAPE.key, key, STATE, sketch_bytes)
+    }
 
     /// Records with keys of every length up to [`MAX_KEY`], in a pseudo-random order.
     fn records(n: usize) -> Vec<Record> {
@@ -254,10 +332,10 @@ mod tests {
     }
 
     fn run_of(records: &[Record]) -> Vec<u8> {
-        let mut run = vec![0; records.len() * record_len(MAX_KEY, ROW_WORDS, 0)];
+        let mut run = vec![0; records.len() * len_of(MAX_KEY, 0)];
         let mut at = 0;
         for (key, row) in records {
-            at += put(&mut run[at..], key, row, NONE).unwrap();
+            at += put_row(&mut run[at..], key, row).unwrap();
         }
         run.truncate(at);
         run
@@ -266,14 +344,16 @@ mod tests {
     /// Read `run` through a `block`-byte block as a merge input does, until it is exhausted or
     /// found corrupt.
     fn read(run: &[u8], block: usize) -> (Vec<Record>, Next) {
+        read_as(run, block, SHAPE)
+    }
+
+    fn read_as(run: &[u8], block: usize, shape: Shape) -> (Vec<Record>, Next) {
         let (mut buf, mut c, mut out) = (vec![0; block], Cursor::default(), Vec::new());
         loop {
-            match next(&buf[c.pos..c.end], c.fetched < run.len() as u64, SHAPE) {
+            match next(&buf[c.pos..c.end], c.fetched < run.len() as u64, shape) {
                 Next::Record => {
-                    let p = parts(&buf, c.pos, SHAPE);
-                    let mut words = [0; ROW_WORDS];
-                    get_row(&buf[p.row.clone()], &mut words);
-                    out.push((buf[p.key].to_vec(), words));
+                    let p = parts(&buf, c.pos, shape);
+                    out.push((buf[p.key].to_vec(), row(&buf[p.state])));
                     c.pos = p.end;
                 }
                 Next::Refill => {
@@ -290,25 +370,24 @@ mod tests {
 
     #[test]
     fn records_round_trip_and_never_overrun() {
-        for (key, row) in records(50) {
-            let len = record_len(key.len(), ROW_WORDS, 0);
+        for (key, words) in records(50) {
+            let len = len_of(key.len(), 0);
             let mut out = vec![0xaa; len + 3];
-            assert_eq!(put(&mut out[..len - 1], &key, &row, NONE), None);
-            assert_eq!(put(&mut out, &key, &row, NONE), Some(len));
+            assert_eq!(put_row(&mut out[..len - 1], &key, &words), None);
+            assert_eq!(put_row(&mut out, &key, &words), Some(len));
             assert_eq!(out[len..], [0xaa; 3]);
             let p = parts(&out, 0, SHAPE);
             assert_eq!((p.end, p.sketches.len()), (len, 0));
-            let mut words = [0; ROW_WORDS];
-            get_row(&out[p.row], &mut words);
-            assert_eq!((&out[p.key], words), (&key[..], row));
+            assert_eq!((&out[p.key], row(&out[p.state])), (&key[..], words));
+            assert_eq!(super::key(&out, SHAPE.key), &key[..]);
         }
     }
 
     #[test]
     fn every_prefix_of_a_record_needs_more_or_is_corrupt() {
         let key = [7u8; 13];
-        let mut rec = vec![0; record_len(key.len(), ROW_WORDS, 0)];
-        put(&mut rec, &key, &[1, 2], NONE).unwrap();
+        let mut rec = vec![0; len_of(key.len(), 0)];
+        put_row(&mut rec, &key, &[1, 2]).unwrap();
         for len in 0..rec.len() {
             let unread = &rec[..len];
             assert_eq!(next(unread, true, SHAPE), Next::Refill, "{len} bytes");
@@ -328,8 +407,8 @@ mod tests {
     fn any_changed_bit_of_a_record_is_corrupt() {
         // A 12-byte key puts the row's words on 8-byte boundaries of the record.
         let (key, row) = (b"twelve bytes", [0x0123_4567_89ab_cdef, 42]);
-        let mut rec = vec![0; record_len(key.len(), ROW_WORDS, 0)];
-        put(&mut rec, key, &row, NONE).unwrap();
+        let mut rec = vec![0; len_of(key.len(), 0)];
+        put_row(&mut rec, key, &row).unwrap();
         assert_eq!(next(&rec, false, SHAPE), Next::Record);
         for byte in 0..rec.len() {
             for bit in 0..8 {
@@ -361,7 +440,7 @@ mod tests {
     fn a_run_reads_whole_through_any_block_that_holds_a_longest_record() {
         let records = records(300);
         let run = run_of(&records);
-        let longest = record_len(MAX_KEY, ROW_WORDS, 0);
+        let longest = len_of(MAX_KEY, 0);
         for block in (longest..3 * longest).chain([run.len(), run.len() + 1]) {
             assert_eq!(
                 read(&run, block),
@@ -379,12 +458,12 @@ mod tests {
         let ends: Vec<usize> = records
             .iter()
             .scan(0, |at, (key, _)| {
-                *at += record_len(key.len(), ROW_WORDS, 0);
+                *at += len_of(key.len(), 0);
                 Some(*at)
             })
             .collect();
         for cut in 0..run.len() {
-            let (got, done) = read(&run[..cut], record_len(MAX_KEY, ROW_WORDS, 0));
+            let (got, done) = read(&run[..cut], len_of(MAX_KEY, 0));
             let whole = ends.iter().take_while(|&&end| end <= cut).count();
             assert_eq!(got, records[..whole], "cut at {cut}");
             let clean = cut == 0 || ends.contains(&cut);
@@ -425,22 +504,24 @@ mod tests {
         let mut expect = Vec::new();
         for (i, (key, row)) in records(40).into_iter().enumerate() {
             let (a, b) = &sketches[i % sketches.len()];
-            let len = record_len(key.len(), ROW_WORDS, a.len() + b.len());
+            let len = len_of(key.len(), a.len() + b.len());
             let at = run.len();
             run.resize(at + len, 0);
             let both = [&a[..], &b[..]].into_iter();
-            assert_eq!(put(&mut run[at..], &key, &row, both), Some(len));
+            assert_eq!(
+                put(&mut run[at..], SHAPE.key, &key, &state(&row), both),
+                Some(len)
+            );
             expect.push((key, row, [a.clone(), b.clone()].concat()));
         }
-        let longest = record_len(MAX_KEY, ROW_WORDS, 2 * sketch::MAX_SKETCH);
+        let longest = len_of(MAX_KEY, 2 * sketch::MAX_SKETCH);
         for block in [longest, longest + 1, 2 * longest + 7, run.len()] {
             let (mut buf, mut c, mut got) = (vec![0; block], Cursor::default(), Vec::new());
             loop {
                 match next(&buf[c.pos..c.end], c.fetched < run.len() as u64, shape) {
                     Next::Record => {
                         let p = parts(&buf, c.pos, shape);
-                        let mut words = [0; ROW_WORDS];
-                        get_row(&buf[p.row], &mut words);
+                        let words = row(&buf[p.state.clone()]);
                         got.push((buf[p.key].to_vec(), words, buf[p.sketches].to_vec()));
                         c.pos = p.end;
                     }
@@ -467,8 +548,15 @@ mod tests {
             ..SHAPE
         };
         let record = |sketch: &[u8]| {
-            let mut rec = vec![0; record_len(3, ROW_WORDS, sketch.len())];
-            put(&mut rec, b"key", &[1, 2], [sketch].into_iter()).unwrap();
+            let mut rec = vec![0; len_of(3, sketch.len())];
+            put(
+                &mut rec,
+                SHAPE.key,
+                b"key",
+                &state(&[1, 2]),
+                [sketch].into_iter(),
+            )
+            .unwrap();
             rec
         };
         let good = record(&sparse(2));
@@ -482,6 +570,62 @@ mod tests {
         no_tag[0] = 2;
         for bad in [too_many, no_tag] {
             assert_eq!(next(&record(&bad), true, shape), Next::Corrupt);
+        }
+    }
+
+    #[test]
+    fn fixed_keys_go_without_their_length_and_read_whole_through_a_longest_records_block() {
+        let shape = Shape {
+            key: Key::Fixed(12),
+            ..SHAPE
+        };
+        let records: Vec<Record> = records(200)
+            .into_iter()
+            .map(|(key, row)| {
+                (
+                    (key.len() as u64 * 0x0101_0101).to_le_bytes().repeat(2)[..12].to_vec(),
+                    row,
+                )
+            })
+            .collect();
+        let len = record_len(shape.key, 12, STATE, 0);
+        assert_eq!(len, 12 + STATE + 4);
+        let mut run = vec![0; records.len() * len];
+        for (i, (key, row)) in records.iter().enumerate() {
+            let put = put(&mut run[i * len..], shape.key, key, &state(row), NONE);
+            assert_eq!(put, Some(len));
+            assert_eq!(super::key(&run[i * len..], shape.key), &key[..]);
+        }
+        for block in [len, len + 5, 3 * len - 1, run.len()] {
+            assert_eq!(
+                read_as(&run, block, shape),
+                (records.clone(), Next::Exhausted),
+                "{block}"
+            );
+        }
+        let (got, done) = read_as(&run[..run.len() - 1], len, shape);
+        assert_eq!((got.len(), done), (records.len() - 1, Next::Corrupt));
+    }
+
+    #[test]
+    fn a_header_reads_back_only_whole_and_for_its_framing() {
+        let columns = [1, 1, 2, 16, 5, 16];
+        for key in [Key::Fixed(12), Key::Varies { max: MAX_KEY }] {
+            let len = header_len(3);
+            let mut out = vec![0xaa; len + 2];
+            assert_eq!(put_header(&mut out, key, &columns), len);
+            assert_eq!(out[len..], [0xaa; 2]);
+            assert_eq!(header(&out, key, 3), Some(&columns[..]));
+            assert_eq!(header(&out[..len - 1], key, 3), None);
+            assert_eq!(header(&out, Key::Fixed(11), 3), None);
+            assert_eq!(header(&out, key, 2), None);
+            for byte in 0..len {
+                for bit in 0..8 {
+                    let mut changed = out.clone();
+                    changed[byte] ^= 1 << bit;
+                    assert_eq!(header(&changed, key, 3), None, "byte {byte} bit {bit}");
+                }
+            }
         }
     }
 }

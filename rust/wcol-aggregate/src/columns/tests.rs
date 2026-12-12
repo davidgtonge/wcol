@@ -266,3 +266,118 @@ fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
         Err(AggError::Unproven)
     );
 }
+
+/// Every width a column of `op` takes, narrowest first.
+fn widths_of(op: Op) -> &'static [u8] {
+    match op {
+        Op::Count => &[1, 2, 4, 8],
+        Op::Sum | Op::Min | Op::Max => &[1, 2, 4, 8, 16],
+        Op::Words(_) => &[16],
+    }
+}
+
+#[test]
+fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
+    let mut rng = Rng::new(41);
+    for (case, shared) in [[false; 6], SHARED].into_iter().enumerate() {
+        let layout = Layout::new(&AGGS, &shared);
+        for round in 0..40 {
+            // Counts and values of every width, empty states among them.
+            let rows: Vec<Vec<u64>> = (0..30)
+                .map(|_| {
+                    let count = rng.below(3) * (1 + rng.below(1 << (round % 40)));
+                    partial(count, value(&mut rng) >> rng.below(64))
+                })
+                .collect();
+            let fits = |widths: &[u8]| {
+                let mut out = vec![0; Layout::state_len(widths)];
+                rows.iter()
+                    .all(|row| layout.put_state(widths, row, &mut out))
+            };
+            // Each column at the narrowest width holding every row, the others at their widest.
+            let widest: Vec<u8> = layout
+                .ops
+                .iter()
+                .map(|&op| *widths_of(op).last().unwrap())
+                .collect();
+            let mut widths = widest.clone();
+            for (c, &op) in layout.ops.iter().enumerate() {
+                let narrowest = widths_of(op).iter().find(|&&w| {
+                    let mut at = widest.clone();
+                    at[c] = w;
+                    fits(&at)
+                });
+                widths[c] = *narrowest.expect("the widest holds every row");
+            }
+            let mut out = vec![0; Layout::state_len(&widths)];
+            for row in &rows {
+                assert!(layout.put_state(&widths, row, &mut out), "case {case}");
+                let mut back = vec![u64::MAX; row.len()];
+                layout.get_state(&widths, &out, &mut back);
+                assert_eq!(&back, row, "case {case} round {round} at {widths:?}");
+            }
+            for (c, &op) in layout.ops.iter().enumerate() {
+                if let Some(&narrower) = widths_of(op).iter().rev().find(|&&w| w < widths[c]) {
+                    let mut at = widths.clone();
+                    at[c] = narrower;
+                    assert!(!fits(&at), "case {case}: column {c} fits {narrower} bytes");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merges_run_holds_any_group_its_inputs_make() {
+    // Columns: COUNT(*)'s count, then SUM's count and value, MIN's count and value, and a
+    // float sum's words.
+    let aggs = [Agg::Count, Agg::SumInt, Agg::MinInt, Agg::SumFloat];
+    let layout = Layout::new(&aggs, &[false; 4]);
+    let runs = |each: &[[u8; 6]]| -> Vec<u8> {
+        let mut out = vec![0; 6];
+        layout.merged(each.concat().as_slice(), &mut out);
+        out
+    };
+    let narrow = [1, 1, 1, 1, 1, 16];
+    // A run's own widths hold what it holds.
+    assert_eq!(runs(&[narrow]), narrow);
+    // 16 runs: counts up to 4,080 and sums from -2,048 to 2,032 take 2 bytes; a MIN takes the
+    // widest run's.
+    assert_eq!(runs(&[narrow; 16]), [2, 2, 2, 2, 1, 16]);
+    // 255 + 65,535 takes 4 bytes; -128 - 32,768 too.
+    let two = [2, 2, 2, 2, 2, 16];
+    assert_eq!(runs(&[narrow, two]), [4, 4, 4, 4, 2, 16]);
+    // Past the most a count holds, or an i64 sum's range: the widest.
+    let wide = [8, 8, 8, 8, 8, 16];
+    assert_eq!(runs(&[wide, narrow]), [8, 8, 16, 8, 8, 16]);
+    let widest = [8, 8, 16, 8, 16, 16];
+    assert_eq!(runs(&[widest, narrow, widest]), widest);
+}
+
+#[test]
+fn a_header_gives_back_only_widths_its_columns_take() {
+    // Columns: the shared count, SUM, MIN and MAX's values, and the two float states' words.
+    let layout = Layout::new(&AGGS, &SHARED);
+    let widths = [2, 16, 1, 4, 16, 16];
+    let mut description = vec![0; 12];
+    layout.describe(&widths, &mut description);
+    let mut got = [0; 6];
+    assert!(layout.described(&description, &mut got));
+    assert_eq!(got, widths);
+    let bad = [
+        (0, Op::Sum.code(), "another column's kind"),
+        (1, 3, "a width no column takes"),
+        (1, 16, "a count at 16 bytes"),
+        (9, 8, "a float state's words at 8 bytes"),
+        (10, Op::Words(Agg::MinFloat).code(), "another float state"),
+    ];
+    for (at, byte, case) in bad {
+        let mut changed = description.clone();
+        changed[at] = byte;
+        assert!(!layout.described(&changed, &mut got), "{case}");
+    }
+    assert!(
+        !layout.described(&description[..10], &mut got),
+        "too few columns"
+    );
+}

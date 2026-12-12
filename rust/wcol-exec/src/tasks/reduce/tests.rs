@@ -361,7 +361,11 @@ fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
             };
             let (host, _) = compare(&format!("reducer_distinct_{i}"), run, &inputs);
             let spilled = run.spill == SPILLED.spill;
-            assert_eq!(!host.puts.is_empty(), spilled, "query {i}, spilled {spilled}");
+            assert_eq!(
+                !host.puts.is_empty(),
+                spilled,
+                "query {i}, spilled {spilled}"
+            );
         }
     }
 }

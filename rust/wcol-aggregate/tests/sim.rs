@@ -1208,13 +1208,20 @@ fn a_corrupt_run_fails_the_reducer() {
         run_tampered(c, vec![bytes.clone()], 3, 1_000, NEVER, tamper, AS_ASKED)
     };
     assert!(attempt(INTACT).is_ok());
-    // Run 0's first record, changed in place: the run keeps its length.
+    // Run 0's header or records, changed in place: the run keeps its length.
     fn key_len(b: &mut [u8], len: fn(usize, usize) -> usize) {
-        let row = 8 * Keys::Strings.schema().row_words();
-        let len = len(b.len(), row) as u32;
-        b[..4].copy_from_slice(&len.to_le_bytes());
+        let len = len(b.len(), state_bytes(b)) as u32;
+        b[HEADER..HEADER + 4].copy_from_slice(&len.to_le_bytes());
     }
-    let cases: [(Tamper, &str); 3] = [
+    let cases: [(Tamper, &str); 5] = [
+        (
+            |run, b| {
+                if run == 0 {
+                    b[5] ^= 1;
+                }
+            },
+            "a changed header",
+        ),
         (
             |run, b| {
                 if run == 0 {
@@ -1224,10 +1231,10 @@ fn a_corrupt_run_fails_the_reducer() {
             "a key longer than any",
         ),
         (
-            // Length, key, row and check: one byte more than the run holds.
+            // Header, then length, key, states and check: one byte more than the run holds.
             |run, b| {
                 if run == 0 {
-                    key_len(b, |len, row| len + 1 - 8 - row)
+                    key_len(b, |len, state| len + 1 - HEADER - 8 - state)
                 }
             },
             "a record past the run's end",
@@ -1235,10 +1242,20 @@ fn a_corrupt_run_fails_the_reducer() {
         (
             |run, b| {
                 if run == 0 {
-                    b[5] ^= 1;
+                    b[HEADER + 5] ^= 1;
                 }
             },
             "a changed bit that still parses",
+        ),
+        (
+            // Each record passes its check: only the order gives the second away.
+            |run, b| {
+                if run == 0 {
+                    let first = HEADER..HEADER + 8 + key_of(b) + state_bytes(b);
+                    b.copy_within(first.clone(), first.end);
+                }
+            },
+            "a record repeating the one before it",
         ),
     ];
     for (tamper, case) in cases {
@@ -1269,10 +1286,25 @@ fn a_corrupt_record_past_the_first_is_caught_in_the_merge() {
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
 }
 
+/// Bytes of a run's header for a schema of [`KINDS`]: its key framing and check, and two for
+/// each of its eight state columns (COUNT's count, each integer SUM and MAX's count and value,
+/// and the three float states).
+const HEADER: usize = 8 + 2 * 8;
+
+/// Bytes of a group's states in the run `b`, as its header's widths give them.
+fn state_bytes(b: &[u8]) -> usize {
+    b[4..HEADER - 4].chunks(2).map(|c| usize::from(c[1])).sum()
+}
+
+/// The length of the key of the first record of `b`, a run of keys that vary.
+fn key_of(b: &[u8]) -> usize {
+    u32::from_le_bytes(b[HEADER..HEADER + 4].try_into().unwrap()) as usize
+}
+
 #[test]
 fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
-    // Numeric records, every one the length of a block: each read is one whole record, so a
-    // replayed one passes its check and only its order gives it away.
+    // Numeric records through blocks of a longest record: a read from an earlier offset gives
+    // bytes that fail their record's check, or, were they a record's, its order.
     let record = Config::min_io_bytes(&Keys::Numeric.schema());
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
@@ -1290,10 +1322,10 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
         )
     };
     assert!(attempt(AS_ASKED).is_ok());
-    // Run 0's third record read as its second again.
+    // Run 0's reads after its second read the second's bytes again.
     let replay: ReadAt = |run, offset| {
         let record = Config::min_io_bytes(&Keys::Numeric.schema());
-        match run == 0 && offset == 2 * record {
+        match run == 0 && offset > record {
             true => record,
             false => offset,
         }
@@ -2032,6 +2064,9 @@ fn widening_columns_match_the_oracle_through_grants_and_refusals() {
                     groups < expect.len() || pool < isize::MAX,
                     "{case}"
                 );
+                // Tables of 40 groups spill runs at many widths, which passes merge into runs
+                // at widths of their own.
+                assert!(groups > 40 || stats.passes > 1, "{case}");
             }
         }
     }

@@ -180,13 +180,17 @@ fn ingest_groups(
     decode: &[&DecodeGroup],
     reads: &[&LogicalRead],
 ) -> Result<Vec<IngestGroup>, String> {
+    // A `SELECT *` late read lowers every column of every row group: some 24K reads.
+    let mut by_id = reads.to_vec();
+    by_id.sort_by_key(|read| read.id);
     let mut out = Vec::with_capacity(decode.len());
     for group in decode {
         let mut chunks: Vec<IngestGroupChunk> = Vec::with_capacity(group.reads.len());
         for read_id in &group.reads {
-            let read = reads
-                .iter()
-                .find(|read| read.id == *read_id)
+            let at = by_id.partition_point(|read| read.id < *read_id);
+            let read = by_id
+                .get(at)
+                .filter(|read| read.id == *read_id)
                 .ok_or_else(|| format!("the scan does not carry logical read {read_id}"))?;
             let length = u32::try_from(read.length).unwrap_or(u32::MAX);
             if let Some(chunk) = chunks.iter_mut().find(|chunk| chunk.column == read.column) {

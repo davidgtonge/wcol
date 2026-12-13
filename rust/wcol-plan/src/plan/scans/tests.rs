@@ -166,6 +166,11 @@ fn a_dictionary_read_folds_into_its_chunk_and_a_disagreeing_one_is_refused() {
     let pages = read(1, 5, 2, 5000, 1000);
     let groups = ingest_groups(&[&group], &[&dictionary, &pages]).unwrap();
     assert_eq!(
+        ingest_groups(&[&group], &[&pages, &dictionary]).unwrap(),
+        groups,
+        "reads are found by id, in whatever order the scan carries them"
+    );
+    assert_eq!(
         groups,
         vec![IngestGroup {
             row_group: 5,

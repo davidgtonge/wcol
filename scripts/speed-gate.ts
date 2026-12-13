@@ -31,8 +31,9 @@ const HINTS = { hashReducers: 4, targetGroupBytes: 65_536 };
 /** The queries that spill under `HINTS`, and five that do not: aggregates without groups, a
  * small group by, a string filter, a top-k that reads late, and a filtered string group by. */
 const QUERIES = ["Q2", "Q4", "Q7", "Q8", "Q9", "Q13", "Q16", "Q20", "Q23", "Q31", "Q32", "Q33", "Q37"];
-/** How much instructions may grow by. They repeat to about a millionth under cachegrind. */
-const INSTRUCTION_SLACK = 0.03;
+/** How much instructions may grow by. They repeat to about a millionth under cachegrind; at 3%
+ * Q32 passed its rank breaking ties by unpacking both keys again (+2.7% on 500k rows). */
+const INSTRUCTION_SLACK = 0.01;
 
 type Volume = { runs: number; records: number; bytes: number };
 

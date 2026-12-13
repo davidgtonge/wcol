@@ -13,6 +13,8 @@ npm run gate:speed -- --instructions      # CI
 npm run gate:speed                        # counters only, on any machine
 ```
 
+It runs on Node 22.18 or later, which runs TypeScript without `tsx`, so the job needs no `npm ci`.
+
 `scripts/speed-gate.ts` builds `native_bench` and runs 13 ClickBench queries on the committed
 `data/hits_subset_500k.parquet`:
 - Q4, Q8, Q9, Q13, Q16, Q31, Q32 and Q33, which spill;
@@ -36,7 +38,7 @@ pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
 | `key_bytes_built`, `keys_hashed` | timed run | 0 |
 | `frame_bytes`: what combiners send to reducers | timed run | 0 |
 | `host_copy_bytes`: the host's copies of reads and inputs | timed run | 0 |
-| `instructions`: the whole process under `valgrind --tool=cachegrind` | one process a query | 3% |
+| `instructions`: the whole process under `valgrind --tool=cachegrind` | one process a query | 1% |
 
 - **What fails.** A value fails when it grows past its slack, or when the baseline lacks it. A
   smaller value passes, and the gate lists it.
@@ -44,7 +46,14 @@ pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
 - **Exact counters.** Volumes and counts of work have none: they repeat exactly, so any growth
   is a change in what the engine does.
 - **Instructions.** Each count covers one process: the footer read, planning, the counted run
-  and the timed run.
+  and the timed run. Their noise is about a millionth, so 1% is far above it. At 3%, the rank
+  regression below passed.
+
+## Cost
+
+On an M4, the counters take 1–3 s for the 13 queries, and cachegrind 44 s. CI's job also
+builds `native_bench` in release, with its dependencies cached. The job runs beside `check`, so
+it adds runner minutes, not waiting.
 
 ## Why it does not flake
 
@@ -74,8 +83,24 @@ pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
 - **Data moved:** more bytes decompressed, materialized, built into keys, sent in frames or
   copied by the host.
 - **Memory:** more peak engine memory, more reserved, more allocations.
-- **CPU work:** more instructions. For example, Q32's rank breaking ties by unpacking both keys
-  again: every Q32 count is 1, so every comparison is a tie.
+- **CPU work:** more instructions.
+
+Two deliberate regressions were tried on 2026-12-13, at `compact-table` 7c23bfb. The instruction
+counts here are arm64's.
+
+- **Tables counted at twice their bytes** (`target_bytes` in `wcol-exec`'s reducer config). The
+  tables plan half the groups. 21 values failed, on Mac and Linux alike:
+  - spill runs doubled: Q4 and Q8 from 8 to 20, Q31 from 24 to 48, Q32 from 197 to 397;
+  - spilled bytes grew 25% on Q4, Q8 and Q9;
+  - Q32's peak memory grew 69%;
+  - allocations grew 4–35%.
+
+  Instructions grew at most 0.6%: on 500k rows, spill costs little CPU. Only the counters catch
+  it.
+- **59265c4 reverted, so rank ties unpack both keys again.** Every Q32 count is 1, so every
+  comparison is a tie. Instructions grew 2.72% on Q32 and 1.72% on Q31, and both failed.
+  - The revert also cut Q4, Q8 and Q9 by 3–4%. 59265c4's `Fixed::unpack` costs those queries
+    instructions, at least on arm64.
 
 ## What it does not catch
 

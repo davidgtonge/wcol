@@ -149,12 +149,15 @@ impl Fixed {
 
     /// Write the canonical key that `packed` holds at the start of `out`.
     fn unpack(&self, packed: &[u8], out: &mut [u8]) {
-        let mut to = 0;
-        for (i, f) in self.fields().iter().enumerate() {
-            let canonical = usize::from(f.canonical);
-            let word = self.field(packed, i).to_be_bytes();
-            copy_short(&mut out[to..to + canonical], &word[8 - canonical..]);
-            to += canonical;
+        let (mut at, mut to) = (0, 0);
+        for &f in self.fields() {
+            let kept = &packed[at..at + usize::from(f.packed)];
+            let field = &mut out[to..to + usize::from(f.canonical)];
+            let (dropped, rest) = field.split_at_mut(usize::from(f.canonical - f.packed));
+            dropped.fill(f.fill(kept));
+            rest.copy_from_slice(kept);
+            at += kept.len();
+            to += field.len();
         }
     }
 }

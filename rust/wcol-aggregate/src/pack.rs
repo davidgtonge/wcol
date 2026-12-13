@@ -130,7 +130,8 @@ impl Fixed {
             if dropped.iter().any(|&b| b != fill) {
                 return None;
             }
-            out[to..to + kept.len()].copy_from_slice(kept);
+            // A field is at most 8 bytes: a library call costs more than the copy.
+            copy_short(&mut out[to..to + kept.len()], kept);
             at += field.len();
             to += kept.len();
         }

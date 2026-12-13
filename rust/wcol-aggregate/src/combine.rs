@@ -25,7 +25,7 @@ use crate::frame::{self, FrameStats, Label, Rows};
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, Group, GroupTable, Refused, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, Refused, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -539,25 +539,15 @@ impl Combiner {
         let Some(table) = self.table.as_mut() else {
             return Err(CombineError::Internal("group ids are for local combining"));
         };
-        let mut grouped = n;
-        for (i, id) in ids[..n].iter_mut().enumerate() {
-            let key = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-            *id = match group(table, key) {
-                Ok(Group::Old(id)) => {
-                    self.stats.updated += 1;
-                    id as u32
-                }
-                Ok(Group::New(id)) => {
-                    self.stats.inserted += 1;
-                    id as u32
-                }
-                Err(Refused::Full(_)) => {
-                    grouped = i;
-                    break;
-                }
-                Err(Refused::Unproven) => return Err(CombineError::Agg(AggError::Unproven)),
-            };
-        }
+        let before = table.len();
+        let key = |i: usize| &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
+        let grouped = match group(table, key, &mut ids[..n]) {
+            (_, Some(Refused::Unproven)) => return Err(CombineError::Agg(AggError::Unproven)),
+            (grouped, _) => grouped,
+        };
+        let inserted = table.len() - before;
+        self.stats.inserted += inserted as u64;
+        self.stats.updated += (grouped - inserted) as u64;
         table.fill_states();
         Ok(grouped)
     }

@@ -343,13 +343,18 @@ fn runs(inputs: usize, resident: Option<usize>) -> Source {
 }
 
 /// Output the resident groups, none of which spilled: a final pass over the table. Pairs go in
-/// key order, so that each group's pairs are adjacent and fold. Groups are already whole, so
-/// they go in table order, a rank having cut them first without sorting them all.
+/// key order, so that each group's pairs are adjacent and fold, unless the pairs have no group
+/// parts: then they are all of the one group, and fold in table order. Groups are already
+/// whole, so they go in table order, a rank having cut them first without sorting them all.
 pub(crate) fn output_table(r: &mut Reducer) {
     let sink = match r.config.schema.keys() {
         Keys::Pairs { .. } => {
             r.charge(crate::Charge::Finalize);
-            sort_groups(&r.table, &mut r.ws.order);
+            if r.config.schema.group_layout().fixed() == 0 {
+                table_order(&mut r.ws.order[..r.table.len()]);
+            } else {
+                sort_groups(&r.table, &mut r.ws.order);
+            }
             output_sink(r)
         }
         Keys::Groups(_) => {
@@ -964,12 +969,12 @@ enum Held {
 /// canonical.
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
-    let (schema, mut unpacked) = (&r.config.schema, [0; MAX_FIXED]);
-    let key = &r.ws.held.key[..held];
+    let mut unpacked = [0; MAX_FIXED];
+    let (schema, ws) = (&r.config.schema, &mut r.ws);
     // Only pairs fold: any other key goes as it is stored.
     let pair = schema
         .pairs()
-        .then(|| schema.packing().unpack(key, &mut unpacked));
+        .then(|| schema.packing().unpack(&ws.held.key[..held], &mut unpacked));
     let value_at = pair.and_then(|pair| schema.pair_value_at(pair));
     let (Sink::Output { folded, .. }, Some(value_at), Some(pair)) = (m.sink, value_at, pair) else {
         let put = put(r, m, Held::Merged(held))?;
@@ -978,26 +983,47 @@ fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
         }
         return Ok(put);
     };
-    let same = folded == Some(value_at) && r.ws.folded.key[..value_at] == pair[..value_at];
-    if let Some(folded) = folded.filter(|_| !same) {
-        if !put(r, m, Held::Folded(folded))? {
-            return Ok(false);
+    let same = folded == Some(value_at) && ws.folded.key[..value_at] == pair[..value_at];
+    match folded.filter(|_| !same) {
+        None => {
+            let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
+            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, same)?;
         }
-    }
-    let (ws, schema) = (&mut r.ws, &r.config.schema);
-    let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
-    let held = &mut ws.held.row;
-    fold::contribute(schema, pair, value_at, held);
-    let (held, sketches) = (&ws.held.row, ws.held.sketches.bytes());
-    if same {
-        merge_into(schema.aggs(), &mut ws.folded, held, sketches)?;
-    } else {
-        ws.folded.key[..value_at].copy_from_slice(&pair[..value_at]);
-        hold(schema.aggs(), &mut ws.folded, held, sketches)?;
+        Some(folded) => {
+            // The folded group goes first, which takes the whole reducer: the pair is unpacked
+            // again after it, once a group rather than once a pair.
+            if !put(r, m, Held::Folded(folded))? {
+                return Ok(false);
+            }
+            let (schema, ws) = (&r.config.schema, &mut r.ws);
+            let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
+            let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
+            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, false)?;
+        }
     }
     m.held = None;
     set_folded(m, Some(value_at));
     Ok(true)
+}
+
+/// Fold `pair`, a held pair unpacked with its row `row`, into the folded group when `same`,
+/// else start the folded group with it.
+fn fold_pair(
+    schema: &Schema,
+    pair: &[u8],
+    value_at: usize,
+    row: &mut [u64],
+    sketches: &[u8],
+    folded: &mut Group,
+    same: bool,
+) -> Result<(), Error> {
+    fold::contribute(schema, pair, value_at, row);
+    if same {
+        merge_into(schema.aggs(), folded, row, sketches)
+    } else {
+        folded.key[..value_at].copy_from_slice(&pair[..value_at]);
+        hold(schema.aggs(), folded, row, sketches)
+    }
 }
 
 fn set_folded(m: &mut Merge, to: Option<usize>) {

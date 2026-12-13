@@ -293,7 +293,10 @@ impl DictCache {
         self.kind = DictKind::Off;
     }
 
-    fn probe(&self, dicts: &DictKeys<'_>, row: usize) -> Option<Probe> {
+    /// The tag of `row`'s dictionary-id tuple, read from the ids alone, without touching the
+    /// cache: equal tags are equal tuples, so a row whose tag repeats the last row's needs no
+    /// [`Self::probe`].
+    fn tag(&self, dicts: &DictKeys<'_>, row: usize) -> Option<u128> {
         let mut ids = [0u32; MAX_PARTS];
         for (k, id) in ids.iter_mut().enumerate().take(dicts.n) {
             if dicts.nulls[k][row] == 0 {
@@ -303,23 +306,26 @@ impl DictCache {
         }
         match &self.kind {
             DictKind::Off => None,
-            DictKind::Dense { cards, slots } => {
-                let at = dense_index(cards, self.n, &ids)?;
-                Some(Probe {
-                    at,
-                    tag: at as u128,
-                    slot: slots[at],
-                })
-            }
+            DictKind::Dense { cards, .. } => dense_index(cards, self.n, &ids).map(|at| at as u128),
+            DictKind::Hash { .. } => Some(pack_ids(&ids, self.n)),
+        }
+    }
+
+    /// The cache's slot for the tuple tagged `tag` ([`Self::tag`]).
+    fn probe(&self, tag: u128) -> Option<Probe> {
+        match &self.kind {
+            DictKind::Off => None,
+            DictKind::Dense { slots, .. } => Some(Probe {
+                at: tag as usize,
+                tag,
+                slot: slots[tag as usize],
+            }),
             DictKind::Hash {
                 packed,
                 slots,
                 mask,
                 ..
-            } => {
-                let tag = pack_ids(&ids, self.n);
-                hash_probe(tag, packed, slots, *mask)
-            }
+            } => hash_probe(tag, packed, slots, *mask),
         }
     }
 
@@ -1023,15 +1029,16 @@ impl Keyed {
         while let Some(row) = kept.next(&self.kept) {
             self.stats.rows += 1;
             if self.cache.is_on() {
-                if let Some(keys) = dicts.as_ref() {
-                    if let Some(probe) = self.cache.probe(keys, row) {
-                        if last_tag == Some(probe.tag) && last_ref != NO_KEY {
-                            self.stats.dict_hits += 1;
-                            (self.refs[row], self.groups[row]) = (last_ref, last_group);
-                            last_was_dict = true;
-                            continue;
-                        }
-                        last_tag = Some(probe.tag);
+                if let Some(tag) = dicts.as_ref().and_then(|keys| self.cache.tag(keys, row)) {
+                    // A run of one tuple, common in sorted files, takes the run's key unprobed.
+                    if last_tag == Some(tag) && last_ref != NO_KEY {
+                        self.stats.dict_hits += 1;
+                        (self.refs[row], self.groups[row]) = (last_ref, last_group);
+                        last_was_dict = true;
+                        continue;
+                    }
+                    if let Some(probe) = self.cache.probe(tag) {
+                        last_tag = Some(tag);
                         match probe.slot {
                             Slot::Group { segment, id } if segment >= self.live_from => {
                                 self.stats.dict_hits += 1;

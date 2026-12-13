@@ -988,11 +988,6 @@ impl ChunkReader {
         let present = &mut present[filled..filled + rows];
         if !matches!(page.kernel, crate::state::PageKernel::Materialize) {
             let materialize = page.kernel.materialize();
-            let ids_out = if cx.plan.materialize {
-                Some(&mut ids[filled..])
-            } else {
-                None
-            };
             let read = match page.kernel {
                 crate::state::PageKernel::PlainInt64Eq { .. }
                 | crate::state::PageKernel::PlainInt64Gt { .. } => {
@@ -1016,7 +1011,8 @@ impl ChunkReader {
                     present,
                     filled,
                     cx.selection.as_deref_mut(),
-                    ids_out,
+                    // Only a page of ids has room for them: `UndeclaredIds` above.
+                    cx.plan.materialize.then(|| &mut ids[filled..]),
                     accept.expect("dictionary kernel without a dictionary"),
                     cx.counters.as_deref_mut(),
                 )?,
@@ -1059,14 +1055,27 @@ impl ChunkReader {
                     cx.counters.as_deref_mut(),
                 )?,
             };
+            // A page of ids in a batch of numbers' values: the ids kept become values, as the
+            // read path resolves them.
+            let dictionary = matches!(page.kernel, crate::state::PageKernel::DictFilter { .. });
+            let resolved = dictionary && cx.plan.materialize && *mode == Mode::Values;
+            if resolved {
+                resolve(
+                    (&ids[filled..filled + read], &present[..read]),
+                    entries(),
+                    values,
+                    filled,
+                );
+            }
             self.phase = Phase::Reading(page);
-            // Only the PLAIN integer kernels write values, and only when they are kept.
-            let plain = !matches!(
-                page.kernel,
-                crate::state::PageKernel::DictFilter { .. }
-                    | crate::state::PageKernel::PlainBytes { .. }
-            );
-            if let Some(c) = cx.counters.as_mut().filter(|_| plain && materialize) {
+            // The PLAIN integer kernels write values, and only when they are kept.
+            let plain =
+                !dictionary && !matches!(page.kernel, crate::state::PageKernel::PlainBytes { .. });
+            if let Some(c) = cx
+                .counters
+                .as_mut()
+                .filter(|_| (plain && materialize) || resolved)
+            {
                 c.value_bytes += number_bytes(values, read);
             }
             return match read {

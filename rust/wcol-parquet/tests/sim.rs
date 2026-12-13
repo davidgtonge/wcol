@@ -1140,7 +1140,8 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         let groups = cuts
             .windows(2)
             .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
-        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let listing = file::listing(&mut rng);
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random, listing);
         let order: Vec<usize> = (0..cuts.len() - 1).collect();
         let filter = match rng.one_in(2) {
             true => ColumnRole::FilterMask,
@@ -1186,15 +1187,17 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         };
         let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
         let mut kept = Vec::with_capacity(rows);
+        // The filtered column's values are kept only when it is materialized too.
+        let filtered_only = usize::from(filter == ColumnRole::FilterMask);
         let counters = fused(&mut rng, layouts.len(), &mut |batch| {
             let words = batch.selection().expect("a fused scan selects");
             kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
-            for (k, ours) in got.iter_mut().enumerate().skip(1) {
+            for (k, ours) in got.iter_mut().enumerate().skip(filtered_only) {
                 rows::append(ours, batch.column(k, k as u32, 0));
             }
         });
         assert_eq!(kept, keep, "seed {seed}");
-        for (k, &(physical, _)) in layouts.iter().enumerate().skip(1) {
+        for (k, &(physical, _)) in layouts.iter().enumerate().skip(filtered_only) {
             let truth = &truths[k];
             let truth: Vec<Option<Value>> = (0..rows)
                 .filter(|&r| keep[r])
@@ -1279,7 +1282,13 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
         let groups = cuts
             .windows(2)
             .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
-        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let file = file::groups_of(
+            &mut rng,
+            &layouts,
+            groups.collect(),
+            Pages::Random,
+            file::Listing::Nothing,
+        );
         let kept_by_group: Vec<Vec<u64>> = cuts
             .windows(2)
             .map(|cut| {

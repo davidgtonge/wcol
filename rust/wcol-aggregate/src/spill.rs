@@ -61,6 +61,7 @@
 use core::cmp::Ordering;
 
 use crate::agg::{self, merge_row, Agg, AggError};
+use crate::bytes::copy_short;
 use crate::fold;
 use crate::frame;
 use crate::heap::{sift_down, sift_up};
@@ -186,7 +187,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then) -> Result<(), Error> {
         return start_pass(r, then);
     }
     r.charge(crate::Charge::Finalize);
-    sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
+    sort_groups(&r.table, &mut r.ws.order);
     let at = widths_at(r, r.config.fan_in);
     r.table.states().widths(&mut r.ws.widths[at]);
     r.stats.spill.spilled.runs += 1;
@@ -321,7 +322,7 @@ pub(crate) fn open_pass(r: &mut Reducer, then: Then) -> Result<(), Error> {
         }
         true => {
             r.charge(crate::Charge::Finalize);
-            sort_groups(&r.table, &mut r.ws.order[..r.table.len()]);
+            sort_groups(&r.table, &mut r.ws.order);
             (output_sink(r), Some(0))
         }
     };
@@ -345,11 +346,10 @@ fn runs(inputs: usize, resident: Option<usize>) -> Source {
 /// key order, so that each group's pairs are adjacent and fold. Groups are already whole, so
 /// they go in table order, a rank having cut them first without sorting them all.
 pub(crate) fn output_table(r: &mut Reducer) {
-    let n = r.table.len();
     let sink = match r.config.schema.keys() {
         Keys::Pairs { .. } => {
             r.charge(crate::Charge::Finalize);
-            sort_groups(&r.table, &mut r.ws.order[..n]);
+            sort_groups(&r.table, &mut r.ws.order);
             output_sink(r)
         }
         Keys::Groups(_) => {
@@ -1165,9 +1165,43 @@ fn new_run(r: &mut Reducer) -> Run {
     Run { id, bytes: 0 }
 }
 
+/// Words of `ws.order` a group: while sorting, each group's sort word as two; after, its id.
+pub(crate) const ORDER_WORDS: usize = 2;
+
+/// Put the table's group ids in key order at the start of `order`, which holds [`ORDER_WORDS`]
+/// a group. Each group sorts as one word: its key's first 8 bytes, big-endian and zero-padded,
+/// with its id in the low bits the ids need. Keys order as bytes ([`key::cmp`]), so words that
+/// differ above the ids order their keys, and comparing them reads no key: on a table larger
+/// than the cache, reading two keys a comparison is two misses. Only groups whose words tie
+/// above the ids compare their keys.
 fn sort_groups(t: &GroupTable, order: &mut [u32]) {
-    table_order(order);
-    order.sort_unstable_by(|&a, &b| key::cmp(t.key(a as usize), t.key(b as usize)));
+    let n = t.len();
+    let ids = u64::MAX >> (u64::BITS - (usize::BITS - (n.max(2) - 1).leading_zeros()));
+    let (words, _) = order[..ORDER_WORDS * n].as_chunks_mut::<ORDER_WORDS>();
+    for (id, word) in words.iter_mut().enumerate() {
+        let w = (prefix(t.key(id)) & !ids) | id as u64;
+        *word = [(w >> 32) as u32, w as u32];
+    }
+    let word = |w: &[u32; ORDER_WORDS]| (u64::from(w[0]) << 32) | u64::from(w[1]);
+    words.sort_unstable_by_key(word);
+    let id = |w: &[u32; ORDER_WORDS]| (word(w) & ids) as usize;
+    for tied in words.chunk_by_mut(|a, b| (word(a) ^ word(b)) & !ids == 0) {
+        if tied.len() > 1 {
+            tied.sort_unstable_by(|a, b| key::cmp(t.key(id(a)), t.key(id(b))));
+        }
+    }
+    // Id `i` lands in word `i / 2`, which step `i / 2` has already read.
+    for i in 0..n {
+        order[i] = order[ORDER_WORDS * i + 1] & ids as u32;
+    }
+}
+
+/// A key's first 8 bytes as a big-endian word, zero-padded: a shorter key orders first among
+/// those it begins, as [`key::cmp`] has it, and ties there are broken by the whole keys.
+fn prefix(key: &[u8]) -> u64 {
+    let (mut word, n) = ([0; 8], key.len().min(8));
+    copy_short(&mut word[..n], &key[..n]);
+    u64::from_be_bytes(word)
 }
 
 fn table_order(order: &mut [u32]) {
@@ -1181,7 +1215,41 @@ mod tests {
     use crate::testutil::hll::Hll;
 
     use super::*;
+    use crate::pack::CANONICAL;
     use crate::sketch::Slot;
+    use crate::testutil::{open, upsert, Groups, Rng};
+
+    #[test]
+    fn groups_sort_as_their_keys_do() {
+        // Few byte values and a shared 8-byte start: words tie above the ids, and short keys
+        // begin longer ones. Sizes about powers of two change the bits the ids take.
+        let mut rng = Rng::new(5);
+        for n in [1, 2, 3, 4, 5, 255, 256, 257, 1000] {
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            while keys.len() < n {
+                let len = rng.below(14) as usize;
+                let mut key: Vec<u8> = (0..len).map(|_| rng.below(3) as u8).collect();
+                if rng.below(2) == 0 {
+                    key = [b"shared-8".as_slice(), &key].concat();
+                }
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            let mut rows = Groups::new(1);
+            for key in &keys {
+                rows.push(key, &[1]);
+            }
+            let mut t = open(n, n * 64 + 64, 0, &[Agg::Count], &CANONICAL).unwrap();
+            upsert(&mut t, rows.all()).unwrap();
+            let mut order = vec![0; ORDER_WORDS * n];
+            sort_groups(&t, &mut order);
+            let got: Vec<&[u8]> = order[..n].iter().map(|&id| t.key(id as usize)).collect();
+            let mut expect: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            expect.sort_by(|a, b| key::cmp(a, b));
+            assert_eq!(got, expect, "{n} groups");
+        }
+    }
 
     /// Runs of these sizes, oldest first, with ids from 0.
     fn runs(sizes: &[u64]) -> Vec<Run> {

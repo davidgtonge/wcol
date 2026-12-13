@@ -762,8 +762,8 @@ struct Workspace {
     /// The groups of a decoded slice's rows ([`upsert`]).
     ids: Box<[u32]>,
     sink: Arena,
-    /// Resident group ids: sorted by key while spilling and to output pairs, in table order to
-    /// output groups.
+    /// Resident group ids, [`spill::ORDER_WORDS`] words a group: sorted by key while spilling and
+    /// to output pairs, in table order to output groups.
     order: Box<[u32]>,
     /// One spill write: a block, after its run's header for a run's first. Empty until the
     /// first spill.
@@ -902,7 +902,7 @@ impl Reducer {
             rows: filled(dims.slice_words, 0)?,
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
-            order: filled(groups, 0)?,
+            order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
             spill: Box::default(),
             merge: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,
@@ -949,7 +949,7 @@ impl Reducer {
         let mut table = self.released.unwrap_or_else(|| self.table_memory());
         table.order = table::Bytes {
             allocated: 4 * self.ws.order.len() as u64,
-            live: 4 * table.groups,
+            live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
         ReduceStats {
             table,
@@ -1181,7 +1181,7 @@ fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
             let oom = |_| Error::OutOfMemory;
             table::shrink_groups(&mut r.table, groups).map_err(oom)?;
             r.ws.order = Box::default();
-            r.ws.order = filled(groups, 0).map_err(oom)?;
+            r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
         }
         None => reopen(r)?,
     }
@@ -1194,7 +1194,7 @@ fn reopen(r: &mut Reducer) -> Result<(), Error> {
     table::release(&mut r.table).map_err(oom)?;
     let (groups, keys, sketches) = opening(&r.config, &r.config.schema);
     r.ws.order = Box::default();
-    r.ws.order = filled(groups, 0).map_err(oom)?;
+    r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
     for (part, to) in [
         (Part::Groups, groups),
         (Part::Keys, keys),
@@ -1228,8 +1228,11 @@ fn widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     Ok(())
 }
 
+/// The bytes of `ws.order` a group.
+const ORDER_BYTES: usize = spill::ORDER_WORDS * size_of::<u32>();
+
 /// The largest buffer growing `part` from `n` holds beside its new one: the table's, its widest
-/// state column `column` bytes a group, or for groups `ws.order`'s, an id a group.
+/// state column `column` bytes a group, or for groups `ws.order`'s ([`ORDER_BYTES`] a group).
 fn old_buffer(
     part: Part,
     n: usize,
@@ -1237,14 +1240,14 @@ fn old_buffer(
     packing: &pack::Packing,
 ) -> Result<usize, ConfigError> {
     let order = match part {
-        Part::Groups => mul(n, size_of::<u32>())?,
+        Part::Groups => mul(n, ORDER_BYTES)?,
         Part::Keys | Part::Sketches => 0,
     };
     Ok(table::largest_buffer(part, n, column, packing)?.max(order))
 }
 
-/// Grow the table's `part` to `to`, as the host granted, with `ws.order`, which holds an id
-/// per group.
+/// Grow the table's `part` to `to`, as the host granted, with `ws.order`, which holds
+/// [`spill::ORDER_WORDS`] words a group.
 fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     r.charge(Charge::Grow);
     let oom = |_| Error::OutOfMemory;
@@ -1252,7 +1255,7 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     // the reducer consistent.
     if part == Part::Groups {
         let t0 = table::grow_tick();
-        lengthen(&mut r.ws.order, to, 0).map_err(oom)?;
+        lengthen(&mut r.ws.order, to * spill::ORDER_WORDS, 0).map_err(oom)?;
         r.stats.grow_reserve_ns += table::grow_elapsed(t0);
     }
     let ns = table::grow(&mut r.table, part, to).map_err(oom)?;
@@ -1294,7 +1297,7 @@ fn held(
     let (groups, keys, sketches) = table;
     let packing = config.schema.packing();
     let table = table::bytes_for(groups, keys, sketches, state_bytes, packing)?;
-    add(table, mul(groups, size_of::<u32>())?)
+    add(table, mul(groups, ORDER_BYTES)?)
 }
 
 /// The most bytes the table and `ws.order` hold: the config's size with every column of its

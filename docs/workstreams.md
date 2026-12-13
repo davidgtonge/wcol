@@ -253,6 +253,7 @@ a new profile of Q23 are a separate measurement.
 
 The native table target (`reducer_target`): a native host's reducers share three quarters of
 its budget, so a reducer's target is 16 MiB at 2 GiB with 128 reducers and 24 MiB at 4 GiB.
+(Replaced on 2026-12-12 by each table's share of the pool, `docs/native-host.md` section 6.)
 Against `34b38e8` at 4 GiB on all 33 queries (four alternating rounds), Q16 went from 3.4 to
 2.0 s, Q9 from 3.1 to 2.6 s, and spill from 13,861 to 11,748 MiB. Q32 seemed 15% slower, but
 one binary at 16 and 24 MiB in alternating pairs had 24 MiB faster in all three (medians 17.0

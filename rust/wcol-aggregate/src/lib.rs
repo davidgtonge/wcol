@@ -865,6 +865,12 @@ impl Reducer {
         bytes(config, &d, floor_held(config)?, 0, FLOOR_MERGE_BLOCKS)
     }
 
+    /// The old buffer a growth or a widening of `config`'s table holds beside its new one, at
+    /// its largest: within [`Reducer::bytes_for`], held only while the table moves.
+    pub fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
+        growth_bytes(config)
+    }
+
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
     /// [`Reducer::floor_bytes`] alike: `keep` counts to cut resident groups, and `keep` groups
     /// with their records' arena for a final pass over complete ones ([`rank`]). 0 without a

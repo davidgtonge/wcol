@@ -104,19 +104,15 @@ fn a_row_count_fallback_estimate_is_capped_at_the_host_limit() {
 }
 
 #[test]
-fn a_native_hosts_reducers_share_three_quarters_of_its_memory() {
-    const MIB: u64 = 1024 * 1024;
-    let host = |memory| HashAggregateConfig {
-        host_memory: memory,
+fn a_reducers_target_is_planned_unless_the_host_sizes_its_table() {
+    let tables = |tables| HashAggregateConfig {
+        tables,
         ..HashAggregateConfig::default()
     };
     // On Workers each reducer has its own isolate, and the planned target.
-    assert_eq!(reducer_target(&host(None), 128), 16 * MIB);
-    // 4 GiB over 128 reducers: 3 GiB of tables, 24 MiB each.
-    assert_eq!(reducer_target(&host(Some(4096 * MIB)), 128), 24 * MIB);
-    // 2 GiB's share, 12 MiB, is less than the planned target, which stays.
-    assert_eq!(reducer_target(&host(Some(2048 * MIB)), 128), 16 * MIB);
-    assert_eq!(reducer_target(&host(Some(4096 * MIB)), 16), 192 * MIB);
+    assert_eq!(reducer_target(&tables(Tables::Planned)), 16 << 20);
+    // The native host lowers it to each table's share when it opens the graph.
+    assert_eq!(reducer_target(&tables(Tables::HostShare)), u64::MAX);
 }
 
 #[test]

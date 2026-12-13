@@ -8,11 +8,16 @@ pub mod frames;
 pub mod program;
 mod spill;
 
-pub use config::{combiner_config, config, folded, frame_bytes, schema, task_bytes, Unsupported};
+pub use config::{
+    combiner_config, config, folded, frame_bytes, schema, share_target, task_bytes, SharedTable,
+    Unsupported,
+};
 pub(crate) use config::{sized_config, Output};
 pub(crate) use spill::{Next, Spill};
+/// The reducer's config, which [`config`] gives and [`share_target`] sizes.
+pub use wcol_aggregate::Config;
 
-use wcol_aggregate::{Config, Event, Op, Reducer};
+use wcol_aggregate::{Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{

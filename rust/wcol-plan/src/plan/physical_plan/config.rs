@@ -60,10 +60,9 @@ pub struct HashAggregateConfig {
     pub target_group_bytes: u64,
     /// Refuse the reducer once accounted group state exceeds this. Must be at least the target.
     pub hard_group_bytes: u64,
-    /// The engine memory a native host runs a graph in, shared by all its reducers; `None` on
-    /// Workers, where each reducer has an isolate of its own. It raises each reducer's target
-    /// to its share of the host's tables ([`reducer_target`]), not the reducer count.
-    pub host_memory: Option<u64>,
+    /// Who sizes a reducer's table: the plan, or the host when it opens the graph
+    /// ([`reducer_target`]). Not the reducer count.
+    pub tables: Tables,
     /// The most reducers the planner picks on its own; it refuses the plan instead of going
     /// past this. An explicit `reducers` is bounded only by the stream limit. At least 1.
     pub max_reducers: u32,
@@ -103,7 +102,7 @@ impl Default for HashAggregateConfig {
         Self {
             target_group_bytes: 16 * 1024 * 1024,
             hard_group_bytes: 32 * 1024 * 1024,
-            host_memory: None,
+            tables: Tables::Planned,
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
@@ -190,20 +189,25 @@ pub fn hash_reducer_count(
     Ok(reducers)
 }
 
-/// The part of a native host's memory its reducers' tables may fill, in quarters; the rest
-/// holds scans, combiners, slots and merge blocks. On full hits at 4 GiB and 128 reducers
-/// (2026-12-11), three quarters, 24 MiB a table, ran Q16 in 2.1 s against 3.5 s at the
-/// default 16 MiB and Q9 8% faster, neither spilling; the whole budget, 32 MiB a table, drew
-/// refusals and ran Q32 and Q33 6% slower. Those two spilled the same bytes at all three.
-const HOST_TABLE_QUARTERS: u64 = 3;
+/// Who sizes a reducer's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tables {
+    /// The plan, to `target_group_bytes`: on Workers, where each reducer has an isolate of its
+    /// own, and in any job that fixes the target.
+    Planned,
+    /// The native host, to each table's even share of the memory it runs the graph in, when it
+    /// opens the graph (`docs/native-host.md` section 6): the plan gives no target of its own.
+    HostShare,
+}
 
-/// The spill target of each of a graph's `reducers` reducers: the planned target, or on a
-/// native host its even share of [`HOST_TABLE_QUARTERS`] of the host's memory, if that is more.
-pub fn reducer_target(hash: &HashAggregateConfig, reducers: u32) -> u64 {
-    let share = hash.host_memory.map_or(0, |memory| {
-        memory / 4 * HOST_TABLE_QUARTERS / u64::from(reducers.max(1))
-    });
-    hash.target_group_bytes.max(share)
+/// The spill target of a graph's reducers, and of the finaliser that merges their output: the
+/// planned target, or, where the host sizes the tables, the most a target can be, which the
+/// host lowers to each table's share.
+pub fn reducer_target(hash: &HashAggregateConfig) -> u64 {
+    match hash.tables {
+        Tables::Planned => hash.target_group_bytes,
+        Tables::HostShare => u64::MAX,
+    }
 }
 
 /// Estimated group state the gather plan may hold in one place. There every scan aggregates

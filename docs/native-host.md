@@ -416,12 +416,13 @@ fail first at an end gone (`Slot::take_task`,
 ### 5. Reads, claims and spill: I/O ownership
 
 - **Status:** built and tested, in `threads.rs` (`io`, the submission queue in
-  `State::submitted`, `Threads::io_places`) and `Task::run_until_blocked` (`Host::reserve`,
-  then the read taken, then `Host::submit`).
-- **Workers never block on reads.** Reads go to a small pool of I/O threads through a bounded
-  submission queue. Spill ops are served by the worker that steps the task, from the task's
-  spill file (below): a write usually lands in the OS page cache. Moving them to the I/O
-  threads would need the session to lend its spill and merge blocks across threads.
+  `State::submitted`, `Threads::io` and `Threads::io_places`) and `Task::run_until_blocked`
+  (`Host::reserve`, then the read or spill op taken, then `Host::submit`). Spill puts and reads
+  moved to the I/O threads on 2026-12-12 (workstream E, part one).
+- **Workers never block on reads or spill.** Reads and spill puts and reads go to one small
+  pool of I/O threads (`Threads::io`, four by default, `IO_THREADS`; `native_bench --io`)
+  through one bounded submission queue (`IO_PLACES`, 64). The task that offered the op waits
+  on it, and the worker runs another ready task; the completion queues the task again.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
   fills the place. No other worker can take the place in between.
@@ -440,8 +441,8 @@ fail first at an end gone (`Slot::take_task`,
   cancellation is confirmed.**
   - A failed or cancelled job waits for its outstanding I/O before dropping any session or
     buffer.
-  - This is what lets reads land in a scan's own buffers, without any other part of the task
-    being touched by another thread.
+  - This is what lets reads land in a scan's own buffers, and spill go from and to a reducer's
+    own blocks, without any other part of the task being touched by another thread.
 - **Reads:** `pread` on the job's file (`Source::File`), on an I/O thread, or inline on the
   single-thread executor. The scanner's read window bounds how many are in flight, as on
   Workers.
@@ -462,8 +463,7 @@ fail first at an end gone (`Slot::take_task`,
   - Each published output buffer is written and released at once, so no sink grows a buffer of
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
-  - It writes on the worker, as spill does. `native_job` gives a `Vec`, since a JSON root is
-    decoded whole.
+  - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
@@ -477,12 +477,22 @@ fail first at an end gone (`Slot::take_task`,
     time, so a run is one extent, read back by offset.
   - A put writes the reducer's write where it lies in its spill block
     (`Reducer::pending_write`), and a read lands in the reducer's merge block: no copy.
-  - The task's file goes when the task ends, and the directory when the run ends, or, by
-    `Drop`, when it fails. A task that never spills creates nothing.
+  - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
+    (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
+    file and offset, under the task (`Spill::put`, `Spill::read`), and lends the I/O thread the
+    block the op names (`spill::Lent`). The reducer cannot reach the block until the
+    completion is applied: the session steps no reducer while its spill op is pending
+    (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
+    needs no I/O, and completes on the worker.
+  - A task's file is created by the first put that reaches an I/O thread. The task's file goes
+    when the task ends, and the directory when the run ends, or, by `Drop`, when it fails. A
+    task that never spills creates nothing.
+  - The time each op is out, from its submission to its completion, is summed as the run's
+    `spill_wait` (`native_bench`'s `spill_wait_ms`).
 
 ### 6. Memory: a floor reserved at open, more on demand, each byte counted once
 
-- **Status:** the floor check is built: `run_native::check_budget(exec, budget)` sums every
+- **Status:** the floor check is built: `run_native::check_budget(exec, executor, budget)` sums every
   task's floor before any task opens, and refuses a graph over the budget with
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
   `native_run --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
@@ -515,7 +525,8 @@ fail first at an end gone (`Slot::take_task`,
   has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
   each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
-  16 workers. Its queues carry only tasks' buffers: a read lands in its scan's own.
+  16 workers, and its I/O submission queue's places. Its queues carry only tasks' buffers: a
+  read lands in its scan's own, and a spill op goes from and to its reducer's own blocks.
 - **A counted run checks every reservation.** Each task's heap is measured around its own
   calls (open, steps, completions), as edge buffers move between tasks in host code, and
   checked when it ends against what it held: its floor, its grants and the most temporary
@@ -585,11 +596,39 @@ row on the subsets, the worst spiller) is the case to measure first.
      typed error. The rest of the budget is the pool.
   2. **A reducer whose table fills sends `Grow` before it spills,** beside `Write`, `Read` and
      `Seal`. A table at its planned size spills without asking. On the native host that size
-     is the planner's target or the reducer's even share of three quarters of the budget,
-     whichever is more (`reducer_target`; the job body carries the budget as `hostMemory`).
-     With 128 reducers that is the 16 MiB target at 2 GiB and 24 MiB at 4 GiB. Before
-     2026-12-11 it was 16 MiB at any budget, so at 4 GiB WCOL held 2.5 GiB and spilled what
-     it spilled at 2 GiB.
+     is the table's share of the pool, sized when the host opens the graph (built 2026-12-12,
+     step 2 of the reducer memory plan):
+     - **Share** = (budget − floors − host − moves) ÷ tables, a pure function
+       (`memory::share`) of the planned floors, the host's own bytes, room for moves and the
+       count of tables, each reducer's and a merging finaliser's. A table's floor counts its
+       4,096-group opening table, not its share, so the floors come first.
+     - **Each table is sized to its share** (`reduce::share_target`, `run_native::reserve`):
+       the most groups whose growth past the planned floor fits the share, as
+       `Reducer::bytes_for` counts it less the move's old buffer (`Reducer::growth_bytes`). The
+       program's spill target is lowered to that table's bytes, and the floors are summed again
+       from the sized programs. A share too small for the least table leaves the table as
+       planned, asking for each growth from what the pool has free.
+     - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the
+       step that grows, within one run of the task on one worker, so at most one move a worker
+       is held at once. The host keeps room for that many of the largest: it sizes every table
+       at the share with no room for moves, takes the largest move, and sizes them again at
+       the share past that room. A table's move only shrinks with its share, so the room holds
+       the moves of the tables as sized. (A first build held each table's move inside its own
+       share. With 128 reducers that left a quarter of the pool idle, and Q32 at 4 GiB, whose
+       781K groups a reducer the planned 24 MiB held, spilled at 747K and took 12.1 s against
+       5.9.)
+     - So every table grown to its share, with a move on each worker, fits the pool: no growth
+       within a share is refused, whatever order the reducers grow in
+       (`every_reducer_grown_to_its_share_draws_no_refusal`,
+       `run_native_grows_each_table_to_its_share_and_spills_past_it`). Merge blocks past the
+       floor's come from what the pool has free, first come, first served: scans' floors once
+       they end, and shares not grown into.
+     - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
+       `reducer_target`), unless the job fixes `targetGroupBytes`, which the host then only
+       lowers to the share. Workers are unchanged: a Durable Object reserves its planned size.
+     - Before step 2 the size was the planner's target or an even share of three quarters of
+       the budget, whichever was more (`HOST_TABLE_QUARTERS`, removed), and before 2026-12-11,
+       16 MiB at any budget.
   3. **The host answers under the scheduler's lock,** with a pure function of the pool
      (`run_native/memory.rs`). The answer is applied before the task's next step, as
      completions are.
@@ -652,7 +691,8 @@ row on the subsets, the worst spiller) is the case to measure first.
   - Old blocks are freed before new ones are allocated, so a pass never holds both, and the
     per-task check holds (`clickbench_aggregates_finish_within_their_floors`, at a budget of
     the floors alone; `a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes`).
-  - Grants stay first come, first served between reducers. An equal cap per reducer on what
+  - Grants stay first come, first served between reducers, beneath each table's share (step
+    2, above). An equal cap per reducer on what
     it holds, (free + held) ÷ reducers asking, was built and measured, and not adopted (branch
     `claude/ws-g-fair-grants`): where the pool can fund only some doublings, an equal cap
     funds none and the memory sits idle. On full hits Q4 every one of its 128 refusals came

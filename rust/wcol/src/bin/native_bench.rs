@@ -4,10 +4,11 @@
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
-//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--hints '{"hashReducers": 4}'] \
-//!     [--memory BYTES]
+//!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--io 2] \
+//!     [--hints '{"hashReducers": 4}'] [--memory BYTES]
 //! ```
-//! `--threads N` runs the threaded executor on N workers; without it, or with 0, the
+//! `--threads N` runs the threaded executor on N workers, its reads and spill ops on `--io`
+//! I/O threads (the executor's default without it); without `--threads`, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
 //! request would carry them. With `--memory`, a graph runs within it: refused before any task
 //! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
@@ -31,7 +32,8 @@
 //!
 //!   `null` where the OS does not say: only macOS's is read.
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
-//!   most the host reserved, growths granted and refused, spilled bytes, workers' idle time,
+//!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
+//!   on their spill puts and reads, workers' idle time,
 //!   and where the time went: opening the sessions, steps by task kind, the host's copies on
 //!   edges, and the rest (scheduling, reads, spill, sinks).
 //!
@@ -80,7 +82,8 @@ fn parse_args() -> Result<Args, String> {
     let mut path = None;
     let mut runs = 3;
     let mut nodes = 1;
-    let mut executor = Executor::Single(Order::Tiers);
+    let mut workers = 0;
+    let mut io = None;
     let mut hints = Map::new();
     let mut budget = None;
     let number = |value: Option<String>, flag: &str| {
@@ -92,12 +95,8 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--runs" => runs = number(args.next(), "--runs")?,
             "--nodes" => nodes = number(args.next(), "--nodes")? as u32,
-            "--threads" => {
-                executor = match number(args.next(), "--threads")? {
-                    0 => Executor::Single(Order::Tiers),
-                    workers => Executor::Threads(Threads::new(workers)),
-                }
-            }
+            "--threads" => workers = number(args.next(), "--threads")?,
+            "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--hints" => {
                 hints = args
@@ -109,13 +108,23 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unexpected argument {other}")),
         }
     }
-    if runs == 0 || nodes == 0 {
-        return Err("--runs and --nodes must be positive".into());
+    if runs == 0 || nodes == 0 || io == Some(0) {
+        return Err("--runs, --nodes and --io must be positive".into());
     }
     let path = path.ok_or(
-        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--hints JSON] \
-         [--memory BYTES]",
+        "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--io N] \
+         [--hints JSON] [--memory BYTES]",
     )?;
+    let executor = match workers {
+        0 => Executor::Single(Order::Tiers),
+        workers => {
+            let threads = Threads::new(workers);
+            Executor::Threads(Threads {
+                io: io.unwrap_or(threads.io),
+                ..threads
+            })
+        }
+    };
     Ok(Args {
         path,
         runs,
@@ -204,7 +213,7 @@ fn counted(
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
-    let body = json_body("hits", sql, ROW_CAP, args.budget, &args.hints);
+    let body = json_body("hits", sql, ROW_CAP, &args.hints);
     let request = request(&body, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);
@@ -536,6 +545,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let tasks: usize = graphs.iter().map(|graph| graph.kinds.len()).sum();
     let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
     let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
+    let spill_wait: Duration = graphs.iter().map(|graph| graph.run.spill_wait).sum();
     let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
     let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
     let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
@@ -619,6 +629,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         "host_bytes": host_bytes,
         "spilled_bytes": spilled,
         "idle_ms": ms(idle),
+        "spill_wait_ms": ms(spill_wait),
         "lock_wait_ms": ms(lock_wait),
         "tasks": tasks,
         "split_ms": split,

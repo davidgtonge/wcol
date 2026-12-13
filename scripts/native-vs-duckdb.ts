@@ -4,7 +4,8 @@
  *
  *   npx tsx scripts/native-vs-duckdb.ts <file.parquet>
  *
- * Env: `ONLY` (`Q32,Q33`), `RUNS` (2), `THREADS` (4), `BUDGET_GIB` (2), `KILL_GIB` (6),
+ * Env: `ONLY` (`Q32,Q33`), `RUNS` (2), `THREADS` (4), `IO_THREADS` (WCOL's I/O pool threads,
+ * its default unset), `BUDGET_GIB` (2), `KILL_GIB` (6),
  * `ORACLE_CACHE` (`data/oracle-cache`), `SPILL_ROOT` (a directory in the system's temporary one),
  * `DUCKDB` (`skip` runs WCOL alone, as where DuckDB has not been cleared to run on the file),
  * `NATIVE_BENCH` (a `native_bench` built elsewhere, such as a baseline's, run instead of this
@@ -55,6 +56,7 @@ import { asText, assert, ROOT } from "./harness.ts";
 const GIB = 1024 ** 3;
 const RUNS = Number(process.env.RUNS ?? 2);
 const THREADS = Number(process.env.THREADS ?? 4);
+const IO_THREADS = process.env.IO_THREADS;
 const BUDGET_GIB = Number(process.env.BUDGET_GIB ?? 2);
 const KILL_GIB = Number(process.env.KILL_GIB ?? 6);
 const DUCKDB = process.env.DUCKDB !== "skip";
@@ -254,7 +256,11 @@ for (const query of queries) {
   const wcol = await watched(
     launch,
     nativeBench,
-    [file, "--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes)],
+    [
+      file,
+      ...["--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes)],
+      ...(IO_THREADS === undefined ? [] : ["--io", IO_THREADS]),
+    ],
     JSON.stringify(query) + "\n",
     fresh(wcolTemp),
     engineEnv({ TMPDIR: wcolTemp }),
@@ -275,6 +281,7 @@ for (const query of queries) {
     ms: number;
     cpu_ms?: number;
     idle_ms?: number;
+    spill_wait_ms?: number;
     spilled_bytes: number;
     grants: number;
     refusals: number;
@@ -321,6 +328,9 @@ for (const query of queries) {
       // The process's CPU time, and workers' time with no task to run, summed across them.
       cpuMs: fastest.cpu_ms ?? null,
       idleMs: fastest.idle_ms ?? null,
+      // Time tasks' spill puts and reads were out, summed across tasks.
+      spillWaitMs: fastest.spill_wait_ms ?? null,
+      ioThreads: IO_THREADS === undefined ? null : Number(IO_THREADS),
       // The fastest run's combiner and reducer traffic, the reducers' spill counters among it.
       combine: fastest.pipeline.combine,
       reduce: fastest.pipeline.reduce,

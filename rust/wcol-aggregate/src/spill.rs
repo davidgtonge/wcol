@@ -343,13 +343,18 @@ fn runs(inputs: usize, resident: Option<usize>) -> Source {
 }
 
 /// Output the resident groups, none of which spilled: a final pass over the table. Pairs go in
-/// key order, so that each group's pairs are adjacent and fold. Groups are already whole, so
-/// they go in table order, a rank having cut them first without sorting them all.
+/// key order, so that each group's pairs are adjacent and fold, unless the pairs have no group
+/// parts: then they are all of the one group, and fold in table order. Groups are already
+/// whole, so they go in table order, a rank having cut them first without sorting them all.
 pub(crate) fn output_table(r: &mut Reducer) {
     let sink = match r.config.schema.keys() {
         Keys::Pairs { .. } => {
             r.charge(crate::Charge::Finalize);
-            sort_groups(&r.table, &mut r.ws.order);
+            if r.config.schema.group_layout().fixed() == 0 {
+                table_order(&mut r.ws.order[..r.table.len()]);
+            } else {
+                sort_groups(&r.table, &mut r.ws.order);
+            }
             output_sink(r)
         }
         Keys::Groups(_) => {

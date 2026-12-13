@@ -155,8 +155,9 @@ impl Fixed {
             let kept = &packed[at..at + usize::from(f.packed)];
             let field = &mut out[to..to + usize::from(f.canonical)];
             let (dropped, rest) = field.split_at_mut(usize::from(f.canonical - f.packed));
-            dropped.fill(f.fill(kept));
-            rest.copy_from_slice(kept);
+            // A field is at most 8 bytes: library calls cost more than the moves.
+            copy_short(dropped, &[f.fill(kept); 8][..dropped.len()]);
+            copy_short(rest, kept);
             at += kept.len();
             to += field.len();
         }

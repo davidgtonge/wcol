@@ -965,11 +965,13 @@ enum Held {
 fn put_held(r: &mut Reducer, m: &mut Merge) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
     let (schema, mut unpacked) = (&r.config.schema, [0; MAX_FIXED]);
+    let key = &r.ws.held.key[..held];
+    // Only pairs fold: any other key goes as it is stored.
     let pair = schema
-        .packing()
-        .unpack(&r.ws.held.key[..held], &mut unpacked);
-    let value_at = schema.pair_value_at(pair);
-    let (Sink::Output { folded, .. }, Some(value_at)) = (m.sink, value_at) else {
+        .pairs()
+        .then(|| schema.packing().unpack(key, &mut unpacked));
+    let value_at = pair.and_then(|pair| schema.pair_value_at(pair));
+    let (Sink::Output { folded, .. }, Some(value_at), Some(pair)) = (m.sink, value_at, pair) else {
         let put = put(r, m, Held::Merged(held))?;
         if put {
             m.held = None;

@@ -30,8 +30,9 @@ pub enum LikeMatcher {
     Exact(Arc<[u8]>),
     Prefix(Arc<[u8]>),
     Suffix(Arc<[u8]>),
-    /// A substring search built once, when the pattern is compiled.
-    Contains(Finder<'static>),
+    /// A substring search built once, when the pattern is compiled. Boxed: on x86-64 a
+    /// `Finder` holds its vector searchers, many times the size of the other variants.
+    Contains(Box<Finder<'static>>),
     /// General pattern: the parts between `%`s, with the first / last anchored when the
     /// pattern does not start / end with `%`.
     Segments {
@@ -119,7 +120,7 @@ pub fn compile_like(pattern: &str, negated: bool) -> TextPred {
             (true, true) => LikeMatcher::Exact(only),
             (true, false) => LikeMatcher::Prefix(only),
             (false, true) => LikeMatcher::Suffix(only),
-            (false, false) => LikeMatcher::Contains(Finder::new(&only[..]).into_owned()),
+            (false, false) => LikeMatcher::Contains(Box::new(Finder::new(&only[..]).into_owned())),
         }
     };
     TextPred::Like { matcher, negated }

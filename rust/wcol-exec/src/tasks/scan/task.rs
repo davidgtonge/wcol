@@ -14,7 +14,7 @@ use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::SelectionMask;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
-use wcol_predicate::{Literal, Predicate};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, CombineOutput};
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
@@ -119,6 +119,8 @@ enum Phase {
 struct RowOutput {
     columns: ProjectOp,
     top_k: Option<TopKOp>,
+    /// The planned column the top-k's bound filters in the scanner ([`bound_column`]).
+    bounded: Option<u32>,
     sink: RowSink,
     /// Room for the program's columns of each batch, as [`ScanTask`]'s for the batch's.
     views: Vec<WcolColumn<'static>>,
@@ -136,18 +138,21 @@ impl ScanTask {
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
+        let dictionaries = program.output.dictionaries();
+        let mut source = ParquetScan::open(&program.source, catalog, batch_rows, dictionaries)
+            .map_err(ScanTaskError::Open)?;
         let output = match &program.output {
             ScanOutput::Rows(rows) => {
-                Output::Rows(Box::new(RowOutput::open(rows, catalog, slot_bytes)?))
+                let bounded = bound_column(rows, catalog, source.planned_columns());
+                Output::Rows(Box::new(RowOutput::open(
+                    rows, catalog, slot_bytes, bounded,
+                )?))
             }
             ScanOutput::Combine(combines) => Output::Combine(Box::new(
                 Combines::open(combines, catalog, slot_bytes, batch_rows)
                     .map_err(ScanTaskError::Combine)?,
             )),
         };
-        let dictionaries = program.output.dictionaries();
-        let mut source = ParquetScan::open(&program.source, catalog, batch_rows, dictionaries)
-            .map_err(ScanTaskError::Open)?;
         let filter = if program.filter.is_empty() {
             None
         } else {
@@ -258,7 +263,13 @@ impl ScanTask {
                     }
                 };
                 *room = emptied_views(views);
-                action
+                let action = action?;
+                // Once the batch is no longer lent: the scanner applies it to the next row
+                // group it begins.
+                if let Some(bound) = output.bound() {
+                    source.bound(bound).map_err(ScanTaskError::Scan)?;
+                }
+                Ok(action)
             }
         }
     }
@@ -633,6 +644,13 @@ impl Output {
             }
         }
     }
+
+    fn bound(&self) -> Option<Predicate> {
+        match self {
+            Output::Rows(rows) => rows.bound(),
+            Output::Combine(_) => None,
+        }
+    }
 }
 
 impl Combines {
@@ -905,11 +923,32 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
     }
 }
 
+/// The planned column (an index into `planned`) that a top-k's bound ([`TopKOp::bound`])
+/// filters in the scanner: its first key's, when the scanner fuses an integer comparison on
+/// it. `None` without a top-k, or where the scanner cannot, so that no rows are dropped early.
+fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u32]) -> Option<u32> {
+    let SortTarget::Column(column) = rows.top_k.as_ref()?.keys.first()?.target else {
+        return None;
+    };
+    let slot = planned.iter().position(|&id| id == column)?;
+    let meta = wcol_predicate::ColumnMeta::of(catalog.get(column as usize)?);
+    let probe = Predicate::Compare {
+        column: 0,
+        op: CmpOp::LtEq,
+        value: Literal::Int(0),
+    };
+    let fused = wcol_parquet::plan_fusion(&[probe], &[meta])
+        .residual
+        .is_empty();
+    fused.then_some(slot as u32)
+}
+
 impl RowOutput {
     fn open(
         rows: &Rows,
         catalog: &[CatalogColumn],
         slot_bytes: usize,
+        bounded: Option<u32>,
     ) -> Result<Self, ScanTaskError> {
         let columns = ProjectOp::from_columns(rows.columns.clone()).map_err(ScanTaskError::Open)?;
         let top_k = rows
@@ -932,9 +971,18 @@ impl RowOutput {
         Ok(Self {
             columns,
             top_k,
+            bounded,
             sink,
             views: Vec::new(),
         })
+    }
+
+    /// The top-k's bound on its planned column, for the scanner to drop the rows that fail it.
+    fn bound(&self) -> Option<Predicate> {
+        let column = self.bounded?;
+        let mut bound = self.top_k.as_ref()?.bound()?;
+        bound.set_column(column);
+        Some(bound)
     }
 
     /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all without):

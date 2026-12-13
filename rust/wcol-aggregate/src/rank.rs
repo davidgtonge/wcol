@@ -23,8 +23,8 @@ use core::cmp::Ordering;
 use crate::agg::float_key;
 use crate::bytes::{le_u32, le_u64};
 use crate::heap::{sift_down, sift_up};
-use crate::key::{self, Layout};
-use crate::pack::{Packing, MAX_FIXED};
+use crate::key;
+use crate::pack::Packing;
 use crate::schema::Schema;
 use crate::table::{retain_ids, GroupTable};
 
@@ -105,20 +105,17 @@ impl<'a> Ties<'a> {
         }
     }
 
-    /// The order of two stored keys, by their canonical parts.
+    /// The order of two stored keys, by their canonical parts, each read where it lies.
     pub(crate) fn cmp(self, a: &[u8], b: &[u8]) -> Ordering {
         if self.parts.is_empty() {
             // Stored keys keep the canonical order ([`crate::pack`]).
             return key::cmp(a, b);
         }
-        let (mut a_out, mut b_out) = ([0; MAX_FIXED], [0; MAX_FIXED]);
-        let a = self.packing.unpack(a, &mut a_out);
-        let b = self.packing.unpack(b, &mut b_out);
-        let layout = self.out.group_layout();
+        let (mask_a, mask_b) = (self.mask(a), self.mask(b));
         for &p in self.parts {
             let bit = 1 << p;
-            let order = match (key::mask(a) & bit != 0, key::mask(b) & bit != 0) {
-                (false, false) => self.values(layout, p, a, b),
+            let order = match (mask_a & bit != 0, mask_b & bit != 0) {
+                (false, false) => self.values(p, a, b),
                 // NULL last.
                 (null_a, null_b) => null_a.cmp(&null_b),
             };
@@ -129,15 +126,31 @@ impl<'a> Ties<'a> {
         key::cmp(a, b)
     }
 
-    /// Part `p` of two keys in which it is not NULL.
-    fn values(self, layout: Layout, p: usize, a: &[u8], b: &[u8]) -> Ordering {
-        let (strings, before) = (self.out.string_keys(), (1u32 << p) - 1);
-        if self.out.is_string(p) {
-            let j = (strings & before).count_ones() as usize;
-            return layout.string(a, j).cmp(layout.string(b, j));
+    /// A stored key's NULL mask. A grouped key packs its mask, then each part, a field each
+    /// ([`Schema::packing`]): its mask is the first.
+    fn mask(self, key: &[u8]) -> u32 {
+        match self.packing {
+            // A mask is 4 canonical bytes.
+            Packing::Fixed(fixed) => fixed.field(key, 0) as u32,
+            Packing::Canonical => key::mask(key),
         }
-        let q = (before & !strings).count_ones() as usize;
-        let (x, y) = (layout.numeric(a, q), layout.numeric(b, q));
+    }
+
+    /// Part `p` of two stored keys in which it is not NULL. A packed key has no string part.
+    fn values(self, p: usize, a: &[u8], b: &[u8]) -> Ordering {
+        let (x, y) = match self.packing {
+            Packing::Fixed(fixed) => (fixed.field(a, 1 + p), fixed.field(b, 1 + p)),
+            Packing::Canonical => {
+                let layout = self.out.group_layout();
+                let (strings, before) = (self.out.string_keys(), (1u32 << p) - 1);
+                if self.out.is_string(p) {
+                    let j = (strings & before).count_ones() as usize;
+                    return layout.string(a, j).cmp(layout.string(b, j));
+                }
+                let q = (before & !strings).count_ones() as usize;
+                (layout.numeric(a, q), layout.numeric(b, q))
+            }
+        };
         match self.out.is_float(p) {
             true => float_key(f64::from_bits(x)).cmp(&float_key(f64::from_bits(y))),
             false => (x as i64).cmp(&(y as i64)),
@@ -494,7 +507,7 @@ mod tests {
     use super::*;
     use crate::agg::Agg;
     use crate::pack::CANONICAL;
-    use crate::schema::{put_key, AggSpec, Part};
+    use crate::schema::{put_key, AggSpec, Part, Proofs};
     use crate::testutil::{open, upsert, Groups, Rng};
     use core::cmp::Reverse;
 
@@ -611,6 +624,53 @@ mod tests {
         ] {
             assert!(key::cmp(&first, &second).is_gt(), "the bytes disagree");
             assert!(ties.cmp(&first, &second).is_lt(), "the rule");
+        }
+    }
+
+    /// Packed keys order ties by their parts read where they lie, as the rule orders their
+    /// values: each part narrower than its canonical bytes, with negative values and NULLs.
+    #[test]
+    fn packed_keys_order_ties_as_their_parts_do() {
+        let count = AggSpec {
+            kind: 0,
+            column: u32::MAX,
+            agg: Agg::Count,
+        };
+        // (int of 1 byte, float, int of 2 bytes), each part nullable.
+        let proofs = Proofs {
+            key_widths: vec![1, 8, 2],
+            nullable_keys: 0b111,
+            counts_rows: vec![true],
+        };
+        let schema = Schema::new(3, 0b010, 0, vec![count]).unwrap();
+        let schema = schema.with_proofs(proofs).unwrap();
+        let Packing::Fixed(fixed) = schema.packing() else {
+            panic!("a key of numeric parts packs");
+        };
+        let mut rng = Rng::new(9);
+        let floats = [-1.5, -0.0, 0.0, 2.0, f64::NAN, f64::INFINITY];
+        let mut value = |part| match (rng.below(6), part) {
+            (0, _) => Value::Null,
+            (_, 0) => Value::Int(rng.below(256) as i64 - 128),
+            (_, 1) => Value::Float(floats[rng.below(6) as usize]),
+            _ => Value::Int(rng.below(1 << 16) as i64 - (1 << 15)),
+        };
+        let groups: Vec<(Vec<Value>, Vec<u8>, Vec<u8>)> = (0..300)
+            .map(|_| {
+                let parts: Vec<Value> = (0..3).map(&mut value).collect();
+                let canonical = key_of(&schema, &parts);
+                let mut packed = vec![0; fixed.key_len()];
+                fixed.pack(&canonical, &mut packed).expect("each part fits");
+                (parts, canonical, packed)
+            })
+            .collect();
+        for order in [&[][..], &[0, 1, 2], &[2], &[1, 0]] {
+            let ties = Ties::new(&schema, order, schema.packing());
+            for (a, b) in groups.iter().zip(groups.iter().rev()) {
+                let expect = rule(order, (&a.0, &a.1), (&b.0, &b.1));
+                let (x, y) = (&a.0, &b.0);
+                assert_eq!(ties.cmp(&a.2, &b.2), expect, "{order:?}: {x:?} vs {y:?}");
+            }
         }
     }
 

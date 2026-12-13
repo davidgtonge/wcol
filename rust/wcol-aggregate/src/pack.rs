@@ -17,6 +17,8 @@
 //! A key whose field does not fit its packed width breaks a proof: [`Packing::pack`] refuses
 //! it rather than store another key.
 
+use crate::bytes::copy_short;
+
 /// The most bytes of a key with no string part: a pair's two masks and 32 numeric parts.
 pub const MAX_FIXED: usize = 8 + 8 * 32;
 
@@ -75,6 +77,8 @@ pub enum Packing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fixed {
     fields: [Field; MAX_FIELDS],
+    /// Where each field starts in a packed key.
+    starts: [u16; MAX_FIELDS],
     count: usize,
     len: usize,
     canonical: usize,
@@ -89,8 +93,14 @@ impl Fixed {
         assert!(fields.len() <= MAX_FIELDS, "{} key fields", fields.len());
         let mut held = [Field::numeric(8); MAX_FIELDS];
         held[..fields.len()].copy_from_slice(fields);
+        let mut starts = [0; MAX_FIELDS];
+        for i in 1..fields.len() {
+            // A packed key is at most `MAX_FIXED` bytes.
+            starts[i] = starts[i - 1] + u16::from(fields[i - 1].packed);
+        }
         Self {
             fields: held,
+            starts,
             count: fields.len(),
             len: fields.iter().map(|f| usize::from(f.packed)).sum(),
             canonical: fields.iter().map(|f| usize::from(f.canonical)).sum(),
@@ -127,17 +137,24 @@ impl Fixed {
         Some(())
     }
 
+    /// Field `i` of the packed key `packed`, its canonical bytes read as a big-endian integer:
+    /// a field is at most 8 bytes, so it is built whole in a word, in fixed-size moves.
+    pub(crate) fn field(&self, packed: &[u8], i: usize) -> u64 {
+        let (f, at) = (self.fields[i], usize::from(self.starts[i]));
+        let kept = &packed[at..at + usize::from(f.packed)];
+        let mut word = [f.fill(kept); 8];
+        copy_short(&mut word[8 - kept.len()..], kept);
+        u64::from_be_bytes(word)
+    }
+
     /// Write the canonical key that `packed` holds at the start of `out`.
     fn unpack(&self, packed: &[u8], out: &mut [u8]) {
-        let (mut at, mut to) = (0, 0);
-        for &f in self.fields() {
-            let kept = &packed[at..at + usize::from(f.packed)];
-            let field = &mut out[to..to + usize::from(f.canonical)];
-            let (dropped, rest) = field.split_at_mut(usize::from(f.canonical - f.packed));
-            dropped.fill(f.fill(kept));
-            rest.copy_from_slice(kept);
-            at += kept.len();
-            to += field.len();
+        let mut to = 0;
+        for (i, f) in self.fields().iter().enumerate() {
+            let canonical = usize::from(f.canonical);
+            let word = self.field(packed, i).to_be_bytes();
+            copy_short(&mut out[to..to + canonical], &word[8 - canonical..]);
+            to += canonical;
         }
     }
 }

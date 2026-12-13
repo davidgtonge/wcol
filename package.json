@@ -22,6 +22,7 @@
     "bench:native": "tsx scripts/native-bench.ts",
     "bench:scaling": "tsx scripts/native-scaling.ts",
     "bench:partitions": "tsx scripts/native-partitions.ts",
+    "gate:speed": "node scripts/speed-gate.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
     "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs",
     "loc": "tsx scripts/loc.ts"

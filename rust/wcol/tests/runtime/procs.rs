@@ -9,6 +9,7 @@ mod jobs;
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use jobs::{hits_subset_path, same_answer, BATCH_ROWS};
@@ -187,20 +188,41 @@ fn an_order_is_checked_only_when_every_key_is_an_output() {
     assert!(!order_checked("SELECT a, COUNT(*) FROM t GROUP BY a"));
 }
 
+/// A new FIFO in the temporary directory, named for `name` and this process.
+fn fifo(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("wcol-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let made = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+    path
+}
+
+/// Process 1 dies before it can run, so it cannot have finished first however fast the run:
+/// each process opens every source before it runs a task, and opening a FIFO waits for a
+/// writer. Given one the plan never reads, no process runs until the test opens it, which it
+/// does once process 1 is dead.
 #[test]
 fn a_process_that_dies_fails_the_run_with_its_cause() {
     let (path, _, footer) = hits();
     let body = json_body("hits", HASH, ROW_CAP, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
-    let running = start(graph(&job), &[path], &procs(2), u64::MAX).unwrap();
-    // Process 1 dies as process 0 runs, waiting on the edges from it.
+    let held = fifo("held");
+    let sources = [path, held.clone()];
+    let running = start(graph(&job), &sources, &procs(2), u64::MAX).unwrap();
     let pid = running.pids()[1];
-    let killed = std::process::Command::new("kill")
+    let killed = Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
-    match running.wait() {
+    // Process 0 runs, its link to process 1 closed before its `Bye`. Opened to read and write,
+    // the test's end waits for no reader (on Linux and macOS), and stays open until process 0
+    // has opened its own.
+    let release = File::options().read(true).write(true).open(&held).unwrap();
+    let ran = running.wait();
+    drop(release);
+    std::fs::remove_file(&held).unwrap();
+    match ran {
         Err(ProcsError::Died { process, status }) => {
             assert_eq!(process, 1);
             assert_eq!(status.signal(), Some(libc::SIGKILL));

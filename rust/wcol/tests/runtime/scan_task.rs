@@ -95,6 +95,7 @@ struct Sent {
     frames: Vec<u8>,
     bytes: usize,
     longest_write: usize,
+    counters: wcol_parquet::Counters,
 }
 
 /// The rows `scan`'s task sends, each a JSON array as a job prints it, sorted.
@@ -177,6 +178,7 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
         frames,
         bytes,
         longest_write,
+        counters: task.counters(),
     })
 }
 
@@ -346,4 +348,67 @@ fn frames_go_out_as_the_scan_goes() {
         sent.longest_write,
         sent.bytes
     );
+}
+
+/// A row top-k's scan drops the rows its bound fails (`TopKOp::bound`) from its second row
+/// group on, so it decodes its other columns only where the order key can still win, and it
+/// keeps DuckDB's rows: ten rows tie at the smallest key across all three row groups, four at
+/// the largest, and two keys are NULL. The key mostly rises with the row, so a descending
+/// top-k finds better rows in every row group, and its bound drops none.
+#[test]
+fn a_topk_scan_decodes_only_rows_its_bound_keeps() {
+    let path = fixture_path("ties/duckdb_ties.parquet");
+    let file = std::fs::read(&path).unwrap();
+    // Each query, its printed columns, and DuckDB's query with its ties broken by every result
+    // column, as the planner breaks them (`tests/runtime/limit_ties.rs`).
+    let queries: [(&str, &[&str], &str); 4] = [
+        (
+            "SELECT s, n FROM t ORDER BY e LIMIT 5",
+            &["s", "n"],
+            "SELECT s, n FROM t ORDER BY e, 1, 2 LIMIT 5",
+        ),
+        (
+            "SELECT s FROM t ORDER BY e LIMIT 9",
+            &["s"],
+            "SELECT s FROM t ORDER BY e, 1 LIMIT 9",
+        ),
+        (
+            "SELECT n, s FROM t ORDER BY e LIMIT 3",
+            &["n", "s"],
+            "SELECT n, s FROM t ORDER BY e, 1, 2 LIMIT 3",
+        ),
+        (
+            "SELECT s, n FROM t ORDER BY e DESC LIMIT 3",
+            &["s", "n"],
+            "SELECT s, n FROM t ORDER BY e DESC, 1, 2 LIMIT 3",
+        ),
+    ];
+    let duck: Vec<&str> = queries.iter().map(|(_, _, duck)| *duck).collect();
+    let answers = duckdb_answers(&path, "limit_ties_rows", &duck);
+    let (_, footer) = open_plan(&path).unwrap();
+    for ((sql, names, _), expected) in queries.iter().zip(&answers) {
+        let scan = scans(&path, sql, 1).remove(0);
+        let sent = run_task(&file, &scan, PLAIN).unwrap();
+        // The printed columns of the rows the scan keeps: the whole answer, on one node.
+        let columns = sent_columns(&scan.program);
+        let printed: Vec<ResultColumn> = names
+            .iter()
+            .map(|name| columns.iter().find(|c| c.name == *name).unwrap().clone())
+            .collect();
+        let rows = json_rows(&rows_json(&printed, &sent.frames, 0).unwrap(), true);
+        assert_eq!(rows, json_rows(expected, true), "{sql}");
+        if sql.contains("DESC") {
+            continue;
+        }
+        // `e` is read whole; the others in the first row group, and in the others where `e`
+        // can still win, here at most a fifth of the rows. Unbounded, they read every row.
+        let others = printed.len() as u64;
+        let most = footer.rows + others * (footer.row_groups[0] + footer.rows / 5);
+        assert!(
+            sent.counters.rows_decoded <= most,
+            "{sql}: {} rows decoded, at most {most} of {}",
+            sent.counters.rows_decoded,
+            (others + 1) * footer.rows
+        );
+    }
 }

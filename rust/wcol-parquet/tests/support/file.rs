@@ -152,20 +152,25 @@ pub fn file(rng: &mut Rng) -> File {
             };
             group.starts.push(bytes.len() as u64);
             bytes.extend(&chunk.bytes);
-            let listings = [
-                Listing::Nothing,
-                Listing::DataPages,
-                Listing::Every,
-                Listing::Stats,
-            ];
             group.types.push(column);
             group.chunks.push(chunk);
-            group.listings.push(listings[rng.below(4) as usize]);
+            group.listings.push(listing(rng));
             group.truths.push(truth);
         }
         row_groups.push(group);
     }
     finish(bytes, layouts, row_groups)
+}
+
+/// What one writer or another says of a chunk's encodings, truly.
+pub fn listing(rng: &mut Rng) -> Listing {
+    let listings = [
+        Listing::Nothing,
+        Listing::DataPages,
+        Listing::Every,
+        Listing::Stats,
+    ];
+    listings[rng.below(4) as usize]
 }
 
 /// A file of one row group, uncompressed, whose columns hold `truths`, all of one length, in
@@ -176,15 +181,17 @@ pub fn file_of(
     truths: Vec<Vec<Option<Value>>>,
     pages: Pages,
 ) -> File {
-    groups_of(rng, layouts, vec![truths], pages)
+    groups_of(rng, layouts, vec![truths], pages, Listing::Nothing)
 }
 
-/// [`file_of`], of a row group for each of `groups`.
+/// [`file_of`], of a row group for each of `groups`, each chunk's footer listing its encodings
+/// as `listing` says.
 pub fn groups_of(
     rng: &mut Rng,
     layouts: &[(Physical, bool)],
     groups: Vec<Vec<Vec<Option<Value>>>>,
     pages: Pages,
+    listing: Listing,
 ) -> File {
     let mut bytes = b"PAR1".to_vec();
     let mut row_groups = Vec::new();
@@ -208,7 +215,7 @@ pub fn groups_of(
             bytes.extend(&chunk.bytes);
             group.types.push(column);
             group.chunks.push(chunk);
-            group.listings.push(Listing::Nothing);
+            group.listings.push(listing);
             group.truths.push(truth);
         }
         row_groups.push(group);

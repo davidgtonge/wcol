@@ -250,7 +250,7 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
         }),
         send: RowSend::Coordinator,
     };
-    let mut output = RowOutput::open(&rows, &catalog(), SLOT).unwrap();
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
     let values: Vec<i64> = (0..64).rev().collect();
     let present = vec![1u8; values.len()];
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {

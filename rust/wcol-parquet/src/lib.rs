@@ -42,6 +42,7 @@ use encoding::{Encoding, Physical};
 use footer::{Footer, Unsupported};
 use schedule::{Buffer, Chunk, Limits, Next, Op, Read};
 use wcol_data::{DictRef, WcolColumn};
+use wcol_predicate::{CompiledPredicate, Predicate};
 
 pub use clock::SourceNs;
 pub use counters::Counters;
@@ -288,6 +289,12 @@ pub struct Scanner {
     failed: Option<Error>,
     /// Each planned column's plan, as its filters compiled.
     plans: Vec<state::ColumnPlan>,
+    /// The fused predicates [`Scanner::set_fusion`] gave, and the last [`Scanner::bound`].
+    specs: Vec<Predicate>,
+    bound: Option<Predicate>,
+    /// Each planned column's predicates with that bound, compiled for the next row group to
+    /// begin, while one has yet to.
+    bounded: Option<Vec<Vec<CompiledPredicate>>>,
     /// The rows to keep ([`state::Fusion::rows`]).
     rows: Option<Vec<Vec<u64>>>,
     selection: selection::Selection,
@@ -738,6 +745,9 @@ impl Scanner {
             drops: 0,
             failed: None,
             plans: vec![state::ColumnPlan::keep(); n],
+            specs: Vec::new(),
+            bound: None,
+            bounded: None,
             rows: None,
             selection: selection::Selection::all(config.batch_rows),
             counters: Counters::default(),
@@ -752,6 +762,46 @@ impl Scanner {
     /// Compile fused filters into each column's plan. `specs` use planned column indexes. Empty
     /// roles materialize every column.
     pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
+        let preds = self.column_preds(&fusion.specs)?;
+        let listed = |(rows, &total): (&Vec<u64>, &u64)| {
+            rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&last| last < total)
+        };
+        if let Some(rows) = &fusion.rows {
+            let groups = &self.footer.row_groups;
+            if rows.len() != groups.len() || !rows.iter().zip(groups).all(listed) {
+                return Err(Error::Config(Setting::Fusion));
+            }
+        }
+        self.rows = fusion.rows;
+        for ((slot, plan), preds) in self.plans.iter_mut().enumerate().zip(preds) {
+            plan.materialize = fusion.roles.get(slot).is_none_or(|role| role.materialize());
+            plan.preds = preds;
+        }
+        self.specs = fusion.specs;
+        self.bound = None;
+        self.bounded = None;
+        self.order_columns();
+        Ok(())
+    }
+
+    /// Evaluate `bound`, a predicate on one planned column, with the fused predicates in every
+    /// row group begun from now on, in place of the bound before it. A row group begun keeps
+    /// its predicates: its pages chose their kernels, and its dictionaries their acceptance,
+    /// by them. A bound drops only rows its host drops anyway, such as a top-k's
+    /// (`TopKOp::bound` in `wcol-exec`), so it changes what is decoded, never the answer.
+    pub fn bound(&mut self, bound: Predicate) -> Result<(), Error> {
+        if self.bound.as_ref() == Some(&bound) {
+            return Ok(());
+        }
+        let mut specs = self.specs.clone();
+        specs.push(bound.clone());
+        self.bounded = Some(self.column_preds(&specs)?);
+        self.bound = Some(bound);
+        Ok(())
+    }
+
+    /// `specs`, on planned column indexes, compiled: each planned column's predicates.
+    fn column_preds(&self, specs: &[Predicate]) -> Result<Vec<Vec<CompiledPredicate>>, Error> {
         let n = self.config.columns.len();
         let meta: Vec<wcol_predicate::ColumnMeta> = (0..n)
             .map(|k| {
@@ -767,29 +817,17 @@ impl Scanner {
                 }
             })
             .collect();
-        let Some(compiled) = wcol_predicate::compile(&fusion.specs, &meta) else {
-            return Err(Error::Config(Setting::Fusion));
-        };
-        let listed = |(rows, &total): (&Vec<u64>, &u64)| {
-            rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&last| last < total)
-        };
-        if let Some(rows) = &fusion.rows {
-            let groups = &self.footer.row_groups;
-            if rows.len() != groups.len() || !rows.iter().zip(groups).all(listed) {
-                return Err(Error::Config(Setting::Fusion));
-            }
-        }
-        self.rows = fusion.rows;
-        for (slot, plan) in self.plans.iter_mut().enumerate() {
-            plan.materialize = fusion.roles.get(slot).is_none_or(|role| role.materialize());
-            plan.preds = compiled
-                .iter()
-                .filter(|filter| filter.column() as usize == slot)
-                .map(|filter| filter.pred.clone())
-                .collect();
-        }
-        self.order_columns();
-        Ok(())
+        let compiled =
+            wcol_predicate::compile(specs, &meta).ok_or(Error::Config(Setting::Fusion))?;
+        Ok((0..n)
+            .map(|slot| {
+                compiled
+                    .iter()
+                    .filter(|filter| filter.column() as usize == slot)
+                    .map(|filter| filter.pred.clone())
+                    .collect()
+            })
+            .collect())
     }
 
     /// Order the batch rule's columns by [`fill_rank`], then as planned.
@@ -1004,6 +1042,12 @@ impl Scanner {
                 self.row_groups.remove(0);
                 self.chunks.drain(..n);
                 continue;
+            }
+            if let Some(bounded) = self.bounded.take() {
+                for (plan, preds) in self.plans.iter_mut().zip(bounded) {
+                    plan.preds = preds;
+                }
+                self.order_columns();
             }
             self.columns.clear();
             for (slot, &index) in self.config.columns.iter().enumerate() {

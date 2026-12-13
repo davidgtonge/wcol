@@ -103,6 +103,26 @@ fn scan_fused(
     fail: bool,
     mut to: impl FnMut(&Batch),
 ) -> Result<Counters, Error> {
+    let to = |batch: &Batch| {
+        to(batch);
+        None
+    };
+    scan_bounded(bytes, footer, config, fusion, order, rng, seen, fail, to)
+}
+
+/// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
+#[allow(clippy::too_many_arguments)]
+fn scan_bounded(
+    bytes: &[u8],
+    footer: Footer,
+    config: Config,
+    fusion: Fusion,
+    order: &[usize],
+    rng: &mut Rng,
+    seen: &mut Seen,
+    fail: bool,
+    mut to: impl FnMut(&Batch) -> Option<Predicate>,
+) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
     let rows_of = footer.row_groups.clone();
     let mut scanner = Scanner::new(footer, config)?;
@@ -125,6 +145,7 @@ fn scan_fused(
         let wait = matches!(action, Action::Wait);
         let lent = matches!(action, Action::Batch(_));
         let mut relend = false;
+        let mut bound = None;
         match action {
             Action::Read { op, offset, len } => {
                 assert!(in_flight.len() < window, "more than {window} reads");
@@ -150,7 +171,7 @@ fn scan_fused(
                 }
                 match rng.one_in(2) {
                     true => relend = true,
-                    false => to(&batch),
+                    false => bound = to(&batch),
                 }
             }
             Action::NeedRowGroups { room } => {
@@ -190,13 +211,16 @@ fn scan_fused(
                 buf.copy_from_slice(read);
             }
             seen.relent += 1;
-            to(&scanner.lent().expect("the batch just lent"));
+            bound = to(&scanner.lent().expect("the batch just lent"));
         }
         assert_eq!(
             scanner.lent().is_some(),
             lent,
             "lent exactly when the step lent a batch"
         );
+        if let Some(bound) = bound {
+            scanner.bound(bound)?;
+        }
         // Row groups are given when the scan waits on them, or at random; reads complete when
         // it waits on them, or at random.
         next = if let Some((room, steps)) = asked {
@@ -1140,7 +1164,8 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         let groups = cuts
             .windows(2)
             .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
-        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let listing = file::listing(&mut rng);
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random, listing);
         let order: Vec<usize> = (0..cuts.len() - 1).collect();
         let filter = match rng.one_in(2) {
             true => ColumnRole::FilterMask,
@@ -1186,15 +1211,17 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         };
         let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
         let mut kept = Vec::with_capacity(rows);
+        // The filtered column's values are kept only when it is materialized too.
+        let filtered_only = usize::from(filter == ColumnRole::FilterMask);
         let counters = fused(&mut rng, layouts.len(), &mut |batch| {
             let words = batch.selection().expect("a fused scan selects");
             kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
-            for (k, ours) in got.iter_mut().enumerate().skip(1) {
+            for (k, ours) in got.iter_mut().enumerate().skip(filtered_only) {
                 rows::append(ours, batch.column(k, k as u32, 0));
             }
         });
         assert_eq!(kept, keep, "seed {seed}");
-        for (k, &(physical, _)) in layouts.iter().enumerate().skip(1) {
+        for (k, &(physical, _)) in layouts.iter().enumerate().skip(filtered_only) {
             let truth = &truths[k];
             let truth: Vec<Option<Value>> = (0..rows)
                 .filter(|&r| keep[r])
@@ -1279,7 +1306,13 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
         let groups = cuts
             .windows(2)
             .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
-        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random);
+        let file = file::groups_of(
+            &mut rng,
+            &layouts,
+            groups.collect(),
+            Pages::Random,
+            file::Listing::Nothing,
+        );
         let kept_by_group: Vec<Vec<u64>> = cuts
             .windows(2)
             .map(|cut| {
@@ -1354,6 +1387,175 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
             assert_eq!(counters.decompressed_bytes, 0, "seed {seed}");
         }
     }
+}
+
+/// A bound joins the fused predicates in the row groups begun after it is given, never in the
+/// one being decoded, whose pages chose their kernels by the predicates it began with: each row
+/// group keeps the rows that pass the fused predicates and the last bound given before it
+/// began, of any encoding, NULLs failing the bound; each kept row holds what was written.
+#[test]
+fn a_bound_filters_the_row_groups_begun_after_it() {
+    let _watchdog = watchdog();
+    let (mut dropped, mut bounded) = (0, 0);
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed);
+        let rows = 1 + rng.below(3000) as usize;
+        let top = 1 + rng.below(40);
+        let (physical, optional) = match rng.one_in(2) {
+            true => (Physical::Int32, rng.one_in(2)),
+            false => (Physical::Int64, rng.one_in(2)),
+        };
+        let values: Vec<Option<i64>> = (0..rows)
+            .map(|_| match optional && rng.one_in(5) {
+                true => None,
+                false => Some(rng.below(top) as i64),
+            })
+            .collect();
+        let written = |v: i64| match physical {
+            Physical::Int32 => Value::Int32(v as i32),
+            _ => Value::Int64(v),
+        };
+        let mut layouts = vec![(physical, optional)];
+        let mut truths: Vec<Vec<Option<Value>>> =
+            vec![values.iter().map(|v| v.map(written)).collect()];
+        for _ in 0..rng.below(3) {
+            let (physical, optional) = (file::physical(&mut rng), rng.one_in(2));
+            let distinct = 1 + rng.below(100);
+            layouts.push((physical, optional));
+            truths.push(
+                (0..rows)
+                    .map(|_| match optional && rng.one_in(4) {
+                        true => None,
+                        false => Some(support::value(&mut rng, physical, distinct)),
+                    })
+                    .collect(),
+            );
+        }
+        let mut cuts: Vec<usize> = (0..1 + rng.below(4))
+            .map(|_| rng.below(rows as u64) as usize)
+            .collect();
+        cuts.extend([0, rows]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let groups = cuts
+            .windows(2)
+            .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
+        let listing = file::listing(&mut rng);
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random, listing);
+        let order: Vec<usize> = (0..cuts.len() - 1).collect();
+        // Half the scans also fuse a predicate of their own on the bounded column.
+        let skipped = rng.below(top) as i64;
+        let (roles, specs) = match rng.one_in(2) {
+            true => (Vec::new(), Vec::new()),
+            false => {
+                let mut roles = vec![ColumnRole::Both];
+                roles.resize(layouts.len(), ColumnRole::Materialize);
+                let spec = Predicate::Compare {
+                    column: 0,
+                    op: CmpOp::NotEq,
+                    value: Literal::Int(skipped),
+                };
+                (roles, vec![spec])
+            }
+        };
+        let fused = !specs.is_empty();
+        let op = match rng.one_in(2) {
+            true => CmpOp::LtEq,
+            false => CmpOp::GtEq,
+        };
+        // A comparison fails NULLs: the bound's, and the scan's own.
+        let passes = |bound: Option<i64>, value: Option<i64>| match value {
+            None => !fused && bound.is_none(),
+            Some(v) => {
+                let within = |bound| match op {
+                    CmpOp::LtEq => v <= bound,
+                    _ => v >= bound,
+                };
+                (!fused || v != skipped) && bound.is_none_or(within)
+            }
+        };
+        let columns: Vec<usize> = (0..layouts.len()).collect();
+        let budgets = footer_budgets(&file.footer, &columns).unwrap();
+        let budgets = (
+            file.group_page_bytes(&columns),
+            budgets.dictionary_bytes,
+            budgets.string_bytes,
+        );
+        let config = config(&mut rng, columns, budgets);
+        let mut bounds = Rng(seed ^ 0x5eed);
+        // The last bound given, the one in force in the row group being decoded, and each
+        // batch's row group, the bound in force in it and the rows it selected.
+        let (mut given, mut in_force, mut group) = (None, None, None);
+        let mut batches: Vec<(usize, Option<i64>, Vec<bool>)> = Vec::new();
+        let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
+        scan_bounded(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            Fusion {
+                roles,
+                specs,
+                rows: None,
+            },
+            &order,
+            &mut rng,
+            &mut Seen::default(),
+            false,
+            |batch| {
+                if group != Some(batch.row_group) {
+                    group = Some(batch.row_group);
+                    in_force = given;
+                }
+                let selected = (0..batch.rows).map(|r| match batch.selection() {
+                    Some(words) => words[r / 32] >> (r % 32) & 1 == 1,
+                    None => true,
+                });
+                batches.push((batch.row_group, in_force, selected.collect()));
+                for (k, ours) in got.iter_mut().enumerate() {
+                    rows::append(ours, batch.column(k, k as u32, 0));
+                }
+                // Mostly a new bound, sometimes the same again, sometimes none.
+                match bounds.below(3) {
+                    0 => None,
+                    _ => {
+                        if given.is_none() || bounds.one_in(2) {
+                            given = Some(bounds.below(top) as i64);
+                        }
+                        given.map(|bound| Predicate::Compare {
+                            column: 0,
+                            op,
+                            value: Literal::Int(bound),
+                        })
+                    }
+                }
+            },
+        )
+        .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        let mut keep = Vec::with_capacity(rows);
+        let mut row = 0;
+        for (g, bound, selected) in &batches {
+            assert!((cuts[*g]..cuts[g + 1]).contains(&row), "seed {seed}");
+            for &kept in selected {
+                assert_eq!(kept, passes(*bound, values[row]), "seed {seed}, row {row}");
+                dropped += usize::from(bound.is_some() && !kept);
+                keep.push(kept);
+                row += 1;
+            }
+        }
+        assert_eq!(row, rows, "seed {seed}");
+        bounded += usize::from(batches.iter().any(|(_, bound, _)| bound.is_some()));
+        for (k, &(physical, _)) in layouts.iter().enumerate() {
+            let truth: Vec<Option<Value>> = (0..rows)
+                .filter(|&r| keep[r])
+                .map(|r| truths[k][r].clone())
+                .collect();
+            let want = rows::expected(physical, &truth);
+            if let Some(diff) = first_difference(&kept_rows(&got[k], &keep), &want) {
+                panic!("seed {seed}, column {k} {physical:?}: {diff}");
+            }
+        }
+    }
+    assert!(bounded > 100 && dropped > 10_000, "{bounded} {dropped}");
 }
 
 /// The rows of `column` that `keep` keeps.

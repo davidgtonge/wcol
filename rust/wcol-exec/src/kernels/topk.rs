@@ -11,6 +11,7 @@ use wcol_data::{
     utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
 };
 use wcol_predicate::float_key::float_key;
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 pub struct TopKOp {
     keys: Vec<RowSortKey>,
@@ -124,6 +125,35 @@ impl TopKOp {
         });
         self.seq += 1;
         Ok(())
+    }
+
+    /// A predicate every row it could still keep passes, once it keeps `n`: the first key at
+    /// most the worst kept row's, or at least it descending. A row worse on the first key than
+    /// the worst kept row is worse than every kept row whatever its other keys, and the worst
+    /// only gets better, so a scan may drop the rows that fail the bound before offering them;
+    /// a tie on the first key is offered, for the other keys and arrival to decide. `None`
+    /// where no comparison says it: fewer than `n` kept, a first key that is NULL or not an
+    /// integer, or NULLs sorting first, since a comparison drops NULLs.
+    pub fn bound(&self) -> Option<Predicate> {
+        if self.heap.len() < self.n {
+            return None;
+        }
+        let first = self.heap.peek()?.parts.first()?;
+        match (&first.cell, first.key) {
+            (
+                &Cell::Int(value),
+                RowSortKey {
+                    column,
+                    descending,
+                    nulls_first: false,
+                },
+            ) => Some(Predicate::Compare {
+                column,
+                op: if descending { CmpOp::GtEq } else { CmpOp::LtEq },
+                value: Literal::Int(value),
+            }),
+            _ => None,
+        }
     }
 
     /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
@@ -329,3 +359,6 @@ fn cell_part<'a>(col: &'a WcolColumn<'_>, row: usize) -> Result<Part<'a>, String
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -31,6 +31,11 @@
 //! and the scan's combiner updates them with raw values. Neither allocates: each reports the
 //! [`Part`] that ran out, or the column that must widen, instead of growing, and its owner then
 //! [`grow`]s that part or [`widen`]s that column, spills or flushes.
+//!
+//! A reducer's worker serves many tables, a frame of a few hundred rows at a time, so the frame
+//! often finds its table's index out of cache. [`group`] therefore hashes [`PROBE_AHEAD`] keys
+//! before it looks any up, and reads each one's first index slots first: their cache misses
+//! overlap instead of following one another.
 
 use crate::agg::AggError;
 use crate::bytes::le_u64;
@@ -44,8 +49,6 @@ pub(crate) struct GroupTable {
     /// Groups the table has room for: its keys', rows' and hashes' capacity.
     groups: usize,
     keys: Keys,
-    /// The key being looked up, packed.
-    packed: [u8; MAX_FIXED],
     states: Columns,
     sketches: Arena,
     index: Index,
@@ -262,6 +265,19 @@ impl Index {
             step += 1;
             group = (group + step) & mask;
         }
+    }
+
+    /// Read the slots where each hash's probe starts, tags and ids: [`Index::find`] then finds
+    /// them in cache, and the reads' misses overlap. Only the reads matter, so their value is
+    /// kept from the optimizer, which would otherwise drop them.
+    fn touch(&self, hashes: &[u64]) {
+        let mask = self.tags.len() / 8 - 1;
+        let mut read = 0;
+        for &hash in hashes {
+            let at = (hash as usize & mask) * 8;
+            read ^= le_u64(&self.tags, at) ^ u64::from(self.ids[at]);
+        }
+        std::hint::black_box(read);
     }
 
     fn put(&mut self, slot: usize, hash: u64, id: usize) {
@@ -496,7 +512,6 @@ impl GroupTable {
             len: 0,
             groups,
             keys: Keys::new(groups, key_bytes, packing)?,
-            packed: [0; MAX_FIXED],
             states: Columns::new(layout, groups, widths)?,
             sketches: Arena::new(sketch_bytes)?,
             index: Index::new(slot_count(groups).ok_or(ConfigError::TooLarge)?)?,
@@ -629,48 +644,85 @@ pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
     }
 }
 
-/// A key's group: one the table held, or one just inserted, whose states are not there until
-/// its caller fills them ([`GroupTable::fill_states`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Group {
-    Old(usize),
-    New(usize),
+/// Keys [`group`] hashes before it looks any up.
+const PROBE_AHEAD: usize = 16;
+
+/// The group of each canonical key `key(i)` into `ids[i]`, the table's or one inserted for it,
+/// whose states are not there until its caller fills them ([`GroupTable::fill_states`]): the
+/// one find-or-insert of the reducer's table and the scan's combiner. Returns how many leading
+/// keys have groups and, when that is not all, why the next has none: it is new and a part has
+/// no room for it, or it breaks a proof. That key and every later one leave the table unchanged.
+pub(crate) fn group<'k>(
+    t: &mut GroupTable,
+    key: impl Fn(usize) -> &'k [u8],
+    ids: &mut [u32],
+) -> (usize, Option<Refused>) {
+    let len = match &t.keys {
+        Keys::Fixed { packing, .. } => packing.key_len(),
+        Keys::Var { .. } => 0,
+    };
+    let mut packed = [0; PROBE_AHEAD * MAX_FIXED];
+    let mut hashes = [0; PROBE_AHEAD];
+    for start in (0..ids.len()).step_by(PROBE_AHEAD) {
+        let ahead = PROBE_AHEAD.min(ids.len() - start);
+        let mut hashed = 0;
+        while hashed < ahead {
+            let k = key(start + hashed);
+            hashes[hashed] = match &t.keys {
+                Keys::Fixed { packing, .. } => {
+                    let out = &mut packed[hashed * len..];
+                    if packing.pack(k, out).is_none() {
+                        break;
+                    }
+                    hash_key(&out[..len])
+                }
+                Keys::Var { .. } => hash_key(k),
+            };
+            hashed += 1;
+        }
+        t.index.touch(&hashes[..hashed]);
+        for (j, &hash) in hashes[..hashed].iter().enumerate() {
+            let stored = match len {
+                0 => key(start + j),
+                _ => &packed[j * len..(j + 1) * len],
+            };
+            match place(t, stored, hash) {
+                Ok(id) => ids[start + j] = id as u32,
+                Err(part) => return (start + j, Some(Refused::Full(part))),
+            }
+        }
+        if hashed < ahead {
+            return (start + hashed, Some(Refused::Unproven));
+        }
+    }
+    (ids.len(), None)
 }
 
-/// The group of the canonical `key`, inserted when new: the one find-or-insert of the
-/// reducer's table and the scan's combiner. Refused, the table unchanged, when the key is new
-/// and a part has no room for it, or it breaks a proof.
-pub(crate) fn group(t: &mut GroupTable, key: &[u8]) -> Result<Group, Refused> {
-    let stored = match &t.keys {
-        Keys::Fixed { packing, .. } => {
-            packing.pack(key, &mut t.packed).ok_or(Refused::Unproven)?;
-            &t.packed[..packing.key_len()]
-        }
-        Keys::Var { .. } => key,
-    };
-    let hash = hash_key(stored);
+/// The group of `stored`, a key as the table stores it, whose hash is `hash`: the table's, or
+/// one inserted for it if the [`Part`] it needs has room.
+fn place(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
     let keys = &t.keys;
     let slot = match t.index.find(hash, |id| keys.key(id) == stored) {
-        Ok(slot) => return Ok(Group::Old(t.index.ids[slot] as usize)),
+        Ok(slot) => return Ok(t.index.ids[slot] as usize),
         Err(slot) => slot,
     };
     let id = t.len;
     if id == t.groups {
-        return Err(Refused::Full(Part::Groups));
+        return Err(Part::Groups);
     }
     match &mut t.keys {
-        Keys::Fixed { packing, bytes } => bytes.extend_from_slice(&t.packed[..packing.key_len()]),
+        Keys::Fixed { bytes, .. } => bytes.extend_from_slice(stored),
         Keys::Var {
             capacity,
             offsets,
             bytes,
             hashes,
         } => {
-            let end = bytes.len() + key.len();
+            let end = bytes.len() + stored.len();
             if end > *capacity {
-                return Err(Refused::Full(Part::Keys));
+                return Err(Part::Keys);
             }
-            bytes.extend_from_slice(key);
+            bytes.extend_from_slice(stored);
             // Within the arena, whose length fits a `u32`.
             offsets.push(end as u32);
             hashes.push(hash);
@@ -678,7 +730,7 @@ pub(crate) fn group(t: &mut GroupTable, key: &[u8]) -> Result<Group, Refused> {
     }
     t.index.put(slot, hash, id);
     t.len += 1;
-    Ok(Group::New(id))
+    Ok(id)
 }
 
 /// Take back the groups from `from` on, the last first: no key inserted since one of them
@@ -708,18 +760,11 @@ pub(crate) fn upsert(
     ids: &mut [u32],
 ) -> Result<Consumed, AggError> {
     let (n, before, rw) = (batch.len(), t.len, t.states.row_words());
-    let mut grouped = (n, None);
-    for (i, id) in ids[..n].iter_mut().enumerate() {
-        *id = match group(t, batch.key(i)) {
-            Ok(Group::Old(id) | Group::New(id)) => id as u32,
-            Err(Refused::Full(part)) => {
-                grouped = (i, Some(part));
-                break;
-            }
-            Err(Refused::Unproven) => return Err(AggError::Unproven),
-        };
-    }
-    let (m, full) = grouped;
+    let (m, full) = match group(t, |i| batch.key(i), &mut ids[..n]) {
+        (m, None) => (m, None),
+        (m, Some(Refused::Full(part))) => (m, Some(part)),
+        (_, Some(Refused::Unproven)) => return Err(AggError::Unproven),
+    };
     t.states.extend(t.len);
     let (ids, rows) = (&ids[..m], &batch.rows[..m * rw]);
     match t.states.merge(ids, rows, &mut t.sketches, batch.sketches)? {
@@ -1760,6 +1805,33 @@ mod tests {
         rows.push(&null, &row(1, 1));
         assert_eq!(upsert(&mut t, rows.all()), Err(AggError::Unproven));
         assert!(t.is_empty());
+    }
+
+    /// Keys are hashed [`PROBE_AHEAD`] at a time, so one that breaks a proof may come before,
+    /// at or after a batch's start: the keys before it have their groups, and no later key does.
+    #[test]
+    fn grouping_stops_at_a_key_that_breaks_a_proof_wherever_it_falls() {
+        let packing = packed();
+        let mut bad = canonical(5);
+        bad[4..12].copy_from_slice(&(i64::from(i32::MAX) + 1).to_be_bytes());
+        for at in [0, 1, PROBE_AHEAD - 1, PROBE_AHEAD, 2 * PROBE_AHEAD + 3] {
+            let mut keys: Vec<Vec<u8>> = (0..3 * PROBE_AHEAD as u64)
+                .map(|k| canonical(k % 9))
+                .collect();
+            keys[at] = bad.clone();
+            let mut t = open(64, 0, 0, &AGGS, &packing).unwrap();
+            let mut ids = vec![u32::MAX; keys.len()];
+            let refused = Some(Refused::Unproven);
+            assert_eq!(group(&mut t, |i| &keys[i], &mut ids), (at, refused));
+            let before: Vec<_> = keys[..at].iter().collect();
+            for (key, &id) in before.iter().zip(&ids) {
+                let mut out = [0; MAX_FIXED];
+                assert_eq!(packing.unpack(t.key(id as usize), &mut out), key.as_slice());
+            }
+            let distinct: std::collections::HashSet<_> = before.into_iter().collect();
+            assert_eq!(t.len(), distinct.len(), "at {at}");
+            assert!(ids[at..].iter().all(|&id| id == u32::MAX), "at {at}");
+        }
     }
 
     #[test]

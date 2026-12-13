@@ -89,9 +89,11 @@ fn a_frames_final_values_stay_within_their_bound() {
             assert!(frame::fits(&schema, MAX_PAYLOAD, rows, keys.len(), 0));
             let mut values = FinalValues::new(schema.clone(), GroupOrder::KEYS).unwrap();
             assert!(values.streams());
+            let hashes = vec![0; rows];
             let groups = Batch {
                 key_offsets: &offsets,
                 keys: &keys,
+                hashes: &hashes,
                 rows: &words,
                 sketches: &[],
             };

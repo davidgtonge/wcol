@@ -11,6 +11,7 @@ pub(crate) struct Decoded<'p> {
     payload: &'p [u8],
     pub(crate) header: Header,
     offsets: Vec<u32>,
+    hashes: Vec<u64>,
     rows: Vec<u64>,
 }
 
@@ -18,12 +19,22 @@ pub(crate) struct Decoded<'p> {
 pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'p>, DecodeError> {
     let header = frame::open(payload, schema)?;
     let (n, row_words) = (header.rows, schema.row_words());
-    let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * row_words]);
-    frame::decode_rows(payload, schema, &header, 0..n, &mut offsets, &mut rows);
+    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+    let mut rows = vec![0; n * row_words];
+    frame::decode_rows(
+        payload,
+        schema,
+        &header,
+        0..n,
+        &mut offsets,
+        &mut hashes,
+        &mut rows,
+    );
     Ok(Decoded {
         payload,
         header,
         offsets,
+        hashes,
         rows,
     })
 }
@@ -34,6 +45,7 @@ impl Decoded<'_> {
         Batch {
             key_offsets: &self.offsets,
             keys: self.header.keys(self.payload),
+            hashes: &self.hashes,
             rows: &self.rows,
             sketches: self.header.sketches(self.payload),
         }

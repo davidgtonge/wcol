@@ -1114,6 +1114,7 @@ fn put(r: &mut Reducer, m: &mut Merge, which: Held) -> Result<bool, Error> {
             let mut frame = frame::Staged {
                 key_offsets: &mut ws.key_offsets,
                 keys: &mut ws.keys,
+                hashes: &mut ws.hashes,
                 rows: &mut ws.rows,
                 sketches: &mut ws.sink,
                 packing: r.config.schema.output_packing(),

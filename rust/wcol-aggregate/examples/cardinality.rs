@@ -15,12 +15,10 @@ use wcol_aggregate::frame::Label;
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
-use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const ROWS: usize = 200_000;
 const PARTITIONS: u32 = 64;
 const BATCH: usize = 8_192;
-const SEED: u64 = 0x5743_4f4c_5632;
 const RUNS: usize = 3;
 
 fn schema() -> Schema {
@@ -56,7 +54,7 @@ fn config(schema: Schema, mode: CombineMode) -> CombinerConfig {
 }
 
 fn partition(key: &[u8]) -> u32 {
-    let hash = xxh3_64_with_seed(key, SEED);
+    let hash = wcol_aggregate::key_hash(key);
     (((hash >> 32) * u64::from(PARTITIONS)) >> 32) as u32
 }
 
@@ -88,6 +86,7 @@ fn combiner(
     let mut ids = vec![0u32; BATCH];
     let mut groups = vec![NO_GROUP; BATCH];
     let mut refs = vec![0u32; BATCH];
+    let mut hashes = vec![0u64; BATCH];
     let mut sink = Vec::with_capacity(ROWS * 32);
     let mut slot = vec![0; MAX_FRAME];
     let started = Instant::now();
@@ -104,6 +103,7 @@ fn combiner(
             )
             .unwrap();
             offsets[i + 1] = (at + len) as u32;
+            hashes[i] = wcol_aggregate::key_hash(&key_buf[at..at + len]);
             refs[i] = i as u32;
         }
         c.pass(n as u64);
@@ -129,6 +129,7 @@ fn combiner(
             let rows = Forwarded {
                 key_offsets: &offsets[..=n],
                 keys: &key_buf,
+                hashes: &hashes[..n],
                 refs: &refs,
                 inputs: &inputs,
             };
@@ -141,7 +142,7 @@ fn combiner(
             let mut at = 0;
             while at < n {
                 let given = c
-                    .group_ids(&offsets[at..=n], &key_buf, &mut ids[at..n])
+                    .group_ids(&offsets[at..=n], &key_buf, &hashes[at..n], &mut ids[at..n])
                     .unwrap();
                 if given == 0 {
                     drain(&mut c, &mut slot, &mut sink);
@@ -204,9 +205,14 @@ fn forward(
         if n == 0 {
             return;
         }
+        let hashes: Vec<u64> = offsets[p][..=n]
+            .windows(2)
+            .map(|w| wcol_aggregate::key_hash(&keys[p][w[0] as usize..w[1] as usize]))
+            .collect();
         let batch = Batch {
             key_offsets: &offsets[p][..=n],
             keys: &keys[p],
+            hashes: &hashes,
             rows: &rows[p][..n * rw],
             sketches: &[],
         };

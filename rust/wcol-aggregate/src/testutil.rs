@@ -66,6 +66,7 @@ impl Rng {
 pub struct Groups {
     pub offsets: Vec<u32>,
     pub keys: Vec<u8>,
+    pub hashes: Vec<u64>,
     pub rows: Vec<u64>,
     pub sketches: Vec<u8>,
     row_words: usize,
@@ -76,6 +77,7 @@ impl Groups {
         Self {
             offsets: vec![0],
             keys: Vec::new(),
+            hashes: Vec::new(),
             rows: Vec::new(),
             sketches: Vec::new(),
             row_words,
@@ -86,6 +88,7 @@ impl Groups {
         assert_eq!(row.len(), self.row_words);
         self.keys.extend_from_slice(key);
         self.offsets.push(self.keys.len() as u32);
+        self.hashes.push(crate::key::hash(key));
         self.rows.extend_from_slice(row);
     }
 
@@ -118,6 +121,7 @@ impl Groups {
         Batch {
             key_offsets: &self.offsets[ids.start..=ids.end],
             keys: &self.keys,
+            hashes: &self.hashes[ids.start..ids.end],
             rows: &self.rows[ids.start * self.row_words..ids.end * self.row_words],
             sketches: &self.sketches,
         }

@@ -9,6 +9,7 @@
 //!            rows u32, key bytes u32, sketch bytes u32, 4 zero bytes
 //! rows       rows × row_words u64, as `agg` lays them out; a sketch's slot is its place in
 //!            the frame's sketch bytes, and 0 when its state is empty
+//! hashes     rows × u64, each key's hash (`key::hash`), so that no reducer hashes a key again
 //! key_offs   (rows + 1) × u32, from 0 to the key bytes
 //! keys       canonical keys (`key.rs`)
 //! sketches   the non-empty sketches, row by row, end to end
@@ -17,12 +18,15 @@
 //! Nothing is compressed, in process or between Durable Objects: in process a frame is copied
 //! once. [`open`] checks a frame whole, once, so that
 //! everything after reads it without checks: every key is canonical, every state one the
-//! reducer can hold, and every sketch valid and in its place.
+//! reducer can hold, and every sketch valid and in its place. Hashes are not checked: that
+//! would cost the hashing they save. A wrong one splits its key's group in two, and harms
+//! nothing else.
 
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
+use crate::key;
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{are_integer_keys, is_canonical_key, Schema};
 use crate::sketch::{self, Arena, Slot};
@@ -30,7 +34,7 @@ use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
 
 const MAGIC: &[u8; 4] = b"V2PF";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const RANKED: u8 = 1;
 /// Header bytes: a multiple of 8, so rows start 8-aligned in a payload.
 pub const HEADER: usize = 48;
@@ -60,6 +64,7 @@ pub struct Header {
     pub label: Label,
     pub passed_rows: u64,
     pub rows: usize,
+    hashes: usize,
     offsets: usize,
     keys: (usize, usize),
     sketches: (usize, usize),
@@ -137,7 +142,7 @@ impl FrameStats {
 /// The payload bytes of a frame of `rows` rows of `schema`, with `key_bytes` of keys and
 /// `sketch_bytes` of sketches.
 pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize) -> usize {
-    HEADER + rows * 8 * schema.row_words() + 4 * (rows + 1) + key_bytes + sketch_bytes
+    HEADER + rows * 8 * (schema.row_words() + 1) + 4 * (rows + 1) + key_bytes + sketch_bytes
 }
 
 /// The least frame bytes, header included, of any writer of `schema`: one group with no string
@@ -161,7 +166,7 @@ pub fn fits(
 /// The most rows a frame of `schema` holds in `payload` bytes: each with a shortest key and no
 /// sketches.
 pub fn max_rows(schema: &Schema, payload: usize) -> usize {
-    let row = 8 * schema.row_words() + 4 + schema.key_fixed();
+    let row = 8 * (schema.row_words() + 1) + 4 + schema.key_fixed();
     payload.saturating_sub(HEADER + 4) / row
 }
 
@@ -175,18 +180,20 @@ pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize 
 }
 
 /// A frame being filled group by group, in buffers its sender owns: its first rows' key
-/// offsets (from 0), canonical keys and rows, and their sketches. The keys [`stage`] is given
-/// are stored as `packing` says.
+/// offsets (from 0), canonical keys, their hashes and rows, and their sketches. The keys
+/// [`stage`] is given are stored as `packing` says.
 pub struct Staged<'a> {
     pub key_offsets: &'a mut [u32],
     pub keys: &'a mut [u8],
+    pub hashes: &'a mut [u64],
     pub rows: &'a mut [u64],
     pub sketches: &'a mut Arena,
     pub packing: &'a Packing,
 }
 
 /// Add the group `key`, `row` (its sketches in `sketches`) to `frame`, which holds `n` rows of
-/// `schema`, when a frame of one more row still [`fits`] `payload`. `Ok(false)`, with nothing
+/// `schema`, when a frame of one more row still [`fits`] `payload`. The key is hashed here,
+/// from its canonical bytes: a staged key comes from a spill run, which keeps no hash. `Ok(false)`, with nothing
 /// changed, when it does not. The buffers hold such a frame's most rows, keys and sketches, so
 /// whatever fits the frame fits them; `Full` means they do not.
 pub fn stage(
@@ -205,6 +212,7 @@ pub fn stage(
         return Ok(false);
     }
     frame.packing.unpack_into(key, &mut frame.keys[start..]);
+    frame.hashes[n] = key::hash(&frame.keys[start..end]);
     // `end` is within a payload.
     frame.key_offsets[n + 1] = end as u32;
     let rw = schema.row_words();
@@ -221,6 +229,8 @@ pub trait Rows {
     fn count(&self) -> usize;
     /// Group `i`'s key, stored as [`Rows::packing`] says.
     fn key(&self, i: usize) -> &[u8];
+    /// Group `i`'s key's hash ([`key::hash`]).
+    fn hash(&self, i: usize) -> u64;
     /// How the keys are stored: canonical unless the source packs them.
     fn packing(&self) -> &Packing {
         &CANONICAL
@@ -237,6 +247,10 @@ impl Rows for Batch<'_> {
 
     fn key(&self, i: usize) -> &[u8] {
         Batch::key(self, i)
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        self.hashes[i]
     }
 
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
@@ -302,7 +316,11 @@ pub fn encode(
     }
     p[44..48].fill(0);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
+    let (hash_bytes, rest) = rest.split_at_mut(8 * n);
     let (offset_bytes, rest) = rest.split_at_mut(4 * (n + 1));
+    for (i, h) in hash_bytes.chunks_exact_mut(8).enumerate() {
+        h.copy_from_slice(&rows.hash(i).to_le_bytes());
+    }
     let (key_bytes, sketch_out) = rest.split_at_mut(key_len);
     let mut end = 0;
     offset_bytes[..4].fill(0);
@@ -409,7 +427,8 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     {
         return Err(DecodeError::Length);
     }
-    let offsets = HEADER + 8 * schema.row_words() * rows;
+    let hashes = HEADER + 8 * schema.row_words() * rows;
+    let offsets = hashes + 8 * rows;
     let keys = offsets + 4 * (rows + 1);
     let sketches = keys + key_bytes;
     Ok(Header {
@@ -420,6 +439,7 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
         },
         passed_rows: le_u64(payload, 24),
         rows,
+        hashes,
         offsets,
         keys: (keys, sketches),
         sketches: (sketches, payload.len()),
@@ -475,16 +495,22 @@ fn sketch_end(sketches: &[u8], slot: u64, at: usize) -> Result<usize, DecodeErro
 }
 
 /// Copy rows `rows` of `payload`, which [`open`] accepted as `header`: their key offsets into
-/// the frame's keys ([`Header::keys`]) to `key_offsets`, and their words to `out`.
+/// the frame's keys ([`Header::keys`]) to `key_offsets`, their keys' hashes to `hashes`, and
+/// their words to `out`.
 pub fn decode_rows(
     payload: &[u8],
     schema: &Schema,
     header: &Header,
     rows: Range<usize>,
     key_offsets: &mut [u32],
+    hashes: &mut [u64],
     out: &mut [u64],
 ) {
     let rw = schema.row_words();
+    let hash_bytes = &payload[header.hashes + 8 * rows.start..][..8 * rows.len()];
+    for (h, b) in hashes.iter_mut().zip(hash_bytes.chunks_exact(8)) {
+        *h = le_u64(b, 0);
+    }
     let offsets = &payload[header.offsets + 4 * rows.start..][..4 * (rows.len() + 1)];
     for (o, b) in key_offsets.iter_mut().zip(offsets.chunks_exact(4)) {
         *o = le_u32(b, 0);

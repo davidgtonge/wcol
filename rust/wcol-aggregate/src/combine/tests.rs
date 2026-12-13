@@ -269,6 +269,7 @@ fn forwarded<'a>(input: &'a Groups, raw: &'a Raw, inputs: &'a [(Input<'a>, i8)])
     Forwarded {
         key_offsets: &input.offsets,
         keys: &input.keys,
+        hashes: &input.hashes,
         refs: &raw.refs,
         inputs,
     }
@@ -307,7 +308,7 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
     let present = vec![1; values.len()];
     let batch = input.batch(rows.clone());
     let mut ids = vec![0; rows.len()];
-    let n = c.group_ids(batch.key_offsets, batch.keys, &mut ids)?;
+    let n = c.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
     let inputs: Vec<(Input, i8)> = s
         .aggs()
         .iter()
@@ -378,11 +379,21 @@ fn decoded(s: &Schema, sent: &Sent) -> Vec<(u32, Groups, u64)> {
             let header = open(payload, s).unwrap();
             let (n, rw) = (header.rows, s.row_words());
             let (mut offsets, mut words) = (vec![0; n + 1], vec![0; n * rw]);
-            decode_rows(payload, s, &header, 0..n, &mut offsets, &mut words);
+            let mut hashes = vec![0; n];
+            decode_rows(
+                payload,
+                s,
+                &header,
+                0..n,
+                &mut offsets,
+                &mut hashes,
+                &mut words,
+            );
             let mut g = Groups::new(rw);
             let (keys, sketches) = (header.keys(payload), header.sketches(payload));
             for i in 0..n {
                 let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+                assert_eq!(hashes[i], crate::key::hash(key), "row {i}'s hash");
                 g.push_sketched(s.aggs(), key, &words[i * rw..][..rw], sketches);
             }
             (*p, g, header.passed_rows)
@@ -734,7 +745,9 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
         c.pass((end - at) as u64);
         while at < end {
             let keys = input.batch(at..end);
-            let n = c.group_ids(keys.key_offsets, keys.keys, &mut ids).unwrap();
+            let n = c
+                .group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids)
+                .unwrap();
             let ints = Input::Int {
                 values: IntRows::I64(&values[at..at + n]),
                 present: &present[at..at + n],
@@ -798,12 +811,12 @@ fn ids_and_updates_wait_while_a_flush_is_being_sent() {
     let mut ids = [0; 10];
     let fifth = fifth.unwrap();
     assert_eq!(
-        c.group_ids(keys.key_offsets, keys.keys, &mut ids),
+        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Ok(fifth)
     );
     c.flush();
     assert_eq!(
-        c.group_ids(keys.key_offsets, keys.keys, &mut ids),
+        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Err(CombineError::Flushing)
     );
     assert_eq!(
@@ -819,18 +832,26 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
     let keys = input.all();
     let mut whole = [0; 40];
     let mut c = Combiner::new(config(64, 1)).unwrap();
-    assert_eq!(c.group_ids(keys.key_offsets, keys.keys, &mut whole), Ok(40));
+    assert_eq!(
+        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut whole),
+        Ok(40)
+    );
     let mut parts = [0; 40];
     let mut c = Combiner::new(config(64, 1)).unwrap();
     for (from, to) in [(0, 17), (17, 40)] {
         let offsets = &keys.key_offsets[from..=to];
         assert_eq!(
-            c.group_ids(offsets, keys.keys, &mut parts[from..]),
+            c.group_ids(
+                offsets,
+                keys.keys,
+                &keys.hashes[from..to],
+                &mut parts[from..]
+            ),
             Ok(to - from)
         );
     }
     assert_eq!(parts, whole);
-    assert_eq!(c.group_ids(&[], keys.keys, &mut []), Ok(0));
+    assert_eq!(c.group_ids(&[], keys.keys, &[], &mut []), Ok(0));
 }
 
 #[test]
@@ -1105,7 +1126,7 @@ fn forwarded_nulls_match_local_update() {
     let mut ids = [0u32; 3];
     let mut local = Combiner::new(number_config(8, 3)).unwrap();
     assert_eq!(
-        local.group_ids(keys.key_offsets, keys.keys, &mut ids),
+        local.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Ok(3)
     );
     local.pass(3);

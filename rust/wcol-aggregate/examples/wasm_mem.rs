@@ -97,6 +97,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
     let mut frame = vec![0; MAX_FRAME];
     let mut out = Vec::new();
     let (mut offsets, mut keys, mut rows) = (vec![0u32], Vec::new(), Vec::new());
+    let mut hashes = Vec::new();
     for _ in 0..shape.frames_per_input {
         offsets.truncate(1);
         keys.clear();
@@ -111,6 +112,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
                 schema::put_key(schema, parts, &mut key).expect("parts of the schema's types");
             keys.extend_from_slice(&key[..len]);
             offsets.push(keys.len() as u32);
+            hashes.push(wcol_aggregate::key_hash(&key[..len]));
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let mut row = vec![0; rw];
             for (g, span) in agg::spans(schema.aggs()) {
@@ -123,6 +125,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
             let batch = |end: usize| Batch {
                 key_offsets: &offsets[first..=end],
                 keys: &keys,
+                hashes: &hashes[first..end],
                 rows: &rows[first * rw..end * rw],
                 sketches: &[],
             };

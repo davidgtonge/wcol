@@ -20,6 +20,23 @@ use core::cmp::Ordering;
 
 use crate::bytes::{be_u32, be_u64};
 
+/// A canonical key's hash: made once, where the key is made, then carried with it, in frames
+/// and tables, so that packing the key, widening its states or rebuilding a table never
+/// changes it and nothing hashes it again. Each use reads bits the others do not, so that the
+/// keys of one reducer, which all share the bits that chose it, still spread over the rest:
+///
+/// - the high half chooses the key's reducer, by multiply-shift ([`crate::combine`]);
+/// - a table's slot is the low bits, and its tag the high half's lowest seven
+///   ([`crate::table`]): a reducer's keys spread over those while reducers are far fewer than
+///   `2^25`.
+///
+/// It is xxh3 with a fixed seed: any seed, as long as every scan of a job uses the same one.
+pub fn hash(key: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(key, SEED)
+}
+
+const SEED: u64 = 0x5743_4f4c_5632;
+
 /// Where a schema's key parts lie in its canonical keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {

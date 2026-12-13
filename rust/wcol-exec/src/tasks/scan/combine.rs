@@ -32,6 +32,7 @@ use std::ops::Range;
 
 use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
+use wcol_aggregate::key_hash;
 use wcol_aggregate::schema::{key_len, put_key, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 
@@ -167,9 +168,11 @@ struct Keyed {
     key_parts: usize,
     /// The batch's rows the filter kept: bit `r % 32` of word `r / 32`.
     kept: Box<[u32]>,
-    /// The segment's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`.
+    /// The segment's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash
+    /// `hashes[k]`, made with it and carried with it from here on.
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
+    hashes: Box<[u64]>,
     n_keys: usize,
     /// Each key's dictionary entry, or [`NO_ENTRY`].
     key_entries: Box<[u32]>,
@@ -930,7 +933,7 @@ impl Keyed {
         let (_, keys) = Self::key_room(&config.schema, config, batch_rows);
         // `kept`, `key_offsets`, then `key_entries`, `refs`, `ids` and `groups`.
         let words = batch_rows.div_ceil(32) + (batch_rows + 1) + 4 * batch_rows;
-        words * size_of::<u32>() + keys + 2 * DICT_CACHE_BYTES
+        words * size_of::<u32>() + batch_rows * size_of::<u64>() + keys + 2 * DICT_CACHE_BYTES
     }
 
     fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
@@ -941,6 +944,7 @@ impl Keyed {
             kept: vec![0; batch_rows.div_ceil(32)].into(),
             key_offsets: vec![0; batch_rows + 1].into(),
             keys: vec![0; keys].into(),
+            hashes: vec![0; batch_rows].into(),
             n_keys: 0,
             key_entries: vec![NO_ENTRY; batch_rows].into(),
             refs: vec![NO_KEY; batch_rows].into(),
@@ -967,6 +971,7 @@ impl Keyed {
         Forwarded {
             key_offsets: &self.key_offsets[..=self.n_keys],
             keys: &self.keys,
+            hashes: &self.hashes[..self.n_keys],
             refs: &self.refs,
             inputs,
         }
@@ -1014,6 +1019,7 @@ impl Keyed {
                 let len = put_key(schema, &[], &mut self.keys)
                     .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
                 (self.n_keys, self.key_offsets[1]) = (1, len as u32);
+                self.hashes[0] = key_hash(&self.keys[..len]);
                 self.stats.keys_built += 1;
                 self.stats.key_bytes_constructed += len as u64;
             }
@@ -1125,6 +1131,7 @@ impl Keyed {
             .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
         self.stats.key_bytes_constructed += len as u64;
         let k = self.n_keys as u32;
+        self.hashes[self.n_keys] = key_hash(&self.keys[at..at + len]);
         self.n_keys += 1;
         self.key_offsets[self.n_keys] = (at + len) as u32;
         self.stats.keys_built += 1;
@@ -1151,7 +1158,12 @@ impl Keyed {
     fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
         let n = self.n_keys;
         self.stats.keys_hashed += n as u64;
-        self.given = combiner.group_ids(&self.key_offsets[..=n], &self.keys, &mut self.ids[..n])?;
+        self.given = combiner.group_ids(
+            &self.key_offsets[..=n],
+            &self.keys,
+            &self.hashes[..n],
+            &mut self.ids[..n],
+        )?;
         for (&entry, &id) in self.key_entries[..self.given]
             .iter()
             .zip(&self.ids[..self.given])

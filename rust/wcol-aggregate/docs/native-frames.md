@@ -55,10 +55,11 @@ The frame is v2's `Batch`, written out:
 As built (`src/frame.rs`), little-endian throughout:
 
 ```text
-header     48 bytes: "V2PF", version 1, flags (bit 0: ranked), 2 zero bytes,
+header     48 bytes: "V2PF", version 2, flags (bit 0: ranked), 2 zero bytes,
            schema fingerprint u64, limit u32, offset u32, passed_rows u64,
            rows u32, key_bytes u32, sketch_bytes u32, 4 zero bytes
 rows       rows × row_words u64, as `agg` lays them out
+hashes     rows × u64, each key's hash (`key::hash`)
 key_offs   (rows + 1) × u32, from 0
 keys       canonical keys (`key.rs`), as the table holds them
 sketches   the non-empty sketches end to end, in row order; each row's slot word points into
@@ -68,14 +69,20 @@ sketches   the non-empty sketches end to end, in row order; each row's slot word
 - **`open` checks the whole frame once:** the header, the fingerprint, the exact length, the
   offsets, every key canonical (what `put_key` would write) and within `max_key_bytes`, every
   count within `MAX_COUNT`, float MIN and MAX keys canonical, and the sketches valid and tiling
-  their bytes exactly. After that nothing in decoding can fail or panic.
+  their bytes exactly. After that nothing in decoding can fail or panic. Hashes are not checked:
+  that would cost the hashing they save, and a wrong one only splits its key's group.
+- **Each key's hash travels with it.** The scan hashes a canonical key once, when it builds it
+  (`key::hash`, xxh3 with a fixed seed), and routes by the hash's high half. The reducer's table
+  indexes by the low bits and tags by the high half's lowest seven, so no reducer hashes a key
+  again, and its keys, which share the bits that chose it, still spread over its slots. A frame
+  a reducer stages from a spill run hashes its keys again, as runs keep no hash.
 - **Decoding copies the row words and offsets, and borrows the keys and sketches.** This differs
   from decision 4 as written. Words are copied, so frame alignment does not matter and no
   `unsafe` is needed, which was the decision's reason. Keys and sketches are bytes, so borrowing
   them needs neither; the table reads them from the frame in place, as it read them from PWCL's
   payload, and copying them first would add a copy for nothing.
 - **Rows per frame** is arithmetic (`frame::bytes`, `fits`, `max_rows`): header + 8·row_words +
-  4 per row, plus each key's and its non-empty sketches' bytes. `size.rs`'s cost model is gone.
+  8 + 4 per row, plus each key's and its non-empty sketches' bytes. `size.rs`'s cost model is gone.
 - **The schema** is not repeated in each frame. The plan gives both ends the schema, and the
   frame carries a fingerprint of it (FNV-1a over the key layout and each aggregate's kind,
   column and `Agg`), so a mismatch is an error, not a misread.

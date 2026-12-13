@@ -364,6 +364,7 @@ pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<
         }
         pending.keys.extend_from_slice(&key[..len]);
         pending.offsets.push(pending.keys.len() as u32);
+        pending.hashes.push(wcol_aggregate::key_hash(&key[..len]));
         pending.rows.extend_from_slice(&row);
         pending.sketches.extend_from_slice(&sketches);
     }
@@ -376,6 +377,7 @@ pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<
 /// The rows of the next frame, laid out as a [`Batch`].
 struct Pending {
     offsets: Vec<u32>,
+    hashes: Vec<u64>,
     keys: Vec<u8>,
     rows: Vec<u64>,
     sketches: Vec<u8>,
@@ -385,6 +387,7 @@ impl Default for Pending {
     fn default() -> Self {
         Self {
             offsets: vec![0],
+            hashes: Vec::new(),
             keys: Vec::new(),
             rows: Vec::new(),
             sketches: Vec::new(),
@@ -397,6 +400,7 @@ impl Pending {
         Batch {
             key_offsets: &self.offsets,
             keys: &self.keys,
+            hashes: &self.hashes,
             rows: &self.rows,
             sketches: &self.sketches,
         }
@@ -408,8 +412,17 @@ impl Pending {
 pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, String> {
     let header = frame::open(payload, schema).map_err(|e| format!("a malformed frame: {e:?}"))?;
     let (n, words) = (header.rows, schema.row_words());
-    let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * words]);
-    frame::decode_rows(payload, schema, &header, 0..n, &mut offsets, &mut rows);
+    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+    let mut rows = vec![0; n * words];
+    frame::decode_rows(
+        payload,
+        schema,
+        &header,
+        0..n,
+        &mut offsets,
+        &mut hashes,
+        &mut rows,
+    );
     let (keys, sketches) = (header.keys(payload), header.sketches(payload));
     let groups = (0..n)
         .map(|i| {

@@ -96,6 +96,7 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
     let header = open(payload, s).unwrap();
     let (rw, n) = (s.row_words(), header.rows);
     let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
+    let mut hashes = vec![0; n];
     for start in (0..n).step_by(slice.max(1)) {
         let end = (start + slice).min(n);
         decode_rows(
@@ -104,6 +105,7 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
             &header,
             start..end,
             &mut offsets[start..],
+            &mut hashes[start..],
             &mut rows[start * rw..],
         );
     }
@@ -111,6 +113,7 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
     let keys = header.keys(payload);
     for i in 0..n {
         let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+        assert_eq!(hashes[i], crate::key::hash(key), "row {i}'s hash");
         g.push_sketched(
             s.aggs(),
             key,
@@ -275,11 +278,12 @@ fn edited(payload: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 fn malformed_headers_and_offsets_are_rejected() {
     let s = schema();
     let payload = encoded(&s, groups(4).all());
-    let offsets = HEADER + 8 * s.row_words() * 4;
+    // After four rows and their hashes.
+    let offsets = HEADER + 8 * (s.row_words() + 1) * 4;
     let keys_end = open(&payload, &s).unwrap().keys.1;
     let cases: [(&str, Edit, DecodeError); 9] = [
         ("magic", Box::new(|p| p[0] = b'P'), DecodeError::Header),
-        ("version", Box::new(|p| p[4] = 2), DecodeError::Header),
+        ("version", Box::new(|p| p[4] = 1), DecodeError::Header),
         ("flags", Box::new(|p| p[5] |= 2), DecodeError::Header),
         ("zero bytes", Box::new(|p| p[45] = 1), DecodeError::Header),
         (
@@ -479,7 +483,16 @@ fn no_byte_changed_anywhere_makes_open_panic() {
             if let Ok(header) = open(&bad, &s) {
                 let (rw, n) = (s.row_words(), header.rows);
                 let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
-                decode_rows(&bad, &s, &header, 0..n, &mut offsets, &mut rows);
+                let mut hashes = vec![0; n];
+                decode_rows(
+                    &bad,
+                    &s,
+                    &header,
+                    0..n,
+                    &mut offsets,
+                    &mut hashes,
+                    &mut rows,
+                );
             }
         }
     }

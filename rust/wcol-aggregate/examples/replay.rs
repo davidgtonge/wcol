@@ -122,9 +122,15 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
         for i in 0..=n {
             local[i] = offsets[at + i] - start;
         }
+        let keys = &key_buf[start as usize..offsets[at + n] as usize];
+        let hashes: Vec<u64> = local
+            .windows(2)
+            .map(|w| wcol_aggregate::key_hash(&keys[w[0] as usize..w[1] as usize]))
+            .collect();
         let batch = Batch {
             key_offsets: &local,
-            keys: &key_buf[start as usize..offsets[at + n] as usize],
+            keys,
+            hashes: &hashes,
             rows: &states[at * rw..(at + n) * rw],
             sketches: &[],
         };

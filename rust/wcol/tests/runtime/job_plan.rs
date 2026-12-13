@@ -1958,10 +1958,10 @@ fn strings_fixture(values: &[&[u8]]) -> Vec<u8> {
 
 /// The longest string value a group of `GROUP BY s` with `COUNT(*)` holds on an edge of `edge`
 /// bytes. A frame is at most the edge, its stream header 32 bytes of it; one group needs the
-/// frame's 48-byte header, its one row word and two key offsets; and its key is a NULL mask and
-/// the value's length, 8 bytes, then the value.
+/// frame's 48-byte header, its one row word, its key's hash and two key offsets; and its key is
+/// a NULL mask and the value's length, 8 bytes, then the value.
 fn longest_key_value(edge: usize) -> usize {
-    edge - 32 - (48 + 8 + 2 * 4) - 8
+    edge - 32 - (48 + 8 + 8 + 2 * 4) - 8
 }
 
 /// `GROUP BY s` over "a", "b", "a" and one value of `len` bytes, planned with `hints`: each

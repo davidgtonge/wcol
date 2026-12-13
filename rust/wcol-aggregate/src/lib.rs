@@ -60,7 +60,7 @@ use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
 use frame::DecodeError;
-pub use key::Layout;
+pub use key::{hash as key_hash, Layout};
 use schema::{Keys, Schema};
 use sketch::Arena;
 pub use spill::{SpillStats, Volume};
@@ -758,6 +758,7 @@ struct Workspace {
     /// At most `frame_rows` rows, laid out as a [`Batch`].
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
+    hashes: Box<[u64]>,
     rows: Box<[u64]>,
     /// The groups of a decoded slice's rows ([`upsert`]).
     ids: Box<[u32]>,
@@ -899,6 +900,7 @@ impl Reducer {
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             keys: filled(dims.slice_keys, 0)?,
+            hashes: filled(dims.frame_rows, 0)?,
             rows: filled(dims.slice_words, 0)?,
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
@@ -1331,9 +1333,10 @@ fn bytes(
         (config.inputs, size_of::<StreamState>()),
         (1, held),
         (1, s.columns().heap_bytes()),
-        // A decoded slice's key offsets, groups and rows, and an output frame's keys and
-        // sketches.
+        // A decoded slice's key offsets, hashes, groups and rows, and an output frame's keys
+        // and sketches.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
+        (d.frame_rows, size_of::<u64>()),
         (d.frame_rows, size_of::<u32>()),
         (1, d.slice_keys),
         (d.slice_words, 8),
@@ -1859,6 +1862,7 @@ fn decode_slice(r: &mut Reducer, f: PendingFrame) {
         &f.header,
         end..end + n,
         &mut ws.key_offsets,
+        &mut ws.hashes,
         &mut ws.rows,
     );
     r.frame = Some(PendingFrame {
@@ -1875,6 +1879,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let batch = Batch {
         key_offsets: &r.ws.key_offsets[from..=to],
         keys: f.header.keys(payload),
+        hashes: &r.ws.hashes[from..to],
         rows: &r.ws.rows[from * rw..to * rw],
         sketches: f.header.sketches(payload),
     };
@@ -1941,6 +1946,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         let one = Batch {
             key_offsets: &[0, len as u32],
             keys: &ws.keys,
+            hashes: &[key::hash(&ws.keys[..len])],
             rows: zeros,
             sketches: &[],
         };
@@ -1992,6 +1998,7 @@ fn staged(r: &Reducer, n: usize) -> Partial<'_> {
         groups: Batch {
             key_offsets: &ws.key_offsets[..=n],
             keys: &ws.keys,
+            hashes: &ws.hashes[..n],
             rows: &ws.rows[..n * written.row_words()],
             sketches: ws.sink.bytes(),
         },

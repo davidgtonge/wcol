@@ -1480,6 +1480,7 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
     let batch = Batch {
         key_offsets: &[0, over.len() as u32],
         keys: &over,
+        hashes: &[wcol_aggregate::key_hash(&over)],
         rows: &[0, 0],
         sketches: &[],
     };
@@ -2774,9 +2775,14 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
             keys.extend_from_slice(&key[..n]);
             key_offsets.push(keys.len() as u32);
         }
+        let hashes: Vec<u64> = key_offsets
+            .windows(2)
+            .map(|w| wcol_aggregate::key_hash(&keys[w[0] as usize..w[1] as usize]))
+            .collect();
         let batch = Batch {
             key_offsets: &key_offsets,
             keys: &keys,
+            hashes: &hashes,
             rows: &[1; 100],
             sketches: &[],
         };
@@ -3107,6 +3113,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     let s = Schema::new(2, 0, 0b10, aggs).unwrap();
     // 3000 rows over 500 groups with string keys, and a value each to sketch.
     let (mut offsets, mut keys, mut values) = (vec![0u32], Vec::new(), Vec::new());
+    let mut hashes = Vec::new();
     let mut key = vec![0; s.max_key_bytes()];
     let mut rng = Rng(9);
     for _ in 0..3000 {
@@ -3116,6 +3123,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             schema::put_key(&s, &[Part::Int(k as i64), Part::Bytes(&text)], &mut key).unwrap();
         keys.extend_from_slice(&key[..len]);
         offsets.push(keys.len() as u32);
+        hashes.push(wcol_aggregate::key_hash(&key[..len]));
         values.push(rng.next() as i64);
     }
     let present = vec![1; values.len()];
@@ -3144,7 +3152,9 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let n = c.group_ids(&offsets[at..], &keys, &mut ids).unwrap();
+        let n = c
+            .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
+            .unwrap();
         let sketched = Input::Int {
             values: IntRows::I64(&values[at..at + n]),
             present: &present[at..at + n],

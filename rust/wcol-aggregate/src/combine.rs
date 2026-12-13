@@ -14,14 +14,16 @@
 //! taking rows and draining frames never allocate. A combiner never spills: a flush is how it
 //! makes room, and the reducers merge what several flushes send.
 //!
-//! A group's reducer is a hash of its canonical key, so every scan of a job sends a group to
-//! the same one. The hash is xxh3, seeded: independent of the table's own index hash, so a
-//! reducer's groups do not crowd its table's slots.
+//! A group's reducer is the high half of its key's hash ([`crate::key::hash`]), which the scan
+//! makes with the key, so every scan of a job sends a group to the same one. Frames carry the
+//! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
+//! not crowd its table's slots.
 
 use crate::agg::{Agg, AggError, Input};
 use crate::columns::Widths;
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
+use crate::key;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
@@ -193,9 +195,11 @@ impl Drain {
 
 /// A lent batch's rows to forward, borrowed from the scan until their frames are taken.
 pub struct Forwarded<'a> {
-    /// The batch's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`.
+    /// The batch's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash
+    /// `hashes[k]` ([`crate::key::hash`]).
     pub key_offsets: &'a [u32],
     pub keys: &'a [u8],
+    pub hashes: &'a [u64],
     /// Each batch row's key.
     pub refs: &'a [u32],
     /// Each aggregate's input, in the schema's order, indexed by batch row, and the constant
@@ -204,10 +208,14 @@ pub struct Forwarded<'a> {
 }
 
 impl Forwarded<'_> {
-    fn key_of(&self, row: u32) -> Option<&[u8]> {
+    /// Batch row `row`'s key and its hash.
+    fn key_of(&self, row: u32) -> Option<(&[u8], u64)> {
         let k = *self.refs.get(row as usize)? as usize;
         let (start, end) = (*self.key_offsets.get(k)?, *self.key_offsets.get(k + 1)?);
-        self.keys.get(start as usize..end as usize)
+        Some((
+            self.keys.get(start as usize..end as usize)?,
+            *self.hashes.get(k)?,
+        ))
     }
 }
 
@@ -269,7 +277,16 @@ impl Rows for Run<'_> {
         match self {
             Run::Table { table, ids, .. } => table.key(ids[i] as usize),
             Run::Forwarded { rows, ids, .. } => {
-                rows.key_of(ids[i]).expect("keys checked when forwarded")
+                rows.key_of(ids[i]).expect("keys checked when forwarded").0
+            }
+        }
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        match self {
+            Run::Table { table, ids, .. } => table.hash(ids[i] as usize),
+            Run::Forwarded { rows, ids, .. } => {
+                rows.key_of(ids[i]).expect("keys checked when forwarded").1
             }
         }
     }
@@ -476,14 +493,14 @@ impl Combiner {
                 .refs
                 .get(row as usize)
                 .ok_or(CombineError::Internal("a forwarded row past its batch"))?;
-            // Runs of a key are common: hash each run once.
+            // Runs of a key are common: route each run once.
             self.partition[n] = match last {
                 Some((k, p)) if k == key => p,
                 _ => {
-                    let key_bytes = rows
+                    let (key_bytes, hash) = rows
                         .key_of(row)
                         .ok_or(CombineError::Internal("a forwarded row without a key"))?;
-                    let p = partition_of(&self.config, key_bytes);
+                    let p = partition_of(&self.config, key_bytes, hash);
                     last = Some((key, p));
                     p
                 }
@@ -520,8 +537,9 @@ impl Combiner {
         Ok(stopped)
     }
 
-    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`:
-    /// the offsets need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]`. New
+    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`
+    /// and its hash `hashes[i]` ([`crate::key::hash`]): the offsets need not start at 0, so a
+    /// batch resumes at row `k` with `key_offsets[k..]` and `hashes[k..]`. New
     /// groups are inserted with every state empty. Returns how many leading keys have
     /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
     /// and asks again for the rest. Ids stay a group's until the next flush.
@@ -529,6 +547,7 @@ impl Combiner {
         &mut self,
         key_offsets: &[u32],
         keys: &[u8],
+        hashes: &[u64],
         ids: &mut [u32],
     ) -> Result<usize, CombineError> {
         if self.drain.busy() {
@@ -536,12 +555,15 @@ impl Combiner {
         }
         self.check_keys(key_offsets)?;
         let n = key_offsets.len().saturating_sub(1);
+        if hashes.len() < n {
+            return Err(CombineError::Internal("a hash for each key"));
+        }
         let Some(table) = self.table.as_mut() else {
             return Err(CombineError::Internal("group ids are for local combining"));
         };
         let before = table.len();
         let key = |i: usize| &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-        let grouped = match group(table, key, &mut ids[..n]) {
+        let grouped = match group(table, key, |i| hashes[i], &mut ids[..n]) {
             (_, Some(Refused::Unproven)) => return Err(CombineError::Agg(AggError::Unproven)),
             (grouped, _) => grouped,
         };
@@ -612,9 +634,9 @@ impl Combiner {
         self.table.as_ref().is_none_or(GroupTable::is_empty) && !self.drain.busy()
     }
 
-    /// The partition `key` hashes to, as every scan of the job does.
+    /// The partition `key` goes to, as every scan of the job sends it.
     pub fn partition(&self, key: &[u8]) -> u32 {
-        partition_of(&self.config, key)
+        partition_of(&self.config, key, key::hash(key))
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
@@ -637,12 +659,14 @@ impl Combiner {
         self.stats.flushes += 1;
         let mut canonical = [0; MAX_FIXED];
         for id in 0..n {
-            let key = self
-                .config
-                .schema
-                .packing()
-                .unpack(table.key(id), &mut canonical);
-            self.partition[id] = partition_of(&self.config, key);
+            self.partition[id] = match self.config.route {
+                Route::Key => route(table.hash(id), self.config.partitions),
+                Route::Group => {
+                    let packing = self.config.schema.packing();
+                    let key = packing.unpack(table.key(id), &mut canonical);
+                    partition_of(&self.config, key, table.hash(id))
+                }
+            };
         }
         sort_by_partition(
             &self.partition[..n],
@@ -772,19 +796,23 @@ impl Combiner {
     }
 }
 
-/// The partition `key`'s group goes to.
-fn partition_of(c: &CombinerConfig, key: &[u8]) -> u32 {
-    let hashed = match c.route {
-        Route::Key => key,
-        Route::Group => &key[..c.schema.group_layout().len_of(key)],
+/// The partition of `key`'s group, `hash` being the key's: under [`Route::Group`] a pair goes
+/// by its group's key, whose hash is made here.
+fn partition_of(c: &CombinerConfig, key: &[u8], hash: u64) -> u32 {
+    let hash = match c.route {
+        Route::Key => hash,
+        Route::Group => match c.schema.group_layout().len_of(key) {
+            len if len == key.len() => hash,
+            len => key::hash(&key[..len]),
+        },
     };
-    let hash = xxhash_rust::xxh3::xxh3_64_with_seed(hashed, SEED);
-    // Multiply-shift: the high bits, spread evenly over the partitions.
-    (((hash >> 32) * u64::from(c.partitions)) >> 32) as u32
+    route(hash, c.partitions)
 }
 
-/// Any fixed value: what matters is that every scan of a job uses the same one.
-const SEED: u64 = 0x5743_4f4c_5632;
+/// Multiply-shift: the hash's high half, spread evenly over `partitions`.
+fn route(hash: u64, partitions: u32) -> u32 {
+    (((hash >> 32) * u64::from(partitions)) >> 32) as u32
+}
 
 #[cfg(test)]
 mod tests;

@@ -133,8 +133,8 @@ within a segment. Each block's check is therefore bound to its offset in the seg
   against 189 ms), slower on Q33 (99 against 92) and level on Q16.
   A quarter keeps a level-1 partition of the big ClickBench group-bys within the table, so a
   rebuild seldom splits; a smaller table would split most partitions once more.
-- The rebuild table is the receiving table, capped alike. Kept blocks free as partitions are
-  rebuilt, but the table does not grow into them.
+- The rebuild table was the receiving table, capped alike: kept blocks freed as partitions
+  were rebuilt, but the table did not grow into them. Round seven lets it (below).
 
 ## Bypass (step 6)
 
@@ -212,6 +212,48 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   for an index; `thousands_of_spills_hold_within_the_floor_and_what_was_granted` spills
   thousands of times through a table of two groups, plain groups and one heavy distinct group
   whose pairs split by their own hash.
+
+## A rebuild's table grows into the blocks' budget (round seven)
+
+At 1 GiB a quarter table cannot hold a level-1 partition of Q33 or Q32, so every partition
+split, and was written and read twice. Recursive partitioning should be a fallback for a lack of
+memory, not for a table past its preferred size. The config's table size is now the working set
+a reducer prefers, near the cache; its target, which `bytes_for` counts, is the hard limit.
+
+- While receiving, nothing changes: the table grows to the config's size and spills there.
+- In a rebuild, a part at the config's size asks to grow past it, by the growth factor, or to
+  the largest size that fits, into what the kept blocks leave of `block_memory`
+  (`table_room`). The other parts count at least at their config's size, so a part grows only
+  into room past the whole preferred table, never into room the others have yet to take: a
+  table that grew and one opened at full size grow alike.
+- It grows only when that room is likely to hold the partition: the table as it is, scaled by
+  the partition's bytes over those its rebuild has read (`spill::projected`), more than it
+  needs when later segments repeat keys. Each partition's descriptor sums its segments' bytes
+  for this. A growth that holds less than the partition only takes what kept blocks free, and
+  the split then writes its blocks to the host instead. Measured at 1 GiB, splits and bytes
+  written to the host:
+
+  | Rule past the config's size | Q16 | Q32 | Q33 |
+  |---|---|---|---|
+  | none (round six) | 2,048, 1,085 MiB | 2,048, 2,261 MiB | 2,051, 4,955 MiB |
+  | the largest size that fits | 0, 961 MiB | 145, 2,014 MiB | 1,238, 5,319 MiB |
+  | the growth factor or nothing | 1, 962 MiB | 1,024, 2,287 MiB | 897, 4,826 MiB |
+  | the growth factor when projected to fit | 0, 962 MiB | 266, 2,105 MiB | 929, 4,849 MiB |
+
+  Q33 still splits its first partitions in each reducer: the kept blocks fill the budget when
+  the rebuild starts, and a partition frees its blocks only as it reads them, oldest last.
+- A growth's old buffer past `growth_bytes` comes out of that room too, so the table, its move
+  and the kept blocks stay within `bytes_for`. `bytes_for` and the floor are unchanged.
+- The table takes the bytes the host granted for blocks and they no longer hold first, those
+  of blocks a rebuild read, and asks the host only for the rest, through the same
+  `Action::Grow`. What the host granted so stays within `bytes_for` however often a rebuild
+  grows. Kept blocks then take only what the table leaves of `block_memory` (`place`).
+- When the room is too small, or the host refuses, the partition splits as before. No host
+  changes: a native pool refuses what it does not have, and a Durable Object grants within the
+  target it reserved.
+- Tests: `a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits` (no budget
+  splits, room for every block never splits, a refusing host splits); the sim checks every
+  step against `bytes_for`, the floor and the grants.
 
 ## Left for later steps
 

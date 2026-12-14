@@ -17,7 +17,8 @@
 //! same partition and so combine in its rebuild, which always finds groups by key.
 //!
 //! A partition may hold more groups than the table. Its rebuild then fills the table, which
-//! grows as a receiving table does, and when it can grow no more, spills: the partition splits
+//! grows as a receiving table does and then past the config's size, into what the kept blocks
+//! leave of their budget (`table_room`), and when it can grow no more, spills: the partition splits
 //! 16 ways by the next digit. Its rebuild goes on, each later spill splitting it the same way;
 //! once its segments are read, the resident groups spill too, and its 16 children are rebuilt in
 //! turn, before the partitions after it. Each level takes the next 4 bits: 8 levels take the low
@@ -223,13 +224,16 @@ enum Place {
 
 /// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
 /// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
-/// granted, as the table grows, up to [`Config::block_memory`]; past that, or refused, the host.
-/// Nothing a spill does frees a kept block, and a refusal holds for the rest of the run, so once
-/// a block goes to the host the rest of its run does: the host holds a suffix of each run.
+/// granted, as the table grows, up to [`Config::block_memory`], less what a rebuild's table
+/// took past the config's size (`table_room`); past that, or refused, the host. Nothing a spill
+/// does frees a kept block, and a refusal holds for the rest of the run, so once a block goes
+/// to the host the rest of its run does: the host holds a suffix of each run.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
 fn place(r: &Reducer) -> Place {
-    let (io, b, most) = (r.config.io_bytes, &r.blocks, r.config.block_memory);
+    let past = r.held.saturating_sub(r.dims.most_held);
+    let most = r.config.block_memory.saturating_sub(past);
+    let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
         .saturating_add(io)
@@ -241,6 +245,17 @@ fn place(r: &Reducer) -> Place {
         true => Place::Memory,
         false => Place::Ask(b.granted.max(io).min(most - b.granted)),
     }
+}
+
+/// The bytes the kept blocks and their list hold.
+pub(crate) fn blocks_bytes(b: &Blocks) -> usize {
+    b.held + b.kept.capacity() * size_of::<Kept>()
+}
+
+/// The bytes the host granted for blocks that the kept blocks and their list no longer hold:
+/// those a rebuild read.
+pub(crate) fn unused_grant(b: &Blocks) -> usize {
+    b.granted.saturating_sub(blocks_bytes(b))
 }
 
 /// The bytes the list of kept blocks holds while it takes one more: its buffer, and when that
@@ -340,6 +355,8 @@ pub(crate) fn most_partitions(s: &Schema) -> usize {
 /// splits it; and how its folded group ends.
 pub(crate) struct Partition {
     newest: Option<Segment>,
+    /// Bytes of its segments, summed: how much its rebuild reads.
+    bytes: u64,
     shared: Shared,
     split: Split,
     fold: Fold,
@@ -360,6 +377,9 @@ pub(crate) struct Target {
 pub(crate) struct Rebuild {
     shared: Shared,
     split: Split,
+    /// Bytes of the partition's segments, and those read so far.
+    bytes: u64,
+    read: u64,
     segment: Segment,
     previous: Option<Segment>,
     shape: Option<Shape>,
@@ -447,6 +467,7 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     for _ in 0..FAN {
         r.partitions.push(Partition {
             newest: None,
+            bytes: 0,
             shared: Shared::Empty,
             split: Split {
                 level: split.level + 1,
@@ -542,13 +563,13 @@ pub(crate) fn spill(
     let goes = place(r);
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
-        let temporary = 0;
         issue(
             r,
             Io::Grow {
                 growth,
                 extra,
-                temporary,
+                from_blocks: 0,
+                temporary: 0,
             },
         );
         return Ok(());
@@ -637,6 +658,7 @@ pub(crate) fn sealed(
             bytes: end - offset,
             memory: run.memory,
         });
+        partition.bytes += end - offset;
         partition.shared = partition.shared.and(r.ws.shared[p]);
         end = offset;
     }
@@ -677,6 +699,8 @@ pub(crate) fn next_partition(r: &mut Reducer) {
         r.rebuild = Some(Rebuild {
             shared: p.shared,
             split: p.split,
+            bytes: p.bytes,
+            read: 0,
             segment,
             previous: None,
             shape: None,
@@ -764,6 +788,20 @@ fn rebuilding_mut(r: &mut Reducer) -> Result<&mut Rebuild, Error> {
 /// The read the rebuild issued has filled `len` bytes after the `keep` left unread.
 pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
     b.cursor = run::after_read(b.cursor, keep, len);
+    b.read += len as u64;
+}
+
+/// The bytes a table holding `held` now would hold with every group of the partition being
+/// rebuilt, were the rest of its segments to fill it as fast as those read so far did: more
+/// than it needs when later segments repeat earlier keys. `held` outside a rebuild.
+pub(crate) fn projected(r: &Reducer, held: usize) -> usize {
+    match &r.rebuild {
+        Some(b) if b.read > 0 => {
+            let at = held as u128 * u128::from(b.bytes.max(b.read)) / u128::from(b.read);
+            usize::try_from(at).unwrap_or(usize::MAX)
+        }
+        _ => held,
+    }
 }
 
 /// Every segment of the partition is read: output its groups, or, when it split, spill the

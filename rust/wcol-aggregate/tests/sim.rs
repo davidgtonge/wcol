@@ -3343,7 +3343,8 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                 let (expect, expect_passed) = shape.expect(&payloads);
                 let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
                 // Blocks kept in memory: none, a few, then all of them.
-                let configs = [(3, 1, 0usize), (8, 64, 3), (40, 7, 1 << 16)];
+                const ALL_BLOCKS: usize = 1 << 16;
+                let configs = [(3, 1, 0usize), (8, 64, 3), (40, 7, ALL_BLOCKS)];
                 for (seed, (groups, io, blocks)) in configs.into_iter().enumerate() {
                     for limit in [Limit::default(), top.clone()] {
                         let mut c = config(schema.clone(), bytes.len(), groups, io);
@@ -3368,7 +3369,13 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                             }
                         }
                         assert_eq!(passed, expect_passed, "{case}");
-                        assert!(stats.split > 0, "{case}");
+                        // A rebuild grows its table into the blocks' budget rather than split:
+                        // with none, it splits; with room for every block, it never does.
+                        match blocks {
+                            0 => assert!(stats.split > 0, "{case}"),
+                            ALL_BLOCKS => assert_eq!(stats.split, 0, "{case}"),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3418,6 +3425,49 @@ fn thousands_of_spills_hold_within_the_floor_and_what_was_granted() {
     assert_same(&got, &expect, &case);
     assert_eq!(passed, expect_passed, "{case}");
     assert!(stats.spills >= 1_000 && stats.split > 16, "{case}");
+}
+
+/// A rebuild whose partition outgrows the config's table grows the table into the blocks'
+/// budget, what the blocks kept in memory leave of it, rather than split the partition; with no
+/// budget, or a host that refuses the growth, it splits. Every step holds within `bytes_for`,
+/// the floor and what was granted ([`host_run`]'s check), the table's growth past the config's
+/// size included.
+#[test]
+fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
+    let mut rng = Rng(31);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 400, 1_000_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    // Some 2,400 groups, about 150 a partition, in a table of 64.
+    let at = |blocks: usize| {
+        let mut c = config(grouped_schema(), 2, 64, 1);
+        c.block_memory = blocks * c.io_bytes;
+        c
+    };
+    let checked = |(out, stats): (Vec<u8>, Stats), case: &str| {
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        let case = format!("{case}: {stats:?}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed, "{case}");
+        assert!(stats.spills > 0, "{case}");
+        (stats, case)
+    };
+    let (none, case) = checked(
+        run(at(0), bytes.clone(), 1, 5_000, NEVER).unwrap(),
+        "no blocks",
+    );
+    assert!(none.split > 0, "{case}");
+    let room = run(at(1 << 16), bytes.clone(), 1, 5_000, NEVER).unwrap();
+    let (room, case) = checked(room, "room for every block");
+    assert_eq!(room.split, 0, "{case}");
+    assert!(room.grows > none.grows, "{case}");
+    // The host grants nothing past the floor: the table neither grows nor keeps a block.
+    let refused = run_granting(at(1 << 16), bytes, 1, 5_000, 0);
+    let (refused, case) = checked(refused, "every growth refused");
+    assert!(refused.split > 0 && refused.refused > 0, "{case}");
 }
 
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one

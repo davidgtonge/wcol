@@ -189,36 +189,33 @@ pub struct SharedTable {
 /// [`sized_config`] of the target gives the reducer back: its table and blocks are the
 /// target's [`split`].
 pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>, ConfigError> {
-    let schema = &planned.schema;
     let limit = (Reducer::floor_bytes(planned)? as u64).saturating_add(share);
-    let at = |target: u64| -> Result<Config, ConfigError> {
-        let ((groups, key_bytes, sketch_bytes), block_memory) = split(schema, target)?;
-        Ok(Config {
-            groups,
-            start_groups: groups.min(START_GROUPS),
-            key_bytes,
-            sketch_bytes,
-            block_memory,
-            ..planned.clone()
-        })
+    // One config, resized at each step of the search: a clone a step copies the schema. What a
+    // target's reducer holds past its move, `bytes_for` less the move's old buffer, and the move.
+    let mut config = planned.clone();
+    let mut sized = |target: u64| -> Result<(u64, u64), ConfigError> {
+        let ((groups, key_bytes, sketch_bytes), block_memory) = split(&planned.schema, target)?;
+        config.groups = groups;
+        config.start_groups = groups.min(START_GROUPS);
+        config.key_bytes = key_bytes;
+        config.sketch_bytes = sketch_bytes;
+        config.block_memory = block_memory;
+        let moves = Reducer::growth_bytes(&config)?;
+        let held = Reducer::bytes_for(&config)?.saturating_sub(moves);
+        Ok((held as u64, moves as u64))
     };
-    // What the reducer holds past its move: `bytes_for`, less the move's old buffer.
-    let fits = |target: u64| -> Result<bool, ConfigError> {
-        let config = at(target)?;
-        let most = Reducer::bytes_for(&config)?.saturating_sub(Reducer::growth_bytes(&config)?);
-        Ok(most as u64 <= limit)
-    };
-    if !fits(MIN_TARGET)? {
+    if sized(MIN_TARGET)?.0 > limit {
         return Ok(None);
     }
     let (g, k, s) = (planned.groups, planned.key_bytes, planned.sketch_bytes);
+    let schema = &planned.schema;
     let most = target_bytes(schema, g, k, s)? as u64 + planned.block_memory as u64;
-    // `fits` holds at the least target; the result is the most at which it holds, where it
-    // holds up to some target and fails above it.
+    // The least target fits; the result is the most that fits, where targets fit up to some
+    // target and fail above it.
     let (mut lo, mut hi) = (MIN_TARGET, most.max(MIN_TARGET));
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid)? {
+        if sized(mid)?.0 <= limit {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -226,7 +223,7 @@ pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>,
     }
     Ok(Some(SharedTable {
         target: lo,
-        move_bytes: Reducer::growth_bytes(&at(lo)?)? as u64,
+        move_bytes: sized(lo)?.1,
     }))
 }
 

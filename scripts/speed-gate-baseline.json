@@ -1,7 +1,7 @@
 {
   "Q2": {
     "peak_bytes": 5997661,
-    "allocations": 1034,
+    "allocations": 1018,
     "reserved_peak_bytes": 7770896,
     "spilled_bytes": 0,
     "spill_runs": 0,
@@ -18,7 +18,7 @@
   },
   "Q4": {
     "peak_bytes": 10150168,
-    "allocations": 6283,
+    "allocations": 6123,
     "reserved_peak_bytes": 13125779,
     "spilled_bytes": 670815,
     "spill_runs": 16,
@@ -35,7 +35,7 @@
   },
   "Q7": {
     "peak_bytes": 6271281,
-    "allocations": 2787,
+    "allocations": 2697,
     "reserved_peak_bytes": 11566999,
     "spilled_bytes": 0,
     "spill_runs": 0,
@@ -52,7 +52,7 @@
   },
   "Q8": {
     "peak_bytes": 11427517,
-    "allocations": 9982,
+    "allocations": 9812,
     "reserved_peak_bytes": 14400495,
     "spilled_bytes": 1793294,
     "spill_runs": 43,
@@ -69,7 +69,7 @@
   },
   "Q9": {
     "peak_bytes": 15532197,
-    "allocations": 13638,
+    "allocations": 13252,
     "reserved_peak_bytes": 22011177,
     "spilled_bytes": 1793294,
     "spill_runs": 43,
@@ -86,7 +86,7 @@
   },
   "Q13": {
     "peak_bytes": 14916186,
-    "allocations": 171762,
+    "allocations": 169270,
     "reserved_peak_bytes": 17901463,
     "spilled_bytes": 7410354,
     "spill_runs": 1007,
@@ -103,7 +103,7 @@
   },
   "Q16": {
     "peak_bytes": 14373452,
-    "allocations": 304591,
+    "allocations": 303219,
     "reserved_peak_bytes": 17324618,
     "spilled_bytes": 7932037,
     "spill_runs": 1637,
@@ -120,7 +120,7 @@
   },
   "Q20": {
     "peak_bytes": 25399457,
-    "allocations": 986,
+    "allocations": 970,
     "reserved_peak_bytes": 27033467,
     "spilled_bytes": 0,
     "spill_runs": 0,
@@ -154,7 +154,7 @@
   },
   "Q31": {
     "peak_bytes": 21016703,
-    "allocations": 10411,
+    "allocations": 10313,
     "reserved_peak_bytes": 24349687,
     "spilled_bytes": 1755819,
     "spill_runs": 40,
@@ -171,7 +171,7 @@
   },
   "Q32": {
     "peak_bytes": 19118548,
-    "allocations": 113230,
+    "allocations": 113132,
     "reserved_peak_bytes": 22440909,
     "spilled_bytes": 27893691,
     "spill_runs": 611,
@@ -188,7 +188,7 @@
   },
   "Q33": {
     "peak_bytes": 29468211,
-    "allocations": 600544,
+    "allocations": 599172,
     "reserved_peak_bytes": 32323726,
     "spilled_bytes": 32496470,
     "spill_runs": 3057,
@@ -205,7 +205,7 @@
   },
   "Q37": {
     "peak_bytes": 48168300,
-    "allocations": 4071,
+    "allocations": 2699,
     "reserved_peak_bytes": 54467613,
     "spilled_bytes": 0,
     "spill_runs": 0,

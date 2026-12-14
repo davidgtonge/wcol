@@ -35,6 +35,12 @@ const MIN_STRING_GROUPS: usize = 64;
 const SKETCH_BYTES: usize = 256;
 /// The least group target, whatever the host plans.
 const MIN_TARGET: u64 = 64 * 1024;
+/// A reducer's table takes one part in this many of its spill target, and the blocks a spill
+/// keeps in memory the others ([`Config::block_memory`]): a table that stays nearer the cache,
+/// whose spills stay in memory until the target is used (`wcol-aggregate/docs/partitioned-spill.md`,
+/// step 5). The spill lab found a quarter-size table with its partitions in memory 2–3× faster
+/// than one table taking the whole target and spilling to files.
+const TABLE_PART: u64 = 4;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
 /// place several Durable Objects in one isolate; the planned budget assumes the isolate is the
@@ -114,11 +120,11 @@ impl Output {
     };
 }
 
-/// The reducer config of a reducer of `schema` reading `inputs` streams, its group target the
-/// planned `spill_target` shared by `budget_share` tasks, writing `output`: a reducer's, or a
-/// merging finaliser's. The target buys the group table, its groups counted at their narrowest
-/// states: a table whose columns widen holds fewer in the same bytes. The spill block and read
-/// buffer are fixed, and [`Reducer::bytes_for`] of the result counts them all.
+/// The reducer config of a reducer of `schema` reading `inputs` streams, its target the planned
+/// `spill_target` shared by `budget_share` tasks, writing `output`: a reducer's, or a merging
+/// finaliser's. The target buys the group table and the blocks a spill keeps in memory
+/// ([`split`]). The spill block and read buffer are fixed, and [`Reducer::bytes_for`] of the
+/// result counts them all.
 pub(crate) fn sized_config(
     schema: Schema,
     inputs: usize,
@@ -128,12 +134,11 @@ pub(crate) fn sized_config(
     output: Output,
 ) -> Result<Config, Unsupported> {
     let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
-    let (groups, key_bytes, sketch_bytes) = table_size(&schema, as_usize(target), |g, k, s| {
-        target_bytes(&schema, g, k, s)
-    });
+    let ((groups, key_bytes, sketch_bytes), block_memory) =
+        split(&schema, target).map_err(Unsupported::Config)?;
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
-        block_memory: 0,
+        block_memory,
         schema,
         inputs,
         frame_bytes: output.frame_bytes,
@@ -149,49 +154,68 @@ pub(crate) fn sized_config(
     Ok(config)
 }
 
-/// A reducer's table sized to a share of the pool: its spill target, and the old buffer its
-/// largest move holds beside its new one ([`Reducer::growth_bytes`]).
+/// A target's table, its groups and arenas, and the blocks in memory it leaves: the table the
+/// largest whose bytes fit a [`TABLE_PART`] of `target`, its groups counted at their narrowest
+/// states (a table whose columns widen holds fewer in the same bytes), and at least
+/// [`MIN_TARGET`]'s; the blocks the rest of `target`, at most the other parts' worth of the
+/// table. So the most a target can be, which a native host lowers to a share
+/// ([`share_target`]), gives blocks no larger than its table, whose groups `table_size` bounds.
+fn split(schema: &Schema, target: u64) -> Result<((usize, usize, usize), usize), ConfigError> {
+    let part = (target / TABLE_PART).max(MIN_TARGET);
+    let bytes = |g, k, s| target_bytes(schema, g, k, s);
+    let (groups, key_bytes, sketch_bytes) = table_size(schema, as_usize(part), bytes);
+    let table = target_bytes(schema, groups, key_bytes, sketch_bytes)?;
+    let others = table.saturating_mul(TABLE_PART as usize - 1);
+    let blocks = as_usize(target).saturating_sub(table).min(others);
+    Ok(((groups, key_bytes, sketch_bytes), blocks))
+}
+
+/// A reducer sized to a share of the pool: its spill target, and the old buffer its largest
+/// move holds beside its new one ([`Reducer::growth_bytes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedTable {
     pub target: u64,
     pub move_bytes: u64,
 }
 
-/// The largest table, no larger than the one `planned` was sized to, a reducer of `planned`'s
+/// The largest target, no larger than the one `planned` was sized to, a reducer of `planned`'s
 /// schema may hold when it may grow `share` bytes past `planned`'s floor (`docs/native-host.md`
-/// section 6): its floor and its table's growth past it, as [`Reducer::bytes_for`] counts them,
-/// within `planned`'s [`Reducer::floor_bytes`] and `share`. The move's old buffer, held only
-/// while the table moves, is not in it: the host holds room for the moves its workers may make
-/// at once. `None` when not even the least table [`sized_config`] gives fits,
-/// and the table is left as planned.
+/// section 6): its floor, its table's growth past it and its blocks in memory, as
+/// [`Reducer::bytes_for`] counts them, within `planned`'s [`Reducer::floor_bytes`] and `share`.
+/// The move's old buffer, held only while the table moves, is not in it: the host holds room
+/// for the moves its workers may make at once. `None` when not even the least target fits, and
+/// the reducer is left as planned.
 ///
-/// [`sized_config`] of the target gives the table back: it holds the most groups whose table
-/// bytes fit a target, and the target is those of the groups chosen.
+/// [`sized_config`] of the target gives the reducer back: its table and blocks are the
+/// target's [`split`].
 pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>, ConfigError> {
     let schema = &planned.schema;
     let limit = (Reducer::floor_bytes(planned)? as u64).saturating_add(share);
-    let at = |groups: usize| Config {
-        groups,
-        start_groups: groups.min(START_GROUPS),
-        key_bytes: key_bytes(schema, groups),
-        sketch_bytes: sketch_bytes(schema, groups),
-        ..planned.clone()
+    let at = |target: u64| -> Result<Config, ConfigError> {
+        let ((groups, key_bytes, sketch_bytes), block_memory) = split(schema, target)?;
+        Ok(Config {
+            groups,
+            start_groups: groups.min(START_GROUPS),
+            key_bytes,
+            sketch_bytes,
+            block_memory,
+            ..planned.clone()
+        })
     };
     // What the reducer holds past its move: `bytes_for`, less the move's old buffer.
-    let fits = |groups: usize| -> Result<bool, ConfigError> {
-        let config = at(groups);
+    let fits = |target: u64| -> Result<bool, ConfigError> {
+        let config = at(target)?;
         let most = Reducer::bytes_for(&config)?.saturating_sub(Reducer::growth_bytes(&config)?);
         Ok(most as u64 <= limit)
     };
-    let (least, ..) = table_size(schema, as_usize(MIN_TARGET), |g, k, s| {
-        target_bytes(schema, g, k, s)
-    });
-    if !fits(least)? {
+    if !fits(MIN_TARGET)? {
         return Ok(None);
     }
-    // `fits` holds at `least`; the result is a count at which it holds, the most where it
-    // holds up to some count and fails above it.
-    let (mut lo, mut hi) = (least, planned.groups.max(least));
+    let (g, k, s) = (planned.groups, planned.key_bytes, planned.sketch_bytes);
+    let most = target_bytes(schema, g, k, s)? as u64 + planned.block_memory as u64;
+    // `fits` holds at the least target; the result is the most at which it holds, where it
+    // holds up to some target and fails above it.
+    let (mut lo, mut hi) = (MIN_TARGET, most.max(MIN_TARGET));
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid)? {
@@ -200,10 +224,9 @@ pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>,
             hi = mid - 1;
         }
     }
-    let target = target_bytes(schema, lo, key_bytes(schema, lo), sketch_bytes(schema, lo))?;
     Ok(Some(SharedTable {
-        target: target as u64,
-        move_bytes: Reducer::growth_bytes(&at(lo))? as u64,
+        target: lo,
+        move_bytes: Reducer::growth_bytes(&at(lo)?)? as u64,
     }))
 }
 

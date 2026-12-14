@@ -602,12 +602,15 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`memory::share`) of the planned floors, the host's own bytes, room for moves and the
        count of tables, each reducer's and a merging finaliser's. A table's floor counts its
        4,096-group opening table, not its share, so the floors come first.
-     - **Each table is sized to its share** (`reduce::share_target`, `run_native::reserve`):
-       the most groups whose growth past the planned floor fits the share, as
-       `Reducer::bytes_for` counts it less the move's old buffer (`Reducer::growth_bytes`). The
-       program's spill target is lowered to that table's bytes, and the floors are summed again
-       from the sized programs. A share too small for the least table leaves the table as
-       planned, asking for each growth from what the pool has free.
+     - **Each reducer is sized to its share** (`reduce::share_target`, `run_native::reserve`):
+       the largest spill target whose table's growth past the planned floor and blocks kept in
+       memory fit the share, as `Reducer::bytes_for` counts them less the move's old buffer
+       (`Reducer::growth_bytes`). A target buys a table of a quarter of it and blocks of the
+       rest, at most three tables' worth (`reduce::config::split`, `TABLE_PART`; step 5 of the
+       partitioned spill, 2026-12-14). The program's spill target is lowered to that target,
+       and the floors are summed again from the sized programs. A share too small for the least
+       target leaves the reducer as planned, asking for each growth from what the pool has
+       free.
      - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the
        step that grows, within one run of the task on one worker, so at most one move a worker
        is held at once. The host keeps room for that many of the largest: it sizes every table
@@ -620,12 +623,11 @@ row on the subsets, the worst spiller) is the case to measure first.
      - So every table grown to its share, with a move on each worker, fits the pool: no growth
        within a share is refused, whatever order the reducers grow in
        (`every_reducer_grown_to_its_share_draws_no_refusal`,
-       `run_native_grows_each_table_to_its_share_and_spills_past_it`). Merge blocks past the
-       floor's come from what the pool has free, first come, first served: scans' floors once
-       they end, and shares not grown into.
+       `run_native_grows_each_table_to_its_share_and_spills_past_it`).
      - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
        `reducer_target`), unless the job fixes `targetGroupBytes`, which the host then only
-       lowers to the share. Workers are unchanged: a Durable Object reserves its planned size.
+       lowers to the share. On Workers a Durable Object reserves its planned size, the same target
+       split the same way, and grants every growth within it.
      - Before step 2 the size was the planner's target or an even share of three quarters of
        the budget, whichever was more (`HOST_TABLE_QUARTERS`, removed), and before 2026-12-11,
        16 MiB at any budget.

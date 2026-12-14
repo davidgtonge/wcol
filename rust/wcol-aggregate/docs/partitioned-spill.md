@@ -113,9 +113,23 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 - A kept block is a copy of the bytes written, sized to them: a partition's last block of a
   spill is usually short, and with a small table (step 5) most blocks are. Taking the spill
   block itself would hold 256 KiB for each, and need a new spill block, zeroed, as often.
-- `block_memory` is 0 in the engine's programs: a table sized to the reducer's whole share
-  (step 2's sizing) leaves the pool nothing to grant, as Q16 shows (reserved peak 2.13 GB of a
-  2 GiB budget). Step 5 sizes the table apart from the budget and gives the rest to blocks.
+- Alone, step 4 kept nothing in memory: a table sized to the reducer's whole share (step 2's
+  sizing) left the pool nothing to grant, as Q16 showed (reserved peak 2.13 GB of a 2 GiB
+  budget). Step 5 gives the blocks most of that share.
+
+## The table apart from the budget (step 5)
+
+- A reducer's spill target buys a table of a quarter of it, and blocks kept in memory of the
+  rest, at most three tables' worth (`wcol-exec`'s `reduce::config::split`, `TABLE_PART`). A
+  native host sizes the target to the reducer's share; a Durable Object reserves the planned
+  target. A reducer holds what it did, in a smaller table and its spills.
+- The spill lab found a quarter-size table with its partitions in memory 2–3× faster than one
+  table taking the whole target and spilling to files. A tenth was faster still on Q32 (153
+  against 189 ms), slower on Q33 (99 against 92) and level on Q16.
+  A quarter keeps a level-1 partition of the big ClickBench group-bys within the table, so a
+  rebuild seldom splits; a smaller table would split most partitions once more.
+- The rebuild table is the receiving table, capped alike. Kept blocks free as partitions are
+  rebuilt, but the table does not grow into them.
 - Tests: `spilled_blocks_in_memory_or_on_the_host_rebuild_alike` (numeric and string keys, none
   to all blocks kept, every growth granted or most refused), and the pairs test keeping none, a
   few or all of its blocks.
@@ -138,8 +152,6 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   bytes a spill, and `Reducer::index_bytes` reports it.
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a
   partition.
-- A partition is rebuilt in the full table. Step 5 sizes the table apart from the budget, and
-  gives the rest to blocks kept in memory (step 4).
 - A receiving reducer does not split a hot partition while receiving; only a rebuild splits.
 - A rebuild reads one segment at a time. Read-ahead across segments (the next segment's first
   chunk) is not built.

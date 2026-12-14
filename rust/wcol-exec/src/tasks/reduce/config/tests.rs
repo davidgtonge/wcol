@@ -207,8 +207,10 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     );
 }
 
+/// The table is the largest that fits a [`TABLE_PART`] of the shared target, and blocks kept in
+/// memory take the rest.
 #[test]
-fn the_table_is_the_largest_that_fits_the_shared_target() {
+fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_the_rest() {
     let count = || vec![agg(Kind::CountStar, None)];
     let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
     let cases = [
@@ -226,22 +228,26 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
             let narrowest = s.state_bytes(Widths::Narrowest);
             table::bytes_for(groups, keys, sketches, narrowest, s.packing()).unwrap()
         };
-        assert!(table(c.groups, c.key_bytes, c.sketch_bytes) <= target);
+        let part = target / TABLE_PART as usize;
+        let held = table(c.groups, c.key_bytes, c.sketch_bytes);
+        assert!(held <= part);
         let next_keys = key_bytes(s, c.groups + 1);
         // Each group plans `SKETCH_BYTES` a sketch.
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
-        assert!(table(c.groups + 1, next_keys, next_sketches) > target);
+        assert!(table(c.groups + 1, next_keys, next_sketches) > part);
+        assert_eq!(c.block_memory, (target - held).min(3 * held));
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
     }
 }
 
-/// A table sized to a share holds the most groups, no more than planned, whose growth past the
-/// planned floor fits the share, the old buffer of its move into its largest size apart, which
-/// it reports; its target gives that table back, and its floor is no more than the planned
-/// floor and the share. A share too small for the least table leaves the table as planned.
+/// A reducer sized to a share holds the most, no more than planned, whose table's growth past
+/// the planned floor and blocks in memory fit the share, the old buffer of its table's move into
+/// its largest size apart, which it reports; its target gives that reducer back, and its floor
+/// is no more than the planned floor and the share. A share too small for the least target
+/// leaves the reducer as planned.
 #[test]
 fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
     let count = || vec![agg(Kind::CountStar, None), agg(Kind::Sum, Some(PRICE))];
@@ -273,13 +279,29 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             assert_eq!(shared.move_bytes, moves(&sized), "{group_by:?}, {share}");
             let floor_sized = Reducer::floor_bytes(&sized).unwrap() as u64;
             assert!(floor_sized <= floor + share, "{group_by:?}, {share}");
-            let more = with_groups(&sized, sized.groups + 1);
-            assert!(most(&more) > floor + share, "{group_by:?}, {share}");
+            // Blocks take the rest of the target, at most three tables' worth; the next table
+            // and its blocks do not fit.
+            let table_of = |c: &Config| {
+                let (g, k, s) = (c.groups, c.key_bytes, c.sketch_bytes);
+                target_bytes(&c.schema, g, k, s).unwrap()
+            };
+            let (table, rest) = (table_of(&sized), shared.target as usize - table_of(&sized));
+            assert_eq!(
+                sized.block_memory,
+                rest.min(3 * table),
+                "{group_by:?}, {share}"
+            );
+            let next = with_groups(&sized, sized.groups + 1);
+            let next = Config {
+                block_memory: 3 * table_of(&next),
+                ..next
+            };
+            assert!(most(&next) > floor + share, "{group_by:?}, {share}");
         }
         // A share past the planned table's growth gives the planned table.
         let shared = share_target(&planned, u64::MAX).unwrap().unwrap();
         program.spill = Some((shared.target, 0));
-        let table = |c: &Config| (c.groups, c.key_bytes, c.sketch_bytes);
+        let table = |c: &Config| (c.groups, c.key_bytes, c.sketch_bytes, c.block_memory);
         assert_eq!(
             table(&config(&program, 1, MAX_FRAME).unwrap()),
             table(&planned)

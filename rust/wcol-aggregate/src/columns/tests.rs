@@ -225,7 +225,7 @@ fn an_overflowing_row_fails_the_merge_with_the_rows_before_it_applied() {
         c.merge(&[0], &[1], &mut arena, &[]),
         Err(AggError::Overflow)
     );
-    assert_eq!(c.count(0, 0), MAX_COUNT);
+    assert_eq!(first_count(&c), MAX_COUNT);
 }
 
 #[test]
@@ -260,11 +260,18 @@ fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
     c.extend(1);
     let groups = [0, NO_GROUP, 0];
     assert_eq!(c.update(&groups, &inputs(&[1, 0, 1])), Ok(()));
-    assert_eq!(c.count(0, 0), 2);
+    assert_eq!(first_count(&c), 2);
     assert_eq!(
         c.update(&groups, &inputs(&[0, 1, 1])),
         Err(AggError::Unproven)
     );
+}
+
+/// Group 0's count in the state whose words start at word 0.
+fn first_count(c: &Columns) -> u64 {
+    let mut count = None;
+    c.each_count(0, 1, |_, v| count = Some(v));
+    count.expect("a group")
 }
 
 /// Every width a column of `op` takes, narrowest first.

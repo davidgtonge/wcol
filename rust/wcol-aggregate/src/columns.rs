@@ -680,14 +680,26 @@ impl Columns {
         }
     }
 
-    /// Group `id`'s count in the state whose words start at `word`.
-    pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
+    /// The first `n` groups' counts in the state whose words start at `word`, in id order, each
+    /// with its id: the column's width is matched once, not once a group.
+    pub(crate) fn each_count(&self, word: usize, n: usize, mut f: impl FnMut(usize, u64)) {
         let a = self.layout.at.iter().position(|&w| w == word);
-        match a.map(|a| self.layout.places[a]) {
-            Some(Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) => {
-                self.stores[c].int(id) as u64
+        let Some(Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) =
+            a.map(|a| self.layout.places[a])
+        else {
+            return (0..n).for_each(|id| f(id, 0));
+        };
+        match &self.stores[c] {
+            Store::Values(v) => each!(v, v => {
+                for (id, x) in v[..n].iter().enumerate() {
+                    f(id, x.get() as u64);
+                }
+            }),
+            Store::Words(w) => {
+                for (id, x) in w[..2 * n].chunks_exact(2).enumerate() {
+                    f(id, x[0]);
+                }
             }
-            None => 0,
         }
     }
 

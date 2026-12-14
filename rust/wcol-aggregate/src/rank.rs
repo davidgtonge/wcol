@@ -136,26 +136,61 @@ impl<'a> Ties<'a> {
         }
     }
 
-    /// Part `p` of two stored keys in which it is not NULL. A packed key has no string part.
+    /// Part `p` of two stored keys in which it is not NULL.
     fn values(self, p: usize, a: &[u8], b: &[u8]) -> Ordering {
-        let (x, y) = match self.packing {
-            Packing::Fixed(fixed) => (fixed.field(a, 1 + p), fixed.field(b, 1 + p)),
+        self.part(p, a).cmp(&self.part(p, b))
+    }
+
+    /// Part `p` of a stored key in which it is not NULL, as this order compares it. A packed
+    /// key has no string part.
+    fn part<'k>(self, p: usize, key: &'k [u8]) -> Ordered<'k> {
+        let bits = match self.packing {
+            Packing::Fixed(fixed) => fixed.field(key, 1 + p),
             Packing::Canonical => {
                 let layout = self.out.group_layout();
                 let (strings, before) = (self.out.string_keys(), (1u32 << p) - 1);
                 if self.out.is_string(p) {
                     let j = (strings & before).count_ones() as usize;
-                    return layout.string(a, j).cmp(layout.string(b, j));
+                    return Ordered::String(layout.string(key, j));
                 }
-                let q = (before & !strings).count_ones() as usize;
-                (layout.numeric(a, q), layout.numeric(b, q))
+                layout.numeric(key, (before & !strings).count_ones() as usize)
             }
         };
-        match self.out.is_float(p) {
-            true => float_key(f64::from_bits(x)).cmp(&float_key(f64::from_bits(y))),
-            false => (x as i64).cmp(&(y as i64)),
+        Ordered::Number(match self.out.is_float(p) {
+            true => float_key(f64::from_bits(bits)),
+            // Signed order, as unsigned.
+            false => bits ^ 1 << 63,
+        })
+    }
+
+    /// Where a stored key falls in this order by its first part alone: keys whose leads differ
+    /// are in their leads' order, and keys whose leads are equal need [`Ties::cmp`]. A NULL
+    /// leads after every value, and a string by its first 8 bytes.
+    fn lead(self, key: &[u8]) -> u128 {
+        let Some(&p) = self.parts.first() else {
+            return 0;
+        };
+        if self.mask(key) & 1 << p != 0 {
+            return 1 << 64;
+        }
+        match self.part(p, key) {
+            Ordered::Number(x) => u128::from(x),
+            Ordered::String(s) => {
+                let mut prefix = [0; 8];
+                let n = s.len().min(8);
+                prefix[..n].copy_from_slice(&s[..n]);
+                u128::from(u64::from_be_bytes(prefix))
+            }
         }
     }
+}
+
+/// A key part as [`Ties`] compares it: a number as a word in its value's order, a string as
+/// its bytes. Part `p` is one or the other in every key.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Ordered<'k> {
+    Number(u64),
+    String(&'k [u8]),
 }
 
 /// The rank order of two groups, each a count and a key: the higher count first, then `ties`.
@@ -200,22 +235,15 @@ pub(crate) fn cut_table(
     if k == 0 || n <= k {
         return;
     }
-    let first = t.count(word, 0);
-    let mut all_equal = true;
-    let mut obs = 0;
-    let mut selected = 0;
-    let mut cutoff_len = 0;
-    for id in 0..n {
-        let count = t.count(word, id);
-        if count != first {
-            all_equal = false;
-        }
+    let (mut first, mut all_equal) = (None, true);
+    let (mut obs, mut chosen) = (0, First::default());
+    t.each_count(word, |id, count| {
+        all_equal &= count == *first.get_or_insert(count);
         obs = observe(heap, obs, count);
         if all_equal {
-            let first = &mut ids[..k];
-            selected = consider_first(t, ties, first, selected, last, &mut cutoff_len, id);
+            chosen = consider_first(t, ties, &mut ids[..k], chosen, last, id);
         }
-    }
+    });
     if all_equal {
         retain_ids(t, &mut ids[..k]);
         return;
@@ -223,60 +251,75 @@ pub(crate) fn cut_table(
     // The heap is full: there are more groups than `keep`.
     let threshold = heap[0];
     let mut above = 0;
-    for id in 0..n {
-        if t.count(word, id) > threshold {
+    t.each_count(word, |id, count| {
+        if count > threshold {
             ids[above] = id as u32;
             above += 1;
         }
-    }
-    let mut selected = 0;
-    let mut cutoff_len = 0;
-    for id in 0..n {
-        if t.count(word, id) == threshold {
-            let tied = &mut ids[above..k];
-            selected = consider_first(t, ties, tied, selected, last, &mut cutoff_len, id);
+    });
+    let (tied, mut chosen) = (&mut ids[above..k], First::default());
+    t.each_count(word, |id, count| {
+        if count == threshold {
+            chosen = consider_first(t, ties, tied, chosen, last, id);
         }
-    }
-    debug_assert_eq!(selected, k - above);
+    });
+    debug_assert_eq!(chosen.len, k - above);
     retain_ids(t, &mut ids[..k]);
 }
 
-/// Keep the `heap.len()` first keys in `ties` order: a max-heap, `last` caching the last of
-/// them.
+/// The ids [`consider_first`] has kept, and once they are as many as it keeps, the last of
+/// them: its key's length, the key cached in a buffer, and its lead ([`Ties::lead`]).
+#[derive(Clone, Copy, Default)]
+struct First {
+    len: usize,
+    key_len: usize,
+    lead: u128,
+}
+
+/// Keep the `heap.len()` first keys in `ties` order: a max-heap, the last of them cached in
+/// `last` and `kept`.
 fn consider_first(
     t: &GroupTable,
     ties: Ties,
     heap: &mut [u32],
-    len: usize,
+    kept: First,
     last: &mut [u8],
-    cutoff_len: &mut usize,
     id: usize,
-) -> usize {
+) -> First {
     let k = heap.len();
-    if len < k {
-        heap[len] = id as u32;
-        let len = len + 1;
-        if len == k {
-            for i in (0..k / 2).rev() {
-                sift_key(t, ties, heap, i);
-            }
-            *cutoff_len = cache_key(t, heap[0], last);
+    if kept.len < k {
+        heap[kept.len] = id as u32;
+        let len = kept.len + 1;
+        if len < k {
+            return First { len, ..kept };
         }
-        return len;
+        for i in (0..k / 2).rev() {
+            sift_key(t, ties, heap, i);
+        }
+        return cache_last(t, ties, heap[0], last, len);
     }
-    if ties.cmp(t.key(id), &last[..*cutoff_len]).is_ge() {
-        return len;
+    let key = t.key(id);
+    // Most keys fall after the last kept by their first part alone.
+    let after = match ties.lead(key).cmp(&kept.lead) {
+        Ordering::Equal => ties.cmp(key, &last[..kept.key_len]).is_ge(),
+        order => order.is_gt(),
+    };
+    if after {
+        return kept;
     }
     heap[0] = id as u32;
     sift_key(t, ties, heap, 0);
-    *cutoff_len = cache_key(t, heap[0], last);
-    len
+    cache_last(t, ties, heap[0], last, kept.len)
 }
 
-fn cache_key(t: &GroupTable, id: u32, last: &mut [u8]) -> usize {
+fn cache_last(t: &GroupTable, ties: Ties, id: u32, last: &mut [u8], len: usize) -> First {
     let key = t.key(id as usize);
     last[..key.len()].copy_from_slice(key);
-    key.len()
+    First {
+        len,
+        key_len: key.len(),
+        lead: ties.lead(key),
+    }
 }
 
 fn sift_key(t: &GroupTable, ties: Ties, heap: &mut [u32], i: usize) {
@@ -538,10 +581,21 @@ mod tests {
             true => Value::Null,
             false => Value::Int(rng.below(9) as i64 - 4),
         };
-        let words: [&[u8]; 7] = [b"", b"a", b"ab", b"b", b"ba", b"\xc3\x85l", b"zz"];
+        let words: [&[u8]; 10] = [
+            b"",
+            b"a",
+            b"ab",
+            b"b",
+            b"ba",
+            b"\xc3\x85l",
+            b"zz",
+            b"abcdefgh",
+            b"abcdefgh\0",
+            b"abcdefghij",
+        ];
         let string = match null(rng) {
             true => Value::Null,
-            false => Value::Str(words[rng.below(7) as usize].to_vec()),
+            false => Value::Str(words[rng.below(10) as usize].to_vec()),
         };
         let floats = [
             -1.5,
@@ -609,6 +663,7 @@ mod tests {
                 let expect = rule(order, (&parts[a], &keys[a]), (&parts[b], &keys[b]));
                 let got = ties.cmp(&keys[a], &keys[b]);
                 assert_eq!(got, expect, "{order:?}: {:?} vs {:?}", parts[a], parts[b]);
+                assert_leads(ties, &keys[a], &keys[b], expect);
             }
         }
         // Where the bytes disagree: -1 after 1, "b" before "ab", a NULL first part before a
@@ -625,6 +680,15 @@ mod tests {
             assert!(key::cmp(&first, &second).is_gt(), "the bytes disagree");
             assert!(ties.cmp(&first, &second).is_lt(), "the rule");
         }
+    }
+
+    /// Two keys' leads are equal, or ordered as the keys are.
+    fn assert_leads(ties: Ties, a: &[u8], b: &[u8], order: Ordering) {
+        let leads = ties.lead(a).cmp(&ties.lead(b));
+        assert!(
+            leads.is_eq() || leads == order,
+            "leads {leads:?}, keys {order:?}"
+        );
     }
 
     /// Packed keys order ties by their parts read where they lie, as the rule orders their
@@ -670,6 +734,7 @@ mod tests {
                 let expect = rule(order, (&a.0, &a.1), (&b.0, &b.1));
                 let (x, y) = (&a.0, &b.0);
                 assert_eq!(ties.cmp(&a.2, &b.2), expect, "{order:?}: {x:?} vs {y:?}");
+                assert_leads(ties, &a.2, &b.2, expect);
             }
         }
     }

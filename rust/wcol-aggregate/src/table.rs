@@ -603,10 +603,10 @@ impl GroupTable {
         self.states.row(id, out);
     }
 
-    /// Group `id`'s count in the state whose words start at `word` in a row.
-    pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
-        debug_assert!(id < self.len);
-        self.states.count(word, id)
+    /// Each group's count in the state whose words start at `word` in a row, with its id, in
+    /// id order.
+    pub(crate) fn each_count(&self, word: usize, f: impl FnMut(usize, u64)) {
+        self.states.each_count(word, self.len, f);
     }
 
     pub(crate) fn states(&self) -> &Columns {

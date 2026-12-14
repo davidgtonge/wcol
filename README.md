@@ -34,7 +34,7 @@ POST /jobs ─► coordinator DO ─► plans the SQL into a graph of tasks
 | `cloudflare/console` | A browser console: submit queries, watch the graph run, see bytes and cost |
 | `tests` | TypeScript tests, run against the release Wasm |
 | `scripts` | Build, deploy and benchmark scripts |
-| `docs` | [Architecture](docs/architecture.md), [job API](docs/job-api.md), and [illustrated explainers](https://davidgtonge.github.io/wcol/) |
+| `docs` | [Architecture](docs/architecture.md), [job API](docs/job-api.md), [deploy](docs/deploy.md), and [illustrated explainers](https://davidgtonge.github.io/wcol/) |
 
 Parquet's Thrift metadata and page decoding come from [`compact-parquet-thrift`](https://crates.io/crates/compact-parquet-thrift) ([source](https://github.com/davidgtonge/compact-parquet-thrift), [explainer](https://davidgtonge.github.io/compact-parquet-thrift/)).
 
@@ -60,13 +60,12 @@ npm run lint:rust      # rustfmt and clippy
 
 ## Deploy to Cloudflare
 
-You need a Cloudflare account with Workers Paid (Durable Objects with SQLite storage, and Containers), an R2 bucket, and Docker to build the reducer image.
+You need a Cloudflare account with Workers Paid (Durable Objects with SQLite storage, and Containers), an R2 bucket, and Docker running with its buildx plugin. [docs/deploy.md](docs/deploy.md) has the steps and the limits. In short:
 
 1. Set `bucket_name` under `[[r2_buckets]]` in `cloudflare/wrangler.toml` and `cloudflare/wrangler.node.toml`, and upload your Parquet file to it.
-2. `npm run build:reducer` cross-compiles the native reducer for the container image.
-3. `npm run build:wasm` if you have not already run `npm run build`. Deploy bundles the Workers itself but expects the Wasm to be built.
-4. `npx wrangler login`, then `npm run deploy`, which deploys the node Worker, then the coordinator Worker, and waits for the rollout.
-5. `npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml`. `/jobs` requires `Authorization: Bearer <token>`, and refuses every job until the secret is set: one request can start hundreds of Durable Objects and containers on your account.
+2. `npm run build:wasm`. Deploy bundles the Workers and builds the reducer's container binary itself, but takes the Wasm as built.
+3. `npx wrangler login`, then `npm run deploy`, which deploys the node Worker, then the coordinator Worker, and waits for the rollout.
+4. `npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml`. `/jobs` requires `Authorization: Bearer <token>`, and refuses every job until the secret is set: one request can start hundreds of Durable Objects and containers on your account.
 
 The coordinator's URL serves the console at `/`. Without a token, the console replays recorded runs of some ClickBench queries instead of starting jobs; `scripts/record-console-runs.ts` records them into `cloudflare/console/recordings/`, and the next deploy serves them. A job is a single request. `"bucket": "output"` names the Workers' R2 binding, not the bucket itself:
 

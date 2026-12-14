@@ -42,12 +42,14 @@ script_name = "wcol-coordinator"
 name = "WCOL_REDUCER_CONTAINER"
 class_name = "WcolReducer"
 
+# Wrangler (4.166) refuses `max_instances` and `instance_type` under the `durable_object`
+# policy, so the app has no instance cap of its own: one job starts at most
+# `WCOL_MAX_REDUCERS` containers (wrangler.toml), and the account's Containers limits bound
+# the rest.
 [[containers]]
 name = "wcol-reducer"
 class_name = "WcolReducer"
 scheduling_policy = "durable_object"
-# One job at the reducer cap (`WCOL_MAX_REDUCERS` in wrangler.toml), or two at the default 64.
-max_instances = 128
 
 [containers.images.reducer]
 dockerfile = "./reducer/Dockerfile"

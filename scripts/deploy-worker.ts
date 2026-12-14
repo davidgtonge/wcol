@@ -1,6 +1,7 @@
 /**
  * Deploy both Workers: the node Worker first (the coordinator binds its Durable Object class),
- * then the coordinator. Build the Wasm first (`npm run build:node-wasm`, `build:coordinator-wasm`).
+ * then the coordinator. Build the Wasm first (`npm run build:wasm`); this script builds the
+ * reducer container's binary and bundles the Workers itself. See `docs/deploy.md`.
  */
 
 import { spawnSync } from "node:child_process";
@@ -8,6 +9,28 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { buildWorkers, distDir, ROOT } from "./build-workers.ts";
+
+/** Wrangler builds the container image with BuildKit (`docker build --load`), which needs buildx. */
+function requireBuildx(): void {
+  if (spawnSync("docker", ["buildx", "version"]).status !== 0) {
+    throw new Error(
+      "`docker buildx version` fails, so wrangler cannot build the reducer image and nothing was deployed. Install Docker's buildx plugin (Homebrew: `brew install docker-buildx`, then its caveat); see docs/deploy.md.",
+    );
+  }
+}
+
+/**
+ * The node Worker's container image copies `cloudflare/reducer/bin/wcol-reducer-server`. It is
+ * rebuilt on every deploy, before anything is uploaded, so the image always matches this checkout.
+ */
+function buildReducer(): void {
+  const result = spawnSync("bash", [path.join(ROOT, "cloudflare/reducer/build.sh")], { stdio: "inherit" });
+  if (result.status !== 0) {
+    throw new Error(
+      "the reducer build (`npm run build:reducer`) failed, so nothing was deployed: see its output above. It needs Docker running.",
+    );
+  }
+}
 
 function wasmBuildId(): string {
   const wasmPath = path.join(distDir, "wcol_node.wasm");
@@ -28,6 +51,8 @@ function deploy(config: string, vars: Record<string, string> = {}): string {
   return `${result.stdout}\n${result.stderr}`;
 }
 
+requireBuildx();
+buildReducer();
 await buildWorkers();
 const wasmBuild = wasmBuildId();
 console.log(`WCOL_NODE_WASM_BUILD=${wasmBuild}`);

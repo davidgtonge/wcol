@@ -31,7 +31,9 @@
 //! [`group`] is the one find-or-insert: [`upsert`] merges partials into the groups it gives,
 //! and the scan's combiner updates them with raw values. Neither allocates: each reports the
 //! [`Part`] that ran out, or the column that must widen, instead of growing, and its owner then
-//! [`grow`]s that part or [`widen`]s that column, spills or flushes.
+//! [`grow`]s that part or [`widen`]s that column, spills or flushes. A table may instead take
+//! each key as a group of its own, never looked up or indexed ([`Find::Append`]): it then holds
+//! a key in as many groups as it came, which only a spill reads, and a rebuild combines.
 //!
 //! A reducer's worker serves many tables, a frame of a few hundred rows at a time, so the frame
 //! often finds its table's index out of cache. [`group`] therefore takes [`PROBE_AHEAD`] keys'
@@ -47,6 +49,9 @@ use crate::{regrow, vec_with, ConfigError, Invalid};
 
 pub(crate) struct GroupTable {
     len: usize,
+    /// How [`group`] gives a key its group: set only while the table is empty, so its groups
+    /// are all found one way.
+    find: Find,
     /// Groups the table has room for: its keys', rows' and hashes' capacity.
     groups: usize,
     keys: Keys,
@@ -242,6 +247,16 @@ struct Index {
 const EMPTY: u8 = 0x80;
 const LANES: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// How [`group`] gives each key its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Find {
+    /// The table's group of the key, or one inserted for it: a key is in one group.
+    ByKey,
+    /// One inserted for it, unindexed, the index left empty: the probe a new key starts with,
+    /// which a nearly unique key gains nothing from, is skipped.
+    Append,
+}
 
 /// Seven bits of a key's hash that choose neither its reducer nor its slot ([`crate::key::hash`]):
 /// the lowest of the high half, which a reducer's keys still spread over.
@@ -542,6 +557,7 @@ impl GroupTable {
         )?;
         Ok(Self {
             len: 0,
+            find: Find::ByKey,
             groups,
             keys: Keys::new(groups, key_bytes, packing)?,
             states: Columns::new(layout, groups, widths)?,
@@ -611,6 +627,15 @@ impl GroupTable {
     /// The bytes the rows' sketches are in.
     pub fn sketches(&self) -> &[u8] {
         self.sketches.bytes()
+    }
+
+    /// Have the empty table find its groups as `find` says.
+    pub(crate) fn set_find(&mut self, find: Find) {
+        assert!(
+            self.is_empty(),
+            "a table holding groups changed how it finds them"
+        );
+        self.find = find;
     }
 }
 
@@ -720,13 +745,19 @@ pub(crate) fn group<'k>(
             hashes[ready] = hash(start + ready);
             ready += 1;
         }
-        t.index.touch(&hashes[..ready]);
+        if t.find == Find::ByKey {
+            t.index.touch(&hashes[..ready]);
+        }
         for (j, &hash) in hashes[..ready].iter().enumerate() {
             let stored = match len {
                 0 => key(start + j),
                 _ => &packed[j * len..(j + 1) * len],
             };
-            match place(t, stored, hash) {
+            let placed = match t.find {
+                Find::ByKey => place(t, stored, hash),
+                Find::Append => push(t, stored, hash),
+            };
+            match placed {
                 Ok(id) => ids[start + j] = id as u32,
                 Err(part) => return (start + j, Some(Refused::Full(part))),
             }
@@ -746,12 +777,18 @@ fn place(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
         Ok(slot) => return Ok(t.index.ids[slot] as usize),
         Err(slot) => slot,
     };
+    let id = push(t, stored, hash)?;
+    t.index.put(slot, hash, id);
+    Ok(id)
+}
+
+/// A group inserted for `stored`, unindexed, if the [`Part`] it needs has room.
+fn push(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
     let id = t.len;
     if id == t.groups {
         return Err(Part::Groups);
     }
     t.keys.push(stored, hash)?;
-    t.index.put(slot, hash, id);
     t.len += 1;
     Ok(id)
 }
@@ -759,7 +796,11 @@ fn place(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
 /// Take back the groups from `from` on, the last first: no key inserted since one of them
 /// probed past its slot, so emptying the slot leaves every other key where a probe finds it.
 fn forget_from(t: &mut GroupTable, from: usize) {
-    for id in (from..t.len).rev() {
+    let indexed = match t.find {
+        Find::ByKey => t.len,
+        Find::Append => from,
+    };
+    for id in (from..indexed).rev() {
         let slot = t.index.find(t.keys.hash(id), |other| other == id);
         t.index.tags[slot.expect("a group is indexed")] = EMPTY;
     }
@@ -1072,9 +1113,14 @@ pub(crate) fn largest_buffer(
 }
 
 /// Rebuild the index over the groups.
+/// Index the groups again, unless they are appended, which leaves the index empty.
 fn reindex(t: &mut GroupTable) {
+    let indexed = match t.find {
+        Find::ByKey => t.len,
+        Find::Append => 0,
+    };
     let keys = &t.keys;
-    t.index.rebuild(t.len, |id| keys.hash(id));
+    t.index.rebuild(indexed, |id| keys.hash(id));
 }
 
 /// How `keys` are stored.

@@ -596,6 +596,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         "frame_bytes_avg": avg(taken.bytes, taken.frames),
         "new_groups": pipeline.reduce.new_groups,
         "old_groups": pipeline.reduce.old_groups,
+        "appended": pipeline.reduce.appended,
         "apply_ms": ns(pipeline.reduce.apply_ns),
         "inspect_ms": ns(pipeline.reduce.inspect_ns),
         "open_ms": ns(pipeline.reduce.open_ns),

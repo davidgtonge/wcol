@@ -1,0 +1,112 @@
+//! The adaptive aggregation bypass: a receiving table whose fillings combine almost nothing
+//! stops looking rows' keys up.
+//!
+//! A filling of the table, from empty to spilled, finds each row's group by key
+//! ([`Find::ByKey`]), counting the bytes its rows brought and those of the rows that found a
+//! group, which its spill so did not write. A saving under one byte in [`SAVES_UNDER`] has the
+//! next [`APPENDED`] fillings take each row as a group of its own ([`Find::Append`]): they skip
+//! the probe every new key starts with, and the spill writes their rows as they came, which the
+//! partitions' rebuild combines. The filling after them finds groups by key again, and measures.
+//!
+//! Bytes count, not rows: a repeated long key saves more than a repeated short one. A row's
+//! bytes are its key's and [`fixed`]'s, its sketches aside. A filling's rows meet only that
+//! filling's groups, so it measures what finding groups saves at the table's size, however
+//! often keys repeat across the whole input.
+//!
+//! An appending table holds a key in as many groups as it came, so it must spill rather than
+//! output: only a reducer that has spilled appends, and such a reducer spills every table it
+//! receives into.
+
+use crate::table::Find;
+
+/// A filling that saves under one byte in this many has the next fillings append: 1%.
+const SAVES_UNDER: u64 = 100;
+
+/// Fillings appended before one finds groups by key again.
+const APPENDED: u32 = 8;
+
+/// How a filling of the receiving table takes rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intake {
+    /// By key: the bytes its rows brought, and those of the rows that found a group.
+    ByKey { brought: u64, saved: u64 },
+    /// Appended, as are this many fillings after it.
+    Append { more: u32 },
+}
+
+impl Intake {
+    pub(crate) const FIRST: Intake = Intake::ByKey {
+        brought: 0,
+        saved: 0,
+    };
+
+    pub(crate) fn find(self) -> Find {
+        match self {
+            Intake::ByKey { .. } => Find::ByKey,
+            Intake::Append { .. } => Find::Append,
+        }
+    }
+}
+
+/// The intake of the filling after `spilled`.
+pub(crate) fn next(spilled: Intake) -> Intake {
+    match spilled {
+        Intake::ByKey { brought, saved } if saved.saturating_mul(SAVES_UNDER) < brought => {
+            Intake::Append { more: APPENDED - 1 }
+        }
+        Intake::Append { more } if more > 0 => Intake::Append { more: more - 1 },
+        Intake::ByKey { .. } | Intake::Append { .. } => Intake::FIRST,
+    }
+}
+
+/// A row's bytes besides its key's: its hash and its partial's `row_words`.
+pub(crate) fn fixed(row_words: usize) -> u64 {
+    8 * (1 + row_words as u64)
+}
+
+/// The bytes rows brought, and those of the rows that found a group: row `i` took group
+/// `ids[i]` and its key ended at `key_ends[i + 1]`, from `key_ends[0]`. Groups are inserted in
+/// row order from `before`, the groups the table held, so a row found a group unless its id is
+/// the next new one.
+pub(crate) fn took(key_ends: &[u32], ids: &[u32], before: usize, fixed: u64) -> (u64, u64) {
+    let rows = ids.len();
+    let brought = u64::from(key_ends[rows] - key_ends[0]) + rows as u64 * fixed;
+    // Ids are below `u32::MAX` ([`crate::table::bytes_for`]).
+    let (mut new, mut saved) = (before as u32, 0);
+    for (i, &id) in ids.iter().enumerate() {
+        match id == new {
+            true => new += 1,
+            false => saved += u64::from(key_ends[i + 1] - key_ends[i]) + fixed,
+        }
+    }
+    (brought, saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filling_saving_under_one_percent_appends_the_next_eight_then_measures_again() {
+        let by_key = |brought, saved| Intake::ByKey { brought, saved };
+        let mut i = next(by_key(10_000, 99));
+        let mut appended = 0;
+        while i.find() == Find::Append {
+            appended += 1;
+            i = next(i);
+        }
+        assert_eq!((appended, i), (APPENDED, Intake::FIRST));
+        assert_eq!(next(by_key(10_000, 100)), Intake::FIRST);
+        assert_eq!(next(Intake::FIRST), Intake::FIRST);
+    }
+
+    #[test]
+    fn a_row_saves_its_bytes_when_it_finds_a_group_held_or_inserted_by_an_earlier_row() {
+        // Keys of 3, 5, 2 and 7 bytes; the table held 10 groups. Row 0 inserts 10, row 1 finds
+        // 4, row 2 finds 10, row 3 inserts 11.
+        let ends = [100, 103, 108, 110, 117];
+        let (brought, saved) = took(&ends, &[10, 4, 10, 11], 10, 16);
+        assert_eq!((brought, saved), (17 + 4 * 16, 5 + 16 + 2 + 16));
+        assert_eq!(took(&ends[2..], &[0, 1], 0, 16), (9 + 2 * 16, 0));
+    }
+}

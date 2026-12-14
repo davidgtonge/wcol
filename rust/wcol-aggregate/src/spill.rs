@@ -11,7 +11,9 @@
 //! emptied table, one at a time: its segments read back a block at a time through one buffer,
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
 //! output as one that never spilled is ([`output_table`]). Every group of a partition is
-//! complete, its every spill being in that partition, so each group is output once.
+//! complete, its every spill being in that partition, so each group is output once. A table
+//! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
+//! same partition and so combine in its rebuild, which always finds groups by key.
 //!
 //! A partition may hold more groups than the table. Its rebuild then fills the table, which
 //! grows as a receiving table does, and when it can grow no more, spills: the partition splits
@@ -51,6 +53,7 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, merge_row, Agg, AggError};
+use crate::bypass;
 use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
@@ -60,7 +63,7 @@ use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next, Shape};
 use crate::schema::{Keys, Schema};
-use crate::table::{clear, upsert, Batch, Consumed, GroupTable, KeyForm, Part};
+use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, KeyForm, Part};
 use crate::{
     filled, issue, make_room, output, refit, upserted, vec_with, Charge, Error, Group, Growth, Io,
     Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
@@ -620,6 +623,14 @@ pub(crate) fn sealed(
     if let Some(w) = widen {
         refit(r, w)?;
     }
+    let find = match then {
+        Then::Receive => {
+            r.intake = bypass::next(r.intake);
+            r.intake.find()
+        }
+        Then::Rebuild | Then::Finish => Find::ByKey,
+    };
+    r.table.set_find(find);
     match then {
         Then::Receive => r.phase = Phase::Receiving,
         Then::Rebuild => r.phase = Phase::Rebuilding,

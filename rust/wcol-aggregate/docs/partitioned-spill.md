@@ -116,6 +116,9 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 - Alone, step 4 kept nothing in memory: a table sized to the reducer's whole share (step 2's
   sizing) left the pool nothing to grant, as Q16 showed (reserved peak 2.13 GB of a 2 GiB
   budget). Step 5 gives the blocks most of that share.
+- Tests: `spilled_blocks_in_memory_or_on_the_host_rebuild_alike` (numeric and string keys, none
+  to all blocks kept, every growth granted or most refused), and the pairs test keeping none, a
+  few or all of its blocks.
 
 ## The table apart from the budget (step 5)
 
@@ -130,9 +133,28 @@ within a segment. Each block's check is therefore bound to its offset in the seg
   rebuild seldom splits; a smaller table would split most partitions once more.
 - The rebuild table is the receiving table, capped alike. Kept blocks free as partitions are
   rebuilt, but the table does not grow into them.
-- Tests: `spilled_blocks_in_memory_or_on_the_host_rebuild_alike` (numeric and string keys, none
-  to all blocks kept, every growth granted or most refused), and the pairs test keeping none, a
-  few or all of its blocks.
+
+## Bypass (step 6)
+
+- A receiving table's filling, from empty to spilled, counts the bytes its rows brought and
+  those of the rows that found a group already in it, which its spill so did not write
+  (`bypass.rs`). A key's bytes count, not rows: a repeated URL saves more than a repeated
+  number. One saving under 1% has the next 8 fillings append each row as a group of its own
+  (`table::Find::Append`): no probe, nothing indexed. Then a filling finds groups by key again,
+  and measures. One forwarding path: the appended rows take the table's columns, its spill and
+  its partitions as found rows do, and the rebuild combines a key's groups.
+- A filling's rows meet only its groups, so it measures what finding groups saves at the
+  table's size. A key repeating across the input but not within a filling saves nothing there
+  either: its repeats meet only in the rebuild, appended or not.
+- An appending table holds a key in several groups, so it must never output. Only a reducer
+  that has spilled appends, and such a reducer spills every receiving table at the end. A
+  rebuild always finds by key: the mode is set as each spill empties the table.
+- The table is the one find-or-insert (`table::group`); appending skips its probe and index
+  put. The index stays empty while a table appends, so a growth does not rebuild it.
+- Tests: `bypass::tests` (the policy and the byte count), and
+  `rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike` (unique keys bypass; keys
+  repeating within a filling do not; unique turning to repeating is found by key again; every
+  group checked against the oracle).
 
 ## Ranked output
 

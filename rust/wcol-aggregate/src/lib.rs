@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agg;
+mod bypass;
 mod bytes;
 mod columns;
 pub mod combine;
@@ -348,6 +349,9 @@ pub struct ReduceStats {
     pub taken: frame::FrameStats,
     pub new_groups: u64,
     pub old_groups: u64,
+    /// Rows the receiving table appended as groups of their own, unlooked-up ([`bypass`]):
+    /// within `new_groups`.
+    pub appended: u64,
     /// Host events: commit, end, completions.
     pub apply_ns: u64,
     pub inspect_ns: u64,
@@ -400,6 +404,7 @@ impl ReduceStats {
         self.taken.absorb(other.taken);
         self.new_groups += other.new_groups;
         self.old_groups += other.old_groups;
+        self.appended += other.appended;
         self.apply_ns += other.apply_ns;
         self.inspect_ns += other.inspect_ns;
         self.open_ns += other.open_ns;
@@ -468,6 +473,9 @@ pub struct Reducer {
     runs: Vec<Run>,
     /// Spilled blocks kept in memory.
     blocks: spill::Blocks,
+    /// How the receiving table's filling takes rows: by key, or appended once fillings combine
+    /// almost nothing ([`bypass`]).
+    intake: bypass::Intake,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last.
     partitions: Vec<spill::Partition>,
@@ -884,6 +892,7 @@ impl Reducer {
             held: floor_held(&config)?,
             runs: Vec::new(),
             blocks: spill::Blocks::default(),
+            intake: bypass::Intake::FIRST,
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -1815,6 +1824,15 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let consumed =
         upsert(&mut r.table, batch, KeyForm::Canonical, &mut r.ws.ids).map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
+    match &mut r.intake {
+        bypass::Intake::ByKey { brought, saved } => {
+            let ends = &r.ws.key_offsets[from..=from + applied];
+            let fixed = bypass::fixed(rw);
+            let (b, s) = bypass::took(ends, &r.ws.ids[..applied], before, fixed);
+            (*brought, *saved) = (*brought + b, *saved + s);
+        }
+        bypass::Intake::Append { .. } => r.stats.appended += applied as u64,
+    }
     r.frame = Some(PendingFrame {
         next: f.next + applied,
         ..f

@@ -577,6 +577,8 @@ struct Stats {
     widenings: u64,
     /// Bytes of spilled blocks the reducer kept in memory rather than wrote to the host.
     in_memory: u64,
+    /// Rows the receiving table appended unlooked-up.
+    appended: u64,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -999,6 +1001,7 @@ fn host_run(
                     stats.table = r.stats().table.total();
                     stats.widenings = r.stats().widenings;
                     stats.in_memory = spill.in_memory;
+                    stats.appended = r.stats().appended;
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -3526,6 +3529,56 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
                         ),
                         _ => {}
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Rows whose keys hardly repeat within a filling of the table skip its lookup, each a group of
+/// its own until spilled, and the rebuild combines them as the oracle does. Keys that repeat
+/// within a filling are found by key, and input that turns from unique to repeating is found
+/// by key again once the appended fillings end.
+#[test]
+fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
+    let mut rng = Rng(97);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schema = keys.schema();
+        let mut snaps = |frames, rows, distinct| -> Vec<PartialSnapshot> {
+            (0..frames)
+                .map(|_| snapshot(&mut rng, keys, rows, distinct))
+                .collect()
+        };
+        // Frames of 10 rows of 50 keys repeat within a 40-group table's filling.
+        let unique = snaps(6, 150, 1 << 30);
+        let repeating = snaps(60, 10, 50);
+        let mut turning = snaps(3, 150, 1 << 30);
+        let unique_rows = turning.iter().map(|s| s.groups.len()).sum::<usize>();
+        turning.extend(snaps(60, 10, 50));
+        let cases = [(0, unique), (1, repeating), (2, turning)];
+        for (shape, input) in cases {
+            let (stream, payloads) = stream_of(&schema, input);
+            let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+            let rows = payloads.iter().map(|p| p.groups.len()).sum::<usize>();
+            for (seed, (groups, io)) in [(8, 64), (40, 7)].into_iter().enumerate() {
+                let c = config(schema.clone(), 1, groups, io);
+                let (out, stats) =
+                    run_granting(c, vec![stream.clone()], seed as u64 + 1, 700, isize::MAX);
+                let (got, passed, _) = read_output(&schema, &out);
+                let case = format!("{keys:?} shape {shape}, {groups} groups: {stats:?}");
+                assert_same(&got, &expect, &case);
+                assert_eq!(passed, expect_passed, "{case}");
+                let appended = stats.appended as usize;
+                match (shape, groups) {
+                    (0, _) => assert!(appended > 0 && appended < rows, "{case}"),
+                    (1, 40) => assert!(stats.spills > 0 && appended == 0, "{case}"),
+                    // An 8-group filling of the repeating rows seldom repeats: they may append.
+                    (2, 8) => assert!(appended > 0, "{case}"),
+                    (2, _) => assert!(
+                        appended > 0 && appended <= unique_rows + 8 * groups,
+                        "{case}"
+                    ),
+                    _ => {}
                 }
             }
         }

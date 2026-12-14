@@ -17,7 +17,7 @@
 //! A key whose field does not fit its packed width breaks a proof: [`Packing::pack`] refuses
 //! it rather than store another key.
 
-use crate::bytes::copy_short;
+use crate::bytes::{be_u32, be_u64, copy_short};
 
 /// The most bytes of a key with no string part: a pair's two masks and 32 numeric parts.
 pub const MAX_FIXED: usize = 8 + 8 * 32;
@@ -51,6 +51,26 @@ impl Field {
             canonical: 8,
             packed: width,
             signed: true,
+        }
+    }
+
+    /// This field of the canonical key `key`, from `at`, as a big-endian word: a mask's 4
+    /// bytes or a part's 8.
+    fn read(self, key: &[u8], at: usize) -> u64 {
+        match self.canonical {
+            4 => u64::from(be_u32(key, at)),
+            _ => be_u64(key, at),
+        }
+    }
+
+    /// Whether its stored bytes hold `value`, the field as [`Field::read`] gives it: whether
+    /// the dropped high bytes are zero, or for a signed field copies of the sign bit. A signed
+    /// field stores 1 to 8 bytes ([`crate::schema::Schema::with_proofs`]).
+    fn holds(self, value: u64) -> bool {
+        let dropped = 64 - 8 * u32::from(self.packed);
+        match self.signed {
+            true => (value << dropped) as i64 >> dropped == value as i64,
+            false => value.checked_shr(64 - dropped).unwrap_or(0) == 0,
         }
     }
 
@@ -124,16 +144,17 @@ impl Fixed {
         }
         let (mut at, mut to) = (0, 0);
         for &f in self.fields() {
-            let field = &key[at..at + usize::from(f.canonical)];
-            let (dropped, kept) = field.split_at(usize::from(f.canonical - f.packed));
-            let fill = f.fill(kept);
-            if dropped.iter().any(|&b| b != fill) {
+            let (value, packed) = (f.read(key, at), usize::from(f.packed));
+            if !f.holds(value) {
                 return None;
             }
             // A field is at most 8 bytes: a library call costs more than the copy.
-            copy_short(&mut out[to..to + kept.len()], kept);
-            at += field.len();
-            to += kept.len();
+            copy_short(
+                &mut out[to..to + packed],
+                &value.to_be_bytes()[8 - packed..],
+            );
+            at += usize::from(f.canonical);
+            to += packed;
         }
         Some(())
     }

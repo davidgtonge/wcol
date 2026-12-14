@@ -1,8 +1,10 @@
 //! Spill segments: a header, then blocks of groups laid out by column.
 //!
 //! A spill writes one run: the table's groups, partition by partition ([`crate::spill`]), each
-//! partition's a segment of the run. A segment opens with a header: its keys' framing, each
-//! state column's kind and width ([`crate::columns::Layout::describe`]), and a check of those.
+//! partition's a segment of the run. A segment opens with a header: its keys' framing, where the
+//! partition's previous segment lies ([`Segment`]), each state column's kind and width
+//! ([`crate::columns::Layout::describe`]), and a check of those. A partition's segments are so
+//! a list, newest first, that the reducer holds only the head of.
 //! Blocks follow it to the segment's end. A block is a head of [`HEAD`] bytes, then its payload,
 //! regions end to end:
 //!
@@ -399,29 +401,56 @@ fn placed(check: u32, place: u64) -> u32 {
     check ^ place as u32 ^ (place >> 32) as u32
 }
 
-/// Bytes of the header of a segment whose states have `columns` columns.
-pub fn header_len(columns: usize) -> usize {
-    8 + 2 * columns
+/// Where a segment lies: `bytes` from `offset` of run `run`, whose first `memory` bytes are kept
+/// in memory and the rest on the host, from its offset 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub run: u64,
+    pub offset: u64,
+    pub bytes: u64,
+    pub memory: u64,
 }
 
-/// Write a segment's header at the start of `out`, its keys framed as `key` and its columns as
-/// `columns` describes them, returning its length.
-pub fn put_header(out: &mut [u8], key: Key, columns: &[u8]) -> usize {
+/// Bytes of a header's link to the previous segment: [`Segment`]'s words, all 0 for none. A
+/// segment holds its header, so none is 0 bytes long.
+const LINK: usize = 32;
+
+/// Bytes of the header of a segment whose states have `columns` columns.
+pub fn header_len(columns: usize) -> usize {
+    8 + LINK + 2 * columns
+}
+
+/// Write a segment's header at the start of `out`, its keys framed as `key`, the partition's
+/// previous segment `previous`, and its columns as `columns` describes them, returning its
+/// length.
+pub fn put_header(out: &mut [u8], key: Key, previous: Option<Segment>, columns: &[u8]) -> usize {
     let len = header_len(columns.len() / 2);
     let (body, tail) = out[..len].split_at_mut(len - 4);
     body[..4].copy_from_slice(&key.word().to_le_bytes());
-    body[4..].copy_from_slice(columns);
+    let s = previous.map_or([0; 4], |s| [s.run, s.offset, s.bytes, s.memory]);
+    for (word, at) in s.iter().zip(body[4..4 + LINK].chunks_exact_mut(8)) {
+        at.copy_from_slice(&word.to_le_bytes());
+    }
+    body[4 + LINK..].copy_from_slice(columns);
     tail.copy_from_slice(&check(body).to_le_bytes());
     len
 }
 
-/// The column description of the header at the start of `bytes`, a segment's of keys framed as
-/// `key` and states of `columns` columns; `None` when it is not one.
-pub fn header(bytes: &[u8], key: Key, columns: usize) -> Option<&[u8]> {
+/// The previous segment and the column description of the header at the start of `bytes`, a
+/// segment's of keys framed as `key` and states of `columns` columns; `None` when it is not one.
+pub fn header(bytes: &[u8], key: Key, columns: usize) -> Option<(Option<Segment>, &[u8])> {
     let len = header_len(columns);
     let (body, tail) = bytes.get(..len)?.split_at(len - 4);
     let whole = le_u32(body, 0) == key.word() && check(body).to_le_bytes() == tail;
-    whole.then(|| &body[4..])
+    let word = |i: usize| le_u64(body, 4 + 8 * i);
+    let previous = Segment {
+        run: word(0),
+        offset: word(1),
+        bytes: word(2),
+        memory: word(3),
+    };
+    let previous = (previous.bytes > 0).then_some(previous);
+    whole.then(|| (previous, &body[4 + LINK..]))
 }
 
 /// A reader's place in its segment: `fetched` bytes of the segment have been read, its buffer

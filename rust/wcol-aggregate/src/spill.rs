@@ -3,9 +3,10 @@
 //! A spill writes the table's groups as one run, partition by partition. A group's partition is
 //! a 4-bit digit of the hash its key carries ([`Split`]), so a spill splits groups 16 ways, and
 //! it orders them by partition alone, counting them, never by key. Each partition's groups are
-//! a [`run`] segment, a header then blocks, which joins its partition's segments
-//! ([`Partition`]). Every spill of a receiving reducer writes the same 16 partitions, which the
-//! first one creates.
+//! a [`run`] segment, a header then blocks, whose header links it to its partition's previous
+//! segment: a partition holds only its newest ([`Partition`]), and its rebuild follows the
+//! links. Every spill of a receiving reducer writes the same 16 partitions, which the first one
+//! creates.
 //!
 //! Once the streams end, the resident groups spill too, and each partition is rebuilt in the
 //! emptied table, one at a time: its segments read back a block at a time through one buffer,
@@ -35,15 +36,21 @@
 //! from the start. See `docs/partitioned-spill.md`.
 //!
 //! A segment counts only once the host has sealed its run. Until then, what it holds is still
-//! held in the table, which is cleared only after the seal completes. Runs are discarded once
-//! every partition is output.
+//! held in the table, which is cleared only after the seal completes. Runs stay with the host
+//! until the task ends, which sweeps them (`docs/hosting.md`, decision 3).
+//!
+//! What the reducer holds of its spills is bounded whatever it spills: a partition is one
+//! descriptor, and the list of them is allocated whole at the first spill, for the deepest
+//! split a hash allows ([`most_partitions`]), so that a split, which comes while the table is
+//! full, allocates nothing. The floor counts it ([`crate::Reducer::floor_bytes`]).
 //!
 //! A block lies in memory or on the host, in one format ([`Blocks`]). A run's blocks stay in
 //! memory while the bytes the host grants for them hold one more, up to
 //! [`Config::block_memory`](crate::Config::block_memory), and the rest of the run goes to the
 //! host, which so holds a suffix of it from its offset 0. A rebuild takes a block in memory as
 //! its read buffer, as the host would fill it, and frees it: each block is read once. A run the
-//! host holds nothing of is neither sealed nor discarded there.
+//! host holds nothing of is not sealed there. The list of kept blocks counts within the bytes
+//! the host grants for them.
 //!
 //! A ranked output is cut a partition at a time, as a table that never spilled is ([`rank`]): a
 //! reducer outputs up to the rank's groups a partition, which the finaliser cuts again.
@@ -61,7 +68,7 @@ use crate::frame;
 use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::rank;
-use crate::run::{self, Next, Shape};
+use crate::run::{self, Next, Segment, Shape};
 use crate::schema::{Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, KeyForm, Part};
 use crate::{
@@ -90,8 +97,8 @@ pub struct SpillStats {
     pub rebuilt: u64,
     /// Partitions that filled the table while rebuilt, and split.
     pub split: u64,
-    /// The most bytes this reducer's sealed runs held at once. Summed across reducers, an upper
-    /// bound on what they held at once.
+    /// The bytes this reducer's sealed runs hold on the host, which keeps them until the task
+    /// ends. Summed across reducers, what they held at once.
     pub peak_run_bytes: u64,
 }
 
@@ -190,21 +197,9 @@ pub(crate) enum Fold {
     Continues,
 }
 
-/// One partition's groups from one spill: a range of its run, a header then blocks, and what
-/// group its pairs share when they split by their group. Its run's first `memory` bytes are
-/// kept in memory, the rest on the host.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Segment {
-    run: u64,
-    offset: u64,
-    bytes: u64,
-    memory: u64,
-    shared: Shared,
-}
-
 /// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
-/// length; the bytes they hold, and those the host granted to keep them, which stay with the
-/// reducer.
+/// length; the bytes they hold, and those the host granted to keep them and their list, which
+/// stay with the reducer.
 #[derive(Default)]
 pub(crate) struct Blocks {
     kept: Vec<Kept>,
@@ -226,16 +221,19 @@ enum Place {
     Ask(usize),
 }
 
-/// Where a run's next block goes: memory, while the bytes granted hold a spill block more;
-/// short of them, ask the host for twice what it granted, as the table grows, up to
-/// [`Config::block_memory`]; past that, or refused, the host. Nothing a spill does frees a kept
-/// block, and a refusal holds for the rest of the run, so once a block goes to the host the
-/// rest of its run does: the host holds a suffix of each run.
+/// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
+/// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
+/// granted, as the table grows, up to [`Config::block_memory`]; past that, or refused, the host.
+/// Nothing a spill does frees a kept block, and a refusal holds for the rest of the run, so once
+/// a block goes to the host the rest of its run does: the host holds a suffix of each run.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
 fn place(r: &Reducer) -> Place {
     let (io, b, most) = (r.config.io_bytes, &r.blocks, r.config.block_memory);
-    let need = b.held.saturating_add(io);
+    let need = b
+        .held
+        .saturating_add(io)
+        .saturating_add(list_bytes(&b.kept));
     if b.refused || need > most {
         return Place::Host;
     }
@@ -243,6 +241,22 @@ fn place(r: &Reducer) -> Place {
         true => Place::Memory,
         false => Place::Ask(b.granted.max(io).min(most - b.granted)),
     }
+}
+
+/// The bytes the list of kept blocks holds while it takes one more: its buffer, and when that
+/// is full, the one it grows to ([`more_kept`]) beside it.
+fn list_bytes(kept: &Vec<Kept>) -> usize {
+    let (len, capacity) = (kept.len(), kept.capacity());
+    let grown = match len < capacity {
+        true => 0,
+        false => capacity + more_kept(capacity),
+    };
+    (capacity + grown) * size_of::<Kept>()
+}
+
+/// Entries a full list of kept blocks of `capacity` grows by: it doubles, from 4.
+fn more_kept(capacity: usize) -> usize {
+    capacity.max(4)
 }
 
 /// The group the pairs of a segment that split by their group share: none yet, one (the hash
@@ -260,6 +274,15 @@ impl Shared {
         match (self, group) {
             (Shared::Empty, Some(h)) => Shared::One(h),
             (Shared::One(was), Some(h)) if was == h => self,
+            _ => Shared::Many,
+        }
+    }
+
+    /// What a partition whose segments share `self` shares once it takes one sharing `other`.
+    fn and(self, other: Shared) -> Shared {
+        match (self, other) {
+            (Shared::Empty, _) => other,
+            _ if self == other => self,
             _ => Shared::Many,
         }
     }
@@ -299,26 +322,25 @@ fn repack(r: &mut Reducer) -> Result<bool, Error> {
     }
 }
 
-/// The bytes of the reducer's index of what it spilled: its runs, its partitions and their
-/// segments ([`Reducer::index_bytes`]).
-pub(crate) fn index_bytes(r: &Reducer) -> usize {
-    let segments = |s: &Vec<Segment>| s.capacity() * size_of::<Segment>();
-    let partitions = r
-        .partitions
-        .iter()
-        .map(|p| segments(&p.segments))
-        .sum::<usize>();
-    r.runs.capacity() * size_of::<Run>()
-        + r.blocks.kept.capacity() * size_of::<Kept>()
-        + r.partitions.capacity() * size_of::<Partition>()
-        + partitions
-        + r.rebuild.as_ref().map_or(0, |b| segments(&b.segments))
+/// The most partitions spilled and not yet output, which the list of them is allocated at: the
+/// receiving reducer's 16, and for each split on the way to the deepest partition, 16 children
+/// less the one being rebuilt. The receiving split is level 1, and rebuilds split up to
+/// [`MAX_LEVEL`]; pairs split by their group may then split [`MAX_LEVEL`] levels more by their
+/// own hash ([`open_partitions`]).
+pub(crate) fn most_partitions(s: &Schema) -> usize {
+    let levels = match receiving(s).by {
+        By::Group => 2 * MAX_LEVEL,
+        By::Key => MAX_LEVEL,
+    };
+    FAN + (FAN - 1) * usize::from(levels - 1)
 }
 
-/// Groups spilled and not yet output, all of one partition: its segments, oldest first, how a
-/// spill while it is rebuilt splits it, and how its folded group ends.
+/// Groups spilled and not yet output, all of one partition: its newest segment, whose header
+/// links the one before; what group its segments' pairs share; how a spill while it is rebuilt
+/// splits it; and how its folded group ends.
 pub(crate) struct Partition {
-    segments: Vec<Segment>,
+    newest: Option<Segment>,
+    shared: Shared,
     split: Split,
     fold: Fold,
 }
@@ -331,13 +353,15 @@ pub(crate) struct Target {
     split: Split,
 }
 
-/// The partition being rebuilt: its segments, how its spills split it, and the place of its
-/// reader: in segment `segment`, whose groups' shape its header gives once read. Of the block
-/// the cursor is at, groups `decoded` are in the workspace, from `next` not yet applied.
+/// The partition being rebuilt: what its segments' pairs share, how its spills split it, and
+/// the place of its reader: in `segment`, whose header gives its groups' shape and the segment
+/// before it, `previous`, once read. Of the block the cursor is at, groups `decoded` are in the
+/// workspace, from `next` not yet applied.
 pub(crate) struct Rebuild {
-    segments: Vec<Segment>,
+    shared: Shared,
     split: Split,
-    segment: usize,
+    segment: Segment,
+    previous: Option<Segment>,
     shape: Option<Shape>,
     cursor: run::Cursor,
     decoded: (usize, usize),
@@ -358,9 +382,14 @@ fn receiving(s: &Schema) -> Split {
 /// widens the column `widen`, when the spill is for it. The first spill of the receiving
 /// reducer, or of a partition's rebuild, first creates the partitions it writes.
 pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> Result<(), Error> {
-    // The first spill allocates the spill block: a reducer that never spills never holds it.
+    // The first spill allocates the spill block and the list of partitions: a reducer that
+    // never spills never holds them.
     if r.ws.spill.is_empty() {
         r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
+        let most = most_partitions(&r.config.schema);
+        r.partitions
+            .try_reserve_exact(most)
+            .map_err(|_| Error::OutOfMemory)?;
     }
     r.charge(Charge::Finalize);
     let split = match r.target {
@@ -387,9 +416,12 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
 /// reducer's, or the partition's own, which for one group's pairs is by their own hash. The
 /// one of digit 0, rebuilt last, ends as the partition being rebuilt does.
 fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
+    // Pairs all of one group, which no hash of their group splits. Groups are told apart by
+    // their hashes: two sharing 64 bits in one partition would fold as one, which the output
+    // refuses (`put_held`).
     let split = match &r.rebuild {
         None => receiving(&r.config.schema),
-        Some(b) if b.split.by == By::Group && one_group(&b.segments) => Split {
+        Some(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => Split {
             by: By::Key,
             level: 1,
         },
@@ -408,9 +440,14 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
         false => Fold::Ends,
     };
     let first = r.partitions.len();
+    // Allocated at its most: a push past it would grow it while the table is full.
+    if first + FAN > r.partitions.capacity() {
+        return Err(Error::Internal("more partitions than a hash parts"));
+    }
     for _ in 0..FAN {
         r.partitions.push(Partition {
-            segments: Vec::new(),
+            newest: None,
+            shared: Shared::Empty,
             split: Split {
                 level: split.level + 1,
                 ..split
@@ -420,20 +457,6 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     }
     r.target = Some(Target { first, split });
     Ok(split)
-}
-
-/// Whether the pairs of `segments` are all of one group, which no hash of their group splits.
-/// Groups are told apart by their hashes: two groups sharing 64 bits in one partition would
-/// fold as one, which the output refuses ([`put_held`]).
-fn one_group(segments: &[Segment]) -> bool {
-    let shared = segments
-        .iter()
-        .map(|s| s.shared)
-        .reduce(|a, b| match a == b {
-            true => a,
-            false => Shared::Many,
-        });
-    matches!(shared, Some(Shared::One(_)))
 }
 
 /// The group part of the pair `stored`, unpacked into `out` when packed.
@@ -534,7 +557,8 @@ pub(crate) fn spill(
     let at = match written == r.ws.bounds[p] {
         true => {
             r.ws.starts[p] = run.bytes;
-            put_header(r)
+            let target = r.target.ok_or(NO_TARGET)?;
+            put_header(r, r.partitions[target.first + p].newest)
         }
         false => 0,
     };
@@ -591,32 +615,29 @@ pub(crate) fn spill(
     Ok(())
 }
 
-/// `run` is sealed: add each partition's segment of it, release the groups it holds, and go on.
+const NO_TARGET: Error = Error::Internal("a spill with no partitions");
+
+/// `run` is sealed: make each partition's segment of it the partition's newest, release the
+/// groups it holds, and go on.
 pub(crate) fn sealed(
     r: &mut Reducer,
     run: Run,
     then: Then,
     widen: Option<Widen>,
 ) -> Result<(), Error> {
-    if run.memory < run.bytes {
-        r.runs.push(run);
-    }
-    let held = r.runs.iter().map(|run| run.bytes - run.memory).sum();
-    let peak = &mut r.stats.spill.peak_run_bytes;
-    *peak = (*peak).max(held);
-    let target = r
-        .target
-        .ok_or(Error::Internal("a spill with no partitions"))?;
+    r.stats.spill.peak_run_bytes += run.bytes - run.memory;
+    let target = r.target.ok_or(NO_TARGET)?;
     let (bounds, mut end) = (r.ws.bounds, run.bytes);
     for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
         let offset = r.ws.starts[p];
-        r.partitions[target.first + p].segments.push(Segment {
+        let partition = &mut r.partitions[target.first + p];
+        partition.newest = Some(Segment {
             run: run.id,
             offset,
             bytes: end - offset,
             memory: run.memory,
-            shared: r.ws.shared[p],
         });
+        partition.shared = partition.shared.and(r.ws.shared[p]);
         end = offset;
     }
     clear(&mut r.table);
@@ -640,23 +661,24 @@ pub(crate) fn sealed(
 }
 
 /// Rebuild the next partition that holds segments, the last created first, so that a split
-/// partition's children come before the partitions after it; once none is left, discard the
-/// runs.
+/// partition's children come before the partitions after it, from its newest segment; once
+/// none is left, close.
 pub(crate) fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
         settle_folds(r, target);
     }
     r.rebuild = None;
     while let Some(p) = r.partitions.pop() {
-        if p.segments.is_empty() {
+        let Some(segment) = p.newest else {
             continue;
-        }
+        };
         r.stats.spill.rebuilt += 1;
         r.fold = p.fold;
         r.rebuild = Some(Rebuild {
-            segments: p.segments,
+            shared: p.shared,
             split: p.split,
-            segment: 0,
+            segment,
+            previous: None,
             shape: None,
             cursor: run::Cursor::default(),
             decoded: (0, 0),
@@ -665,7 +687,7 @@ pub(crate) fn next_partition(r: &mut Reducer) {
         r.phase = Phase::Rebuilding;
         return;
     }
-    r.phase = Phase::Discarding;
+    r.phase = Phase::Closing;
 }
 
 /// The partitions a spill split pairs into by their own hash, all written, fold one group: the
@@ -673,7 +695,7 @@ pub(crate) fn next_partition(r: &mut Reducer) {
 /// would have. An empty one is never rebuilt, so it cannot.
 fn settle_folds(r: &mut Reducer, target: Target) {
     let parts = &mut r.partitions[target.first..][..FAN];
-    let last = parts.iter_mut().find(|p| !p.segments.is_empty());
+    let last = parts.iter_mut().find(|p| p.newest.is_some());
     if let Some(p) = last.filter(|p| p.fold == Fold::Continues) {
         p.fold = r.fold;
     }
@@ -681,11 +703,11 @@ fn settle_folds(r: &mut Reducer, target: Target) {
 
 /// One move of the rebuild: apply the decoded groups of the block at hand, decode its next
 /// ones, or find the next block, reading the segment's next bytes as it needs and taking the
-/// next segment once it is exhausted.
+/// segment its header links once it is exhausted.
 pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     let b = rebuilding(r)?;
     let (block, decoded, next) = (b.cursor.block, b.decoded.1, b.next);
-    let (segment, fetched, shape) = (b.segments[b.segment], b.cursor.fetched, b.shape);
+    let (segment, fetched, shape) = (b.segment, b.cursor.fetched, b.shape);
     if block.n > 0 {
         if next < decoded {
             r.charge(Charge::Upsert);
@@ -715,12 +737,13 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
         Next::Block(block) => b.cursor.block = block,
         Next::Refill => read_segment(r)?,
         Next::Exhausted => {
-            b.segment += 1;
-            (b.shape, b.cursor) = (None, run::Cursor::default());
-            let done = b.segment == b.segments.len();
             r.stats.spill.read.runs += 1;
-            if done {
-                end_rebuild(r)?;
+            match b.previous.take() {
+                Some(previous) => {
+                    (b.segment, b.shape) = (previous, None);
+                    b.cursor = run::Cursor::default();
+                }
+                None => end_rebuild(r)?,
             }
         }
         Next::Corrupt => return Err(Error::CorruptRun(segment.run)),
@@ -764,7 +787,7 @@ fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
 /// allocates the buffer, as the first spill the spill block.
 fn read_segment(r: &mut Reducer) -> Result<(), Error> {
     let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
-    let segment = b.segments[b.segment];
+    let segment = b.segment;
     let at = segment.offset + b.cursor.fetched;
     if at < segment.memory {
         return take_block(r, segment.run, at);
@@ -796,9 +819,14 @@ fn read_segment(r: &mut Reducer) -> Result<(), Error> {
 fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> {
     let mut block = vec_with(len).map_err(|_| Error::OutOfMemory)?;
     block.extend_from_slice(&r.ws.spill[..len]);
-    r.blocks
-        .kept
-        .push(((run.id, run.bytes), block.into_boxed_slice()));
+    // The list grows as [`place`] counted it.
+    let kept = &mut r.blocks.kept;
+    if kept.len() == kept.capacity() {
+        let more = more_kept(kept.capacity());
+        kept.try_reserve_exact(more)
+            .map_err(|_| Error::OutOfMemory)?;
+    }
+    kept.push(((run.id, run.bytes), block.into_boxed_slice()));
     r.blocks.held += len;
     r.stats.spill.in_memory += len as u64;
     let len = len as u64;
@@ -829,21 +857,22 @@ fn take_block(r: &mut Reducer, run: u64, at: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// The segment's first read is in: take its widths from its header, and its blocks from after
-/// it. A header that does not describe these columns at widths they take is a corrupt run.
+/// The segment's first read is in: take its widths and the segment before it from its header,
+/// and its blocks from after it. A header that does not describe these columns at widths they
+/// take is a corrupt run.
 fn open_segment(r: &mut Reducer, segment: Segment) -> Result<Shape, Error> {
     let (s, corrupt) = (&r.config.schema, Error::CorruptRun(segment.run));
     let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
     let columns = s.columns().columns();
     let bytes = &r.ws.read[b.cursor.pos..b.cursor.end];
-    let description = run::header(bytes, s.run_key(), columns).ok_or(corrupt)?;
+    let (previous, description) = run::header(bytes, s.run_key(), columns).ok_or(corrupt)?;
     let widths = &mut r.ws.widths[READ * columns..][..columns];
     if !s.columns().described(description, widths) {
         return Err(corrupt);
     }
     let shape = s.run_shape(widths);
     b.cursor.pos += run::header_len(columns);
-    b.shape = Some(shape);
+    (b.shape, b.previous) = (Some(shape), previous);
     Ok(shape)
 }
 
@@ -914,32 +943,21 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     make_room(r, consumed)
 }
 
-/// Discard the first run, or close once every run is discarded.
-pub(crate) fn discard(r: &mut Reducer) {
-    match r.runs.first() {
-        Some(run) => {
-            let run = run.id;
-            issue(r, Io::Discard { run });
-        }
-        None => r.phase = Phase::Closing,
-    }
-}
-
 /// Where `ws.widths` holds the widths of the segment being read, and of the run being written:
 /// a column's width a byte, each set [`crate::columns::Layout::columns`] long.
 pub(crate) const READ: usize = 0;
 pub(crate) const WRITE: usize = 1;
 
-/// Write a segment's header, at the widths of the run being written, at the start of the spill
-/// block; its length.
-fn put_header(r: &mut Reducer) -> usize {
+/// Write a segment's header, linking its partition's `previous` segment, at the widths of the
+/// run being written, at the start of the spill block; its length.
+fn put_header(r: &mut Reducer, previous: Option<Segment>) -> usize {
     let (s, columns) = (&r.config.schema, r.config.schema.columns().columns());
     let ws = &mut r.ws;
     let widths = &ws.widths[WRITE * columns..][..columns];
     // `state` holds a row's words, and a column takes at least one.
     let description = &mut ws.state[..2 * columns];
     s.columns().describe(widths, description);
-    run::put_header(&mut ws.spill, s.run_key(), description)
+    run::put_header(&mut ws.spill, s.run_key(), previous, description)
 }
 
 /// The most bytes a block takes: the read buffer, less a segment's header, which the first read

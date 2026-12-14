@@ -246,7 +246,7 @@ fn key_or_sketch_bytes_not_framed_as_a_segments_are_corrupt_though_they_check() 
 /// `groups` as a segment: a header, then blocks of as many as fit `room` bytes.
 fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
     let mut run = vec![0; header_len(WIDTHS.len())];
-    put_header(&mut run, shape.key, &[1, 2, 2, 8, 9, 16]);
+    put_header(&mut run, shape.key, None, &[1, 2, 2, 8, 9, 16]);
     let mut rest = groups;
     while !rest.is_empty() {
         let mut used = HEAD;
@@ -346,12 +346,21 @@ fn a_segment_cut_inside_a_block_is_corrupt() {
 #[test]
 fn a_header_reads_back_only_whole_and_for_its_framing() {
     let columns = [1, 1, 2, 16, 5, 16];
-    for key in [Key::Fixed(12), Key::Varies { max: MAX_KEY }] {
+    let previous = Segment {
+        run: 7,
+        offset: 1 << 33,
+        bytes: 4096,
+        memory: 512,
+    };
+    for (key, previous) in [
+        (Key::Fixed(12), Some(previous)),
+        (Key::Varies { max: MAX_KEY }, None),
+    ] {
         let len = header_len(3);
         let mut out = vec![0xaa; len + 2];
-        assert_eq!(put_header(&mut out, key, &columns), len);
+        assert_eq!(put_header(&mut out, key, previous, &columns), len);
         assert_eq!(out[len..], [0xaa; 2]);
-        assert_eq!(header(&out, key, 3), Some(&columns[..]));
+        assert_eq!(header(&out, key, 3), Some((previous, &columns[..])));
         assert_eq!(header(&out[..len - 1], key, 3), None);
         assert_eq!(header(&out, Key::Fixed(11), 3), None);
         assert_eq!(header(&out, key, 2), None);

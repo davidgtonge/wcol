@@ -15,20 +15,22 @@
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
 //!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
 //!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
-//! - `table`: resident groups. `runs`: committed spill runs. `partitions`: the groups spilled
-//!   and not yet output, by partition, each a segment of runs ([`spill`]). `rebuild`: the
-//!   partition being read back, and where.
+//! - `table`: resident groups. `partitions`: the groups spilled and not yet output, by
+//!   partition, each its newest segment, whose header links the one before ([`spill`]).
+//!   `rebuild`: the partition being read back, and where.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
-//! allocates the first time a lent buffer cuts a frame, and its partitions' list of segments.
-//! [`Reducer::new`] opens with less: a table of [`Config::start_groups`] groups, and no spill
-//! block or read buffer. [`Reducer::floor_bytes`] counts that table, the spill block and the read
-//! buffer. When the table's part runs out, [`step`] asks the host for the bytes to grow it,
-//! about doubling up to the config's size ([`Action::Grow`]). It grows only when the host grants
-//! them, and spills when the host refuses or the part is already at that size. A host that
-//! grants every growth sees the spills of a reducer opened at full size. The spill block is
-//! allocated at the first spill, and the read buffer at the first rebuild.
+//! allocates the first time a lent buffer cuts a frame. What it spilled is in it: a partition is
+//! one descriptor, its segments a list on the host.
+//! [`Reducer::new`] opens with less: a table of [`Config::start_groups`] groups, and nothing to
+//! spill with. [`Reducer::floor_bytes`] counts that table and what a spill allocates
+//! ([`Reducer::spill_bytes`]). When the table's part runs out, [`step`] asks the host for the
+//! bytes to grow it, about doubling up to the config's size ([`Action::Grow`]). It grows only
+//! when the host grants them, and spills when the host refuses or the part is already at that
+//! size. A host that grants every growth sees the spills of a reducer opened at full size. The
+//! spill block and the list of partitions are allocated at the first spill, and the read buffer
+//! at the first rebuild.
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
@@ -178,11 +180,6 @@ pub enum Action<'a> {
     /// Make spill run `run` durable and readable: every write to it has completed and none
     /// follows. The reducer releases the groups the run holds only once this completes.
     Seal {
-        op: Op,
-        run: u64,
-    },
-    /// Delete spill run `run`: its groups have been output and it is never read again.
-    Discard {
         op: Op,
         run: u64,
     },
@@ -469,15 +466,14 @@ pub struct Reducer {
     /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth the host granted.
     held: usize,
-    /// Sealed runs the host holds bytes of, discarded once every partition is output.
-    runs: Vec<Run>,
     /// Spilled blocks kept in memory.
     blocks: spill::Blocks,
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
     next_run: u64,
-    /// Partitions spilled and not yet output, the next to rebuild last.
+    /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
+    /// the first spill ([`spill::most_partitions`]).
     partitions: Vec<spill::Partition>,
     /// The partitions the spills of the receiving reducer, or of the partition being rebuilt,
     /// write, once the first of them created them.
@@ -601,8 +597,6 @@ enum Phase {
     Rebuilding,
     /// Outputting the table's groups.
     Outputting(Pass),
-    /// Discarding every run, the first first.
-    Discarding,
     /// Sending the End frame (after an empty partial if no frame has been sent).
     Closing,
     Finished,
@@ -665,9 +659,6 @@ enum Io {
     /// The End frame.
     End,
     Seal {
-        run: u64,
-    },
-    Discard {
         run: u64,
     },
     /// `growth`, keeping `extra` more bytes and holding `temporary` while it grows.
@@ -806,11 +797,12 @@ impl Config {
 }
 
 impl Reducer {
-    /// The most bytes a reducer of `config` holds: its table grown to the config's size, its
-    /// spill block and read buffer, and the old buffer a part holds while it grows. A host whose
-    /// buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a cut frame, which
-    /// one that lends whole frames never allocates ([`stream`]). Fails exactly as
-    /// [`Reducer::new`] would before it allocates: a host can check a config against its
+    /// The most bytes a reducer of `config` holds, however many times it spills: its table grown
+    /// to the config's size, what it allocates to spill ([`Reducer::spill_bytes`]), the blocks
+    /// it keeps in memory ([`Config::block_memory`]), and the old buffer a part holds while it
+    /// grows. A host whose buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a
+    /// cut frame, which one that lends whole frames never allocates ([`stream`]). Fails exactly
+    /// as [`Reducer::new`] would before it allocates: a host can check a config against its
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
@@ -827,6 +819,17 @@ impl Reducer {
     pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
         bytes(config, &d, floor_held(config)?, 0)
+    }
+
+    /// The bytes a reducer of `config` allocates only once it spills, within
+    /// [`Reducer::floor_bytes`]: its spill block, its read buffer, and the list of the partitions
+    /// its spills write, at its most.
+    pub fn spill_bytes(config: &Config) -> Result<usize, ConfigError> {
+        let partitions = spill::most_partitions(&config.schema);
+        add(
+            mul(2, config.io_bytes)?,
+            mul(partitions, size_of::<spill::Partition>())?,
+        )
     }
 
     /// The old buffer a growth or a widening of `config`'s table holds beside its new one, at
@@ -890,7 +893,6 @@ impl Reducer {
             passed_rows: 0,
             table,
             held: floor_held(&config)?,
-            runs: Vec::new(),
             blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
             next_run: 0,
@@ -911,14 +913,6 @@ impl Reducer {
             bucket: Charge::Apply,
             config,
         })
-    }
-
-    /// The bytes of the index of what the reducer spilled, which [`Reducer::bytes_for`] leaves
-    /// out: its runs, each partition's segments, one a partition a spill, and where each block
-    /// kept in memory lies. A few hundred bytes a spill, beside the megabytes a spill writes;
-    /// while a list grows, its old buffer beside its new one.
-    pub fn index_bytes(&self) -> usize {
-        spill::index_bytes(self)
     }
 
     pub fn stats(&self) -> ReduceStats {
@@ -1316,8 +1310,8 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
-        // The spill block and the read buffer, and the widths of each.
-        (2, config.io_bytes),
+        (1, Reducer::spill_bytes(config)?),
+        // The widths of the spill block's columns and the read buffer's.
         (2, s.columns().columns()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<rank::Kept>()),
@@ -1591,9 +1585,6 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         (&mut Phase::Sealing { run, then, widen }, Io::Seal { .. }) => {
             spill::sealed(r, run, then, widen)?
         }
-        (Phase::Discarding, Io::Discard { .. }) => {
-            r.runs.remove(0);
-        }
         (
             _,
             Io::Grow {
@@ -1644,10 +1635,6 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                 r.charge(Charge::Other);
                 issue(r, Io::Seal { run: run.id });
             }
-            Phase::Discarding => {
-                r.charge(Charge::Other);
-                spill::discard(r);
-            }
             Phase::Closing => {
                 r.charge(Charge::Output);
                 close(r);
@@ -1688,7 +1675,6 @@ fn action(r: &mut Reducer) -> Action<'_> {
             buf: &mut r.ws.read[keep..][..len],
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
-        (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
         (
             _,
             Some((

@@ -8,8 +8,8 @@
 //! last part, sent when the reducer seals the run, is never empty. A file takes parts of any
 //! size, so each write is a part the host writes from the reducer's own block, which the
 //! reducer's pending write names ([`Reducer::pending_write`]), and the seal only commits. A read
-//! goes to the host with the run's length, which only the writes know. Runs are never deleted
-//! here: the host sweeps the task's runs when it ends (hosting decision 3).
+//! names its segment's end, up to which the host may read ahead. Runs are never deleted: the
+//! host sweeps the task's runs when it ends (hosting decision 3), so nothing here lists them.
 //!
 //! [`Reducer::pending_write`]: wcol_aggregate::Reducer::pending_write
 
@@ -27,8 +27,6 @@ pub(crate) struct Spill {
     /// when the host takes parts of any size.
     part: Vec<u8>,
     writing: Option<Writing>,
-    /// Sealed runs and their lengths, until the reducer discards them.
-    sealed: Vec<(u64, u64)>,
     /// The host operation the host runs next.
     exposed: Option<Exposed>,
 }
@@ -86,7 +84,6 @@ impl Spill {
             parts,
             part: Vec::new(),
             writing: None,
-            sealed: Vec::new(),
             exposed: None,
         }
     }
@@ -176,16 +173,12 @@ impl Spill {
         }
     }
 
-    /// Read `len` bytes of `run` from `offset`, the reducer reading on up to `until`.
+    /// Read `len` bytes of `run` from `offset`, the reducer reading on up to `until`. The host
+    /// bounds a read by the run's object.
     pub(crate) fn read(&mut self, run: u64, offset: u64, len: usize, until: u64) -> WcolResult<()> {
-        let &(_, byte_length) = self
-            .sealed
-            .iter()
-            .find(|(sealed, _)| *sealed == run)
-            .ok_or_else(|| WcolError::msg(format!("the reducer read run {run}, not sealed")))?;
-        if until > byte_length {
+        if self.writing.is_some_and(|w| w.run == run) {
             return Err(WcolError::msg(format!(
-                "the reducer read run {run} past its end"
+                "the reducer read run {run}, not sealed"
             )));
         }
         let plan = encode_run_read_open(&RunReadPlan {
@@ -202,11 +195,6 @@ impl Spill {
     /// Ask the host for `plan`'s bytes, for the reducer's table to grow.
     pub(crate) fn grow(&mut self, plan: GrowPlan) {
         self.expose(SPILL_OP_GROW, encode_grow(plan), Then::Grown);
-    }
-
-    /// The reducer never reads `run` again. Its object stays until the host sweeps the task's runs.
-    pub(crate) fn discard(&mut self, run: u64) {
-        self.sealed.retain(|(sealed, _)| *sealed != run);
     }
 
     /// The host has run the waiting operation.
@@ -239,9 +227,8 @@ impl Spill {
                 }
             }
             Then::Sealed => {
-                let w = self.writing()?;
+                self.writing()?;
                 self.writing = None;
-                self.sealed.push((w.run, w.bytes));
                 Ok(Next::Done)
             }
             Then::Filled | Then::Grown => Ok(Next::Done),

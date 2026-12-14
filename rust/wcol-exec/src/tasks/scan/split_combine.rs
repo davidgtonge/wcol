@@ -92,10 +92,6 @@ pub fn reduce(
                 buf.copy_from_slice(&runs[&run][at..at + buf.len()]);
                 Event::Done(op)
             }
-            Action::Discard { op, run } => {
-                runs.remove(&run);
-                Event::Done(op)
-            }
             Action::Output { op, frame } => {
                 let at = out.len();
                 out.resize(at + frame.bytes(), 0);

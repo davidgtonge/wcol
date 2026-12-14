@@ -549,7 +549,6 @@ fn output_labels(schema: &Schema, bytes: &[u8]) -> Vec<Label> {
 struct Stats {
     writes: usize,
     reads: usize,
-    discards: usize,
     spilled_bytes: usize,
     /// The most bytes the reducer held, within a step too.
     peak: isize,
@@ -571,8 +570,6 @@ struct Stats {
     spilled_groups: u64,
     /// What the reducer's table allocated, and its groups used, as it reported at the end.
     table: Bytes,
-    /// The most bytes of the reducer's index of spills allowed for beside `bytes_for`.
-    index: isize,
     /// Columns of the table's states it widened.
     widenings: u64,
     /// Bytes of spilled blocks the reducer kept in memory rather than wrote to the host.
@@ -600,10 +597,6 @@ enum Request {
         bytes: Vec<u8>,
     },
     Seal {
-        op: Op,
-        run: u64,
-    },
-    Discard {
         op: Op,
         run: u64,
     },
@@ -639,7 +632,6 @@ impl Request {
                 bytes: encoded(frame),
             },
             Action::Seal { op, run } => Request::Seal { op, run },
-            Action::Discard { op, run } => Request::Discard { op, run },
             Action::Grow {
                 op,
                 extra_bytes,
@@ -659,7 +651,6 @@ impl Request {
             | Request::Read { op, .. }
             | Request::Output { op, .. }
             | Request::Seal { op, .. }
-            | Request::Discard { op, .. }
             | Request::Grow { op, .. } => op,
         }
     }
@@ -883,8 +874,7 @@ const WATCHDOG: Duration = Duration::from_secs(30);
 /// reads a run from.
 type Store = (FailWhen, Tamper, ReadAt);
 
-/// What a step held at most and kept, and what it might: checked once the host has answered it
-/// and the reducer can say what its index of spills holds ([`Reducer::index_bytes`]).
+/// What a step held at most and kept, and what it might: checked once the host has answered it.
 struct StepBytes {
     peak: isize,
     budget: isize,
@@ -892,34 +882,28 @@ struct StepBytes {
     kept: isize,
 }
 
-/// Check `s` against `most`, beside `index` bytes of the reducer's index of spills, which
-/// [`Reducer::bytes_for`] leaves out.
-fn check_step(s: StepBytes, most: isize, index: isize) {
+/// Check `s` against `most`, [`Reducer::bytes_for`].
+fn check_step(s: StepBytes, most: isize) {
     let StepBytes {
         peak,
         budget,
         held,
         kept,
     } = s;
+    assert!(peak <= most, "the reducer held {peak} bytes, past {most}");
     assert!(
-        peak <= most + index,
-        "the reducer held {peak} bytes, past {most} and an index of {index}"
+        peak <= budget,
+        "the reducer held {peak} bytes, past {budget} granted"
     );
     assert!(
-        peak <= budget + index,
-        "the reducer held {peak} bytes, past {budget} granted and an index of {index}"
-    );
-    assert!(
-        held <= kept + index,
-        "the reducer kept {held} bytes, past {kept} granted and an index of {index}"
+        held <= kept,
+        "the reducer kept {held} bytes, past {kept} granted"
     );
 }
 
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
 /// granted from `pool`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
-/// The index of what it spilled comes on top: twice what it holds before or after a step, for a
-/// list's old buffer beside its new one.
 fn host_run(
     c: Config,
     inputs: Vec<Vec<u8>>,
@@ -957,17 +941,14 @@ fn host_run(
     let mut unanswered: Option<Request> = None;
     let (mut grow_rng, mut grows) = (Rng(seed.rotate_left(32) | 1), Vec::new());
     let mut event = Event::Poll;
-    let (mut index, mut unchecked) = (0, None);
-    let mut check = |r: &Reducer, unchecked: &mut Option<StepBytes>, stats: &mut Stats| {
-        let now = r.index_bytes() as isize;
-        let slack = 2 * now.max(index);
+    let mut unchecked = None;
+    let check = |unchecked: &mut Option<StepBytes>| {
         if let Some(s) = unchecked.take() {
-            check_step(s, most, slack);
+            check_step(s, most);
         }
-        (index, stats.index) = (now, stats.index.max(slack));
     };
     for _ in 0..MAX_STEPS {
-        check(&r, &mut unchecked, &mut stats);
+        check(&mut unchecked);
         held += std::mem::take(&mut host.carries);
         let before = live_bytes();
         reset_peak();
@@ -990,8 +971,8 @@ fn host_run(
             );
             match action {
                 Action::Finished => {
-                    check(&r, &mut unchecked, &mut stats);
-                    assert!(runs.is_empty(), "runs never discarded: {:?}", runs.keys());
+                    check(&mut unchecked);
+                    assert_eq!(sealed.len(), runs.len(), "runs written, never sealed");
                     assert!(cut || input_carried(&r) == 0, "whole frames were carried");
                     let spill = r.stats().spill;
                     (stats.rebuilt, stats.split) = (spill.rebuilt, spill.split);
@@ -1005,7 +986,7 @@ fn host_run(
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
-                    check(&r, &mut unchecked, &mut stats);
+                    check(&mut unchecked);
                     assert!(
                         matches!(step(&mut r, Event::Poll), Action::Failed(e) if e == error),
                         "a failure must be terminal"
@@ -1107,11 +1088,6 @@ fn host_run(
                 let bytes = runs.get_mut(&run).expect("sealed an unwritten run");
                 tamper(run, bytes, &writes[&run]);
                 assert!(sealed.insert(run), "run {run} sealed twice");
-            }
-            Action::Discard { run, .. } => {
-                assert!(sealed.remove(&run), "discarded unsealed run {run}");
-                assert!(runs.remove(&run).is_some(), "run {run} discarded twice");
-                stats.discards += 1;
             }
             Action::Grow { .. } | Action::NeedInput | Action::Finished | Action::Failed(_) => {
                 unreachable!()
@@ -1373,10 +1349,10 @@ fn a_corrupt_block_past_the_first_is_caught_in_the_rebuild() {
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
 }
 
-/// Bytes of a segment's header for a schema of [`KINDS`]: its key framing and check, and two for
-/// each of its eight state columns (COUNT's count, each integer SUM and MAX's count and value,
-/// and the three float states).
-const HEADER: usize = 8 + 2 * 8;
+/// Bytes of a segment's header for a schema of [`KINDS`]: its key framing and check, the place
+/// of its partition's previous segment, and two for each of its eight state columns (COUNT's
+/// count, each integer SUM and MAX's count and value, and the three float states).
+const HEADER: usize = 8 + 32 + 2 * 8;
 /// Bytes of a block's head: its check, group count, payload length and encoding.
 const BLOCK_HEAD: usize = 13;
 
@@ -1960,12 +1936,11 @@ fn failures_are_terminal_and_explicit() {
     );
 
     // Each kind of operation failing, with a one-group table so every kind is issued.
-    let kinds: [FailWhen; 5] = [
+    let kinds: [FailWhen; 4] = [
         |q| matches!(q, Request::Write { .. }),
         |q| matches!(q, Request::Read { .. }),
         |q| matches!(q, Request::Output { .. }),
         |q| matches!(q, Request::Seal { .. }),
-        |q| matches!(q, Request::Discard { .. }),
     ];
     for fail in kinds {
         assert!(matches!(attempt(bytes.clone(), 1, fail), Err(Error::Io(_))));
@@ -2746,12 +2721,10 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
                 drop(r);
                 opened
             };
-            // Opened at full size, a reducer holds all of its floor but the spill block, the read
-            // buffer and its columns' room to widen: its floor holds them at their widest.
+            // Opened at full size, a reducer holds all of its floor but what it allocates to spill
+            // and its columns' room to widen: its floor holds them at their widest.
             // `bytes_for` adds the old column a widening holds beside its new one, when a column
             // may widen. One that grows opens with less.
-            let io_bytes = c.io_bytes;
-            let io = |blocks: usize| (io_bytes * blocks) as isize;
             let full = Config {
                 start_groups: groups,
                 ..c.clone()
@@ -2762,14 +2735,15 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
             );
             let floor = Reducer::floor_bytes(&full).unwrap() as isize;
             let room = groups as isize * (widest - narrowest);
-            assert_eq!(opened(full.clone()) + room, floor - io(2));
+            let spill = Reducer::spill_bytes(&full).unwrap() as isize;
+            assert_eq!(opened(full.clone()) + room, floor - spill);
             let most = Reducer::bytes_for(&full).unwrap() as isize;
             match room {
                 0 => assert_eq!(most, floor),
                 _ => assert!(most > floor, "{most} of {floor}"),
             }
             let small = opened(c);
-            assert!(small < most - io(2) || groups == 1, "{small} of {most}");
+            assert!(small < most - spill || groups == 1, "{small} of {most}");
         }
     }
 }
@@ -2793,10 +2767,10 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     // counts the old column a widening holds beside its new one. Grown, it holds old buffers beside new ones on the way, within what its
     // `bytes_for` adds for that ([`a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns`]).
     assert!(
-        opened_full.peak <= full_most + opened_full.index,
+        opened_full.peak <= full_most,
         "{opened_full:?}, {full_most}"
     );
-    assert!(grown.peak <= most + grown.index, "{grown:?}, {most}");
+    assert!(grown.peak <= most, "{grown:?}, {most}");
 }
 
 #[test]
@@ -2839,7 +2813,7 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
     let most = Reducer::bytes_for(&c).unwrap() as isize;
     let (_, grown) = run_grown(c, vec![stream], 1, 1_000);
     assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    assert!(grown.peak <= most + grown.index, "{grown:?}, {most}");
+    assert!(grown.peak <= most, "{grown:?}, {most}");
 }
 
 #[test]
@@ -3402,6 +3376,50 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
     }
 }
 
+/// Thousands of spills through a table of two groups, the host granting a few blocks and
+/// refusing the rest: what the reducer knows of its spills is a descriptor a partition, so every
+/// step holds within its floor and what was granted however many it spills ([`host_run`]'s
+/// check). Partitions split level after level: plain groups, and one group's distinct values
+/// among light groups, every key carrying one hash, so that the heavy group's pairs split by
+/// their own hash past the levels that hash parts nothing.
+#[test]
+fn thousands_of_spills_hold_within_the_floor_and_what_was_granted() {
+    let mut rng = Rng(23);
+    for frames in [3, 12] {
+        let streams: Vec<_> = (0..2)
+            .map(|_| input(&mut rng, Keys::Numeric, frames, 400, 1_000_000))
+            .collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        let mut c = config(grouped_schema(), 2, 2, 1);
+        c.block_memory = 4 * c.io_bytes;
+        let pool = 3 * c.io_bytes as isize;
+        let (out, stats) = run_granting(c, bytes, frames as u64, 100_000, pool);
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        let case = format!("{frames} frames: {stats:?}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed, "{case}");
+        let at_least = 1_000 * frames as u64 / 3;
+        assert!(stats.spills >= at_least && stats.split > 16, "{case}");
+        assert!(stats.in_memory > 0 && stats.writes > 0, "{case}");
+    }
+    let shape = Distinct::Exact(Pairs::Numeric);
+    let light = (1..400).flat_map(|a| pairs_of(a, 0..4));
+    let pairs: Vec<_> = pairs_of(0, 0..3_000).into_iter().chain(light).collect();
+    let (bytes, payloads) = stream_hashed(&shape.schema(), vec![shape.partial(&pairs)], ONE_HASH);
+    let (expect, expect_passed) = shape.expect(&payloads);
+    let mut c = config(shape.schema(), 1, 2, 1);
+    c.block_memory = 4 * c.io_bytes;
+    let pool = 3 * c.io_bytes as isize;
+    let (out, stats) = run_granting(c, vec![bytes], 5, 100_000, pool);
+    let (got, passed) = shape.output(&out);
+    let case = format!("one heavy group: {stats:?}");
+    assert_same(&got, &expect, &case);
+    assert_eq!(passed, expect_passed, "{case}");
+    assert!(stats.spills >= 1_000 && stats.split > 16, "{case}");
+}
+
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
 /// group folds across all of them, ended by the last rebuilt, wherever the empty ones fall. A
 /// few values in a table of three leave most of the sixteen empty.
@@ -3501,7 +3519,7 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
         let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
-            for blocks in [0usize, 1, 5, 1 << 16] {
+            for blocks in [0usize, 2, 5, 1 << 16] {
                 let mut c = config(keys.schema(), 3, groups, io);
                 c.block_memory = blocks.saturating_mul(c.io_bytes);
                 // Every growth granted, or a pool of a few blocks that refuses most.
@@ -3518,15 +3536,14 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
                     let all = stats.in_memory as usize + stats.spilled_bytes;
                     match (blocks, pool) {
                         (0, _) => assert_eq!(stats.in_memory, 0, "{case}"),
-                        (1, isize::MAX) => assert!(stats.in_memory > 0, "{case}"),
+                        (2, isize::MAX) => assert!(stats.in_memory > 0, "{case}"),
                         (5, isize::MAX) => assert!(
                             stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0,
                             "{case}"
                         ),
-                        (_, isize::MAX) => assert!(
-                            stats.writes + stats.reads + stats.discards == 0 && all > 0,
-                            "{case}"
-                        ),
+                        (_, isize::MAX) => {
+                            assert!(stats.writes + stats.reads == 0 && all > 0, "{case}")
+                        }
                         _ => {}
                     }
                 }

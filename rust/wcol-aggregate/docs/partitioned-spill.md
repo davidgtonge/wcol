@@ -92,7 +92,8 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 - `Action::Read` names `until`, its segment's end. The Workers read-ahead (`createRunPrefetch`)
   reads no further, since the reducer reads another run's segment next. So at most one chunk is
   ahead, where a merge held one per run.
-- Runs are discarded once every partition is output.
+- Runs stay with the host until the task ends, which sweeps them (hosting decision 3). The
+  reducer lists none.
 
 ## Blocks in memory or on the host (step 4)
 
@@ -107,9 +108,10 @@ within a segment. Each block's check is therefore bound to its offset in the seg
   the buffer it replaces. Blocks are whole, so nothing of the last block is left unread. Each
   block is read once and freed then, so memory frees partition by partition and a split's
   spills can keep their blocks again.
-- A run kept whole in memory is neither sealed nor discarded at the host.
-- Kept blocks count in `bytes_for` (`Config::block_memory`) and in the grants; where each lies
-  counts in `index_bytes`.
+- A run kept whole in memory is never sealed at the host.
+- Kept blocks, and the list of where each lies, count in `bytes_for` (`Config::block_memory`)
+  and in the grants: a block stays in memory only while the bytes granted hold it and the
+  list's room for it, the list's old buffer beside its new one while it grows.
 - A kept block is a copy of the bytes written, sized to them: a partition's last block of a
   spill is usually short, and with a small table (step 5) most blocks are. Taking the spill
   block itself would hold 256 KiB for each, and need a new spill block, zeroed, as often.
@@ -185,10 +187,34 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
 (`FLOOR_MERGE_BLOCKS` and the growth that granted them), the run limit and fan-in
 (`Config::max_runs`, `Config::fan_in`), and the record merge (`columns::record::merged`).
 
+## A bounded index (round seven)
+
+- Round six kept every segment of every partition in a list, and every run for its discard:
+  about 50 bytes a segment, 16 segments a spill, outside `bytes_for`. A reducer that spilled
+  thousands of times held more than its grants (the speed gate's Q13 at a 64 KiB target, by
+  about 100 KB).
+- A segment's header now links the partition's previous segment: its run, offset, length, and
+  the run's bytes kept in memory (32 bytes; all 0 for none), under the header's check. A
+  partition is one descriptor: its newest segment, what its pairs share, its split and its
+  fold. Blocks in memory and on the host are linked alike, by run and offset.
+- A rebuild starts at the newest segment and follows the links, so it reads a partition's
+  segments newest first and never holds their list. Groups fold the same in any order, and a
+  rank's ties go in key order, so the output is unchanged.
+- The list of descriptors is allocated whole at the first spill, at its most: 16, and 15 more
+  for each split down to the deepest level a hash parts (241 descriptors; 481 for pairs split
+  by their group, which may split again by their own hash). A split comes while the table is
+  full, so it must not allocate. `Reducer::spill_bytes` counts it with the spill block and the
+  read buffer, and the floor counts those.
+- The list of kept blocks counts within the blocks' grants (above).
+- Runs are no longer discarded one by one: no host deleted one, and the list of them grew with
+  every spill. `Action::Discard` is gone, and so is the exec host's list of sealed runs.
+- Tests: the sim checks every step against `bytes_for`, the floor and the grants with no slack
+  for an index; `thousands_of_spills_hold_within_the_floor_and_what_was_granted` spills
+  thousands of times through a table of two groups, plain groups and one heavy distinct group
+  whose pairs split by their own hash.
+
 ## Left for later steps
 
-- The partition index (runs, partitions, segments) is outside `bytes_for`. It is a few hundred
-  bytes a spill, and `Reducer::index_bytes` reports it.
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a
   partition.
 - A receiving reducer does not split a hot partition while receiving; only a rebuild splits.

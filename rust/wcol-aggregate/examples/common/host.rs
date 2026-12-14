@@ -137,10 +137,6 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                 stats.reads += 1;
                 Event::Done(op)
             }
-            Action::Discard { op, run } => {
-                runs.remove(&run);
-                Event::Done(op)
-            }
             Action::Output { op, frame } => {
                 let at = out.len();
                 out.resize(at + frame.bytes(), 0);

@@ -80,14 +80,13 @@ read-ahead learns to serve reads of varying length (decision 7).
    - `Write` bytes are appended to one 5 MiB part buffer, allocated at the first spill; a full part goes to the host as a
      non-last `RUN_PUT` only once more bytes arrive, so `Seal` always has a non-empty last part
      (or the whole run as one put). `Seal` then issues `RUN_COMMIT`.
-   - `Read` issues `RUN_READ` with its segment's end, checked against the run's length, which
-     the driver adds up from its writes. The host fills v2's own read buffer: `spill_run_read_slot` returns the buffer of the
+   - `Read` issues `RUN_READ` with its segment's end, which bounds the read-ahead; the host
+     bounds a read by the run's object. The host fills v2's own read buffer: `spill_run_read_slot` returns the buffer of the
      pending `Action::Read` (a `Poll` returns the pending action again), so there is no copy.
-   - `Discard` completes at once (decision 3).
    - A host sees only the run bytes the reducer writes to it. The reducer keeps a run's first
      blocks in memory when `Config::block_memory` allows (0 in these programs), so a run's
      offsets start at the host's first byte, and a run kept whole in memory is never written,
-     sealed, read or discarded.
+     sealed or read.
    - `Failed(error)` becomes the pool's error; the run counters the host reports
      (`wcs_last_spill_runs`, …) are set from the driver's own counts.
    - Object keys follow the engine's scheme, `wcol-spill/{session:016x}/run-{id:06}.bin`, with
@@ -122,10 +121,11 @@ read-ahead learns to serve reads of varying length (decision 7).
    record; it is not a runtime fallback (a v2 reducer that fails, fails the job). The
    alternative, failing a job whose reducers v2 cannot run, makes the ClickBench check useless
    until COUNT(DISTINCT) exists.
-3. **`Discard` is deferred to the end of the task.** The host has no delete; discarded runs stay
-   in R2 until the task's prefix is swept, as the engine's do. The crate's invariant becomes
-   "no run outlives the task", and the 1-day R2 expiry covers a host that dies. Adding a
-   delete operation to the host is possible later, if R2 storage during long merges matters.
+3. **Runs are swept at the end of the task.** The host has no delete; runs stay in R2 until the
+   task's prefix is swept, as the engine's do, and the reducer discards none: a list of runs to
+   discard would grow with its spills. The crate's invariant is "no run outlives the task", and
+   the 1-day R2 expiry covers a host that dies. Adding a delete operation to the host is
+   possible later, if R2 storage during long rebuilds matters.
 4. **Sizing: the planned group target buys v2's table; everything else is fixed and counted.**
    The engine's target (16 MiB by default, divided by `budget_share`) is accounted group
    state, not its rings or merge reads. v2 gets the same: `groups`, `key_bytes` and
@@ -216,8 +216,8 @@ merges runs of like size (`spill::order_pass`): the same queries write
 
 per reducer, and still match. At a 1 MiB target Q33 needs no merge before its last and writes
 the same as before; Q32 writes 40 MB per reducer against 43.5, about twice what it flushes,
-where the engine, which merges every run in one pass, writes 18. With discard deferred
-(decision 3) every run stays in R2 until the task ends. The engine writes tens of thousands of
+where the engine, which merges every run in one pass, writes 18. With runs swept at the task's
+end (decision 3) every run stays in R2 until then. The engine writes tens of thousands of
 runs of about 140 bytes. Neither spills at the default 16 MiB target on this sample.
 
 ### Scans that combine for v2

@@ -946,11 +946,6 @@ impl StreamPoolSession {
                         .read(run, offset, buf.len(), until)
                         .map(|()| true)
                 }
-                Action::Discard { op, run } => {
-                    task.spill.discard(run);
-                    task.next = Event::Done(op);
-                    Ok(true)
-                }
                 Action::Grow {
                     op,
                     extra_bytes,

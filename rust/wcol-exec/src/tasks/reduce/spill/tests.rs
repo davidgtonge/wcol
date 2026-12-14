@@ -99,11 +99,10 @@ fn writes_that_straddle_a_part_boundary_split_across_parts() {
 }
 
 #[test]
-fn a_read_names_its_segments_end_within_the_sealed_run_until_it_is_discarded() {
+fn a_read_names_its_segments_end() {
     let mut spill = Spill::new(SESSION, R2);
     write_run(&mut spill, 4, &bytes(PART + 99), WRITE);
     write_run(&mut spill, 5, &bytes(10), WRITE);
-    assert!(spill.read(4, 4096, 1000, (PART + 100) as u64).is_err());
     spill.read(4, 4096, 1000, 9000).unwrap();
     assert_eq!(spill.op_code(), SPILL_OP_RUN_READ);
     let plan = decode_run_read_open(spill.plan()).unwrap();
@@ -111,8 +110,6 @@ fn a_read_names_its_segments_end_within_the_sealed_run_until_it_is_discarded() {
     assert_eq!((plan.until, plan.offset, plan.length), (9000, 4096, 1000));
     assert!(spill.part(&[]).is_empty());
     assert_eq!(spill.complete(true).unwrap(), Next::Done);
-    spill.discard(4);
-    assert!(spill.read(4, 0, 1, 1).is_err());
     spill.read(5, 0, 10, 10).unwrap();
 }
 

@@ -213,14 +213,11 @@ pub fn sketches_in(b: &[u8], shape: Shape, n: usize, i: usize) -> Range<usize> {
     }
 }
 
-/// Group `i`'s states in the block `b` of `n` groups, at `widths` end to end, in `out`.
-pub fn state(b: &[u8], shape: Shape, widths: &[u8], n: usize, i: usize, out: &mut [u8]) {
-    let (mut from, mut to) = (at(shape, n).columns, 0);
-    for &w in widths {
-        let w = usize::from(w);
-        out[to..to + w].copy_from_slice(&b[from + i * w..][..w]);
-        (from, to) = (from + n * w, to + w);
-    }
+/// State column `c` of the block `b` of `n` groups, its columns at `widths`: each group's
+/// value, `widths[c]` bytes.
+pub fn column<'b>(b: &'b [u8], shape: Shape, widths: &[u8], n: usize, c: usize) -> &'b [u8] {
+    let before: usize = widths[..c].iter().map(|&w| usize::from(w)).sum();
+    &b[at(shape, n).columns + n * before..][..n * usize::from(widths[c])]
 }
 
 /// What a buffer's unread bytes start with.

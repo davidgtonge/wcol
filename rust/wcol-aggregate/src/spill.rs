@@ -868,11 +868,18 @@ fn decode_block(r: &mut Reducer) -> Result<(), Error> {
     for (j, i) in (from..to).enumerate() {
         ws.key_offsets[j] = run::key_in(block, shape, n, i).start as u32;
         ws.hashes[j] = run::hash(block, shape, n, i);
-        let row = &mut ws.rows[j * rw..(j + 1) * rw];
-        run::state(block, shape, widths, n, i, &mut ws.state);
-        columns.get_state(widths, &ws.state, row);
-        let at = run::sketches_in(block, shape, n, i).start;
-        agg::locate_sketches(s.aggs(), row, sketches, at);
+    }
+    let rows = &mut ws.rows[..(to - from) * rw];
+    for (c, &w) in widths.iter().enumerate() {
+        let w = usize::from(w);
+        let values = &run::column(block, shape, widths, n, c)[from * w..to * w];
+        columns.get_column(c, w, values, rows, rw);
+    }
+    if shape.sketches > 0 {
+        for (j, i) in (from..to).enumerate() {
+            let at = run::sketches_in(block, shape, n, i).start;
+            agg::locate_sketches(s.aggs(), &mut rows[j * rw..][..rw], sketches, at);
+        }
     }
     ws.key_offsets[to - from] = run::key_in(block, shape, n, to - 1).end as u32;
     r.stats.spill.read.records += (to - from) as u64;

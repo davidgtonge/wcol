@@ -111,8 +111,12 @@ fn taken(b: &[u8], shape: Shape, n: usize) -> Vec<Group> {
     let (keys, sketches) = (&b[keys(b, shape, n)], &b[sketch_bytes(b, shape, n)]);
     (0..n)
         .map(|i| {
-            let mut state = vec![0; STATE];
-            super::state(b, shape, &WIDTHS, n, i, &mut state);
+            let state: Vec<u8> = (0..WIDTHS.len())
+                .flat_map(|c| {
+                    let w = usize::from(WIDTHS[c]);
+                    super::column(b, shape, &WIDTHS, n, c)[i * w..][..w].to_vec()
+                })
+                .collect();
             let key = keys[key_in(b, shape, n, i)].to_vec();
             assert_eq!(hash(b, shape, n, i), crate::key::hash(&key), "its hash");
             (key, state, sketches[sketches_in(b, shape, n, i)].to_vec())

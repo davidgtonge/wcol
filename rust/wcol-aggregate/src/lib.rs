@@ -752,8 +752,8 @@ struct Workspace {
     folded: Group,
     /// A group's row: a resident one's to output or spill.
     record: Box<[u64]>,
-    /// A group's states end to end: a segment's at its widths ([`run::state`]), a rank's as its
-    /// row's words ([`rank::put_words`]).
+    /// A rank's record's row words ([`rank::put_words`]), or a run header's column
+    /// description.
     state: Box<[u8]>,
     /// The widths of the segment being read, then of the run being written: one byte a column
     /// ([`columns::Layout::put_state`]).

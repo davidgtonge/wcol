@@ -2,8 +2,8 @@
 //! for it, little-endian, and a float state or sketch as its two words. A count shared by
 //! several aggregates is written once. A MIN or MAX state that has seen no values is written as
 //! 0, which every width holds. A segment's block holds them a column at a time
-//! ([`Columns::gather`]); a group's states end to end, as [`Layout::get_state`] takes them, are
-//! what a block holds of one group ([`crate::run`]).
+//! ([`Columns::gather`]), and a rebuild reads them back a column at a time
+//! ([`Layout::get_column`]) over a block's groups ([`crate::run`]).
 //!
 //! A segment's header describes its columns, each by its kind and width
 //! ([`Layout::describe`]), and a rebuild reads a segment only at widths these columns take
@@ -100,31 +100,88 @@ impl Layout {
         true
     }
 
-    /// The states `bytes` holds at `widths`, into `row` as a row holds them.
+    /// The states `bytes` holds at `widths`, into `row` as a row holds them: one group's
+    /// columns, each read as [`Layout::get_column`] reads a block's.
+    #[cfg(test)]
     pub(crate) fn get_state(&self, widths: &[u8], bytes: &[u8], row: &mut [u64]) {
-        let shared = self.shared.first().map(|&a| match self.places[a] {
-            Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c) => c,
-        });
         let mut at = 0;
-        for (c, (&op, &w)) in self.ops.iter().zip(widths).enumerate() {
+        for (c, &w) in widths.iter().enumerate() {
             let w = usize::from(w);
-            let from = &bytes[at..at + w];
+            self.get_column(c, w, &bytes[at..at + w], row, row.len());
             at += w;
-            let word = self.feeds[c];
-            match op {
-                Op::Words(_) => {
-                    row[word] = le_u64(from, 0);
-                    row[word + 1] = le_u64(from, 8);
-                }
-                Op::Count if shared == Some(c) => {
-                    for &a in &self.shared {
-                        row[self.at[a]] = read(from, false) as u64;
-                    }
-                }
-                Op::Count => row[word] = read(from, false) as u64,
-                Op::Sum | Op::Min | Op::Max => agg::set_int(&mut row[word..], read(from, true)),
-            }
         }
+    }
+
+    /// Column `c`'s values, each `w` bytes, of consecutive groups, into their rows in `rows`,
+    /// `row_words` words each: a column at a time, so that a block's groups are read where they
+    /// lie, each value at a width the loop knows.
+    pub(crate) fn get_column(
+        &self,
+        c: usize,
+        w: usize,
+        values: &[u8],
+        rows: &mut [u64],
+        row_words: usize,
+    ) {
+        let word = self.feeds[c];
+        let rows = rows.chunks_exact_mut(row_words);
+        match self.ops[c] {
+            Op::Words(_) => {
+                for (v, row) in values.chunks_exact(16).zip(rows) {
+                    row[word] = le_u64(v, 0);
+                    row[word + 1] = le_u64(v, 8);
+                }
+            }
+            Op::Count if self.shared_column() == Some(c) => {
+                each(values, w, false, rows, |v, row| {
+                    for &a in &self.shared {
+                        row[self.at[a]] = v as u64;
+                    }
+                })
+            }
+            Op::Count => each(values, w, false, rows, |v, row| row[word] = v as u64),
+            Op::Sum | Op::Min | Op::Max => each(values, w, true, rows, |v, row| {
+                agg::set_int(&mut row[word..], v)
+            }),
+        }
+    }
+
+    /// The column of the count several aggregates share, if they do.
+    fn shared_column(&self) -> Option<usize> {
+        self.shared.first().map(|&a| match self.places[a] {
+            Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c) => c,
+        })
+    }
+}
+
+/// Each of `values`, `w` bytes little-endian, sign-extended when `signed`, with its row.
+fn each<'r>(
+    values: &[u8],
+    w: usize,
+    signed: bool,
+    rows: impl Iterator<Item = &'r mut [u64]>,
+    put: impl FnMut(i128, &mut [u64]),
+) {
+    match w {
+        1 => each_of::<1>(values, signed, rows, put),
+        2 => each_of::<2>(values, signed, rows, put),
+        4 => each_of::<4>(values, signed, rows, put),
+        8 => each_of::<8>(values, signed, rows, put),
+        _ => each_of::<16>(values, signed, rows, put),
+    }
+}
+
+fn each_of<'r, const W: usize>(
+    values: &[u8],
+    signed: bool,
+    rows: impl Iterator<Item = &'r mut [u64]>,
+    mut put: impl FnMut(i128, &mut [u64]),
+) {
+    for (v, row) in values.chunks_exact(W).zip(rows) {
+        let negative = signed && v[W - 1] & 0x80 != 0;
+        let mut all = [if negative { 0xff } else { 0 }; 16];
+        all[..W].copy_from_slice(v);
+        put(i128::from_le_bytes(all), row);
     }
 }
 
@@ -135,12 +192,4 @@ impl Columns {
             *w = store.width() as u8;
         }
     }
-}
-
-/// The value `bytes` holds, little-endian, sign-extended when `signed`.
-fn read(bytes: &[u8], signed: bool) -> i128 {
-    let negative = signed && bytes.last().is_some_and(|&b| b & 0x80 != 0);
-    let mut all = [if negative { 0xff } else { 0 }; 16];
-    all[..bytes.len()].copy_from_slice(bytes);
-    i128::from_le_bytes(all)
 }

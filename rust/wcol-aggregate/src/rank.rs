@@ -6,7 +6,8 @@
 //! a min-heap of `keep` counts, the caller's buffer, which gives the threshold, the lowest count
 //! kept, and how many groups tied at it are kept. Pass B keeps the groups above it and chooses
 //! the tied ones with a bounded heap of `ties` table ids, or with one pass of smallest keys when
-//! every count is the same.
+//! every count is the same. A tied group is compared with the last kept by their leads
+//! ([`Ties::lead`]) first, and by the whole tie order only when those are equal.
 //!
 //! Spilled groups pass by complete, once a merge, in canonical key order. A round [`offer`]s
 //! each to a bounded max-heap of `keep` groups, which holds their records in an arena

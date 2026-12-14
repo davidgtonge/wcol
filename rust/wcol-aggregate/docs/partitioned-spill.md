@@ -156,6 +156,23 @@ within a segment. Each block's check is therefore bound to its offset in the seg
   repeating within a filling do not; unique turning to repeating is found by key again; every
   group checked against the oracle).
 
+## Rebuild and rank cost (step 7)
+
+- The native host runs reads and spill ops on sixteen I/O threads, not four (`IO_THREADS`):
+  a rebuild has one read out at a time, and four threads were the limit for Q33.
+- A rebuild decodes a block's states a column at a time, each loop compiled for the column's
+  width (`columns::Layout::get_column`), not a group at a time through a buffer.
+- A table's cut reads a count column once (`Columns::each_count`) and places most tied groups
+  by a lead, their first tie part as an ordered word (`rank::Ties::lead`), against the last
+  kept; equal leads go to the full tie order.
+- A received key packs a field at a time as a word, its fit checked by a shift
+  (`pack::Fixed::pack`).
+- Measured on full hits at 2 GiB, interleaved with the I/O-thread commit, medians: Q32
+  5,703 -> 4,681 ms, reducers' summed time 11,477 -> 8,477 ms (decode 2,431 -> 449, cut and
+  output 2,182 -> 1,399, upsert 4,843 -> 4,545); Q16 1,969 -> 1,884; Q33 and Q13 unchanged.
+- Tried and dropped: copying a packed key into the table with a short copy after a `resize`
+  (the zero fill cost more than the library copy it replaced).
+
 ## Ranked output
 
 A ranked reducer cuts each partition's table as a table that never spilled is cut, so it
@@ -176,4 +193,4 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   partition.
 - A receiving reducer does not split a hot partition while receiving; only a rebuild splits.
 - A rebuild reads one segment at a time. Read-ahead across segments (the next segment's first
-  chunk) is not built.
+  chunk) is not built; sixteen I/O threads took most of Q33's wait instead.

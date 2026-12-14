@@ -84,6 +84,10 @@ read-ahead learns to serve reads of varying length (decision 7).
      the driver adds up from its writes. The host fills v2's own read buffer: `spill_run_read_slot` returns the buffer of the
      pending `Action::Read` (a `Poll` returns the pending action again), so there is no copy.
    - `Discard` completes at once (decision 3).
+   - A host sees only the run bytes the reducer writes to it. The reducer keeps a run's first
+     blocks in memory when `Config::block_memory` allows (0 in these programs), so a run's
+     offsets start at the host's first byte, and a run kept whole in memory is never written,
+     sealed, read or discarded.
    - `Failed(error)` becomes the pool's error; the run counters the host reports
      (`wcs_last_spill_runs`, …) are set from the driver's own counts.
    - Object keys follow the engine's scheme, `wcol-spill/{session:016x}/run-{id:06}.bin`, with

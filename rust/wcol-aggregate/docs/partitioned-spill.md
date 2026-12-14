@@ -94,6 +94,32 @@ within a segment. Each block's check is therefore bound to its offset in the seg
   ahead, where a merge held one per run.
 - Runs are discarded once every partition is output.
 
+## Blocks in memory or on the host (step 4)
+
+- A block is one format wherever it lies. A spill keeps a block in memory, copied into a
+  buffer of its own length, while the bytes the host granted for kept blocks hold a whole spill
+  block more. Short of them it asks for twice what it was granted (`Growth::Blocks`), up to
+  `Config::block_memory`. Past that, or refused, the block goes to the host as before.
+- Nothing a spill does frees a kept block, and a refusal holds for the rest of the run. So once
+  a block goes to the host, the rest of its run does: the host holds a suffix of each run from
+  its offset 0, and a segment records its run's bytes in memory to translate a read.
+- A rebuild takes a kept block as its read buffer, where a host read would fill it, and frees
+  the buffer it replaces. Blocks are whole, so nothing of the last block is left unread. Each
+  block is read once and freed then, so memory frees partition by partition and a split's
+  spills can keep their blocks again.
+- A run kept whole in memory is neither sealed nor discarded at the host.
+- Kept blocks count in `bytes_for` (`Config::block_memory`) and in the grants; where each lies
+  counts in `index_bytes`.
+- A kept block is a copy of the bytes written, sized to them: a partition's last block of a
+  spill is usually short, and with a small table (step 5) most blocks are. Taking the spill
+  block itself would hold 256 KiB for each, and need a new spill block, zeroed, as often.
+- `block_memory` is 0 in the engine's programs: a table sized to the reducer's whole share
+  (step 2's sizing) leaves the pool nothing to grant, as Q16 shows (reserved peak 2.13 GB of a
+  2 GiB budget). Step 5 sizes the table apart from the budget and gives the rest to blocks.
+- Tests: `spilled_blocks_in_memory_or_on_the_host_rebuild_alike` (numeric and string keys, none
+  to all blocks kept, every growth granted or most refused), and the pairs test keeping none, a
+  few or all of its blocks.
+
 ## Ranked output
 
 A ranked reducer cuts each partition's table as a table that never spilled is cut, so it
@@ -103,7 +129,7 @@ outputs up to the rank's groups per partition. The finaliser cuts them again.
 
 Sorted runs, the spill's permutation sort and its 8-byte key prefixes, the merge heap and its
 workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
-(`FLOOR_MERGE_BLOCKS`, `Growth::Blocks`, `table::release`), the run limit and fan-in
+(`FLOOR_MERGE_BLOCKS` and the growth that granted them), the run limit and fan-in
 (`Config::max_runs`, `Config::fan_in`), and the record merge (`columns::record::merged`).
 
 ## Left for later steps
@@ -112,8 +138,8 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   bytes a spill, and `Reducer::index_bytes` reports it.
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a
   partition.
-- A partition is rebuilt in the full table. Steps 4 and 5 hold partitions in RAM and size the
-  table apart from the budget.
+- A partition is rebuilt in the full table. Step 5 sizes the table apart from the budget, and
+  gives the rest to blocks kept in memory (step 4).
 - A receiving reducer does not split a hot partition while receiving; only a rebuild splits.
 - A rebuild reads one segment at a time. Read-ahead across segments (the next segment's first
   chunk) is not built.

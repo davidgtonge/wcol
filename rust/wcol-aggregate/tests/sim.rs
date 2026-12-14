@@ -575,6 +575,8 @@ struct Stats {
     index: isize,
     /// Columns of the table's states it widened.
     widenings: u64,
+    /// Bytes of spilled blocks the reducer kept in memory rather than wrote to the host.
+    in_memory: u64,
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -996,6 +998,7 @@ fn host_run(
                     stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
                     stats.widenings = r.stats().widenings;
+                    stats.in_memory = spill.in_memory;
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
@@ -1138,6 +1141,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize) -> Config {
         key_bytes: arena(max_key, max_key),
         sketch_bytes: arena(max_sketches, 2 * max_sketches),
         io_bytes: least.saturating_add(io),
+        block_memory: 0,
         limit: Limit::default(),
         schema,
     }
@@ -3361,9 +3365,12 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                 let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
                 let (expect, expect_passed) = shape.expect(&payloads);
                 let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-                for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
+                // Blocks kept in memory: none, a few, then all of them.
+                let configs = [(3, 1, 0usize), (8, 64, 3), (40, 7, 1 << 16)];
+                for (seed, (groups, io, blocks)) in configs.into_iter().enumerate() {
                     for limit in [Limit::default(), top.clone()] {
                         let mut c = config(schema.clone(), bytes.len(), groups, io);
+                        c.block_memory = blocks.saturating_mul(c.io_bytes);
                         c.limit = limit.clone();
                         let (out, stats) =
                             run(c, bytes.clone(), seed as u64 + 1, 2_000, NEVER).unwrap();
@@ -3475,5 +3482,52 @@ fn a_group_whose_parts_sum_past_their_width_is_rebuilt() {
         assert_same(&got, &expect, &case);
         assert_eq!(passed, expect_passed, "{case}");
         assert!(stats.widenings > 0 && stats.spills > 8, "{case}");
+    }
+}
+
+/// Blocks kept in memory and blocks on the host are one format, rebuilt alike: any share of a
+/// spill's blocks kept in memory, none to all, the host granting the bytes or refusing some,
+/// gives the groups the oracle has, within the bytes granted (each step's check). A run kept
+/// whole in memory never reaches the host.
+#[test]
+fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
+    let mut rng = Rng(91);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let streams: Vec<_> = (0..3).map(|_| input(&mut rng, keys, 4, 150, 120)).collect();
+        let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
+            for blocks in [0usize, 1, 5, 1 << 16] {
+                let mut c = config(keys.schema(), 3, groups, io);
+                c.block_memory = blocks.saturating_mul(c.io_bytes);
+                // Every growth granted, or a pool of a few blocks that refuses most.
+                let pools = [isize::MAX, 3 * c.io_bytes as isize];
+                for pool in pools {
+                    let seed = seed as u64 + 1;
+                    let (out, stats) = run_granting(c.clone(), bytes.clone(), seed, 2_000, pool);
+                    let (got, passed, _) = read_output(&keys.schema(), &out);
+                    let case =
+                        format!("{keys:?} {groups} groups, {blocks} blocks, {pool}: {stats:?}");
+                    assert_same(&got, &expect, &case);
+                    assert_eq!(passed, expect_passed, "{case}");
+                    assert!(stats.spills > 0, "{case}");
+                    let all = stats.in_memory as usize + stats.spilled_bytes;
+                    match (blocks, pool) {
+                        (0, _) => assert_eq!(stats.in_memory, 0, "{case}"),
+                        (1, isize::MAX) => assert!(stats.in_memory > 0, "{case}"),
+                        (5, isize::MAX) => assert!(
+                            stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0,
+                            "{case}"
+                        ),
+                        (_, isize::MAX) => assert!(
+                            stats.writes + stats.reads + stats.discards == 0 && all > 0,
+                            "{case}"
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }

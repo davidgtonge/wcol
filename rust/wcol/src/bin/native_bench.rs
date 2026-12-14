@@ -515,6 +515,7 @@ macro_rules! spill {
             "read": volume(s.read.runs, s.read.records, s.read.bytes),
             "refused": triggers([s.refused.groups, s.refused.keys, s.refused.sketches, s.refused.widen]),
             "at_size": triggers([s.at_size.groups, s.at_size.keys, s.at_size.sketches, s.at_size.widen]),
+            "in_memory": s.in_memory,
             "rebuilt": s.rebuilt,
             "split": s.split,
             "peak_run_bytes": s.peak_run_bytes,

@@ -133,6 +133,7 @@ pub(crate) fn sized_config(
     });
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
+        block_memory: 0,
         schema,
         inputs,
         frame_bytes: output.frame_bytes,

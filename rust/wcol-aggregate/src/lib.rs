@@ -99,6 +99,11 @@ pub struct Config {
     /// Bytes per spill write and per segment read: a segment's header and a block of one
     /// longest group (a longest key and a row) at least ([`Config::min_io_bytes`]).
     pub io_bytes: usize,
+    /// Bytes of spilled blocks the reducer keeps in memory, as the host grants them, rather than
+    /// write to the host: a run's blocks stay in memory while these hold one more, and the rest
+    /// of the run goes to the host. A rebuild reads a block in memory where it lies, as it reads
+    /// one the host fills. 0 writes every block to the host.
+    pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
 }
@@ -459,8 +464,10 @@ pub struct Reducer {
     /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth the host granted.
     held: usize,
-    /// Sealed runs, discarded once every partition is output.
+    /// Sealed runs the host holds bytes of, discarded once every partition is output.
     runs: Vec<Run>,
+    /// Spilled blocks kept in memory.
+    blocks: spill::Blocks,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last.
     partitions: Vec<spill::Partition>,
@@ -560,6 +567,8 @@ struct PendingFrame {
 struct Run {
     id: u64,
     bytes: u64,
+    /// The run's leading bytes, kept in memory: the host holds the rest, from its offset 0.
+    memory: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -668,6 +677,8 @@ enum Growth {
     Table { part: Part, to: usize },
     /// A column of the table's states, to hold what a row needs.
     Widen(Widen),
+    /// Room to keep spilled blocks in memory.
+    Blocks,
 }
 
 /// A group a pass holds while it takes contributions: its key, its row, and its sketches.
@@ -795,7 +806,8 @@ impl Reducer {
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        bytes(config, &d, d.most_held, growth_bytes(config)?)
+        let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;
+        add(held, config.block_memory)
     }
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
@@ -871,6 +883,7 @@ impl Reducer {
             table,
             held: floor_held(&config)?,
             runs: Vec::new(),
+            blocks: spill::Blocks::default(),
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -892,9 +905,9 @@ impl Reducer {
     }
 
     /// The bytes of the index of what the reducer spilled, which [`Reducer::bytes_for`] leaves
-    /// out: its runs, and each partition's segments, one a partition a spill. A few hundred bytes
-    /// a spill, beside the megabytes a spill writes; while a list grows, its old buffer beside
-    /// its new one.
+    /// out: its runs, each partition's segments, one a partition a spill, and where each block
+    /// kept in memory lies. A few hundred bytes a spill, beside the megabytes a spill writes;
+    /// while a list grows, its old buffer beside its new one.
     pub fn index_bytes(&self) -> usize {
         spill::index_bytes(self)
     }
@@ -1531,6 +1544,7 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                     r.stats.spill.refused.widen += 1;
                     spill::start_spill(r, resume(r), Some(w))?;
                 }
+                Growth::Blocks => r.blocks.refused = true,
             }
         }
     }
@@ -1571,11 +1585,20 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
         (Phase::Discarding, Io::Discard { .. }) => {
             r.runs.remove(0);
         }
+        (
+            _,
+            Io::Grow {
+                growth: Growth::Blocks,
+                extra,
+                ..
+            },
+        ) => r.blocks.granted += extra,
         (Phase::Receiving | Phase::Rebuilding, Io::Grow { growth, extra, .. }) => {
             r.held += extra;
             match growth {
                 Growth::Table { part, to } => grow(r, part, to)?,
                 Growth::Widen(w) => widen(r, w)?,
+                Growth::Blocks => return Err(Error::Internal("blocks granted twice")),
             }
         }
         (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
@@ -2035,6 +2058,7 @@ mod tests {
                             key_bytes: key * arena,
                             sketch_bytes: 2 * sketch * arena,
                             io_bytes: Config::min_io_bytes(&schema),
+                            block_memory: 0,
                             limit: Limit::default(),
                         };
                         let full = Config {

@@ -36,6 +36,13 @@
 //! held in the table, which is cleared only after the seal completes. Runs are discarded once
 //! every partition is output.
 //!
+//! A block lies in memory or on the host, in one format ([`Blocks`]). A run's blocks stay in
+//! memory while the bytes the host grants for them hold one more, up to
+//! [`Config::block_memory`](crate::Config::block_memory), and the rest of the run goes to the
+//! host, which so holds a suffix of it from its offset 0. A rebuild takes a block in memory as
+//! its read buffer, as the host would fill it, and frees it: each block is read once. A run the
+//! host holds nothing of is neither sealed nor discarded there.
+//!
 //! A ranked output is cut a partition at a time, as a table that never spilled is ([`rank`]): a
 //! reducer outputs up to the rank's groups a partition, which the finaliser cuts again.
 //!
@@ -55,8 +62,8 @@ use crate::run::{self, Next, Shape};
 use crate::schema::{Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, GroupTable, KeyForm, Part};
 use crate::{
-    filled, issue, make_room, output, refit, upserted, Charge, Error, Group, Io, Pass, Phase,
-    Reducer, Run, Sink, Source, Stage, Then,
+    filled, issue, make_room, output, refit, upserted, vec_with, Charge, Error, Group, Growth, Io,
+    Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -73,6 +80,9 @@ pub struct SpillStats {
     /// `spilled.runs` are the groups resident once the streams end, or once a partition that
     /// split is read.
     pub at_size: Triggers,
+    /// Bytes of spilled blocks kept in memory rather than written to the host, within
+    /// `spilled.bytes`.
+    pub in_memory: u64,
     /// Partitions rebuilt.
     pub rebuilt: u64,
     /// Partitions that filled the table while rebuilt, and split.
@@ -128,6 +138,7 @@ impl SpillStats {
         self.read.absorb(other.read);
         self.refused.absorb(other.refused);
         self.at_size.absorb(other.at_size);
+        self.in_memory += other.in_memory;
         self.rebuilt += other.rebuilt;
         self.split += other.split;
         self.peak_run_bytes += other.peak_run_bytes;
@@ -177,13 +188,58 @@ pub(crate) enum Fold {
 }
 
 /// One partition's groups from one spill: a range of its run, a header then blocks, and what
-/// group its pairs share when they split by their group.
+/// group its pairs share when they split by their group. Its run's first `memory` bytes are
+/// kept in memory, the rest on the host.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Segment {
     run: u64,
     offset: u64,
     bytes: u64,
+    memory: u64,
     shared: Shared,
+}
+
+/// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
+/// length; the bytes they hold, and those the host granted to keep them, which stay with the
+/// reducer.
+#[derive(Default)]
+pub(crate) struct Blocks {
+    kept: Vec<Kept>,
+    held: usize,
+    pub(crate) granted: usize,
+    /// The host refused bytes for the run being written: the rest of it goes to the host.
+    pub(crate) refused: bool,
+}
+
+/// A block kept in memory, and where it lies in its run.
+type Kept = ((u64, u64), Box<[u8]>);
+
+/// Where a run's next block goes.
+#[derive(Clone, Copy)]
+enum Place {
+    Memory,
+    Host,
+    /// Memory once the host grants these bytes more.
+    Ask(usize),
+}
+
+/// Where a run's next block goes: memory, while the bytes granted hold a spill block more;
+/// short of them, ask the host for twice what it granted, as the table grows, up to
+/// [`Config::block_memory`]; past that, or refused, the host. Nothing a spill does frees a kept
+/// block, and a refusal holds for the rest of the run, so once a block goes to the host the
+/// rest of its run does: the host holds a suffix of each run.
+///
+/// [`Config::block_memory`]: crate::Config::block_memory
+fn place(r: &Reducer) -> Place {
+    let (io, b, most) = (r.config.io_bytes, &r.blocks, r.config.block_memory);
+    let need = b.held.saturating_add(io);
+    if b.refused || need > most {
+        return Place::Host;
+    }
+    match need <= b.granted {
+        true => Place::Memory,
+        false => Place::Ask(b.granted.max(io).min(most - b.granted)),
+    }
 }
 
 /// The group the pairs of a segment that split by their group share: none yet, one (the hash
@@ -250,6 +306,7 @@ pub(crate) fn index_bytes(r: &Reducer) -> usize {
         .map(|p| segments(&p.segments))
         .sum::<usize>();
     r.runs.capacity() * size_of::<Run>()
+        + r.blocks.kept.capacity() * size_of::<Kept>()
         + r.partitions.capacity() * size_of::<Partition>()
         + partitions
         + r.rebuild.as_ref().map_or(0, |b| segments(&b.segments))
@@ -449,7 +506,25 @@ pub(crate) fn spill(
 ) -> Result<(), Error> {
     let len = r.table.len();
     if written == len {
-        r.phase = Phase::Sealing { run, then, widen };
+        // A run the host holds nothing of has nothing to seal.
+        match run.memory == run.bytes {
+            true => sealed(r, run, then, widen)?,
+            false => r.phase = Phase::Sealing { run, then, widen },
+        }
+        return Ok(());
+    }
+    let goes = place(r);
+    if let Place::Ask(extra) = goes {
+        let growth = Growth::Blocks;
+        let temporary = 0;
+        issue(
+            r,
+            Io::Grow {
+                growth,
+                extra,
+                temporary,
+            },
+        );
         return Ok(());
     }
     let p = partition_at(&r.ws.bounds, written);
@@ -490,14 +565,26 @@ pub(crate) fn spill(
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
-    issue(
-        r,
-        Io::Write {
-            run: run.id,
-            len: filled,
-            groups,
-        },
-    );
+    match goes {
+        Place::Memory => {
+            let written = written + groups;
+            let run = keep(r, run, filled)?;
+            r.phase = Phase::Spilling {
+                run,
+                written,
+                then,
+                widen,
+            };
+        }
+        _ => issue(
+            r,
+            Io::Write {
+                run: run.id,
+                len: filled,
+                groups,
+            },
+        ),
+    }
     Ok(())
 }
 
@@ -508,8 +595,10 @@ pub(crate) fn sealed(
     then: Then,
     widen: Option<Widen>,
 ) -> Result<(), Error> {
-    r.runs.push(run);
-    let held = r.runs.iter().map(|run| run.bytes).sum();
+    if run.memory < run.bytes {
+        r.runs.push(run);
+    }
+    let held = r.runs.iter().map(|run| run.bytes - run.memory).sum();
     let peak = &mut r.stats.spill.peak_run_bytes;
     *peak = (*peak).max(held);
     let target = r
@@ -522,6 +611,7 @@ pub(crate) fn sealed(
             run: run.id,
             offset,
             bytes: end - offset,
+            memory: run.memory,
             shared: r.ws.shared[p],
         });
         end = offset;
@@ -658,27 +748,73 @@ fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
     }
 }
 
-/// Read the segment's next bytes into the read buffer, after those still unread. The first
-/// rebuild allocates the buffer, as the first spill the spill block.
+/// Read the segment's next bytes into the read buffer, after those still unread: take the
+/// block kept in memory there, or have the host fill the buffer. The first read from the host
+/// allocates the buffer, as the first spill the spill block.
 fn read_segment(r: &mut Reducer) -> Result<(), Error> {
-    if r.ws.read.is_empty() {
+    let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
+    let segment = b.segments[b.segment];
+    let at = segment.offset + b.cursor.fetched;
+    if at < segment.memory {
+        return take_block(r, segment.run, at);
+    }
+    // A kept block taken as the buffer holds its own length: the host fills a whole one.
+    if r.ws.read.len() < r.config.io_bytes {
+        r.ws.read = Box::default();
         r.ws.read = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
     }
     let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
-    let segment = b.segments[b.segment];
     let (keep, len) = run::refill(&mut r.ws.read, b.cursor, segment.bytes);
-    let offset = segment.offset + b.cursor.fetched;
     r.stats.spill.read.bytes += len as u64;
     issue(
         r,
         Io::Read {
             run: segment.run,
-            offset,
-            until: segment.offset + segment.bytes,
+            offset: at - segment.memory,
+            until: segment.offset + segment.bytes - segment.memory,
             keep,
             len,
         },
     );
+    Ok(())
+}
+
+/// Keep the block just written to `run`, `len` bytes of the spill block, in memory, in a buffer
+/// of its length: a partition's last block of a spill is mostly short. `run` as the write
+/// leaves it.
+fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> {
+    let mut block = vec_with(len).map_err(|_| Error::OutOfMemory)?;
+    block.extend_from_slice(&r.ws.spill[..len]);
+    r.blocks
+        .kept
+        .push(((run.id, run.bytes), block.into_boxed_slice()));
+    r.blocks.held += len;
+    r.stats.spill.in_memory += len as u64;
+    let len = len as u64;
+    Ok(Run {
+        bytes: run.bytes + len,
+        memory: run.memory + len,
+        ..run
+    })
+}
+
+/// Read the block kept in memory at `at` of `run`: it becomes the read buffer, as a read the
+/// host fills, and is freed with the buffer it replaces. A block is whole, so nothing is left
+/// unread of the one before.
+fn take_block(r: &mut Reducer, run: u64, at: u64) -> Result<(), Error> {
+    let kept = &mut r.blocks.kept;
+    let missing = Error::Internal("a block kept in memory is missing");
+    let i = kept.binary_search_by_key(&(run, at), |k| k.0);
+    let (_, block) = kept.remove(i.map_err(|_| missing)?);
+    let len = block.len();
+    r.blocks.held -= len;
+    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
+    if b.cursor.pos != b.cursor.end {
+        return Err(Error::Internal("a block in memory follows part of another"));
+    }
+    r.ws.read = block;
+    read_done(b, 0, len);
+    r.stats.spill.read.bytes += len as u64;
     Ok(())
 }
 
@@ -1191,7 +1327,12 @@ fn flush(r: &mut Reducer, m: &Pass) -> Result<(), Error> {
 fn new_run(r: &mut Reducer) -> Run {
     let id = r.next_run;
     r.next_run += 1;
-    Run { id, bytes: 0 }
+    r.blocks.refused = false;
+    Run {
+        id,
+        bytes: 0,
+        memory: 0,
+    }
 }
 
 /// Words of `ws.order` a group: while sorting, each group's sort word as two, or while spilling

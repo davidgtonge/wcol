@@ -74,6 +74,7 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         growth_factor: 2,
         // 4096 records of numeric keys, or one string key's longest record.
         io_bytes: (4096 * record).min(1 << 20).max(record),
+        block_memory: 0,
         limit: Limit::default(),
     }
 }

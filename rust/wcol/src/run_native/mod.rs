@@ -423,14 +423,23 @@ fn reserve(
         floors: floors.saturating_add(host),
         budget,
     };
+    // A stage's reducers share one config, and sizing a config searches targets, each step
+    // its table's groups: size each config once a share, not once a reducer.
     let sized = |share: u64| -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
+        let mut done: Vec<(&reduce::Config, Option<reduce::SharedTable>)> = Vec::new();
         mine.iter()
             .zip(&tables)
-            .map(|(&at, config)| match config {
-                Some(config) => {
-                    reduce::share_target(config, share).map_err(|e| opened(at)(format!("{e:?}")))
+            .map(|(&at, config)| {
+                let Some(config) = config else {
+                    return Ok(None);
+                };
+                if let Some(&(_, table)) = done.iter().find(|(seen, _)| *seen == config) {
+                    return Ok(table);
                 }
-                None => Ok(None),
+                let table = reduce::share_target(config, share)
+                    .map_err(|e| opened(at)(format!("{e:?}")))?;
+                done.push((config, table));
+                Ok(table)
             })
             .collect()
     };

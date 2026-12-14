@@ -71,7 +71,7 @@ use stream::{
 };
 use table::{upsert, Batch, Consumed, GroupTable, KeyForm, Part};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub schema: Schema,
     pub inputs: usize,

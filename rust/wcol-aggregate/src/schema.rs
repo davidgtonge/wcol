@@ -25,7 +25,7 @@ const KIND_COUNT: u8 = 1;
 pub const APPROX_DISTINCT: u8 = 6;
 
 /// What every partial frame of a job carries, fixed by the plan.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
     key_parts: usize,
     float_keys: u32,
@@ -71,7 +71,7 @@ impl Proofs {
 }
 
 /// What a row's key is.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Keys {
     /// A group's canonical key, of every key part.
     Groups(Layout),

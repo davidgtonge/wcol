@@ -51,8 +51,13 @@ pub const IO_PLACES: usize = 64;
 
 /// I/O threads by default. Measured on full hits with four workers on an M4 (2026-12-12): one,
 /// two and four threads gave the spilling queries 35.5, 33.9 and 32.7 s at 1 GiB, and Q33's
-/// workers sat idle 19.2, 11.2 and 6.8 s, waiting on spill puts and reads.
-pub const IO_THREADS: usize = 4;
+/// workers sat idle 19.2, 11.2 and 6.8 s, waiting on spill puts and reads. With partitioned
+/// spill (2026-12-14, 2 GiB, five runs each, interleaved): four, eight and sixteen threads gave
+/// Q33 medians of 6.82, 6.53 and 5.94 s, its workers idle 10, 6 and 5 s; Q32, Q16 and Q13 did
+/// not move. A spill op or read holds a thread while the file cache or the disk serves it, and
+/// a rebuild's reads come one a reducer, so their throughput is the pool's: the workers leave
+/// cores free to serve sixteen at once.
+pub const IO_THREADS: usize = 16;
 
 /// The threaded executor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

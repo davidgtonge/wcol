@@ -420,7 +420,8 @@ fail first at an end gone (`Slot::take_task`,
   (`Host::reserve`, then the read or spill op taken, then `Host::submit`). Spill puts and reads
   moved to the I/O threads on 2026-12-12 (workstream E, part one).
 - **Workers never block on reads or spill.** Reads and spill puts and reads go to one small
-  pool of I/O threads (`Threads::io`, four by default, `IO_THREADS`; `native_bench --io`)
+  pool of I/O threads (`Threads::io`, sixteen by default since 2026-12-14, four before,
+  `IO_THREADS`, which records the measurements; `native_bench --io`)
   through one bounded submission queue (`IO_PLACES`, 64). The task that offered the op waits
   on it, and the worker runs another ready task; the completion queues the task again.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's

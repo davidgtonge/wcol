@@ -176,16 +176,21 @@ impl Spill {
         }
     }
 
-    /// Read `len` bytes of `run` from `offset`.
-    pub(crate) fn read(&mut self, run: u64, offset: u64, len: usize) -> WcolResult<()> {
+    /// Read `len` bytes of `run` from `offset`, the reducer reading on up to `until`.
+    pub(crate) fn read(&mut self, run: u64, offset: u64, len: usize, until: u64) -> WcolResult<()> {
         let &(_, byte_length) = self
             .sealed
             .iter()
             .find(|(sealed, _)| *sealed == run)
             .ok_or_else(|| WcolError::msg(format!("the reducer read run {run}, not sealed")))?;
+        if until > byte_length {
+            return Err(WcolError::msg(format!(
+                "the reducer read run {run} past its end"
+            )));
+        }
         let plan = encode_run_read_open(&RunReadPlan {
             object_key: run_object_key(self.session, run),
-            byte_length,
+            until,
             offset,
             length: u32::try_from(len).map_err(|_| WcolError::from("run read over 4 GiB"))?,
         })

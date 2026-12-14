@@ -152,9 +152,9 @@ pub fn row_sketches<'a>(
 }
 
 /// Point `row`'s sketch slots at `bytes`, which hold its sketches end to end in aggregate
-/// order, as [`row_sketches`] gives them.
-pub fn locate_sketches(aggs: &[Agg], row: &mut [u64], bytes: &[u8]) {
-    let mut at = 0;
+/// order from `from`, as [`row_sketches`] gives them.
+pub fn locate_sketches(aggs: &[Agg], row: &mut [u64], bytes: &[u8], from: usize) {
+    let mut at = from;
     for (_, span) in spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch) {
         let len = sketch::len(&bytes[at..]);
         row[span.start + 1] = Slot::of(at..at + len).word();

@@ -205,6 +205,11 @@ pub fn stage(
     row: &[u64],
     sketches: &[u8],
 ) -> Result<bool, sketch::Full> {
+    // A frame's first group puts its key first, whatever slice the workspace held before: a
+    // rebuild's decoded slices start where they lie in their block.
+    if n == 0 {
+        frame.key_offsets[0] = 0;
+    }
     let start = frame.key_offsets[n] as usize;
     let end = start + frame.packing.canonical_len(key);
     let sketch_bytes = frame.sketches.used() + row_sketch_bytes(schema, row, sketches);

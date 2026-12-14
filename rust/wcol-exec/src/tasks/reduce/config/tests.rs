@@ -230,7 +230,7 @@ fn the_table_is_the_largest_that_fits_the_shared_target() {
         let next_keys = key_bytes(s, c.groups + 1);
         // Each group plans `SKETCH_BYTES` a sketch.
         let next_sketches =
-            ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
+            ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
         assert!(table(c.groups + 1, next_keys, next_sketches) > target);
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
@@ -255,9 +255,8 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
         let mut program = program(group_by, aggregates);
         let planned = config(&program, 1, MAX_FRAME).unwrap();
         let floor = Reducer::floor_bytes(&planned).unwrap() as u64;
-        let blocks = (planned.fan_in - FLOOR_MERGE_BLOCKS) * planned.io_bytes;
         let moves = |c: &Config| Reducer::growth_bytes(c).unwrap() as u64;
-        let most = |c: &Config| (Reducer::bytes_for(c).unwrap() - blocks) as u64 - moves(c);
+        let most = |c: &Config| Reducer::bytes_for(c).unwrap() as u64 - moves(c);
         let with_groups = |c: &Config, groups: usize| Config {
             groups,
             start_groups: groups.min(START_GROUPS),
@@ -290,10 +289,8 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
     let mut program = program(&[REGION], count());
     program.spill = Some((MIN_TARGET, 0));
     let least = config(&program, 1, MAX_FRAME).unwrap();
-    let blocks = (least.fan_in - FLOOR_MERGE_BLOCKS) * least.io_bytes;
-    let grows =
-        Reducer::bytes_for(&least).unwrap() - blocks - Reducer::growth_bytes(&least).unwrap()
-            > Reducer::floor_bytes(&least).unwrap();
+    let grows = Reducer::bytes_for(&least).unwrap() - Reducer::growth_bytes(&least).unwrap()
+        > Reducer::floor_bytes(&least).unwrap();
     assert_eq!(share_target(&least, 0).unwrap().is_none(), grows);
 }
 
@@ -461,7 +458,8 @@ fn a_combiner_is_the_largest_that_fits_its_budget() {
         let mut more = c.clone();
         more.groups += 1;
         more.key_bytes = key_bytes(&s, more.groups);
-        more.sketch_bytes = (more.groups * s.sketches() * SKETCH_BYTES).max(s.max_sketch_bytes());
+        more.sketch_bytes =
+            (more.groups * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
         assert!(Combiner::bytes_for(&more).unwrap() > budget);
         assert_eq!((c.partitions, c.route), (partitions, Route::Key));
         // A smaller frame leaves no less of the budget for groups: not always more, as the

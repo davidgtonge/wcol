@@ -512,13 +512,11 @@ macro_rules! spill {
         };
         json!({
             "spilled": volume(s.spilled.runs, s.spilled.records, s.spilled.bytes),
-            "merged": volume(s.merged.runs, s.merged.records, s.merged.bytes),
             "read": volume(s.read.runs, s.read.records, s.read.bytes),
             "refused": triggers([s.refused.groups, s.refused.keys, s.refused.sketches, s.refused.widen]),
             "at_size": triggers([s.at_size.groups, s.at_size.keys, s.at_size.sketches, s.at_size.widen]),
-            "blocks_refused": s.blocks_refused,
-            "final_passes": s.final_passes,
-            "output_keys": s.output_keys,
+            "rebuilt": s.rebuilt,
+            "split": s.split,
             "peak_run_bytes": s.peak_run_bytes,
         })
     }};

@@ -80,8 +80,8 @@ read-ahead learns to serve reads of varying length (decision 7).
    - `Write` bytes are appended to one 5 MiB part buffer, allocated at the first spill; a full part goes to the host as a
      non-last `RUN_PUT` only once more bytes arrive, so `Seal` always has a non-empty last part
      (or the whole run as one put). `Seal` then issues `RUN_COMMIT`.
-   - `Read` issues `RUN_READ` with the run's length, which the driver adds up from its writes.
-     The host fills v2's own merge block: `spill_run_read_slot` returns the buffer of the
+   - `Read` issues `RUN_READ` with its segment's end, checked against the run's length, which
+     the driver adds up from its writes. The host fills v2's own read buffer: `spill_run_read_slot` returns the buffer of the
      pending `Action::Read` (a `Poll` returns the pending action again), so there is no copy.
    - `Discard` completes at once (decision 3).
    - `Failed(error)` becomes the pool's error; the run counters the host reports
@@ -118,7 +118,7 @@ read-ahead learns to serve reads of varying length (decision 7).
    record; it is not a runtime fallback (a v2 reducer that fails, fails the job). The
    alternative, failing a job whose reducers v2 cannot run, makes the ClickBench check useless
    until COUNT(DISTINCT) exists.
-3. **`Discard` is deferred to the end of the task.** The host has no delete; merged runs stay
+3. **`Discard` is deferred to the end of the task.** The host has no delete; discarded runs stay
    in R2 until the task's prefix is swept, as the engine's do. The crate's invariant becomes
    "no run outlives the task", and the 1-day R2 expiry covers a host that dies. Adding a
    delete operation to the host is possible later, if R2 storage during long merges matters.
@@ -129,8 +129,9 @@ read-ahead learns to serve reads of varying length (decision 7).
    key + 64) for string keys, at least one longest key; `sketch_bytes` = `groups` × sketches ×
    256 bytes, at least one longest row's sketches, measured on the 500k sample: see
    [sparse sketches](sparse-sketches.md)). The rest is fixed: `io_bytes` 256 KiB (the engine's
-   smallest run read), `fan_in` 16, `max_runs` 64: 4.25 MiB of merge blocks and the driver's
-   5 MiB part buffer, comparable to the engine's merge budget and part buffer. A stream holds
+   smallest run read): a spill block and a read buffer, 512 KiB, and the driver's 5 MiB part
+   buffer. (Until 2026-12-13, `fan_in` 16 and `max_runs` 64 bought 4.25 MiB of merge blocks:
+   [partitioned spill](partitioned-spill.md) has no merge.) A stream holds
    nothing of its own until a slot cuts a frame; then one frame, at most 8 MiB with 128 inputs
    on Workers. Every task reports v2's `bytes_for`.
 5. **A rank whose buffer is large is dropped by the planner.** As decision 3 of

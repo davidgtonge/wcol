@@ -86,6 +86,7 @@ pub fn reduce(
                 run,
                 offset,
                 buf,
+                ..
             } => {
                 let at = offset as usize;
                 buf.copy_from_slice(&runs[&run][at..at + buf.len()]);

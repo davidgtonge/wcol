@@ -27,7 +27,7 @@ use crate::key;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, Refused, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, KeyForm, Refused, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -563,7 +563,7 @@ impl Combiner {
         };
         let before = table.len();
         let key = |i: usize| &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-        let grouped = match group(table, key, |i| hashes[i], &mut ids[..n]) {
+        let grouped = match group(table, key, |i| hashes[i], KeyForm::Canonical, &mut ids[..n]) {
             (_, Some(Refused::Unproven)) => return Err(CombineError::Agg(AggError::Unproven)),
             (grouped, _) => grouped,
         };

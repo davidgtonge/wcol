@@ -104,7 +104,9 @@ const RUN_PUT_TRAILER: usize = 4 + 1 + 8 + 8;
 #[derive(Clone, Debug)]
 pub struct RunReadPlan {
     pub object_key: String,
-    pub byte_length: u64,
+    /// Where the bytes the reducer reads in order from `offset` end, its segment's end: a host
+    /// reads ahead no further.
+    pub until: u64,
     pub offset: u64,
     pub length: u32,
 }
@@ -157,12 +159,12 @@ pub fn decode_run_read_open(payload: &[u8]) -> Result<RunReadPlan, String> {
     let trailer = payload
         .get(end..end.saturating_add(20))
         .ok_or("run read trailer truncated")?;
-    let byte_length = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+    let until = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
     let offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
     let length = u32::from_le_bytes(trailer[16..20].try_into().unwrap());
     Ok(RunReadPlan {
         object_key: key,
-        byte_length,
+        until,
         offset,
         length,
     })
@@ -176,7 +178,7 @@ pub fn encode_run_read_open(plan: &RunReadPlan) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(4 + key.len() + 20);
     out.extend_from_slice(&(key.len() as u32).to_le_bytes());
     out.extend_from_slice(key);
-    out.extend_from_slice(&plan.byte_length.to_le_bytes());
+    out.extend_from_slice(&plan.until.to_le_bytes());
     out.extend_from_slice(&plan.offset.to_le_bytes());
     out.extend_from_slice(&plan.length.to_le_bytes());
     Ok(out)

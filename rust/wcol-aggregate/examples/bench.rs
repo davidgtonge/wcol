@@ -402,7 +402,7 @@ fn main() {
         // spilling one plans sketches as the config does.
         let sketch_bytes = match spills {
             true => planned.sketch_bytes,
-            false => groups.saturating_mul(schema.max_sketch_bytes()),
+            false => groups.max(2).saturating_mul(schema.max_sketch_bytes()),
         };
         let config = wcol_aggregate::Config {
             limit: shape.limit.clone(),

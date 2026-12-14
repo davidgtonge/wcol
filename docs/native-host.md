@@ -4,8 +4,8 @@ Status (2026-12-10, local `main` after round two's B, D, F and G): the architect
 no design round is open. Stages 0 to 3 are built and tested. Stage 4 has measured its first
 setting, workers. Stage 5's copies are out, but for Workers' scan reads. Native reads, spill
 and sink output use local files (section 5). Stage 6 is built: a reducer's floor is its table
-at its opening size and the fewest blocks a spill needs, and each growth past it, a merge
-pass's blocks included, is granted from the budget or done without. Stage 8's multiprocess
+at its opening size, its spill block and read buffer, and each growth past it is granted from
+the budget or done without. Stage 8's multiprocess
 host is built on the same edge contract (section 9). Outstanding: stage 7, scheduler
 follow-ups only where measured. [Status](#status) says what is
 implemented, tested and outstanding, by decision, section and stage, with today's code.
@@ -42,7 +42,7 @@ of their day.
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`); between processes, over a link with a credit per frame (section 9) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
-| 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), merge blocks granted or merged without (`clickbench_aggregates_finish_within_their_floors`) |
+| 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), every aggregate finishing within its floor (`clickbench_aggregates_finish_within_their_floors`) |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
 | 8. One runner, two executors | Implemented, tested |
 | 9. Several processes | Implemented, tested |
@@ -476,7 +476,7 @@ fail first at an end gone (`Slot::take_task`,
   - Each task that spills appends its runs to one file there. A task writes one run at a
     time, so a run is one extent, read back by offset.
   - A put writes the reducer's write where it lies in its spill block
-    (`Reducer::pending_write`), and a read lands in the reducer's merge block: no copy.
+    (`Reducer::pending_write`), and a read lands in the reducer's read buffer: no copy.
   - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
     (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
     file and offset, under the task (`Spill::put`, `Spill::read`), and lends the I/O thread the
@@ -506,10 +506,10 @@ fail first at an end gone (`Slot::take_task`,
   floor once, as the task's own sum gives it, with its session's own structures, a constant
   and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
   - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size, its spill
-    block and two merge blocks (`Reducer::floor_bytes`, `FLOOR_MERGE_BLOCKS`), 768 KiB at
-    today's 256 KiB blocks, and its port slots; natively no part buffer (stage 5's
-    `RunParts::Any`), which on R2 is 5 MiB a reducer, 640 MiB at 128. Each growth of its table
-    past that, and each merge block past two, is granted (below), up to `Reducer::bytes_for`;
+    block and read buffer (`Reducer::floor_bytes`), 512 KiB at today's 256 KiB blocks, and its
+    port slots; natively no part buffer (stage 5's `RunParts::Any`), which on R2 is 5 MiB a
+    reducer, 640 MiB at 128. Each growth of its table past that is granted (below), up to
+    `Reducer::bytes_for`;
   - a scan task: `scan::task::task_bytes`: its source, its program's row-group chunks and the
     footer it reads them by (`source_bytes`: 48 KiB for one column of full hits' 226 row
     groups, 76 KiB for two), `scan_bytes`, its combiner's `bytes_for` and keying workspace
@@ -675,7 +675,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   v2's allocations are already fallible (`vec_with`, `try_reserve_exact`). The budget was
   supposed to fit the machine, so a failure inside it is a wrong budget, not something to work
   around. A failed task fails the run, so nothing is left reserved.
-- **Merge fan-in.** **Built 2026-12-11.** A reducer can always spill and finish within its
+- **Merge fan-in.** **Built 2026-12-11; superseded 2026-12-13** by partitioned spill, which has
+  no merge ([partitioned spill](../rust/wcol-aggregate/docs/partitioned-spill.md)). The record
+  follows. A reducer can always spill and finish within its
   floor: it keeps the fewest blocks that guarantee progress, one to write and two to merge
   (`FLOOR_MERGE_BLOCKS`), and the rest of its fan-in comes by grant.
   - Before a merge pass, a reducer holding fewer merge blocks than the pass would take,

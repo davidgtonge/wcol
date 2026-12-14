@@ -27,6 +27,17 @@ test("each run's next chunk is read ahead and served from it", async () => {
   assert.deepEqual(runs.calls, ["a@0+10", "a@10+10", "a@20+5"]);
 });
 
+test("nothing is read ahead past the segment's end", async () => {
+  // Two segments of run a, the reducer reading run b's between them.
+  const runs = fakeRuns(40);
+  const prefetch = createRunPrefetch(runs.read);
+  await prefetch.read("a", 0, 10, 15);
+  assert.equal((await prefetch.read("a", 10, 5, 15)).prefetched, true);
+  await prefetch.read("b", 0, 10, 10);
+  assert.equal((await prefetch.read("a", 15, 10, 40)).prefetched, false);
+  assert.deepEqual(runs.calls, ["a@0+10", "a@10+5", "b@0+10", "a@15+10", "a@25+10"]);
+});
+
 test("a request that misses the chunk ahead reads directly", async () => {
   const runs = fakeRuns(100);
   const prefetch = createRunPrefetch(runs.read);

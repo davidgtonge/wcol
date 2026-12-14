@@ -322,6 +322,16 @@ pub fn distinct_counts_snapshot(snap: &PartialSnapshot) -> Result<PartialSnapsho
 /// `snapshot`'s groups as the payloads of partial frames of `schema`, each as full as it fits. The
 /// first carries the snapshot's passed rows; a snapshot of no groups is one empty frame.
 pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<u8>>, String> {
+    frames_hashed(schema, snapshot, wcol_aggregate::key_hash)
+}
+
+/// [`frames_of`], each key carrying `hash` of its canonical bytes: a producer's, or a
+/// pathological one.
+pub fn frames_hashed(
+    schema: &Schema,
+    snapshot: &PartialSnapshot,
+    hash: fn(&[u8]) -> u64,
+) -> Result<Vec<Vec<u8>>, String> {
     let label = Label {
         limit: snapshot.limit,
         offset: snapshot.offset,
@@ -364,7 +374,7 @@ pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<
         }
         pending.keys.extend_from_slice(&key[..len]);
         pending.offsets.push(pending.keys.len() as u32);
-        pending.hashes.push(wcol_aggregate::key_hash(&key[..len]));
+        pending.hashes.push(hash(&key[..len]));
         pending.rows.extend_from_slice(&row);
         pending.sketches.extend_from_slice(&sketches);
     }

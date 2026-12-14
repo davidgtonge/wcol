@@ -43,7 +43,7 @@ fn schema() -> Schema {
 fn config(schema: Schema, mode: CombineMode) -> CombinerConfig {
     CombinerConfig {
         key_bytes: schema.max_key_bytes() * 32_768,
-        sketch_bytes: schema.max_sketch_bytes(),
+        sketch_bytes: 2 * schema.max_sketch_bytes(),
         groups: 32_768,
         partitions: PARTITIONS,
         route: Route::Group,

@@ -301,10 +301,10 @@ fn clickbench_schemas() {
     }
 }
 
-/// The spill and merge blocks: a reducer allocates the spill block at its first spill, and the
-/// merge blocks its passes take.
+/// The spill block and the read buffer: a reducer allocates the spill block at its first spill,
+/// and the read buffer at its first rebuild.
 fn spill_blocks(config: &wcol_aggregate::Config) -> usize {
-    config.io_bytes * (config.fan_in + 1)
+    config.io_bytes * 2
 }
 
 /// Configs from well inside to far beyond memory: each must fail, if at all, with an error.

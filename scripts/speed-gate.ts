@@ -45,7 +45,7 @@ type Run = {
   pipeline: {
     combine: { bytes: number };
     keying: { keys_hashed: number };
-    reduce: { widenings: number; spill: { spilled: Volume; merged: Volume; read: Volume } };
+    reduce: { widenings: number; spill: { spilled: Volume; read: Volume; rebuilt: number } };
     copy: { read_bytes: number; input_bytes: number; decompressed_bytes: number; materialized_bytes: number; key_bytes_constructed: number };
   };
 };
@@ -62,7 +62,7 @@ const COUNTERS: Record<string, { of: (counted: Counted, run: Run) => number; sla
   reserved_peak_bytes: { of: (_, run) => run.reserved_peak_bytes, slack: 0.01 },
   spilled_bytes: { of: (_, run) => run.spilled_bytes, slack: 0 },
   spill_runs: { of: (_, run) => run.pipeline.reduce.spill.spilled.runs, slack: 0 },
-  merged_bytes: { of: (_, run) => run.pipeline.reduce.spill.merged.bytes, slack: 0 },
+  partitions_rebuilt: { of: (_, run) => run.pipeline.reduce.spill.rebuilt, slack: 0 },
   spill_read_bytes: { of: (_, run) => run.pipeline.reduce.spill.read.bytes, slack: 0 },
   widenings: { of: (_, run) => run.pipeline.reduce.widenings, slack: 0 },
   decompressed_bytes: { of: (_, run) => run.pipeline.copy.decompressed_bytes, slack: 0 },

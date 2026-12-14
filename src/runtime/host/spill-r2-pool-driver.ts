@@ -94,16 +94,15 @@ export function emptySpillIo(): SpillIo {
 export type RunRangeRead = (key: string, offset: number, length: number) => Promise<Uint8Array>;
 
 /**
- * Reads each run's next chunk while the merge works through the current one. The merge
- * reads a run front to back, one request at a time, so on Cloudflare it spent almost all its
- * time waiting on R2 (about 70 sequential reads of 60-150 ms each per reducer). After
- * serving `(key, offset, length)` this starts the chunk from `offset + length`, as long as
- * the longest request that run has made. A request that lies inside the chunk ahead is served
- * from it: the reducer asks for a block less the partial record it kept, which is a prefix of
- * it. At most one
- * chunk per run is ahead, so the extra memory is the merge's read budget. A request outside
- * the chunk ahead reads directly, and a failed
- * read-ahead is retried as a direct read.
+ * Reads a segment's next chunk while the reducer works through the current one. The reducer
+ * reads a segment of a run front to back, one request at a time, so on Cloudflare it would
+ * spend most of its time waiting on R2 (60-150 ms a read). After serving
+ * `(key, offset, length)` this starts the chunk from `offset + length`, as long as the longest
+ * request that run has made, and never past `until`, the segment's end: the reducer reads
+ * another run's segment next. A request that lies inside the chunk ahead is served from it: the
+ * reducer asks for a block less the partial record it kept, which is a prefix of it. A
+ * segment's last read starts none, so at most one chunk is ahead. A request outside the chunk
+ * ahead reads directly, and a failed read-ahead is retried as a direct read.
  */
 export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
   type Ahead = { offset: number; length: number; longest: number; bytes: Promise<Uint8Array> };
@@ -113,7 +112,7 @@ export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
       key: string,
       offset: number,
       length: number,
-      byteLength: number,
+      until: number,
     ): Promise<{ bytes: Uint8Array; prefetched: boolean }> {
       const next = ahead.get(key);
       ahead.delete(key);
@@ -128,7 +127,7 @@ export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
       bytes ??= await read(key, offset, length);
       const longest = Math.max(length, next?.longest ?? 0);
       const after = offset + length;
-      const nextLength = Math.min(longest, byteLength - after);
+      const nextLength = Math.min(longest, until - after);
       if (nextLength > 0) {
         const pending = read(key, after, nextLength).then((bytes) => {
           hostBytes?.add("spillPrefetch", bytes.byteLength);
@@ -351,10 +350,10 @@ export function createPoolSpillDriver(
         return;
       }
       if (op === SPILL_OP_RUN_READ) {
-        const { objectKey, offset, length, byteLength } = decodeRunReadOpen(readSpillAppend(wasm, handle));
+        const { objectKey, offset, length, until } = decodeRunReadOpen(readSpillAppend(wasm, handle));
         const readStarted = Date.now();
         try {
-          const { bytes, prefetched } = await runReads.read(objectKey, offset, length, byteLength);
+          const { bytes, prefetched } = await runReads.read(objectKey, offset, length, until);
           if (io) {
             const ms = Date.now() - readStarted;
             io.reads += 1;

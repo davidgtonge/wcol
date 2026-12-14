@@ -99,23 +99,21 @@ fn writes_that_straddle_a_part_boundary_split_across_parts() {
 }
 
 #[test]
-fn a_read_names_the_sealed_runs_length_until_it_is_discarded() {
+fn a_read_names_its_segments_end_within_the_sealed_run_until_it_is_discarded() {
     let mut spill = Spill::new(SESSION, R2);
     write_run(&mut spill, 4, &bytes(PART + 99), WRITE);
     write_run(&mut spill, 5, &bytes(10), WRITE);
-    spill.read(4, 4096, 1000).unwrap();
+    assert!(spill.read(4, 4096, 1000, (PART + 100) as u64).is_err());
+    spill.read(4, 4096, 1000, 9000).unwrap();
     assert_eq!(spill.op_code(), SPILL_OP_RUN_READ);
     let plan = decode_run_read_open(spill.plan()).unwrap();
     assert_eq!(plan.object_key, run_object_key(SESSION, 4));
-    assert_eq!(
-        (plan.byte_length, plan.offset, plan.length),
-        ((PART + 99) as u64, 4096, 1000)
-    );
+    assert_eq!((plan.until, plan.offset, plan.length), (9000, 4096, 1000));
     assert!(spill.part(&[]).is_empty());
     assert_eq!(spill.complete(true).unwrap(), Next::Done);
     spill.discard(4);
-    assert!(spill.read(4, 0, 1).is_err());
-    spill.read(5, 0, 10).unwrap();
+    assert!(spill.read(4, 0, 1, 1).is_err());
+    spill.read(5, 0, 10, 10).unwrap();
 }
 
 #[test]
@@ -134,7 +132,7 @@ fn runs_out_of_order_are_errors() {
     spill.write(1, &bytes(10)).unwrap();
     assert!(spill.write(2, &bytes(10)).is_err());
     assert!(spill.seal(2).is_err());
-    assert!(spill.read(1, 0, 1).is_err(), "not sealed yet");
+    assert!(spill.read(1, 0, 1, 1).is_err(), "not sealed yet");
     assert!(Spill::new(SESSION, R2).seal(1).is_err(), "never written");
 }
 
@@ -158,7 +156,7 @@ fn on_a_host_that_takes_parts_of_any_size_each_write_is_a_part_from_the_reducers
     spill.seal(9).unwrap();
     assert_eq!(spill.op_code(), SPILL_OP_RUN_COMMIT);
     assert_eq!(spill.complete(true).unwrap(), Next::Done);
-    spill.read(9, 0, 10).unwrap();
+    spill.read(9, 0, 10, data.len() as u64).unwrap();
     let plan = decode_run_read_open(spill.plan()).unwrap();
-    assert_eq!(plan.byte_length, data.len() as u64);
+    assert_eq!(plan.until, data.len() as u64);
 }

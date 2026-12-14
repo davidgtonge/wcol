@@ -29,7 +29,7 @@ pub fn open(
 /// [`table::upsert`], with ids of its own.
 pub fn upsert(t: &mut GroupTable, batch: Batch) -> Result<Consumed, AggError> {
     let mut ids = vec![0; batch.len()];
-    table::upsert(t, batch, &mut ids)
+    table::upsert(t, batch, table::KeyForm::Canonical, &mut ids)
 }
 
 /// Group `id`'s states as a row.

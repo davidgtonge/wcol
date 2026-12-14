@@ -37,6 +37,12 @@ pub fn hash(key: &[u8]) -> u64 {
 
 const SEED: u64 = 0x5743_4f4c_5632;
 
+/// A second hash of a canonical key, independent of [`hash`]: digits for the partitions of a
+/// spill past those the hash's low half gives ([`crate::spill`]).
+pub(crate) fn rehash(key: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(key, !SEED)
+}
+
 /// Where a schema's key parts lie in its canonical keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {

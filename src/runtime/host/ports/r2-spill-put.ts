@@ -34,7 +34,8 @@ export function decodeRunPutOpen(payload: Uint8Array): RunPutPart {
 
 export function decodeRunReadOpen(payload: Uint8Array): {
   objectKey: string;
-  byteLength: number;
+  /** Where the bytes the reducer reads in order from `offset` end: its segment's end. */
+  until: number;
   offset: number;
   length: number;
 } {
@@ -44,8 +45,8 @@ export function decodeRunReadOpen(payload: Uint8Array): {
   const end = 4 + keyLen;
   if (end + 20 > payload.byteLength) throw new Error("run read key truncated");
   const objectKey = new TextDecoder().decode(payload.subarray(4, end));
-  const byteLength = Number(view.getBigUint64(end, true));
+  const until = Number(view.getBigUint64(end, true));
   const offset = Number(view.getBigUint64(end + 8, true));
   const length = view.getUint32(end + 16, true);
-  return { objectKey, byteLength, offset, length };
+  return { objectKey, until, offset, length };
 }

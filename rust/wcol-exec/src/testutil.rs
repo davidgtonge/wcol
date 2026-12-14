@@ -280,7 +280,11 @@ impl SpillHost {
             SPILL_OP_RUN_READ => {
                 let plan = decode_run_read_open(s.spill_append_bytes()).unwrap();
                 let run = &self.runs[&plan.object_key];
-                assert_eq!(plan.byte_length, run.len() as u64, "run length");
+                let end = plan.offset + u64::from(plan.length);
+                assert!(
+                    end <= plan.until && plan.until <= run.len() as u64,
+                    "segment end"
+                );
                 let (at, len) = (plan.offset as usize, plan.length as usize);
                 let slot = s.spill_run_read_slot(len).unwrap();
                 // SAFETY: the session hands out `len` writable bytes until `complete_spill`.

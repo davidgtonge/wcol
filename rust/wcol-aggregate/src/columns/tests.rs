@@ -372,33 +372,6 @@ fn a_gathered_column_holds_what_each_groups_states_put_there() {
 }
 
 #[test]
-fn a_merges_run_holds_any_group_its_inputs_make() {
-    // Columns: COUNT(*)'s count, then SUM's count and value, MIN's count and value, and a
-    // float sum's words.
-    let aggs = [Agg::Count, Agg::SumInt, Agg::MinInt, Agg::SumFloat];
-    let layout = Layout::new(&aggs, &[false; 4]);
-    let runs = |each: &[[u8; 6]]| -> Vec<u8> {
-        let mut out = vec![0; 6];
-        layout.merged(each.concat().as_slice(), &mut out);
-        out
-    };
-    let narrow = [1, 1, 1, 1, 1, 16];
-    // A run's own widths hold what it holds.
-    assert_eq!(runs(&[narrow]), narrow);
-    // 16 runs: counts up to 4,080 and sums from -2,048 to 2,032 take 2 bytes; a MIN takes the
-    // widest run's.
-    assert_eq!(runs(&[narrow; 16]), [2, 2, 2, 2, 1, 16]);
-    // 255 + 65,535 takes 4 bytes; -128 - 32,768 too.
-    let two = [2, 2, 2, 2, 2, 16];
-    assert_eq!(runs(&[narrow, two]), [4, 4, 4, 4, 2, 16]);
-    // Past the most a count holds, or an i64 sum's range: the widest.
-    let wide = [8, 8, 8, 8, 8, 16];
-    assert_eq!(runs(&[wide, narrow]), [8, 8, 16, 8, 8, 16]);
-    let widest = [8, 8, 16, 8, 16, 16];
-    assert_eq!(runs(&[widest, narrow, widest]), widest);
-}
-
-#[test]
 fn a_header_gives_back_only_widths_its_columns_take() {
     // Columns: the shared count, SUM, MIN and MAX's values, and the two float states' words.
     let layout = Layout::new(&AGGS, &SHARED);

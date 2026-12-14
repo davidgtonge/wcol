@@ -10,12 +10,12 @@ and nothing plans or reports the whole:
 
 | Term | Size | Owner today | Counted |
 | --- | --- | --- | --- |
-| v2's table, merge blocks, workspace (and a carry of one frame a stream whose slot cuts a frame, on Workers) | `Reducer::bytes_for` (the carries on top) | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
+| v2's table, spill block and read buffer, workspace (and a carry of one frame a stream whose slot cuts a frame, on Workers) | `Reducer::bytes_for` (the carries on top) | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
 | Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill, on a host whose runs take R2's equal parts; none on one that takes any size (below) | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
 | Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | the TypeScript host's `INPUT_RINGS` (`port-budget.ts`); allocated by `stream_pool.rs` | no |
 | Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS`; allocated by `stream_pool.rs` | no |
 | Edge read-ahead (JS) | one per scan: 4 MiB split, 16 to 64 KiB each | `EDGE_READ_AHEAD` | no |
-| Run read-ahead (JS) | one chunk ahead per run being merged: up to `fan_in` (16) × the longest read | `createRunPrefetch` | at run time only (`hostBytes`, `spillPrefetch`) |
+| Run read-ahead (JS) | one chunk ahead, within the segment being read: at most the longest read | `createRunPrefetch` | at run time only (`hostBytes`, `spillPrefetch`) |
 
 The first four are in the task's Wasm memory; the last two are the host's. The planner sees
 none of them: it gives a group target and asks `reducer_v2::config(program, 1)` only whether v2
@@ -53,7 +53,7 @@ pool with what the plan says instead of computing them. `port-budget.ts`'s `INPU
 - **The task** computes it again at open with its real budget share, and reports it beside its
   Wasm memory high-water mark (`task_profile`), so planned and actual can be compared.
 - **The host's memory** is bounded, not summed into Wasm: edge read-ahead at most 4 MiB a task
-  (`EDGE_READ_AHEAD`), run read-ahead at most `fan_in` × the longest read. The design records
+  (`EDGE_READ_AHEAD`), run read-ahead at most the longest read. The design records
   the bound; `hostBytes` keeps reporting what is used.
 
 Nothing is rejected on this number yet: there is no isolate ceiling to check against, and
@@ -99,6 +99,9 @@ granted.
 
 ## Merge blocks by grant
 
+Superseded 2026-12-13: partitioned spill has no merge, and a reducer holds one spill block and
+one read buffer ([partitioned spill](partitioned-spill.md)). What follows is the record.
+
 Since built (round three). `Reducer::floor_bytes` keeps the fewest spill blocks that let a
 reducer finish: one to write and two to merge (`FLOOR_MERGE_BLOCKS`), three of `io_bytes`,
 768 KiB at 256 KiB, where it kept `fan_in + 1`, 4.25 MiB. The block size is fixed; only their
@@ -142,9 +145,8 @@ two words. A table's bytes are what its columns hold, so the same bytes hold mor
   without temporary bytes: its old column is freed first.
 - A table opened at full size can widen in place where a grown one has reached its byte cap,
   so the two no longer spill alike once columns widen (`tests/sim.rs`, `run_grown`).
-- Runs hold each column at the width of the table that spilled them, recorded once in the run's
-  header; a pass writes its run at widths that hold any group its inputs make (`run.rs`,
-  `columns/record.rs`). A run's first block holds its header and a longest record
+- Segments hold each column at the width of the table that spilled them, recorded once in the
+  segment's header (`run.rs`, `columns/record.rs`). A run's first block holds its header and a longest record
   (`Config::min_io_bytes`).
 
 ## Duplication this leaves

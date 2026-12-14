@@ -63,7 +63,7 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
     let record = Config::min_io_bytes(&schema);
     Config {
         key_bytes: groups.saturating_mul(per_group).max(schema.max_key_bytes()),
-        sketch_bytes: sketches.max(schema.max_sketch_bytes()),
+        sketch_bytes: sketches.max(2 * schema.max_sketch_bytes()),
         schema,
         inputs,
         frame_bytes: MAX_FRAME,
@@ -74,8 +74,6 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         growth_factor: 2,
         // 4096 records of numeric keys, or one string key's longest record.
         io_bytes: (4096 * record).min(1 << 20).max(record),
-        fan_in: 16,
-        max_runs: 64,
         limit: Limit::default(),
     }
 }
@@ -131,6 +129,7 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                 run,
                 offset,
                 buf,
+                ..
             } => {
                 let at = offset as usize;
                 buf.copy_from_slice(&runs[&run][at..at + buf.len()]);

@@ -9,6 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::panic;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,9 +19,9 @@ mod partials;
 
 use partials::hll::Hll;
 use partials::{
-    canonical_keys, distinct_counts_snapshot, finalize_groups, frames_of, merge_partial_snapshots,
-    snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart, PartialSnapshot, PartialStat,
-    INT_FLAGS,
+    canonical_keys, distinct_counts_snapshot, finalize_groups, frames_hashed, frames_of,
+    merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart,
+    PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows};
 use wcol_aggregate::frame;
@@ -32,7 +33,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MA
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
     input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
-    Invalid, Limit, Op, OutputFrame, Reducer, Widths, FLOOR_MERGE_BLOCKS,
+    Invalid, Limit, Op, OutputFrame, Reducer, Widths,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -332,10 +333,19 @@ fn labelled_input(
 /// One input stream of `snaps` as partial frames of `schema`, each as full as it fits, then End;
 /// and `snaps` with the keys a node sends, which the oracle merges.
 fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<PartialSnapshot>) {
+    stream_hashed(schema, snaps, wcol_aggregate::key_hash)
+}
+
+/// [`stream_of`], each key carrying `hash` of its canonical bytes.
+fn stream_hashed(
+    schema: &Schema,
+    snaps: Vec<PartialSnapshot>,
+    hash: fn(&[u8]) -> u64,
+) -> (Vec<u8>, Vec<PartialSnapshot>) {
     let mut bytes = Vec::new();
     let mut out = vec![0; MAX_FRAME];
     for snap in &snaps {
-        for frame in frames_of(schema, snap).unwrap() {
+        for frame in frames_hashed(schema, snap, hash).unwrap() {
             let n = encode_frame(FRAME_PARTIAL, 0, &frame, &mut out).unwrap();
             bytes.extend_from_slice(&out[..n]);
         }
@@ -458,6 +468,22 @@ fn ranked(keys: Keys, all: &Summary, limit: &Limit) -> Summary {
         .collect()
 }
 
+/// A ranked reducer's output `got` against the oracle's groups `all`: each group it outputs as
+/// the oracle has it, and among them the top ones. A reducer that spilled outputs the top of
+/// each partition it rebuilt, which the finalizer cuts again.
+fn assert_top(keys: Keys, got: &Summary, all: &Summary, limit: &Limit, case: &str) {
+    let wrong: Vec<_> = got
+        .iter()
+        .filter(|(k, v)| all.get(*k) != Some(*v))
+        .take(3)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{case}: not as the oracle has them: {wrong:?}"
+    );
+    assert_same(&ranked(keys, got, limit), &ranked(keys, all, limit), case);
+}
+
 /// `key`'s parts `parts`, each as it sorts: NULL last, then its value.
 fn tie_values(parts: &[usize], key: &[PartialKeyPart]) -> Vec<(bool, i128, u64, Vec<u8>)> {
     let value = |part: &PartialKeyPart| match part {
@@ -533,11 +559,11 @@ struct Stats {
     grows: usize,
     refused: usize,
     granted: isize,
-    /// The reducer's own counts: passes over runs, the runs they read, and the passes the host
-    /// refused merge blocks for ([`wcol_aggregate::SpillStats`]).
-    passes: u64,
-    pass_inputs: u64,
-    blocks_refused: u64,
+    /// The reducer's own counts: partitions rebuilt, the segments they read, and the partitions
+    /// that split ([`wcol_aggregate::SpillStats`]).
+    rebuilt: u64,
+    segments: u64,
+    split: u64,
     /// Runs spilled from the table, those of a table at its planned size, and the groups
     /// written to them.
     spills: u64,
@@ -545,6 +571,8 @@ struct Stats {
     spilled_groups: u64,
     /// What the reducer's table allocated, and its groups used, as it reported at the end.
     table: Bytes,
+    /// The most bytes of the reducer's index of spills allowed for beside `bytes_for`.
+    index: isize,
     /// Columns of the table's states it widened.
     widenings: u64,
 }
@@ -595,6 +623,7 @@ impl Request {
                 run,
                 offset,
                 ref buf,
+                ..
             } => Request::Read {
                 op,
                 run,
@@ -644,10 +673,11 @@ type FailWhen = fn(&Request) -> bool;
 
 const NEVER: FailWhen = |_| false;
 
-/// What the host does to a run's bytes as it seals it: a store that corrupts data.
-type Tamper = fn(u64, &mut Vec<u8>);
+/// What the host does to a run's bytes, written as the ranges given, as it seals it: a store that
+/// corrupts data.
+type Tamper = fn(u64, &mut Vec<u8>, &[Range<usize>]);
 
-const INTACT: Tamper = |_, _| {};
+const INTACT: Tamper = |_, _, _| {};
 
 /// Where the host reads a run from when asked for an offset: a store with an offset bug.
 type ReadAt = fn(u64, usize) -> usize;
@@ -849,9 +879,43 @@ const WATCHDOG: Duration = Duration::from_secs(30);
 /// reads a run from.
 type Store = (FailWhen, Tamper, ReadAt);
 
+/// What a step held at most and kept, and what it might: checked once the host has answered it
+/// and the reducer can say what its index of spills holds ([`Reducer::index_bytes`]).
+struct StepBytes {
+    peak: isize,
+    budget: isize,
+    held: isize,
+    kept: isize,
+}
+
+/// Check `s` against `most`, beside `index` bytes of the reducer's index of spills, which
+/// [`Reducer::bytes_for`] leaves out.
+fn check_step(s: StepBytes, most: isize, index: isize) {
+    let StepBytes {
+        peak,
+        budget,
+        held,
+        kept,
+    } = s;
+    assert!(
+        peak <= most + index,
+        "the reducer held {peak} bytes, past {most} and an index of {index}"
+    );
+    assert!(
+        peak <= budget + index,
+        "the reducer held {peak} bytes, past {budget} granted and an index of {index}"
+    );
+    assert!(
+        held <= kept + index,
+        "the reducer kept {held} bytes, past {kept} granted and an index of {index}"
+    );
+}
+
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
 /// granted from `pool`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
+/// The index of what it spilled comes on top: twice what it holds before or after a step, for a
+/// list's old buffer beside its new one.
 fn host_run(
     c: Config,
     inputs: Vec<Vec<u8>>,
@@ -883,29 +947,37 @@ fn host_run(
     };
     let (mut runs, mut out, mut stats) =
         (HashMap::<u64, Vec<u8>>::new(), Vec::new(), Stats::default());
+    let mut writes = HashMap::<u64, Vec<Range<usize>>>::new();
     let mut sealed = HashSet::new();
     let mut completed: Vec<Op> = Vec::new();
     let mut unanswered: Option<Request> = None;
     let (mut grow_rng, mut grows) = (Rng(seed.rotate_left(32) | 1), Vec::new());
     let mut event = Event::Poll;
+    let (mut index, mut unchecked) = (0, None);
+    let mut check = |r: &Reducer, unchecked: &mut Option<StepBytes>, stats: &mut Stats| {
+        let now = r.index_bytes() as isize;
+        let slack = 2 * now.max(index);
+        if let Some(s) = unchecked.take() {
+            check_step(s, most, slack);
+        }
+        (index, stats.index) = (now, stats.index.max(slack));
+    };
     for _ in 0..MAX_STEPS {
+        check(&r, &mut unchecked, &mut stats);
         held += std::mem::take(&mut host.carries);
         let before = live_bytes();
         reset_peak();
         let action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
-        assert!(peak <= most, "the reducer held {peak} bytes, past {most}");
         let budget = floor + granted + std::mem::take(&mut lent);
-        assert!(
-            peak <= budget,
-            "the reducer held {peak} bytes, past {budget} granted"
-        );
         held += live_bytes() - before;
-        assert!(
-            held <= floor + granted,
-            "the reducer kept {held} bytes, past {} granted",
-            floor + granted
-        );
+        let kept = floor + granted;
+        unchecked = Some(StepBytes {
+            peak,
+            budget,
+            held,
+            kept,
+        });
         (stats.peak, stats.held) = (stats.peak.max(peak), held);
         let Some(request) = Request::of(&action) else {
             assert!(
@@ -914,12 +986,12 @@ fn host_run(
             );
             match action {
                 Action::Finished => {
+                    check(&r, &mut unchecked, &mut stats);
                     assert!(runs.is_empty(), "runs never discarded: {:?}", runs.keys());
                     assert!(cut || input_carried(&r) == 0, "whole frames were carried");
                     let spill = r.stats().spill;
-                    stats.passes = spill.merged.runs + spill.final_passes;
-                    stats.pass_inputs = spill.read.runs;
-                    stats.blocks_refused = spill.blocks_refused;
+                    (stats.rebuilt, stats.split) = (spill.rebuilt, spill.split);
+                    stats.segments = spill.read.runs;
                     (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size.total());
                     stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
@@ -927,6 +999,7 @@ fn host_run(
                     return Ok((out, stats));
                 }
                 Action::Failed(error) => {
+                    check(&r, &mut unchecked, &mut stats);
                     assert!(
                         matches!(step(&mut r, Event::Poll), Action::Failed(e) if e == error),
                         "a failure must be terminal"
@@ -999,14 +1072,26 @@ fn host_run(
         match action {
             Action::Write { run, bytes, .. } => {
                 assert!(!sealed.contains(&run), "wrote to sealed run {run}");
-                runs.entry(run).or_default().extend_from_slice(bytes);
+                let run_bytes = runs.entry(run).or_default();
+                let at = run_bytes.len();
+                writes.entry(run).or_default().push(at..at + bytes.len());
+                run_bytes.extend_from_slice(bytes);
                 stats.writes += 1;
                 stats.spilled_bytes += bytes.len();
             }
             Action::Read {
-                run, offset, buf, ..
+                run,
+                offset,
+                until,
+                buf,
+                ..
             } => {
                 assert!(sealed.contains(&run), "read unsealed run {run}");
+                let end = offset + buf.len() as u64;
+                assert!(
+                    end <= until && until <= runs[&run].len() as u64,
+                    "read past its segment"
+                );
                 let offset = read_at(run, offset as usize);
                 buf.copy_from_slice(&runs[&run][offset..offset + buf.len()]);
                 stats.reads += 1;
@@ -1014,7 +1099,7 @@ fn host_run(
             Action::Output { frame, .. } => out.extend_from_slice(&encoded(frame)),
             Action::Seal { run, .. } => {
                 let bytes = runs.get_mut(&run).expect("sealed an unwritten run");
-                tamper(run, bytes);
+                tamper(run, bytes, &writes[&run]);
                 assert!(sealed.insert(run), "run {run} sealed twice");
             }
             Action::Discard { run, .. } => {
@@ -1032,15 +1117,15 @@ fn host_run(
     panic!("not finished after {MAX_STEPS} steps");
 }
 
-/// A config whose spill writes and merge reads are `io` bytes more than a run's header and a
-/// block of one longest group. Numeric keys make every group one length, so most `io` cut blocks
+/// A config whose spill writes and segment reads are `io` bytes more than a segment's header and
+/// a block of one longest group. Numeric keys make every group one length, so most `io` cut blocks
 /// at buffer ends. The key
 /// and sketch arenas hold `groups` longest keys and sketches, or 4 MiB if less (every test's
 /// keys and sketches fit that easily), so groups run out first; the cap keeps string schemas,
 /// with 64 KiB longest keys, and sketches, 16 KiB longest, small.
-fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize) -> Config {
+fn config(schema: Schema, inputs: usize, groups: usize, io: usize) -> Config {
     let (max_key, max_sketches) = (schema.max_key_bytes(), schema.max_sketch_bytes());
-    let arena = |longest: usize| groups.saturating_mul(longest).min(4 << 20).max(longest);
+    let arena = |longest: usize, least| groups.saturating_mul(longest).min(4 << 20).max(least);
     let least = Config::min_io_bytes(&schema);
     Config {
         inputs,
@@ -1050,11 +1135,9 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize, fan_in: usize
         // The smallest table, so every test grows it as far as it can.
         start_groups: 1,
         growth_factor: 2,
-        key_bytes: arena(max_key),
-        sketch_bytes: arena(max_sketches),
+        key_bytes: arena(max_key, max_key),
+        sketch_bytes: arena(max_sketches, 2 * max_sketches),
         io_bytes: least.saturating_add(io),
-        fan_in,
-        max_runs: 10_000,
         limit: Limit::default(),
         schema,
     }
@@ -1073,27 +1156,24 @@ fn matches_the_oracle_across_fragmentation_interleaving_and_spills() {
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     let cases = [
-        // (groups, io, fan_in, max_chunk, max_runs). A small run limit forces merges
-        // that make room while input is still arriving.
-        (100_000, 64, 8, 100_000, 10_000),
-        (100_000, 64, 8, 7, 10_000),
-        (1, 1, 2, 5_000, 10_000),
-        (1, 1, 2, 5_000, 2),
-        (2, 3, 2, 300, 10_000),
-        (3, 1, 3, 64, 3),
-        (7, 5, 2, 1_000, 2),
-        (50, 16, 4, 40, 4),
-        (64, 2, 16, 100_000, 10_000),
+        // (groups, io, max_chunk). Tables of a few groups split every partition.
+        (100_000, 64, 100_000),
+        (100_000, 64, 7),
+        (1, 1, 5_000),
+        (2, 3, 300),
+        (3, 1, 64),
+        (7, 5, 1_000),
+        (50, 16, 40),
+        (64, 2, 100_000),
     ];
-    for (seed, &(groups, io, fan_in, chunk, max_runs)) in cases.iter().enumerate() {
-        let mut c = config(grouped_schema(), 3, groups, io, fan_in);
-        c.max_runs = max_runs;
+    for (seed, &(groups, io, chunk)) in cases.iter().enumerate() {
+        let c = config(grouped_schema(), 3, groups, io);
         let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 1, chunk);
         let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_same(
             &got,
             &expect,
-            &format!("groups {groups} io {io} fan_in {fan_in} chunk {chunk} runs {max_runs}"),
+            &format!("groups {groups} io {io} chunk {chunk}"),
         );
         assert_eq!(passed, expect_passed);
         assert!(frames >= 1);
@@ -1107,34 +1187,22 @@ fn matches_the_oracle_across_fragmentation_interleaving_and_spills() {
 }
 
 #[test]
-fn a_run_limit_costs_few_rewrites_because_passes_merge_runs_of_like_size() {
-    // Nearly every key is new, so a table of 8 groups spills about a thousand runs.
+fn a_partition_the_table_cannot_hold_splits_until_its_parts_fit() {
+    // Nearly every key is new: thousands of groups, a sixteenth of them a partition, through a
+    // table of 8 groups. Each partition splits, and its parts split again.
     let mut rng = Rng(5);
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, Keys::Numeric, 10, 400, 1_000_000))
         .collect();
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-    let aggs = grouped_aggs();
-    let (expect, _) = oracle(&aggs, &payloads);
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let spilled = |max_runs| {
-        let mut c = config(grouped_schema(), 2, 8, 64, 4);
-        c.max_runs = max_runs;
-        let (out, stats) = run(c, bytes.clone(), 1, 100_000, NEVER).unwrap();
-        assert_same(
-            &read_output(&grouped_schema(), &out).0,
-            &expect,
-            &format!("runs {max_runs}"),
-        );
-        stats.spilled_bytes
-    };
-    let free = spilled(100_000);
-    let limited = spilled(16);
-    // About 1.3 times. Merging the oldest runs instead writes about 8 times as much.
-    assert!(
-        limited <= 2 * free,
-        "{limited} bytes written with 16 runs, {free} with no limit"
-    );
+    let c = config(grouped_schema(), 2, 8, 64);
+    let (out, stats) = run(c, bytes, 1, 100_000, NEVER).unwrap();
+    let (got, passed, _) = read_output(&grouped_schema(), &out);
+    assert_same(&got, &expect, "split partitions");
+    assert_eq!(passed, expect_passed);
+    assert!(stats.split > 16 && stats.rebuilt > 16, "{stats:?}");
 }
 
 #[test]
@@ -1148,21 +1216,21 @@ fn string_keys_match_the_oracle_through_spills_and_small_arenas() {
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     let max_key = keys.schema().max_key_bytes();
     let cases = [
-        // (groups, key_bytes, io, fan_in, max_chunk, max_runs). The smallest arena holds one
-        // longest key, so the arena runs out long before the groups do.
-        (100_000, 4 << 20, 64, 8, 100_000, 10_000),
-        (100_000, max_key, 0, 2, 5_000, 10_000),
-        (100_000, max_key + 4_000, 1, 3, 300, 3),
-        (1, max_key, 7, 2, 5_000, 2),
-        (40, max_key, 5_003, 4, 64, 10_000),
-        (100_000, 2 * max_key, 3, 16, 100_000, 10_000),
+        // (groups, key_bytes, io, max_chunk). The smallest arena holds one longest key, so the
+        // arena runs out long before the groups do.
+        (100_000, 4 << 20, 64, 100_000),
+        (100_000, max_key, 0, 5_000),
+        (100_000, max_key + 4_000, 1, 300),
+        (1, max_key, 7, 5_000),
+        (40, max_key, 5_003, 64),
+        (100_000, 2 * max_key, 3, 100_000),
     ];
-    for (seed, &(groups, key_bytes, io, fan_in, chunk, max_runs)) in cases.iter().enumerate() {
-        let mut c = config(keys.schema(), 3, groups, io, fan_in);
-        (c.key_bytes, c.max_runs) = (key_bytes, max_runs);
+    for (seed, &(groups, key_bytes, io, chunk)) in cases.iter().enumerate() {
+        let mut c = config(keys.schema(), 3, groups, io);
+        c.key_bytes = key_bytes;
         let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 11, chunk);
         let (got, passed, frames) = read_output(&keys.schema(), &out);
-        let case = format!("groups {groups} key_bytes {key_bytes} io {io} fan_in {fan_in}");
+        let case = format!("groups {groups} key_bytes {key_bytes} io {io}");
         assert_same(&got, &expect, &case);
         assert_eq!(passed, expect_passed);
         assert!(frames >= 1);
@@ -1173,8 +1241,8 @@ fn string_keys_match_the_oracle_through_spills_and_small_arenas() {
 }
 
 #[test]
-fn string_output_fills_frames_by_bytes_in_the_final_merge() {
-    // Thousands of string groups spilled and merged: the output frames fill by their string
+fn string_output_fills_frames_by_bytes_from_a_rebuild() {
+    // Thousands of string groups spilled and rebuilt: the output frames fill by their string
     // bytes, long before they reach the most rows a frame can hold.
     let mut rng = Rng(21);
     let keys = Keys::Strings;
@@ -1185,12 +1253,15 @@ fn string_output_fills_frames_by_bytes_in_the_final_merge() {
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let c = config(keys.schema(), 2, 2_000, 999, 4);
+    let c = config(keys.schema(), 2, 2_000, 999);
     let (out, stats) = run(c, bytes, 4, 50_000, NEVER).unwrap();
     let (got, passed, frames) = read_output(&keys.schema(), &out);
     assert_same(&got, &expect, "string output");
     assert_eq!(passed, expect_passed);
-    assert!(stats.reads > 0, "expected the output to come from a merge");
+    assert!(
+        stats.reads > 0,
+        "expected the output to come from a rebuild"
+    );
     // More frames than the rows alone need: string bytes fill them first.
     let by_rows = got
         .len()
@@ -1204,15 +1275,16 @@ fn a_corrupt_run_fails_the_reducer() {
     let keys = Keys::Strings;
     let (bytes, _) = input(&mut rng, keys, 2, 100, 400);
     let attempt = |tamper: Tamper| {
-        let mut c = config(keys.schema(), 1, 20, 0, 4);
+        let mut c = config(keys.schema(), 1, 20, 0);
         c.key_bytes = keys.schema().max_key_bytes();
         run_tampered(c, vec![bytes.clone()], 3, 1_000, NEVER, tamper, AS_ASKED)
     };
     assert!(attempt(INTACT).is_ok());
-    // Run 0's header or blocks, changed in place: the run keeps its length.
+    // Run 0's first segment's header or blocks, or its last segment's last block, changed in
+    // place: the run keeps its length.
     let cases: [(Tamper, &str); 4] = [
         (
-            |run, b| {
+            |run, b, _| {
                 if run == 0 {
                     b[5] ^= 1;
                 }
@@ -1220,7 +1292,7 @@ fn a_corrupt_run_fails_the_reducer() {
             "a changed header",
         ),
         (
-            |run, b| {
+            |run, b, _| {
                 if run == 0 {
                     set_payload(b, HEADER, u32::MAX);
                 }
@@ -1228,16 +1300,16 @@ fn a_corrupt_run_fails_the_reducer() {
             "a block longer than a buffer holds",
         ),
         (
-            |run, b| {
+            |run, b, writes| {
                 if run == 0 {
-                    let last = blocks(b).pop().unwrap();
+                    let last = blocks(b, writes).pop().unwrap();
                     set_payload(b, last.start, (last.len() - BLOCK_HEAD + 1) as u32);
                 }
             },
-            "a block past the run's end",
+            "a block past its segment's end",
         ),
         (
-            |run, b| {
+            |run, b, _| {
                 if run == 0 {
                     b[HEADER + BLOCK_HEAD + 5] ^= 1;
                 }
@@ -1248,19 +1320,21 @@ fn a_corrupt_run_fails_the_reducer() {
     for (tamper, case) in cases {
         assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
     }
-    // Run 0's second block a copy of its first: each block passes its check, so only the
-    // order gives the second away. Numeric groups, a few a block, make runs of many blocks of
-    // one length.
-    let repeat: Tamper = |run, b| {
+    // A block of run 0 a copy of the one before it: each passed its check where it was written,
+    // so only its place gives the copy away. Numeric groups, one a block, make blocks of one
+    // length.
+    let repeat: Tamper = |run, b, writes| {
         if run == 0 {
-            let blocks = blocks(b);
-            let (first, second) = (blocks[0].clone(), blocks[1].clone());
-            assert_eq!(first.len(), second.len());
-            b.copy_within(first, second.start);
+            let blocks = blocks(b, writes);
+            let pair = blocks.windows(2).find(|w| w[0].len() == w[1].len());
+            let [first, second] = pair.expect("two blocks of one length") else {
+                unreachable!()
+            };
+            b.copy_within(first.clone(), second.start);
         }
     };
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
-    let c = config(Keys::Numeric.schema(), 1, 20, 0, 4);
+    let c = config(Keys::Numeric.schema(), 1, 20, 0);
     let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, repeat, AS_ASKED);
     assert_eq!(
         got.err(),
@@ -1270,10 +1344,10 @@ fn a_corrupt_run_fails_the_reducer() {
 }
 
 #[test]
-fn a_corrupt_block_past_the_first_is_caught_in_the_merge() {
+fn a_corrupt_block_past_the_first_is_caught_in_the_rebuild() {
     // The last byte of run 0 changed: found only once earlier groups of the run were taken,
     // from its earlier blocks or from the last block's buffer.
-    let last: Tamper = |run, b| {
+    let last: Tamper = |run, b, _| {
         if run == 0 {
             *b.last_mut().unwrap() ^= 1;
         }
@@ -1281,34 +1355,33 @@ fn a_corrupt_block_past_the_first_is_caught_in_the_merge() {
     // Numeric groups through buffers of under two groups: the last block arrives after refills.
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
-    let c = config(Keys::Numeric.schema(), 1, 20, 100, 4);
+    let c = config(Keys::Numeric.schema(), 1, 20, 100);
     let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, last, AS_ASKED);
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "after refills");
     // A string-keyed run that fits one buffer: the last block follows others in it.
     let (bytes, _) = input(&mut rng, Keys::Strings, 2, 100, 400);
-    let mut c = config(Keys::Strings.schema(), 1, 20, 0, 4);
+    let mut c = config(Keys::Strings.schema(), 1, 20, 0);
     c.key_bytes = Keys::Strings.schema().max_key_bytes();
     let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, last, AS_ASKED);
     assert_eq!(got.err(), Some(Error::CorruptRun(0)), "within a block");
 }
 
-/// Bytes of a run's header for a schema of [`KINDS`]: its key framing and check, and two for
+/// Bytes of a segment's header for a schema of [`KINDS`]: its key framing and check, and two for
 /// each of its eight state columns (COUNT's count, each integer SUM and MAX's count and value,
 /// and the three float states).
 const HEADER: usize = 8 + 2 * 8;
 /// Bytes of a block's head: its check, group count, payload length and encoding.
 const BLOCK_HEAD: usize = 13;
 
-/// Where each block of the run `b` lies.
-fn blocks(b: &[u8]) -> Vec<core::ops::Range<usize>> {
-    let mut at = HEADER;
-    core::iter::from_fn(|| {
-        let payload = u32::from_le_bytes(b.get(at + 8..at + 12)?.try_into().unwrap());
-        let block = at..at + BLOCK_HEAD + payload as usize;
-        at = block.end;
-        Some(block)
-    })
-    .collect()
+/// Where each block of the run `b`, written as `writes`, lies: each write is a block, after its
+/// segment's header for a segment's first.
+fn blocks(b: &[u8], writes: &[Range<usize>]) -> Vec<Range<usize>> {
+    let payload = |at: usize| u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+    let block = |w: &Range<usize>| match BLOCK_HEAD + payload(w.start) == w.len() {
+        true => w.clone(),
+        false => w.start + HEADER..w.end,
+    };
+    writes.iter().map(block).collect()
 }
 
 /// Make the block at `at` say its payload is `len` bytes.
@@ -1323,7 +1396,7 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
     let least = Config::min_io_bytes(&Keys::Numeric.schema());
     let mut rng = Rng(15);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
-    let c = config(Keys::Numeric.schema(), 1, 20, 0, 4);
+    let c = config(Keys::Numeric.schema(), 1, 20, 0);
     assert_eq!(c.io_bytes, least);
     let attempt = |read_at: ReadAt| {
         run_tampered(
@@ -1364,7 +1437,7 @@ fn output_frames_are_at_most_the_frame_bytes_resident_or_spilled() {
     for groups in [100_000, 200] {
         let c = Config {
             frame_bytes: FRAME,
-            ..config(keys.schema(), 2, groups, 999, 4)
+            ..config(keys.schema(), 2, groups, 999)
         };
         let (out, _) = run(c, bytes.clone(), 6, 50_000, NEVER).unwrap();
         let (got, passed, frames) = read_output(&keys.schema(), &out);
@@ -1394,7 +1467,7 @@ fn an_output_padded_to_a_union_holds_empty_states_for_the_aggregates_it_lacks() 
     for groups in [100_000, 20] {
         let c = Config {
             emit: Some(union.clone()),
-            ..config(schema.clone(), 1, groups, 64, 2)
+            ..config(schema.clone(), 1, groups, 64)
         };
         let (out, _) = run(c, vec![stream.clone()], 3, 1_000, NEVER).unwrap();
         let (got, passed, _) = read_output(&union, &out);
@@ -1420,7 +1493,7 @@ fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
     for groups in [100_000, 20] {
         let c = Config {
             frame_bytes: 2 << 10,
-            ..config(keys.schema(), 1, groups, 999, 4)
+            ..config(keys.schema(), 1, groups, 999)
         };
         let got = run(c, vec![stream.clone()], 2, 1_000, NEVER).err();
         assert_eq!(got, Some(Error::KeyTooLong), "groups {groups}");
@@ -1429,7 +1502,7 @@ fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
 
 #[test]
 fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_is_invalid() {
-    let sketched = config(Approx::A4.schema(), 1, 4, 0, 2);
+    let sketched = config(Approx::A4.schema(), 1, 4, 0);
     let schema = &sketched.schema;
     let smallest =
         HEADER_BYTES + frame::bytes(schema, 1, schema.key_fixed(), schema.max_sketch_bytes());
@@ -1487,7 +1560,7 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
     let mut frame = vec![0; 2 * MAX_FRAME];
     let n = frame::encode(&mut frame, &schema, frame::Label::NONE, 0, batch);
     let e = encode_frame(FRAME_END, 0, &[], &mut frame[n..]).unwrap();
-    let c = config(schema, 1, 10, 0, 2);
+    let c = config(schema, 1, 10, 0);
     assert_eq!(
         run(c, vec![frame[..n + e].to_vec()], 1, 1_000, NEVER).err(),
         Some(Error::Decode {
@@ -1528,12 +1601,17 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     for (seed, (limit, label)) in cases.into_iter().enumerate() {
         // Resident, then spilling.
         for groups in [100_000, 20] {
-            let mut c = config(grouped_schema(), 2, groups, 64, 4);
+            let mut c = config(grouped_schema(), 2, groups, 64);
             c.limit = limit.clone();
             let (out, _) = run(c, bytes.clone(), seed as u64 + 1, 5_000, NEVER).unwrap();
             let (got, passed, frames) = read_output(&grouped_schema(), &out);
-            let expect = ranked(Keys::Numeric, &expect, &limit);
-            assert_same(&got, &expect, &format!("{limit:?}, {groups} groups"));
+            assert_top(
+                Keys::Numeric,
+                &got,
+                &expect,
+                &limit,
+                &format!("{limit:?}, {groups}"),
+            );
             assert_eq!(passed, expect_passed);
             assert_eq!(
                 output_labels(&grouped_schema(), &out),
@@ -1545,7 +1623,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     // With no groups at all, the empty partial carries the label too.
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
-    let mut c = config(grouped_schema(), 1, 10, 0, 2);
+    let mut c = config(grouped_schema(), 1, 10, 0);
     c.limit = limit(3, Some(5), Some(0));
     let (out, _) = run(c, vec![end], 1, 9, NEVER).unwrap();
     assert_eq!(output_labels(&grouped_schema(), &out), vec![(5, 3, true)]);
@@ -1573,7 +1651,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
     ];
     // Where nothing is cut (`keep` 0, a limit past `u32`, or none), nothing is held for
     // the cut.
-    let unranked = config(grouped_schema(), 3, 100, 64, 8);
+    let unranked = config(grouped_schema(), 3, 100, 64);
     for limit in [&limits[4], &limits[6], &limits[7]] {
         let c = Config {
             limit: limit.clone(),
@@ -1600,20 +1678,20 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (all, expect_passed) = oracle(&aggs, &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-        // (groups, io, fan_in): resident; spilled into one final pass; spilled into several.
-        for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
+        // (groups, io): resident; spilled; spilled into partitions that split.
+        for (groups, io) in [(100_000, 64), (300, 7), (40, 1)] {
             for (i, limit) in limits.iter().enumerate() {
                 for &ties in orders {
                     let limit = Limit {
                         ties: ties.to_vec(),
                         ..limit.clone()
                     };
-                    let mut c = config(keys.schema(), 3, groups, io, fan_in);
+                    let mut c = config(keys.schema(), 3, groups, io);
                     c.limit = limit.clone();
                     let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 3_000, NEVER).unwrap();
                     let (got, passed, _) = read_output(&keys.schema(), &out);
-                    let case = format!("{limit:?}, {groups} groups, fan_in {fan_in}");
-                    assert_same(&got, &ranked(keys, &all, &limit), &case);
+                    let case = format!("{limit:?}, {groups} groups");
+                    assert_top(keys, &got, &all, &limit, &case);
                     assert_eq!(passed, expect_passed, "{case}");
                     assert_eq!(groups < all.len(), stats.reads > 0, "{case}: spilled?");
                 }
@@ -1643,24 +1721,19 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
         ties: vec![0, 1],
     };
     for groups in [100_000, 300] {
-        let mut c = config(grouped_schema(), 1, groups, 64, 8);
+        let mut c = config(grouped_schema(), 1, groups, 64);
         c.limit = limit.clone();
         let (out, _) = run(c, vec![bytes.clone()], 2, 9_000, NEVER).unwrap();
         let (got, _, frames) = read_output(&grouped_schema(), &out);
         assert!(frames > 2, "{frames} frames");
-        assert_same(
-            &got,
-            &ranked(Keys::Numeric, &all, &limit),
-            &format!("{groups}"),
-        );
+        assert_top(Keys::Numeric, &got, &all, &limit, &format!("{groups}"));
     }
 }
 
 #[test]
-fn a_rank_whose_tied_keys_outgrow_its_arena_keeps_them_in_rounds() {
-    // Every group ties, its first part 2,000 bytes longer: 100 such keys are more than the
-    // arena plans, so a spilled pass A keeps them over several rounds, each merging the runs
-    // again.
+fn a_rank_of_long_tied_keys_keeps_the_top_resident_or_spilled() {
+    // Every group ties, its first part 2,000 bytes longer: 100 such keys are more than a rank's
+    // arena plans, which a cut of the table, resident or a partition's, never needs.
     let mut rng = Rng(14);
     let mut snap = snapshot(&mut rng, Keys::Strings, 1_000, 1 << 30);
     for group in &mut snap.groups {
@@ -1678,22 +1751,16 @@ fn a_rank_whose_tied_keys_outgrow_its_arena_keeps_them_in_rounds() {
         rank: Some(0),
         ties: vec![2, 0, 1],
     };
-    let mut reads = Vec::new();
     for fetch in [1, 100] {
         for groups in [100_000, 300] {
-            let mut c = config(schema.clone(), 1, groups, 64, 8);
+            let mut c = config(schema.clone(), 1, groups, 64);
             c.limit = limit(fetch);
-            let (out, stats) = run(c, vec![bytes.clone()], 4, 9_000, NEVER).unwrap();
+            let (out, _) = run(c, vec![bytes.clone()], 4, 9_000, NEVER).unwrap();
             let (got, ..) = read_output(&schema, &out);
-            let expect = ranked(Keys::Strings, &all, &limit(fetch));
-            assert_same(&got, &expect, &format!("{fetch} of {groups} groups"));
-            reads.push(stats.reads);
+            let case = format!("{fetch} of {groups} groups");
+            assert_top(Keys::Strings, &got, &all, &limit(fetch), &case);
         }
     }
-    let [_, one_round, _, rounds] = reads[..] else {
-        unreachable!()
-    };
-    assert!(rounds > one_round, "{rounds} reads against {one_round}");
 }
 
 #[test]
@@ -1735,15 +1802,11 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
         ties: Vec::new(),
     };
     for groups in [100_000, 50] {
-        let mut c = config(schema.clone(), 1, groups, 64, 8);
+        let mut c = config(schema.clone(), 1, groups, 64);
         c.limit = limit.clone();
         let (out, _) = run(c, vec![bytes.clone()], 3, 9_000, NEVER).unwrap();
         let (got, ..) = read_output(&schema, &out);
-        assert_same(
-            &got,
-            &ranked(Keys::Numeric, &all, &limit),
-            &format!("{groups}"),
-        );
+        assert_top(Keys::Numeric, &got, &all, &limit, &format!("{groups}"));
     }
 }
 
@@ -1765,12 +1828,12 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
         (grouped_schema(), 99),
         (ungrouped, 0),
     ] {
-        let mut c = config(schema, 1, 10, 0, 2);
+        let mut c = config(schema, 1, 10, 0);
         c.limit.rank = Some(rank);
         let why = Invalid::Rank;
         assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
     }
-    let mut c = config(grouped_schema(), 1, 10, 0, 2);
+    let mut c = config(grouped_schema(), 1, 10, 0);
     c.limit.rank = Some(0);
     assert!(Reducer::new(c).is_ok());
 }
@@ -1791,7 +1854,7 @@ fn large_partials_split_into_many_frames_are_decoded() {
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     for groups in [100_000, 500] {
-        let c = config(grouped_schema(), 2, groups, 128, 4);
+        let c = config(grouped_schema(), 2, groups, 128);
         let (out, _) = run(c, bytes.clone(), 3, 50_000, NEVER).unwrap();
         let (got, passed, frames) = read_output(&grouped_schema(), &out);
         assert_eq!((got, passed), (expect.clone(), expect_passed));
@@ -1820,7 +1883,7 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
     for inputs in [0, 2] {
         // Streams of only an End frame, or producers that never opened theirs.
         for stream in [end.clone(), Vec::new()] {
-            let c = config(schema.clone(), inputs, 1, 4, 2);
+            let c = config(schema.clone(), inputs, 1, 4);
             let (out, _) = run(c, vec![stream; inputs], 1, 9, NEVER).unwrap();
             assert_eq!(read_output(&schema, &out), (empty_row.clone(), 0, 1));
         }
@@ -1839,7 +1902,7 @@ fn a_producer_that_never_opened_its_stream_contributes_nothing() {
     let [(first, _), (second, _)] = <[_; 2]>::try_from(streams).unwrap();
     // Resident, and spilled through a small table.
     for groups in [100_000, 7] {
-        let c = config(grouped_schema(), 4, groups, 16, 2);
+        let c = config(grouped_schema(), 4, groups, 16);
         let inputs = vec![Vec::new(), first.clone(), Vec::new(), second.clone()];
         let (out, _) = run(c, inputs, 3, 500, NEVER).unwrap();
         let (got, passed, _) = read_output(&grouped_schema(), &out);
@@ -1852,16 +1915,15 @@ fn a_producer_that_never_opened_its_stream_contributes_nothing() {
 fn failures_are_terminal_and_explicit() {
     let mut rng = Rng(9);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 50, 40);
-    let attempt = |bytes: Vec<u8>, groups, max_runs, fail| {
-        let mut c = config(grouped_schema(), 1, groups, 4, 2);
-        c.max_runs = max_runs;
+    let attempt = |bytes: Vec<u8>, groups, fail| {
+        let c = config(grouped_schema(), 1, groups, 4);
         run(c, vec![bytes], 5, 1_000, fail)
     };
 
     // Truncated mid-frame.
     let cut = bytes[..bytes.len() - 40].to_vec();
     assert!(matches!(
-        attempt(cut, 1_000, 10, NEVER),
+        attempt(cut, 1_000, NEVER),
         Err(Error::Stream {
             stream: 0,
             error: StreamError::Truncated
@@ -1872,7 +1934,7 @@ fn failures_are_terminal_and_explicit() {
     let mut bad = bytes.clone();
     bad[HEADER_BYTES] ^= 0xff;
     assert_eq!(
-        attempt(bad, 1_000, 10, NEVER).err(),
+        attempt(bad, 1_000, NEVER).err(),
         Some(Error::Decode {
             stream: 0,
             error: DecodeError::Header
@@ -1883,19 +1945,11 @@ fn failures_are_terminal_and_explicit() {
     let mut data = vec![0; HEADER_BYTES + 1];
     encode_frame(FRAME_DATA_BATCH, 0, &[1], &mut data).unwrap();
     assert_eq!(
-        attempt(data, 1_000, 10, NEVER).err(),
+        attempt(data, 1_000, NEVER).err(),
         Some(Error::UnexpectedFrame {
             stream: 0,
             kind: FrameKind::DataBatch
         })
-    );
-
-    // Merging needs two runs, so a limit of one is no config at all.
-    let mut one_run = config(grouped_schema(), 1, 1, 4, 2);
-    one_run.max_runs = 1;
-    assert_eq!(
-        Reducer::bytes_for(&one_run),
-        Err(ConfigError::Invalid(Invalid::MaxRuns))
     );
 
     // Each kind of operation failing, with a one-group table so every kind is issued.
@@ -1907,10 +1961,7 @@ fn failures_are_terminal_and_explicit() {
         |q| matches!(q, Request::Discard { .. }),
     ];
     for fail in kinds {
-        assert!(matches!(
-            attempt(bytes.clone(), 1, 10, fail),
-            Err(Error::Io(_))
-        ));
+        assert!(matches!(attempt(bytes.clone(), 1, fail), Err(Error::Io(_))));
     }
 }
 
@@ -1947,7 +1998,7 @@ fn an_overflowing_sum_fails_the_reducer() {
     let mut bytes = [&frame[..n], &frame[..n]].concat();
     let e = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
     bytes.extend_from_slice(&frame[..e]);
-    let c = config(schema, 1, 1, 4, 2);
+    let c = config(schema, 1, 1, 4);
     assert_eq!(
         run(c, vec![bytes], 1, 100, NEVER).err(),
         Some(Error::Aggregate(AggError::Overflow))
@@ -1982,12 +2033,11 @@ fn narrow_keys_match_the_oracle_across_spills() {
         let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-        for (seed, &(groups, io, fan_in, chunk)) in
-            [(100_000, 64, 8, 7), (3, 1, 3, 64), (50, 16, 4, 40)]
-                .iter()
-                .enumerate()
+        for (seed, &(groups, io, chunk)) in [(100_000, 64, 7), (3, 1, 64), (50, 16, 40)]
+            .iter()
+            .enumerate()
         {
-            let c = config(narrow_schema(width), 3, groups, io, fan_in);
+            let c = config(narrow_schema(width), 3, groups, io);
             let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 1, chunk);
             let (got, passed, _) = read_output(&grouped_schema(), &out);
             assert_same(&got, &expect, &format!("width {width} groups {groups}"));
@@ -1997,7 +2047,7 @@ fn narrow_keys_match_the_oracle_across_spills() {
     }
     let mut rng = Rng(9);
     let (wide, _) = input(&mut rng, Keys::Numeric, 2, 150, 300);
-    let c = config(narrow_schema(1), 1, 100_000, 64, 8);
+    let c = config(narrow_schema(1), 1, 100_000, 64);
     assert_eq!(
         run(c, vec![wide], 1, 100, NEVER).err(),
         Some(Error::Aggregate(AggError::Unproven))
@@ -2080,10 +2130,10 @@ fn widening_matches_the_oracle(keys: Keys, schemas: &[Schema]) {
     let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
     for schema in schemas {
-        for (groups, io, fan_in) in [(100_000, 64, 8), (40, 16, 4)] {
+        for (groups, io) in [(100_000, 64), (40, 16)] {
             // 20,000 bytes let a table grow, then refuse it, spilling it before it widens.
             for pool in [isize::MAX, 20_000, 2_000, 0] {
-                let c = config(schema.clone(), 2, groups, io, fan_in);
+                let c = config(schema.clone(), 2, groups, io);
                 let (out, stats) = run_granting(c, bytes.clone(), 3, 500, pool);
                 let (got, passed, _) = read_output(&keys.schema(), &out);
                 let case = format!("{keys:?}, {groups} groups, a pool of {pool}: {stats:?}");
@@ -2095,9 +2145,9 @@ fn widening_matches_the_oracle(keys: Keys, schemas: &[Schema]) {
                     groups < expect.len() || pool < isize::MAX,
                     "{case}"
                 );
-                // Tables of 40 groups spill runs at many widths, which passes merge into runs
-                // at widths of their own.
-                assert!(groups > 40 || stats.passes > 1, "{case}");
+                // Tables of 40 groups spill segments at many widths, which their partitions'
+                // rebuilds read back.
+                assert!(groups > 40 || stats.rebuilt > 1, "{case}");
             }
         }
     }
@@ -2257,19 +2307,18 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
             Some(_) => vec![unranked.clone(), top.clone()],
             None => vec![unranked.clone()],
         };
-        // (groups, io, fan_in): resident; spilled into one final pass; and into several.
-        for (groups, io, fan_in) in [(100_000, 64, 8), (300, 7, 16), (40, 1, 2)] {
+        // (groups, io): resident; spilled; spilled into partitions that split.
+        for (groups, io) in [(100_000, 64), (300, 7), (40, 1)] {
             for (i, limit) in limits.iter().enumerate() {
-                let mut c = config(pairs.schema(), 3, groups, io, fan_in);
+                let mut c = config(pairs.schema(), 3, groups, io);
                 c.limit = limit.clone();
                 let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
                 let (got, passed, _) = read_output(&pairs.schema(), &out);
-                let case = format!("{pairs:?}, {limit:?}, {groups} groups, fan_in {fan_in}");
-                let expect = match pairs.groups() {
-                    Some(keys) => ranked(keys, &all, limit),
-                    None => all.clone(),
-                };
-                assert_same(&got, &expect, &case);
+                let case = format!("{pairs:?}, {limit:?}, {groups} groups");
+                match pairs.groups() {
+                    Some(keys) => assert_top(keys, &got, &all, limit, &case),
+                    None => assert_same(&got, &all, &case),
+                }
                 assert_eq!(passed, expect_passed, "{case}");
                 assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
                 // Folded counts are stamped with no limit and no offset.
@@ -2296,7 +2345,7 @@ fn a_count_distinct_over_no_rows_outputs_what_the_oracle_does() {
             None => empty_row.clone(),
         };
         for inputs in [0, 2] {
-            let c = config(pairs.schema(), inputs, 1, 4, 2);
+            let c = config(pairs.schema(), inputs, 1, 4);
             let (out, _) = run(c, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
             assert_eq!(read_output(&pairs.schema(), &out), (expect.clone(), 0, 1));
         }
@@ -2524,13 +2573,14 @@ fn small_sketches_fill_output_frames() {
     let (most, least) = (fit(shortest), fit(longest));
     assert!(held > 2 * most, "{held} groups, {most} a frame");
     for groups in [10_000, 500] {
-        let c = config(shape.schema(), 1, groups, 64, 8);
+        let c = config(shape.schema(), 1, groups, 64);
         let (out, stats) = run(c, vec![bytes.clone()], 3, 1 << 20, NEVER).unwrap();
         let (got, passed, frames) = read_output(&shape.schema(), &out);
         assert_same(&got, &expect, &format!("{groups} groups"));
         assert_eq!(passed, expect_passed);
         assert_eq!(groups < held, stats.reads > 0, "{groups} groups: spilled?");
-        let packed = held.div_ceil(most)..=held.div_ceil(least);
+        // Each partition a spilled reducer rebuilt ends on a frame of its own, part full.
+        let packed = held.div_ceil(most)..=held.div_ceil(least) + stats.rebuilt as usize;
         assert!(packed.contains(&frames), "{groups} groups: {frames} frames");
     }
 }
@@ -2559,25 +2609,23 @@ fn approx_distinct_matches_the_oracle_resident_and_spilled() {
         let pairs = matches!(shape, Approx::Pairs);
         assert_eq!(tags, if pairs { [].into() } else { [0, 1].into() });
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-        // (groups, io, fan_in, max_chunk, least arena): resident, whole and fragmented;
-        // spilled into one final pass; into several, blocks cut at every buffer; and spilled
-        // for want of sketch bytes, the arena holding only one row's longest sketches.
+        // (groups, io, max_chunk, least arena): resident, whole and fragmented; spilled; spilled
+        // into partitions that split, blocks cut at every buffer; and spilled for want of
+        // sketch bytes, the arena holding only twice one row's longest sketches.
         let cases = [
-            (1_000, 64, 8, 1 << 20, false),
-            (1_000, 64, 8, 777, false),
-            (25, 7, 16, 5_000, false),
-            (3, 1, 2, 3_000, false),
-            (1_000, 3, 4, 5_000, true),
+            (1_000, 64, 1 << 20, false),
+            (1_000, 64, 777, false),
+            (25, 7, 5_000, false),
+            (3, 1, 3_000, false),
+            (1_000, 3, 5_000, true),
         ];
-        for (i, (groups, io, fan_in, chunk, least)) in cases.into_iter().enumerate() {
-            let mut c = config(shape.schema(), 3, groups, io, fan_in);
+        for (i, (groups, io, chunk, least)) in cases.into_iter().enumerate() {
+            let mut c = config(shape.schema(), 3, groups, io);
             if least {
-                c.sketch_bytes = shape.schema().max_sketch_bytes();
+                c.sketch_bytes = 2 * shape.schema().max_sketch_bytes();
             }
             let (out, stats) = run_grown(c, bytes.clone(), i as u64 + 1, chunk);
-            let case = format!(
-                "{shape:?}, {groups} groups, fan_in {fan_in}, chunk {chunk}, least arena {least}"
-            );
+            let case = format!("{shape:?}, {groups} groups, chunk {chunk}, least arena {least}");
             let (got, passed) = approx_output(shape, &out);
             assert_same(&got, &expect, &case);
             assert_eq!(passed, expect_passed, "{case}");
@@ -2595,7 +2643,7 @@ fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
     let snaps = (0..3).map(|_| sketch_snapshot(&mut rng, shape, 60, 30));
     let (bytes, _) = stream_of(&shape.schema(), snaps.collect());
     let output = |groups, fetch: Option<u64>| {
-        let mut c = config(shape.schema(), 1, groups, 7, 16);
+        let mut c = config(shape.schema(), 1, groups, 7);
         c.limit = Limit {
             skip: 0,
             fetch,
@@ -2614,15 +2662,21 @@ fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
             (fetch as usize, 0),
             "resident"
         );
+        // Spilled, it outputs the top of each partition: among them, the resident top, whole.
         let (spilled, ranked) = output(10, Some(fetch));
-        assert_same(&spilled, &resident, &format!("{fetch} kept"));
+        let kept = resident.iter().all(|(k, v)| spilled.get(k) == Some(v));
+        assert!(kept, "{fetch} kept");
+        assert!(
+            spilled.len() as u64 <= fetch * ranked.rebuilt,
+            "{fetch} kept"
+        );
         assert_eq!(ranked.reads, unranked.reads, "{fetch} kept: runs read once");
     }
 }
 
 #[test]
 fn a_rank_cannot_name_an_approx_distinct() {
-    let mut c = config(Approx::A3.schema(), 1, 10, 0, 2);
+    let mut c = config(Approx::A3.schema(), 1, 10, 0);
     let rank = |rank| Limit {
         skip: 0,
         fetch: Some(10),
@@ -2669,13 +2723,9 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
     for schema in schemas.into_iter().chain(pairs).chain(approx) {
         // A rank names a count, where there is one.
         let count = schema.output().aggs().iter().position(|&g| g == Agg::Count);
-        let cases = [
-            (0, 1, 1, 2, None),
-            (3, 100, 64, 8, None),
-            (8, 5_000, 7, 3, Some(50)),
-        ];
-        for (inputs, groups, io, fan_in, fetch) in cases {
-            let mut c = config(schema.clone(), inputs, groups, io, fan_in);
+        let cases = [(0, 1, 1, None), (3, 100, 64, None), (8, 5_000, 7, Some(50))];
+        for (inputs, groups, io, fetch) in cases {
+            let mut c = config(schema.clone(), inputs, groups, io);
             c.limit = Limit {
                 skip: 9,
                 fetch,
@@ -2689,10 +2739,10 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
                 drop(r);
                 opened
             };
-            // Opened at full size, a reducer holds all of its floor but the spill and merge
-            // blocks and its columns' room to widen: its floor holds them at their widest.
-            // `bytes_for` adds the merge blocks of a pass, and the old column a widening holds
-            // beside its new one, when a column may widen. One that grows opens with less.
+            // Opened at full size, a reducer holds all of its floor but the spill block, the read
+            // buffer and its columns' room to widen: its floor holds them at their widest.
+            // `bytes_for` adds the old column a widening holds beside its new one, when a column
+            // may widen. One that grows opens with less.
             let io_bytes = c.io_bytes;
             let io = |blocks: usize| (io_bytes * blocks) as isize;
             let full = Config {
@@ -2705,22 +2755,14 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
             );
             let floor = Reducer::floor_bytes(&full).unwrap() as isize;
             let room = groups as isize * (widest - narrowest);
-            assert_eq!(
-                opened(full.clone()) + room,
-                floor - io(FLOOR_MERGE_BLOCKS + 1)
-            );
+            assert_eq!(opened(full.clone()) + room, floor - io(2));
             let most = Reducer::bytes_for(&full).unwrap() as isize;
-            let blocks = floor + io(c.fan_in - FLOOR_MERGE_BLOCKS);
             match room {
-                0 => assert_eq!(most, blocks),
-                _ => assert!(most > blocks, "{most} of {blocks}"),
+                0 => assert_eq!(most, floor),
+                _ => assert!(most > floor, "{most} of {floor}"),
             }
-            let fan_in = c.fan_in;
             let small = opened(c);
-            assert!(
-                small < most - io(fan_in + 1) || groups == 1,
-                "{small} of {most}"
-            );
+            assert!(small < most - io(2) || groups == 1, "{small} of {most}");
         }
     }
 }
@@ -2729,12 +2771,7 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
 fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    // As many runs at most as a pass takes: the pass that makes room for the next spill takes
-    // them all, beside the full table.
-    let c = Config {
-        max_runs: 4,
-        ..config(grouped_schema(), 1, 50, 16, 4)
-    };
+    let c = config(grouped_schema(), 1, 50, 16);
     let full = Config {
         start_groups: 50,
         ..c.clone()
@@ -2744,16 +2781,15 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
     let (_, grown) = run(c, vec![bytes.clone()], 1, 1_000, NEVER).unwrap();
     let (_, opened_full) = run(full, vec![bytes], 1, 1_000, NEVER).unwrap();
     assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    // Opened at full size, a reducer whose runs reach their limit holds at that pass its
-    // table, at the widths its columns reached, the spill block and `fan_in` merge blocks:
-    // within `bytes_for`, which also counts the old column a widening holds beside its new
-    // one. Grown, it holds old buffers beside new ones on the way, within what its
+    // Opened at full size, a reducer that spilled holds as it rebuilds its table, at the widths
+    // its columns reached, the spill block and the read buffer: within `bytes_for`, which also
+    // counts the old column a widening holds beside its new one. Grown, it holds old buffers beside new ones on the way, within what its
     // `bytes_for` adds for that ([`a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns`]).
     assert!(
-        opened_full.peak <= full_most,
+        opened_full.peak <= full_most + opened_full.index,
         "{opened_full:?}, {full_most}"
     );
-    assert!(grown.peak <= most, "{grown:?}, {most}");
+    assert!(grown.peak <= most + grown.index, "{grown:?}, {most}");
 }
 
 #[test]
@@ -2792,11 +2828,11 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
     let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
     stream.extend_from_slice(&frame[..n]);
     // 129 groups grow last from 65, whose index of 256 slots outweighs its rows.
-    let c = config(schema, 1, 129, 16, 4);
+    let c = config(schema, 1, 129, 16);
     let most = Reducer::bytes_for(&c).unwrap() as isize;
     let (_, grown) = run_grown(c, vec![stream], 1, 1_000);
     assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    assert!(grown.peak <= most, "{grown:?}, {most}");
+    assert!(grown.peak <= most + grown.index, "{grown:?}, {most}");
 }
 
 #[test]
@@ -2808,7 +2844,7 @@ fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let c = config(grouped_schema(), 3, 100_000, 16, 4);
+    let c = config(grouped_schema(), 3, 100_000, 16);
     // `run_granting` checks every step against the floor and what was granted.
     let run = |pool: isize| {
         let (out, stats) = run_granting(c.clone(), bytes.clone(), 3, 1_000, pool);
@@ -2830,13 +2866,13 @@ fn growths_go_ahead_as_the_pool_grants_and_a_refusal_spills_instead() {
     );
 }
 
-/// The groups resident when the streams end are merged from the table, not written: every run
-/// is a table spilled at its planned size. Refused the merge blocks to merge beside them, they
-/// spill as the earlier ones did, one run more, and the output is the same.
+/// The groups resident when the streams end spill too, once a spill made partitions: every
+/// partition is then rebuilt from its segments alone. A reducer opened at full size asks for no
+/// growth, and a pool of none changes nothing.
 #[test]
-fn the_last_resident_groups_merge_from_memory_unless_their_blocks_are_refused() {
-    // Nearly every key is new, so a table of 100 groups spills a few runs, fewer than a pass
-    // takes, and holds some groups when the streams end.
+fn the_last_resident_groups_spill_once_more_and_every_partition_is_rebuilt() {
+    // Nearly every key is new, so a table of 100 groups spills a few times and holds some
+    // groups when the streams end.
     let mut rng = Rng(9);
     let streams: Vec<_> = (0..2)
         .map(|_| input(&mut rng, Keys::Numeric, 3, 150, 1_000_000))
@@ -2844,8 +2880,7 @@ fn the_last_resident_groups_merge_from_memory_unless_their_blocks_are_refused() 
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let mut c = config(grouped_schema(), 2, 100, 64, 16);
-    // Opened at full size, so the only growths asked for are merge blocks.
+    let mut c = config(grouped_schema(), 2, 100, 64);
     c.start_groups = c.groups;
     let run = |pool: isize| {
         let (out, stats) = run_granting(c.clone(), bytes.clone(), 4, 100_000, pool);
@@ -2854,73 +2889,25 @@ fn the_last_resident_groups_merge_from_memory_unless_their_blocks_are_refused() 
         assert_eq!(passed, expect_passed, "a pool of {pool}");
         stats
     };
-    let (kept, spilled) = (run(isize::MAX), run(0));
+    let (all, none) = (run(isize::MAX), run(0));
+    assert_eq!(all, none);
+    assert!(all.grows == 0 && all.refused == 0, "{all:?}");
+    assert_eq!(all.spills, all.at_size + 1, "{all:?}");
     assert!(
-        kept.spills > FLOOR_MERGE_BLOCKS as u64,
-        "asks for blocks: {kept:?}"
+        all.split == 0 && all.spilled_groups >= expect.len() as u64,
+        "{all:?}"
     );
-    assert!(kept.spills < 16 && kept.passes == 1, "one pass: {kept:?}");
-    assert_eq!(kept.blocks_refused, 0, "{kept:?}");
-    assert_eq!(kept.spills, kept.at_size, "{kept:?}");
-    assert!(kept.spilled_groups < expect.len() as u64, "{kept:?}");
-    assert_eq!(spilled.blocks_refused, 1, "{spilled:?}");
-    assert_eq!(spilled.spills, spilled.at_size + 1, "{spilled:?}");
-    assert_eq!(spilled.at_size, kept.at_size, "{spilled:?}");
-    assert!(spilled.spilled_groups > kept.spilled_groups, "{spilled:?}");
-    assert!(spilled.reads > kept.reads, "{spilled:?} {kept:?}");
-}
-
-/// A pass the pool refuses merge blocks merges the runs the blocks it holds take, two at
-/// least: the same output, in more passes. The passes that finish release the table first,
-/// whose bytes hold blocks: refused, they still merge more than two runs at once.
-#[test]
-fn a_pass_refused_its_merge_blocks_merges_fewer_runs_in_more_passes() {
-    // Nearly every key is new, so a table of 8 groups spills hundreds of runs.
-    let mut rng = Rng(5);
-    let streams: Vec<_> = (0..2)
-        .map(|_| input(&mut rng, Keys::Numeric, 10, 200, 1_000_000))
-        .collect();
-    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
-    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    // With no run limit every pass finishes; with one, passes while receiving keep the table.
-    for max_runs in [10_000, 6] {
-        let mut c = config(grouped_schema(), 2, 8, 64, 16);
-        // Opened at full size, so the only growths asked for are merge blocks.
-        (c.start_groups, c.max_runs) = (c.groups, max_runs);
-        let run = |pool: isize| {
-            let (out, stats) = run_granting(c.clone(), bytes.clone(), 1, 100_000, pool);
-            let (got, passed, _) = read_output(&grouped_schema(), &out);
-            let case = format!("max_runs {max_runs}, a pool of {pool}");
-            assert_same(&got, &expect, &case);
-            assert_eq!(passed, expect_passed, "{case}");
-            stats
-        };
-        let (all, none) = (run(isize::MAX), run(0));
-        assert!(all.grows > 0 && all.blocks_refused == 0, "{all:?}");
-        assert!(none.grows == 0 && none.blocks_refused > 0, "{none:?}");
-        assert_eq!(none.refused as u64, none.blocks_refused, "{none:?}");
-        assert!(none.passes > all.passes, "{none:?} {all:?}");
-        if max_runs == 10_000 {
-            assert!(none.pass_inputs > 2 * none.passes, "{none:?}");
-        }
-        // A table released for blocks still reports what it allocated and used.
-        for stats in [&all, &none] {
-            let table = stats.table;
-            assert!(table.live > 0 && table.allocated >= table.live, "{stats:?}");
-        }
-    }
+    assert!(all.rebuilt >= 16 && all.segments >= all.rebuilt, "{all:?}");
 }
 
 #[test]
 fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_returns() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    let c = config(grouped_schema(), 1, 500, 16, 4);
-    // Its floor but the spill and merge blocks, which nothing here allocates: what it opened
+    let c = config(grouped_schema(), 1, 500, 16);
+    // Its floor but the spill block and the read buffer, which nothing here allocates: what it opened
     // with, and its columns' room to widen in its opening table.
-    let floor =
-        (Reducer::floor_bytes(&c).unwrap() - (FLOOR_MERGE_BLOCKS + 1) * c.io_bytes) as isize;
+    let floor = (Reducer::floor_bytes(&c).unwrap() - 2 * c.io_bytes) as isize;
     let before = live_bytes();
     let mut r = Reducer::new(c).unwrap();
     let mut held = live_bytes() - before;
@@ -2974,7 +2961,7 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
 fn a_refused_growth_fails_the_reducer_out_of_memory() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16, 4)).unwrap();
+    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16)).unwrap();
     let mut host = Host {
         fed: vec![0],
         ended: vec![false],
@@ -3009,7 +2996,7 @@ fn a_refused_growth_fails_the_reducer_out_of_memory() {
 fn a_refused_carry_fails_the_reducer_out_of_memory() {
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
-    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16, 4)).unwrap();
+    let mut r = Reducer::new(config(grouped_schema(), 1, 50, 16)).unwrap();
     assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
     // A buffer that ends just past the first frame's header.
     let cut = HEADER_BYTES + 1;
@@ -3027,7 +3014,7 @@ fn a_refused_carry_fails_the_reducer_out_of_memory() {
 
 #[test]
 fn a_start_outside_one_to_groups_is_invalid() {
-    let c = config(grouped_schema(), 1, 10, 0, 2);
+    let c = config(grouped_schema(), 1, 10, 0);
     for start in [0, 11] {
         let c = Config {
             start_groups: start,
@@ -3041,7 +3028,7 @@ fn a_start_outside_one_to_groups_is_invalid() {
 #[test]
 fn a_config_below_the_longest_key_or_block_is_invalid() {
     let schema = Keys::Strings.schema();
-    let fits = config(schema.clone(), 1, 4, 0, 2);
+    let fits = config(schema.clone(), 1, 4, 0);
     assert!(Reducer::bytes_for(&fits).is_ok());
     let cases = [
         (
@@ -3059,9 +3046,9 @@ fn a_config_below_the_longest_key_or_block_is_invalid() {
             Invalid::IoBytes,
         ),
     ];
-    let sketched = config(Approx::A4.schema(), 1, 4, 0, 2);
+    let sketched = config(Approx::A4.schema(), 1, 4, 0);
     let below = Config {
-        sketch_bytes: sketched.schema.max_sketch_bytes() - 1,
+        sketch_bytes: 2 * sketched.schema.max_sketch_bytes() - 1,
         ..sketched
     };
     for (c, why) in cases.into_iter().chain([(below, Invalid::SketchBytes)]) {
@@ -3075,14 +3062,15 @@ fn a_config_below_the_longest_key_or_block_is_invalid() {
 #[test]
 fn an_oversized_config_fails_before_allocating() {
     let oversized = [
-        config(grouped_schema(), 1, 1, usize::MAX / 2, 2),
-        config(grouped_schema(), usize::MAX / 4, 1, 1, 2),
+        config(grouped_schema(), 1, 1, usize::MAX / 2),
+        config(grouped_schema(), usize::MAX / 4, 1, 1),
+        // Each part fits; together, the table of the most groups, the spill block and the read
+        // buffer pass `isize::MAX`.
         config(
             grouped_schema(),
             1,
             u32::MAX as usize - 1,
-            1,
-            usize::MAX / 64,
+            usize::MAX / 4 - (1 << 30),
         ),
     ];
     for c in oversized {
@@ -3170,4 +3158,322 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     send(&mut c);
     assert_eq!(allocs(), before, "the combiner allocated");
     assert!(frames > 8, "{frames} frames");
+}
+
+// --- Partitions: one hash for every key, and pairs split by their own hash -------------------
+
+/// A key's hash from its canonical bytes.
+type Hash = fn(&[u8]) -> u64;
+
+/// Every key's hash, as a pathological producer might give them.
+const ONE_HASH: Hash = |_| 0x5eed_5eed_5eed_5eed;
+
+/// What each key carries, named: the producers' hash, and [`ONE_HASH`].
+const HASHES: [(&str, Hash); 2] = [("hashed", wcol_aggregate::key_hash), ("one hash", ONE_HASH)];
+
+/// A group's number and a value, `None` being NULL.
+type Pair = (usize, Option<usize>);
+
+#[test]
+fn keys_of_one_hash_split_on_their_second_hash_and_match_the_oracle() {
+    // Every key carries one hash: the table probes one chain, and the first eight levels of a
+    // partition's digits, which come from the carried hash, part nothing until each key's second
+    // hash does. String keys include ones of 3,000 bytes.
+    for (seed, keys) in [Keys::Numeric, Keys::Strings].into_iter().enumerate() {
+        let mut rng = Rng(70 + seed as u64);
+        let snaps = (0..3).map(|_| snapshot(&mut rng, keys, 150, 400)).collect();
+        let (bytes, payloads) = stream_hashed(&keys.schema(), snaps, ONE_HASH);
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        for (groups, io) in [(8, 1), (40, 64)] {
+            let c = config(keys.schema(), 1, groups, io);
+            let (out, stats) = run(c, vec![bytes.clone()], seed as u64 + 1, 5_000, NEVER).unwrap();
+            let (got, passed, _) = read_output(&keys.schema(), &out);
+            let case = format!("{keys:?}, {groups} groups: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            assert!(stats.split >= 8, "{case}");
+        }
+    }
+}
+
+/// A distinct count: exact, or exact beside an approx_count_distinct.
+#[derive(Clone, Copy, Debug)]
+enum Distinct {
+    Exact(Pairs),
+    WithSketch,
+}
+
+impl Distinct {
+    fn schema(self) -> Schema {
+        match self {
+            Distinct::Exact(pairs) => pairs.schema(),
+            Distinct::WithSketch => Approx::Pairs.schema(),
+        }
+    }
+
+    /// A node's partial holding each of `pairs`, a group's number and a value, once, one row
+    /// each, a `None` value NULL. A group's key depends on its number alone.
+    fn partial(self, pairs: &[Pair]) -> PartialSnapshot {
+        let mut seen = BTreeMap::new();
+        for &(a, value) in pairs {
+            let mut rng = Rng(a as u64 * 7_919 + value.map_or(0, |v| v as u64 + 1));
+            let counted = u64::from(value.is_some());
+            let (key, stats) = match self {
+                Distinct::Exact(pairs) => (
+                    pairs.key(&mut Rng(a as u64 + 1), a, value),
+                    vec![
+                        int_stat(counted, 1),
+                        int_stat(1, 1),
+                        int_stat(1, a as i64),
+                        float_stat(1, value.map_or(0.5, |v| v as f64)),
+                    ],
+                ),
+                Distinct::WithSketch => (
+                    vec![
+                        PartialKeyPart::Int(a as i128),
+                        value.map_or(PartialKeyPart::Null, |v| PartialKeyPart::Int(v as i128)),
+                    ],
+                    vec![int_stat(counted, 1), sketch_stat(&mut rng, a)],
+                ),
+            };
+            seen.entry(key.clone())
+                .or_insert(PartialGroup { key, stats });
+        }
+        let (aggs, (key_len, key_float_mask, key_string_mask)) = match self {
+            Distinct::Exact(pairs) => (DISTINCT_KINDS.to_vec(), pairs.wire()),
+            Distinct::WithSketch => (Approx::Pairs.kinds(), (2, 0, 0)),
+        };
+        PartialSnapshot {
+            grouped: true,
+            order_groups_by_count: false,
+            limit: u32::MAX,
+            offset: 0,
+            passed_rows: pairs.len() as u64,
+            aggs: aggs
+                .into_iter()
+                .map(|(kind, column, _)| PartialAggSpec { kind, column })
+                .collect(),
+            groups: seen.into_values().collect(),
+            key_len: key_len as u8,
+            key_float_mask,
+            key_string_mask,
+        }
+    }
+
+    /// What the reducer outputs for these partials, folded, and their passed rows.
+    fn expect(self, payloads: &[PartialSnapshot]) -> (Summary, u64) {
+        match self {
+            Distinct::Exact(_) => {
+                let (summary, passed, _) = distinct_oracle(payloads);
+                (summary, passed)
+            }
+            Distinct::WithSketch => {
+                let (summary, passed, _) = approx_oracle(Approx::Pairs, payloads);
+                (summary, passed)
+            }
+        }
+    }
+
+    /// The keys of the groups pairs fold into, which a rank's ties are cut by.
+    fn groups(self) -> Option<Keys> {
+        match self {
+            Distinct::Exact(pairs) => pairs.groups(),
+            Distinct::WithSketch => None,
+        }
+    }
+
+    fn output(self, out: &[u8]) -> (Summary, u64) {
+        match self {
+            Distinct::Exact(_) => {
+                let (summary, passed, _) = read_output(&self.schema(), out);
+                (summary, passed)
+            }
+            Distinct::WithSketch => approx_output(Approx::Pairs, out),
+        }
+    }
+}
+
+/// The pairs of group `a`, values `values`, every seventh `None` (NULL).
+fn pairs_of(a: usize, values: Range<usize>) -> Vec<Pair> {
+    values.map(|v| (a, (v % 7 != 6).then_some(v))).collect()
+}
+
+/// Pair-hash partitions part one group's values: every group's pairs, wherever they arrive and
+/// however small the table, fold into exactly one output group. Group 0 has 400 values, groups 1
+/// and 2 150 each, 40 medium groups 5 to 9 each, whose pairs split into partitions mostly empty,
+/// and 300 light groups 2 each. They arrive as group 0 alone, then the rest, so
+/// that a partition's first segments hold group 0 alone and later ones other groups too; the
+/// rest, then group 0 alone; and spread over three streams. Tables of a few pairs split
+/// partitions by group, then the heavy groups' by pair, recursively; one hash for every pair
+/// makes the pair-hash split's first eight levels part nothing.
+#[test]
+fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
+    let heavy = pairs_of(0, 0..400);
+    let medium = (320..360).flat_map(|a| pairs_of(a, 0..5 + a % 5));
+    let mixed: Vec<_> = [pairs_of(1, 0..150), pairs_of(2, 0..150)]
+        .concat()
+        .into_iter()
+        .chain(medium)
+        .collect();
+    let light: Vec<_> = (10..310).flat_map(|a| pairs_of(a, 0..2)).collect();
+    let rest = [mixed.clone(), light.clone()].concat();
+    let third =
+        |pairs: &[Pair], i: usize| -> Vec<_> { pairs.iter().copied().skip(i).step_by(3).collect() };
+    let orders: [(&str, Vec<Vec<Vec<Pair>>>); 3] = [
+        (
+            "one group, then the rest",
+            vec![vec![heavy.clone(), rest.clone()]],
+        ),
+        (
+            "the rest, then one group",
+            vec![vec![rest.clone(), heavy.clone()]],
+        ),
+        (
+            "spread over three streams",
+            (0..3)
+                .map(|i| vec![third(&heavy, i), third(&mixed, i), third(&light, i)])
+                .collect(),
+        ),
+    ];
+    let shapes = [
+        Distinct::Exact(Pairs::Numeric),
+        Distinct::Exact(Pairs::Strings),
+        Distinct::WithSketch,
+    ];
+    // The heavy groups rank first; ranked, a reducer outputs the top of each partition.
+    let top = Limit {
+        skip: 0,
+        fetch: Some(3),
+        rank: Some(0),
+        ties: vec![0],
+    };
+    for shape in shapes {
+        let schema = shape.schema();
+        for (order, streams) in &orders {
+            for (hashing, hash) in HASHES {
+                let streams: Vec<_> = streams
+                    .iter()
+                    .map(|parts| {
+                        let snaps = parts.iter().map(|pairs| shape.partial(pairs)).collect();
+                        stream_hashed(&schema, snaps, hash)
+                    })
+                    .collect();
+                let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+                let (expect, expect_passed) = shape.expect(&payloads);
+                let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+                for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
+                    for limit in [Limit::default(), top.clone()] {
+                        let mut c = config(schema.clone(), bytes.len(), groups, io);
+                        c.limit = limit.clone();
+                        let (out, stats) =
+                            run(c, bytes.clone(), seed as u64 + 1, 2_000, NEVER).unwrap();
+                        let (got, passed) = shape.output(&out);
+                        let case = format!(
+                            "{shape:?}, {order}, {hashing}, {groups} pairs, {limit:?}: {stats:?}"
+                        );
+                        match (limit.rank, shape.groups()) {
+                            (None, _) => assert_same(&got, &expect, &case),
+                            (Some(_), Some(keys)) => assert_top(keys, &got, &expect, &limit, &case),
+                            // Groups 0, 1 and 2 hold the most values, and rank first.
+                            (Some(_), None) => {
+                                let mut heavy: Vec<_> = expect.iter().collect();
+                                heavy.sort_by_key(|(_, stats)| std::cmp::Reverse(stats[0].0));
+                                let kept = heavy[..3].iter().all(|(k, v)| got.get(*k) == Some(*v));
+                                let as_oracle = got.iter().all(|(k, v)| expect.get(k) == Some(v));
+                                assert!(kept && as_oracle, "{case}");
+                            }
+                        }
+                        assert_eq!(passed, expect_passed, "{case}");
+                        assert!(stats.split > 0, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
+/// group folds across all of them, ended by the last rebuilt, wherever the empty ones fall. A
+/// few values in a table of three leave most of the sixteen empty.
+#[test]
+fn an_ungrouped_distinct_count_is_output_once_from_partitions_mostly_empty() {
+    let shape = Distinct::Exact(Pairs::Ungrouped);
+    for values in [4, 5, 7, 11, 20, 400] {
+        for (hashing, hash) in HASHES {
+            let snaps = vec![shape.partial(&pairs_of(0, 0..values))];
+            let (bytes, payloads) = stream_hashed(&shape.schema(), snaps, hash);
+            let (expect, expect_passed) = shape.expect(&payloads);
+            let c = config(shape.schema(), 1, 3, 1);
+            let (out, stats) = run(c, vec![bytes], values as u64, 2_000, NEVER).unwrap();
+            let (got, passed) = shape.output(&out);
+            let case = format!("{values} values, {hashing}: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            assert!(stats.spills > 0, "{case}");
+        }
+    }
+}
+
+/// A segment's block holds more groups than a frame: at 256 KiB, as hosts read, a block of
+/// narrow states holds several frames' rows. A rebuild decodes it a frame's rows at a time, and
+/// the frames it then outputs start their keys afresh.
+#[test]
+fn blocks_of_more_groups_than_a_frame_are_rebuilt_in_slices() {
+    let mut rng = Rng(77);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 6, 30_000, 60_000))
+        .collect();
+    let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let rows = frame::max_rows(&grouped_schema(), MAX_PAYLOAD);
+    let c = config(grouped_schema(), 2, 40_000, 256 << 10);
+    let (out, stats) = run(c, bytes, 5, 50_000, NEVER).unwrap();
+    let (got, passed, _) = read_output(&grouped_schema(), &out);
+    assert_same(&got, &expect, &format!("{stats:?}"));
+    assert_eq!(passed, expect_passed);
+    let per_segment = (stats.spilled_groups / stats.segments.max(1)) as usize;
+    assert!(
+        per_segment > rows,
+        "{per_segment} groups a segment, {rows} a frame"
+    );
+}
+
+/// A group whose parts each fit a column's narrowest width, but whose sum does not: its count of
+/// 200 in each of eight partials. Spills part it between runs, so a rebuild meets its parts in a
+/// table at its full size, which cannot widen there. The spill that makes room leaves the column
+/// wide, so the parts merge once they meet again, and the partition splits once at most.
+#[test]
+fn a_group_whose_parts_sum_past_their_width_is_rebuilt() {
+    let mut rng = Rng(81);
+    let heavy = Keys::Numeric.key(&mut Rng(5), 5);
+    let snaps = (0..8)
+        .map(|_| {
+            let mut snap = snapshot(&mut rng, Keys::Numeric, 300, 3_000);
+            let stats = KINDS
+                .iter()
+                .map(|&(_, _, agg)| match agg {
+                    Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt => int_stat(200, 7),
+                    _ => float_stat(200, 7.0),
+                })
+                .collect();
+            snap.groups.retain(|g| g.key != heavy);
+            snap.groups.push(PartialGroup {
+                key: heavy.clone(),
+                stats,
+            });
+            snap
+        })
+        .collect();
+    let (bytes, payloads) = stream_of(&grouped_schema(), snaps);
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    for groups in [8, 40] {
+        let c = config(grouped_schema(), 1, groups, 64);
+        let (out, stats) = run(c, vec![bytes.clone()], 3, 5_000, NEVER).unwrap();
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        let case = format!("{groups} groups: {stats:?}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed, "{case}");
+        assert!(stats.widenings > 0 && stats.spills > 8, "{case}");
+    }
 }

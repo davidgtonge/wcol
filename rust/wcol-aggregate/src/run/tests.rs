@@ -8,7 +8,8 @@ const STATE: usize = 26;
 /// Room for a block of many of the largest groups.
 const ROOM: usize = 1 << 21;
 
-/// A group: its key, its states at [`WIDTHS`] end to end, and its sketches' bytes.
+/// A group: its key, its states at [`WIDTHS`] end to end, and its sketches' bytes. Its hash is
+/// its key's.
 type Group = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 fn shape(key: Key, sketches: usize) -> Shape {
@@ -74,34 +75,18 @@ fn groups(shape: Shape, n: usize, seed: u64, large: bool) -> Vec<Group> {
 }
 
 fn varying_of(shape: Shape, g: &Group) -> usize {
-    varying(shape, g.0.len(), g.2.len())
+    shape.key_bytes(g.0.len()) + g.2.len()
 }
 
-/// `groups` as a block laid out for `cap` groups, a group at a time, as a pass writes one.
-fn put_each(shape: Shape, groups: &[Group], cap: usize, room: usize) -> Vec<u8> {
-    let (mut block, mut fill) = (vec![0xa5; room], Fill::new(cap));
+/// `groups` as a block, keys, hashes and sketches a group at a time and states a column at a
+/// time, as a spill writes one.
+fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> {
+    let n = groups.len();
+    let key_bytes = groups.iter().map(|g| shape.key_bytes(g.0.len())).sum();
+    let (mut block, mut fill) = (vec![0x5a; room], Fill::new(n, key_bytes));
     for g in groups {
-        assert!(fill.fits(shape, room, varying_of(shape, g)));
         let sketches = core::iter::once(&g.2[..]);
-        put(&mut block, shape, &WIDTHS, &mut fill, &g.0, &g.1, sketches);
-    }
-    let len = finish(&mut block, shape, &WIDTHS, fill);
-    block.truncate(len);
-    block
-}
-
-/// `groups` as a block, keys and sketches a group at a time and states a column at a time, as a
-/// spill writes one.
-fn gathered(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
-    let (mut block, mut fill, n) = (vec![0x5a; room], Fill::new(groups.len()), groups.len());
-    for g in groups {
-        put_key(
-            &mut block,
-            shape,
-            &mut fill,
-            &g.0,
-            core::iter::once(&g.2[..]),
-        );
+        put_key(&mut block, shape, &mut fill, &g.0, hash_of(g), sketches);
     }
     let mut from = 0;
     for (c, &w) in WIDTHS.iter().enumerate() {
@@ -112,36 +97,38 @@ fn gathered(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
         }
         from += w;
     }
-    let len = finish(&mut block, shape, &WIDTHS, fill);
+    let len = finish(&mut block, place, shape, fill);
     block.truncate(len);
     block
 }
 
+fn hash_of(g: &Group) -> u64 {
+    crate::key::hash(&g.0)
+}
+
 /// The groups of a whole block of `n` at the start of `b`, as a reader takes them.
 fn taken(b: &[u8], shape: Shape, n: usize) -> Vec<Group> {
+    let (keys, sketches) = (&b[keys(b, shape, n)], &b[sketch_bytes(b, shape, n)]);
     (0..n)
         .map(|i| {
             let mut state = vec![0; STATE];
             super::state(b, shape, &WIDTHS, n, i, &mut state);
-            let key = b[key(b, shape, n, i)].to_vec();
-            (key, state, b[sketches(b, shape, n, i)].to_vec())
+            let key = keys[key_in(b, shape, n, i)].to_vec();
+            assert_eq!(hash(b, shape, n, i), crate::key::hash(&key), "its hash");
+            (key, state, sketches[sketches_in(b, shape, n, i)].to_vec())
         })
         .collect()
 }
 
 #[test]
-fn a_block_holds_its_groups_however_it_was_written() {
+fn a_block_holds_its_groups() {
     for shape in shapes() {
         for n in [1, 2, 7, 60] {
             let groups = groups(shape, n, n as u64, true);
-            let exact = gathered(shape, &groups, ROOM);
-            for cap in [n, n + 1, 3 * n + 5] {
-                let each = put_each(shape, &groups, cap, ROOM);
-                assert_eq!(each, exact, "{shape:?} {n} in room for {cap}");
-            }
+            let exact = gathered(shape, &groups, ROOM, 0);
             let len = exact.len();
             assert_eq!(
-                next(&exact, false, shape, ROOM),
+                next(&exact, 0, false, shape, ROOM),
                 Next::Block(Block { n, len })
             );
             assert_eq!(taken(&exact, shape, n), groups, "{shape:?} {n}");
@@ -158,16 +145,20 @@ fn a_block_holds_its_groups_however_it_was_written() {
 #[test]
 fn every_prefix_of_a_block_needs_more_or_is_corrupt() {
     for shape in shapes() {
-        let block = gathered(shape, &groups(shape, 5, 3, false), ROOM);
+        let block = gathered(shape, &groups(shape, 5, 3, false), ROOM, 0);
         for len in 0..block.len() {
             let unread = &block[..len];
-            assert_eq!(next(unread, true, shape, ROOM), Next::Refill, "{len} bytes");
+            assert_eq!(
+                next(unread, 0, true, shape, ROOM),
+                Next::Refill,
+                "{len} bytes"
+            );
             let ended = match len {
                 0 => Next::Exhausted,
                 _ => Next::Corrupt,
             };
             assert_eq!(
-                next(unread, false, shape, ROOM),
+                next(unread, 0, false, shape, ROOM),
                 ended,
                 "{len} bytes, run over"
             );
@@ -178,13 +169,16 @@ fn every_prefix_of_a_block_needs_more_or_is_corrupt() {
 #[test]
 fn any_changed_bit_of_a_block_is_corrupt() {
     for shape in shapes() {
-        let block = gathered(shape, &groups(shape, 3, 9, false), ROOM);
-        assert!(matches!(next(&block, false, shape, ROOM), Next::Block(_)));
+        let block = gathered(shape, &groups(shape, 3, 9, false), ROOM, 0);
+        assert!(matches!(
+            next(&block, 0, false, shape, ROOM),
+            Next::Block(_)
+        ));
         for byte in 0..block.len() {
             for bit in 0..8 {
                 let mut changed = block.clone();
                 changed[byte] ^= 1 << bit;
-                let got = next(&changed, false, shape, ROOM);
+                let got = next(&changed, 0, false, shape, ROOM);
                 assert_eq!(got, Next::Corrupt, "{shape:?} byte {byte} bit {bit}");
             }
         }
@@ -194,25 +188,35 @@ fn any_changed_bit_of_a_block_is_corrupt() {
 #[test]
 fn a_block_longer_than_the_room_is_corrupt_from_its_head_alone() {
     let shape = shape(Key::Fixed(12), 0);
-    let block = gathered(shape, &groups(shape, 3, 1, false), ROOM);
+    let block = gathered(shape, &groups(shape, 3, 1, false), ROOM, 0);
     let len = block.len();
-    assert!(matches!(next(&block, false, shape, len), Next::Block(_)));
-    assert_eq!(next(&block[..HEAD], true, shape, len - 1), Next::Corrupt);
-    assert_eq!(next(&block[..HEAD], true, shape, len), Next::Refill);
+    assert!(matches!(next(&block, 0, false, shape, len), Next::Block(_)));
+    assert_eq!(next(&block[..HEAD], 0, true, shape, len - 1), Next::Corrupt);
+    assert_eq!(next(&block[..HEAD], 0, true, shape, len), Next::Refill);
+}
+
+#[test]
+fn a_block_read_at_another_place_in_its_segment_is_corrupt() {
+    // Segments hold groups in no order: only the check tells a copied or misplaced block.
+    let shape = shape(Key::Fixed(12), 0);
+    let block = gathered(shape, &groups(shape, 3, 1, false), ROOM, 40);
+    assert!(matches!(
+        next(&block, 40, false, shape, ROOM),
+        Next::Block(_)
+    ));
+    for place in [0, 39, 41, 40 + (1 << 32)] {
+        let got = next(&block, place, false, shape, ROOM);
+        assert_eq!(got, Next::Corrupt, "at {place}");
+    }
 }
 
 /// The block of `groups`, which checks whatever its bytes say.
 fn checked(shape: Shape, groups: &[Group]) -> Next {
-    next(
-        &put_each(shape, groups, groups.len(), ROOM),
-        false,
-        shape,
-        ROOM,
-    )
+    next(&gathered(shape, groups, ROOM, 0), 0, false, shape, ROOM)
 }
 
 #[test]
-fn varying_bytes_not_framed_as_a_runs_are_corrupt_though_they_check() {
+fn key_or_sketch_bytes_not_framed_as_a_segments_are_corrupt_though_they_check() {
     let varies = shape(Key::Varies { max: 8 }, 0);
     let group = |key: usize, sketches: Vec<u8>| vec![(vec![1; key], vec![0; STATE], sketches)];
     assert_eq!(checked(varies, &group(9, Vec::new())), Next::Corrupt);
@@ -235,34 +239,7 @@ fn varying_bytes_not_framed_as_a_runs_are_corrupt_though_they_check() {
     }
 }
 
-#[test]
-fn a_laid_out_block_takes_groups_until_their_room_runs_out() {
-    for shape in shapes() {
-        let groups = groups(shape, 400, 4, false);
-        let room = 3 * block_len(shape, MAX_KEY, 2 * sketch::MAX_SKETCH);
-        for average in [0, 1, 30, 1000] {
-            let cap = cap(shape, room, varying_of(shape, &groups[0]), average);
-            let (mut fill, mut block) = (Fill::new(cap), vec![0; room]);
-            for g in &groups {
-                if !fill.fits(shape, room, varying_of(shape, g)) {
-                    break;
-                }
-                let sketches = core::iter::once(&g.2[..]);
-                put(&mut block, shape, &WIDTHS, &mut fill, &g.0, &g.1, sketches);
-            }
-            assert!(fill.n >= 1, "{shape:?}: the first group fits");
-            let len = finish(&mut block, shape, &WIDTHS, fill);
-            let n = fill.n;
-            assert_eq!(
-                next(&block[..len], false, shape, room),
-                Next::Block(Block { n, len })
-            );
-            assert_eq!(taken(&block, shape, n), groups[..n], "{shape:?} {average}");
-        }
-    }
-}
-
-/// `groups` as a run: a header, then blocks of as many as fit `room` bytes.
+/// `groups` as a segment: a header, then blocks of as many as fit `room` bytes.
 fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
     let mut run = vec![0; header_len(WIDTHS.len())];
     put_header(&mut run, shape.key, &[1, 2, 2, 8, 9, 16]);
@@ -276,13 +253,14 @@ fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
                 used <= room
             })
             .count();
-        run.extend(gathered(shape, &rest[..n], room));
+        let place = run.len() as u64;
+        run.extend(gathered(shape, &rest[..n], room, place));
         rest = &rest[n..];
     }
     run
 }
 
-/// Read `run`'s groups through a buffer of `buf` bytes as a merge input does, its blocks at
+/// Read `run`'s groups through a buffer of `buf` bytes as a rebuild does, its blocks at
 /// most `room` bytes, until it is exhausted or found corrupt.
 fn read(run: &[u8], shape: Shape, room: usize, buf: usize) -> (Vec<Group>, Next) {
     let header = header_len(WIDTHS.len());
@@ -294,7 +272,13 @@ fn read(run: &[u8], shape: Shape, room: usize, buf: usize) -> (Vec<Group>, Next)
             assert!(super::header(&b, shape.key, WIDTHS.len()).is_some());
             (c.pos, opened) = (header, true);
         }
-        match next(&b[c.pos..c.end], c.fetched < run.len() as u64, shape, room) {
+        match next(
+            &b[c.pos..c.end],
+            place(c),
+            c.fetched < run.len() as u64,
+            shape,
+            room,
+        ) {
             Next::Block(block) => {
                 out.extend(taken(&b[c.pos..], shape, block.n));
                 c.pos += block.len;
@@ -312,7 +296,7 @@ fn read(run: &[u8], shape: Shape, room: usize, buf: usize) -> (Vec<Group>, Next)
 }
 
 #[test]
-fn a_run_reads_whole_through_any_buffer_that_holds_a_longest_block() {
+fn a_segment_reads_whole_through_any_buffer_that_holds_a_longest_block() {
     for shape in shapes() {
         let groups = groups(shape, 300, 7, false);
         let longest = block_len(shape, MAX_KEY, 2 * sparse(3).len());
@@ -336,7 +320,7 @@ fn a_run_reads_whole_through_any_buffer_that_holds_a_longest_block() {
 }
 
 #[test]
-fn a_run_cut_inside_a_block_is_corrupt() {
+fn a_segment_cut_inside_a_block_is_corrupt() {
     let shape = shape(Key::Varies { max: MAX_KEY }, 0);
     let groups = groups(shape, 40, 2, false);
     let room = 3 * block_len(shape, MAX_KEY, 0);

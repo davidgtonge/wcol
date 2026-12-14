@@ -1,0 +1,119 @@
+# Partitioned spill
+
+Status: built 2026-12-13 (round six, step 2 of the CTO's order). It replaces sorted runs and
+their multiway merge. `src/spill.rs` holds the mechanism and its module docs; this records the
+decisions, the invariants the tests hold, and what is left.
+
+## What a spill is
+
+- A spill writes the table's groups as one run. It orders them by a 4-bit digit of each group's
+  hash, counting them into 16 partitions; it never sorts by key. Each partition's groups are one
+  segment of the run: a header, then blocks. Each block carries its groups' 8-byte hashes, so a
+  rebuild never hashes a key again.
+- Each partition keeps its segments, `(run, offset, bytes)`, and what pairs they hold
+  (`Shared`: none, one group's, or many groups').
+- Once the streams end, the resident groups spill too. Each partition is then rebuilt in the
+  emptied table, one at a time. Its segments are read a block at a time through one read
+  buffer, and their groups are upserted with the hashes they carry. The table is then output as
+  one that never spilled is.
+- A partition that fills the table splits, as a receiving table spills: 16 children by the next
+  4 bits. Its children are rebuilt before the partitions after it, depth first.
+
+## Termination
+
+- Levels 1 to 8 take the low 32 bits of the carried hash; the high bits pick the reducer.
+  Levels 9 to 16 take a second hash of the key (`key::rehash`, xxh3 with another seed).
+- Past level 16, more groups than the table holds share 64 bits of hash. The reducer fails
+  (`Error::Internal`) rather than loop.
+- Splitting parts groups; it cannot give one group more room. So nothing that one group
+  needs may end in a split:
+  - A column too narrow for a sum (two parts of a count that each fit a byte) widens in the
+    table the spill empties, before any row applies again (`refit`, from `sealed`). Left
+    narrow, the parts would spill each time they meet, and their partition would split to
+    the last level. Q13 and Q33 on full hits did exactly that before this was built. Each such
+    split widens a column for good, and a column has a few widths, so such splits end.
+  - A table of one group whose sketch arena is full repacks that group in place instead of
+    spilling. A one-group table cannot split, so `sketch_bytes` is at least twice the longest
+  row's sketches.
+- Tests: every key carrying one hash, numeric and 3,000-byte string keys, splits on the second
+  hash and matches the oracle (`keys_of_one_hash_split_on_their_second_hash_and_match_the_oracle`);
+  a group's parts summing past their width
+  (`a_group_whose_parts_sum_past_their_width_is_rebuilt`).
+
+## Pairs: ownership of a group is decided once
+
+Group-hash partitioning separates independent groups. Pair-hash partitioning separates one
+group's values, whose states must come back together before the group is output. So pair-hash
+partitioning never changes which partition outputs a group.
+
+- `(group, value)` pairs partition by their group's hash (`By::Group`). A partition holds every
+  pair of its groups and outputs those groups.
+- A partition splits by the pairs' own hash (`By::Key`) only when every one of its segments
+  records pairs of one and the same group. That is known from the whole partition's segments,
+  as they were written. What the table holds when it fills says nothing about segments not yet
+  read.
+- Each partition records how it was split (`Split.by`) and whether its folded group ends in it
+  or continues into a later one (`Fold`). Its children carry one folded group between them. The
+  last child rebuilt that holds any segment ends it (`settle_folds`); every other child
+  continues it. An empty child is never rebuilt, so it cannot end the group.
+- Under a rank, a partition is output in two passes: one over its table, which folds and
+  counts, and one over the groups the rank kept. Only the table's pass hands the carried group
+  on. A partition that carries a group holds that group alone, which a rank keeps in one round,
+  so no round folds a carried group twice.
+- A child holding a group other than the carried one fails the reducer. That check catches a
+  broken invariant; the invariant itself comes from the segment record above.
+- Pairs with no group parts (an ungrouped COUNT(DISTINCT)) are one group from the start, and
+  split by their own hash at the first spill.
+- Tests. For exact counts (numeric and string groups) and an exact count beside an
+  approx_count_distinct (`every_group_of_pairs_is_output_once_however_its_pairs_split`, and the
+  ungrouped `an_ungrouped_distinct_count_is_output_once_from_partitions_mostly_empty`), they
+  cover:
+  - a heavy group arriving first, last, and spread over three streams;
+  - tables of 3, 8 and 40 pairs;
+  - real hashes, and one hash for every key;
+  - medium groups whose pairs leave most children empty;
+  - unranked, and ranked by the distinct count.
+
+  Each test fails with the earlier bugs put back: a pair split chosen from the table, the fold
+  ended by the first child, and a rank's kept pass dropping the carried group.
+- Groups are compared across segments by their 64-bit hash. Two groups whose hashes collide in
+  one partition's segments would split by pair. The check above then fails the reducer; it
+  gives no wrong answer.
+
+## Corruption
+
+A segment's blocks are not in key order, so nothing ordered can catch a block copied or moved
+within a segment. Each block's check is therefore bound to its offset in the segment
+(`run::placed`). A block read at another place is corrupt
+(`a_block_read_at_another_place_in_its_segment_is_corrupt`, `a_corrupt_run_fails_the_reducer`).
+
+## Hosts
+
+- `Action::Read` names `until`, its segment's end. The Workers read-ahead (`createRunPrefetch`)
+  reads no further, since the reducer reads another run's segment next. So at most one chunk is
+  ahead, where a merge held one per run.
+- Runs are discarded once every partition is output.
+
+## Ranked output
+
+A ranked reducer cuts each partition's table as a table that never spilled is cut, so it
+outputs up to the rank's groups per partition. The finaliser cuts them again.
+
+## Removed
+
+Sorted runs, the spill's permutation sort and its 8-byte key prefixes, the merge heap and its
+workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
+(`FLOOR_MERGE_BLOCKS`, `Growth::Blocks`, `table::release`), the run limit and fan-in
+(`Config::max_runs`, `Config::fan_in`), and the record merge (`columns::record::merged`).
+
+## Left for later steps
+
+- The partition index (runs, partitions, segments) is outside `bytes_for`. It is a few hundred
+  bytes a spill, and `Reducer::index_bytes` reports it.
+- Each rebuilt partition flushes its own last output frame, about one part-full frame more a
+  partition.
+- A partition is rebuilt in the full table. Steps 4 and 5 hold partitions in RAM and size the
+  table apart from the budget.
+- A receiving reducer does not split a hot partition while receiving; only a rebuild splits.
+- A rebuild reads one segment at a time. Read-ahead across segments (the next segment's first
+  chunk) is not built.

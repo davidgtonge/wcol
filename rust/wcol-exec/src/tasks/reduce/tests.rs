@@ -105,16 +105,19 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
     summary
 }
 
-/// Unranked, `got` is every group. Ranked, it is `fetch` of them (all if fewer), and no group
-/// left out has a higher count than one kept; groups tied at the cutoff may go either way.
-/// Every group kept has its states in `all`.
+/// Unranked, `got` is every group. Ranked, it is at least `fetch` of them (all if fewer): a
+/// reducer that spilled sends the top of each partition it rebuilt, which the finaliser cuts
+/// again. No group left out has a higher count than the `fetch`th of those kept; groups tied at
+/// the cutoff may go either way. Every group kept has its states in `all`.
 fn keeps(all: &Summary, got: &Summary, run: Run) -> bool {
     let Some(rank) = run.rank.map(|r| r as usize) else {
         return got == all;
     };
-    let least = got.values().map(|stats| stats[rank].0).min().unwrap_or(0);
     let fetch = run.fetch.map_or(all.len(), |f| (f as usize).min(all.len()));
-    got.len() == fetch
+    let mut counts: Vec<_> = got.values().map(|stats| stats[rank].0).collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let least = counts.get(fetch.saturating_sub(1)).copied().unwrap_or(0);
+    got.len() >= fetch
         && got.iter().all(|(key, stats)| all.get(key) == Some(stats))
         && all
             .iter()
@@ -243,7 +246,7 @@ fn a_spilling_v2_reducer_sends_every_group() {
     let runs: std::collections::HashSet<_> = host.puts.iter().map(|p| &p.0).collect();
     assert!(
         runs.len() > 16,
-        "{} runs: the merge has more than one pass",
+        "{} runs: partitions rebuilt from many spills",
         runs.len()
     );
     assert!(host.reads > runs.len());

@@ -1,5 +1,5 @@
 //! WCOL's reducer: merges the partial aggregates arriving on many input streams into one
-//! partial, spilling sorted runs whenever its resident groups run out.
+//! partial, spilling partitions of its groups whenever its resident groups run out.
 //!
 //! Sans-I/O. The host calls [`step`] with an [`Event`] and performs the [`Action`] it returns:
 //! it lends input buffers with [`input_lend`], writes and reads spill runs, and sends output
@@ -15,23 +15,20 @@
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
 //!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
 //!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
-//! - `table`: resident groups. `runs`: committed spill runs, oldest first, but for a pass's
-//!   inputs, which it moves to the front.
+//! - `table`: resident groups. `runs`: committed spill runs. `partitions`: the groups spilled
+//!   and not yet output, by partition, each a segment of runs ([`spill`]). `rebuild`: the
+//!   partition being read back, and where.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
-//! allocates the first time a lent buffer cuts a frame. [`Reducer::new`] opens with less: a
-//! table of [`Config::start_groups`] groups, and no spill or merge blocks.
-//! [`Reducer::floor_bytes`] counts that table, and the fewest blocks a spill needs to finish:
-//! one to write and two to merge ([`FLOOR_MERGE_BLOCKS`]). When the table's part runs out,
-//! [`step`] asks the host for the bytes to grow it, about doubling up to the config's size
-//! ([`Action::Grow`]). It grows only when the host grants them, and spills when the host
-//! refuses or the part is already at that size. A host that grants every growth sees the
-//! spills of a reducer opened at full size. The spill block is allocated at the first spill.
-//! A merge pass asks the same way for the blocks to take [`Config::fan_in`] runs: refused, it
-//! merges the runs the blocks it holds take, in more passes. The groups still resident when the
-//! streams end stay in the table for the final pass; once the table is empty for good, its bytes
-//! hold merge blocks instead (`table::release`).
+//! allocates the first time a lent buffer cuts a frame, and its partitions' list of segments.
+//! [`Reducer::new`] opens with less: a table of [`Config::start_groups`] groups, and no spill
+//! block or read buffer. [`Reducer::floor_bytes`] counts that table, the spill block and the read
+//! buffer. When the table's part runs out, [`step`] asks the host for the bytes to grow it,
+//! about doubling up to the config's size ([`Action::Grow`]). It grows only when the host grants
+//! them, and spills when the host refuses or the part is already at that size. A host that
+//! grants every growth sees the spills of a reducer opened at full size. The spill block is
+//! allocated at the first spill, and the read buffer at the first rebuild.
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
 #![forbid(unsafe_code)]
 
@@ -67,7 +64,7 @@ pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, Part};
+use table::{upsert, Batch, Consumed, GroupTable, KeyForm, Part};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -95,17 +92,13 @@ pub struct Config {
     /// starts when a new group's key does not fit them. Only keys with a string part are held
     /// in an arena: packed keys take their length a group ([`Schema::packing`]).
     pub key_bytes: usize,
-    /// Bytes of resident sketches at most, at least a longest sketch of each
-    /// approx_count_distinct; a spill also starts when a row's sketches need more.
+    /// Bytes of resident sketches at most, at least twice a row's longest sketches: room for a
+    /// group's sketches and those a merge into them makes. A spill also starts when a row's
+    /// sketches need more.
     pub sketch_bytes: usize,
-    /// Bytes per spill write and per merge read: a run's header and a block of one longest
-    /// group (a longest key and a row) at least ([`Config::min_io_bytes`]).
+    /// Bytes per spill write and per segment read: a segment's header and a block of one
+    /// longest group (a longest key and a row) at least ([`Config::min_io_bytes`]).
     pub io_bytes: usize,
-    /// Runs merged at once, at least 2. More runs than this are merged in several passes.
-    pub fan_in: usize,
-    /// Runs that may exist at once, at least 2. Reaching it merges runs of like size before the
-    /// next spill.
-    pub max_runs: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
 }
@@ -115,10 +108,11 @@ pub struct Config {
 /// on it. Every output partial is labelled with it; inputs' own labels are ignored.
 ///
 /// A rank under a limit keeps only the `skip + fetch` first groups in rank order: the highest
-/// count first, then the tie order. It holds that many counts and keys to find them, and once
-/// groups spill, their records ([`Reducer::rank_bytes`]), which [`Reducer::bytes_for`] counts. A host whose budget that
-/// exceeds plans the reducer without the rank: the finalizer cuts the same groups, from more of
-/// them.
+/// count first, then the tie order. It holds that many counts and keys to find them, and for
+/// pairs, which fold as they are output, their records ([`Reducer::rank_bytes`]), which
+/// [`Reducer::bytes_for`] counts. A reducer that spilled cuts each partition so: it outputs up to
+/// that many groups a partition. A host whose budget the rank exceeds plans the reducer
+/// without it: the finalizer cuts the same groups, from more of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limit {
     pub skip: u64,
@@ -147,8 +141,7 @@ pub enum Event {
     },
     Done(Op),
     IoFailed(Op),
-    /// The host refused [`Action::Grow`] `op`: the table spills instead, or a pass merges the
-    /// runs its blocks take.
+    /// The host refused [`Action::Grow`] `op`: the table spills instead.
     Refused(Op),
 }
 
@@ -162,11 +155,13 @@ pub enum Action<'a> {
         run: u64,
         bytes: &'a [u8],
     },
-    /// Fill `buf` from spill run `run` at `offset`.
+    /// Fill `buf` from spill run `run` at `offset`. The reducer reads the run on from there up to
+    /// `until`, its segment's end, before it reads elsewhere: a host may read ahead that far.
     Read {
         op: Op,
         run: u64,
         offset: u64,
+        until: u64,
         buf: &'a mut [u8],
     },
     /// Send `frame` downstream: encode it where it goes, or read its groups in place.
@@ -180,17 +175,16 @@ pub enum Action<'a> {
         op: Op,
         run: u64,
     },
-    /// Delete spill run `run`: it has been merged and is never read again.
+    /// Delete spill run `run`: its groups have been output and it is never read again.
     Discard {
         op: Op,
         run: u64,
     },
-    /// Grant the bytes to grow the table's part that ran out, before it grows, or the merge
-    /// blocks a pass about to start takes its runs with (`docs/native-host.md` section 6).
-    /// `extra_bytes` stay with the reducer until it is dropped. `temporary_bytes`, the old
-    /// buffer a growth holds beside its new one, are free again once the step that grows
-    /// returns: the one [`Event::Done`] `op` is given to. [`Event::Refused`] spills instead, or
-    /// merges fewer runs a pass.
+    /// Grant the bytes to grow the table's part that ran out, before it grows
+    /// (`docs/native-host.md` section 6). `extra_bytes` stay with the reducer until it is
+    /// dropped. `temporary_bytes`, the old buffer a growth holds beside its new one, are free
+    /// again once the step that grows returns: the one [`Event::Done`] `op` is given to.
+    /// [`Event::Refused`] spills instead.
     Grow {
         op: Op,
         extra_bytes: usize,
@@ -271,8 +265,9 @@ pub enum Error {
     },
     NoSuchStream(usize),
     Aggregate(AggError),
-    /// A spill run read back holds a block whose check does not match or whose varying bytes
-    /// are not framed as a run's, groups out of key order, or ends partway through a block.
+    /// A spill run read back holds a segment whose header does not describe the schema's
+    /// columns, a block whose check does not match or whose key or sketch bytes are not framed
+    /// as a segment's, or a segment that ends partway through a block.
     CorruptRun(u64),
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
@@ -312,17 +307,13 @@ pub enum Invalid {
     DistinctWithoutValue,
     /// COUNT(DISTINCT)s of more than one column.
     DistinctColumns,
-    /// `fan_in` is below 2.
-    FanIn,
-    /// `max_runs` is below 2: merging needs two runs.
-    MaxRuns,
     /// `key_bytes` is below the longest key.
     KeyBytes,
     /// `key_bytes` is past what `u32` arena offsets reach.
     KeyArena,
     /// `io_bytes` is below [`Config::min_io_bytes`].
     IoBytes,
-    /// `sketch_bytes` is below a longest sketch of each aggregate that has one.
+    /// `sketch_bytes` is below twice a row's longest sketches.
     SketchBytes,
     /// An `emit` schema of pairs, of other key parts than the output's, or lacking one of its
     /// aggregates.
@@ -468,19 +459,24 @@ pub struct Reducer {
     /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth the host granted.
     held: usize,
-    /// The table's bytes when a finishing pass released it: what [`Reducer::stats`] reports
-    /// for a table that no longer holds them.
-    released: Option<table::TableMemory>,
+    /// Sealed runs, discarded once every partition is output.
     runs: Vec<Run>,
     next_run: u64,
+    /// Partitions spilled and not yet output, the next to rebuild last.
+    partitions: Vec<spill::Partition>,
+    /// The partitions the spills of the receiving reducer, or of the partition being rebuilt,
+    /// write, once the first of them created them.
+    target: Option<spill::Target>,
+    rebuild: Option<spill::Rebuild>,
+    /// How the folded group of the table being output ends, and the folded group a partition
+    /// left for the next (its key this many bytes, in `ws.folded`).
+    fold: spill::Fold,
+    carried: Option<usize>,
     /// The host has taken an output frame, so later ones carry no `passed_rows`.
     frame_sent: bool,
     phase: Phase,
     pending: Option<(Op, Io)>,
     next_op: u64,
-    /// Merge blocks the reducer may hold: its floor's, those the host granted, and those the
-    /// table's bytes hold once it is released. A pass allocates the ones it takes.
-    blocks: usize,
     ws: Workspace,
     /// With [`Config::emit`], each of its row words: the output row's word it takes, or none.
     emit_from: Option<Box<[Option<u32>]>>,
@@ -490,12 +486,12 @@ pub struct Reducer {
     bucket: Charge,
 }
 
-/// A pass: groups from `source`, in key order, into `sink`.
+/// An output pass: the table's groups from `source` into `sink`.
 #[derive(Clone, Copy)]
-struct Merge {
+struct Pass {
     source: Source,
     sink: Sink,
-    /// A group still taking contributions, in `ws.held` (its key this many bytes).
+    /// A group being put, in `ws.held` (its key this many bytes).
     held: Option<usize>,
     /// Groups in the sink's buffer, not yet sent.
     buffered: usize,
@@ -504,28 +500,12 @@ struct Merge {
 /// Where a pass's groups come from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// The first `inputs` runs, which [`spill::order_pass`] chose, and in a final pass the
-    /// resident groups, from `resident` in `ws.order`, sorted by key: the newest input, after
-    /// the runs on equal keys. The pass takes groups once every input's first read is in
-    /// (`opened` of them); `heap_len` of them have a group buffered. While a group is held,
-    /// `last` is the input of the group taken last, `inputs` for a resident group.
-    Runs {
-        inputs: usize,
-        opened: usize,
-        heap_len: usize,
-        resident: Option<usize>,
-        last: usize,
-    },
-    /// The resident groups, none of which spilled, in `ws.order` from `next`: pairs in key
-    /// order, so that each group's pairs fold, and groups in table order.
+    /// The table's groups, in `ws.order` from `next`: pairs in key order, so that each group's
+    /// pairs fold, and groups in table order.
     Table { next: usize },
-    /// The groups a ranked final pass over the first `inputs` runs kept, in `round`, from
-    /// `next`: their records in `ws.arena` ([`rank`]).
-    Kept {
-        next: usize,
-        round: rank::Round,
-        inputs: usize,
-    },
+    /// The groups a rank's round over the table kept, in `round`, from `next`: their records
+    /// in `ws.arena` ([`rank`]).
+    Kept { next: usize, round: rank::Round },
 }
 
 /// Sizes derived once from the config.
@@ -585,68 +565,54 @@ struct Run {
 #[derive(Clone, Copy)]
 enum Phase {
     Receiving,
-    /// Waiting for the host to grant the merge blocks of a pass, which then takes the runs the
-    /// blocks it holds take, and continues `then`.
-    Opening {
-        then: Then,
-    },
-    /// Writing the resident groups, in `ws.order`, as `run`; `written` are committed.
+    /// Writing the resident groups, by partition in `ws.order`, as `run`; `written` are
+    /// committed.
     Spilling {
         run: Run,
         written: usize,
         then: Then,
+        widen: Option<Widen>,
     },
-    Merging(Merge),
-    /// Waiting for `run` to be sealed; then `after` releases what the run now holds.
+    /// Waiting for `run` to be sealed; then the groups it holds are released, the column the
+    /// spill was for, if any, widens in the emptied table, and the reducer goes on as `then`.
     Sealing {
         run: Run,
-        after: AfterSeal,
-    },
-    /// Discarding the `left` runs at the front, which the last pass merged; then continuing
-    /// `then`.
-    Discarding {
-        left: usize,
         then: Then,
+        widen: Option<Widen>,
     },
+    /// Reading a partition's segments back into the table ([`Reducer::rebuild`]).
+    Rebuilding,
+    /// Outputting the table's groups.
+    Outputting(Pass),
+    /// Discarding every run, the first first.
+    Discarding,
     /// Sending the End frame (after an empty partial if no frame has been sent).
     Closing,
     Finished,
     Failed(Error),
 }
 
-#[derive(Clone, Copy)]
-enum AfterSeal {
-    /// Clear the resident groups, then continue `then`.
-    Spill(Then),
-    /// Discard the pass's `inputs` runs, at the front, then continue `then`.
-    Pass { inputs: usize, then: Then },
-}
-
-/// What a reducer does once a spill or pass is done.
+/// What a reducer does once a spill is done.
 #[derive(Clone, Copy)]
 enum Then {
-    /// Take input again: a pass while receiving makes room for the full table to spill.
+    /// Take input again.
     Receive,
-    /// Merge the runs into the output, the resident groups beside them from memory.
+    /// Read on in the partition being rebuilt.
+    Rebuild,
+    /// Rebuild the next partition: the spill took the last groups of the input, or of a
+    /// partition that split.
     Finish,
 }
 
-/// Where a pass puts its groups.
+/// Where a pass puts its groups: output frames, or a rank's round. `folded` is the group the
+/// held pairs fold into, in `ws.folded` (its key this many bytes).
 #[derive(Clone, Copy)]
-enum Sink {
-    /// A new run, the block being written for it in `ws.spill`, and what the pass makes room
-    /// for: resuming receiving, or finishing.
-    Run {
-        run: Run,
-        fill: run::Fill,
-        then: Then,
-    },
-    /// The final pass's output. Only it folds pairs: `folded` is the group the held pairs fold
-    /// into, in `ws.folded` (its key this many bytes).
-    Output { stage: Stage, folded: Option<usize> },
+struct Sink {
+    stage: Stage,
+    folded: Option<usize>,
 }
 
-/// What the final pass does with its groups.
+/// What an output pass does with its groups.
 #[derive(Clone, Copy)]
 enum Stage {
     /// A round of a ranked output: each group is offered to `ws.kept`, which keeps the records
@@ -654,16 +620,6 @@ enum Stage {
     Counts { round: rank::Round },
     /// Output frames of every group.
     Frames,
-}
-
-impl Sink {
-    /// The group pairs fold into, if one is held; a run's pairs are never folded.
-    fn folded(self) -> Option<usize> {
-        match self {
-            Sink::Run { .. } => None,
-            Sink::Output { folded, .. } => folded,
-        }
-    }
 }
 
 /// An operation, carrying what its completion advances by.
@@ -675,11 +631,12 @@ enum Io {
         len: usize,
         groups: usize,
     },
-    /// Into merge input `cursor`'s block, after the `keep` bytes left from its last block.
+    /// Into the read buffer, after the `keep` bytes left from its last block; its segment ends
+    /// at `until`.
     Read {
         run: u64,
         offset: u64,
-        cursor: usize,
+        until: u64,
         keep: usize,
         len: usize,
     },
@@ -711,14 +668,7 @@ enum Growth {
     Table { part: Part, to: usize },
     /// A column of the table's states, to hold what a row needs.
     Widen(Widen),
-    /// The merge blocks the reducer may hold, to this many.
-    Blocks(usize),
 }
-
-/// Merge blocks in [`Reducer::floor_bytes`]: the fewest a pass merges with, two runs into one,
-/// so that a reducer whose every growth is refused still finishes, in more passes. With the
-/// spill block, three blocks of [`Config::io_bytes`].
-pub const FLOOR_MERGE_BLOCKS: usize = 2;
 
 /// A group a pass holds while it takes contributions: its key, its row, and its sketches.
 /// When a merge finds `sketches` full, the group's sketches move to `spare`, which then holds
@@ -753,9 +703,9 @@ fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
 }
 
 struct Workspace {
-    /// A decoded slice of the pending frame, its keys and sketches in the frame; in the final
-    /// merge, the groups of the next output frame, their keys in `keys` and sketches in `sink`.
-    /// At most `frame_rows` rows, laid out as a [`Batch`].
+    /// A decoded slice of the pending frame or of a segment's block, its keys and sketches
+    /// where they lie; in an output pass, the groups of the next output frame, their keys in
+    /// `keys` and sketches in `sink`. At most `frame_rows` rows, laid out as a [`Batch`].
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     hashes: Box<[u64]>,
@@ -763,40 +713,39 @@ struct Workspace {
     /// The groups of a decoded slice's rows ([`upsert`]).
     ids: Box<[u32]>,
     sink: Arena,
-    /// Resident group ids, [`spill::ORDER_WORDS`] words a group: sorted by key while spilling and
-    /// to output pairs, in table order to output groups.
+    /// Resident group ids, [`spill::ORDER_WORDS`] words a group: by partition while spilling,
+    /// sorted by key to output pairs, in table order to output groups.
     order: Box<[u32]>,
-    /// One spill write: a block, after its run's header for a run's first. Empty until the
-    /// first spill.
+    /// Where each partition's groups start in `order` while spilling, its segment in the run
+    /// being written, and the group its pairs share.
+    bounds: [usize; spill::FAN + 1],
+    starts: [u64; spill::FAN],
+    shared: [spill::Shared; spill::FAN],
+    /// One spill write: a block, after its segment's header for a segment's first. Empty until
+    /// the first spill.
     spill: Box<[u8]>,
-    /// One read buffer per merge input, holding a longest block. Empty until the first spill.
-    merge: Box<[u8]>,
-    /// The merge's current group.
+    /// The read buffer, holding a segment's header and a longest block. Empty until the first
+    /// rebuild.
+    read: Box<[u8]>,
+    /// The group a pass puts.
     held: Group,
-    /// The group a final pass folds pairs into. Empty unless rows are pairs.
+    /// The group an output pass folds pairs into. Empty unless rows are pairs.
     folded: Group,
-    /// The row of the run's group being merged; its sketches stay in its block.
+    /// A group's row: a resident one's to output or spill.
     record: Box<[u64]>,
-    /// A group's states end to end: a run's at its widths ([`run::state`]), a rank's as its
+    /// A group's states end to end: a segment's at its widths ([`run::state`]), a rank's as its
     /// row's words ([`rank::put_words`]).
     state: Box<[u8]>,
-    /// The widths of each merge input's run, then of the run being written: one byte a column
-    /// ([`columns::Layout::put_state`]). Meaningful only while spilling or merging.
+    /// The widths of the segment being read, then of the run being written: one byte a column
+    /// ([`columns::Layout::put_state`]).
     widths: Box<[u8]>,
-    /// What the groups of each merge input's run hold, then the run being written's.
-    shapes: Box<[run::Shape]>,
     /// An output row padded to [`Config::emit`]. Empty without one.
     padded: Box<[u64]>,
-    /// Each merge input's place in its run, one per run in the pass. Meaningful only while
-    /// merging.
-    inputs: Box<[run::Cursor]>,
-    /// While merging, the inputs with a group buffered, as a min-heap of their next keys
-    /// (oldest run first on ties); its length is [`Merge::heap_len`].
-    heap: Box<[spill::Entry]>,
     /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
     top: Box<[u64]>,
-    /// The first groups in rank order of a ranked final pass, and their records' arena: their
-    /// counts, and where their records lie in `arena` ([`rank`]). Empty without a rank.
+    /// The first groups in rank order of a rank's round over folded pairs, and their records'
+    /// arena: their counts, and where their records lie in `arena` ([`rank`]). Empty without a
+    /// rank.
     kept: Box<[rank::Kept]>,
     arena: Box<[u8]>,
 }
@@ -819,8 +768,8 @@ impl Config {
         frame::least_bytes(self.written())
     }
 
-    /// The least `io_bytes` for `schema`: a run's header and a block of one longest group,
-    /// every column at its widest, which a run's first read holds.
+    /// The least `io_bytes` for `schema`: a segment's header and a block of one longest group,
+    /// every column at its widest, which a segment's first read holds.
     pub fn min_io_bytes(schema: &Schema) -> usize {
         let layout = schema.columns();
         let shape = run::Shape {
@@ -839,31 +788,25 @@ impl Config {
 
 impl Reducer {
     /// The most bytes a reducer of `config` holds: its table grown to the config's size, its
-    /// spill and merge blocks, and the old buffer a part holds while it grows. A host whose
+    /// spill block and read buffer, and the old buffer a part holds while it grows. A host whose
     /// buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a cut frame, which
     /// one that lends whole frames never allocates ([`stream`]). Fails exactly as
     /// [`Reducer::new`] would before it allocates: a host can check a config against its
     /// memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        bytes(
-            config,
-            &d,
-            d.most_held,
-            growth_bytes(config)?,
-            config.fan_in,
-        )
+        bytes(config, &d, d.most_held, growth_bytes(config)?)
     }
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
     /// buffers, but its table at the size it opens with, every column of its states at its
-    /// widest so that it holds any row, and [`FLOOR_MERGE_BLOCKS`] merge blocks. Each growth past it is granted ([`Action::Grow`]), so a host that grants every
-    /// one holds at most [`bytes_for`].
+    /// widest so that it holds any row. Each growth past it is granted ([`Action::Grow`]), so a
+    /// host that grants every one holds at most [`bytes_for`].
     ///
     /// [`bytes_for`]: Reducer::bytes_for
     pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
-        bytes(config, &d, floor_held(config)?, 0, FLOOR_MERGE_BLOCKS)
+        bytes(config, &d, floor_held(config)?, 0)
     }
 
     /// The old buffer a growth or a widening of `config`'s table holds beside its new one, at
@@ -874,8 +817,7 @@ impl Reducer {
 
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
     /// [`Reducer::floor_bytes`] alike: `keep` counts to cut resident groups, and `keep` groups
-    /// with their records' arena for a final pass over complete ones ([`rank`]). 0 without a
-    /// cut.
+    /// with their records' arena to cut folded pairs ([`rank`]). 0 without a cut.
     pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
         let per_group = size_of::<u64>() + size_of::<rank::Kept>();
         match dims(config)?.rank {
@@ -888,7 +830,7 @@ impl Reducer {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
         let growth = growth_bytes(&config)?;
-        bytes(&config, &dims, dims.most_held, growth, config.fan_in)?;
+        bytes(&config, &dims, dims.most_held, growth)?;
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
@@ -905,17 +847,17 @@ impl Reducer {
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
+            bounds: [0; spill::FAN + 1],
+            starts: [0; spill::FAN],
+            shared: [spill::Shared::Empty; spill::FAN],
             spill: Box::default(),
-            merge: Box::default(),
+            read: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,
             folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             state: filled(8 * rw, 0)?,
-            widths: filled((config.fan_in + 1) * s.columns().columns(), 0)?,
-            shapes: filled(config.fan_in + 1, s.run_shape(&[]))?,
+            widths: filled(2 * s.columns().columns(), 0)?,
             padded: filled(padded_words(&config), 0)?,
-            inputs: filled(config.fan_in, run::Cursor::default())?,
-            heap: filled(config.fan_in, spill::Entry::default())?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
             kept: filled(dims.rank.map_or(0, |rank| rank.keep), rank::Kept::default())?,
             arena: filled(dims.rank.map_or(0, |rank| rank.arena), 0)?,
@@ -928,15 +870,17 @@ impl Reducer {
             passed_rows: 0,
             table,
             held: floor_held(&config)?,
-            released: None,
-            // One more than the limit: a pass registers its new run before discarding its inputs.
-            runs: vec_with(config.max_runs + 1)?,
+            runs: Vec::new(),
             next_run: 0,
+            partitions: Vec::new(),
+            target: None,
+            rebuild: None,
+            fold: spill::Fold::Ends,
+            carried: None,
             frame_sent: false,
             phase: Phase::Receiving,
             pending: None,
             next_op: 0,
-            blocks: FLOOR_MERGE_BLOCKS,
             ws,
             emit_from: emit_from(&config)?,
             stats: ReduceStats::default(),
@@ -947,8 +891,16 @@ impl Reducer {
         })
     }
 
+    /// The bytes of the index of what the reducer spilled, which [`Reducer::bytes_for`] leaves
+    /// out: its runs, and each partition's segments, one a partition a spill. A few hundred bytes
+    /// a spill, beside the megabytes a spill writes; while a list grows, its old buffer beside
+    /// its new one.
+    pub fn index_bytes(&self) -> usize {
+        spill::index_bytes(self)
+    }
+
     pub fn stats(&self) -> ReduceStats {
-        let mut table = self.released.unwrap_or_else(|| self.table_memory());
+        let mut table = self.table_memory();
         table.order = table::Bytes {
             allocated: 4 * self.ws.order.len() as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
@@ -1051,7 +1003,7 @@ fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
     (
         groups,
         share(config.key_bytes, s.max_key_bytes()),
-        share(config.sketch_bytes, s.max_sketch_bytes()),
+        share(config.sketch_bytes, 2 * s.max_sketch_bytes()),
     )
 }
 
@@ -1096,7 +1048,7 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     };
     if to <= have {
         *r.stats.spill.at_size.of(part) += 1;
-        return spill::start_spill(r, Then::Receive);
+        return spill::no_room(r, part, resume(r));
     }
     let (t, packing) = (&r.table, r.config.schema.packing());
     let temporary = old_buffer(part, have, t.states().largest(), packing)
@@ -1127,7 +1079,10 @@ fn held_at(r: &Reducer, part: Part, to: usize) -> Result<usize, ConfigError> {
 /// Ask the host for the bytes to widen a column of the table's states to hold the row a merge
 /// stopped at ([`Consumed::Narrow`]), the old column held beside the new while it is copied;
 /// spill when the wider table would hold more than [`most_held`]. An empty table [`refit`]s
-/// instead: so a spill, at the most or refused, lets the row apply.
+/// instead, and so does the table a spill, at the most or refused, empties: the column is wide
+/// before the row applies again. Were it left narrow, a group whose parts each fit it but whose
+/// sum does not would spill each time they meet, and a rebuild would split their partition
+/// until its hash ran out.
 fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if r.table.is_empty() {
         return refit(r, w);
@@ -1135,7 +1090,7 @@ fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     let need = widened_held(r, w, r.table.capacity(Part::Groups))?;
     if need > r.dims.most_held {
         r.stats.spill.at_size.widen += 1;
-        return spill::start_spill(r, Then::Receive);
+        return spill::start_spill(r, resume(r), Some(w));
     }
     let temporary = r.table.states().column_bytes(w.column);
     issue(
@@ -1165,7 +1120,7 @@ fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
 /// the reducer holds, the table first gives up the fewest groups that make it fit, its key and
 /// sketch arenas kept. Only when those leave too little at its opening groups does it reopen
 /// at its opening size, which the floor holds at any widths.
-fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
+pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     let have = r.table.capacity(Part::Groups);
     let fits = |groups| Ok::<_, Error>(widened_held(r, w, groups)? <= r.held);
     if fits(have)? {
@@ -1318,16 +1273,9 @@ fn floor_held(config: &Config) -> Result<usize, ConfigError> {
 }
 
 /// The bytes a reducer of `config`, whose derived sizes are `d`, holds with `held` bytes of
-/// its table and `ws.order` ([`held`]), `growth` bytes of a growing part's old buffer and
-/// `merge_blocks`: the total of every buffer at its largest, each counted where it is
-/// allocated.
-fn bytes(
-    config: &Config,
-    d: &Dims,
-    held: usize,
-    growth: usize,
-    merge_blocks: usize,
-) -> Result<usize, ConfigError> {
+/// its table and `ws.order` ([`held`]) and `growth` bytes of a growing part's old buffer: the
+/// total of every buffer at its largest, each counted where it is allocated.
+fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize, ConfigError> {
     let s = &config.schema;
     let parts = [
         (config.inputs, size_of::<StreamState>()),
@@ -1346,18 +1294,9 @@ fn bytes(
         (padded_words(config), 8 + size_of::<Option<u32>>()),
         (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
-        // The merge blocks and the spill block.
-        (add(merge_blocks, 1)?, config.io_bytes),
-        (add(config.max_runs, 1)?, size_of::<Run>()),
-        (
-            config.fan_in,
-            size_of::<run::Cursor>() + size_of::<spill::Entry>(),
-        ),
-        // Each run's widths and shape, the merge's inputs' and the one written.
-        (
-            add(config.fan_in, 1)?,
-            s.columns().columns() + size_of::<run::Shape>(),
-        ),
+        // The spill block and the read buffer, and the widths of each.
+        (2, config.io_bytes),
+        (2, s.columns().columns()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<rank::Kept>()),
         (1, d.rank.map_or(0, |rank| rank.arena)),
@@ -1386,12 +1325,6 @@ fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError
 /// The config's checks and the sizes derived from it.
 fn dims(config: &Config) -> Result<Dims, ConfigError> {
     let invalid = ConfigError::Invalid;
-    if config.fan_in < 2 {
-        return Err(invalid(Invalid::FanIn));
-    }
-    if config.max_runs < 2 {
-        return Err(invalid(Invalid::MaxRuns));
-    }
     // No `groups` is refused as `Groups`, by the table's own check.
     if config.groups > 0 && !(1..=config.groups).contains(&config.start_groups) {
         return Err(invalid(Invalid::StartGroups));
@@ -1404,7 +1337,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.io_bytes < Config::min_io_bytes(s) {
         return Err(invalid(Invalid::IoBytes));
     }
-    if config.sketch_bytes < s.max_sketch_bytes() {
+    if config.sketch_bytes < 2 * s.max_sketch_bytes() {
         return Err(invalid(Invalid::SketchBytes));
     }
     let limit = &config.limit;
@@ -1589,34 +1522,27 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
             let Io::Grow { growth, .. } = io else {
                 return Err(Error::Io(op));
             };
-            match (growth, r.phase) {
-                (Growth::Table { part, .. }, _) => {
+            match growth {
+                Growth::Table { part, .. } => {
                     *r.stats.spill.refused.of(part) += 1;
-                    spill::start_spill(r, Then::Receive)?;
+                    spill::no_room(r, part, resume(r))?;
                 }
-                (Growth::Widen(_), _) => {
+                Growth::Widen(w) => {
                     r.stats.spill.refused.widen += 1;
-                    spill::start_spill(r, Then::Receive)?;
-                }
-                (Growth::Blocks(_), Phase::Opening { then }) => {
-                    r.stats.spill.blocks_refused += 1;
-                    match then {
-                        // Kept beside the blocks held, the resident groups would cost a pass
-                        // for every few runs. Spilled, their table's bytes hold the blocks
-                        // instead. At the run limit, a pass with the blocks held makes room.
-                        Then::Finish if !r.table.is_empty() && r.runs.len() < r.config.max_runs => {
-                            spill::start_spill(r, then)?
-                        }
-                        _ => spill::open_pass(r, then)?,
-                    }
-                }
-                (Growth::Blocks(_), _) => {
-                    return Err(Error::Internal("merge blocks out of a pass"))
+                    spill::start_spill(r, resume(r), Some(w))?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// What a spill the table needs goes on with: the input, or the partition being rebuilt.
+fn resume(r: &Reducer) -> Then {
+    match r.phase {
+        Phase::Rebuilding => Then::Rebuild,
+        _ => Then::Receive,
+    }
 }
 
 /// Record a completed operation. The phase cannot change while an operation is pending, so
@@ -1627,56 +1553,30 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             *written += groups;
             run.bytes += len as u64;
         }
-        (
-            Phase::Merging(Merge {
-                sink: Sink::Run { run, fill, .. },
-                buffered,
-                ..
-            }),
-            Io::Write { len, .. },
-        ) => {
-            // A pass's write takes its whole block.
-            run.bytes += len as u64;
-            (*fill, *buffered) = (fill.after(), 0);
+        (Phase::Rebuilding, Io::Read { keep, len, .. }) => {
+            let b = r
+                .rebuild
+                .as_mut()
+                .ok_or(Error::Internal("a read for no rebuild"))?;
+            spill::read_done(b, keep, len);
         }
-        (
-            Phase::Merging(m),
-            Io::Read {
-                cursor, keep, len, ..
-            },
-        ) => {
-            let mut m = *m;
-            r.ws.inputs[cursor] = run::after_read(r.ws.inputs[cursor], keep, len);
-            spill::push_input(r, &mut m, cursor)?;
-            r.phase = Phase::Merging(m);
-        }
-        (Phase::Merging(m), Io::Output { .. }) => {
+        (Phase::Outputting(m), Io::Output { .. }) => {
             m.buffered = 0;
             r.ws.sink.clear();
             r.frame_sent = true;
         }
-        (&mut Phase::Sealing { run, after }, Io::Seal { .. }) => spill::sealed(r, run, after)?,
-        (Phase::Discarding { left, .. }, Io::Discard { .. }) => {
-            r.runs.remove(0);
-            *left -= 1;
+        (&mut Phase::Sealing { run, then, widen }, Io::Seal { .. }) => {
+            spill::sealed(r, run, then, widen)?
         }
-        (Phase::Receiving, Io::Grow { growth, extra, .. }) => {
+        (Phase::Discarding, Io::Discard { .. }) => {
+            r.runs.remove(0);
+        }
+        (Phase::Receiving | Phase::Rebuilding, Io::Grow { growth, extra, .. }) => {
             r.held += extra;
             match growth {
                 Growth::Table { part, to } => grow(r, part, to)?,
                 Growth::Widen(w) => widen(r, w)?,
-                Growth::Blocks(_) => return Err(Error::Internal("merge blocks while receiving")),
             }
-        }
-        (
-            &mut Phase::Opening { then },
-            Io::Grow {
-                growth: Growth::Blocks(blocks),
-                ..
-            },
-        ) => {
-            r.blocks = blocks;
-            spill::open_pass(r, then)?;
         }
         (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
         (Phase::Closing, Io::End) => r.phase = Phase::Finished,
@@ -1694,23 +1594,27 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                     return Ok(());
                 }
             }
-            // Entered only with its grant pending, and left when the grant is answered.
-            Phase::Opening { .. } => return Err(Error::Internal("a pass waits for no grant")),
-            Phase::Spilling { run, written, then } => {
+            Phase::Spilling {
+                run,
+                written,
+                then,
+                widen,
+            } => {
                 r.charge(Charge::Other);
-                spill::spill(r, run, written, then)?;
+                spill::spill(r, run, written, then, widen)?;
             }
-            Phase::Merging(m) => {
+            Phase::Rebuilding => spill::rebuild(r)?,
+            Phase::Outputting(m) => {
                 r.charge(Charge::Finalize);
-                spill::merge(r, m)?;
+                spill::output_step(r, m)?;
             }
             Phase::Sealing { run, .. } => {
                 r.charge(Charge::Other);
                 issue(r, Io::Seal { run: run.id });
             }
-            Phase::Discarding { left, then } => {
+            Phase::Discarding => {
                 r.charge(Charge::Other);
-                spill::discard(r, left, then)?;
+                spill::discard(r);
             }
             Phase::Closing => {
                 r.charge(Charge::Output);
@@ -1739,7 +1643,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
                 Io::Read {
                     run,
                     offset,
-                    cursor,
+                    until,
                     keep,
                     len,
                 },
@@ -1748,7 +1652,8 @@ fn action(r: &mut Reducer) -> Action<'_> {
             op,
             run,
             offset,
-            buf: &mut r.ws.merge[cursor * r.config.io_bytes + keep..][..len],
+            until,
+            buf: &mut r.ws.read[keep..][..len],
         },
         (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
         (_, Some((op, Io::Discard { run }))) => Action::Discard { op, run },
@@ -1884,9 +1789,25 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         sketches: f.header.sketches(payload),
     };
     let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let consumed =
+        upsert(&mut r.table, batch, KeyForm::Canonical, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let applied = upserted(r, consumed, before, to - from)?;
+    r.frame = Some(PendingFrame {
+        next: f.next + applied,
+        ..f
+    });
+    make_room(r, consumed)
+}
+
+/// The rows of `rows` an upsert applied to the table, which held `before` groups, counted.
+pub(crate) fn upserted(
+    r: &mut Reducer,
+    consumed: Consumed,
+    before: usize,
+    rows: usize,
+) -> Result<usize, Error> {
     let applied = match consumed {
-        Consumed::All => to - from,
+        Consumed::All => rows,
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
         // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
         Consumed::Full(0, _) if r.table.is_empty() => {
@@ -1897,11 +1818,12 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let new = r.table.len().saturating_sub(before);
     r.stats.new_groups += new as u64;
     r.stats.old_groups += applied.saturating_sub(new) as u64;
-    r.frame = Some(PendingFrame {
-        next: f.next + applied,
-        ..f
-    });
-    // An empty table takes any row, so a spill lets the frame advance.
+    Ok(applied)
+}
+
+/// Make room for the row an upsert stopped at: grow the table, widen a column, or spill. An
+/// empty table takes any row, so a spill lets the rows advance.
+pub(crate) fn make_room(r: &mut Reducer, consumed: Consumed) -> Result<(), Error> {
     match consumed {
         Consumed::All => Ok(()),
         Consumed::Full(_, part) => ask_to_grow(r, part),
@@ -1931,8 +1853,8 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
     Ok(())
 }
 
-/// Every stream has ended: output the resident groups, or merge every run and them into the
-/// output.
+/// Every stream has ended: output the resident groups, or, once groups spilled, spill them too
+/// and rebuild each partition.
 fn finish(r: &mut Reducer) -> Result<(), Error> {
     r.charge(Charge::Other);
     let schema = &r.config.schema;
@@ -1951,12 +1873,12 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
             sketches: &[],
         };
         // Empty states fit any widths.
-        upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
+        upsert(&mut r.table, one, KeyForm::Canonical, &mut ws.ids).map_err(Error::Aggregate)?;
     }
-    if r.runs.is_empty() {
-        spill::output_table(r);
-    } else {
-        spill::start_pass(r, Then::Finish)?;
+    match (r.target, r.table.is_empty()) {
+        (None, _) => spill::output_table(r),
+        (Some(_), false) => spill::start_spill(r, Then::Finish, None)?,
+        (Some(_), true) => spill::next_partition(r),
     }
     Ok(())
 }
@@ -2111,10 +2033,8 @@ mod tests {
                             start_groups: start.clamp(1, groups),
                             growth_factor: 2,
                             key_bytes: key * arena,
-                            sketch_bytes: sketch * arena,
+                            sketch_bytes: 2 * sketch * arena,
                             io_bytes: Config::min_io_bytes(&schema),
-                            fan_in: 2,
-                            max_runs: 2,
                             limit: Limit::default(),
                         };
                         let full = Config {

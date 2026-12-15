@@ -85,19 +85,20 @@ curl -X POST "$WCOL_BASE_URL/jobs" \
 
 WCOL is a research project, not a product. It plans one source table per query: joins and window functions are not supported.
 
-Of ClickBench's 43 queries (numbered Q0–Q42), 33 run, and `npm run clickbench:local` checks them against DuckDB (as does `npm run clickbench:cloudflare` with `CLICKBENCH_TSV=1`). They are listed in `scripts/clickbench-queries.tsv`, beside extra non-ClickBench probes. The planner does not support seven:
+Of ClickBench's 43 queries (numbered Q0–Q42), 34 run, and `npm run clickbench:local` checks them against DuckDB (as does `npm run clickbench:cloudflare` with `CLICKBENCH_TSV=1`). They are listed in `scripts/clickbench-queries.tsv`, beside extra non-ClickBench probes. Q17 has `LIMIT` without `ORDER BY`, so any ten groups are a right answer: its rows are checked as ten distinct groups, each with DuckDB's count (`scripts/clickbench-oracle.ts`), which needs DuckDB on the same file, so on full hits, whose DuckDB answers are cached, it goes unchecked. The planner refuses nine:
 
 | Query | Missing |
 |---|---|
 | Q18 | `extract(minute FROM ...)` |
+| Q21, Q22 | `MIN` of a string column |
 | Q27 | `length()`, `HAVING` |
-| Q28 | `REGEXP_REPLACE`, `length()`, `HAVING` |
-| Q34 | a constant in the `SELECT` list (`SELECT 1, URL, ...`) |
+| Q28 | `REGEXP_REPLACE`, `length()`, `HAVING`, `MIN` of a string column |
+| Q34 | a constant group key (`SELECT 1, URL, ... GROUP BY 1, URL`) |
 | Q35 | arithmetic on a group key (`GROUP BY ClientIP - 1, ...`) |
 | Q39 | `CASE WHEN` |
 | Q42 | `DATE_TRUNC` |
 
-Q17, Q21 and Q22 plan but are not in the checked list: Q17 has `LIMIT` without `ORDER BY`, so any ten groups are a correct answer, and Q21 and Q22 (`MIN` of a string column) are not yet checked.
+Q18, Q35 and Q42 are in the TSV, where the Cloudflare ladder checks that they are refused; the other six are left out of it.
 
 Contributors, human or AI, should read [AGENTS.md](AGENTS.md), which sets out how the code is meant to be structured.
 

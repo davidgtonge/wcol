@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use jobs::{hits_subset_path, same_answer, BATCH_ROWS};
+use jobs::{any_rows_at_limit, hits_subset_path, same_answer, BATCH_ROWS};
 use serde_json::Map;
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on};
 use wcol::run_native::{check_budget, Executor, Source, Threads};
@@ -134,6 +134,9 @@ fn clickbench_answers_match_run_native_on_one_two_and_four_processes() {
         let nodes = processes * 2;
         for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
             let sql = sql.trim().trim_end_matches(';');
+            if any_rows_at_limit(sql) {
+                continue;
+            }
             let body = json_body("hits", sql, ROW_CAP, &Map::new());
             let request = request(&body, &footer, nodes);
             let Ok(job) = plan(&request) else {

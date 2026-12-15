@@ -160,6 +160,14 @@ pub fn json_rows(json: &str, sorted: bool) -> Vec<String> {
     rows
 }
 
+/// Whether any `LIMIT` rows of `sql`'s answer are a right one: a LIMIT with no ORDER BY, as
+/// ClickBench's Q17. Two runs may keep different rows, so their answers are not compared; the
+/// ClickBench ladder checks such rows as members of DuckDB's (`scripts/clickbench-oracle.ts`).
+pub fn any_rows_at_limit(sql: &str) -> bool {
+    let sql = sql.to_lowercase();
+    sql.contains(" limit ") && !sql.contains(" order by ")
+}
+
 /// Whether two answers have the same rows, in order when `ordered`: integers exactly, floats
 /// within a relative 1e-9, as float sums differ in their last bits when scans add in another
 /// order.

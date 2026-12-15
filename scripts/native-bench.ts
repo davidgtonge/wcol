@@ -24,7 +24,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
-import { duckSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
+import { duckSql, expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
 
 type Pipeline = {
@@ -194,8 +194,8 @@ for (const query of reported) {
   const sql = sqlOf.get(query.name);
   assert(sql !== undefined, `native_bench answered ${query.name}, which was not asked`);
   const oracle = oracleFor(sql);
-  const expected = await duck(oracle.sql);
   const ours = asText(query.answer.rows);
+  const expected = await duck(expectedSql(oracle, ours));
   if (query.answer.truncated || !rowsMatch(ours, expected, oracle)) {
     const why = query.answer.truncated ? "answer truncated" : `${JSON.stringify(ours).slice(0, 300)} vs DuckDB ${JSON.stringify(expected).slice(0, 300)}`;
     outcomes.push({ name: query.name, status: "wrong", why });

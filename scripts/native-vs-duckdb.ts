@@ -274,8 +274,9 @@ for (const query of queries) {
     if (wcol.killed?.startsWith("free disk")) break;
     continue;
   }
+  // A members oracle names our answer's groups, so it is never cached: such a query is uncached.
   const oracle = oracleFor(query.sql);
-  const expected = cachedAnswer(oracle.sql);
+  const expected = oracle.kind === "answer" ? cachedAnswer(oracle.sql) : undefined;
   const verdict = expected === undefined ? "uncached" : rowsMatch(asText(report.answer.rows), expected, oracle) ? "match" : "differs";
   type Run = {
     ms: number;

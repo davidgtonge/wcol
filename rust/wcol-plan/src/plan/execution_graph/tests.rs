@@ -308,9 +308,9 @@ fn the_reducer_accepts_every_clickbench_reducer() {
     // and approx distinct's sketches (A2 to A4) included. A job's scans all combine
     // (`build_ops`), so their reducers read partials.
     let mut expected = vec![
-        "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q30",
-        "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5", "S2", "S3",
-        "S4", "S7", "S10", "A2", "A3", "A4",
+        "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q17",
+        "Q30", "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5",
+        "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
     ];
     expected.sort_unstable();
     assert_eq!(accepted, expected);

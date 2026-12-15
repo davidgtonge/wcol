@@ -17,7 +17,7 @@ import path from "node:path";
 import { Miniflare } from "miniflare";
 import { buildWorkers, coordinatorOut, distDir, nodeOut } from "./build-workers.ts";
 import { tsvQueries, UNSUPPORTED } from "./clickbench-catalog.ts";
-import { oracleFor, rowsMatch } from "./clickbench-oracle.ts";
+import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, scheduleOf, waitForJob } from "./harness.ts";
 
 const parquet = process.argv[2] ?? path.join(ROOT, "data/hits_subset_500k.parquet");
@@ -258,7 +258,7 @@ try {
     const ours = asText(jobRows(record));
     ran++;
     const truncated = (record.truncated ?? record.result?.truncated) === true;
-    const ok = !truncated && rowsMatch(ours, await duckRows(oracle.sql), oracle);
+    const ok = !truncated && rowsMatch(ours, await duckRows(expectedSql(oracle, ours)), oracle);
     if (!ok) failures.push(`${label} rows ${ours.length}${truncated ? " (truncated)" : ""} do not match DuckDB`);
     const openedEdges = hashPartitions(sql) ? (await scheduleOf(getJob, posted.body.jobId ?? jobId))?.openedEdges : undefined;
     // A GROUP BY or COUNT(DISTINCT) must take the hash exchange, even when its rows match.

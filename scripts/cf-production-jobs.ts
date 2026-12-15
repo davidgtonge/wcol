@@ -327,7 +327,9 @@ async function runQuery(
 // for computing the answers elsewhere, eg. `scripts/oracle-on-host.sh`.
 if (process.env.ORACLE === "print") {
   for (const query of queries.filter((query) => query.output !== "parquet")) {
-    const rewritten = remoteOracleSql(oracleFor(query.sql).sql, hitsLocal);
+    const oracle = oracleFor(query.sql);
+    if (oracle.kind !== "answer") continue;
+    const rewritten = remoteOracleSql(oracle.sql, hitsLocal);
     console.log([oracleCacheKey(rewritten), query.name, rewritten].join("\t"));
   }
   process.exit(0);
@@ -340,10 +342,13 @@ await Promise.all(
   queries.map((query) =>
     limit(async () => {
       // The DuckDB answer is computed and cached even when the job fails: the process must not
-      // exit first and orphan the DuckDB child, or the answer is lost.
+      // exit first and orphan the DuckDB child, or the answer is lost. A members oracle needs
+      // our answer first, so its query goes unverified here.
       const oracle = oracleFor(query.sql);
       const expectedPromise =
-        query.output === "parquet" ? Promise.resolve(undefined) : duckRows(oracle.sql, hitsLocal, preset.timeoutMs);
+        query.output === "parquet" || oracle.kind !== "answer"
+          ? Promise.resolve(undefined)
+          : duckRows(oracle.sql, hitsLocal, preset.timeoutMs);
       const line = await runQuery(query, oracle, expectedPromise).catch(async (error: unknown) => {
         await expectedPromise.catch(() => undefined);
         return { stage, name: query.name, ok: false, error: String(error).slice(0, 600) };

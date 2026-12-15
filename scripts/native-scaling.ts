@@ -30,7 +30,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
-import { duckSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
+import { duckSql, expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
 
 /** The process's memory over the counted run, as the OS counts it (`null` where it does not say). */
@@ -159,7 +159,7 @@ async function block(file: string, threads: number): Promise<Block> {
     assert(sql !== undefined, `native_bench answered ${query.name}, which was not asked`);
     const oracle = oracleFor(sql);
     const ours = asText(query.answer.rows);
-    if (query.answer.truncated || !rowsMatch(ours, await duck(oracle.sql), oracle)) {
+    if (query.answer.truncated || !rowsMatch(ours, await duck(expectedSql(oracle, ours)), oracle)) {
       cells.push({ name: query.name, threads, status: "wrong", why: JSON.stringify(ours).slice(0, 300) });
       continue;
     }

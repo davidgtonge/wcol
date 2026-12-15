@@ -12,19 +12,38 @@
  *   … LIMIT k`, `late_rows.rs`) still picks its rows by the ORDER BY keys alone.
  * - `EventDate` is stored as days since 1970-01-01 (UINT16), and WCOL compares it with date
  *   literals as day numbers; DuckDB will not cast the literal, so it gets the day number.
+ *
+ * A grouped `LIMIT` with no `ORDER BY` (Q17) has no one right answer: any `limit` groups are.
+ * Its oracle checks ours as members instead: `limit` distinct groups, each with DuckDB's values
+ * for its keys. The SQL that checks them names our keys (`expectedSql`), so it cannot be
+ * computed ahead of our answer, nor cached: on full hits such a query goes unchecked.
  */
 
-export type Oracle = {
-  readonly sql: string;
-  readonly ordered: boolean;
-  /** Output columns that are our estimates, allowed `APPROX_TOLERANCE` relative error. */
-  readonly estimates: readonly number[];
-};
+export type Oracle =
+  | {
+      readonly kind: "answer";
+      readonly sql: string;
+      readonly ordered: boolean;
+      /** Output columns that are our estimates, allowed `APPROX_TOLERANCE` relative error. */
+      readonly estimates: readonly number[];
+    }
+  | {
+      readonly kind: "members";
+      /** The query without its LIMIT: every group, which is never run whole. */
+      readonly grouped: string;
+      readonly limit: number;
+      /** Each group key: its DuckDB expression, and its output column. */
+      readonly keys: readonly { readonly sql: string; readonly at: number }[];
+    };
 
 const APPROX_TOLERANCE = 0.05;
 const APPROX_SLACK = 2;
 
 export function oracleFor(sql: string): Oracle {
+  const limit = /\blimit\s+(\d+)\s*;?\s*$/i.exec(sql);
+  if (limit && !/\border\s+by\b/i.test(sql) && /\bgroup\s+by\b/i.test(sql)) {
+    return membersOf(sql, Number(limit[1]));
+  }
   const estimates = selectList(sql).flatMap((item, index) => (/\bapprox_count_distinct\s*\(/i.test(item) ? [index] : []));
   const ordered = /\border\s+by\b/i.test(sql);
   let oracle = duckSql(sql).replace(/\bapprox_count_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count(DISTINCT $1)");
@@ -32,7 +51,36 @@ export function oracleFor(sql: string): Oracle {
   // An order by estimates is not one DuckDB's exact counts must share, and rows tied on a
   // key that is not an output column may come in any order, so neither is checked in place.
   const checkOrder = ordered && estimates.length === 0 && orderKeysSelected(sql);
-  return { sql: oracle, ordered: checkOrder, estimates };
+  return { kind: "answer", sql: oracle, ordered: checkOrder, estimates };
+}
+
+/** The members oracle of `sql`, a grouped query with `LIMIT limit` and no ORDER BY. Each GROUP
+ * BY key must be an output column, by its select item or its ordinal. */
+function membersOf(sql: string, limit: number): Oracle {
+  const items = selectList(sql).map((item) => item.trim());
+  const group = /\bgroup\s+by\s+([\s\S]*?)\s+limit\b/i.exec(sql);
+  if (!group) throw new Error(`no GROUP BY before the LIMIT of ${sql}`);
+  const keys = group[1]!.split(",").map((key) => {
+    const text = key.trim();
+    const at = /^\d+$/.test(text) ? Number(text) - 1 : items.findIndex((item) => item.toLowerCase() === text.toLowerCase());
+    if (at < 0 || at >= items.length) throw new Error(`group key ${text} is not an output column of ${sql}`);
+    return { sql: items[at]!, at };
+  });
+  const grouped = duckSql(sql).replace(/\s+limit\s+\d+\s*;?\s*$/i, "");
+  return { kind: "members", grouped, limit, keys };
+}
+
+/** The DuckDB SQL whose rows ours must match: the oracle's own, or, for members, the groups our
+ * rows name, by their keys' text (`null` as NULL). */
+export function expectedSql(oracle: Oracle, ours: readonly string[][]): string {
+  if (oracle.kind === "answer") return oracle.sql;
+  if (ours.length === 0) return `SELECT * FROM (${oracle.grouped}) LIMIT 0`;
+  const literal = (cell: string) => (cell === "null" ? "NULL" : `'${cell.replaceAll("'", "''")}'`);
+  const names = oracle.keys.map((_, index) => `k${index}`);
+  const values = ours.map((row) => `(${oracle.keys.map((key) => literal(row[key.at] ?? "null")).join(", ")})`);
+  const on = oracle.keys.map((key, index) => `CAST(${key.sql} AS VARCHAR) IS NOT DISTINCT FROM ours.${names[index]}`);
+  const ourKeys = `WITH ours AS (SELECT * FROM (VALUES ${values.join(", ")}) AS t(${names.join(", ")})) `;
+  return ourKeys + oracle.grouped.replace(/\bfrom\s+hits\b/i, `FROM hits SEMI JOIN ours ON ${on.join(" AND ")}`);
 }
 
 /** `sql` as DuckDB runs it on this file, unchanged otherwise: date literals as day numbers. */
@@ -101,13 +149,18 @@ const byText = (left: string[], right: string[]): number => {
   return a < b ? -1 : a > b ? 1 : 0;
 };
 
-/** Ordered rows compare in place; unordered ones sorted by their exact cells first. */
+/** Ordered rows compare in place; unordered ones sorted by their exact cells first. Members are
+ * `limit` rows, as the table has more groups than that, so a missing or repeated group is a
+ * missing row. */
 export function rowsMatch(ours: string[][], expected: string[][], oracle: Oracle): boolean {
   if (ours.length !== expected.length) return false;
-  const estimate = (col: number) => oracle.estimates.includes(col);
+  if (oracle.kind === "members" && ours.length !== oracle.limit) return false;
+  const estimates = oracle.kind === "answer" ? oracle.estimates : [];
+  const estimate = (col: number) => estimates.includes(col);
   const exact = (row: string[]) => row.filter((_, col) => !estimate(col));
   const sorted = (rows: string[][]) => [...rows].sort((left, right) => byText(exact(left), exact(right)));
-  const [a, b] = oracle.ordered ? [ours, expected] : [sorted(ours), sorted(expected)];
+  const ordered = oracle.kind === "answer" && oracle.ordered;
+  const [a, b] = ordered ? [ours, expected] : [sorted(ours), sorted(expected)];
   return a.every(
     (row, index) => row.length === b[index]!.length && row.every((cell, col) => cellMatches(cell, b[index]![col]!, estimate(col))),
   );

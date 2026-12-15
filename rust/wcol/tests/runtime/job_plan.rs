@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 use duckdb::duckdb_answers;
 use jobs::{
-    capped_json_body, executors, fixture_path, footer, footer_bytes, for_native, hits_subset_path,
-    job, json_body, json_job, json_rows, native, native_answer, query, same_answer, thread_counts,
+    any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
+    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
+    same_answer, thread_counts,
 };
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -1609,7 +1610,7 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
         let JobPlan::Json { exec, .. } = &one else {
             unreachable!()
         };
-        if combines_in(exec) == 0 {
+        if combines_in(exec) == 0 || any_rows_at_limit(&sql) {
             continue;
         }
         let expected = native_answer(&file, &one, Order::Tiers);

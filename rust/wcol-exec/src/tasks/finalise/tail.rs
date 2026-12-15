@@ -9,12 +9,14 @@
 //! ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one batch; rows come a
 //! slot's batches at a time. A stream holds no more than a frame, so its tail may only project.
 
+use std::collections::HashSet;
+
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::sort::{rows_by_id, sort_rows};
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{DictionaryValues, OwnedWcolBatch};
 
 use super::task::FinaliseError;
 use crate::tasks::row_sink::RowSink;
@@ -24,12 +26,39 @@ pub(crate) struct Tail {
     pub(crate) sink: RowSink,
     /// What the rows a sort or join holds need at once ([`hold_bytes`]), until they go.
     held: usize,
+    /// The dictionaries `held` counts, by where their entries are
+    /// ([`DictEntries::place`](wcol_data::DictEntries::place)): a slot's batches share one a
+    /// row group and column, and the batches held keep each alive.
+    counted: HashSet<usize>,
+    ending: Ending,
 }
 
-/// What holding `batch` until the end needs: the batch, its dictionaries included, and the
-/// two plain copies a sort or a join makes of its rows before it lets them go.
-fn hold_bytes(batch: &OwnedWcolBatch) -> usize {
-    batch.heap_bytes() + 2 * batch.plain_bytes()
+/// What holding `batch` until the end adds: the batch, the dictionaries `new` says the
+/// batches held do not share, and the two plain copies a sort or a join makes of its rows
+/// before it lets them go.
+fn hold_bytes(batch: &OwnedWcolBatch, new: impl FnMut(&DictionaryValues) -> bool) -> usize {
+    batch.heap_bytes_counting(new) + 2 * batch.plain_bytes()
+}
+
+/// How far [`Tail::end`] has got.
+enum Ending {
+    /// Rows are still pushed.
+    Open,
+    /// The steps before `next` have sent on what they held. `waiting`, the rows the one before
+    /// it released, go on through the steps from `next` once there is room to hold them.
+    At {
+        next: usize,
+        waiting: Option<OwnedWcolBatch>,
+    },
+}
+
+/// Whether [`Tail::end`] has ended the sink's output.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Done,
+    /// Rows released by a sort or a join wait to go on to a later one, which would hold this
+    /// many bytes in all: end again once the task has that room.
+    Needs(usize),
 }
 
 enum Step {
@@ -66,6 +95,8 @@ impl Tail {
             steps: Vec::with_capacity(steps.len()),
             sink: RowSink::rows(slot_bytes),
             held: 0,
+            counted: HashSet::new(),
+            ending: Ending::Open,
         };
         for step in steps {
             match step {
@@ -127,12 +158,16 @@ impl Tail {
     /// Run `batch` through the steps from `first` into the sink, until a sort holds it. No step
     /// or sink is given an empty batch.
     fn push_from(&mut self, first: usize, mut batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
-        for step in &mut self.steps[first..] {
+        for at in first..self.steps.len() {
             if batch.row_count() == 0 {
                 return Ok(());
             }
-            if matches!(step, Step::Sort { .. } | Step::RowsById { .. }) {
-                self.held += hold_bytes(&batch);
+            let step = &mut self.steps[at];
+            if step.holds() {
+                let counted = &mut self.counted;
+                self.held += hold_bytes(&batch, |dictionary| {
+                    counted.insert(dictionary.entries.place())
+                });
             }
             match step.take(batch).map_err(FinaliseError::Tail)? {
                 Some(rows) => batch = rows,
@@ -146,9 +181,19 @@ impl Tail {
     }
 
     /// The rows have all been pushed: each sort and join, in plan order, sends what it holds
-    /// on through the steps after it, then the sink's output ends.
-    pub(crate) fn end(&mut self) -> Result<(), FinaliseError> {
-        for at in 0..self.steps.len() {
+    /// on through the steps after it, then the sink's output ends. Rows bound for a later sort
+    /// or join wait first, for room to hold them ([`Ended::Needs`]).
+    pub(crate) fn end(&mut self) -> Result<Ended, FinaliseError> {
+        let first = match std::mem::replace(&mut self.ending, Ending::Open) {
+            Ending::Open => 0,
+            Ending::At { next, waiting } => {
+                if let Some(rows) = waiting {
+                    self.push_from(next, rows)?;
+                }
+                next
+            }
+        };
+        for at in first..self.steps.len() {
             let rows = match &mut self.steps[at] {
                 Step::Sort { held, .. } if held.is_empty() => continue,
                 Step::Sort { keys, held } => sort_rows(&std::mem::take(held), keys),
@@ -159,13 +204,46 @@ impl Tail {
                 Step::Project(_) | Step::Limit { .. } => continue,
             }
             .map_err(FinaliseError::Tail)?;
-            self.push_from(at + 1, rows)?;
+            // The batches it held are gone, and a new dictionary may take a place one had: a
+            // later step counts its own anew. `held` keeps what the released ones needed.
+            self.counted.clear();
+            let next = at + 1;
+            if self.steps[next..].iter().any(Step::holds) {
+                let counted = &self.counted;
+                let needs = self.held
+                    + hold_bytes(&rows, |dictionary| {
+                        !counted.contains(&dictionary.entries.place())
+                    });
+                self.ending = Ending::At {
+                    next,
+                    waiting: Some(rows),
+                };
+                return Ok(Ended::Needs(needs));
+            }
+            self.push_from(next, rows)?;
         }
-        self.sink.end().map_err(FinaliseError::Tail)
+        self.ending = Ending::At {
+            next: self.steps.len(),
+            waiting: None,
+        };
+        self.sink.end().map_err(FinaliseError::Tail)?;
+        Ok(Ended::Done)
+    }
+
+    /// [`Self::end`] where nothing it holds needs asking for: a merge's or a stream's tail,
+    /// which takes its rows in one batch or holds none.
+    pub(crate) fn end_now(&mut self) -> Result<(), FinaliseError> {
+        while let Ended::Needs(_) = self.end()? {}
+        Ok(())
     }
 }
 
 impl Step {
+    /// Whether it holds its rows until the end.
+    fn holds(&self) -> bool {
+        matches!(self, Step::Sort { .. } | Step::RowsById { .. })
+    }
+
     /// The rows `batch` passes on, or none while a sort holds them.
     fn take(&mut self, batch: OwnedWcolBatch) -> Result<Option<OwnedWcolBatch>, String> {
         match self {

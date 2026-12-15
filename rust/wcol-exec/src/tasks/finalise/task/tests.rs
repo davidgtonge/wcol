@@ -1161,6 +1161,66 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
     }
 }
 
+/// Batches that share a dictionary, as a slot's batches of one row group do, hold it once.
+#[test]
+fn a_sort_holds_a_dictionary_its_batches_share_once() {
+    let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
+    let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+    let first = dictionary_batch(0, 300, (0..1000).collect());
+    let shared = first.clone();
+    let own = dictionary_batch(0, 300, (0..1000).collect());
+    let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes();
+    let unshared = shared.heap_bytes_counting(|_| false) + 2 * shared.plain_bytes();
+    assert!(
+        unshared + 8000 < hold(&shared),
+        "the entries are most of it"
+    );
+    let want = hold(&first) + unshared + hold(&own);
+    for batch in [first, shared, own] {
+        tail.push(batch).unwrap();
+    }
+    assert_eq!(tail.held(), want);
+}
+
+/// Rows a sort releases at the end wait for room before a later sort holds them, and go on
+/// once the host grants it.
+#[test]
+fn rows_wait_for_room_between_two_sorts() {
+    use super::{RowPort, Rows};
+    use crate::transport::spill::Room;
+    let input = row_batches(|b, r| (b * 300 + r) as i64);
+    let steps = [
+        CoordinatorStep::Sort(vec![sort(USER, false)]),
+        CoordinatorStep::Sort(vec![sort(USER, true)]),
+        CoordinatorStep::Project(vec![REGION, USER]),
+    ];
+    let mut tail = Tail::open(
+        &steps.iter().collect::<Vec<_>>(),
+        false,
+        SLOT_BYTES as usize,
+    )
+    .unwrap();
+    let mut rows = Rows {
+        ports: vec![RowPort::Waiting],
+        room: Room::new(0),
+        scope: None,
+        copied: 0,
+    };
+    rows.feed(0, &input, &mut tail).unwrap();
+    rows.grown(true).unwrap();
+    let held = tail.held();
+    assert!(!rows.end(0, &mut tail).unwrap(), "the second sort waits");
+    assert!(rows.growth().is_some());
+    assert_eq!(tail.held(), held, "nothing more held before the room");
+    rows.grown(true).unwrap();
+    assert!(rows.end_tail(&mut tail).unwrap());
+    assert!(tail.held() > held);
+    // Through a pool, which grants each growth, the rows come out by the second sort.
+    let out = row_tail(steps.to_vec(), &[input]);
+    let want = limited((0..900).rev(), (0, None), |user| user % 3);
+    assert_eq!(rows_in_order(&out), want);
+}
+
 /// A late read's row-id column in these tests.
 const ROW_ID: u32 = 9;
 

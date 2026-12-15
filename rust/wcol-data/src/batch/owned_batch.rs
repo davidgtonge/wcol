@@ -177,8 +177,8 @@ impl OwnedColumn {
     }
 
     /// Bytes its buffers take on the heap, and its dictionary's entries, whoever else shares
-    /// them.
-    fn heap_bytes(&self) -> usize {
+    /// them, if `new` says they are not counted yet.
+    fn heap_bytes(&self, new: &mut impl FnMut(&DictionaryValues) -> bool) -> usize {
         let bytes = |len: usize, width: usize| len * width;
         match self {
             Self::I64 { values, nulls, .. } => values.heap_bytes() + nulls.capacity(),
@@ -186,10 +186,11 @@ impl OwnedColumn {
             Self::DictId {
                 ids, nulls, dict, ..
             } => {
-                bytes(ids.capacity(), size_of::<u32>())
-                    + nulls.capacity()
-                    + dict.entries.byte_len()
-                    + DICTIONARY_BYTES
+                let entries = match new(dict) {
+                    true => dict.entries.byte_len() + DICTIONARY_BYTES,
+                    false => 0,
+                };
+                bytes(ids.capacity(), size_of::<u32>()) + nulls.capacity() + entries
             }
             Self::Utf8 {
                 offsets,
@@ -645,6 +646,12 @@ impl OwnedWcolBatch {
     /// Bytes its buffers take on the heap, and the dictionaries its columns hold, each in full
     /// whoever shares it: what holding it keeps alive, at most.
     pub fn heap_bytes(&self) -> usize {
+        self.heap_bytes_counting(|_| true)
+    }
+
+    /// [`Self::heap_bytes`] with only the dictionaries `new` says are not counted yet: what
+    /// holding it adds to holding batches that may share them.
+    pub fn heap_bytes_counting(&self, mut new: impl FnMut(&DictionaryValues) -> bool) -> usize {
         let columns = self.columns.capacity() * size_of::<OwnedColumn>();
         let mask = self
             .selection
@@ -656,7 +663,7 @@ impl OwnedWcolBatch {
             + self
                 .columns
                 .iter()
-                .map(OwnedColumn::heap_bytes)
+                .map(|col| col.heap_bytes(&mut new))
                 .sum::<usize>()
     }
 

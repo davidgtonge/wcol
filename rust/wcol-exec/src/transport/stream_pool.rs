@@ -1122,6 +1122,11 @@ impl StreamPoolSession {
             .iter()
             .position(|input| input.ended && !input.end_notified)
         else {
+            // The tail waited for room to send on the rows a sort or join released.
+            if rows.ports_ended() {
+                *ended = rows.end_tail(tail)?;
+                return Ok(true);
+            }
             return Ok(false);
         };
         inputs[port].end_notified = true;

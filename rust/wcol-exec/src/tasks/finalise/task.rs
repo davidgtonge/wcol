@@ -22,7 +22,7 @@ use wcol_aggregate::{Config, ConfigError, Limit};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;
 
-use super::tail::Tail;
+use super::tail::{Ended, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
@@ -264,7 +264,7 @@ impl FinaliseTask {
         // its empty answer.
         let ended = matches!(input, Input::Rows(_)) && input_ports == 0;
         if ended {
-            tail.end()?;
+            tail.end_now()?;
         }
         Ok(Self { input, tail, ended })
     }
@@ -309,7 +309,7 @@ fn send_streamed(values: &mut FinalValues, tail: &mut Tail) -> Result<(), Finali
 /// The last frame has landed: the rows `values` still hold, and the end, go to `tail`.
 fn send_rest(values: &mut FinalValues, tail: &mut Tail) -> Result<(), FinaliseError> {
     tail.push(values.take().map_err(FinaliseError::Values)?)?;
-    tail.end()
+    tail.end_now()
 }
 
 /// What a streaming finaliser did with its stream.
@@ -357,9 +357,31 @@ impl Rows {
 
     /// Ask for room for what `tail` holds, if it holds more than its room.
     fn ask(&mut self, tail: &Tail) {
-        if tail.held() > self.room.bytes() {
-            self.room.ask(tail.held());
+        self.ask_for(tail.held());
+    }
+
+    /// Ask for room for `bytes`, if they are more than its room.
+    fn ask_for(&mut self, bytes: usize) {
+        if bytes > self.room.bytes() {
+            self.room.ask(bytes);
         }
+    }
+
+    /// Every port has ended: end `tail`, as far as its room lets it. Whether it has ended, or
+    /// waits for the room it asked for: once granted, end it again.
+    pub(crate) fn end_tail(&mut self, tail: &mut Tail) -> Result<bool, FinaliseError> {
+        while let Ended::Needs(bytes) = tail.end()? {
+            self.ask_for(bytes);
+            if self.room.asking().is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every port has ended.
+    pub(crate) fn ports_ended(&self) -> bool {
+        self.ports.iter().all(|port| matches!(port, RowPort::Ended))
     }
 
     /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`.
@@ -422,11 +444,10 @@ impl Rows {
                 ));
             }
         }
-        if self.ports.iter().all(|port| matches!(port, RowPort::Ended)) {
-            tail.end()?;
-            return Ok(true);
+        match self.ports_ended() {
+            true => self.end_tail(tail),
+            false => Ok(false),
         }
-        Ok(false)
     }
 }
 

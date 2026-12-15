@@ -1,0 +1,412 @@
+//! A segment's keys, a key part at a time: which kept rows start a run of one key
+//! ([`mark_runs`]), then each new key's bytes, as the schema's tables store them, and its hash,
+//! folded value by value as every other form of the key is ([`write_keys`]). Each part is
+//! written a column at a time: every new key's word gathered, folded into its hash, then stored
+//! packed at its field's width ([`Fixed::put_column`]) or in the canonical key; a text part's
+//! values are hashed and copied into their canonical keys the same way.
+//!
+//! A value's word is the canonical key's: an integer, a float's canonical bits, a text value's
+//! hash where the plan keys text by it, or 0 for NULL.
+
+use core::ops::Range;
+
+use wcol_aggregate::agg::canonical;
+use wcol_aggregate::pack::{Fixed, Packing};
+use wcol_aggregate::schema::Schema;
+use wcol_aggregate::Fold;
+use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
+
+use super::{Columns, KeptRows};
+use crate::program::aggregates::text_hash;
+
+/// Why a segment's new keys were not written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// A value past its part's proven width, or NULL where the plan proved none: a broken
+    /// proof.
+    Unproven,
+    /// Key part `p`'s column holds values of another type than the part.
+    Type(usize),
+}
+
+/// Mark in `starts` each kept row of `rows` that starts a run of one key: the first, and each
+/// whose key parts' values differ from the kept row's before it, NULL equal to NULL and floats
+/// by their canonical values. Dictionary ids are compared, not their values, so two ids of one
+/// value start two runs: the table groups them.
+pub(super) fn mark_runs(
+    starts: &mut [u32],
+    kept: &[u32],
+    rows: Range<usize>,
+    columns: Columns<'_, '_>,
+    parts: usize,
+) {
+    starts[rows.start >> 5..rows.end.div_ceil(32)].fill(0);
+    let Some(first) = KeptRows::new(kept, rows.clone()).next(kept) else {
+        return;
+    };
+    starts[first >> 5] |= 1 << (first & 31);
+    for k in 0..parts {
+        let rows = rows.clone();
+        match *columns.key(k) {
+            WcolColumn::I64 { values, nulls, .. } => match values {
+                IntValues::I64(v) => changes(starts, kept, rows, nulls, |r| v[r]),
+                IntValues::I32(v) => changes(starts, kept, rows, nulls, |r| v[r]),
+                IntValues::Bools(v) => changes(starts, kept, rows, nulls, |r| v[r]),
+            },
+            WcolColumn::F64 { values, nulls, .. } => match values {
+                FloatValues::F64(v) => {
+                    changes(starts, kept, rows, nulls, |r| canonical(v[r]).to_bits())
+                }
+                FloatValues::F32(v) => changes(starts, kept, rows, nulls, |r| {
+                    canonical(f64::from(v[r])).to_bits()
+                }),
+            },
+            WcolColumn::DictId { ids, nulls, .. } => changes(starts, kept, rows, nulls, |r| ids[r]),
+            WcolColumn::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                nulls,
+                ..
+            } => changes(starts, kept, rows, nulls, |r| {
+                utf8_span(offsets, lengths, bytes, r)
+            }),
+        }
+    }
+}
+
+/// Set the bit of each kept row of `rows` past the first whose value differs from the kept
+/// row's before it: `value` of the row, or NULL where `nulls` says so.
+fn changes<T: PartialEq>(
+    starts: &mut [u32],
+    kept: &[u32],
+    rows: Range<usize>,
+    nulls: &[u8],
+    value: impl Fn(usize) -> T,
+) {
+    let value = |r: usize| (nulls[r] != 0).then(|| value(r));
+    let mut at = KeptRows::new(kept, rows);
+    let Some(first) = at.next(kept) else {
+        return;
+    };
+    let mut last = value(first);
+    while let Some(row) = at.next(kept) {
+        let v = value(row);
+        starts[row >> 5] |= u32::from(v != last) << (row & 31);
+        last = v;
+    }
+}
+
+/// The bytes row `r`'s value of a text part, held by `column`, adds to its canonical key: none
+/// for NULL. A column of another type adds none, and [`write_keys`] refuses it.
+pub(super) fn text_len(column: &WcolColumn<'_>, r: usize) -> usize {
+    match *column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            nulls,
+            ..
+        } if nulls[r] != 0 => match lengths {
+            None => (offsets[r + 1] - offsets[r]) as usize,
+            Some(lengths) => lengths[r] as usize,
+        },
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } if nulls[r] != 0 => dictionary
+            .as_entries()
+            .bytes(ids[r] as usize)
+            .map_or(0, <[u8]>::len),
+        _ => 0,
+    }
+}
+
+/// The new keys' scratch: each one's row, its word of the part being written and its hash's
+/// fold so far.
+pub(super) struct Scratch<'a> {
+    pub heads: &'a [u32],
+    pub words: &'a mut [u64],
+    pub folds: &'a mut [Fold],
+}
+
+/// Write the keys of the rows `scratch.heads`, one key each, as `schema`'s tables store them,
+/// key `k` at `offsets[k]..offsets[k + 1]` of `keys`, and each one's hash into `hashes`: segment
+/// by segment, its mask, its numeric parts', then its text parts' values, each folded into the
+/// keys' hashes as it is stored. `hashed` keys text by its hash.
+pub(super) fn write_keys(
+    schema: &Schema,
+    columns: Columns<'_, '_>,
+    hashed: bool,
+    mut scratch: Scratch<'_>,
+    offsets: &mut [u32],
+    keys: &mut [u8],
+    hashes: &mut [u64],
+) -> Result<(), Fault> {
+    scratch.folds.fill(Fold::START);
+    match schema.packing() {
+        Packing::Fixed(fixed) => write_packed(schema, fixed, columns, hashed, &mut scratch, keys)?,
+        Packing::Canonical => write_canonical(schema, columns, &mut scratch, offsets, keys)?,
+    }
+    for (hash, fold) in hashes.iter_mut().zip(scratch.folds.iter()) {
+        *hash = fold.finish();
+    }
+    Ok(())
+}
+
+/// The keys packed, one after another: a field a column at a time, the segment's mask, then
+/// each part's.
+fn write_packed(
+    schema: &Schema,
+    fixed: &Fixed,
+    columns: Columns<'_, '_>,
+    hashed: bool,
+    s: &mut Scratch<'_>,
+    keys: &mut [u8],
+) -> Result<(), Fault> {
+    let keys = &mut keys[..s.heads.len() * fixed.key_len()];
+    let (mut field, mut fits) = (0, true);
+    for (_, parts) in schema.segments() {
+        if parts.is_empty() {
+            continue;
+        }
+        mask_words(columns, parts.clone(), s.heads, s.words);
+        fold_words(s.folds, s.words);
+        fits &= fixed.put_column(field, s.words, keys);
+        field += 1;
+        for p in parts {
+            let float = schema.float_keys() >> p & 1 == 1;
+            gather(columns.key(p), p, float, hashed, s.heads, s.words)?;
+            fold_words(s.folds, s.words);
+            fits &= fixed.put_column(field, s.words, keys);
+            field += 1;
+        }
+    }
+    match fits {
+        true => Ok(()),
+        false => Err(Fault::Unproven),
+    }
+}
+
+/// The keys canonical, each at its offsets: a segment's mask and numeric parts a column at a
+/// time at their fixed places, then its text parts', each value after the last.
+fn write_canonical(
+    schema: &Schema,
+    columns: Columns<'_, '_>,
+    s: &mut Scratch<'_>,
+    offsets: &mut [u32],
+    keys: &mut [u8],
+) -> Result<(), Fault> {
+    // Key `k`'s end, `offsets[k + 1]`, is where it is written to: moved back to the key's
+    // start, it comes back to its end as the key's bytes go in, in order.
+    offsets.copy_within(..s.heads.len(), 1);
+    let at = &mut offsets[1..];
+    let (strings, floats) = (schema.string_keys(), schema.float_keys());
+    for (layout, parts) in schema.segments() {
+        if parts.is_empty() {
+            continue;
+        }
+        mask_words(columns, parts.clone(), s.heads, s.words);
+        fold_words(s.folds, s.words);
+        // A canonical key's mask is its first four bytes, big-endian, as is its texts' lengths.
+        for (&at, &mask) in at.iter().zip(s.words.iter()) {
+            keys[at as usize..][..4].copy_from_slice(&(mask as u32).to_be_bytes());
+        }
+        for (q, p) in parts.clone().filter(|&p| strings >> p & 1 == 0).enumerate() {
+            gather(
+                columns.key(p),
+                p,
+                floats >> p & 1 == 1,
+                false,
+                s.heads,
+                s.words,
+            )?;
+            fold_words(s.folds, s.words);
+            for (&at, &word) in at.iter().zip(s.words.iter()) {
+                layout.put_numeric(&mut keys[at as usize..], q, word);
+            }
+        }
+        let texts_at = layout.strings_at() as u32;
+        at.iter_mut().for_each(|at| *at += texts_at);
+        for p in parts.filter(|&p| strings >> p & 1 == 1) {
+            put_texts(columns.key(p), p, s.heads, s.folds, at, keys)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write into `words` each new key's NULL mask of the segment of `parts`: bit `i` set when its
+/// `i`th part is NULL.
+fn mask_words(columns: Columns<'_, '_>, parts: Range<usize>, heads: &[u32], words: &mut [u64]) {
+    words.fill(0);
+    for (bit, p) in parts.enumerate() {
+        let nulls = columns.key(p).nulls();
+        // With no NULL in the batch, the part's bit is 0 in every key.
+        if !nulls.contains(&0) {
+            continue;
+        }
+        for (mask, &row) in words.iter_mut().zip(heads) {
+            *mask |= u64::from(nulls[row as usize] == 0) << bit;
+        }
+    }
+}
+
+fn fold_words(folds: &mut [Fold], words: &[u64]) {
+    for (fold, &word) in folds.iter_mut().zip(words) {
+        *fold = fold.word(word);
+    }
+}
+
+/// Write each new key's value of text part `p`, held by `column`, where `at` points in its key:
+/// its length, then its bytes, a NULL's none. Each value is folded into its key's hash, and
+/// `at` moved past it.
+fn put_texts(
+    column: &WcolColumn<'_>,
+    p: usize,
+    heads: &[u32],
+    folds: &mut [Fold],
+    at: &mut [u32],
+    keys: &mut [u8],
+) -> Result<(), Fault> {
+    match *column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+            ..
+        } => put_each(heads, folds, at, keys, |r| match nulls[r] {
+            0 => &[],
+            _ => utf8_span(offsets, lengths, bytes, r),
+        }),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } if dictionary.as_entries().kind() == EntryKind::Bytes => {
+            let entries = dictionary.as_entries();
+            put_each(heads, folds, at, keys, |r| match nulls[r] {
+                0 => &[],
+                _ => entries
+                    .bytes(ids[r] as usize)
+                    .unwrap_or_else(|| panic!("dictionary id {} out of range", ids[r])),
+            })
+        }
+        _ => return Err(Fault::Type(p)),
+    }
+    Ok(())
+}
+
+#[inline]
+fn put_each<'t>(
+    heads: &[u32],
+    folds: &mut [Fold],
+    at: &mut [u32],
+    keys: &mut [u8],
+    text: impl Fn(usize) -> &'t [u8],
+) {
+    for ((&row, fold), at) in heads.iter().zip(folds).zip(at) {
+        let (text, start) = (text(row as usize), *at as usize);
+        // A value is within a frame payload, so its length fits a `u32`.
+        let len = text.len() as u32;
+        keys[start..start + 4].copy_from_slice(&len.to_be_bytes());
+        keys[start + 4..][..text.len()].copy_from_slice(text);
+        *fold = fold.string(text);
+        *at += 4 + len;
+    }
+}
+
+/// Write into `words` the word of key part `p`, held by `column`, of each of `heads`' rows.
+fn gather(
+    column: &WcolColumn<'_>,
+    p: usize,
+    float: bool,
+    hashed: bool,
+    heads: &[u32],
+    words: &mut [u64],
+) -> Result<(), Fault> {
+    match (column, float) {
+        (column, false) if hashed && is_text(column) => {
+            fill(words, heads, column.nulls(), |r| text_word(column, r))
+        }
+        (&WcolColumn::I64 { values, nulls, .. }, false) => match values {
+            IntValues::I64(v) => fill(words, heads, nulls, |r| v[r] as u64),
+            IntValues::I32(v) => fill(words, heads, nulls, |r| i64::from(v[r]) as u64),
+            IntValues::Bools(v) => fill(words, heads, nulls, |r| u64::from(v[r])),
+        },
+        (&WcolColumn::F64 { values, nulls, .. }, true) => match values {
+            FloatValues::F64(v) => fill(words, heads, nulls, |r| canonical(v[r]).to_bits()),
+            FloatValues::F32(v) => fill(words, heads, nulls, |r| {
+                canonical(f64::from(v[r])).to_bits()
+            }),
+        },
+        (
+            &WcolColumn::DictId {
+                ids,
+                nulls,
+                dictionary,
+                ..
+            },
+            float,
+        ) => {
+            let entries = dictionary.as_entries();
+            match (entries.kind(), float) {
+                (EntryKind::Int, false) | (EntryKind::Float, true) => {}
+                _ => return Err(Fault::Type(p)),
+            }
+            fill(words, heads, nulls, |r| {
+                match entries.get(ids[r] as usize) {
+                    Some(Entry::Int(v)) => v as u64,
+                    Some(Entry::Float(v)) => canonical(v).to_bits(),
+                    Some(Entry::Bytes(_)) => unreachable!("an entry of its dictionary's kind"),
+                    None => panic!("dictionary id {} out of range", ids[r]),
+                }
+            })
+        }
+        _ => return Err(Fault::Type(p)),
+    }
+    Ok(())
+}
+
+/// Write into `words` the `word` of each of `heads`' rows, or 0 where `nulls` says NULL.
+#[inline]
+fn fill(words: &mut [u64], heads: &[u32], nulls: &[u8], word: impl Fn(usize) -> u64) {
+    for (w, &row) in words.iter_mut().zip(heads) {
+        let row = row as usize;
+        *w = match nulls[row] {
+            0 => 0,
+            _ => word(row),
+        };
+    }
+}
+
+/// Whether `column` holds text: plain, or a dictionary's.
+fn is_text(column: &WcolColumn<'_>) -> bool {
+    match column {
+        WcolColumn::Utf8 { .. } => true,
+        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
+    }
+}
+
+/// The word of row `r`'s text, present: its hash.
+fn text_word(column: &WcolColumn<'_>, r: usize) -> u64 {
+    let text = match *column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            ..
+        } => utf8_span(offsets, lengths, bytes, r),
+        WcolColumn::DictId {
+            ids, dictionary, ..
+        } => match dictionary.as_entries().get(ids[r] as usize) {
+            Some(Entry::Bytes(b)) => b,
+            _ => panic!("dictionary id {} out of range", ids[r]),
+        },
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => unreachable!("text, checked"),
+    };
+    text_hash(text) as u64
+}

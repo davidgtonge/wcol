@@ -17,7 +17,7 @@ pub struct Timings {
     pub filter: u64,
     /// A row output's projection and copy. Combine scans leave this 0.
     pub build: u64,
-    /// Canonical keys written (`put_key`) on the first pass of each batch.
+    /// Keys written and hashed on the first pass of each batch.
     pub key: u64,
     /// Hashing, probing and inserting groups for those keys.
     pub lookup: u64,
@@ -27,7 +27,7 @@ pub struct Timings {
     pub flush: u64,
     /// Frames encoded and written to ports.
     pub write: u64,
-    /// Canonical keys rebuilt after a mid-batch flush.
+    /// Keys written again after a mid-batch flush.
     pub resume: u64,
 }
 

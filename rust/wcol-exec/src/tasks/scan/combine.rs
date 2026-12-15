@@ -7,10 +7,9 @@
 //! whose key equals the kept row's before it points at the same key: a run folds into one
 //! group without a lookup. While the combiner finds groups by key
 //! ([`Combiner::finds_by_key`]), a dictionary tuple seen apart also points at its entry's key,
-//! so only new keys are written; while it appends, nothing is looked up. Keys without a string
-//! part pack, and are written a key part at a time over the segment's new keys
-//! ([`packed`]); keys with one are canonical, written a row at a time
-//! ([`Keyed::key_canonical`]). The combiner gives each key its group ([`Combiner::group_ids`]), then
+//! so only new keys are written; while it appends, nothing is looked up. The new keys are
+//! written a key part at a time over the segment ([`build`]): packed when no part is a string,
+//! canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
 //! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
 //! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
@@ -37,17 +36,14 @@ use std::ops::Range;
 
 use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
-use wcol_aggregate::pack::{Fixed, Packing, CANONICAL};
-use wcol_aggregate::schema::{key_len, put_key, KeyError, Part, Schema};
+use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 use wcol_aggregate::{key_hash, Fold};
 
-use crate::program::aggregates::{distinct_column, hashes_text_distinct, text_hash};
+use crate::program::aggregates::{distinct_column, hashes_text_distinct};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{
-    utf8_span, DictRef, DictionaryId, Entries, Entry, FloatValues, IntValues, WcolBatch, WcolColumn,
-};
+use wcol_data::{DictRef, DictionaryId, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::Combine;
 use super::timings::{since, tick};
@@ -55,8 +51,7 @@ use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
 /// Key parts a schema holds at most.
 const MAX_PARTS: usize = 32;
-/// Packed-id hash keys this many dictionary parts; more parts use dense slots or the
-/// canonical path.
+/// Packed-id hash keys this many dictionary parts; more parts use dense slots or none.
 const MAX_PACKED_PARTS: usize = 4;
 /// Bytes the dictionary-id cache may hold: dense slots or an open-addressed id-tuple table.
 const DICT_CACHE_BYTES: usize = 256 << 10;
@@ -72,10 +67,10 @@ const GIVEN: u32 = u32::MAX - 1;
 /// A key's [`Keyed::key_entries`]: no dictionary entry made it.
 const NO_ENTRY: u32 = u32::MAX;
 
-/// Dictionary-native keying: canonical keys built versus dictionary-tuple cache hits.
+/// Dictionary-native keying: keys written versus dictionary-tuple cache hits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyingStats {
-    /// Canonical keys written with `put_key`.
+    /// Keys written: a segment's new keys.
     pub keys_built: u64,
     /// Keys hashed and probed by [`Combiner::group_ids`].
     pub keys_hashed: u64,
@@ -85,7 +80,7 @@ pub struct KeyingStats {
     pub cache_bytes: u64,
     /// Kept rows keyed.
     pub rows: u64,
-    /// Bytes written by `put_key` (canonical representation overhead).
+    /// Bytes of the keys written, as the schema's tables store them.
     pub key_bytes_constructed: u64,
 }
 
@@ -174,11 +169,11 @@ struct Keyed {
     key_parts: usize,
     /// The batch's rows the filter kept: bit `r % 32` of word `r / 32`.
     kept: Box<[u32]>,
-    /// The kept rows that start a run of one key, as `kept` lays its bits out, for keys that
-    /// pack ([`packed::mark_runs`]).
+    /// The kept rows that start a run of one key, as `kept` lays its bits out
+    /// ([`Keyed::mark_runs`]).
     starts: Box<[u32]>,
-    /// For keys that pack, each new key's row, its word of the field being written and its
-    /// hash's fold, as they are written ([`packed::write_keys`]).
+    /// Each new key's row, its word of the part being written and its hash's fold, as they are
+    /// written ([`build::write_keys`]).
     heads: Box<[u32]>,
     words: Box<[u64]>,
     folds: Box<[Fold]>,
@@ -474,18 +469,6 @@ fn dict_keys<'c>(n: usize, columns: Columns<'_, 'c>) -> Option<DictKeys<'c>> {
     })
 }
 
-/// Whether rows `a` and `b` hold one dictionary-id tuple: each part NULL in both, or the same
-/// entry of its column's dictionary.
-fn same_ids(keys: &DictKeys<'_>, a: usize, b: usize) -> bool {
-    (0..keys.n).all(|k| {
-        let (nulls, ids) = (keys.nulls[k], keys.ids[k]);
-        match (nulls[a] != 0, nulls[b] != 0) {
-            (true, true) => ids[a] == ids[b],
-            (present_a, present_b) => present_a == present_b,
-        }
-    })
-}
-
 fn dict_kind(cards: [u32; MAX_PARTS], n: usize) -> DictKind {
     if n == 0 || cards[..n].contains(&0) {
         return DictKind::Off;
@@ -770,6 +753,7 @@ impl CombineOutput {
             places,
         };
         let rows = batch.row_count;
+        segment.mark_runs(columns, inputs.keys.len(), row..rows);
         if combiner.forwarding() {
             return forward(
                 combiner, schema, inputs, aggs, columns, segment, row, rows, resume, key_ns,
@@ -877,9 +861,9 @@ impl CombineOutput {
     }
 }
 
-/// Key `batch`'s rows from `row` a segment at a time, and forward each segment's kept rows:
-/// their frames are read from the batch, still lent, so the segment's keys stay until they
-/// are taken. `resume` is where the next segment starts.
+/// Key `batch`'s rows from `row` a segment at a time, their runs marked, and forward each
+/// segment's kept rows: their frames are read from the batch, still lent, so the segment's
+/// keys stay until they are taken. `resume` is where the next segment starts.
 #[allow(clippy::too_many_arguments)]
 fn forward(
     combiner: &mut Combiner,
@@ -951,7 +935,10 @@ impl Keyed {
             0 => 0,
             _ => longest + STRING_KEY_BYTES,
         };
-        (longest, batch_rows * schema.key_fixed() + strings)
+        (
+            longest,
+            batch_rows * schema.min_stored_key_bytes() + strings,
+        )
     }
 
     /// The most [`Keyed::new`]'s keying holds: its batch's buffers, and its dictionary-id
@@ -1020,12 +1007,19 @@ impl Keyed {
         self.live_from = self.segment + 1;
     }
 
-    /// Key `rows` as a new segment, until its key bytes are full: a dropped row takes no group,
-    /// and each kept row takes the kept row's before it when their keys are equal. When the
-    /// combiner finds groups by key (`hashing`) and every key column is dictionary-encoded,
-    /// such a row otherwise takes its id-tuple's group if it has one, else its tuple's key in
-    /// the segment, without writing a key. Any other row takes a new key, packed or canonical
-    /// as the schema's tables store it. Returns the row after the segment's last.
+    /// Mark which kept rows of `rows` start a run of one key, for [`Keyed::key`] to key them a
+    /// segment at a time.
+    fn mark_runs(&mut self, columns: Columns<'_, '_>, parts: usize, rows: Range<usize>) {
+        build::mark_runs(&mut self.starts, &self.kept, rows, columns, parts);
+    }
+
+    /// Key `rows`, their runs marked ([`Keyed::mark_runs`]), as a new segment, until its key
+    /// bytes are full: a dropped row takes no group, and each kept row takes the kept row's
+    /// before it when it starts no run. When the combiner finds groups by key (`hashing`) and
+    /// every key column is dictionary-encoded, a row that starts one otherwise takes its
+    /// id-tuple's group if it has one, else its tuple's key in the segment. Any other row takes
+    /// a new key, and the new keys are written, as the schema's tables store them, and hashed, a
+    /// key part at a time ([`build::write_keys`]). Returns the row after the segment's last.
     fn key(
         &mut self,
         schema: &Schema,
@@ -1050,55 +1044,22 @@ impl Keyed {
                 .next(&self.kept)
                 .is_some()
             {
-                let len = put_key(schema, &[], &mut self.keys)
-                    .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
-                (self.n_keys, self.key_offsets[1]) = (1, len as u32);
-                self.hashes[0] = key_hash(schema, schema.packing(), &self.keys[..len]);
+                (self.n_keys, self.key_offsets[1]) = (1, 0);
+                self.hashes[0] = key_hash(schema, schema.packing(), &[]);
                 self.stats.keys_built += 1;
-                self.stats.key_bytes_constructed += len as u64;
             }
             return Ok(rows.end);
         }
-        match schema.packing() {
-            Packing::Fixed(fixed) => self.key_packed(
-                schema,
-                fixed,
-                inputs,
-                columns,
-                rows,
-                dicts.as_ref(),
-                hashing,
-            ),
-            Packing::Canonical => self.key_canonical(schema, inputs, columns, rows, dicts, hashing),
-        }
-    }
-
-    /// Key `rows` of a schema whose keys pack, as [`Keyed::key_canonical`] keys them but for
-    /// how: a kept row that starts no run takes the key before it ([`packed::mark_runs`]); one
-    /// that does takes its dictionary tuple's group or key when the cache has them, else a new
-    /// key; then the new keys are written packed, and hashed, a key part at a time
-    /// ([`packed::write_keys`]). They always fit: a segment is the rest of the batch.
-    #[allow(clippy::too_many_arguments)]
-    fn key_packed(
-        &mut self,
-        schema: &Schema,
-        fixed: &Fixed,
-        inputs: &Inputs,
-        columns: Columns<'_, '_>,
-        rows: Range<usize>,
-        dicts: Option<&DictKeys<'_>>,
-        hashing: bool,
-    ) -> Result<usize, String> {
         let probing = hashing && self.cache.is_on();
-        packed::mark_runs(
-            &mut self.starts,
-            &self.kept,
-            rows.clone(),
-            columns,
-            inputs.keys.len(),
-        );
         self.groups[rows.clone()].fill(NO_GROUP);
+        // The segment's first kept row starts a run, whatever the row before it.
+        if let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) {
+            self.starts[first >> 5] |= 1 << (first & 31);
+        }
+        let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
+        let texts = (0..n_parts).filter(|&p| strings >> p & 1 == 1);
         let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
+        let mut end = rows.end;
         let mut kept = KeptRows::new(&self.kept, rows.clone());
         while let Some(row) = kept.next(&self.kept) {
             self.stats.rows += 1;
@@ -1106,107 +1067,6 @@ impl Keyed {
                 (self.refs[row], self.groups[row]) = (last_ref, last_group);
                 continue;
             }
-            let mut cache_at = None;
-            if let Some(probe) = dicts
-                .filter(|_| probing)
-                .and_then(|keys| self.cache.tag(keys, row))
-                .and_then(|tag| self.cache.probe(tag))
-            {
-                match probe.slot {
-                    Slot::Group { segment, id } if segment >= self.live_from => {
-                        self.stats.dict_hits += 1;
-                        (self.refs[row], self.groups[row]) = (GIVEN, id);
-                        (last_ref, last_group) = (GIVEN, id);
-                        continue;
-                    }
-                    Slot::Key { segment, key } if segment == self.segment => {
-                        self.stats.dict_hits += 1;
-                        (self.refs[row], last_ref) = (key, key);
-                        continue;
-                    }
-                    _ => cache_at = Some((probe.at, probe.tag)),
-                }
-            }
-            let k = self.n_keys as u32;
-            self.heads[self.n_keys] = row as u32;
-            self.key_entries[self.n_keys] = self.stamp_key(k, cache_at);
-            self.n_keys += 1;
-            (self.refs[row], last_ref) = (k, k);
-        }
-        let (n, len) = (self.n_keys, fixed.key_len());
-        let scratch = packed::Scratch {
-            heads: &self.heads[..n],
-            words: &mut self.words[..n],
-            folds: &mut self.folds[..n],
-        };
-        let keys = &mut self.keys[..n * len];
-        packed::write_keys(
-            schema,
-            fixed,
-            columns,
-            inputs.hashed,
-            scratch,
-            keys,
-            &mut self.hashes[..n],
-        )
-        .map_err(|fault| match fault {
-            packed::Fault::Unproven => format!(
-                "a key of columns {:?} breaks what the plan proved of it: a value wider \
-                     than proven, or NULL",
-                inputs.keys
-            ),
-            packed::Fault::Type(p) => {
-                format!("a key the combiner cannot hold: {:?}", KeyError::Type(p))
-            }
-        })?;
-        for (k, offset) in self.key_offsets[..=n].iter_mut().enumerate() {
-            // Within the segment's key bytes.
-            *offset = (k * len) as u32;
-        }
-        self.stats.keys_built += n as u64;
-        self.stats.key_bytes_constructed += (n * len) as u64;
-        Ok(rows.end)
-    }
-
-    /// Key `rows` of a schema whose keys are canonical, a row at a time ([`Keyed::key`]).
-    fn key_canonical(
-        &mut self,
-        schema: &Schema,
-        inputs: &Inputs,
-        columns: Columns<'_, '_>,
-        rows: Range<usize>,
-        dicts: Option<DictKeys<'_>>,
-        hashing: bool,
-    ) -> Result<usize, String> {
-        let n_parts = inputs.keys.len();
-        let (mut values, mut last) = ([Value::Null; MAX_PARTS], [Value::Null; MAX_PARTS]);
-        let mut parts = [Part::Null; MAX_PARTS];
-        let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
-        let mut last_row = None;
-        let probing = hashing && self.cache.is_on();
-        self.groups[rows.clone()].fill(NO_GROUP);
-        let mut kept = KeptRows::new(&self.kept, rows.clone());
-        while let Some(row) = kept.next(&self.kept) {
-            self.stats.rows += 1;
-            // A run of one key, common in sorted files, takes the run's key unprobed: dictionary
-            // ids as they are, which index the batch's dictionaries alike, and other values
-            // once read. Equal values make equal keys: `put_key` writes -0.0 as 0.0, and a hash
-            // of equal text is equal. A NaN equals nothing, so it starts a key, which the
-            // combiner groups; a NaN's dictionary entry is one value, so it does not.
-            let same = match &dicts {
-                Some(keys) => last_row.is_some_and(|last| same_ids(keys, last, row)),
-                None => {
-                    for (k, v) in values[..n_parts].iter_mut().enumerate() {
-                        *v = value(columns.key(k), row);
-                    }
-                    last_row.is_some() && values[..n_parts] == last[..n_parts]
-                }
-            };
-            if same {
-                (self.refs[row], self.groups[row]) = (last_ref, last_group);
-                continue;
-            }
-            last_row = Some(row);
             // A dictionary tuple's group or key, while the combiner finds groups by key: hash
             // aggregation that pays for itself only then.
             let mut cache_at = None;
@@ -1231,53 +1091,63 @@ impl Keyed {
                     _ => cache_at = Some((probe.at, probe.tag)),
                 }
             }
-            match dicts {
-                Some(_) => {
-                    for (k, v) in values[..n_parts].iter_mut().enumerate() {
-                        *v = value(columns.key(k), row);
-                    }
+            let need = match strings {
+                0 => base,
+                _ => {
+                    base + texts
+                        .clone()
+                        .map(|p| build::text_len(columns.key(p), row))
+                        .sum::<usize>()
                 }
-                None => last[..n_parts].copy_from_slice(&values[..n_parts]),
+            };
+            if need > self.longest {
+                return Err(format!(
+                    "a group key of {need} bytes, longer than a frame holds"
+                ));
             }
-            for (part_of, &v) in parts[..n_parts].iter_mut().zip(&values[..n_parts]) {
-                *part_of = part(v, inputs.hashed);
+            let at = self.key_offsets[self.n_keys] as usize;
+            if at + need > self.keys.len() {
+                // The segment's key bytes are full: the next segment takes this row.
+                self.stats.rows -= 1;
+                end = row;
+                break;
             }
-            match self.write_new_key(schema, &parts[..n_parts], cache_at)? {
-                Some(k) => (self.refs[row], last_ref) = (k, k),
-                None => return Ok(row),
-            }
+            let k = self.n_keys as u32;
+            self.heads[self.n_keys] = row as u32;
+            self.key_entries[self.n_keys] = self.stamp_key(k, cache_at);
+            self.n_keys += 1;
+            self.key_offsets[self.n_keys] = (at + need) as u32;
+            (self.refs[row], last_ref) = (k, k);
         }
-        Ok(rows.end)
-    }
-
-    /// Write one canonical key into the segment. `None` if the key bytes are full.
-    fn write_new_key(
-        &mut self,
-        schema: &Schema,
-        parts: &[Part<'_>],
-        cache_at: Option<(usize, u128)>,
-    ) -> Result<Option<u32>, String> {
-        let need = key_len(schema, parts);
-        if need > self.longest {
-            return Err(format!(
-                "a group key of {need} bytes, longer than a frame holds"
-            ));
-        }
-        let at = self.key_offsets[self.n_keys] as usize;
-        let room = &mut self.keys[at..];
-        if need > room.len() {
-            return Ok(None);
-        }
-        let len = put_key(schema, parts, room)
-            .map_err(|e| format!("a key the combiner cannot hold: {e:?}"))?;
-        self.stats.key_bytes_constructed += len as u64;
-        let k = self.n_keys as u32;
-        self.hashes[self.n_keys] = key_hash(schema, &CANONICAL, &self.keys[at..at + len]);
-        self.n_keys += 1;
-        self.key_offsets[self.n_keys] = (at + len) as u32;
-        self.stats.keys_built += 1;
-        self.key_entries[k as usize] = self.stamp_key(k, cache_at);
-        Ok(Some(k))
+        let n = self.n_keys;
+        let scratch = build::Scratch {
+            heads: &self.heads[..n],
+            words: &mut self.words[..n],
+            folds: &mut self.folds[..n],
+        };
+        build::write_keys(
+            schema,
+            columns,
+            inputs.hashed,
+            scratch,
+            &mut self.key_offsets[..=n],
+            &mut self.keys,
+            &mut self.hashes[..n],
+        )
+        .map_err(|fault| match fault {
+            build::Fault::Unproven => format!(
+                "a key of columns {:?} breaks what the plan proved of it: a value wider \
+                     than proven, or NULL",
+                inputs.keys
+            ),
+            build::Fault::Type(p) => format!(
+                "a key the combiner cannot hold: key part {p}'s column holds values of \
+                 another type"
+            ),
+        })?;
+        self.stats.keys_built += n as u64;
+        self.stats.key_bytes_constructed += u64::from(self.key_offsets[n]);
+        Ok(end)
     }
 
     /// Point the dictionary cache's entry `cache_at`, a miss, at the segment's new key `k`:
@@ -1546,57 +1416,7 @@ fn input<'c>(
     })
 }
 
-/// One row's value of a column: integers as `i64`, floats as `f64`, byte arrays as slices.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Value<'a> {
-    Null,
-    Int(i64),
-    Float(f64),
-    Bytes(&'a [u8]),
-}
-
-fn value<'a>(column: &WcolColumn<'a>, row: usize) -> Value<'a> {
-    match *column {
-        WcolColumn::I64 { nulls, .. }
-        | WcolColumn::F64 { nulls, .. }
-        | WcolColumn::DictId { nulls, .. }
-        | WcolColumn::Utf8 { nulls, .. }
-            if nulls[row] == 0 =>
-        {
-            Value::Null
-        }
-        WcolColumn::I64 { values, .. } => Value::Int(values.get(row)),
-        WcolColumn::F64 { values, .. } => Value::Float(values.get(row)),
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            ..
-        } => Value::Bytes(utf8_span(offsets, lengths, bytes, row)),
-        WcolColumn::DictId {
-            ids, dictionary, ..
-        } => match dictionary.as_entries().get(ids[row] as usize) {
-            Some(Entry::Int(v)) => Value::Int(v),
-            Some(Entry::Float(v)) => Value::Float(v),
-            Some(Entry::Bytes(v)) => Value::Bytes(v),
-            None => panic!("dictionary id {} out of range", ids[row]),
-        },
-    }
-}
-
-/// A key part of `value`: a text value keyed by its hash when `hashed`.
-fn part(value: Value<'_>, hashed: bool) -> Part<'_> {
-    match value {
-        Value::Null => Part::Null,
-        Value::Int(v) => Part::Int(v),
-        Value::Float(v) => Part::Float(v),
-        Value::Bytes(b) if hashed => Part::Int(text_hash(b)),
-        Value::Bytes(b) => Part::Bytes(b),
-    }
-}
-
-/// The bytes `put_key` writes for `parts`.
-mod packed;
+mod build;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

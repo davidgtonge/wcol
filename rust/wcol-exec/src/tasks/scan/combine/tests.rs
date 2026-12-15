@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use wcol_data::SelectionMask;
 
+use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::combine::Route;
-use wcol_aggregate::pack::MAX_FIXED;
+use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::ColumnKind;
@@ -15,6 +16,7 @@ use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use crate::testutil::{self, groups_of, KeyPart};
 
+const INT32: i32 = 1;
 const INT64: i32 = 2;
 const DOUBLE: i32 = 5;
 const BYTE_ARRAY: i32 = 6;
@@ -35,6 +37,10 @@ fn catalog() -> Vec<CatalogColumn> {
         column("s", ColumnKind::Text, BYTE_ARRAY),
         column("g2", ColumnKind::Number, INT64),
         column("g3", ColumnKind::Number, INT64),
+        CatalogColumn {
+            max_def: 0,
+            ..column("n", ColumnKind::Number, INT32)
+        },
     ]
 }
 
@@ -56,80 +62,154 @@ fn combine(group_by: Vec<u32>, aggregates: Vec<AggExpr>, table_bytes: u64) -> Co
     }
 }
 
+/// Keys with a text part are written a column at a time as their canonical keys, and hash as
+/// those do: text plain, lent or a dictionary's, empty, long and NULL, next to an integer part,
+/// with rows dropped and runs taken; and a pair's text group or text value.
 #[test]
-fn values_are_read_in_every_column_shape() {
-    let nulls = [1, 0];
-    let ints = DictionaryValues {
+fn text_keys_are_written_as_their_canonical_keys() {
+    let texts: [&[u8]; 4] = [b"", b"a", b"bb", b"a value longer than sixteen bytes"];
+    let rows: usize = 96;
+    let mut x = 41u64;
+    let mut pick = |n: u64| {
+        (0..rows)
+            .map(|r| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match r % 4 {
+                    0 => x % n,
+                    _ => (r as u64 / 4) % n,
+                }
+            })
+            .collect::<Vec<u64>>()
+    };
+    let (t, t_nulls, g, g_nulls) = (pick(4), pick(5), pick(3), pick(5));
+    let present = |nulls: &[u64]| nulls.iter().map(|&n| u8::from(n != 0)).collect::<Vec<u8>>();
+    let (t_nulls, g_nulls) = (present(&t_nulls), present(&g_nulls));
+    let g: Vec<i64> = g.iter().map(|&v| v as i64 - 1).collect();
+    let t_ids: Vec<u32> = t.iter().map(|&i| i as u32).collect();
+    let row_text = |r: usize| texts[t[r] as usize];
+    // Plain, one value after another; lent, each a span of the entries' bytes.
+    let plain: Vec<u8> = (0..rows).flat_map(|r| row_text(r).to_vec()).collect();
+    let plain_offsets: Vec<u32> = std::iter::once(0)
+        .chain((0..rows).scan(0, |end, r| {
+            *end += row_text(r).len() as u32;
+            Some(*end)
+        }))
+        .collect();
+    let ends: Vec<u32> = texts
+        .iter()
+        .scan(0, |end, text| {
+            *end += text.len() as u32;
+            Some(*end)
+        })
+        .collect();
+    let entries: Vec<u8> = texts.concat();
+    let starts: Vec<u32> = t
+        .iter()
+        .map(|&i| ends[i as usize] - texts[i as usize].len() as u32)
+        .collect();
+    let lengths: Vec<u32> = t.iter().map(|&i| texts[i as usize].len() as u32).collect();
+    let dictionary = DictionaryValues {
         scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[7, 9]),
-    };
-    let floats = DictionaryValues {
-        entries: DictEntries::double(&[0.5]),
-        ..ints.clone()
-    };
-    let bytes = DictionaryValues {
+        column: 2,
         entries: DictEntries::Bytes {
-            ends: Arc::new(vec![2, 5]),
-            bytes: Arc::new(b"abcde".to_vec()),
+            ends: Arc::new(ends.clone()),
+            bytes: Arc::new(entries.clone()),
         },
-        ..ints.clone()
     };
-    let ids = |dictionary| WcolColumn::DictId {
-        column: 0,
-        ids: &[1, 0],
-        nulls: &nulls,
-        dictionary: DictRef::Shared(dictionary),
-    };
-    let cases = [
-        (
-            WcolColumn::I64 {
-                column: 0,
-                values: IntValues::I64(&[-3, 4]),
-                nulls: &nulls,
-            },
-            Value::Int(-3),
-        ),
-        (
-            WcolColumn::F64 {
-                column: 0,
-                values: FloatValues::F64(&[1.5, 2.0]),
-                nulls: &nulls,
-            },
-            Value::Float(1.5),
-        ),
-        (
-            WcolColumn::Utf8 {
-                lengths: None,
-                column: 0,
-                offsets: &[0, 3, 3],
-                bytes: b"xyz",
-                nulls: &nulls,
-            },
-            Value::Bytes(b"xyz"),
-        ),
-        (ids(&ints), Value::Int(9)),
-        (ids(&bytes), Value::Bytes(b"cde")),
+    let shapes = [
+        WcolColumn::Utf8 {
+            column: 2,
+            offsets: &plain_offsets,
+            lengths: None,
+            bytes: &plain,
+            nulls: &t_nulls,
+        },
+        WcolColumn::Utf8 {
+            column: 2,
+            offsets: &starts,
+            lengths: Some(&lengths),
+            bytes: &entries,
+            nulls: &t_nulls,
+        },
+        WcolColumn::DictId {
+            column: 2,
+            ids: &t_ids,
+            nulls: &t_nulls,
+            dictionary: DictRef::Shared(&dictionary),
+        },
     ];
-    for (column, first) in cases {
-        assert_eq!(value(&column, 0), first, "{column:?}");
-        assert_eq!(value(&column, 1), Value::Null, "{column:?}");
-    }
-    let one = WcolColumn::DictId {
+    let int = WcolColumn::I64 {
         column: 0,
-        ids: &[0],
-        nulls: &[1],
-        dictionary: DictRef::Shared(&floats),
+        values: IntValues::I64(&g),
+        nulls: &g_nulls,
     };
-    assert_eq!(value(&one, 0), Value::Float(0.5));
+    let part = |r: usize, column: u32| match column {
+        0 if g_nulls[r] != 0 => Part::Int(g[r]),
+        2 if t_nulls[r] != 0 => Part::Bytes(row_text(r)),
+        _ => Part::Null,
+    };
+    let count = || vec![agg(AggKind::CountStar, None, 0)];
+    let distinct = |column| vec![agg(AggKind::CountDistinct, Some(column), 0)];
+    let kept: Vec<u32> = (0..rows.div_ceil(32))
+        .map(|w| {
+            (0..32)
+                .filter(|b| (w * 32 + b) % 3 != 2)
+                .fold(0, |m, b| m | 1 << b)
+        })
+        .collect();
+    for text in shapes {
+        for (group_by, aggregates) in [
+            (vec![2], count()),
+            (vec![0, 2], count()),
+            (vec![2], distinct(0)),
+            (vec![0], distinct(2)),
+        ] {
+            for hashing in [false, true] {
+                let (schema, inputs, mut keyed) =
+                    keying_with(group_by.clone(), aggregates.clone(), rows);
+                assert_eq!(schema.packing(), &CANONICAL, "{group_by:?}");
+                keyed.keep_words(Some(&kept), rows);
+                let batch = [int, text];
+                let end = key_finding(&mut keyed, &schema, &inputs, &batch, 0..rows, hashing);
+                assert_eq!(end, Ok(rows));
+                let mut canonical = vec![0; schema.max_key_bytes()];
+                for r in (0..rows).filter(|r| r % 3 != 2) {
+                    let parts: Vec<Part> = inputs.keys.iter().map(|&c| part(r, c)).collect();
+                    let len = put_key(&schema, &parts, &mut canonical).unwrap();
+                    let k = keyed.refs[r] as usize;
+                    let span = keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize;
+                    assert_eq!(&keyed.keys[span], &canonical[..len], "row {r}: {parts:?}");
+                    let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+                    assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
+                }
+            }
+        }
+    }
 }
 
+/// A text value the plan keys by its hash, `COUNT(DISTINCT s)` with no GROUP BY, is written as
+/// the hash's word; a NULL as NULL.
 #[test]
-fn text_is_keyed_by_its_hash_only_when_hashed() {
-    assert_eq!(part(Value::Bytes(b"ab"), false), Part::Bytes(b"ab"));
-    assert_eq!(part(Value::Bytes(b"ab"), true), Part::Int(text_hash(b"ab")));
-    assert_eq!(part(Value::Null, true), Part::Null);
-    assert_eq!(part(Value::Float(2.5), false), Part::Float(2.5));
+fn text_keyed_by_its_hash_is_written_as_the_hash() {
+    let (schema, inputs, mut keyed) =
+        keying_with(vec![], vec![agg(AggKind::CountDistinct, Some(2), 0)], 3);
+    assert!(inputs.hashed);
+    let column = [WcolColumn::Utf8 {
+        column: 2,
+        offsets: &[0, 2, 2, 4],
+        lengths: None,
+        bytes: b"abcd",
+        nulls: &[1, 0, 1],
+    }];
+    keyed.keep_words(None, 3);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
+    let parts: Vec<_> = (0..3)
+        .map(|r| key_at(&keyed, &schema, keyed.refs[r]))
+        .collect();
+    let hash = |text: &[u8]| Part::Int(text_hash(text));
+    assert_eq!(parts, [[hash(b"ab")], [Part::Null], [hash(b"cd")]]);
 }
 
 /// Unique keys fill a small table, Adaptive switches to forwarding, and later rows still
@@ -347,15 +427,24 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
 
 /// A combine's keying of batches of `batch_rows`: its schema, inputs, and segment.
 fn keying(group_by: Vec<u32>, batch_rows: usize) -> (Schema, Inputs, Keyed) {
+    keying_with(group_by, vec![agg(AggKind::CountStar, None, 0)], batch_rows)
+}
+
+/// [`keying`] of a combine of `aggregates`.
+fn keying_with(
+    group_by: Vec<u32>,
+    aggregates: Vec<AggExpr>,
+    batch_rows: usize,
+) -> (Schema, Inputs, Keyed) {
     let catalog = catalog();
-    let job = combine(group_by, vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let job = combine(group_by, aggregates, 4 << 20);
     let config = config(&job, &catalog, SLOT).unwrap();
     let inputs = Inputs::of(&job, &catalog).unwrap();
     let keyed = Keyed::new(&config.schema, &config, batch_rows);
     (config.schema, inputs, keyed)
 }
 
-/// Key `rows` of `batch` as a new segment: the row after its last.
+/// Key `rows` of `batch`, their runs marked, as a new segment: the row after its last.
 fn key(
     keyed: &mut Keyed,
     schema: &Schema,
@@ -386,6 +475,7 @@ fn key_finding(
         batch: batch.columns,
         places: &places,
     };
+    keyed.mark_runs(columns, inputs.keys.len(), rows.clone());
     keyed.key(schema, inputs, columns, rows, hashing)
 }
 
@@ -938,10 +1028,10 @@ fn tuples_keep_their_groups_when_the_id_hash_grows() {
     }
 }
 
-/// A PLAIN key part next to a dictionary column keeps the canonical path: later batches
+/// A PLAIN key part next to a dictionary column keeps the dictionary cache off: later batches
 /// write keys again.
 #[test]
-fn mixed_encodings_keep_the_canonical_key_path() {
+fn mixed_encodings_write_their_keys_again() {
     let catalog = catalog();
     let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
     let config = config(&job, &catalog, SLOT).unwrap();
@@ -1028,32 +1118,81 @@ fn a_keyless_batch_takes_its_one_group_from_the_selection() {
     assert_eq!(keyed.groups[..3], [NO_GROUP; 3]);
 }
 
-/// A segment ends at the row whose key its bytes have no room for; the next takes it.
+/// A segment ends at the row whose key its bytes have no room for; the next takes it on, its
+/// runs as the batch's marking found them.
 #[test]
 fn a_segment_ends_when_its_key_bytes_are_full() {
-    let n = 16;
+    let n = 32;
     let (schema, inputs, mut keyed) = keying(vec![2], n);
     let long = 8 << 10;
-    let words: Vec<u8> = (0..n).flat_map(|r| vec![b'a' + r as u8; long]).collect();
+    // Runs of two rows, each of a value of its own.
+    let words: Vec<u8> = (0..n)
+        .flat_map(|r| vec![b'a' + (r / 2) as u8; long])
+        .collect();
     let offsets: Vec<u32> = (0..=n).map(|r| (r * long) as u32).collect();
     let column = [WcolColumn::Utf8 {
         lengths: None,
         column: 2,
         offsets: &offsets,
         bytes: &words,
-        nulls: &[1; 16],
+        nulls: &[1; 32],
     }];
+    let mut places = Places::default();
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &column,
+    };
+    place(&mut places, &inputs, &batch).unwrap();
+    let columns = Columns {
+        batch: batch.columns,
+        places: &places,
+    };
     keyed.keep_words(None, n);
     let fit = keyed.keys.len() / (schema.key_fixed() + long);
-    assert!(fit < n, "{fit} keys fit");
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..n), Ok(fit));
+    assert!(fit < n / 2, "{fit} keys fit");
+    keyed.mark_runs(columns, 1, 0..n);
+    assert_eq!(
+        keyed.key(&schema, &inputs, columns, 0..n, true),
+        Ok(2 * fit)
+    );
     assert_eq!(keyed.n_keys, fit);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, fit..n), Ok(n));
-    assert_eq!(keyed.n_keys, n - fit);
-    for r in fit..n {
+    assert_eq!(
+        keyed.key(&schema, &inputs, columns, 2 * fit..n, true),
+        Ok(n)
+    );
+    assert_eq!(keyed.n_keys, n / 2 - fit);
+    for r in 2 * fit..n {
         let k = keyed.refs[r];
+        assert_eq!(k as usize, r / 2 - fit, "row {r}");
         let word = &words[r * long..][..long];
         assert_eq!(key_at(&keyed, &schema, k), [Part::Bytes(word)], "row {r}");
+    }
+}
+
+/// A key that breaks what the plan proved of its column, a value wider than the column's type
+/// or a NULL in a column that has none, fails the scan rather than packing wrong; the rows
+/// before it key.
+#[test]
+fn a_key_past_its_proofs_is_an_error() {
+    let (schema, inputs, mut keyed) = keying(vec![5], 2);
+    let Packing::Fixed(fixed) = schema.packing() else {
+        panic!("an integer key packs");
+    };
+    assert_eq!(fixed.key_len(), 4, "a REQUIRED INT32 needs no mask");
+    let wide: (&[i64], &[u8]) = (&[1, 1 << 40], &[1, 1]);
+    let null: (&[i64], &[u8]) = (&[1, 2], &[1, 0]);
+    for (values, nulls) in [wide, null] {
+        let column = [WcolColumn::I64 {
+            column: 5,
+            values: IntValues::I64(values),
+            nulls,
+        }];
+        keyed.keep_words(None, 2);
+        let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
+        assert!(err.contains("breaks what the plan proved"), "{err}");
+        assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
+        assert_eq!(key_at(&keyed, &schema, keyed.refs[0]), [Part::Int(1)]);
     }
 }
 

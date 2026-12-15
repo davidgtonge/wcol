@@ -154,8 +154,8 @@ impl Layout {
         4 + 8 * q
     }
 
-    /// Where the first string part starts.
-    fn strings_at(self) -> usize {
+    /// Where the first string part starts: past the mask and the numeric parts.
+    pub fn strings_at(self) -> usize {
         4 + 8 * self.numeric
     }
 

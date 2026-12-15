@@ -33,9 +33,6 @@ pub struct TopKOp {
     seq: u64,
     /// Bytes the kept rows and their keys hold on the heap ([`slot_bytes`]).
     held: usize,
-    /// The row of the batch being offered to offer next: set when the operator stopped for
-    /// room, so the same batch offered again goes on from it.
-    resume: Option<usize>,
 }
 
 /// How far offering a batch got.
@@ -43,9 +40,9 @@ pub struct TopKOp {
 pub enum Offered {
     /// Every row was offered.
     All,
-    /// A row to keep needs this much room, past what was given: offer the same batch again,
-    /// with at least that much, and it goes on from that row.
-    Needs(usize),
+    /// Row `row` needs `bytes` of room to keep, past what was given: offer the same batch again
+    /// from that row, with at least that much.
+    Needs { bytes: usize, row: usize },
 }
 
 impl TopKOp {
@@ -58,7 +55,6 @@ impl TopKOp {
             heap: BinaryHeap::new(),
             seq: 0,
             held: 0,
-            resume: None,
         }
     }
 
@@ -73,7 +69,7 @@ impl TopKOp {
         for batch in batches {
             let mut col_view = Vec::new();
             let selected = batch.selection_mask().and_then(SelectionMask::words);
-            op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX)?;
+            op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX, 0)?;
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".to_string())
@@ -81,14 +77,15 @@ impl TopKOp {
 }
 
 impl TopKOp {
-    /// Offer the rows `selected` selects, mask words of `view`'s rows, or all of them without;
-    /// the rows kept are copied, one at a time, while what they need at once, the rows and
-    /// their sorted copy at the end, fits `room` bytes.
+    /// Offer the rows `selected` selects, mask words of `view`'s rows, or all of them without,
+    /// from row `from` on; the rows kept are copied, one at a time, while what they need at
+    /// once, the rows and their sorted copy at the end, fits `room` bytes.
     pub fn push_batch(
         &mut self,
         view: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         room: usize,
+        from: usize,
     ) -> Result<Offered, String> {
         if self.empty.is_none() {
             self.empty = Some(empty_like(view)?);
@@ -106,20 +103,14 @@ impl TopKOp {
                     .ok_or_else(|| format!("topk column {} was not decoded", key.column))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for row in self.resume.take().unwrap_or(0)..view.row_count {
+        for row in from..view.row_count {
             if selected.is_none_or(|words| is_set(words, row)) {
-                if let Some(needs) = self.offer(view, &key_columns, row, room)? {
-                    self.resume = Some(row);
-                    return Ok(Offered::Needs(needs));
+                if let Some(bytes) = self.offer(view, &key_columns, row, room)? {
+                    return Ok(Offered::Needs { bytes, row });
                 }
             }
         }
         Ok(Offered::All)
-    }
-
-    /// Whether it stopped in a batch for room, and goes on in it when offered it again.
-    pub fn resuming(&self) -> bool {
-        self.resume.is_some()
     }
 
     /// What a top-k of `n` rows on `keys` keys holds besides its kept rows: its vectors of

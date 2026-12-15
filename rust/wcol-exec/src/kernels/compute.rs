@@ -34,9 +34,6 @@ struct Column {
     /// The last batch's rows, when they are plain ([`Held::Plain`]).
     values: Vec<i64>,
     nulls: Vec<u8>,
-    /// The dictionary computed from an input dictionary, entry by entry, and that
-    /// dictionary's id.
-    derived: Option<(DictionaryId, DictionaryValues)>,
     held: Held,
 }
 
@@ -50,11 +47,15 @@ enum Input {
 }
 
 /// How a column holds the last batch's rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
+    /// In its values and nulls.
     Plain,
-    /// Its input's ids and nulls, over its derived dictionary.
-    Derived,
+    /// As its input's ids and nulls, over `dictionary`, computed entry by entry from the input
+    /// dictionary `from`, and kept while the input's batches have it.
+    Derived {
+        from: DictionaryId,
+        dictionary: DictionaryValues,
+    },
 }
 
 impl Computing {
@@ -97,7 +98,6 @@ impl Computing {
                 input,
                 values: vec![value; batch_rows],
                 nulls: vec![1; batch_rows],
-                derived: None,
                 held: Held::Plain,
             });
         }
@@ -122,10 +122,13 @@ impl Computing {
             .map(|column| {
                 let rows = batch_rows * (size_of::<i64>() + 1);
                 match column.expr {
-                    ColumnExpr::TruncMinute { .. }
-                    | ColumnExpr::MinuteOfHour { .. }
-                    | ColumnExpr::ByteLength { .. } => rows + derived,
-                    ColumnExpr::RowId | ColumnExpr::Constant(_) | ColumnExpr::AddInt { .. } => rows,
+                    ColumnExpr::MinuteOfHour { .. } | ColumnExpr::ByteLength { .. } => {
+                        rows + derived
+                    }
+                    ColumnExpr::RowId
+                    | ColumnExpr::Constant(_)
+                    | ColumnExpr::AddInt { .. }
+                    | ColumnExpr::TruncMinute { .. } => rows,
                 }
             })
             .sum()
@@ -200,28 +203,29 @@ fn view<'a>(
 ) -> Result<WcolColumn<'a>, String> {
     let column = &columns[at];
     let rows = batch.row_count;
-    match column.held {
+    match &column.held {
         Held::Plain => Ok(WcolColumn::I64 {
             column: column.id,
             values: IntValues::I64(&column.values[..rows]),
             nulls: &column.nulls[..rows],
         }),
-        Held::Derived => {
+        Held::Derived { dictionary, .. } => {
             let input = match column.input {
                 Input::Read(id) => read_column(batch, id)?,
                 Input::Computed(from) => view(columns, from, batch)?,
                 Input::Nothing => return Err("a derived dictionary with no input".into()),
             };
-            let (WcolColumn::DictId { ids, nulls, .. }, Some((_, derived))) =
-                (input, column.derived.as_ref())
-            else {
-                return Err(format!("computed column {} lost its dictionary", column.id));
+            let WcolColumn::DictId { ids, nulls, .. } = input else {
+                return Err(format!(
+                    "computed column {}'s input lost its dictionary",
+                    column.id
+                ));
             };
             Ok(WcolColumn::DictId {
                 column: column.id,
                 ids,
                 nulls,
-                dictionary: DictRef::Shared(derived),
+                dictionary: DictRef::Shared(dictionary),
             })
         }
     }
@@ -365,8 +369,8 @@ impl Column {
         entry: impl Fn(Entries<'_>, usize) -> Result<i64, &'static str>,
     ) -> Result<(), String> {
         let id = dictionary.id();
-        if self.derived.as_ref().is_none_or(|(from, _)| *from != id) {
-            self.derived = None;
+        if !matches!(self.held, Held::Derived { from, .. } if from == id) {
+            self.held = Held::Plain;
             let entries = dictionary.as_entries();
             let mut bytes = Vec::with_capacity(entries.len() * size_of::<i64>());
             for at in 0..entries.len() {
@@ -374,14 +378,16 @@ impl Column {
                     .map_err(|what| format!("computed column {} needs {what}", self.id))?;
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
-            let derived = DictionaryValues {
+            let dictionary = DictionaryValues {
                 scope: id.0,
                 column: self.id,
                 entries: DictEntries::Int64(Arc::new(bytes)),
             };
-            self.derived = Some((id, derived));
+            self.held = Held::Derived {
+                from: id,
+                dictionary,
+            };
         }
-        self.held = Held::Derived;
         Ok(())
     }
 }

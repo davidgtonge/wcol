@@ -139,8 +139,15 @@ struct RowOutput {
 struct Kept {
     op: TopKOp,
     room: Room,
-    /// The residual filter's mask of the batch the top-k stopped in for room, kept until it
-    /// goes on: fused bits stay in the scanner, and the filter does not run again.
+    /// Where it stopped in the lent batch for room, until it goes on there.
+    stopped: Option<Stopped>,
+}
+
+/// Where a top-k is in a batch: the row it offers next, and the residual filter's mask of the
+/// batch, kept while it waits for room: fused bits stay in the scanner, and the filter does
+/// not run again.
+struct Stopped {
+    row: usize,
     selection: Option<SelectionMask>,
 }
 
@@ -1095,7 +1102,7 @@ impl RowOutput {
                 Ok(Kept {
                     op: TopKOp::new(keys, n),
                     room: Room::new(room),
-                    selection: None,
+                    stopped: None,
                 })
             })
             .transpose()
@@ -1126,7 +1133,9 @@ impl RowOutput {
 
     /// Whether the top-k stopped in the lent batch for room, and goes on in it.
     fn holding(&self) -> bool {
-        self.top_k.as_ref().is_some_and(|kept| kept.op.resuming())
+        self.top_k
+            .as_ref()
+            .is_some_and(|kept| kept.stopped.is_some())
     }
 
     /// The program's columns of `batch`'s rows that `residual` or else `fused` keeps (mask
@@ -1139,9 +1148,12 @@ impl RowOutput {
         residual: Option<SelectionMask>,
     ) -> Result<(), String> {
         match self.top_k.as_mut() {
-            Some(kept) => {
-                kept.selection = residual;
-                self.offer(batch, fused)
+            Some(_) => {
+                let from = Stopped {
+                    row: 0,
+                    selection: residual,
+                };
+                self.offer_from(batch, fused, from)
             }
             None => {
                 let selected = residual.as_ref().map_or(fused, SelectionMask::words);
@@ -1156,20 +1168,35 @@ impl RowOutput {
         }
     }
 
-    /// Offer `batch`'s selected rows to the top-k, from where it stopped in it if it did: it
-    /// stops again, asking its host for room, where a row it keeps needs more than it has.
+    /// Offer the top-k the rest of `batch`, where it stopped in it for room.
     fn offer(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> Result<(), String> {
         let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
-        let selected = kept.selection.as_ref().map_or(fused, SelectionMask::words);
+        let from = kept.stopped.take().ok_or("no batch to go on in")?;
+        self.offer_from(batch, fused, from)
+    }
+
+    /// Offer `batch`'s selected rows to the top-k from `from`: it stops, asking its host for
+    /// room, where a row it keeps needs more than it has.
+    fn offer_from(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        fused: Option<&[u32]>,
+        from: Stopped,
+    ) -> Result<(), String> {
+        let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
+        let selected = from.selection.as_ref().map_or(fused, SelectionMask::words);
         let mut columns = emptied_views(mem::take(&mut self.views));
-        let offered = self
-            .columns
-            .select(batch, &mut columns)
-            .and_then(|view| kept.op.push_batch(&view, selected, kept.room.bytes()));
+        let offered = self.columns.select(batch, &mut columns).and_then(|view| {
+            kept.op
+                .push_batch(&view, selected, kept.room.bytes(), from.row)
+        });
         self.views = emptied_views(columns);
-        match offered? {
-            Offered::All => kept.selection = None,
-            Offered::Needs(bytes) => kept.room.ask(bytes),
+        if let Offered::Needs { bytes, row } = offered? {
+            kept.room.ask(bytes);
+            kept.stopped = Some(Stopped {
+                row,
+                selection: from.selection,
+            });
         }
         Ok(())
     }

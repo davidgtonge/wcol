@@ -54,7 +54,7 @@ fn offered(keys: &[RowSortKey], n: usize, batches: &[OwnedWcolBatch]) -> TopKOp 
     let mut op = TopKOp::new(keys.to_vec(), n);
     for batch in batches {
         let mut room = Vec::new();
-        op.push_batch(&batch.view_with(&mut room), None, usize::MAX)
+        op.push_batch(&batch.view_with(&mut room), None, usize::MAX, 0)
             .unwrap();
     }
     op
@@ -166,7 +166,7 @@ fn rows_the_bound_drops_are_never_kept() {
             });
             dropped += view.row_count - kept;
             offered_rows += view.row_count;
-            bounded.push_batch(&view, words, usize::MAX).unwrap();
+            bounded.push_batch(&view, words, usize::MAX, 0).unwrap();
         }
         let every = offered(&keys, n, &batches).finish().unwrap();
         let got = bounded.finish().unwrap();
@@ -192,13 +192,13 @@ fn a_top_k_short_of_room_stops_and_goes_on_from_the_same_row() {
     let rows = [batch(&ids, &firsts, &[None; 40])];
     let keys = [key(1, false, false)];
     let mut op = TopKOp::new(keys.to_vec(), 10);
-    let (mut room, mut asks) = (0, 0);
+    let (mut room, mut asks, mut from) = (0, 0, 0);
     let mut columns = Vec::new();
     let view = rows[0].view_with(&mut columns);
-    while let Offered::Needs(needs) = op.push_batch(&view, None, room).unwrap() {
-        assert!(needs > room, "{needs} past {room}");
-        assert!(op.resuming());
-        (room, asks) = (needs, asks + 1);
+    while let Offered::Needs { bytes, row } = op.push_batch(&view, None, room, from).unwrap() {
+        assert!(bytes > room, "{bytes} past {room}");
+        assert!(row >= from, "row {row} from {from}");
+        (room, asks, from) = (bytes, asks + 1, row);
     }
     assert!(asks >= 10, "each row kept grows its room: {asks} asks");
     let every = offered(&keys, 10, &rows).finish().unwrap();

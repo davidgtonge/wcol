@@ -107,19 +107,25 @@ impl OwnedColumn {
         }
     }
 
-    /// Emptied, its room kept, if it already has the layout `like` has, which holds no rows.
-    fn clear_like(&mut self, like: &Self) -> bool {
-        let same = match (&*self, like) {
-            (Self::I64 { values, .. }, Self::I64 { values: to, .. }) => {
-                std::mem::discriminant(values) == std::mem::discriminant(to)
-            }
-            (Self::F64 { values, .. }, Self::F64 { values: to, .. }) => {
-                std::mem::discriminant(values) == std::mem::discriminant(to)
-            }
-            (Self::Utf8 { .. }, Self::Utf8 { .. }) => true,
+    /// Emptied for `col`'s rows as [`Self::empty_resolved`] holds them, its room kept, if it
+    /// already holds them so; false if not. Compares layouts without making a column.
+    fn clear_resolved(&mut self, col: &WcolColumn<'_>) -> bool {
+        let WcolColumn::DictId {
+            column, dictionary, ..
+        } = *col
+        else {
+            return self.clear_for(col);
+        };
+        let same = match (&*self, dictionary.as_entries()) {
+            (Self::I64 { values, .. }, Entries::Bools(_)) => matches!(values, IntVec::Bools(_)),
+            (Self::I64 { values, .. }, Entries::Int32(_)) => matches!(values, IntVec::I32(_)),
+            (Self::I64 { values, .. }, Entries::Int64(_)) => matches!(values, IntVec::I64(_)),
+            (Self::F64 { values, .. }, Entries::Float(_)) => matches!(values, FloatVec::F32(_)),
+            (Self::F64 { values, .. }, Entries::Double(_)) => matches!(values, FloatVec::F64(_)),
+            (Self::Utf8 { .. }, Entries::Bytes(..)) => true,
             _ => false,
         };
-        if !same || self.column() != like.column() {
+        if !same || self.column() != column {
             return false;
         }
         match self {
@@ -598,7 +604,7 @@ impl OwnedWcolBatch {
                 Some(dest) => {
                     let cleared = match ids {
                         Ids::Kept => dest.clear_for(col),
-                        Ids::Resolved => dest.clear_like(&empty()),
+                        Ids::Resolved => dest.clear_resolved(col),
                     };
                     if !cleared {
                         *dest = empty();
@@ -1215,6 +1221,12 @@ mod tests {
             })
             .collect();
         let all = OwnedWcolBatch::concat(&rows.iter().collect::<Vec<_>>()).unwrap();
+        // Refilled with a row that fits, a batch keeps each column's room.
+        let mut kept = OwnedWcolBatch::empty();
+        kept.refill_resolved(&view, &[0]).unwrap();
+        let room = kept.heap_bytes();
+        kept.refill_resolved(&view, &[1]).unwrap();
+        assert_eq!(kept.heap_bytes(), room);
 
         let mut want = OwnedWcolBatch::empty();
         want.push_i64_column(0, vec![3, 1, 2], vec![1, 1, 0]);

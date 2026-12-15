@@ -5,6 +5,7 @@
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+use wcol_aggregate::pack::Packing;
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths};
@@ -464,14 +465,15 @@ fn sketch_bytes(schema: &Schema, groups: usize) -> usize {
     planned.max(2 * schema.max_sketch_bytes())
 }
 
-/// The key arena planned for `groups` groups: a fixed key's bytes a group, and with string
-/// keys [`STRING_KEY_BYTES`] more a group and one longest key on top.
+/// The key arena planned for `groups` groups ([`Config::key_bytes`]): for keys with a string
+/// part, their fixed part and [`STRING_KEY_BYTES`] a group, and one longest key on top. Packed
+/// keys take their length a group in no arena, so they plan only the least a config takes.
 fn key_bytes(schema: &Schema, groups: usize) -> usize {
-    let planned = |per_group: usize| groups.saturating_mul(schema.key_fixed() + per_group);
-    match schema.string_parts() {
-        // A fixed key is `max_key_bytes` long, so a group's share holds it.
-        0 => planned(0),
-        _ => planned(STRING_KEY_BYTES).saturating_add(schema.max_key_bytes()),
+    match schema.packing() {
+        Packing::Fixed(_) => schema.max_key_bytes(),
+        Packing::Canonical => groups
+            .saturating_mul(schema.key_fixed() + STRING_KEY_BYTES)
+            .saturating_add(schema.max_key_bytes()),
     }
 }
 

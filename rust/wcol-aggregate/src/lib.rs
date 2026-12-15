@@ -95,9 +95,10 @@ pub struct Config {
     /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
     /// config's size, as the host grants it ([`Action::Grow`]), before the table spills.
     pub start_groups: usize,
-    /// Bytes of resident keys at most, at least [`Schema::max_key_bytes`]; a spill also
-    /// starts when a new group's key does not fit them. Only keys with a string part are held
-    /// in an arena: packed keys take their length a group ([`Schema::packing`]).
+    /// Bytes of the key arena, which holds keys with a string part, at least
+    /// [`Schema::max_key_bytes`]: a spill also starts when a new group's key does not fit them.
+    /// Packed keys take their length a group, in no arena ([`Schema::packing`]), so for them
+    /// this is only that least.
     pub key_bytes: usize,
     /// Bytes of resident sketches at most, at least twice a row's longest sketches: room for a
     /// group's sketches and those a merge into them makes. A spill also starts when a row's

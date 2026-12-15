@@ -6,13 +6,14 @@
 //! key keeps each field's low bytes only: the mask's `ceil(parts / 8)`, or none, and each
 //! numeric part's proven width. Floats stay whole.
 //!
-//! Packing keeps what the table, its runs and their merges need of canonical keys:
+//! Packing keeps what a table, its spill blocks and its frames need of canonical keys:
 //! - equality: a field's dropped bytes follow from its kept ones, so two keys pack the same
 //!   exactly when they are the same;
 //! - order: a canonical integer is two's complement compared as unsigned bytes, and cutting
 //!   two of them to the same low bytes keeps their order (negative after non-negative in
 //!   both); every key has the same fields, so packed keys compare field by field, as
-//!   canonical ones do. Runs sorted by packed bytes merge as before.
+//!   canonical ones do. A pair table sorted by packed keys holds each group's pairs together,
+//!   as one sorted by canonical keys does.
 //!
 //! A key whose field does not fit its packed width breaks a proof: [`Packing::pack`] refuses
 //! it rather than store another key.

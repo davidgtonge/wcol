@@ -223,17 +223,23 @@ enum Place {
     Ask(usize),
 }
 
-/// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
-/// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
-/// granted, as the table grows, up to [`Config::block_memory`], less what a rebuild's table
-/// took past the config's size (`table_room`); past that, or refused, the host. Nothing a spill
-/// does frees a kept block, and a refusal holds for the rest of the run, so once a block goes
-/// to the host the rest of its run does: the host holds a suffix of each run.
+/// [`Config::block_memory`] is shared by the blocks kept in memory and a rebuild's table past
+/// the config's size (`most_held`), so that the two stay within [`Reducer::bytes_for`]
+/// together: what it leaves the one when the other holds `taken`.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
+pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
+    r.config.block_memory.saturating_sub(taken)
+}
+
+/// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
+/// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
+/// granted, as the table grows, up to what [`block_budget`] leaves past a rebuild's table;
+/// past that, or refused, the host. Nothing a spill does frees a kept block, and a refusal
+/// holds for the rest of the run, so once a block goes to the host the rest of its run does:
+/// the host holds a suffix of each run.
 fn place(r: &Reducer) -> Place {
-    let past = r.held.saturating_sub(r.dims.most_held);
-    let most = r.config.block_memory.saturating_sub(past);
+    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
@@ -974,9 +980,7 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let consumed = upsert(&mut r.table, batch, &mut ws.ids);
     let consumed = consumed.map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
-    if let Some(b) = r.rebuild.as_mut() {
-        b.next += applied;
-    }
+    rebuilding_mut(r)?.next += applied;
     make_room(r, consumed)
 }
 

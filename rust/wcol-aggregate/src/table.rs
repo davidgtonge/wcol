@@ -1071,7 +1071,6 @@ pub(crate) fn largest_buffer(
     largest().ok_or(ConfigError::TooLarge)
 }
 
-/// Rebuild the index over the groups.
 /// Index the groups again, unless they are appended, which leaves the index empty.
 fn reindex(t: &mut GroupTable) {
     let indexed = match t.find {

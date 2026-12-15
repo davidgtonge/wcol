@@ -146,8 +146,8 @@ two words. A table's bytes are what its columns hold, so the same bytes hold mor
 - A table opened at full size can widen in place where a grown one has reached its byte cap,
   so the two no longer spill alike once columns widen (`tests/sim.rs`, `run_grown`).
 - Segments hold each column at the width of the table that spilled them, recorded once in the
-  segment's header (`run.rs`, `columns/record.rs`). A run's first block holds its header and a longest record
-  (`Config::min_io_bytes`).
+  segment's header (`run.rs`, `columns/segment.rs`). A run's first block holds its header and
+  a longest record (`Config::min_io_bytes`).
 
 ## Duplication this leaves
 

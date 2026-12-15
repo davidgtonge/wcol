@@ -1190,15 +1190,14 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
 /// old buffer beside them: [`most_held`], the config's size, while receiving, which favours a
 /// table near the cache. A rebuild may take the table past it, rather than split its partition,
-/// into what the blocks kept in memory leave of [`Config::block_memory`]: the blocks it reads
+/// into what the blocks kept in memory leave ([`spill::block_budget`]): the blocks it reads
 /// free theirs. A growth's old buffer past [`growth_bytes`] comes out of that room too, so
 /// the table, its move and the blocks stay within [`Reducer::bytes_for`]; a split is left for
 /// when they do not fit.
 fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
     let room = match r.phase {
         Phase::Rebuilding => {
-            let blocks = spill::blocks_bytes(&r.blocks);
-            r.dims.most_held + r.config.block_memory.saturating_sub(blocks)
+            r.dims.most_held + spill::block_budget(r, spill::blocks_bytes(&r.blocks))
         }
         _ => r.dims.most_held,
     };

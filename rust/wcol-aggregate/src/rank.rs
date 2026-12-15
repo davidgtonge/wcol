@@ -9,11 +9,11 @@
 //! every count is the same. A tied group is compared with the last kept by their leads
 //! ([`Ties::lead`]) first, and by the whole tie order only when those are equal.
 //!
-//! Spilled groups pass by complete, once a merge, in canonical key order. A round [`offer`]s
-//! each to a bounded max-heap of `keep` groups, which holds their records in an arena
-//! ([`arena_bytes`]): each its key after the key's length, its row's words ([`put_words`]),
-//! then its sketches ([`record_len`]). The records it keeps are output as they are, so the
-//! runs are read once.
+//! A COUNT(DISTINCT)'s groups are whole only as a pass over its pair table folds them, one at
+//! a time in key order ([`crate::spill`]). A round [`offer`]s each to a bounded max-heap of
+//! `keep` groups, which holds their records in an arena ([`arena_bytes`]): each its key after
+//! the key's length, its row's words ([`put_words`]), then its sketches ([`record_len`]). The
+//! records it keeps are output as they are, so a round folds the pairs once.
 //! The arena holds `keep` records with keys of planned length ([`STRING_BYTES`] a string part)
 //! and two with longest keys. Longer keys leave room for fewer: a round then keeps the first
 //! groups that fit, and once they are output another goes again from the last of them
@@ -29,8 +29,8 @@ use crate::pack::Packing;
 use crate::schema::Schema;
 use crate::table::{retain_ids, GroupTable};
 
-/// String bytes planned for each string part of a key a spilled rank holds. Longer keys only
-/// take more rounds, each a pass over the runs.
+/// String bytes planned for each string part of a key a round holds. Longer keys only take
+/// more rounds, each a pass over the pair table.
 const STRING_BYTES: usize = 64;
 
 /// The length of a kept group's record: its key's length (a little-endian `u32`) and its `key`
@@ -327,7 +327,7 @@ fn sift_key(t: &GroupTable, ties: Ties, heap: &mut [u32], i: usize) {
     sift_down(heap, i, less);
 }
 
-/// A group a spilled rank keeps: its count, and where its record lies in the arena.
+/// A group a round keeps: its count, and where its record lies in the arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kept {
     count: u64,
@@ -350,7 +350,7 @@ struct Bound {
     len: usize,
 }
 
-/// A round of a spilled rank, as far as it has gone.
+/// A round of a rank over folded groups, as far as it has gone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Round {
     /// Groups kept: `kept[..len]`, a max-heap in rank order, the last kept on top.
@@ -379,14 +379,14 @@ impl Round {
     }
 }
 
-/// A spilled rank's buffers, `keep` groups and their records' arena, and the tie order.
+/// A round's buffers, `keep` groups and their records' arena, and the tie order.
 pub(crate) struct Top<'a> {
     pub(crate) kept: &'a mut [Kept],
     pub(crate) arena: &'a mut [u8],
     pub(crate) ties: Ties<'a>,
 }
 
-/// The arena of a spilled rank keeping `keep` groups of `out`, their rows `row_words` words and
+/// The arena of a round keeping `keep` groups of `out`, their rows `row_words` words and
 /// their sketches at most `sketch_bytes`: their records with keys at planned length, and two
 /// with longest keys, a round's bound and one record more, so that each round keeps a group.
 pub(crate) fn arena_bytes(

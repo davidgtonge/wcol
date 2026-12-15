@@ -572,8 +572,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   - **grant:** memory beyond the floor, to go faster. It is asked for, and may be refused.
   - **budget:** the hard limit for the whole graph. Floors plus grants never exceed it.
 - **Why growing beats spilling.**
-  - A spill sorts and encodes every group in the table, writes it, reads it back and merges it.
-    That happens once per run, and often again in a merge pass.
+  - A spill encodes every group in the table by partition, writes it, and reads each
+    partition back to rebuild it in the table: every spilled group is written and read at
+    least once more, and again each time its partition splits.
   - Growing keeps every group where it is, by id. It is cheaper, but not free (below).
 - **The request:**
 

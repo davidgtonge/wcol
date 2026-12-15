@@ -8,8 +8,9 @@
 //!   when NULL).
 //!
 //! Numeric parts come first so that each sits at a fixed offset. Two keys are the same group
-//! exactly when their bytes are equal, whichever stream they came from, and spill runs are
-//! ordered by these bytes. [`crate::schema::put_key`] writes them; frames carry them as they are.
+//! exactly when their bytes are equal, whichever stream they came from, and a pair table sorted
+//! by these bytes holds each group's pairs together. [`crate::schema::put_key`] writes them; a
+//! table, its spill blocks and its frames store them so, or packed ([`crate::pack`]).
 //!
 //! A COUNT(DISTINCT)'s (group, value) pair is keyed by two canonical keys, one after the other:
 //! its group's, then its value's as a key of one part. A canonical key's length can be read

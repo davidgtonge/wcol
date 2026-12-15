@@ -2,6 +2,12 @@
 
 Status: approved. All four stages are built and signed off: ranking came with the fold, as the rank passes take folded groups. Stage 4's results are under [Miniflare results](#miniflare-results). Approx distinct is not part of this design (see [Not in scope](#not-in-scope)).
 
+Superseded in part 2026-12-13: partitioned spill has no merge pass and no intermediate runs
+([partitioned spill](partitioned-spill.md)). A spilled reducer rebuilds each partition's pairs
+into its table, and they take the resident path: sorted by `sort_groups`, folded, and when
+ranked offered to a round (`rank::offer`). Where what follows says "the final merge pass",
+"the final runs" or `Sink::Run`, it is the record of the design before.
+
 ## Why
 
 11 ClickBench queries still run on the engine's reducer, because v2 cannot reduce

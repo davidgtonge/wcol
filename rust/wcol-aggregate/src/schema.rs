@@ -207,8 +207,8 @@ impl Schema {
         &self.columns
     }
 
-    /// How a spill run's records frame this schema's stored keys: without string parts, every
-    /// key is one length and goes without it.
+    /// How a spill block frames this schema's stored keys: without string parts, every key is
+    /// one length and goes without it.
     pub(crate) fn run_key(&self) -> run::Key {
         let max = self.max_stored_key_bytes();
         match self.string_parts() {
@@ -217,7 +217,7 @@ impl Schema {
         }
     }
 
-    /// What a spill run's records hold, its states at `widths` ([`columns::Layout::put_state`]).
+    /// What a spill block holds, its states at `widths` ([`columns::Layout::put_state`]).
     pub(crate) fn run_shape(&self, widths: &[u8]) -> run::Shape {
         run::Shape {
             key: self.run_key(),

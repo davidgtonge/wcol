@@ -24,7 +24,7 @@ use crate::sketch::{self, Arena};
 use crate::table::States;
 use crate::{regrow, vec_with, ConfigError};
 
-mod record;
+mod segment;
 
 /// How a column's values combine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1015,7 +1015,6 @@ impl Columns {
     }
 }
 
-/// Where a group's state lies in a column of words.
 /// The values of groups `ids`, little-endian and end to end in `out`.
 fn gather<T: Value>(v: &[T], ids: &[u32], out: &mut [u8]) {
     for (to, &id) in out.chunks_exact_mut(size_of::<T>()).zip(ids) {

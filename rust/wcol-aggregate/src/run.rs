@@ -455,14 +455,13 @@ pub fn header(bytes: &[u8], key: Key, columns: usize) -> Option<(Option<Segment>
 
 /// A reader's place in its segment: `fetched` bytes of the segment have been read, its buffer
 /// holds `pos..end` of them unread, and while `block` has groups (`n` above 0), that block
-/// starts at `pos` and `group` is the next of them to take.
+/// starts at `pos`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub fetched: u64,
     pub pos: usize,
     pub end: usize,
     pub block: Block,
-    pub group: usize,
 }
 
 /// Move `c`'s unread bytes to the start of `buf` and say where the next read goes: after those

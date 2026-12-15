@@ -7,6 +7,13 @@ its tiebreak: ties at the cut now go in the query's order, and pass A holds keys
 revised again on 2026-12-11: a spilled rank holds its kept groups' records, so its runs are read
 once.
 
+Superseded in part 2026-12-13: partitioned spill has no merge, no final runs and no run records
+([partitioned spill](partitioned-spill.md)). A spilled reducer rebuilds each partition into its
+table and ranks it as it ranks resident groups (`rank::cut_table`). Rounds over an arena of
+records remain only for a COUNT(DISTINCT)'s groups, folded one at a time by a pass over the
+pair table (`rank::offer`, `spill::end_pass`). Where what follows says "the final merge", "the
+runs" or "run records", it is the record of the design before.
+
 ## Why
 
 v2 rejects every partial whose header has a limit, an offset or flag bit 1. Every grouped

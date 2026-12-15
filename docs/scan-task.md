@@ -45,7 +45,8 @@ Checked in `wcol-phase6`:
   - `ParquetEncode` has direct methods (`push_rows`, `finish_file`, `take_output`).
     `PartitionedParquetEncode` has them privately, behind `Operator::poll`.
 - **Combine:** v2's `Combiner` (`bytes_for`, `new`, `pass`, `group_ids`, `update`, `flush`,
-  `next_frame_into`), with `put_key` for the keys and `agg::Input` for each aggregate's values.
+  `next_frame_into`), with `combine::build::write_keys` for the keys, a key part at a time,
+  and `agg::Input` for each aggregate's values.
 - **The stream pool:** a driver is an opcode in `open_graph`, a `Driver` variant, and a step
   function. Reads use the `read_at` slot that `Driver::Graph` uses today. Claims are reads at
   `CLAIM_TICKETS`, so they need nothing new.
@@ -586,6 +587,8 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     75–87, A3 106–144 → 74–89. That's the 2m subset at 1 node, on AC power with Low Power
     Mode off, but the machine was busy (load about 6), so read these as relative.
   - What remains of build is mostly `put_key`, the reducer's row-at-a-time key encoder.
+    (Since gone from the scan: keys are written a key part at a time,
+    `combine::build::write_keys`, 2026-12-15.)
 - **Equality.** All 46 equal the engine host at 1, 2 and 4 nodes, and a zero-tolerance run
   is bit-exact. Grouped partials are still one per row, so float sums merge in the same
   order as before.

@@ -239,24 +239,17 @@ impl Column {
             (ColumnExpr::Constant(_), _) => Ok(()),
             (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill")),
             (ColumnExpr::AddInt { delta, .. }, Some(input)) => {
-                self.held = Held::Plain;
-                add_int(
-                    input,
-                    delta,
-                    rows,
-                    selected,
-                    &mut self.values,
-                    &mut self.nulls,
-                )
-                .map_err(|error| match error {
-                    AddError::NotInteger => format!("computed column {id} needs integers"),
-                    AddError::Overflow(row) => {
-                        format!("computed column {id} overflows its column's width at row {row}")
-                    }
-                })
+                // DuckDB adds in the column's type when the integer fits it, else in BIGINT.
+                let wide = i32::try_from(delta).is_err();
+                let add = |x: i64, width: &Width| {
+                    x.checked_add(delta)
+                        .filter(|sum| wide || width.contains(sum))
+                };
+                self.checked_ints(input, rows, selected, add, "its column's width")
             }
             (ColumnExpr::TruncMinute { .. }, Some(input)) => {
-                self.map_int(input, rows, |seconds| seconds.div_euclid(60) * 60)
+                let floor = |seconds: i64, _: &Width| seconds.div_euclid(60).checked_mul(60);
+                self.checked_ints(input, rows, selected, floor, "INT64")
             }
             (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
                 self.map_int(input, rows, |seconds| seconds.rem_euclid(3600) / 60)
@@ -266,8 +259,35 @@ impl Column {
         }
     }
 
+    /// [`checked_ints`] into this column's rows, its error naming the column and what `f`
+    /// overflows.
+    fn checked_ints(
+        &mut self,
+        input: WcolColumn<'_>,
+        rows: usize,
+        selected: Option<&[u32]>,
+        f: impl Fn(i64, &Width) -> Option<i64>,
+        overflows: &str,
+    ) -> Result<(), String> {
+        self.held = Held::Plain;
+        let id = self.id;
+        checked_ints(
+            input,
+            rows,
+            selected,
+            (&mut self.values, &mut self.nulls),
+            f,
+        )
+        .map_err(|error| match error {
+            IntError::NotInteger => format!("computed column {id} needs integers"),
+            IntError::Overflow(row) => {
+                format!("computed column {id} overflows {overflows} at row {row}")
+            }
+        })
+    }
+
     /// `f` of each integer row, which cannot fail, so it runs over every row; a dictionary's
-    /// once an entry.
+    /// once an entry. Only the minute of an hour is such an `f`.
     fn map_int(
         &mut self,
         input: WcolColumn<'_>,
@@ -366,47 +386,48 @@ impl Column {
     }
 }
 
-/// Each row of `input` plus `delta` into `values`, wrapping, and its nulls into `nulls`; then
-/// the rows `selected` keeps that are not NULL checked at the input's width. The first that
-/// overflows is the error: rows the scanner left unset may hold any value, so they are not.
-fn add_int(
+/// The integers an integer column holds, at its physical width.
+type Width = std::ops::RangeInclusive<i64>;
+
+const INT32: Width = i32::MIN as i64..=i32::MAX as i64;
+const INT64: Width = i64::MIN..=i64::MAX;
+
+/// Each integer row of `input` through `f`, which also takes the column's width, into
+/// `values`, zero where `f` has none, and its nulls into `nulls`; then the rows `selected`
+/// keeps that are not NULL checked. The first `f` has no value for is the error: rows the
+/// scanner left unset may hold any value, so they are not.
+fn checked_ints(
     input: WcolColumn<'_>,
-    delta: i64,
     rows: usize,
     selected: Option<&[u32]>,
-    values: &mut [i64],
-    nulls: &mut [u8],
-) -> Result<(), AddError> {
+    out: (&mut [i64], &mut [u8]),
+    f: impl Fn(i64, &Width) -> Option<i64>,
+) -> Result<(), IntError> {
     match input {
         WcolColumn::I64 {
             values: IntValues::I64(v),
             nulls: present,
             ..
-        } => add_rows(
+        } => checked_rows(
             |row| Some(v[row]),
             present,
-            i64::MIN..=i64::MAX,
-            delta,
+            |x| f(x, &INT64),
             rows,
             selected,
-            (values, nulls),
+            out,
         ),
         WcolColumn::I64 {
             values: IntValues::I32(v),
             nulls: present,
             ..
-        } => {
-            let width = i64::from(i32::MIN)..=i64::from(i32::MAX);
-            add_rows(
-                |row| Some(i64::from(v[row])),
-                present,
-                width,
-                delta,
-                rows,
-                selected,
-                (values, nulls),
-            )
-        }
+        } => checked_rows(
+            |row| Some(i64::from(v[row])),
+            present,
+            |x| f(x, &INT32),
+            rows,
+            selected,
+            out,
+        ),
         WcolColumn::DictId {
             ids,
             nulls: present,
@@ -415,55 +436,41 @@ fn add_int(
         } => {
             let entries = dictionary.as_entries();
             let width = match entries {
-                Entries::Int32(_) => i64::from(i32::MIN)..=i64::from(i32::MAX),
-                Entries::Int64(_) => i64::MIN..=i64::MAX,
-                _ => return Err(AddError::NotInteger),
+                Entries::Int32(_) => INT32,
+                Entries::Int64(_) => INT64,
+                _ => return Err(IntError::NotInteger),
             };
             let entry = |row: usize| entries.int(ids[row] as usize);
-            add_rows(
-                entry,
-                present,
-                width,
-                delta,
-                rows,
-                selected,
-                (values, nulls),
-            )
+            checked_rows(entry, present, |x| f(x, &width), rows, selected, out)
         }
         WcolColumn::I64 {
             values: IntValues::Bools(_),
             ..
         }
         | WcolColumn::F64 { .. }
-        | WcolColumn::Utf8 { .. } => Err(AddError::NotInteger),
+        | WcolColumn::Utf8 { .. } => Err(IntError::NotInteger),
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AddError {
+enum IntError {
     NotInteger,
     Overflow(usize),
 }
 
-fn add_rows(
+fn checked_rows(
     value: impl Fn(usize) -> Option<i64>,
     present: &[u8],
-    width: std::ops::RangeInclusive<i64>,
-    delta: i64,
+    f: impl Fn(i64) -> Option<i64>,
     rows: usize,
     selected: Option<&[u32]>,
     (values, nulls): (&mut [i64], &mut [u8]),
-) -> Result<(), AddError> {
+) -> Result<(), IntError> {
     for (row, out) in values[..rows].iter_mut().enumerate() {
-        *out = value(row).unwrap_or(0).wrapping_add(delta);
+        *out = value(row).and_then(&f).unwrap_or(0);
     }
     nulls[..rows].copy_from_slice(&present[..rows]);
-    let fails = |row: usize| {
-        present[row] != 0
-            && !value(row)
-                .and_then(|x| x.checked_add(delta))
-                .is_some_and(|sum| width.contains(&sum))
-    };
+    let fails = |row: usize| present[row] != 0 && value(row).and_then(&f).is_none();
     let failed = match selected {
         None => (0..rows).find(|&row| fails(row)),
         Some(words) => {
@@ -476,7 +483,7 @@ fn add_rows(
             failed
         }
     };
-    failed.map_or(Ok(()), |row| Err(AddError::Overflow(row)))
+    failed.map_or(Ok(()), |row| Err(IntError::Overflow(row)))
 }
 
 /// The ids of `out.len()` rows from `first` on: what [`ColumnExpr::RowId`] holds.

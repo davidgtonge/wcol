@@ -163,6 +163,51 @@ fn an_overflow_fails_only_on_a_kept_row() {
     assert_eq!(sums.unwrap()[1..], [Some(4), None, Some(0)]);
 }
 
+/// A minute's start below INT64's least fails as a sum past its width does, only on a kept
+/// row; and an integer past INT32 adds in INT64, as DuckDB adds it.
+#[test]
+fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
+    };
+    let int32 = [i32::MAX, 0, -1, 0];
+    let int64 = [i64::MIN, 0, 61, -61];
+    let (ids, present) = ([0; 4], [1; 4]);
+    let columns = columns(&int32, &int64, &ids, &present, &words);
+    let batch = WcolBatch {
+        row_count: 4,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let wide = 3_000_000_000;
+    let exprs = [
+        computed(9, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(
+            10,
+            ColumnExpr::AddInt {
+                column: 0,
+                delta: wide,
+            },
+        ),
+    ];
+    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
+    let error = computing.fill(&batch, None).unwrap_err();
+    assert!(
+        error.contains("column 9 overflows INT64 at row 0"),
+        "{error}"
+    );
+    computing.fill(&batch, Some(&[0b1110])).unwrap();
+    let got = computing.with(&batch, |lent| {
+        Ok(lent.columns[3..].iter().map(ints).collect::<Vec<_>>())
+    });
+    let got = got.unwrap();
+    assert_eq!(got[0][1..], [Some(0), Some(60), Some(-120)]);
+    let sums = [i64::from(i32::MAX) + wide, wide, wide - 1, wide];
+    assert_eq!(got[1], sums.map(Some));
+}
+
 /// A computed column's input is read, or computed before it, and its id is new.
 #[test]
 fn a_computed_column_reads_only_what_comes_before_it() {

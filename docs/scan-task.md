@@ -954,7 +954,10 @@ exchanges as for any column. Scan wire version 3.
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
 - Integer sums are checked at their input's width on the rows the filter keeps, so an
-  overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
+  overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it. As in
+  DuckDB, an integer past INT32 adds in INT64. A minute's start below INT64's least fails
+  the same way. The width is the physical one: DuckDB adds to a SMALLINT in SMALLINT, so
+  past it DuckDB fails where the scan answers.
 - On a dictionary column an expression is applied once an entry, keeping the rows' ids; the
   derived entries may repeat, and the combiner groups by value, not by id. The floor counts
   each column's rows and a derived dictionary of at most twice the scanner's dictionary room.

@@ -131,8 +131,11 @@ impl ParquetMetadataCatalog {
             ColumnExpr::Constant(value) => (Some(1), Some((value, value))),
             ColumnExpr::AddInt { column: id, delta } => {
                 let (physical, distinct, range) = column(id);
+                // As the scan adds: in INT32 when the integer fits it, else in INT64.
                 let width = match physical {
-                    Some(physical_type::INT32) => i64::from(i32::MIN)..=i64::from(i32::MAX),
+                    Some(physical_type::INT32) if i32::try_from(delta).is_ok() => {
+                        i64::from(i32::MIN)..=i64::from(i32::MAX)
+                    }
                     _ => i64::MIN..=i64::MAX,
                 };
                 let add = |value: i64| value.checked_add(delta).filter(|sum| width.contains(sum));
@@ -141,9 +144,11 @@ impl ParquetMetadataCatalog {
             }
             ColumnExpr::TruncMinute { seconds } => {
                 let (_, distinct, range) = column(seconds);
-                let floor = |value: i64| value.div_euclid(60) * 60;
-                let range = range.map(|(min, max)| (floor(min), floor(max)));
-                let minutes = range.and_then(|(min, max)| u64::try_from((max - min) / 60 + 1).ok());
+                let floor = |value: i64| value.div_euclid(60).checked_mul(60);
+                let range = range.and_then(|(min, max)| Some((floor(min)?, floor(max)?)));
+                let minutes = range
+                    .and_then(|(min, max)| max.checked_sub(min))
+                    .and_then(|span| u64::try_from(span / 60 + 1).ok());
                 (min_known(distinct, minutes), range)
             }
             ColumnExpr::MinuteOfHour { seconds } => {
@@ -207,5 +212,30 @@ impl ParquetMetadataCatalog {
             leaf_max_bytes,
             row_id: row_id_column(leaves.len()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computed column's range is its input's mapped, or none where that overflows: the
+    /// scan then checks each row.
+    #[test]
+    fn a_computed_range_is_none_where_it_would_overflow() {
+        let catalog = ParquetMetadataCatalog {
+            leaf_physical: vec![physical_type::INT32, physical_type::INT64],
+            leaf_min_i64: vec![Some(0), Some(i64::MIN)],
+            leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
+            ..ParquetMetadataCatalog::default()
+        };
+        let range = |expr| catalog.computed_statistics(&expr).2;
+        let add = |delta| ColumnExpr::AddInt { column: 0, delta };
+        assert_eq!(range(add(-1)), Some((-1, i64::from(i32::MAX) - 1)));
+        assert_eq!(range(add(1)), None, "past INT32");
+        let wide = 3_000_000_000;
+        let widened = Some((wide, i64::from(i32::MAX) + wide));
+        assert_eq!(range(add(wide)), widened, "added in INT64");
+        assert_eq!(range(ColumnExpr::TruncMinute { seconds: 1 }), None);
     }
 }

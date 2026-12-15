@@ -361,7 +361,7 @@ impl ScanTask {
         }
     }
 
-    /// Dictionary-native keying: empty when the scan sends rows rather than frames.
+    /// The scan's keying: empty when the scan sends rows rather than frames.
     pub fn keying_stats(&self) -> super::KeyingStats {
         match &self.output {
             Output::Rows(_) => super::KeyingStats::default(),
@@ -456,7 +456,8 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
 /// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
 /// strings, and a rows output's dictionary copy and row ids); each combine's table
 /// ([`Combiner::bytes_for`]) and keying ([`combine::keying_bytes`]); or a rows output's rows
-/// ([`row_output_bytes`]).
+/// ([`row_output_bytes`]); and the decoded program itself, held while the task opens
+/// ([`ScanProgram::heap_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -476,6 +477,7 @@ pub fn task_bytes(
     )
     .map_err(unscannable)?
     .checked_add(source_bytes(&program.source, &footer))
+    .and_then(|bytes| bytes.checked_add(program.heap_bytes()))
     // A batch lends each column the scan reads, and its row ids if it has them.
     .and_then(|bytes| {
         let lent = footer.columns.len() + usize::from(footer.row_id.is_some());

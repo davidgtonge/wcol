@@ -563,9 +563,11 @@ fn hash_probe(tag: u128, packed: &[u128], slots: &[Slot], mask: usize) -> Option
 }
 
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
-/// ([`Combiner::bytes_for`]): a scan's floor counts both.
+/// ([`Combiner::bytes_for`]): its keying, and its aggregates' inputs ([`inputs`]). A scan's
+/// floor counts both.
 pub fn keying_bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
-    Keyed::bytes(config, batch_rows)
+    let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
+    Keyed::bytes(config, batch_rows) + inputs
 }
 
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner
@@ -1321,19 +1323,19 @@ impl Failed {
     }
 }
 
-/// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order.
+/// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order:
+/// exactly one each, as [`keying_bytes`] counts them.
 fn inputs<'c>(
     aggs: &[(Agg, i8)],
     columns: Columns<'_, 'c>,
     rows: Range<usize>,
 ) -> Result<Vec<(Input<'c>, i8)>, Failed> {
-    aggs.iter()
-        .enumerate()
-        .map(|(a, &(agg, offset))| {
-            let input = input(agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
-            Ok((input, offset))
-        })
-        .collect()
+    let mut values = Vec::with_capacity(aggs.len());
+    for (a, &(agg, offset)) in aggs.iter().enumerate() {
+        let input = input(agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
+        values.push((input, offset));
+    }
+    Ok(values)
 }
 
 /// `agg`'s input from `rows` of `column` (none for COUNT(*)): COUNT reads only whether each

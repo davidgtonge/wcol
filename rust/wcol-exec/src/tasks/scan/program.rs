@@ -4,6 +4,8 @@
 pub mod ingest;
 pub mod scanner;
 
+use std::mem::size_of_val;
+
 use crate::kernels::kmeans::KMeansConfig;
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
@@ -61,6 +63,84 @@ pub struct ScanProgram {
     /// Rows pass every predicate. Empty: every row passes.
     pub filter: Vec<Predicate>,
     pub output: ScanOutput,
+}
+
+impl ScanProgram {
+    /// The heap the decoded program holds: a session holds it beside what its task allocates
+    /// while the task opens, so the scan's floor counts it ([`super::task::task_bytes`]).
+    /// Counted from lengths, as the decoder allocates its lists and strings exactly
+    /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
+    pub fn heap_bytes(&self) -> usize {
+        let names = self.catalog.iter().map(|c| c.name.len());
+        let groups = self.source.groups.iter().map(|g| vec_bytes(&g.chunks));
+        let units = self
+            .source
+            .claim_units
+            .iter()
+            .map(|u| vec_bytes(&u.row_groups));
+        vec_bytes(&self.catalog)
+            + names.sum::<usize>()
+            + vec_bytes(&self.source.groups)
+            + groups.sum::<usize>()
+            + vec_bytes(&self.source.claim_units)
+            + units.sum::<usize>()
+            + vec_bytes(&self.filter)
+            + self.filter.iter().map(predicate_bytes).sum::<usize>()
+            + output_bytes(&self.output)
+    }
+}
+
+fn vec_bytes<T>(values: &[T]) -> usize {
+    size_of_val(values)
+}
+
+fn literal_bytes(literal: &Literal) -> usize {
+    match literal {
+        Literal::Text(text) => text.len(),
+        Literal::Int(_) | Literal::Float(_) => 0,
+    }
+}
+
+fn literals_bytes(literals: &[Literal]) -> usize {
+    vec_bytes(literals) + literals.iter().map(literal_bytes).sum::<usize>()
+}
+
+fn predicate_bytes(predicate: &Predicate) -> usize {
+    match predicate {
+        Predicate::Compare { value, .. } => literal_bytes(value),
+        Predicate::In { values, .. } => literals_bytes(values),
+        Predicate::Like { pattern, .. } => pattern.len(),
+    }
+}
+
+fn output_bytes(output: &ScanOutput) -> usize {
+    match output {
+        ScanOutput::Combine(combines) => {
+            let each = combines
+                .iter()
+                .map(|c| vec_bytes(&c.group_by) + vec_bytes(&c.aggregates));
+            vec_bytes(combines) + each.sum::<usize>()
+        }
+        ScanOutput::Rows(rows) => {
+            let top_k = rows.top_k.as_ref().map_or(0, |top| vec_bytes(&top.keys));
+            let send = match &rows.send {
+                RowSend::Coordinator | RowSend::Resident(_) => 0,
+                RowSend::Ranges { keys, splits } => {
+                    vec_bytes(keys)
+                        + vec_bytes(splits)
+                        + splits
+                            .iter()
+                            .map(Vec::as_slice)
+                            .map(literals_bytes)
+                            .sum::<usize>()
+                }
+                RowSend::Parquet {
+                    partition_columns, ..
+                } => vec_bytes(partition_columns),
+            };
+            vec_bytes(&rows.columns) + top_k + send
+        }
+    }
 }
 
 /// What a scan makes of the rows that pass its filter.

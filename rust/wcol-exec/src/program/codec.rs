@@ -36,7 +36,18 @@ pub fn read_list<T>(
     if count > cur.len() {
         return Err(LogicalWireError::UnexpectedEnd);
     }
-    (0..count).map(|_| item(cur)).collect()
+    exact(count, || item(cur))
+}
+
+/// `count` items in a list of exactly that capacity, so a decoded program holds what its
+/// lengths say ([`crate::tasks::scan::program::ScanProgram::heap_bytes`]). The caller has
+/// checked `count` against the bytes left.
+pub fn exact<T, E>(count: usize, mut item: impl FnMut() -> Result<T, E>) -> Result<Vec<T>, E> {
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(item()?);
+    }
+    Ok(items)
 }
 
 pub fn read_u8(cur: &mut &[u8]) -> Result<u8, LogicalWireError> {
@@ -99,7 +110,7 @@ pub fn read_var_list<T>(
     if count > cur.len() {
         return Err(LogicalWireError::UnexpectedEnd);
     }
-    (0..count).map(|_| item(cur)).collect()
+    exact(count, || item(cur))
 }
 
 /// Signed values as varints: small magnitudes either side of zero stay short.

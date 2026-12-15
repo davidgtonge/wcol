@@ -106,7 +106,7 @@ impl<'a> PlanCursor<'a> {
         if count > self.bytes.len().saturating_sub(self.at) {
             return Err(WcolError::from("truncated plan"));
         }
-        (0..count).map(|_| item(self)).collect()
+        crate::program::codec::exact(count, || item(self))
     }
 
     pub fn catalog(&mut self) -> WcolResult<Vec<CatalogColumn>> {

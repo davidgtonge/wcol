@@ -715,17 +715,6 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
             target_set = true;
         }
     }
-    if let Some(bytes) = value.get("hardGroupBytes").and_then(|v| v.as_u64()) {
-        if bytes > 0 {
-            config.hash_aggregate.hard_group_bytes = bytes;
-        }
-    } else if target_set {
-        // An explicit budget is a single ceiling. The 16/32 pair is the default only.
-        config.hash_aggregate.hard_group_bytes = config.hash_aggregate.target_group_bytes;
-    }
-    if config.hash_aggregate.hard_group_bytes < config.hash_aggregate.target_group_bytes {
-        config.hash_aggregate.hard_group_bytes = config.hash_aggregate.target_group_bytes;
-    }
     // A native host sizes its reducers' tables when it opens the graph, unless the job fixes
     // their target.
     if native && !target_set {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::FinaliseInput;
-use wcol_exec::tasks::reduce::program::HashReducerProgram;
+use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, Plan};
 
@@ -332,8 +332,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         fetch: Some(10),
         rank: Some(0),
         ties: vec![0],
-        group_budget: 1 << 20,
-        spill,
+        spill: spill.map(|(target, partition)| (SpillTarget::Bytes(target), partition)),
         emit_aggregates: None,
     }
 }
@@ -374,7 +373,7 @@ fn each_partitions_reducer_spills_to_its_own_session() {
         &mut PlanCursor::new(&program[6..]),
     )
     .unwrap();
-    assert_eq!(decoded.spill, Some((1 << 20, 3)));
+    assert_eq!(decoded.spill, Some((SpillTarget::Bytes(1 << 20), 3)));
     assert_eq!(decoded.group_by, reducer.group_by);
     assert_eq!(decoded.rank, reducer.rank);
     assert_eq!(decoded.ties, reducer.ties);
@@ -531,7 +530,7 @@ fn a_gather_finaliser_reads_the_scans_partials() {
         .hash_aggregate
         .target_group_bytes;
     let merge = FinaliseInput::Merge {
-        spill_target,
+        spill_target: SpillTarget::Bytes(spill_target),
         partition: 0,
     };
     assert_eq!(finaliser.input, merge);
@@ -556,7 +555,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
         .hash_aggregate
         .target_group_bytes;
     let merge = FinaliseInput::Merge {
-        spill_target,
+        spill_target: SpillTarget::Bytes(spill_target),
         partition: 2,
     };
     assert_eq!(finaliser.input, merge);
@@ -573,8 +572,8 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     config.hash_aggregate.reducers = Some(2);
     config.hash_aggregate.tables = Tables::HostShare;
     let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
-    // No target of the plan's own: the host lowers it to each table's share.
-    let share = u64::MAX;
+    // No target of the plan's own: the host sizes each table to its share.
+    let share = SpillTarget::HostShare;
     let reducers: Vec<&HashReducerProgram> = graph_tasks(&exec)
         .iter()
         .filter_map(|task| match &task.program {
@@ -585,7 +584,6 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     assert_eq!(reducers.len(), 2);
     for (partition, reducer) in (0u32..).zip(&reducers) {
         assert_eq!(reducer.spill, Some((share, partition)));
-        assert_eq!(reducer.group_budget, share);
     }
     let merge = FinaliseInput::Merge {
         spill_target: share,

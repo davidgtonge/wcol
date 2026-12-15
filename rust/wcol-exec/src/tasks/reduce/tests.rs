@@ -9,7 +9,7 @@ use wcol_aggregate::agg::Agg;
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
-use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram};
+use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
@@ -36,8 +36,7 @@ fn program(run: Run) -> Vec<u8> {
         fetch: run.fetch,
         rank: run.rank,
         ties: Vec::new(),
-        group_budget: 0,
-        spill: Some((run.spill, 2)),
+        spill: Some((SpillTarget::Bytes(run.spill), 2)),
         emit_aggregates: None,
     };
     super::encode_program(&program)
@@ -49,6 +48,35 @@ fn reducer_config(query: Query) -> wcol_aggregate::Config {
     let (_, mut body) = plan_operator(&program).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
     super::config(&decoded, 1, wcol_aggregate::stream::MAX_FRAME).unwrap()
+}
+
+/// A spill target encodes at one length, sized or not, so a program its host sizes is as long
+/// as its planned one; a reducer whose host did not size its table does not open.
+#[test]
+fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
+    let planned = program(RESIDENT);
+    let with = |target| {
+        let (_, mut body) = plan_operator(&planned).unwrap();
+        let mut reducer = decode_hash_reducer_program(&mut body).unwrap();
+        reducer.spill = Some((target, 2));
+        super::encode_program(&reducer)
+    };
+    let (sized, host_share) = (
+        with(SpillTarget::Bytes(16 << 20)),
+        with(SpillTarget::HostShare),
+    );
+    assert_eq!(sized.len(), host_share.len());
+    let (_, mut body) = plan_operator(&host_share).unwrap();
+    let decoded = decode_hash_reducer_program(&mut body).unwrap();
+    assert_eq!(decoded.spill, Some((SpillTarget::HostShare, 2)));
+    let parts = RunParts::Equal(RUN_PART_BYTES);
+    let open =
+        StreamPoolSession::open_graph(&host_share, INPUTS as u32, 1, 1 << 20, 1 << 20, 1, parts);
+    let err = open
+        .err()
+        .expect("an unsized reducer refuses to open")
+        .to_string();
+    assert!(err.contains("Unsized"), "{err}");
 }
 
 /// Run `program` over `inputs`, `host` serving its spill and keeping its slots.

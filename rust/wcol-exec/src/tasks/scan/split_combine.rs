@@ -44,7 +44,8 @@ pub fn reduce(
         emit,
         ..reduce::Output::WHOLE
     };
-    let config = reduce::sized_config(schema, streams.len(), limit, spill_target, 1, output)
+    let target = reduce::program::SpillTarget::Bytes(spill_target);
+    let config = reduce::sized_config(schema, streams.len(), limit, target, 1, output)
         .map_err(|e| format!("{e:?}"))?;
     let mut r = Reducer::new(config).map_err(|e| format!("{e:?}"))?;
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();

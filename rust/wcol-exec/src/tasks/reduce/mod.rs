@@ -21,7 +21,7 @@ use wcol_aggregate::{Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
-    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram,
+    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::spill::{reducer_spill_session, RunParts};
 use wcol_data::error::{WcolError, WcolResult};
@@ -98,7 +98,10 @@ impl ReduceTask {
         }
         let unsupported =
             |e: Unsupported| WcolError::msg(format!("the reducer cannot run this program: {e:?}"));
-        let (_, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
+        let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
+        if target == SpillTarget::HostShare {
+            return Err(unsupported(Unsupported::Unsized));
+        }
         let config =
             config(&program, budget_share, frame_bytes(slot_bytes)).map_err(unsupported)?;
         Self::new(config, partition, parts)

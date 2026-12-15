@@ -8,6 +8,7 @@ use super::{config, task_bytes, Merge};
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
@@ -37,7 +38,7 @@ fn program(query: Query) -> FinaliseProgram {
     FinaliseProgram {
         producer_count: INPUTS as u32,
         input: FinaliseInput::Merge {
-            spill_target: TARGET,
+            spill_target: SpillTarget::Bytes(TARGET),
             partition: INPUTS as u32,
         },
         catalog: catalog(),
@@ -757,7 +758,7 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
     let q = query(&[USER, REGION], || vec![agg(AggKind::CountStar, None)]);
     let p = FinaliseProgram {
         input: FinaliseInput::Merge {
-            spill_target: 1 << 20,
+            spill_target: SpillTarget::Bytes(1 << 20),
             partition: INPUTS as u32,
         },
         ..program(q)
@@ -906,7 +907,7 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
     ] {
         let slots = Slots::for_ports(INPUTS, 1);
         let p = program(q);
-        let c = config(&p, TARGET, 1).unwrap();
+        let c = config(&p, SpillTarget::Bytes(TARGET), 1).unwrap();
         let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots, R2).unwrap();
         let pool = INPUTS * slots.input + slots.output;

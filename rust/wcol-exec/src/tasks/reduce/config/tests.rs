@@ -4,6 +4,7 @@ use wcol_aggregate::Invalid;
 
 use super::*;
 use crate::program::types::{AggExpr, AggKind as Kind};
+use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::testutil::{groups_of, wcs_frames};
 use wcol_aggregate::stream::FrameKind;
@@ -54,8 +55,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         fetch: None,
         rank: None,
         ties: Vec::new(),
-        group_budget: 0,
-        spill: Some((16 << 20, 0)),
+        spill: Some((SpillTarget::Bytes(16 << 20), 0)),
         emit_aggregates: None,
     }
 }
@@ -271,8 +271,8 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             ..c.clone()
         };
         for share in [0, 256 << 10, 1 << 20, 4 << 20] {
-            let shared = share_target(&planned, share).unwrap().unwrap();
-            program.spill = Some((shared.target, 0));
+            let shared = share_target(&planned, share).unwrap();
+            program.spill = Some((SpillTarget::Bytes(shared.target), 0));
             let sized = config(&program, 1, MAX_FRAME).unwrap();
             assert!(sized.groups <= planned.groups, "{group_by:?}, {share}");
             assert!(most(&sized) <= floor + share, "{group_by:?}, {share}");
@@ -299,21 +299,28 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             assert!(most(&next) > floor + share, "{group_by:?}, {share}");
         }
         // A share past the planned table's growth gives the planned table.
-        let shared = share_target(&planned, u64::MAX).unwrap().unwrap();
-        program.spill = Some((shared.target, 0));
+        let shared = share_target(&planned, u64::MAX).unwrap();
+        program.spill = Some((SpillTarget::Bytes(shared.target), 0));
         let table = |c: &Config| (c.groups, c.key_bytes, c.sketch_bytes, c.block_memory);
         assert_eq!(
             table(&config(&program, 1, MAX_FRAME).unwrap()),
             table(&planned)
         );
     }
-    // The least table: a share of none holds it only if it does not grow past its floor.
+    // The least table: a share too small for it gets it, its growth past the share then
+    // granted only from what the pool has free.
     let mut program = program(&[REGION], count());
-    program.spill = Some((MIN_TARGET, 0));
+    program.spill = Some((SpillTarget::Bytes(MIN_TARGET), 0));
     let least = config(&program, 1, MAX_FRAME).unwrap();
     let grows = Reducer::bytes_for(&least).unwrap() - Reducer::growth_bytes(&least).unwrap()
         > Reducer::floor_bytes(&least).unwrap();
-    assert_eq!(share_target(&least, 0).unwrap().is_none(), grows);
+    assert!(grows, "the least table grows past its floor");
+    let shared = share_target(&least, 0).unwrap();
+    assert_eq!(shared.target, MIN_TARGET);
+    assert_eq!(
+        shared.move_bytes,
+        Reducer::growth_bytes(&least).unwrap() as u64
+    );
 }
 
 /// A task's floor is the reducer's buffers with its table at its opening size, on R2 the 5 MiB
@@ -346,7 +353,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_on_r2_and_the_pools_slots() {
 #[test]
 fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
-    program.spill = Some((1, 0));
+    program.spill = Some((SpillTarget::Bytes(1), 0));
     let c = config(&program, 8, MAX_FRAME).unwrap();
     assert!(c.groups >= 1);
     assert!(c.key_bytes >= c.schema.max_key_bytes());
@@ -367,7 +374,7 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
 #[test]
 fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_top() {
     let mut program = program(&[REGION, URL], vec![agg(Kind::CountStar, None)]);
-    program.spill = Some((1, 0));
+    program.spill = Some((SpillTarget::Bytes(1), 0));
     let c = config(&program, 8, MAX_FRAME).unwrap();
     let s = &c.schema;
     assert!(s.max_key_bytes() > (MIN_TARGET / 2) as usize);

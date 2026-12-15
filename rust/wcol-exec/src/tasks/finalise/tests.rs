@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::types::AggKind;
-use crate::tasks::reduce::program::HashReducerProgram;
+use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::ColumnKind;
 
 fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
@@ -29,7 +29,7 @@ fn program() -> FinaliseProgram {
     FinaliseProgram {
         producer_count: 4,
         input: FinaliseInput::Merge {
-            spill_target: 16 << 20,
+            spill_target: SpillTarget::Bytes(16 << 20),
             partition: 3,
         },
         catalog: vec![
@@ -148,7 +148,6 @@ fn another_program_is_not_a_finaliser() {
         fetch: None,
         rank: None,
         ties: Vec::new(),
-        group_budget: 0,
         spill: None,
         emit_aggregates: None,
     });

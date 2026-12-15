@@ -80,7 +80,7 @@ pub(crate) fn build_aggregate_graph(
     // Scans flush when their tables fill, so even one scan can send a group twice. Its table is
     // sized as a reducer's, spilling to the session a lone reducer's would use.
     let input = FinaliseInput::Merge {
-        spill_target: config.hash_aggregate.target_group_bytes,
+        spill_target: SpillTarget::Bytes(config.hash_aggregate.target_group_bytes),
         partition: 0,
     };
     let program = finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
@@ -277,7 +277,6 @@ pub(crate) fn build_hash_graph(
         _ => (None, Vec::new()),
     };
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
-    let hard = config.hash_aggregate.hard_group_bytes.max(target);
     let spill = config.hash_aggregate.group_spill_enabled;
     let emit_aggregates =
         (family_count > 1).then(|| wcol_exec::tasks::reduce::folded(&aggregate.1));
@@ -298,7 +297,6 @@ pub(crate) fn build_hash_graph(
                 fetch,
                 rank,
                 ties: ties.clone(),
-                group_budget: hard,
                 spill: spill.then_some((target, 0)),
                 emit_aggregates: emit_aggregates.clone(),
             },

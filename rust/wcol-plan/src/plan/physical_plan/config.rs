@@ -1,6 +1,7 @@
 //! Planner configuration and the reducer and node-count heuristics.
 
 use super::*;
+use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalPlannerConfig {
@@ -50,16 +51,12 @@ pub enum CrossSlot {
 /// Memory budget for a hash-partitioned `GROUP BY`. The planner picks a power-of-two
 /// reducer count from these numbers and does not change it at runtime.
 ///
-/// Production default is **16 MiB flush / 32 MiB hard**.
-/// After a pressure flush, empty-table retained capacity is reclaimed to an 8 MiB
-/// low-water mark so it cannot sit above the flush lock.
+/// Production default is a **16 MiB** target a reducer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashAggregateConfig {
     /// Start spilling when one reducer's accounted group table reaches this.
     /// Accounted bytes include keys, accumulators, retained hash capacity, and the interner.
     pub target_group_bytes: u64,
-    /// Refuse the reducer once accounted group state exceeds this. Must be at least the target.
-    pub hard_group_bytes: u64,
     /// Who sizes a reducer's table: the plan, or the host when it opens the graph
     /// ([`reducer_target`]). Not the reducer count.
     pub tables: Tables,
@@ -101,7 +98,6 @@ impl Default for HashAggregateConfig {
     fn default() -> Self {
         Self {
             target_group_bytes: 16 * 1024 * 1024,
-            hard_group_bytes: 32 * 1024 * 1024,
             tables: Tables::Planned,
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
@@ -142,7 +138,6 @@ impl PhysicalPlannerConfig {
         }
         if self.hash_aggregate.max_reducers == 0
             || self.hash_aggregate.target_group_bytes == 0
-            || self.hash_aggregate.hard_group_bytes < self.hash_aggregate.target_group_bytes
             || self.hash_aggregate.shuffle_buffer_bytes == 0
         {
             return Err(PlanError::BadConfig);
@@ -201,12 +196,11 @@ pub enum Tables {
 }
 
 /// The spill target of a graph's reducers, and of the finaliser that merges their output: the
-/// planned target, or, where the host sizes the tables, the most a target can be, which the
-/// host lowers to each table's share.
-pub fn reducer_target(hash: &HashAggregateConfig) -> u64 {
+/// planned target, or none of the plan's own, the host sizing each table to its share.
+pub fn reducer_target(hash: &HashAggregateConfig) -> SpillTarget {
     match hash.tables {
-        Tables::Planned => hash.target_group_bytes,
-        Tables::HostShare => u64::MAX,
+        Tables::Planned => SpillTarget::Bytes(hash.target_group_bytes),
+        Tables::HostShare => SpillTarget::HostShare,
     }
 }
 

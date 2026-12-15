@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::alloc_track;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
+use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
@@ -438,8 +439,8 @@ fn reserve(
                 }
                 let table = reduce::share_target(config, share)
                     .map_err(|e| opened(at)(format!("{e:?}")))?;
-                done.push((config, table));
-                Ok(table)
+                done.push((config, Some(table)));
+                Ok(Some(table))
             })
             .collect()
     };
@@ -498,7 +499,9 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
     match program {
         TaskProgram::Reducer(reducer) => {
             TaskProgram::Reducer(reduce::program::HashReducerProgram {
-                spill: reducer.spill.map(|(_, partition)| (target, partition)),
+                spill: reducer
+                    .spill
+                    .map(|(_, partition)| (SpillTarget::Bytes(target), partition)),
                 ..reducer.clone()
             })
         }
@@ -506,7 +509,7 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
             finalise::FinaliseInput::Merge { partition, .. } => {
                 TaskProgram::Finaliser(finalise::FinaliseProgram {
                     input: finalise::FinaliseInput::Merge {
-                        spill_target: target,
+                        spill_target: SpillTarget::Bytes(target),
                         partition,
                     },
                     ..finaliser.clone()

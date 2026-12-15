@@ -21,6 +21,7 @@ pub use values::ValuesError;
 use crate::program::codec::{decode_schema_inputs, encode_schema_inputs};
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
 use crate::program::types::AggExpr;
+use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -43,10 +44,13 @@ pub struct FinaliseProgram {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinaliseInput {
     /// Partials that may share groups: a gather's scans, or reducers whose COUNT(DISTINCT)s
-    /// were partitioned by (group, value). A table merges them, sized to the planned group
-    /// target `spill_target` as a reducer's is, spilling to the runs of `partition`'s session
-    /// (`reducer_spill_session`) when it fills.
-    Merge { spill_target: u64, partition: u32 },
+    /// were partitioned by (group, value). A table merges them, sized to `spill_target` as a
+    /// reducer's is, spilling to the runs of `partition`'s session (`reducer_spill_session`)
+    /// when it fills.
+    Merge {
+        spill_target: SpillTarget,
+        partition: u32,
+    },
     /// One reducer's output, every group once and final: each frame's rows go to the tail as
     /// it lands, with no table. A shard export.
     Stream,
@@ -84,7 +88,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     let producer_count = cur.u32()?;
     let input = match cur.u8()? {
         MERGE => FinaliseInput::Merge {
-            spill_target: cur.u64()?,
+            spill_target: decode_target(&mut cur)?,
             partition: cur.u32()?,
         },
         STREAM if producer_count == 1 => FinaliseInput::Stream,
@@ -123,7 +127,7 @@ pub(crate) fn encode_input(out: &mut Vec<u8>, input: FinaliseInput) {
             partition,
         } => {
             out.push(MERGE);
-            out.extend_from_slice(&spill_target.to_le_bytes());
+            encode_target(out, spill_target);
             out.extend_from_slice(&partition.to_le_bytes());
         }
         FinaliseInput::Stream => out.push(STREAM),

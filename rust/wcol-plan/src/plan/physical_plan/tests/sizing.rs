@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[test]
 fn estimated_requests_follow_coalescing() {
@@ -110,9 +111,13 @@ fn a_reducers_target_is_planned_unless_the_host_sizes_its_table() {
         ..HashAggregateConfig::default()
     };
     // On Workers each reducer has its own isolate, and the planned target.
-    assert_eq!(reducer_target(&tables(Tables::Planned)), 16 << 20);
-    // The native host lowers it to each table's share when it opens the graph.
-    assert_eq!(reducer_target(&tables(Tables::HostShare)), u64::MAX);
+    let planned = reducer_target(&tables(Tables::Planned));
+    assert_eq!(planned, SpillTarget::Bytes(16 << 20));
+    // The native host sizes each table to its share when it opens the graph.
+    assert_eq!(
+        reducer_target(&tables(Tables::HostShare)),
+        SpillTarget::HostShare
+    );
 }
 
 #[test]

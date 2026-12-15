@@ -21,7 +21,6 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         fetch,
         rank,
         ties,
-        group_budget,
         spill,
         emit_aggregates,
     } = program;
@@ -40,11 +39,10 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
     for &part in ties {
         push_u32(out, part);
     }
-    push_u64(out, *group_budget);
     match spill {
         Some((target, partition)) => {
             out.push(1);
-            push_u64(out, *target);
+            encode_target(out, *target);
             push_u32(out, *partition);
         }
         None => out.push(0),
@@ -74,9 +72,8 @@ pub struct HashReducerProgram {
     /// The group-by positions that order groups tied on the rank's count, each ascending with
     /// NULLs last ([`wcol_aggregate::Limit::ties`]).
     pub ties: Vec<u32>,
-    pub group_budget: u64,
     /// The spill target and the partition, when spill is on.
-    pub spill: Option<(u64, u32)>,
+    pub spill: Option<(SpillTarget, u32)>,
     /// When set, output frames are projected onto this aggregate list (the query's union
     /// schema) so complementary producers merge at the finaliser. `None` emits `aggregates`
     /// as `Schema::output` does today.
@@ -102,10 +99,9 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
     let ties = (0..cur.u32()?)
         .map(|_| cur.u32())
         .collect::<WcolResult<Vec<u32>>>()?;
-    let group_budget = cur.u64()?;
     let spill = match cur.u8()? {
         0 => None,
-        _ => Some((cur.u64()?, cur.u32()?)),
+        _ => Some((decode_target(cur)?, cur.u32()?)),
     };
     let emit_aggregates = match cur.optional_u8()? {
         None => None,
@@ -133,8 +129,38 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         fetch,
         rank,
         ties,
-        group_budget,
         spill,
         emit_aggregates,
     })
+}
+
+/// A table's spill target: bytes the plan fixed, or none of the plan's own, the host sizing the
+/// table to its share of the memory it runs the graph in before it opens the task
+/// (`docs/native-host.md` section 6). A task whose target its host did not size does not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpillTarget {
+    Bytes(u64),
+    HostShare,
+}
+
+const TARGET_BYTES: u8 = 0;
+const TARGET_HOST_SHARE: u8 = 1;
+
+/// A target is its tag and 8 bytes, none of them a host share's (zero): a program its host
+/// sizes encodes as long as its planned one, so what the host holds of it is known before.
+pub(crate) fn encode_target(out: &mut Vec<u8>, target: SpillTarget) {
+    let (tag, bytes) = match target {
+        SpillTarget::Bytes(bytes) => (TARGET_BYTES, bytes),
+        SpillTarget::HostShare => (TARGET_HOST_SHARE, 0),
+    };
+    out.push(tag);
+    push_u64(out, bytes);
+}
+
+pub(crate) fn decode_target(cur: &mut PlanCursor<'_>) -> WcolResult<SpillTarget> {
+    match (cur.u8()?, cur.u64()?) {
+        (TARGET_BYTES, bytes) => Ok(SpillTarget::Bytes(bytes)),
+        (TARGET_HOST_SHARE, 0) => Ok(SpillTarget::HostShare),
+        (tag, bytes) => Err(WcolError::msg(format!("spill target {tag}: {bytes}"))),
+    }
 }

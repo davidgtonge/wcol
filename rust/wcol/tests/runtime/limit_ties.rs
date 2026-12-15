@@ -117,8 +117,7 @@ const RANKED: [(&str, &str); 6] = [
 ];
 
 /// Two reducers whose group target is the least, so that each spills.
-const SPILLED: &str =
-    r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#;
+const SPILLED: &str = r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048"#;
 
 /// How many of `plan`'s tasks run `program`.
 fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {

@@ -12,7 +12,7 @@ use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
 use crate::program::types::{check_aggregates, AggKind};
-use crate::tasks::reduce::program::HashReducerProgram;
+use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::RunParts;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
@@ -63,6 +63,8 @@ pub enum Unsupported {
     NotANumber(u32),
     /// The reducer only runs with spill on (hosting decision 6).
     SpillOff,
+    /// A table whose target its host was to size, opened unsized ([`SpillTarget::HostShare`]).
+    Unsized,
     /// An aggregate list the reducer cannot run (`check_aggregates`, `distinct_column`).
     Invalid(String),
     /// A schema, limit or size the reducer rejects, such as more than 32 key parts.
@@ -120,20 +122,25 @@ impl Output {
     };
 }
 
-/// The reducer config of a reducer of `schema` reading `inputs` streams, its target the planned
+/// The reducer config of a reducer of `schema` reading `inputs` streams, its target
 /// `spill_target` shared by `budget_share` tasks, writing `output`: a reducer's, or a merging
 /// finaliser's. The target buys the group table and the blocks a spill keeps in memory
 /// ([`split`]). The spill block and read buffer are fixed, and [`Reducer::bytes_for`] of the
-/// result counts them all.
+/// result counts them all. A table its host is to size is the largest a target buys, which the
+/// host lowers to its share ([`share_target`]) before the task opens.
 pub(crate) fn sized_config(
     schema: Schema,
     inputs: usize,
     limit: Limit,
-    spill_target: u64,
+    spill_target: SpillTarget,
     budget_share: u32,
     output: Output,
 ) -> Result<Config, Unsupported> {
-    let target = shared_spill_budget(spill_target, budget_share).max(MIN_TARGET);
+    let planned = match spill_target {
+        SpillTarget::Bytes(bytes) => bytes,
+        SpillTarget::HostShare => u64::MAX,
+    };
+    let target = shared_spill_budget(planned, budget_share).max(MIN_TARGET);
     let ((groups, key_bytes, sketch_bytes), block_memory) =
         split(&schema, target).map_err(Unsupported::Config)?;
     let config = Config {
@@ -183,12 +190,13 @@ pub struct SharedTable {
 /// section 6): its floor, its table's growth past it and its blocks in memory, as
 /// [`Reducer::bytes_for`] counts them, within `planned`'s [`Reducer::floor_bytes`] and `share`.
 /// The move's old buffer, held only while the table moves, is not in it: the host holds room
-/// for the moves its workers may make at once. `None` when not even the least target fits, and
-/// the reducer is left as planned.
+/// for the moves its workers may make at once. A share too small for the least target gets the
+/// least target, deliberately: growth past the share is granted only from what the pool has
+/// free, and refused growth spills.
 ///
 /// [`sized_config`] of the target gives the reducer back: its table and blocks are the
 /// target's [`split`].
-pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>, ConfigError> {
+pub fn share_target(planned: &Config, share: u64) -> Result<SharedTable, ConfigError> {
     let limit = (Reducer::floor_bytes(planned)? as u64).saturating_add(share);
     // One config, resized at each step of the search: a clone a step copies the schema. What a
     // target's reducer holds past its move, `bytes_for` less the move's old buffer, and the move.
@@ -204,8 +212,12 @@ pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>,
         let held = Reducer::bytes_for(&config)?.saturating_sub(moves);
         Ok((held as u64, moves as u64))
     };
-    if sized(MIN_TARGET)?.0 > limit {
-        return Ok(None);
+    let least = sized(MIN_TARGET)?;
+    if least.0 > limit {
+        return Ok(SharedTable {
+            target: MIN_TARGET,
+            move_bytes: least.1,
+        });
     }
     let (g, k, s) = (planned.groups, planned.key_bytes, planned.sketch_bytes);
     let schema = &planned.schema;
@@ -221,10 +233,10 @@ pub fn share_target(planned: &Config, share: u64) -> Result<Option<SharedTable>,
             hi = mid - 1;
         }
     }
-    Ok(Some(SharedTable {
+    Ok(SharedTable {
         target: lo,
         move_bytes: sized(lo)?.1,
-    }))
+    })
 }
 
 /// A table's bytes as a spill target counts them: its groups, key bytes and sketch bytes,

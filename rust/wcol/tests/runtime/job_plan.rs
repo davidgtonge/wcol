@@ -1742,7 +1742,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
     for (hints, spills) in [
         (r#","hashReducers":2"#, false),
         (
-            r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048,"hardGroupBytes":1048576"#,
+            r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048"#,
             true,
         ),
     ] {
@@ -2355,7 +2355,7 @@ fn run_native_reads_long_spill_runs_back() {
     let expected =
         r#"{"columns":["v","c"],"rows":[[123456,1],[123457,1],[123458,1],[123459,1],[123460,1]]}"#;
     let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576,"hardGroupBytes":2097152}}"#
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576}}"#
     );
     let body = for_native(&body);
     let (request, _) = job_sources(&body).unwrap();

@@ -27,6 +27,7 @@ use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
+use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::transport::port_budget::Slots;
@@ -62,7 +63,7 @@ impl From<FinaliseError> for WcolError {
 /// rank, as its final values sort and limit.
 pub fn config(
     program: &FinaliseProgram,
-    spill_target: u64,
+    spill_target: SpillTarget,
     budget_share: u32,
 ) -> Result<Config, FinaliseError> {
     let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
@@ -222,6 +223,9 @@ impl FinaliseTask {
                 spill_target,
                 partition,
             } => {
+                if spill_target == SpillTarget::HostShare {
+                    return Err(FinaliseError::Unsupported(Unsupported::Unsized).into());
+                }
                 let config = config(program, spill_target, budget_share)?;
                 let values = FinalValues::new(config.schema.output().clone(), order)
                     .map_err(FinaliseError::Tail)?;

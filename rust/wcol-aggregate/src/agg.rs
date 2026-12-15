@@ -368,11 +368,13 @@ macro_rules! by_width {
                 $body
             }
             IntEntries::Int32(e) => {
-                let $v = |id: usize| i64::from(i32::from_le_bytes(fixed(e, id)));
+                let (e, _) = e.as_chunks::<4>();
+                let $v = |id: usize| i64::from(i32::from_le_bytes(e[id]));
                 $body
             }
             IntEntries::Int64(e) => {
-                let $v = |id: usize| i64::from_le_bytes(fixed(e, id));
+                let (e, _) = e.as_chunks::<8>();
+                let $v = |id: usize| i64::from_le_bytes(e[id]);
                 $body
             }
         }

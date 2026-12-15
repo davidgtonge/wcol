@@ -603,15 +603,15 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`memory::share`) of the planned floors, the host's own bytes, room for moves and the
        count of tables, each reducer's and a merging finaliser's. A table's floor counts its
        4,096-group opening table, not its share, so the floors come first.
-     - **Each reducer is sized to its share** (`reduce::share_target`, `run_native::reserve`):
+     - **Each reducer is sized to its share** (`reduce::share_target`, `memory::size_tables`):
        the largest spill target whose table's growth past the planned floor and blocks kept in
        memory fit the share, as `Reducer::bytes_for` counts them less the move's old buffer
        (`Reducer::growth_bytes`). A target buys a table of a quarter of it and blocks of the
        rest, at most three tables' worth (`reduce::config::split`, `TABLE_PART`; step 5 of the
        partitioned spill, 2026-12-14). The program's spill target is lowered to that target,
-       and the floors are summed again from the sized programs. A share too small for the least
-       target (64 KiB) gets the least target, deliberately: its growth past the share is granted
-       only from what the pool has free, and a refused growth spills.
+       and that program's floor is counted again (`run_native::reserve`). A share too small
+       for the least target (64 KiB) gets the least target, deliberately: its growth past the
+       share is granted only from what the pool has free, and a refused growth spills.
      - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the
        step that grows, within one run of the task on one worker, so at most one move a worker
        is held at once. The host keeps room for that many of the largest: it sizes every table
@@ -624,6 +624,7 @@ row on the subsets, the worst spiller) is the case to measure first.
      - So every table grown to its share, with a move on each worker, fits the pool: no growth
        within a share is refused, whatever order the reducers grow in
        (`every_reducer_grown_to_its_share_draws_no_refusal`,
+       `tables_grown_to_their_shares_fit_the_pool_with_a_move_a_mover`,
        `run_native_grows_each_table_to_its_share_and_spills_past_it`).
      - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
        `reducer_target`, `SpillTarget::HostShare`), unless the job fixes `targetGroupBytes`,

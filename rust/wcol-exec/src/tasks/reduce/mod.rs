@@ -14,8 +14,9 @@ pub use config::{
 };
 pub(crate) use config::{sized_config, Output};
 pub(crate) use spill::{Next, Spill};
-/// The reducer's config, which [`config`] gives and [`share_target`] sizes.
-pub use wcol_aggregate::Config;
+/// The reducer's config, which [`config`] gives and [`share_target`] sizes, and why one is
+/// refused.
+pub use wcol_aggregate::{Config, ConfigError};
 
 use wcol_aggregate::{Event, Op, Reducer};
 

@@ -12,9 +12,10 @@
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
 //!   bytes it held at once, the bytes its heap may reach (checked on a counted run).
 //! - **Each reducer table has an even share of the pool** ([`share`]), sized when the graph
-//!   opens: a table grows within it, and grants stay first come, first served beneath it. A
-//!   growth's move is not in the share: the pool keeps room for one move a worker.
+//!   opens ([`size_tables`]): a table grows within it, and grants stay first come, first served
+//!   beneath it. A growth's move is not in the share: the pool keeps room for one move a worker.
 
+use wcol_exec::tasks::reduce::{self, ConfigError, SharedTable};
 use wcol_exec::transport::spill::GrowPlan;
 
 use super::NativeError;
@@ -54,6 +55,67 @@ pub struct Memory {
 pub(super) fn share(budget: u64, floors: u64, host: u64, moves: u64, tables: u64) -> Option<u64> {
     let pool = budget.checked_sub(floors.checked_add(host)?)?;
     Some(pool.saturating_sub(moves) / tables.max(1))
+}
+
+/// Why [`size_tables`] sized no table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unsizable {
+    /// The planned floors and the host's structures exceed the budget.
+    OverBudget,
+    /// The table at `at` of those given cannot be sized.
+    Table { at: usize, error: ConfigError },
+}
+
+/// Each task's table sized to its share (section 6), `tables` each task's table as planned, if
+/// it has one ([`reduce::share_target`]): the share of `budget` past `floors`, the planned
+/// floors summed, `host`, and room for `movers` moves of the largest a table makes at the share
+/// with no such room. A table's move only shrinks with its share, so that room holds the moves
+/// of the tables sized to what is left.
+pub(super) fn size_tables(
+    tables: &[Option<reduce::Config>],
+    budget: u64,
+    floors: u64,
+    host: u64,
+    movers: u64,
+) -> Result<Vec<Option<SharedTable>>, Unsizable> {
+    let count = tables.iter().flatten().count() as u64;
+    let whole = share(budget, floors, host, 0, count).ok_or(Unsizable::OverBudget)?;
+    let most_move = at_share(tables, whole)?
+        .iter()
+        .flatten()
+        .map(|table| table.move_bytes)
+        .max()
+        .unwrap_or(0);
+    let moves = movers.saturating_mul(most_move);
+    let share = share(budget, floors, host, moves, count).ok_or(Unsizable::OverBudget)?;
+    at_share(tables, share)
+}
+
+/// Each of `tables` sized to `share`. A stage's tables share one config, and sizing one searches
+/// targets: each config is sized once.
+fn at_share(
+    tables: &[Option<reduce::Config>],
+    share: u64,
+) -> Result<Vec<Option<SharedTable>>, Unsizable> {
+    let mut done: Vec<(&reduce::Config, SharedTable)> = Vec::new();
+    let mut sized = Vec::with_capacity(tables.len());
+    for (at, config) in tables.iter().enumerate() {
+        let Some(config) = config else {
+            sized.push(None);
+            continue;
+        };
+        let table = match done.iter().find(|(seen, _)| *seen == config) {
+            Some(&(_, table)) => table,
+            None => {
+                let table = reduce::share_target(config, share)
+                    .map_err(|error| Unsizable::Table { at, error })?;
+                done.push((config, table));
+                table
+            }
+        };
+        sized.push(Some(table));
+    }
+    Ok(sized)
 }
 
 /// The pool, and what each task holds of the budget.
@@ -150,6 +212,10 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_aggregate::Reducer;
+    use wcol_data::catalog::{CatalogColumn, ColumnKind};
+    use wcol_exec::program::types::{AggExpr, AggKind};
+    use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 
     fn floor(bytes: u64, outputs: u64) -> Floor {
         Floor { bytes, outputs }
@@ -212,6 +278,88 @@ mod tests {
         assert_eq!(pool.ended(0), 100);
         assert!(pool.grant(0, plan(90, 0)));
         assert_eq!(pool.memory().peak, 100);
+    }
+
+    /// A reducer of COUNT(*) and SUM(Price) by `group_by`, of ClickBench's column types: a text
+    /// URL, an INT32 region, an INT64 user and a DOUBLE price.
+    fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
+        let column = |name: &str, kind, physical| CatalogColumn {
+            name: name.into(),
+            kind,
+            physical,
+            type_length: 0,
+            max_def: 1,
+            max_rep: 0,
+        };
+        let agg = |kind, column| AggExpr {
+            kind,
+            column,
+            offset: 0,
+        };
+        HashReducerProgram {
+            producer_count: 2,
+            catalog: vec![
+                column("URL", ColumnKind::Text, 6),
+                column("RegionID", ColumnKind::Number, 1),
+                column("UserID", ColumnKind::Number, 2),
+                column("Price", ColumnKind::Number, 5),
+            ],
+            group_by: vec![group_by],
+            aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Sum, Some(3))],
+            skip: 0,
+            fetch: None,
+            rank: None,
+            ties: Vec::new(),
+            spill: Some((target, 0)),
+            emit_aggregates: None,
+        }
+    }
+
+    fn config(group_by: u32, target: SpillTarget) -> reduce::Config {
+        let frame_bytes = reduce::frame_bytes(usize::MAX);
+        reduce::config(&reducer(group_by, target), 1, frame_bytes).unwrap()
+    }
+
+    /// Every table grown to its share at once, with a move a mover beside them, fits what the
+    /// budget leaves past the floors and the host. Tables of one config are sized alike, a task
+    /// with no table has none, and a budget under the floors and the host sizes nothing.
+    #[test]
+    fn tables_grown_to_their_shares_fit_the_pool_with_a_move_a_mover() {
+        let (users, regions) = (2, 1);
+        let group_by = [Some(users), None, Some(regions), Some(users)];
+        let tables = group_by.map(|by| by.map(|by| config(by, SpillTarget::HostShare)));
+        let (floors, host) = (1 << 20, 4096);
+        for budget in [3 << 20, 16 << 20, 256 << 20] {
+            for movers in [1, 4] {
+                let sized = size_tables(&tables, budget, floors, host, movers).unwrap();
+                assert_eq!(sized[1], None);
+                assert_eq!(sized[0], sized[3]);
+                let (mut grown, mut most_move) = (0, 0);
+                for ((planned, table), by) in tables.iter().zip(&sized).zip(group_by) {
+                    let (Some(planned), Some(table), Some(by)) = (planned, table, by) else {
+                        continue;
+                    };
+                    let sized = config(by, SpillTarget::Bytes(table.target));
+                    let moves = Reducer::growth_bytes(&sized).unwrap() as u64;
+                    let held = Reducer::bytes_for(&sized).unwrap() as u64 - moves;
+                    grown += held - Reducer::floor_bytes(planned).unwrap() as u64;
+                    most_move = most_move.max(moves);
+                }
+                let pool = budget - floors - host;
+                assert!(grown + movers * most_move <= pool, "{budget}, {movers}");
+            }
+        }
+        let over = size_tables(&tables, floors + host - 1, floors, host, 1);
+        assert_eq!(over, Err(Unsizable::OverBudget));
+    }
+
+    /// A share too small for the least target gets it.
+    #[test]
+    fn a_share_too_small_for_the_least_target_gets_it() {
+        let least = config(1, SpillTarget::Bytes(64 << 10));
+        let (floors, host) = (1 << 20, 4096);
+        let sized = size_tables(&[Some(least)], floors + host, floors, host, 1).unwrap();
+        assert_eq!(sized[0].map(|table| table.target), Some(64 << 10));
     }
 
     #[test]

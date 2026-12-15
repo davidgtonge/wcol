@@ -65,7 +65,7 @@ use claims::Claims;
 use edge::{In, Out};
 pub(crate) use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
-use memory::{Floor, Pool};
+use memory::{Floor, Pool, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Lent, Spill, SpillDir, SpillIo};
@@ -372,17 +372,15 @@ pub fn check_budget(
 }
 
 /// The encoded program of each task `here` takes (by plan index), its table sized to its share
-/// of `budget`, and the pool left once the host's own structures for them and their floors are
-/// reserved from `budget`. The host holds both channels of every edge with an end here: a
-/// crossing edge's far half is the link's; and `executor`'s I/O submission queue.
+/// of `budget` ([`memory::size_tables`]), and the pool left once the host's own structures for
+/// them and their floors are reserved from `budget`. The host holds both channels of every edge
+/// with an end here: a crossing edge's far half is the link's; and `executor`'s I/O submission
+/// queue.
 ///
-/// Every table's share comes from the planned floors (section 6, [`memory::share`]): a table's
-/// floor counts its opening size, not its share. Each sized table's floor and growth fit its
-/// planned floor and its share ([`reduce::share_target`]), so the sized floors fit the budget,
-/// and the pool holds every table grown to its share at once, with one move a worker beside
-/// them. Each move is the largest at the share past no move's room: a table's move only shrinks
-/// with its share, so the room taken from that share holds the moves of the tables sized to
-/// what is left.
+/// Every table's share comes from the planned floors (section 6): a table's floor counts its
+/// opening size, not its share. Each sized table's floor and growth fit its planned floor and
+/// its share ([`reduce::share_target`]), so the sized floors fit the budget, and the pool holds
+/// every table grown to its share at once, with one move a worker beside them.
 fn reserve(
     tasks: &[ExecutionTask],
     wiring: &Wiring,
@@ -402,74 +400,48 @@ fn reserve(
             error,
         }
     };
-    let planned = mine
+    let floor_of = |at: usize, program: &TaskProgram| {
+        task_floor(program, &wiring.tasks[at], wiring.slots[at]).map_err(opened(at))
+    };
+    let mut floors = mine
         .iter()
-        .map(|&at| task_floor(&tasks[at].program, &wiring.tasks[at], wiring.slots[at]))
-        .zip(&mine)
-        .map(|(floor, &at)| floor.map_err(opened(at)))
+        .map(|&at| floor_of(at, &tasks[at].program))
         .collect::<Result<Vec<_>, _>>()?;
-    // A sized program encodes as its planned one does: only a spill target changes.
-    let encoded = mine.iter().map(|&at| tasks[at].program.encode().capacity());
-    let places = io_places(executor);
-    let host = host_bytes(encoded, edges, places);
-    let floors = planned
-        .iter()
-        .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
     let tables = mine
         .iter()
         .map(|&at| table_config(&tasks[at].program, wiring.slots[at]).map_err(opened(at)))
         .collect::<Result<Vec<_>, _>>()?;
-    let count = tables.iter().flatten().count() as u64;
-    let over = NativeError::OverBudget {
-        floors: floors.saturating_add(host),
-        budget,
-    };
-    // A stage's reducers share one config, and sizing a config searches targets, each step
-    // its table's groups: size each config once a share, not once a reducer.
-    let sized = |share: u64| -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
-        let mut done: Vec<(&reduce::Config, Option<reduce::SharedTable>)> = Vec::new();
-        mine.iter()
-            .zip(&tables)
-            .map(|(&at, config)| {
-                let Some(config) = config else {
-                    return Ok(None);
-                };
-                if let Some(&(_, table)) = done.iter().find(|(seen, _)| *seen == config) {
-                    return Ok(table);
-                }
-                let table = reduce::share_target(config, share)
-                    .map_err(|e| opened(at)(format!("{e:?}")))?;
-                done.push((config, Some(table)));
-                Ok(Some(table))
-            })
-            .collect()
-    };
-    let whole = memory::share(budget, floors, host, 0, count).ok_or(over)?;
-    let most_move = sized(whole)?
+    let mut programs: Vec<Vec<u8>> = mine.iter().map(|&at| tasks[at].program.encode()).collect();
+    // A sized program encodes as long as its planned one: only its spill target changes.
+    let host = host_bytes(
+        programs.iter().map(Vec::capacity),
+        edges,
+        io_places(executor),
+    );
+    let planned = floors
         .iter()
-        .flatten()
-        .map(|table| table.move_bytes)
-        .max()
-        .unwrap_or(0);
-    let moves = movers(executor).saturating_mul(most_move);
-    let share = memory::share(budget, floors, host, moves, count).unwrap_or(0);
-    let programs: Vec<TaskProgram> = mine
-        .iter()
-        .zip(sized(share)?)
-        .map(|(&at, table)| match table {
-            Some(table) => with_target(&tasks[at].program, table.target),
-            None => tasks[at].program.clone(),
-        })
-        .collect();
-    let floors = mine
-        .iter()
-        .zip(&programs)
-        .map(|(&at, program)| {
-            task_floor(program, &wiring.tasks[at], wiring.slots[at]).map_err(opened(at))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let programs: Vec<Vec<u8>> = programs.iter().map(|program| program.encode()).collect();
-    let host = host_bytes(programs.iter().map(Vec::capacity), edges, places);
+        .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
+    let sized =
+        memory::size_tables(&tables, budget, planned, host, movers(executor)).map_err(|why| {
+            match why {
+                Unsizable::OverBudget => NativeError::OverBudget {
+                    floors: planned.saturating_add(host),
+                    budget,
+                },
+                Unsizable::Table { at, error } => opened(mine[at])(format!("{error:?}")),
+            }
+        })?;
+    // Only a sized table's program changes: its floor is counted, and it is encoded, again.
+    for (i, (table, &at)) in sized.iter().zip(&mine).enumerate() {
+        let Some(table) = table else {
+            continue;
+        };
+        let program = with_target(&tasks[at].program, table.target);
+        floors[i] = floor_of(at, &program)?;
+        let encoded = program.encode();
+        debug_assert_eq!(encoded.capacity(), programs[i].capacity());
+        programs[i] = encoded;
+    }
     Ok((programs, Pool::new(budget, host, floors)?))
 }
 

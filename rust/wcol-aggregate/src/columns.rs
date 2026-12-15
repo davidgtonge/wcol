@@ -45,6 +45,16 @@ impl Op {
     fn extreme(self) -> bool {
         matches!(self, Op::Min | Op::Max)
     }
+
+    /// The bytes a group of a column of this kind can take, narrowest first: a count's widest
+    /// holds [`MAX_COUNT`], a value's every `i128`, and a float state or sketch is two words.
+    fn widths(self) -> &'static [u8] {
+        match self {
+            Op::Count => &[1, 2, 4, 8],
+            Op::Sum | Op::Min | Op::Max => &[1, 2, 4, 8, 16],
+            Op::Words(_) => &[16],
+        }
+    }
 }
 
 /// Where an aggregate's state is: its columns.
@@ -65,28 +75,26 @@ pub enum Widths {
 
 /// Bytes a group of an `op` column takes at `widths`.
 fn width(op: Op, widths: Widths) -> usize {
-    match (op, widths) {
-        (Op::Words(_), _) => 16,
-        (_, Widths::Narrowest) => 1,
-        (Op::Count, Widths::Widest) => 8,
-        (_, Widths::Widest) => 16,
-    }
+    let all = op.widths();
+    usize::from(match widths {
+        Widths::Narrowest => all[0],
+        Widths::Widest => all[all.len() - 1],
+    })
 }
 
 /// The bytes an `op` column needs to hold `v`; `None` past its widest. A count holds at most
 /// [`MAX_COUNT`].
 fn width_of(op: Op, v: i128) -> Option<usize> {
-    let fits = |bytes: u32| match op {
+    let fits = |bytes: u8| match op {
         Op::Count if bytes == 8 => (0..=i128::from(MAX_COUNT)).contains(&v),
         Op::Count => (0..1 << (8 * bytes)).contains(&v),
         _ if bytes == 16 => true,
         _ => (-(1 << (8 * bytes - 1))..1 << (8 * bytes - 1)).contains(&v),
     };
-    let widths: &[u32] = match op {
-        Op::Count => &[1, 2, 4, 8],
-        _ => &[1, 2, 4, 8, 16],
-    };
-    widths.iter().find(|&&b| fits(b)).map(|&b| b as usize)
+    op.widths()
+        .iter()
+        .find(|&&b| fits(b))
+        .map(|&b| usize::from(b))
 }
 
 /// A schema's state columns: what each holds, and where each aggregate's state is.
@@ -171,13 +179,12 @@ impl Layout {
         each.max().unwrap_or(0)
     }
 
-    /// Bytes a group of the widest column a widening copies: a count widens from at most 4, a
-    /// value from 8. 0 without an integer column.
+    /// Bytes a group of the widest column a widening copies: each column widens from at most
+    /// the width below its widest. 0 without an integer column.
     pub(crate) fn widened_from(&self) -> usize {
-        let from = self.ops.iter().map(|op| match op {
-            Op::Count => 4,
-            Op::Sum | Op::Min | Op::Max => 8,
-            Op::Words(_) => 0,
+        let from = self.ops.iter().map(|op| {
+            let all = op.widths();
+            all.len().checked_sub(2).map_or(0, |i| usize::from(all[i]))
         });
         from.max().unwrap_or(0)
     }
@@ -300,18 +307,20 @@ macro_rules! each {
 }
 
 impl Values {
-    /// An `op` column `width` bytes a group, with room for `groups`.
+    /// An `op` column `width` bytes a group, with room for `groups`: a width it takes
+    /// ([`Op::widths`]).
     fn new(op: Op, width: usize, groups: usize) -> Result<Self, ConfigError> {
         Ok(match (op, width) {
             (Op::Count, 1) => Values::U8(vec_with(groups)?),
             (Op::Count, 2) => Values::U16(vec_with(groups)?),
             (Op::Count, 4) => Values::U32(vec_with(groups)?),
-            (Op::Count, _) => Values::U64(vec_with(groups)?),
-            (_, 1) => Values::I8(vec_with(groups)?),
-            (_, 2) => Values::I16(vec_with(groups)?),
-            (_, 4) => Values::I32(vec_with(groups)?),
-            (_, 8) => Values::I64(vec_with(groups)?),
-            _ => Values::I128(vec_with(groups)?),
+            (Op::Count, 8) => Values::U64(vec_with(groups)?),
+            (Op::Sum | Op::Min | Op::Max, 1) => Values::I8(vec_with(groups)?),
+            (Op::Sum | Op::Min | Op::Max, 2) => Values::I16(vec_with(groups)?),
+            (Op::Sum | Op::Min | Op::Max, 4) => Values::I32(vec_with(groups)?),
+            (Op::Sum | Op::Min | Op::Max, 8) => Values::I64(vec_with(groups)?),
+            (Op::Sum | Op::Min | Op::Max, 16) => Values::I128(vec_with(groups)?),
+            _ => unreachable!("an {op:?} column of {width} bytes a group"),
         })
     }
 
@@ -331,13 +340,7 @@ impl Values {
     }
 
     fn width(&self) -> usize {
-        match self {
-            Values::U8(_) | Values::I8(_) => 1,
-            Values::U16(_) | Values::I16(_) => 2,
-            Values::U32(_) | Values::I32(_) => 4,
-            Values::U64(_) | Values::I64(_) => 8,
-            Values::I128(_) => 16,
-        }
+        each!(self, v => value_bytes(v))
     }
 
     fn get(&self, i: usize) -> i128 {
@@ -365,6 +368,11 @@ impl Values {
         });
         Ok(wider)
     }
+}
+
+/// Bytes a group of a column of `T` takes.
+fn value_bytes<T>(_: &[T]) -> usize {
+    size_of::<T>()
 }
 
 /// A column's storage.

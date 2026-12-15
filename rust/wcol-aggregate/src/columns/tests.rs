@@ -274,15 +274,6 @@ fn first_count(c: &Columns) -> u64 {
     count.expect("a group")
 }
 
-/// Every width a column of `op` takes, narrowest first.
-fn widths_of(op: Op) -> &'static [u8] {
-    match op {
-        Op::Count => &[1, 2, 4, 8],
-        Op::Sum | Op::Min | Op::Max => &[1, 2, 4, 8, 16],
-        Op::Words(_) => &[16],
-    }
-}
-
 #[test]
 fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
     let mut rng = Rng::new(41);
@@ -305,11 +296,11 @@ fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
             let widest: Vec<u8> = layout
                 .ops
                 .iter()
-                .map(|&op| *widths_of(op).last().unwrap())
+                .map(|&op| *op.widths().last().unwrap())
                 .collect();
             let mut widths = widest.clone();
             for (c, &op) in layout.ops.iter().enumerate() {
-                let narrowest = widths_of(op).iter().find(|&&w| {
+                let narrowest = op.widths().iter().find(|&&w| {
                     let mut at = widest.clone();
                     at[c] = w;
                     fits(&at)
@@ -324,7 +315,7 @@ fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
                 assert_eq!(&back, row, "case {case} round {round} at {widths:?}");
             }
             for (c, &op) in layout.ops.iter().enumerate() {
-                if let Some(&narrower) = widths_of(op).iter().rev().find(|&&w| w < widths[c]) {
+                if let Some(&narrower) = op.widths().iter().rev().find(|&&w| w < widths[c]) {
                     let mut at = widths.clone();
                     at[c] = narrower;
                     assert!(!fits(&at), "case {case}: column {c} fits {narrower} bytes");

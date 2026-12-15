@@ -26,15 +26,6 @@ impl Op {
             Op::Words(agg) => 8 + agg as u8,
         }
     }
-
-    /// Whether a column of this kind takes values `bytes` wide.
-    fn takes(self, bytes: usize) -> bool {
-        match self {
-            Op::Count => matches!(bytes, 1 | 2 | 4 | 8),
-            Op::Sum | Op::Min | Op::Max => matches!(bytes, 1 | 2 | 4 | 8 | 16),
-            Op::Words(_) => bytes == 16,
-        }
-    }
 }
 
 impl Layout {
@@ -58,7 +49,7 @@ impl Layout {
             return false;
         }
         for ((pair, &op), w) in pairs.zip(&self.ops).zip(out.iter_mut()) {
-            if pair[0] != op.code() || !op.takes(usize::from(pair[1])) {
+            if pair[0] != op.code() || !op.widths().contains(&pair[1]) {
                 return false;
             }
             *w = pair[1];
@@ -167,7 +158,8 @@ fn each<'r>(
         2 => each_of::<2>(values, signed, rows, put),
         4 => each_of::<4>(values, signed, rows, put),
         8 => each_of::<8>(values, signed, rows, put),
-        _ => each_of::<16>(values, signed, rows, put),
+        16 => each_of::<16>(values, signed, rows, put),
+        _ => unreachable!("a value column of {w} bytes a group"),
     }
 }
 

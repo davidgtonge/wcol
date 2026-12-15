@@ -940,7 +940,8 @@ the v2 host the model's scans keep their rows instead of sending them:
 ## Computed columns (2026-12-15)
 
 An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`,
-`DATE_TRUNC('minute', toDateTime(EventTime))`, `length(URL)`) is a column the scan computes:
+`DATE_TRUNC('minute', toDateTime(EventTime))`, `extract(minute FROM toDateTime(EventTime))`,
+`length(URL)`) is a column the scan computes:
 `ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
 table's columns and the row id, each read from columns before it. The planner makes one for
 each distinct expression (`Columns::resolve` in `sql_parser/plan.rs`) and gives it statistics
@@ -960,7 +961,9 @@ exchanges as for any column. Scan wire version 3.
 - A rows output (no top-k) keeps its dictionaries past their row group, so it refuses
   computed columns; no plan makes one.
 - `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
-  in seconds too. The oracle reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
+  in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
+  reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
+- A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 
 Not done: a key that is a function of another key (Q35's three sums of `ClientIP`, Q34's
 constant) still widens the combiner's key; grouping by `ClientIP` alone and computing the

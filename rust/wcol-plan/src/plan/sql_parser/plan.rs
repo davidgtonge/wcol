@@ -74,9 +74,15 @@ pub fn plan_query<'a>(
         having: None,
     };
     for expr in &query.group_by {
-        // `GROUP BY 1` names the first SELECT item.
+        // `GROUP BY 1` names the first SELECT item, and `GROUP BY m` the one aliased `m` when
+        // no column is named so.
         let expr = match expr {
             Expr::Int(ordinal) => &select_ordinal(*ordinal, &query.select)?.expr,
+            Expr::Ident(Ident(name)) if find_column(name, columns).is_none() => query
+                .select
+                .iter()
+                .find(|item| item.alias.is_some_and(|alias| alias.0 == *name))
+                .map_or(expr, |item| &item.expr),
             other => other,
         };
         let id = cols.resolve(expr)?;
@@ -429,6 +435,11 @@ impl<'q, 'a> Columns<'q, 'a> {
                     if unit.eq_ignore_ascii_case("minute") =>
                 {
                     ColumnExpr::TruncMinute {
+                        seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
+                    }
+                }
+                ("extract", [Expr::Str(unit), seconds]) if unit.eq_ignore_ascii_case("minute") => {
+                    ColumnExpr::MinuteOfHour {
                         seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
                     }
                 }
@@ -931,6 +942,29 @@ mod tests {
         assert_eq!(plan.columns, vec![0, 1, 2]);
         assert_eq!(plan.aggregate().unwrap().group_by, vec![4, 5, 6]);
         assert_eq!(sort_columns(&plan), vec![(6, false), (5, false)]);
+    }
+
+    #[test]
+    fn a_group_by_names_a_select_alias_no_column_has() {
+        let plan_of =
+            |sql: &str| plan(sql).map(|plan| (plan.computed.clone(), plan.aggregate().cloned()));
+        let (computed, aggregate) = plan_of(
+            "SELECT CounterID, extract(minute FROM toDateTime(Income)) AS m, COUNT(*) \
+             FROM hits GROUP BY CounterID, m ORDER BY COUNT(*) DESC LIMIT 10",
+        )
+        .unwrap();
+        let minutes = ColumnExpr::MinuteOfHour { seconds: 1 };
+        assert_eq!(
+            computed,
+            vec![Computed {
+                id: 4,
+                expr: minutes
+            }]
+        );
+        assert_eq!(aggregate.unwrap().group_by, vec![0, 4]);
+        // `Income` is a column: the query groups by it, which leaves `CounterID` ungrouped.
+        let shadowed = "SELECT CounterID AS Income, COUNT(*) FROM hits GROUP BY Income";
+        assert!(plan(shadowed).is_err());
     }
 
     #[test]

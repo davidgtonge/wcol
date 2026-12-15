@@ -447,7 +447,12 @@ impl<'a> Parser<'a> {
                 let id = self.parse_ident()?;
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
-                    let args = self.parse_expr_list()?;
+                    let from = self.cur.kind == TokKind::Ident;
+                    let args = if id.0.eq_ignore_ascii_case("extract") && from {
+                        self.parse_extract_args()?
+                    } else {
+                        self.parse_expr_list()?
+                    };
                     self.expect(TokKind::RParen)?;
                     Ok(Expr::Call { name: id, args })
                 } else {
@@ -574,6 +579,14 @@ impl<'a> Parser<'a> {
             distinct,
             arg: Box::new(arg),
         })
+    }
+
+    /// `extract(unit FROM expr)`'s arguments as `extract('unit', expr)` has them: the unit as a
+    /// string, then the expression.
+    fn parse_extract_args(&mut self) -> PResult<Vec<Expr<'a>>> {
+        let unit = self.parse_ident()?;
+        self.expect(TokKind::KwFrom)?;
+        Ok(vec![Expr::Str(unit.0), self.parse_expr_bp(0)?])
     }
 
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {

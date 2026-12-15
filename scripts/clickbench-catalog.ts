@@ -7,9 +7,9 @@ import path from "node:path";
 
 export type CatalogQuery = { name: string; sql: string };
 
-/** The queries in the TSV that the planner refuses. ClickBench's others it refuses are left out
- * of the TSV (README.md, "Status"). */
-export const UNSUPPORTED = new Set(["Q18"]);
+/** The queries in the TSV that the planner refuses, which the Cloudflare ladder checks it does:
+ * none. ClickBench's queries it refuses are left out of the TSV (README.md, "Status"). */
+export const UNSUPPORTED = new Set<string>();
 
 /** Every query in the TSV, supported or not: ClickBench's `Q…` and WCOL's own. */
 export function tsvQueries(root: string): CatalogQuery[] {

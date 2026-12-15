@@ -211,9 +211,16 @@ fn parse_not_in() {
 /// Rewrites that avoid parser-unsupported syntax (see readme).
 #[test]
 fn parse_rewritten_extract_and_date() {
-    // #19 rewrite: extract('minute', EventTime) instead of extract(minute FROM EventTime)
-    let q = parse_sql_v0("SELECT UserID, extract('minute', EventTime) AS m FROM hits GROUP BY UserID, extract('minute', EventTime)").unwrap();
-    assert_eq!(q.select.len(), 2);
+    // extract(minute FROM x) parses as extract('minute', x).
+    let q = parse_sql_v0(
+        "SELECT UserID, extract(minute FROM EventTime) AS m FROM hits GROUP BY UserID, m",
+    )
+    .unwrap();
+    let rewritten = parse_sql_v0(
+        "SELECT UserID, extract('minute', EventTime) AS m FROM hits GROUP BY UserID, m",
+    )
+    .unwrap();
+    assert_eq!(q.select, rewritten.select);
     assert_eq!(q.group_by.len(), 2);
     // #37-style rewrite: DATE '...' → '...'
     let q2 = parse_sql_v0("SELECT URL, COUNT(*) AS c FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' GROUP BY URL").unwrap();

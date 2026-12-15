@@ -79,7 +79,9 @@ inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its 
   56 bytes of hash, key and seven state words, plus 4 of offset: 80 bytes. A Raw row is the key and hash and the
   values as the scan read them: Q32's is 8 + 12 + 8 = 28, its COUNT(*) reading nothing and its two
   SUMs four bytes each. A column several aggregates read (`SUM(c)`, `SUM(c + 1)`) travels once;
-  a column's presence travels only when one of the frame's rows is NULL.
+  a column's presence travels only when one of the batch's rows is NULL. The scan lays out a
+  batch's frames once (`raw::Shape::fill`), so writing each frame is copying its rows'
+  values.
 - **A reducer reads a Raw row as a group of that row alone** (`raw::decode`, called by
   `decode_rows`), the states a one-row partial would have carried, so merging, spilling, the
   append bypass and the finaliser treat both kinds alike. The design had a reducer fold raw

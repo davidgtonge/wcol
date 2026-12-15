@@ -33,7 +33,7 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
-use crate::bytes::{le_u32, le_u64};
+use crate::bytes::{copy_short, le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
 use crate::raw;
 use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
@@ -389,7 +389,7 @@ pub fn encode(
     let flags = if label.ranked { RANKED } else { 0 };
     put_header(p, schema, flags, label, passed, [n, key_len, sketch_bytes]);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
-    let keyed = put_keys(rest, schema, n, |i| (rows.key(i), rows.hash(i)));
+    let keyed = put_keys(rest, schema, [n, key_len], |i| (rows.key(i), rows.hash(i)));
     let sketch_out = &mut rest[keyed..];
     let mut at = 0;
     let mut words = row_bytes.chunks_exact_mut(8);
@@ -446,64 +446,55 @@ fn put_header(
     p[44..48].fill(0);
 }
 
-/// Write `n` keys' hashes, offsets when a key part is a string, and keys at the start of `out`,
-/// `keyed(i)` being key `i`, as `schema` stores it, and its hash. Returns the bytes.
+/// Write `n` keys' hashes, their offsets when a key part is a string, and the keys, `key_bytes`
+/// of them, at the start of `out`, `keyed(i)` being key `i`, as `schema` stores it, and its
+/// hash, each read once. Returns the bytes.
 fn put_keys<'k>(
     out: &mut [u8],
     schema: &Schema,
-    n: usize,
+    [n, key_bytes]: [usize; 2],
     keyed: impl Fn(usize) -> (&'k [u8], u64),
 ) -> usize {
     let (hash_bytes, rest) = out.split_at_mut(8 * n);
-    for (i, h) in hash_bytes.chunks_exact_mut(8).enumerate() {
-        h.copy_from_slice(&keyed(i).1.to_le_bytes());
+    let (offset_bytes, rest) = rest.split_at_mut(offsets_bytes(schema, n));
+    let keys = &mut rest[..key_bytes];
+    let mut offsets = offset_bytes.chunks_exact_mut(4);
+    if let Some(first) = offsets.next() {
+        first.fill(0);
     }
-    let (offset_bytes, key_bytes) = rest.split_at_mut(offsets_bytes(schema, n));
     let mut end = 0;
-    for i in 0..n {
-        let key = keyed(i).0;
-        key_bytes[end..end + key.len()].copy_from_slice(key);
+    for (i, hash) in hash_bytes.chunks_exact_mut(8).enumerate() {
+        let (key, h) = keyed(i);
+        hash.copy_from_slice(&h.to_le_bytes());
+        copy_short(&mut keys[end..end + key.len()], key);
         end += key.len();
-    }
-    if !offset_bytes.is_empty() {
-        let (mut at, mut offsets) = (0, offset_bytes.chunks_exact_mut(4));
-        for o in offsets.by_ref().take(1) {
-            o.fill(0);
-        }
-        for (i, o) in offsets.enumerate() {
-            at += keyed(i).0.len();
+        if let Some(offset) = offsets.next() {
             // Within a payload.
-            o.copy_from_slice(&(at as u32).to_le_bytes());
+            offset.copy_from_slice(&(end as u32).to_le_bytes());
         }
     }
-    8 * n + offset_bytes.len() + end
+    debug_assert_eq!(end, key_bytes);
+    8 * n + offset_bytes.len() + key_bytes
 }
 
-/// Write the `n` forwarded rows a Raw frame of `schema` holds at the start of `out`,
-/// `keyed(i)` being key `i`, as `schema` stores it, and its hash, and their inputs as `inputs`
-/// writes them, `input_bytes` long ([`crate::raw::Shape::write`]). Returns its length.
+/// Write the forwarded rows a Raw frame of `schema` holds at the start of `out`: `counts` are
+/// its rows, their keys' bytes and their inputs' bytes; `keyed(i)` is key `i`, as `schema`
+/// stores it, and its hash, and `inputs` writes the inputs ([`crate::raw::Shape::write`]).
+/// Returns its length.
 pub(crate) fn encode_raw<'k>(
     out: &mut [u8],
     schema: &Schema,
     passed: u64,
-    n: usize,
+    counts: [usize; 3],
     keyed: impl Fn(usize) -> (&'k [u8], u64),
-    input_bytes: usize,
     inputs: impl FnOnce(&mut [u8]) -> usize,
 ) -> usize {
-    let key_len = (0..n).map(|i| keyed(i).0.len()).sum();
-    let len = raw_bytes(schema, n, key_len, input_bytes);
+    let [n, key_bytes, input_bytes] = counts;
+    let len = raw_bytes(schema, n, key_bytes, input_bytes);
     debug_assert!(len <= MAX_PAYLOAD);
     let p = &mut out[HEADER_BYTES..][..len];
-    put_header(
-        p,
-        schema,
-        RAW,
-        Label::NONE,
-        passed,
-        [n, key_len, input_bytes],
-    );
-    let at = HEADER + put_keys(&mut p[HEADER..], schema, n, keyed);
+    put_header(p, schema, RAW, Label::NONE, passed, counts);
+    let at = HEADER + put_keys(&mut p[HEADER..], schema, [n, key_bytes], keyed);
     let written = inputs(&mut p[at..]);
     debug_assert_eq!(written, input_bytes);
     write_header(out, FrameKind::Partial, len);

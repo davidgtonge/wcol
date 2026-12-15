@@ -10,7 +10,7 @@
 //!          it is a presence only, a value a row at its kind's width
 //! ```
 //!
-//! A slot's presence is sent only when one of the frame's rows is NULL, so a column the plan
+//! A slot's presence is sent only when one of the batch's rows is NULL, so a column the plan
 //! never sees NULL in costs its values alone. A reducer reads each row as the states of a group
 //! of that row alone ([`decode`]), so merging, spilling and the append bypass work as they do
 //! for a States frame, and cannot tell which kind a frame was.
@@ -18,6 +18,7 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows};
+use wcol_data::holds_null;
 
 /// The slot of an aggregate that reads no column: COUNT(*).
 const NONE: u8 = u8::MAX;
@@ -142,16 +143,11 @@ impl Shape {
         aggs * (2 + size_of::<usize>())
     }
 
-    /// Lay out the inputs of `rows` of `inputs`, the aggregates `aggs`' in order: a slot for
-    /// each column some aggregate reads, shared by the aggregates that read the same one
-    /// ([`agg::same`]), and its presence sent when one of `rows` is NULL there. `Mismatch`
-    /// when an aggregate cannot read its input, or reads a sketch.
-    pub(crate) fn fill(
-        &mut self,
-        aggs: &[Agg],
-        inputs: &[(Input, i8)],
-        rows: &[u32],
-    ) -> Result<(), AggError> {
+    /// Lay out `inputs`, a batch's, the aggregates `aggs`' in order: a slot for each column some
+    /// aggregate reads, shared by the aggregates that read the same one ([`agg::same`]), and its
+    /// presence sent when one of the batch's rows is NULL there. `Mismatch` when an aggregate
+    /// cannot read its input, or reads a sketch.
+    pub(crate) fn fill(&mut self, aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError> {
         agg::check_inputs(aggs, inputs)?;
         if !sends(aggs) || self.slots.len() < aggs.len() {
             return Err(AggError::Mismatch);
@@ -178,10 +174,8 @@ impl Shape {
             }
         }
         for slot in 0..self.n {
-            if let Some(present) = present_of(inputs[self.sources[slot]].0) {
-                if rows.iter().any(|&row| present[row as usize] == 0) {
-                    self.kinds[slot] |= NULLS;
-                }
+            if present_of(inputs[self.sources[slot]].0).is_some_and(holds_null) {
+                self.kinds[slot] |= NULLS;
             }
         }
         Ok(())
@@ -214,11 +208,13 @@ impl Shape {
         at += n;
         for slot in 0..n {
             let (kind, input) = (self.kinds[slot], inputs[self.sources[slot]].0);
-            if let (true, Some(present)) = (kind & NULLS != 0, present_of(input)) {
+            // Without NULLS, no row of the batch is NULL there.
+            let present = present_of(input).filter(|_| kind & NULLS != 0);
+            if let Some(present) = present {
                 at += gather(&mut out[at..], rows, |row| [present[row]]);
             }
             if Kind::of(kind) != Some(Kind::Presence) {
-                at += put_values(&mut out[at..], input, rows);
+                at += put_values(&mut out[at..], input, present, rows);
             }
         }
         at
@@ -251,8 +247,9 @@ fn gather<const W: usize>(out: &mut [u8], rows: &[u32], value: impl Fn(usize) ->
     bytes
 }
 
-/// `input`'s values of `rows` at their width, at the start of `out`. Returns the bytes.
-fn put_values(out: &mut [u8], input: Input, rows: &[u32]) -> usize {
+/// `input`'s values of `rows` at their width, at the start of `out`, `present` saying which are
+/// NULL when one of the batch's is. Returns the bytes.
+fn put_values(out: &mut [u8], input: Input, present: Option<&[u8]>, rows: &[u32]) -> usize {
     match input {
         Input::Int { values, .. } => match values {
             IntRows::I64(v) => gather(out, rows, |row| v[row].to_le_bytes()),
@@ -263,20 +260,12 @@ fn put_values(out: &mut [u8], input: Input, rows: &[u32]) -> usize {
             FloatRows::F64(v) => gather(out, rows, |row| v[row].to_le_bytes()),
             FloatRows::F32(v) => gather(out, rows, |row| v[row].to_le_bytes()),
         },
-        Input::IntDict {
-            ids,
-            entries,
-            present,
-        } => match entries {
+        Input::IntDict { ids, entries, .. } => match entries {
             IntEntries::Int64(e) => gather_entries::<8>(out, rows, ids, present, e),
             IntEntries::Int32(e) => gather_entries::<4>(out, rows, ids, present, e),
             IntEntries::Bools(e) => gather_entries::<1>(out, rows, ids, present, e),
         },
-        Input::FloatDict {
-            ids,
-            entries,
-            present,
-        } => match entries {
+        Input::FloatDict { ids, entries, .. } => match entries {
             FloatEntries::Double(e) => gather_entries::<8>(out, rows, ids, present, e),
             FloatEntries::Float(e) => gather_entries::<4>(out, rows, ids, present, e),
         },
@@ -285,18 +274,23 @@ fn put_values(out: &mut [u8], input: Input, rows: &[u32]) -> usize {
 }
 
 /// A dictionary's entries of `rows`, `W` bytes each as its page holds them, at the start of
-/// `out`. A NULL row may hold any id, so it is written as zeros rather than looked up.
+/// `out`. A NULL row may hold any id, so where `present` says NULL it is written as zeros
+/// rather than looked up.
 fn gather_entries<const W: usize>(
     out: &mut [u8],
     rows: &[u32],
     ids: &[u32],
-    present: &[u8],
+    present: Option<&[u8]>,
     entries: &[u8],
 ) -> usize {
-    gather(out, rows, |row| match present[row] {
-        0 => [0; W],
-        _ => agg::fixed(entries, ids[row] as usize),
-    })
+    let (entries, _) = entries.as_chunks::<W>();
+    match present {
+        None => gather(out, rows, |row| entries[ids[row] as usize]),
+        Some(present) => gather(out, rows, |row| match present[row] {
+            0 => [0; W],
+            _ => entries[ids[row] as usize],
+        }),
+    }
 }
 
 /// Whether `section` is the inputs of a Raw frame of `rows` rows of `aggs`: every aggregate
@@ -367,19 +361,27 @@ pub(crate) fn decode(section: &[u8], n: usize, aggs: &[Agg], rows: Range<usize>,
         };
         match (agg, Kind::of(kind).expect("kinds checked when opened")) {
             (Agg::Count, _) => state.counts(present),
-            (_, Kind::I64) => state.ints(agg, offset, present, |r| {
-                i64::from_le_bytes(agg::fixed(values, r))
-            }),
-            (_, Kind::I32) => state.ints(agg, offset, present, |r| {
-                i64::from(i32::from_le_bytes(agg::fixed(values, r)))
-            }),
+            (_, Kind::I64) => {
+                let (values, _) = values.as_chunks::<8>();
+                state.ints(agg, offset, present, |r| i64::from_le_bytes(values[r]))
+            }
+            (_, Kind::I32) => {
+                let (values, _) = values.as_chunks::<4>();
+                state.ints(agg, offset, present, |r| {
+                    i64::from(i32::from_le_bytes(values[r]))
+                })
+            }
             (_, Kind::Bool) => state.ints(agg, offset, present, |r| i64::from(values[r])),
-            (_, Kind::F64) => state.floats(agg, offset, present, |r| {
-                f64::from_le_bytes(agg::fixed(values, r))
-            }),
-            (_, Kind::F32) => state.floats(agg, offset, present, |r| {
-                f64::from(f32::from_le_bytes(agg::fixed(values, r)))
-            }),
+            (_, Kind::F64) => {
+                let (values, _) = values.as_chunks::<8>();
+                state.floats(agg, offset, present, |r| f64::from_le_bytes(values[r]))
+            }
+            (_, Kind::F32) => {
+                let (values, _) = values.as_chunks::<4>();
+                state.floats(agg, offset, present, |r| {
+                    f64::from(f32::from_le_bytes(values[r]))
+                })
+            }
             // [`check`] refuses a value read from a presence.
             (_, Kind::Presence) => {}
         }

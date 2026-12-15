@@ -215,6 +215,7 @@ impl Drain {
 }
 
 /// A lent batch's rows to forward, borrowed from the scan until their frames are taken.
+#[derive(Clone, Copy)]
 pub struct Forwarded<'a> {
     /// The batch's keys, as the schema's tables store them ([`Schema::packing`]): key `k` is
     /// `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash `hashes[k]`
@@ -230,14 +231,10 @@ pub struct Forwarded<'a> {
 }
 
 impl Forwarded<'_> {
-    /// Batch row `row`'s key and its hash.
-    fn key_of(&self, row: u32) -> Option<(&[u8], u64)> {
-        let k = *self.refs.get(row as usize)? as usize;
+    /// Key `k`, as the schema's tables store it.
+    fn key(&self, k: usize) -> Option<&[u8]> {
         let (start, end) = (*self.key_offsets.get(k)?, *self.key_offsets.get(k + 1)?);
-        Some((
-            self.keys.get(start as usize..end as usize)?,
-            *self.hashes.get(k)?,
-        ))
+        self.keys.get(start as usize..end as usize)
     }
 }
 
@@ -279,28 +276,31 @@ impl Rows for Run<'_> {
 }
 
 /// How many of `rows`, rows of `forwarded` whose inputs are laid out as `shape`, one Raw frame
-/// of `schema` holds in `payload` bytes.
+/// of `schema` holds in `payload` bytes, and their keys' bytes.
 fn raw_fitting(
     schema: &Schema,
     payload: usize,
     forwarded: &Forwarded,
     rows: &[u32],
     shape: &Shape,
-) -> usize {
+) -> (usize, usize) {
     let aggs = schema.aggs().len();
     if let Packing::Fixed(fixed) = schema.packing() {
         let empty = frame::raw_bytes(schema, 0, 0, shape.bytes(aggs, 0));
         let row = 8 + fixed.key_len() + shape.row_bytes();
-        return (payload.saturating_sub(empty) / row).min(rows.len());
+        let n = (payload.saturating_sub(empty) / row).min(rows.len());
+        return (n, n * fixed.key_len());
     }
     let mut keys = 0;
     for (n, &row) in rows.iter().enumerate() {
-        keys += forwarded.key_of(row).map_or(0, |(key, _)| key.len());
-        if frame::raw_bytes(schema, n + 1, keys, shape.bytes(aggs, n + 1)) > payload {
-            return n;
+        let k = forwarded.refs[row as usize] as usize;
+        let key = forwarded.key(k).map_or(0, <[u8]>::len);
+        if frame::raw_bytes(schema, n + 1, keys + key, shape.bytes(aggs, n + 1)) > payload {
+            return (n, keys);
         }
+        keys += key;
     }
-    rows.len()
+    (rows.len(), keys)
 }
 
 /// A counting sort of `items` by `partition`, item `j`'s, into `order`, keeping their order
@@ -416,6 +416,11 @@ impl Combiner {
         })
     }
 
+    /// The partials' schema: what the reducers read.
+    pub fn schema(&self) -> &Schema {
+        &self.config.schema
+    }
+
     /// Whether rows skip the table's hash probe: each goes into a Raw frame.
     pub fn forwarding(&self) -> bool {
         self.table.is_none()
@@ -449,16 +454,12 @@ impl Combiner {
         self.passed += rows;
     }
 
-    /// Forward `rows`' batch rows that `kept` lists, in batch order, in Raw frames: sort them by
+    /// Forward `rows`' batch rows `kept`, in batch order, in Raw frames: sort them by
     /// partition, and take their frames with [`Self::next_frame_into`], lending `rows`
     /// again for each, until [`Self::next_partition`] is `None`. Returns the first row not
     /// taken, `None` when every one was: the caller forwards the rest once the frames are
     /// taken.
-    pub fn forward(
-        &mut self,
-        rows: &Forwarded,
-        kept: impl Iterator<Item = u32> + Clone,
-    ) -> Result<Option<u32>, CombineError> {
+    pub fn forward(&mut self, rows: &Forwarded, kept: &[u32]) -> Result<Option<u32>, CombineError> {
         if self.drain.busy() {
             return Err(CombineError::Flushing);
         }
@@ -466,40 +467,34 @@ impl Combiner {
             return Err(CombineError::Internal("forward is for forwarding"));
         }
         self.check_keys(rows.key_offsets)?;
-        let (mut n, mut stopped) = (0, None);
-        let mut last: Option<(u32, u32)> = None;
-        for row in kept.clone() {
-            if n == self.order.len() {
-                stopped = Some(row);
-                break;
-            }
-            let key = *rows
+        let ends = rows.key_offsets.last().map(|&end| end as usize);
+        if rows.key_offsets.len() != rows.hashes.len() + 1 || ends > Some(rows.keys.len()) {
+            return Err(CombineError::Internal("a key and a hash for each key"));
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        // The one input check, and the frames' layout: writing them then depends on no value.
+        let schema = &self.config.schema;
+        self.shape
+            .fill(schema.aggs(), rows.inputs)
+            .map_err(CombineError::Agg)?;
+        let router = Router::of(&self.config);
+        let n = kept.len().min(self.partition.len());
+        for (slot, &row) in self.partition[..n].iter_mut().zip(kept) {
+            let k = *rows
                 .refs
                 .get(row as usize)
                 .ok_or(CombineError::Internal("a forwarded row past its batch"))?;
-            // Runs of a key are common: route each run once.
-            self.partition[n] = match last {
-                Some((k, p)) if k == key => p,
-                _ => {
-                    let (key_bytes, hash) = rows
-                        .key_of(row)
-                        .ok_or(CombineError::Internal("a forwarded row without a key"))?;
-                    let p = partition_of(&self.config, key_bytes, hash);
-                    last = Some((key, p));
-                    p
-                }
-            };
-            n += 1;
+            let hash = *rows
+                .hashes
+                .get(k as usize)
+                .ok_or(CombineError::Internal("a forwarded row without a key"))?;
+            *slot = router.partition(hash, || rows.key(k as usize).expect("keys checked"));
         }
-        if kept.clone().next().is_none() {
-            return Ok(None);
-        }
-        // The one input check: writing frames then depends on no value.
-        crate::agg::check_inputs(self.config.schema.aggs(), rows.inputs)
-            .map_err(CombineError::Agg)?;
         sort_by_partition(
             &self.partition[..n],
-            kept,
+            kept[..n].iter().copied(),
             &mut self.order,
             &mut self.starts,
         );
@@ -513,7 +508,7 @@ impl Combiner {
             partition: run_at(&self.starts, 0),
             passed: core::mem::take(&mut self.passed),
         };
-        Ok(stopped)
+        Ok(kept.get(n).copied())
     }
 
     /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`,
@@ -631,7 +626,7 @@ impl Combiner {
     /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
     /// sends it.
     pub fn partition(&self, key: &[u8]) -> u32 {
-        partition_of(&self.config, key, key_hash(&self.config.schema, key))
+        Router::of(&self.config).partition(key_hash(&self.config.schema, key), || key)
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
@@ -652,8 +647,9 @@ impl Combiner {
         let rows = self.stats.rows - self.adapt_seen;
         self.adapt_seen = self.stats.rows;
         self.stats.flushes += 1;
-        for id in 0..n {
-            self.partition[id] = partition_of(&self.config, table.key(id), table.hash(id));
+        let router = Router::of(&self.config);
+        for (id, slot) in self.partition[..n].iter_mut().enumerate() {
+            *slot = router.partition(table.hash(id), || table.key(id));
         }
         sort_by_partition(
             &self.partition[..n],
@@ -755,16 +751,18 @@ impl Combiner {
                 )
             }
             (Source::Forwarded, Some(rows)) => {
-                self.shape
-                    .fill(schema.aggs(), rows.inputs, ids)
-                    .map_err(CombineError::Agg)?;
-                let n = raw_fitting(schema, payload, rows, ids, &self.shape);
+                // The inputs `forward` laid the frames out by.
+                if rows.inputs.len() != schema.aggs().len() {
+                    return Err(CombineError::Internal("an input for each aggregate"));
+                }
+                let (n, key_bytes) = raw_fitting(schema, payload, rows, ids, &self.shape);
                 if n == 0 {
                     return Err(empty());
                 }
+                let rows_n = &ids[..n];
                 (
                     n,
-                    write_raw(out, schema, passed, rows, &ids[..n], &self.shape),
+                    write_raw(out, schema, passed, rows, rows_n, key_bytes, &self.shape),
                 )
             }
             (Source::Forwarded, None) => {
@@ -796,39 +794,76 @@ impl Combiner {
     }
 }
 
-/// Write forwarded rows `rows` of `forwarded`, their inputs laid out as `shape`, as a Raw frame
-/// of `schema` at the start of `out`, with `passed` rows. Returns its length.
+/// Write forwarded rows `rows` of `forwarded`, their keys `key_bytes` long and their inputs
+/// laid out as `shape`, as a Raw frame of `schema` at the start of `out`, with `passed` rows.
+/// Returns its length.
 fn write_raw(
     out: &mut [u8],
     schema: &Schema,
     passed: u64,
     forwarded: &Forwarded,
     rows: &[u32],
+    key_bytes: usize,
     shape: &Shape,
 ) -> usize {
-    frame::encode_raw(
-        out,
-        schema,
-        passed,
+    let counts = [
         rows.len(),
-        |i| {
-            forwarded
-                .key_of(rows[i])
-                .expect("keys checked when forwarded")
-        },
+        key_bytes,
         shape.bytes(schema.aggs().len(), rows.len()),
-        |inputs| shape.write(inputs, forwarded.inputs, rows),
-    )
+    ];
+    let Forwarded {
+        key_offsets,
+        keys,
+        hashes,
+        refs,
+        inputs,
+    } = *forwarded;
+    // A packed key's place follows from its number ([`Combiner::check_keys`]).
+    let packed = match schema.packing() {
+        Packing::Fixed(fixed) => Some((key_offsets[0] as usize, fixed.key_len())),
+        Packing::Canonical => None,
+    };
+    // Each row's key is read once, its hash with it.
+    let keyed = |i: usize| {
+        let k = refs[rows[i] as usize] as usize;
+        let key = match packed {
+            Some((first, len)) => &keys[first + k * len..][..len],
+            None => &keys[key_offsets[k] as usize..key_offsets[k + 1] as usize],
+        };
+        (key, hashes[k])
+    };
+    frame::encode_raw(out, schema, passed, counts, keyed, |out: &mut [u8]| {
+        shape.write(out, inputs, rows)
+    })
 }
 
-/// The partition of `key`'s group, `key` as the schema's tables store it and `hash` being its
-/// hash: under [`Route::Group`] a pair goes by its group's hash, folded here.
-fn partition_of(c: &CombinerConfig, key: &[u8], hash: u64) -> u32 {
-    let hash = match (c.route, c.schema.pairs()) {
-        (Route::Group, true) => group_hash(&c.schema, key),
-        _ => hash,
-    };
-    route(hash, c.partitions)
+/// How a combiner routes a key to its partition, decided once for its keys: by the key's hash,
+/// or, a pair under [`Route::Group`], by its group's.
+#[derive(Clone, Copy)]
+struct Router<'c> {
+    partitions: u32,
+    /// The schema of the pairs that go by their group's hash.
+    groups: Option<&'c Schema>,
+}
+
+impl<'c> Router<'c> {
+    fn of(c: &'c CombinerConfig) -> Self {
+        let groups = matches!(c.route, Route::Group) && c.schema.pairs();
+        Self {
+            partitions: c.partitions,
+            groups: groups.then_some(&c.schema),
+        }
+    }
+
+    /// The partition of the key whose hash is `hash`, `key` giving it as the schema's tables
+    /// store it, its group's hash folded here.
+    fn partition<'k>(self, hash: u64, key: impl FnOnce() -> &'k [u8]) -> u32 {
+        let hash = match self.groups {
+            Some(schema) => group_hash(schema, key()),
+            None => hash,
+        };
+        route(hash, self.partitions)
+    }
 }
 
 /// Multiply-shift: the hash's high half, spread evenly over `partitions`.

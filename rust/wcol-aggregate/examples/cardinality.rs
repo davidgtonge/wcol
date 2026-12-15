@@ -136,9 +136,10 @@ fn combiner(
                 refs: &refs,
                 inputs: &inputs,
             };
+            let all: Vec<u32> = (0..n as u32).collect();
             let mut from = Some(0);
             while let Some(at) = from {
-                from = c.forward(&rows, at..n as u32).unwrap();
+                from = c.forward(&rows, &all[at as usize..]).unwrap();
                 take(&mut c, Some(&rows), &mut slot, &mut sink);
             }
         } else {

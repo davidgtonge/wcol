@@ -12,7 +12,7 @@ type Edit = Box<dyn Fn(&mut Vec<u8>)>;
 /// `slice` rows: their states, a row of `aggs`' words each.
 fn decoded(aggs: &[Agg], inputs: &[(Input, i8)], rows: &[u32], slice: usize) -> Vec<u64> {
     let mut shape = Shape::new(aggs.len()).unwrap();
-    shape.fill(aggs, inputs, rows).unwrap();
+    shape.fill(aggs, inputs).unwrap();
     let mut section = vec![0; shape.bytes(aggs.len(), rows.len())];
     assert_eq!(shape.write(&mut section, inputs, rows), section.len());
     assert!(check(&section, rows.len(), aggs));
@@ -55,6 +55,7 @@ fn a_raw_row_decodes_to_the_states_the_combiner_folds_it_into() {
     let f64s = [-0.0, f64::NAN, 3.5, f64::INFINITY, 1.0, -2.0];
     // A dictionary's NULL row holds an id past its entries.
     let ids = [2, 1, 9, 1, 1, 2];
+    let (all, valid_ids) = ([1; 6], [2, 1, 0, 1, 1, 2]);
     let int_entries: Vec<u8> = [10i64, -20, 30]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -90,6 +91,16 @@ fn a_raw_row_decodes_to_the_states_the_combiner_folds_it_into() {
                 present: &some_null,
             },
             0,
+        ),
+        // A dictionary column with no NULL in the batch: its ids read without its presence.
+        (
+            Agg::MinInt,
+            Input::IntDict {
+                ids: &valid_ids,
+                entries: IntEntries::Int64(&int_entries),
+                present: &all,
+            },
+            1,
         ),
         (
             Agg::SumInt,
@@ -154,31 +165,30 @@ fn a_column_travels_once_and_count_star_reads_none() {
     let aggs = [Agg::Count, Agg::SumInt, Agg::MinInt, Agg::MaxInt];
     let inputs = [(Input::Rows, 0), (x, 0), (x, 5), (x, 0)];
     let mut shape = Shape::new(aggs.len()).unwrap();
-    shape.fill(&aggs, &inputs, &[0, 1, 2, 3]).unwrap();
+    shape.fill(&aggs, &inputs).unwrap();
     // One slot of four-byte values, no presence.
     assert_eq!(shape.row_bytes(), 4);
     assert_eq!(shape.bytes(4, 4), 1 + 2 * 4 + 1 + 4 * 4);
 }
 
 #[test]
-fn presence_goes_only_with_a_null_among_the_frame_rows() {
+fn presence_goes_only_with_a_null_in_the_batch() {
     let values = [1i64, 2, 3, 4];
-    let present = [1, 1, 0, 1];
     let aggs = [Agg::SumInt, Agg::Count];
-    let inputs = [
-        (
-            Input::Int {
-                values: IntRows::I64(&values),
-                present: &present,
-            },
-            0,
-        ),
-        (Input::Present(&present), 0),
-    ];
     let mut shape = Shape::new(2).unwrap();
-    for (rows, bytes) in [(&[0, 1, 3][..], 8), (&[0, 2][..], 8 + 1 + 1)] {
-        shape.fill(&aggs, &inputs, rows).unwrap();
-        assert_eq!(shape.row_bytes(), bytes, "rows {rows:?}");
+    for (present, bytes) in [([1, 1, 1, 1], 8), ([1, 1, 0, 1], 8 + 1 + 1)] {
+        let inputs = [
+            (
+                Input::Int {
+                    values: IntRows::I64(&values),
+                    present: &present,
+                },
+                0,
+            ),
+            (Input::Present(&present), 0),
+        ];
+        shape.fill(&aggs, &inputs).unwrap();
+        assert_eq!(shape.row_bytes(), bytes, "presence {present:?}");
     }
 }
 
@@ -206,7 +216,7 @@ fn malformed_inputs_are_refused() {
         ),
     ];
     let mut shape = Shape::new(3).unwrap();
-    shape.fill(&aggs, &inputs, &[0, 1, 2]).unwrap();
+    shape.fill(&aggs, &inputs).unwrap();
     let mut good = vec![0; shape.bytes(3, 3)];
     shape.write(&mut good, &inputs, &[0, 1, 2]);
     assert!(check(&good, 3, &aggs));
@@ -292,7 +302,7 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
     ];
     let rows: Vec<u32> = (0..n as u32).collect();
     let mut shape = Shape::new(3).unwrap();
-    shape.fill(s.aggs(), &inputs, &rows).unwrap();
+    shape.fill(s.aggs(), &inputs).unwrap();
     let bytes = |n| frame::raw_bytes(&s, n, 12 * n, shape.bytes(3, n));
     assert_eq!(bytes(n) - bytes(0), 28 * n);
     let keys: Vec<[u8; 12]> = (0..n).map(|i| [i as u8; 12]).collect();
@@ -301,9 +311,8 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
         &mut out,
         &s,
         9,
-        n,
+        [n, 12 * n, shape.bytes(3, n)],
         |i| (&keys[i][..], i as u64),
-        shape.bytes(3, n),
         |p| shape.write(p, &inputs, &rows),
     );
     assert_eq!(len, out.len());

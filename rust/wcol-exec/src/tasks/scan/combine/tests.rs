@@ -70,7 +70,8 @@ fn combine(group_by: Vec<u32>, aggregates: Vec<AggExpr>, table_bytes: u64) -> Co
 
 /// Keys with a text part are written a column at a time as their canonical keys, and hash as
 /// those do: text plain, lent or a dictionary's, empty, long and NULL, next to an integer part,
-/// with rows dropped and runs taken; and a pair's text group or text value.
+/// with rows dropped and runs taken; and a pair's text group or text value. Rows are dropped
+/// from every word, or from one word in three, which leaves most words whole.
 #[test]
 fn text_keys_are_written_as_their_canonical_keys() {
     let texts: [&[u8]; 4] = [b"", b"a", b"bb", b"a value longer than sixteen bytes"];
@@ -158,14 +159,18 @@ fn text_keys_are_written_as_their_canonical_keys() {
     };
     let count = || vec![agg(AggKind::CountStar, None, 0)];
     let distinct = |column| vec![agg(AggKind::CountDistinct, Some(column), 0)];
-    let kept: Vec<u32> = (0..rows.div_ceil(32))
-        .map(|w| {
-            (0..32)
-                .filter(|b| (w * 32 + b) % 3 != 2)
-                .fold(0, |m, b| m | 1 << b)
-        })
-        .collect();
-    for text in shapes {
+    let drops = [|r: usize| r % 3 == 2, |r: usize| r / 32 == 1 && r % 3 == 2];
+    let shapes = shapes
+        .iter()
+        .flat_map(|text| drops.map(|dropped| (text, dropped)));
+    for (text, dropped) in shapes {
+        let kept: Vec<u32> = (0..rows.div_ceil(32))
+            .map(|w| {
+                (0..32)
+                    .filter(|b| !dropped(w * 32 + b))
+                    .fold(0, |m, b| m | 1 << b)
+            })
+            .collect();
         for (group_by, aggregates) in [
             (vec![2], count()),
             (vec![0, 2], count()),
@@ -176,11 +181,11 @@ fn text_keys_are_written_as_their_canonical_keys() {
                 keying_with(group_by.clone(), aggregates.clone(), rows);
             assert_eq!(schema.packing(), &CANONICAL, "{group_by:?}");
             keyed.keep_words(Some(&kept), rows);
-            let batch = [int, text];
+            let batch = [int, *text];
             let end = key(&mut keyed, &schema, &inputs, &batch, 0..rows);
             assert_eq!(end, Ok(rows));
             let mut canonical = vec![0; schema.max_key_bytes()];
-            for r in (0..rows).filter(|r| r % 3 != 2) {
+            for r in (0..rows).filter(|&r| !dropped(r)) {
                 let parts: Vec<Part> = inputs.keys.iter().map(|&c| part(r, c)).collect();
                 let len = put_key(&schema, &parts, &mut canonical).unwrap();
                 let k = keyed.refs[r] as usize;
@@ -443,8 +448,8 @@ fn keying_with(
     let catalog = catalog();
     let job = combine(group_by, aggregates, 4 << 20);
     let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
-    let keyed = Keyed::new(&config.schema, &config, batch_rows);
+    let inputs = Inputs::of(&job, &catalog, &config.schema).unwrap();
+    let keyed = Keyed::new(&config, batch_rows);
     (config.schema, inputs, keyed)
 }
 
@@ -551,6 +556,35 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
         last = Some((value, keyed.refs[r]));
     }
     assert_eq!(keyed.n_keys, runs);
+}
+
+/// A combine without a GROUP BY keys no row: of each batch row it holds only the row's group
+/// and its selection bit, and takes the batch's rows all the same.
+#[test]
+fn a_combine_without_keys_holds_a_group_a_row() {
+    let catalog = catalog();
+    let job = combine(vec![], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let config = config(&job, &catalog, SLOT).unwrap();
+    let rows = 1 << 16;
+    let per_rows = Keyed::bytes(&config, rows) - Keyed::bytes(&config, 0);
+    assert_eq!(per_rows, rows * size_of::<u32>() + rows / 8);
+    let (schema, inputs, mut keyed) = keying_with(vec![], job.aggregates.clone(), rows);
+    let mut combiner = Combiner::new(config).unwrap();
+    let selection = every_third_dropped(rows);
+    keyed.keep_words(selection.words(), rows);
+    let batch = Rows::new(rows);
+    let columns = batch.columns();
+    assert_eq!(
+        key(&mut keyed, &schema, &inputs, &columns, 0..rows),
+        Ok(rows)
+    );
+    keyed.look_up(&mut combiner).unwrap();
+    assert_eq!(keyed.groups_of(0..rows), rows);
+    let kept = (0..rows).filter(|&r| keyed.groups[r] != NO_GROUP).count();
+    assert_eq!(
+        kept,
+        (0..rows).filter(|&r| selection.is_selected(r)).count()
+    );
 }
 
 /// Floats key by value: -0.0 is 0.0, and a NaN, equal to nothing, starts a key of its own.
@@ -715,9 +749,9 @@ fn equal_dictionary_values_share_a_group() {
         4 << 20,
     );
     let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
+    let inputs = Inputs::of(&job, &catalog, &config.schema).unwrap();
     let schema = config.schema.clone();
-    let mut keyed = Keyed::new(&schema, &config, 8);
+    let mut keyed = Keyed::new(&config, 8);
     let mut combiner = Combiner::new(config).unwrap();
     let os = DictionaryValues {
         scope: 0,
@@ -815,7 +849,7 @@ fn a_keyless_batch_takes_its_one_group_from_the_selection() {
 }
 
 /// A segment ends at the row whose key its bytes have no room for; the next takes it on, its
-/// runs as the batch's marking found them.
+/// runs as the batch's marking found them, from the middle of a word with a row dropped.
 #[test]
 fn a_segment_ends_when_its_key_bytes_are_full() {
     let n = 32;
@@ -844,7 +878,8 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
         batch: batch.columns,
         places: &places,
     };
-    keyed.keep_words(None, n);
+    // The last row dropped.
+    keyed.keep_words(Some(&[u32::MAX >> 1]), n);
     let fit = keyed.keys.len() / (schema.key_fixed() + long);
     assert!(fit < n / 2, "{fit} keys fit");
     keyed.mark_runs(columns, 1, 0..n);
@@ -852,7 +887,7 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
     assert_eq!(keyed.n_keys, fit);
     assert_eq!(keyed.key(&schema, &inputs, columns, 2 * fit..n), Ok(n));
     assert_eq!(keyed.n_keys, n / 2 - fit);
-    for r in 2 * fit..n {
+    for r in 2 * fit..n - 1 {
         let k = keyed.refs[r];
         assert_eq!(k as usize, r / 2 - fit, "row {r}");
         let word = &words[r * long..][..long];
@@ -1204,7 +1239,7 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
     };
     let job = combine(vec![0], aggregates(), least as u64 + 4096);
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
-    let schema = output.schema.clone();
+    let schema = output.combiner.schema().clone();
     let (frames, takes) = run(&mut output, &batch, &selection, 1);
     // Eight groups fit the table: only the sketches, each of a distinct value a row, fill.
     assert!(takes > 1, "{takes} takes");

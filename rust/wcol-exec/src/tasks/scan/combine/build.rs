@@ -16,7 +16,7 @@ use wcol_aggregate::schema::Schema;
 use wcol_aggregate::Fold;
 use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
 
-use super::{Columns, KeptRows};
+use super::{words, Columns, KeptRows};
 use crate::program::aggregates::text_hash;
 
 /// Why a segment's new keys were not written.
@@ -46,29 +46,35 @@ pub(super) fn mark_runs(
     };
     starts[first >> 5] |= 1 << (first & 31);
     for k in 0..parts {
-        let rows = rows.clone();
+        let (rows, nulls) = (rows.clone(), columns.key_holds_null(k));
         match *columns.key(k) {
-            WcolColumn::I64 { values, nulls, .. } => match values {
-                IntValues::I64(v) => changes(starts, kept, rows, nulls, |r| v[r]),
-                IntValues::I32(v) => changes(starts, kept, rows, nulls, |r| v[r]),
-                IntValues::Bools(v) => changes(starts, kept, rows, nulls, |r| v[r]),
+            WcolColumn::I64 {
+                values, nulls: n, ..
+            } => match values {
+                IntValues::I64(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
+                IntValues::I32(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
+                IntValues::Bools(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
             },
-            WcolColumn::F64 { values, nulls, .. } => match values {
-                FloatValues::F64(v) => {
-                    changes(starts, kept, rows, nulls, |r| canonical(v[r]).to_bits())
-                }
-                FloatValues::F32(v) => changes(starts, kept, rows, nulls, |r| {
+            WcolColumn::F64 {
+                values, nulls: n, ..
+            } => match values {
+                FloatValues::F64(v) => changes(starts, kept, rows, nulls.then_some(n), |r| {
+                    canonical(v[r]).to_bits()
+                }),
+                FloatValues::F32(v) => changes(starts, kept, rows, nulls.then_some(n), |r| {
                     canonical(f64::from(v[r])).to_bits()
                 }),
             },
-            WcolColumn::DictId { ids, nulls, .. } => changes(starts, kept, rows, nulls, |r| ids[r]),
+            WcolColumn::DictId { ids, nulls: n, .. } => {
+                changes(starts, kept, rows, nulls.then_some(n), |r| ids[r])
+            }
             WcolColumn::Utf8 {
                 offsets,
                 lengths,
                 bytes,
-                nulls,
+                nulls: n,
                 ..
-            } => changes(starts, kept, rows, nulls, |r| {
+            } => changes(starts, kept, rows, nulls.then_some(n), |r| {
                 utf8_span(offsets, lengths, bytes, r)
             }),
         }
@@ -76,25 +82,85 @@ pub(super) fn mark_runs(
 }
 
 /// Set the bit of each kept row of `rows` past the first whose value differs from the kept
-/// row's before it: `value` of the row, or NULL where `nulls` says so.
+/// row's before it: `value` of the row, or NULL where `nulls`, when the batch holds one, says
+/// so.
 fn changes<T: PartialEq>(
     starts: &mut [u32],
     kept: &[u32],
     rows: Range<usize>,
-    nulls: &[u8],
+    nulls: Option<&[u8]>,
     value: impl Fn(usize) -> T,
 ) {
-    let value = |r: usize| (nulls[r] != 0).then(|| value(r));
-    let mut at = KeptRows::new(kept, rows);
-    let Some(first) = at.next(kept) else {
-        return;
-    };
-    let mut last = value(first);
-    while let Some(row) = at.next(kept) {
-        let v = value(row);
-        starts[row >> 5] |= u32::from(v != last) << (row & 31);
-        last = v;
+    match nulls {
+        Some(nulls) => compare(starts, kept, rows, |r| (nulls[r] != 0).then(|| value(r))),
+        None => compare(starts, kept, rows, value),
     }
+}
+
+/// [`changes`] by `value`. Where most of the selection's words keep all their rows, such a
+/// word, the row before it kept, compares each row with the one before it at once; any other
+/// word, and every word of a sparser selection, each kept row with the kept row before it.
+fn compare<T: PartialEq>(
+    starts: &mut [u32],
+    kept: &[u32],
+    rows: Range<usize>,
+    value: impl Fn(usize) -> T,
+) {
+    if !mostly_whole(&kept[rows.start >> 5..rows.end.div_ceil(32)]) {
+        let mut at = KeptRows::new(kept, rows);
+        let Some(first) = at.next(kept) else {
+            return;
+        };
+        let mut last = value(first);
+        while let Some(row) = at.next(kept) {
+            let v = value(row);
+            starts[row >> 5] |= u32::from(v != last) << (row & 31);
+            last = v;
+        }
+        return;
+    }
+    let mut last: Option<usize> = None;
+    for (w, bits) in words(rows) {
+        let (rest, base) = (kept[w] & bits, w << 5);
+        if rest == u32::MAX && last.is_some_and(|row| row + 1 == base) {
+            let mut changed = 0;
+            for i in 0..32 {
+                changed |= u32::from(value(base + i) != value(base + i - 1)) << i;
+            }
+            starts[w] |= changed;
+            last = Some(base + 31);
+        } else {
+            starts[w] |= changed_rows(base, rest, &mut last, &value);
+        }
+    }
+}
+
+/// Whether most of `kept`'s words keep all 32 rows. Testing a word for it pays only then: the
+/// whole-word pass sets up its bounds checks for each word it meets.
+fn mostly_whole(kept: &[u32]) -> bool {
+    kept.iter().filter(|&&word| word == u32::MAX).count() * 2 >= kept.len()
+}
+
+/// The bits of the rows of word `base` in `rest` whose value differs from the kept row's
+/// before it, `last`, which each becomes.
+#[inline(always)]
+fn changed_rows<T: PartialEq>(
+    base: usize,
+    mut rest: u32,
+    last: &mut Option<usize>,
+    value: &impl Fn(usize) -> T,
+) -> u32 {
+    let mut changed = 0;
+    while rest != 0 {
+        let bit = rest.trailing_zeros();
+        rest &= rest - 1;
+        let row = base + bit as usize;
+        if let Some(before) = *last {
+            changed |= u32::from(value(row) != value(before)) << bit;
+        }
+        *last = Some(row);
+    }
+    changed
 }
 
 /// The bytes row `r`'s value of a text part, held by `column`, adds to its canonical key: none
@@ -239,11 +305,11 @@ fn write_canonical(
 fn mask_words(columns: Columns<'_, '_>, parts: Range<usize>, heads: &[u32], words: &mut [u64]) {
     words.fill(0);
     for (bit, p) in parts.enumerate() {
-        let nulls = columns.key(p).nulls();
         // With no NULL in the batch, the part's bit is 0 in every key.
-        if !nulls.contains(&0) {
+        if !columns.key_holds_null(p) {
             continue;
         }
+        let nulls = columns.key(p).nulls();
         for (mask, &row) in words.iter_mut().zip(heads) {
             *mask |= u64::from(nulls[row as usize] == 0) << bit;
         }

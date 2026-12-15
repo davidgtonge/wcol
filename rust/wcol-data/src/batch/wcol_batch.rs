@@ -368,6 +368,12 @@ pub enum WcolColumn<'a> {
     },
 }
 
+/// Whether a presence vector, as [`WcolColumn::nulls`] gives one, marks a row NULL. Its
+/// least byte, not a search for a 0: that runs a vector of rows at a time.
+pub fn holds_null(nulls: &[u8]) -> bool {
+    nulls.iter().fold(u8::MAX, |least, &n| least.min(n)) == 0
+}
+
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.
 #[inline]
 pub fn utf8_span<'a>(

@@ -476,7 +476,7 @@ impl FloatEntries<'_> {
 
 /// The `N` bytes of fixed-width entry `id`.
 #[inline]
-pub(crate) fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
+fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
     entries[id * N..id * N + N].try_into().expect("N bytes")
 }
 

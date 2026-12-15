@@ -21,7 +21,7 @@
 //! The scanner still owns the fused selection for the lent batch. A residual mask is kept
 //! only when the batch filter ran. Resume re-reads those bits; groups die with a flush.
 
-use std::mem::size_of;
+use std::mem::{self, size_of};
 use std::ops::Range;
 
 use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
@@ -33,16 +33,16 @@ use wcol_aggregate::{key_hash, Fold};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{holds_null, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::Combine;
-use super::timings::{since, tick};
+use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
 /// Bytes of string key parts a segment holds besides the longest key: a segment of long keys
 /// has fewer rows.
 const STRING_KEY_BYTES: usize = 64 * 1024;
-/// No key: before a segment's first kept row.
+/// No key: before a segment's first, whose number wraps from it to 0.
 const NO_KEY: u32 = u32::MAX;
 
 /// The scan's keying: kept rows keyed, and the keys written for them and hashed.
@@ -73,13 +73,16 @@ struct Inputs {
     keys: Vec<u32>,
     /// The only key part is a text value keyed by its hash (`hashes_text_distinct`).
     hashed: bool,
+    /// Each aggregate, in the schema's order.
     aggs: Vec<AggInput>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AggInput {
+    agg: Agg,
     /// `None` for COUNT(*).
     column: Option<u32>,
+    /// The constant its values add (`SUM(c + 3)`).
     offset: i8,
 }
 
@@ -88,6 +91,8 @@ struct AggInput {
 struct Places {
     keys: Vec<usize>,
     aggs: Vec<Option<usize>>,
+    /// The key parts whose columns hold a NULL in the batch, a bit a part.
+    null_keys: u32,
 }
 
 /// The batch's columns each input reads.
@@ -105,16 +110,19 @@ impl<'c> Columns<'_, 'c> {
     fn agg(&self, a: usize) -> Option<&'c WcolColumn<'c>> {
         self.places.aggs[a].map(|at| &self.batch[at])
     }
+
+    /// Whether key part `k`'s column holds a NULL in the batch.
+    fn key_holds_null(&self, k: usize) -> bool {
+        self.places.null_keys >> k & 1 == 1
+    }
 }
 
 /// A combine, open: its combiner, and the keyed segment of the lent batch.
 pub(super) struct CombineOutput {
     combiner: Combiner,
-    schema: Schema,
     inputs: Inputs,
+    /// Where the lent batch's columns are, placed when it was taken.
     places: Places,
-    /// Each aggregate, in the schema's order, and the constant its values add (`SUM(c + 3)`).
-    aggs: Vec<(Agg, i8)>,
     keyed: Keyed,
     /// The lent batch's row to go on from once the flush has gone: the combiner filled
     /// mid-batch.
@@ -125,12 +133,9 @@ pub(super) struct CombineOutput {
     partitions: u32,
     /// Added to each local partition so several computations share one scan's ports.
     port_base: u32,
-    /// Exclusive nanoseconds of combine steps. Lookup includes insertion.
-    key_ns: u64,
-    lookup_ns: u64,
-    update_ns: u64,
-    flush_ns: u64,
-    resume_ns: u64,
+    /// Exclusive nanoseconds of the combine's key, lookup, update, flush and resume steps.
+    /// Lookup includes insertion, and, forwarding, routing.
+    timings: Timings,
 }
 
 /// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
@@ -156,23 +161,24 @@ struct Keyed {
     keys: Box<[u8]>,
     hashes: Box<[u64]>,
     n_keys: usize,
-    /// Each kept row's key; a dropped row's is not read.
+    /// Each kept row's key: its run's. A dropped row's is neither written nor read.
     refs: Box<[u32]>,
     /// Each key's group: the first `given` keys have one.
     ids: Box<[u32]>,
     given: usize,
     /// Each row's group, for the combiner's update: [`NO_GROUP`] for a dropped row.
     groups: Box<[u32]>,
+    /// Room for the lent batch's aggregates' inputs, a batch's at a time ([`inputs`]).
+    values: Vec<(Input<'static>, i8)>,
     /// Rows keyed, and keys written and hashed, by this output.
     stats: KeyingStats,
 }
 
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
-/// ([`Combiner::bytes_for`]): its keying, and its aggregates' inputs ([`inputs`]). A scan's
-/// floor counts both.
+/// ([`Combiner::bytes_for`]): its keying, and its aggregates' inputs ([`Keyed::bytes`]). A
+/// scan's floor counts it.
 pub fn keying_bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
-    let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
-    Keyed::bytes(config, batch_rows) + inputs
+    Keyed::bytes(config, batch_rows)
 }
 
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner
@@ -204,17 +210,29 @@ pub fn least_frame_bytes(
 }
 
 impl Inputs {
-    /// The key parts are the schema's: the GROUP BY, then a COUNT(DISTINCT)'s column.
-    fn of(combine: &Combine, catalog: &[CatalogColumn]) -> Result<Self, Unsupported> {
+    /// The key parts are the schema's: the GROUP BY, then a COUNT(DISTINCT)'s column. The
+    /// aggregates are `schema`'s, which `combine`'s are.
+    fn of(
+        combine: &Combine,
+        catalog: &[CatalogColumn],
+        schema: &Schema,
+    ) -> Result<Self, Unsupported> {
         check_aggregates(&combine.aggregates).map_err(Unsupported::Invalid)?;
         let distinct = distinct_column(&combine.aggregates).map_err(Unsupported::Invalid)?;
+        if schema.aggs().len() != combine.aggregates.len() {
+            return Err(Unsupported::Invalid(
+                "the schema's aggregates are not the combine's".into(),
+            ));
+        }
         Ok(Self {
             keys: combine.group_by.iter().copied().chain(distinct).collect(),
             hashed: hashes_text_distinct(&combine.group_by, &combine.aggregates, distinct, catalog),
             aggs: combine
                 .aggregates
                 .iter()
-                .map(|agg| AggInput {
+                .zip(schema.aggs())
+                .map(|(agg, &kind)| AggInput {
+                    agg: kind,
                     column: agg.column,
                     offset: agg.offset,
                 })
@@ -231,37 +249,24 @@ impl CombineOutput {
         batch_rows: usize,
     ) -> Result<Self, Unsupported> {
         let config = config(combine, catalog, slot_bytes)?;
-        let inputs = Inputs::of(combine, catalog)?;
-        let schema = config.schema.clone();
-        let keyed = Keyed::new(&schema, &config, batch_rows);
-        if schema.aggs().len() != inputs.aggs.len() {
-            return Err(Unsupported::Invalid(
-                "the schema's aggregates are not the combine's".into(),
-            ));
-        }
-        let offsets = inputs.aggs.iter().map(|agg| agg.offset);
-        let aggs: Vec<(Agg, i8)> = schema.aggs().iter().copied().zip(offsets).collect();
+        let inputs = Inputs::of(combine, catalog, &config.schema)?;
+        let keyed = Keyed::new(&config, batch_rows);
         let places = Places {
             keys: Vec::with_capacity(inputs.keys.len()),
             aggs: Vec::with_capacity(inputs.aggs.len()),
+            null_keys: 0,
         };
         Ok(Self {
             combiner: Combiner::new(config).map_err(Unsupported::Config)?,
             places,
             inputs,
-            aggs,
             keyed,
             resume: None,
             ending: None,
             frame_bytes: frame_bytes(slot_bytes),
             partitions: combine.partitions,
             port_base: 0,
-            schema,
-            key_ns: 0,
-            lookup_ns: 0,
-            update_ns: 0,
-            flush_ns: 0,
-            resume_ns: 0,
+            timings: Timings::default(),
         })
     }
 
@@ -278,15 +283,8 @@ impl CombineOutput {
     }
 
     /// Exclusive nanoseconds of the combine: key, lookup, update, flush, resume.
-    pub(super) fn timings(&self) -> super::timings::Timings {
-        super::timings::Timings {
-            key: self.key_ns,
-            lookup: self.lookup_ns,
-            update: self.update_ns,
-            flush: self.flush_ns,
-            resume: self.resume_ns,
-            ..super::timings::Timings::default()
-        }
+    pub(super) fn timings(&self) -> Timings {
+        self.timings
     }
 
     pub(super) fn stats(&self) -> wcol_aggregate::CombineStats {
@@ -339,17 +337,11 @@ impl CombineOutput {
     fn go(&mut self, batch: &WcolBatch<'_>, mut row: usize, resuming: bool) -> Result<(), String> {
         let Self {
             combiner,
-            schema,
             inputs,
             places,
-            aggs,
             keyed: segment,
             resume,
-            key_ns,
-            lookup_ns,
-            update_ns,
-            flush_ns,
-            resume_ns,
+            timings,
             ..
         } = self;
         place(places, inputs, batch)?;
@@ -358,29 +350,26 @@ impl CombineOutput {
             places,
         };
         let rows = batch.row_count;
-        segment.mark_runs(columns, inputs.keys.len(), row..rows);
         if combiner.forwarding() {
-            return forward(
-                combiner, schema, inputs, aggs, columns, segment, row, rows, resume, key_ns,
-                lookup_ns,
-            );
+            *resume = forward(combiner, inputs, columns, segment, row..rows, timings)?;
+            return Ok(());
         }
+        segment.mark_runs(columns, inputs.keys.len(), row..rows);
         while row < rows {
             let started = tick();
-            let end = segment.key(schema, inputs, columns, row..rows)?;
-            if resuming {
-                *resume_ns += since(started);
-            } else {
-                *key_ns += since(started);
+            let end = segment.key(combiner.schema(), inputs, columns, row..rows)?;
+            match resuming {
+                true => timings.resume += since(started),
+                false => timings.key += since(started),
             }
             let started = tick();
             let looked_up = segment.look_up(combiner);
-            *lookup_ns += since(started);
+            timings.lookup += since(started);
             let started = tick();
             let stopped = looked_up
                 .map_err(Failed::Combiner)
-                .and_then(|()| segment.update(combiner, aggs, columns, row..end));
-            *update_ns += since(started);
+                .and_then(|()| segment.update(combiner, &inputs.aggs, columns, row..end));
+            timings.update += since(started);
             match stopped.map_err(|failed| failed.describe(inputs))? {
                 Some(at) => {
                     if at == row && combiner.is_empty() {
@@ -389,7 +378,7 @@ impl CombineOutput {
                     *resume = Some(at);
                     let started = tick();
                     combiner.flush();
-                    *flush_ns += since(started);
+                    timings.flush += since(started);
                     return Ok(());
                 }
                 None => row = end,
@@ -402,7 +391,7 @@ impl CombineOutput {
     pub(super) fn end(&mut self) {
         let started = tick();
         self.combiner.flush();
-        self.flush_ns += since(started);
+        self.timings.flush += since(started);
         self.ending = Some(0);
     }
 
@@ -437,23 +426,30 @@ impl CombineOutput {
         if out.len() < self.frame_bytes {
             return Ok(0);
         }
-        let values;
-        let forwarded;
-        let rows = match batch.filter(|_| self.combiner.needs_rows()) {
+        let next = match batch.filter(|_| self.combiner.needs_rows()) {
+            // Forwarded rows are read from the batch they were taken from, placed then.
             Some(batch) => {
-                place(&mut self.places, &self.inputs, batch)?;
                 let columns = Columns {
                     batch: batch.columns,
                     places: &self.places,
                 };
-                values = inputs(&self.aggs, columns, 0..batch.row_count)
-                    .map_err(|e| e.describe(&self.inputs))?;
-                forwarded = self.keyed.forwarded(&values);
-                Some(&forwarded)
+                let keyed = &mut self.keyed;
+                let values = agg_inputs(
+                    &mut keyed.values,
+                    &self.inputs.aggs,
+                    columns,
+                    0..batch.row_count,
+                )
+                .map_err(|e| e.describe(&self.inputs))?;
+                let next = self
+                    .combiner
+                    .next_frame_into(out, Some(&keyed.forwarded(&values)));
+                keyed.values = emptied(values);
+                next
             }
-            None => None,
+            None => self.combiner.next_frame_into(out, None),
         };
-        match self.combiner.next_frame_into(out, rows) {
+        match next {
             Ok(Some((partition, len))) if partition == local => Ok(len),
             Ok(Some((partition, _))) => Err(format!(
                 "the combiner's next frame is for port {}, not {port}",
@@ -465,40 +461,41 @@ impl CombineOutput {
     }
 }
 
-/// Key `batch`'s rows from `row` a segment at a time, their runs marked, and forward each
-/// segment's kept rows: their frames are read from the batch, still lent, so the segment's
-/// keys stay until they are taken. `resume` is where the next segment starts.
-#[allow(clippy::too_many_arguments)]
+/// Key `rows` of the lent batch's `columns` a segment at a time, a key a kept row, and forward
+/// each segment's kept rows: their frames are read from the batch, still lent, so the segment's
+/// keys stay until they are taken. Returns where the next segment starts, if any rows wait for
+/// those frames.
 fn forward(
     combiner: &mut Combiner,
-    schema: &Schema,
-    scan_inputs: &Inputs,
-    aggs: &[(Agg, i8)],
+    inputs: &Inputs,
     columns: Columns<'_, '_>,
     keyed: &mut Keyed,
-    mut row: usize,
-    rows: usize,
-    resume: &mut Option<usize>,
-    key_ns: &mut u64,
-    lookup_ns: &mut u64,
-) -> Result<(), String> {
-    let values = inputs(aggs, columns, 0..rows).map_err(|e| e.describe(scan_inputs))?;
-    while row < rows {
+    rows: Range<usize>,
+    timings: &mut Timings,
+) -> Result<Option<usize>, String> {
+    let values = agg_inputs(&mut keyed.values, &inputs.aggs, columns, 0..rows.end)
+        .map_err(|e| e.describe(inputs))?;
+    keyed.start_each(rows.clone());
+    let mut row = rows.start;
+    let resume = loop {
+        if row == rows.end {
+            break None;
+        }
         let started = tick();
-        let end = keyed.key(schema, scan_inputs, columns, row..rows)?;
-        *key_ns += since(started);
+        let end = keyed.key(combiner.schema(), inputs, columns, row..rows.end)?;
+        timings.key += since(started);
         let started = tick();
         let stopped = combiner
-            .forward(&keyed.forwarded(&values), keyed.kept_rows(row..end))
-            .map_err(|e| combine_error(e, scan_inputs))?;
-        *lookup_ns += since(started);
+            .forward(&keyed.forwarded(&values), keyed.forwarded_rows())
+            .map_err(|e| combine_error(e, inputs))?;
+        timings.lookup += since(started);
         row = stopped.map_or(end, |at| at as usize);
         if combiner.needs_rows() {
-            *resume = (row < rows).then_some(row);
-            return Ok(());
+            break (row < rows.end).then_some(row);
         }
-    }
-    Ok(())
+    };
+    keyed.values = emptied(values);
+    Ok(resume)
 }
 
 /// Where each of `inputs` is in `batch`.
@@ -512,8 +509,14 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> Result<
     };
     places.keys.clear();
     places.aggs.clear();
-    for &id in &inputs.keys {
-        places.keys.push(find(id)?);
+    places.null_keys = 0;
+    for (k, &id) in inputs.keys.iter().enumerate() {
+        let at = find(id)?;
+        places.keys.push(at);
+        // A NULL's run and mask cost a pass a batch that finds one.
+        if holds_null(batch.columns[at].nulls()) {
+            places.null_keys |= 1 << k;
+        }
     }
     for agg in &inputs.aggs {
         places.aggs.push(agg.column.map(find).transpose()?);
@@ -533,7 +536,8 @@ fn combine_error(error: CombineError, inputs: &Inputs) -> String {
 
 impl Keyed {
     /// The longest key a frame holds, and the bytes a segment's keys take at most.
-    fn key_room(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> (usize, usize) {
+    fn key_room(config: &CombinerConfig, batch_rows: usize) -> (usize, usize) {
+        let schema = &config.schema;
         let longest = schema.max_key_bytes_in(config.frame_bytes - HEADER_BYTES);
         let strings = match schema.string_parts() {
             0 => 0,
@@ -545,33 +549,50 @@ impl Keyed {
         )
     }
 
-    /// The most [`Keyed::new`]'s keying holds: its batch's buffers.
-    fn bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
-        let (_, keys) = Self::key_room(&config.schema, config, batch_rows);
-        // `kept` and `starts`, `key_offsets`, then `refs`, `ids`, `groups` and `heads`; `words`,
-        // `hashes` and `folds`.
-        let words = 2 * batch_rows.div_ceil(32) + (batch_rows + 1) + 4 * batch_rows;
-        words * size_of::<u32>() + 3 * batch_rows * size_of::<u64>() + keys
+    /// The rows a segment keys, and the most keys it holds: a key a kept row at most, or, with
+    /// no key part, no row keyed and the one empty key.
+    fn keyed_rows(config: &CombinerConfig, batch_rows: usize) -> (usize, usize) {
+        match config.schema.key_parts() {
+            0 => (0, 1),
+            _ => (batch_rows, batch_rows),
+        }
     }
 
-    fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
-        let (longest, keys) = Self::key_room(schema, config, batch_rows);
+    /// The most [`Keyed::new`]'s keying holds: its batch's buffers, and its aggregates' inputs.
+    fn bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
+        let ((_, key_bytes), (rows, keys)) = (
+            Self::key_room(config, batch_rows),
+            Self::keyed_rows(config, batch_rows),
+        );
+        // `kept` and `groups`; `starts` and `refs`; `key_offsets`, `ids` and `heads`, then
+        // `words`, `hashes` and `folds`.
+        let words = batch_rows.div_ceil(32) + batch_rows + rows.div_ceil(32) + rows + 3 * keys + 1;
+        let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
+        words * size_of::<u32>() + 3 * keys * size_of::<u64>() + key_bytes + inputs
+    }
+
+    fn new(config: &CombinerConfig, batch_rows: usize) -> Self {
+        let ((longest, key_bytes), (rows, keys)) = (
+            Self::key_room(config, batch_rows),
+            Self::keyed_rows(config, batch_rows),
+        );
         Self {
             longest,
-            key_parts: schema.key_parts(),
+            key_parts: config.schema.key_parts(),
             kept: vec![0; batch_rows.div_ceil(32)].into(),
-            starts: vec![0; batch_rows.div_ceil(32)].into(),
-            heads: vec![0; batch_rows].into(),
-            words: vec![0; batch_rows].into(),
-            folds: vec![Fold::START; batch_rows].into(),
-            key_offsets: vec![0; batch_rows + 1].into(),
-            keys: vec![0; keys].into(),
-            hashes: vec![0; batch_rows].into(),
+            starts: vec![0; rows.div_ceil(32)].into(),
+            heads: vec![0; keys].into(),
+            words: vec![0; keys].into(),
+            folds: vec![Fold::START; keys].into(),
+            key_offsets: vec![0; keys + 1].into(),
+            keys: vec![0; key_bytes].into(),
+            hashes: vec![0; keys].into(),
             n_keys: 0,
-            refs: vec![NO_KEY; batch_rows].into(),
-            ids: vec![NO_GROUP; batch_rows].into(),
+            refs: vec![NO_KEY; rows].into(),
+            ids: vec![NO_GROUP; keys].into(),
             given: 0,
             groups: vec![NO_GROUP; batch_rows].into(),
+            values: Vec::with_capacity(config.schema.aggs().len()),
             stats: KeyingStats::default(),
         }
     }
@@ -595,23 +616,32 @@ impl Keyed {
         }
     }
 
-    /// The kept rows of `rows`, in order.
-    fn kept_rows(&self, rows: Range<usize>) -> impl Iterator<Item = u32> + Clone + '_ {
-        let mut at = KeptRows::new(&self.kept, rows);
-        core::iter::from_fn(move || at.next(&self.kept).map(|row| row as u32))
+    /// The rows that head the segment's keys: with a key a kept row ([`Keyed::start_each`]),
+    /// its kept rows.
+    fn forwarded_rows(&self) -> &[u32] {
+        &self.heads[..self.n_keys]
     }
 
     /// Mark which kept rows of `rows` start a run of one key, for [`Keyed::key`] to key them a
     /// segment at a time.
     fn mark_runs(&mut self, columns: Columns<'_, '_>, parts: usize, rows: Range<usize>) {
-        build::mark_runs(&mut self.starts, &self.kept, rows, columns, parts);
+        // The one empty key has no runs to find.
+        if self.key_parts > 0 {
+            build::mark_runs(&mut self.starts, &self.kept, rows, columns, parts);
+        }
+    }
+
+    /// Start a key at each kept row of `rows`, runs or not: forwarded rows are mostly of
+    /// distinct keys, which is why they forward, so finding their runs costs more than it saves.
+    fn start_each(&mut self, rows: Range<usize>) {
+        let words = rows.start >> 5..rows.end.div_ceil(32);
+        self.starts[words.clone()].copy_from_slice(&self.kept[words]);
     }
 
     /// Key `rows`, their runs marked ([`Keyed::mark_runs`]), as a new segment, until its key
-    /// bytes are full: a dropped row takes no group, a kept row that starts a run takes a new
-    /// key, and any other the kept row's key before it. The new keys are written, as the
-    /// schema's tables store them, and hashed, a key part at a time ([`build::write_keys`]).
-    /// Returns the row after the segment's last.
+    /// bytes are full: each kept row that starts a run takes a new key, and every other row its
+    /// run's. The new keys are written, as the schema's tables store them, and hashed, a key
+    /// part at a time ([`build::write_keys`]). Returns the row after the segment's last.
     fn key(
         &mut self,
         schema: &Schema,
@@ -619,63 +649,21 @@ impl Keyed {
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> Result<usize, String> {
-        let n_parts = inputs.keys.len();
         (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);
+        let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) else {
+            return Ok(rows.end);
+        };
         if self.key_parts == 0 {
-            // The one key, the empty one, if any row is kept.
-            if KeptRows::new(&self.kept, rows.clone())
-                .next(&self.kept)
-                .is_some()
-            {
-                (self.n_keys, self.key_offsets[1]) = (1, 0);
-                self.hashes[0] = key_hash(schema, &[]);
-                self.stats.keys_built += 1;
-            }
+            // The one key, the empty one.
+            (self.n_keys, self.key_offsets[1]) = (1, 0);
+            self.hashes[0] = key_hash(schema, &[]);
+            self.stats.keys_built += 1;
             return Ok(rows.end);
         }
-        self.groups[rows.clone()].fill(NO_GROUP);
         // The segment's first kept row starts a run, whatever the row before it.
-        if let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) {
-            self.starts[first >> 5] |= 1 << (first & 31);
-        }
-        let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
-        let texts = (0..n_parts).filter(|&p| strings >> p & 1 == 1);
-        let mut last_ref = NO_KEY;
-        let mut end = rows.end;
-        let mut kept = KeptRows::new(&self.kept, rows.clone());
-        while let Some(row) = kept.next(&self.kept) {
-            self.stats.rows += 1;
-            if self.starts[row >> 5] >> (row & 31) & 1 == 0 {
-                self.refs[row] = last_ref;
-                continue;
-            }
-            let need = match strings {
-                0 => base,
-                _ => {
-                    base + texts
-                        .clone()
-                        .map(|p| build::text_len(columns.key(p), row))
-                        .sum::<usize>()
-                }
-            };
-            if need > self.longest {
-                return Err(format!(
-                    "a group key of {need} bytes, longer than a frame holds"
-                ));
-            }
-            let at = self.key_offsets[self.n_keys] as usize;
-            if at + need > self.keys.len() {
-                // The segment's key bytes are full: the next segment takes this row.
-                self.stats.rows -= 1;
-                end = row;
-                break;
-            }
-            let k = self.n_keys as u32;
-            self.heads[self.n_keys] = row as u32;
-            self.n_keys += 1;
-            self.key_offsets[self.n_keys] = (at + need) as u32;
-            (self.refs[row], last_ref) = (k, k);
-        }
+        self.starts[first >> 5] |= 1 << (first & 31);
+        let end = self.heads(schema, columns, rows.clone())?;
+        self.point_at_runs(rows.start..end);
         let n = self.n_keys;
         let scratch = build::Scratch {
             heads: &self.heads[..n],
@@ -707,6 +695,88 @@ impl Keyed {
         Ok(end)
     }
 
+    /// Give each kept row of `rows` that starts a run a new key, its row its head, until the
+    /// segment's key bytes are full. Returns the row after the segment's last: the head that
+    /// did not fit, or the end of `rows`.
+    fn heads(
+        &mut self,
+        schema: &Schema,
+        columns: Columns<'_, '_>,
+        rows: Range<usize>,
+    ) -> Result<usize, String> {
+        let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
+        let texts = (0..schema.key_parts()).filter(|&p| strings >> p & 1 == 1);
+        let (heads, offsets, room) = (
+            &mut self.heads[..],
+            &mut self.key_offsets[..],
+            self.keys.len(),
+        );
+        let (mut n, mut at, mut end) = (0, 0, rows.end);
+        let mut starts = KeptRows::new(&self.starts, rows);
+        while let Some(row) = starts.next(&self.starts) {
+            let need = match strings {
+                0 => base,
+                _ => {
+                    base + texts
+                        .clone()
+                        .map(|p| build::text_len(columns.key(p), row))
+                        .sum::<usize>()
+                }
+            };
+            if need > self.longest {
+                return Err(format!(
+                    "a group key of {need} bytes, longer than a frame holds"
+                ));
+            }
+            if at + need > room {
+                // The segment's key bytes are full: the next segment takes this row.
+                end = row;
+                break;
+            }
+            heads[n] = row as u32;
+            at += need;
+            n += 1;
+            offsets[n] = at as u32;
+        }
+        self.n_keys = n;
+        Ok(end)
+    }
+
+    /// Point each kept row of `rows` at its run's key, the runs' heads given their keys in
+    /// order, a word of rows at a time. Counts the kept rows keyed.
+    fn point_at_runs(&mut self, rows: Range<usize>) {
+        let (kept, starts, refs) = (&self.kept, &self.starts, &mut self.refs);
+        // The last run's key.
+        let mut key = NO_KEY;
+        let mut keyed = 0;
+        for (w, bits) in words(rows) {
+            let (kept, starts) = (kept[w] & bits, starts[w] & bits);
+            // Runs start only at kept rows.
+            if kept == 0 {
+                continue;
+            }
+            keyed += kept.count_ones();
+            if kept == u32::MAX {
+                let mut starts = starts;
+                for at in &mut refs[w << 5..][..32] {
+                    key = key.wrapping_add(starts & 1);
+                    starts >>= 1;
+                    *at = key;
+                }
+                continue;
+            }
+            let mut rest = kept;
+            while rest != 0 {
+                let bit = rest.trailing_zeros();
+                rest &= rest - 1;
+                let started = (starts & (u32::MAX >> (31 - bit))).count_ones();
+                refs[(w << 5) + bit as usize] = key.wrapping_add(started);
+            }
+            key = key.wrapping_add(starts.count_ones());
+        }
+        self.stats.rows += u64::from(keyed);
+    }
+
     /// Give the segment's keys their groups, as many as the combiner holds.
     fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
         let n = self.n_keys;
@@ -725,15 +795,17 @@ impl Keyed {
     fn update(
         &mut self,
         combiner: &mut Combiner,
-        aggs: &[(Agg, i8)],
+        aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> Result<Option<usize>, Failed> {
         let stop = self.groups_of(rows.clone());
         let taken = match stop > rows.start {
             true => {
-                let values = inputs(aggs, columns, rows.start..stop)?;
-                combiner.update(&self.groups[rows.start..stop], &values)?
+                let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;
+                let taken = combiner.update(&self.groups[rows.start..stop], &values);
+                self.values = emptied(values);
+                taken?
             }
             false => 0,
         };
@@ -741,20 +813,37 @@ impl Keyed {
         Ok((at < rows.end).then_some(at))
     }
 
-    /// Each of `rows`' kept rows' group, until one whose key has none: the table was full.
+    /// Each of `rows`' group, until the first kept row whose key has none: the table was full.
+    /// Keys have groups in order, so that row is the head of the first key without one.
     /// Returns the row after the last with one.
     fn groups_of(&mut self, rows: Range<usize>) -> usize {
         if self.key_parts == 0 {
             return self.one_group(rows);
         }
-        let mut kept = KeptRows::new(&self.kept, rows.clone());
-        while let Some(row) = kept.next(&self.kept) {
-            match self.refs[row] as usize {
-                key if key < self.given => self.groups[row] = self.ids[key],
-                _ => return row,
+        let stop = match self.given < self.n_keys {
+            true => self.heads[self.given] as usize,
+            false => rows.end,
+        };
+        let (kept, refs, ids) = (&self.kept, &self.refs, &self.ids[..self.given]);
+        let groups = &mut self.groups;
+        groups[rows.start..stop].fill(NO_GROUP);
+        // Every kept row before `stop` has a key with a group.
+        for (w, bits) in words(rows.start..stop) {
+            let mut rest = kept[w] & bits;
+            if rest == u32::MAX {
+                let at = w << 5..(w << 5) + 32;
+                for (group, &key) in groups[at.clone()].iter_mut().zip(&refs[at]) {
+                    *group = ids[key as usize];
+                }
+                continue;
+            }
+            while rest != 0 {
+                let row = (w << 5) + rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                groups[row] = ids[refs[row] as usize];
             }
         }
-        rows.end
+        stop
     }
 
     /// With no key, each of `rows`' group from the selection: the one group, or [`NO_GROUP`]
@@ -820,6 +909,21 @@ impl KeptRows {
     }
 }
 
+/// The selection words `rows` covers, each with the bits of its rows of `rows`: all 32 but in
+/// the first and last word. A pass may take a whole word of kept rows at once.
+pub(super) fn words(rows: Range<usize>) -> impl Iterator<Item = (usize, u32)> {
+    let (first, end) = (rows.start >> 5, rows.end.div_ceil(32));
+    let (head, tail) = (
+        u32::MAX << (rows.start & 31),
+        u32::MAX >> ((32 - rows.end % 32) % 32),
+    );
+    (first..end).map(move |w| {
+        let head = if w == first { head } else { u32::MAX };
+        let tail = if w + 1 == end { tail } else { u32::MAX };
+        (w, head & tail)
+    })
+}
+
 /// Why taking rows stopped: the combiner failed, or a column is not one its aggregate reads.
 #[derive(Debug, PartialEq)]
 enum Failed {
@@ -842,19 +946,29 @@ impl Failed {
     }
 }
 
-/// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order:
-/// exactly one each, as [`keying_bytes`] counts them.
-fn inputs<'c>(
-    aggs: &[(Agg, i8)],
+/// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order, in
+/// `room`'s allocation: exactly one each, as [`Keyed::bytes`] counts them. Give the room back
+/// with [`emptied`].
+fn agg_inputs<'c>(
+    room: &mut Vec<(Input<'static>, i8)>,
+    aggs: &[AggInput],
     columns: Columns<'_, 'c>,
     rows: Range<usize>,
 ) -> Result<Vec<(Input<'c>, i8)>, Failed> {
-    let mut values = Vec::with_capacity(aggs.len());
-    for (a, &(agg, offset)) in aggs.iter().enumerate() {
-        let input = input(agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
-        values.push((input, offset));
+    let mut values = emptied(mem::take(room));
+    for (a, agg) in aggs.iter().enumerate() {
+        let input = input(agg.agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
+        values.push((input, agg.offset));
     }
     Ok(values)
+}
+
+/// `values` emptied, for another batch's inputs: its room, not its contents, outlives them, as
+/// a batch's column views' does ([`wcol_data::emptied_views`]).
+fn emptied<'b>(mut values: Vec<(Input<'_>, i8)>) -> Vec<(Input<'b>, i8)> {
+    values.clear();
+    // std collects a vector into one of the same layout in place, keeping its allocation.
+    values.into_iter().map(|_| unreachable!()).collect()
 }
 
 /// `agg`'s input from `rows` of `column` (none for COUNT(*)): COUNT reads only whether each

@@ -280,7 +280,7 @@ fn forwarded<'a>(input: &'a Groups, raw: &'a Raw, inputs: &'a [(Input<'a>, i8)])
 fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sent) {
     let mut at = 0;
     while at < kept.len() {
-        let stopped = c.forward(rows, kept[at..].iter().copied()).unwrap();
+        let stopped = c.forward(rows, &kept[at..]).unwrap();
         take_frames(c, Some(rows), sent);
         at = match stopped {
             Some(row) => at + kept[at..].iter().position(|&r| r == row).unwrap(),
@@ -1056,15 +1056,13 @@ fn forwarded_frames_go_out_once_under_backpressure() {
     );
     let mut out = vec![0; config.frame_bytes];
     let mut sent = Vec::new();
+    let all: Vec<u32> = (0..input.len() as u32).collect();
     let mut at = 0u32;
     while (at as usize) < input.len() {
         own.pass(1);
         lent.pass(1);
-        let stopped = own.forward(&rows, at..input.len() as u32).unwrap();
-        assert_eq!(
-            lent.forward(&rows, at..input.len() as u32).unwrap(),
-            stopped
-        );
+        let stopped = own.forward(&rows, &all[at as usize..]).unwrap();
+        assert_eq!(lent.forward(&rows, &all[at as usize..]).unwrap(), stopped);
         while let Some(p) = own.next_partition() {
             assert_eq!(lent.next_partition(), Some(p));
             let short = config.frame_bytes - 1;
@@ -1096,12 +1094,13 @@ fn forwarded_frames_go_out_once_under_backpressure() {
         merged(&s, [input.all()])
     );
     // A forwarded drain needs its rows, and taking more rows waits for it.
-    lent.forward(&rows, 0..10).unwrap();
+    let all: Vec<u32> = (0..20).collect();
+    lent.forward(&rows, &all[..10]).unwrap();
     assert!(matches!(
         next_frame(&mut lent, None),
         Err(CombineError::Internal(_))
     ));
-    assert_eq!(lent.forward(&rows, 10..20), Err(CombineError::Flushing));
+    assert_eq!(lent.forward(&rows, &all[10..]), Err(CombineError::Flushing));
     assert_eq!(
         add(&mut lent, &input, 0..input.len()),
         Err(CombineError::Flushing)

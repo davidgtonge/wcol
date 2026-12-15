@@ -34,7 +34,7 @@ use crate::frame::{self, FrameStats, Label, Rows};
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, Find, GroupTable, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -446,12 +446,6 @@ impl Combiner {
     /// Whether rows skip the table's hash probe: each becomes a one-row partial.
     pub fn forwarding(&self) -> bool {
         self.table.is_none()
-    }
-
-    /// Whether the table finds keys' groups by hash this filling: a key repeated apart then
-    /// folds into one group. False while forwarding, or appending each key ([`COMBINING`]).
-    pub fn finds_by_key(&self) -> bool {
-        self.table.is_some() && self.intake.find() == Find::ByKey
     }
 
     /// Rows applied, groups inserted vs updated, bytes of frames sent, table flushes, and the

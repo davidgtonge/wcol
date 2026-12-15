@@ -28,7 +28,7 @@ use wcol_data::error::{WcolError, WcolResult};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineStats {
     pub combine: CombineStats,
-    /// Dictionary-native keying: keys built versus id-tuple cache hits.
+    /// The scans' keying: kept rows keyed, and keys written and hashed.
     pub keying: KeyingStats,
     /// Exclusive scan-task clocks, summed across scans.
     pub scan: Timings,

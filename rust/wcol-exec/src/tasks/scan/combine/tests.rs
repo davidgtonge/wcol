@@ -166,24 +166,22 @@ fn text_keys_are_written_as_their_canonical_keys() {
             (vec![2], distinct(0)),
             (vec![0], distinct(2)),
         ] {
-            for hashing in [false, true] {
-                let (schema, inputs, mut keyed) =
-                    keying_with(group_by.clone(), aggregates.clone(), rows);
-                assert_eq!(schema.packing(), &CANONICAL, "{group_by:?}");
-                keyed.keep_words(Some(&kept), rows);
-                let batch = [int, text];
-                let end = key_finding(&mut keyed, &schema, &inputs, &batch, 0..rows, hashing);
-                assert_eq!(end, Ok(rows));
-                let mut canonical = vec![0; schema.max_key_bytes()];
-                for r in (0..rows).filter(|r| r % 3 != 2) {
-                    let parts: Vec<Part> = inputs.keys.iter().map(|&c| part(r, c)).collect();
-                    let len = put_key(&schema, &parts, &mut canonical).unwrap();
-                    let k = keyed.refs[r] as usize;
-                    let span = keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize;
-                    assert_eq!(&keyed.keys[span], &canonical[..len], "row {r}: {parts:?}");
-                    let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
-                    assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
-                }
+            let (schema, inputs, mut keyed) =
+                keying_with(group_by.clone(), aggregates.clone(), rows);
+            assert_eq!(schema.packing(), &CANONICAL, "{group_by:?}");
+            keyed.keep_words(Some(&kept), rows);
+            let batch = [int, text];
+            let end = key(&mut keyed, &schema, &inputs, &batch, 0..rows);
+            assert_eq!(end, Ok(rows));
+            let mut canonical = vec![0; schema.max_key_bytes()];
+            for r in (0..rows).filter(|r| r % 3 != 2) {
+                let parts: Vec<Part> = inputs.keys.iter().map(|&c| part(r, c)).collect();
+                let len = put_key(&schema, &parts, &mut canonical).unwrap();
+                let k = keyed.refs[r] as usize;
+                let span = keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize;
+                assert_eq!(&keyed.keys[span], &canonical[..len], "row {r}: {parts:?}");
+                let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+                assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
             }
         }
     }
@@ -452,18 +450,6 @@ fn key(
     batch: &[WcolColumn<'_>],
     rows: Range<usize>,
 ) -> Result<usize, String> {
-    key_finding(keyed, schema, inputs, batch, rows, true)
-}
-
-/// [`key`], for a combiner that finds groups by key, or does not (`hashing`).
-fn key_finding(
-    keyed: &mut Keyed,
-    schema: &Schema,
-    inputs: &Inputs,
-    batch: &[WcolColumn<'_>],
-    rows: Range<usize>,
-    hashing: bool,
-) -> Result<usize, String> {
     let mut places = Places::default();
     let batch = WcolBatch {
         row_count: rows.end,
@@ -476,7 +462,7 @@ fn key_finding(
         places: &places,
     };
     keyed.mark_runs(columns, inputs.keys.len(), rows.clone());
-    keyed.key(schema, inputs, columns, rows, hashing)
+    keyed.key(schema, inputs, columns, rows)
 }
 
 /// Key `k` of the segment.
@@ -661,65 +647,33 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
         (vec![0, 1, 3], vec![plain, float_dict, int_dict]),
         (vec![1, 3], vec![float_dict, int_dict]),
     ] {
-        for hashing in [false, true] {
-            let (schema, inputs, mut keyed) = keying(group_by.clone(), rows);
-            let Packing::Fixed(fixed) = schema.packing() else {
-                panic!("numeric keys pack");
-            };
-            keyed.keep_words(Some(&kept), rows);
-            let end = key_finding(&mut keyed, &schema, &inputs, &batch, 0..rows, hashing);
-            assert_eq!(end, Ok(rows));
-            let mut canonical = vec![0; schema.max_key_bytes()];
-            let mut packed = [0; MAX_FIXED];
-            for r in (0..rows).filter(|r| r % 3 != 2) {
-                let parts = parts_of(r, &group_by);
-                let len = put_key(&schema, &parts, &mut canonical).unwrap();
-                fixed.pack(&canonical[..len], &mut packed).unwrap();
-                let k = keyed.refs[r] as usize;
-                let stored =
-                    &keyed.keys[keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize];
-                assert_eq!(stored, &packed[..fixed.key_len()], "row {r}: {parts:?}");
-                let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
-                assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
-            }
+        let (schema, inputs, mut keyed) = keying(group_by.clone(), rows);
+        let Packing::Fixed(fixed) = schema.packing() else {
+            panic!("numeric keys pack");
+        };
+        keyed.keep_words(Some(&kept), rows);
+        let end = key(&mut keyed, &schema, &inputs, &batch, 0..rows);
+        assert_eq!(end, Ok(rows));
+        let mut canonical = vec![0; schema.max_key_bytes()];
+        let mut packed = [0; MAX_FIXED];
+        for r in (0..rows).filter(|r| r % 3 != 2) {
+            let parts = parts_of(r, &group_by);
+            let len = put_key(&schema, &parts, &mut canonical).unwrap();
+            fixed.pack(&canonical[..len], &mut packed).unwrap();
+            let k = keyed.refs[r] as usize;
+            let stored =
+                &keyed.keys[keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize];
+            assert_eq!(stored, &packed[..fixed.key_len()], "row {r}: {parts:?}");
+            let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+            assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
         }
     }
 }
 
-/// With one dictionary column as the key, each entry is keyed once a segment: its later rows
-/// point at its key. A new segment keys its entries again.
+/// A run of one dictionary entry takes one key, found by its ids, a NULL part matching any
+/// NULL; an entry seen apart is keyed again, and a new segment keys its rows afresh.
 #[test]
-fn a_dictionary_entry_is_keyed_once_a_segment() {
-    let (schema, inputs, mut keyed) = keying(vec![0], 8);
-    let entries = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[10, 20, 30]),
-    };
-    let column = [WcolColumn::DictId {
-        column: 0,
-        ids: &[0, 1, 0, 2, 1, 0, 0, 2],
-        nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: DictRef::Shared(&entries),
-    }];
-    keyed.keep_words(None, 8);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..8), Ok(8));
-    // 10, 20, 10, NULL, 20, 10, 10, 30.
-    assert_eq!(keyed.refs[..8], [0, 1, 0, 2, 1, 0, 0, 3]);
-    assert_eq!(keyed.n_keys, 4);
-    let keys: Vec<_> = (0..4).map(|k| key_at(&keyed, &schema, k)).collect();
-    let int = |v| vec![Part::Int(v)];
-    assert_eq!(keys, [int(10), int(20), vec![Part::Null], int(30)]);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 4..8), Ok(8));
-    assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
-    assert_eq!(keyed.n_keys, 3);
-    assert_eq!(key_at(&keyed, &schema, 0), int(20));
-}
-
-/// While the combiner appends, a run of one dictionary tuple still takes one key, found by its
-/// ids, a NULL part matching any NULL; an entry seen apart is keyed again, the cache unprobed.
-#[test]
-fn an_appending_combiner_keys_dictionary_runs_by_their_ids_alone() {
+fn dictionary_runs_are_keyed_by_their_ids() {
     let (schema, inputs, mut keyed) = keying(vec![0], 8);
     let entries = DictionaryValues {
         scope: 0,
@@ -733,80 +687,21 @@ fn an_appending_combiner_keys_dictionary_runs_by_their_ids_alone() {
         dictionary: DictRef::Shared(&entries),
     }];
     keyed.keep_words(None, 8);
-    let keyed_rows = key_finding(&mut keyed, &schema, &inputs, &column, 0..8, false);
-    assert_eq!(keyed_rows, Ok(8));
+    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..8), Ok(8));
     // 10, 10, 20, NULL, NULL, 10, 30, 30.
     assert_eq!(keyed.refs[..8], [0, 0, 1, 2, 2, 3, 4, 4]);
     let keys: Vec<_> = (0..5).map(|k| key_at(&keyed, &schema, k)).collect();
     let int = |v| vec![Part::Int(v)];
     assert_eq!(keys, [int(10), int(20), vec![Part::Null], int(10), int(30)]);
-    assert_eq!(keyed.stats.dict_hits, 0);
-    // Finding groups by key, the 10 seen apart takes its first key from the cache.
-    let keyed_rows = key_finding(&mut keyed, &schema, &inputs, &column, 0..8, true);
-    assert_eq!(keyed_rows, Ok(8));
-    assert_eq!(keyed.refs[..8], [0, 0, 1, 2, 2, 0, 3, 3]);
-    assert_eq!(keyed.stats.dict_hits, 1);
+    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 5..8), Ok(8));
+    assert_eq!(keyed.refs[5..8], [0, 1, 1]);
+    assert_eq!(keyed.n_keys, 2);
 }
 
-/// A dictionary entry's group, once given, goes to its later rows with no key written, in this
-/// batch and the next of the same dictionary, until a flush or another dictionary.
+/// Distinct dictionary entries of equal values key alike, so their rows share a group: of
+/// three dictionary columns, the second's entries 0 and 2 are both 10.
 #[test]
-fn a_dictionary_entrys_group_goes_to_its_later_rows_until_a_flush() {
-    let catalog = catalog();
-    let job = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
-    let schema = config.schema.clone();
-    let mut keyed = Keyed::new(&schema, &config, 8);
-    let mut combiner = Combiner::new(config).unwrap();
-    let entries = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[10, 20, 30]),
-    };
-    // 10, 20, 10, NULL, 20, 10, 10, 30.
-    let column = [WcolColumn::DictId {
-        column: 0,
-        ids: &[0, 1, 0, 2, 1, 0, 0, 2],
-        nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: DictRef::Shared(&entries),
-    }];
-    keyed.keep_words(None, 8);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.given, 2);
-    let (ten, twenty) = (keyed.ids[0], keyed.ids[1]);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 3..8), Ok(8));
-    assert_eq!(keyed.refs[3..8], [0, GIVEN, GIVEN, GIVEN, 1]);
-    assert_eq!(keyed.groups[4..7], [twenty, ten, ten]);
-    assert_eq!(keyed.n_keys, 2, "NULL and 30");
-    keyed.flushed();
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 3..8), Ok(8));
-    assert_eq!(keyed.refs[3..8], [0, 1, 2, 2, 3]);
-    keyed.look_up(&mut combiner).unwrap();
-    keyed.keep_words(None, 8);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 4..8), Ok(8));
-    assert_eq!(keyed.refs[4..8], [GIVEN; 4], "the next batch");
-    // The next row group's dictionary, of the same entries.
-    let next = DictionaryValues {
-        scope: 1,
-        ..entries.clone()
-    };
-    let column = [WcolColumn::DictId {
-        column: 0,
-        ids: &[0, 1, 0, 2, 1, 0, 0, 2],
-        nulls: &[1, 1, 1, 0, 1, 1, 1, 1],
-        dictionary: DictRef::Shared(&next),
-    }];
-    assert_eq!(key(&mut keyed, &schema, &inputs, &column, 4..8), Ok(8));
-    assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
-}
-
-/// Three dictionary columns: a tuple is keyed once, later rows take its group, and a flush
-/// or a new dictionary drops the mapping. Duplicate dictionary entries with equal values
-/// still share a group.
-#[test]
-fn dictionary_id_tuples_map_to_groups_until_a_flush() {
+fn equal_dictionary_values_share_a_group() {
     let catalog = catalog();
     let job = combine(
         vec![0, 3, 4],
@@ -856,219 +751,14 @@ fn dictionary_id_tuples_map_to_groups_until_a_flush() {
     ];
     keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
-    // (1,10,0), (2,20,1), (1,10,0), (1,10,0) via ua entry 2, (2,20,1), ...
-    assert_eq!(keyed.n_keys, 3);
+    // (1,10,0), (2,20,1), (1,10,0), (1,10,0) by entry 2, (2,20,1), (1,10,0), (1,10,0) by
+    // entry 2, (2,20,1): every row's ids differ from the row's before.
+    assert_eq!(keyed.n_keys, 8);
     keyed.look_up(&mut combiner).unwrap();
-    let (a, b, dup) = (keyed.ids[0], keyed.ids[1], keyed.ids[2]);
-    assert_eq!(dup, a, "equal logical values share a group");
+    let groups: Vec<u32> = (0..8).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
+    let (a, b) = (groups[0], groups[1]);
     assert_ne!(a, b);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
-    assert_eq!(keyed.n_keys, 0);
-    assert!(keyed.refs[..8].iter().all(|&r| r == GIVEN));
-    assert_eq!(keyed.groups[..8], [a, b, a, a, b, a, a, b]);
-    assert!(
-        keyed.stats.dict_hits >= 8,
-        "later rows of known tuples skip put_key: {:?}",
-        keyed.stats
-    );
-    assert_eq!(keyed.stats.keys_built, 3);
-    keyed.flushed();
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
-    assert_eq!(keyed.n_keys, 3, "a flush drops cached groups");
-    keyed.look_up(&mut combiner).unwrap();
-    let next_os = DictionaryValues {
-        scope: 1,
-        ..os.clone()
-    };
-    let next_ua = DictionaryValues {
-        scope: 1,
-        ..ua.clone()
-    };
-    let next_refresh = DictionaryValues {
-        scope: 1,
-        ..refresh.clone()
-    };
-    let columns = [
-        WcolColumn::DictId {
-            column: 0,
-            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
-            nulls: &present,
-            dictionary: DictRef::Shared(&next_os),
-        },
-        WcolColumn::DictId {
-            column: 3,
-            ids: &[0, 1, 0, 2, 1, 0, 2, 1],
-            nulls: &present,
-            dictionary: DictRef::Shared(&next_ua),
-        },
-        WcolColumn::DictId {
-            column: 4,
-            ids: &[0, 1, 0, 0, 1, 0, 0, 1],
-            nulls: &present,
-            dictionary: DictRef::Shared(&next_refresh),
-        },
-    ];
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
-    assert_eq!(keyed.n_keys, 3, "a new dictionary drops cached groups");
-}
-
-/// A cardinality product over the cache budget hashes packed dictionary ids instead of
-/// allocating a dense table, and still maps a seen tuple to its group.
-#[test]
-fn a_large_dictionary_product_hashes_id_tuples() {
-    let catalog = catalog();
-    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
-    let schema = config.schema.clone();
-    let mut keyed = Keyed::new(&schema, &config, 6);
-    let mut combiner = Combiner::new(config).unwrap();
-    let left = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
-    };
-    let right = DictionaryValues {
-        column: 3,
-        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
-        ..left.clone()
-    };
-    let present = [1u8; 6];
-    let columns = [
-        WcolColumn::DictId {
-            column: 0,
-            ids: &[3, 9, 3, 1, 9, 3],
-            nulls: &present,
-            dictionary: DictRef::Shared(&left),
-        },
-        WcolColumn::DictId {
-            column: 3,
-            ids: &[7, 2, 7, 4, 2, 7],
-            nulls: &present,
-            dictionary: DictRef::Shared(&right),
-        },
-    ];
-    keyed.keep_words(None, 6);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..6), Ok(6));
-    assert_eq!(keyed.n_keys, 3);
-    assert!(
-        keyed.cache.bytes() <= DICT_CACHE_BYTES,
-        "cache {} bytes",
-        keyed.cache.bytes()
-    );
-    keyed.look_up(&mut combiner).unwrap();
-    let (a, b, c) = (keyed.ids[0], keyed.ids[1], keyed.ids[2]);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..6), Ok(6));
-    assert_eq!(keyed.n_keys, 0);
-    assert_eq!(keyed.refs[..6], [GIVEN; 6]);
-    assert_eq!(keyed.groups[..6], [a, b, a, c, b, a]);
-}
-
-/// More tuples in one segment than the packed-id hash starts with: the hash grows, and every
-/// tuple's group still goes to its own cache slot, so the next batch finds each its own.
-#[test]
-fn tuples_keep_their_groups_when_the_id_hash_grows() {
-    let catalog = catalog();
-    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
-    let schema = config.schema.clone();
-    let rows = 4 * HASH_START;
-    let mut keyed = Keyed::new(&schema, &config, rows);
-    let mut combiner = Combiner::new(config).unwrap();
-    let left = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&(0..4_000).map(|i| i as i64).collect::<Vec<i64>>()),
-    };
-    let right = DictionaryValues {
-        column: 3,
-        ..left.clone()
-    };
-    let present = vec![1u8; rows];
-    let (a, b): (Vec<u32>, Vec<u32>) = (0..rows as u32).map(|r| (r * 7 % 3_989, r)).unzip();
-    let columns = [
-        WcolColumn::DictId {
-            column: 0,
-            ids: &a,
-            nulls: &present,
-            dictionary: DictRef::Shared(&left),
-        },
-        WcolColumn::DictId {
-            column: 3,
-            ids: &b,
-            nulls: &present,
-            dictionary: DictRef::Shared(&right),
-        },
-    ];
-    keyed.keep_words(None, rows);
-    assert_eq!(
-        key(&mut keyed, &schema, &inputs, &columns, 0..rows),
-        Ok(rows)
-    );
-    assert_eq!(keyed.n_keys, rows);
-    keyed.look_up(&mut combiner).unwrap();
-    let first: Vec<u32> = (0..rows)
-        .map(|r| keyed.ids[keyed.refs[r] as usize])
-        .collect();
-    // Again, until every tuple's group is cached: the hash may grow between segments.
-    for _ in 0..3 {
-        assert_eq!(
-            key(&mut keyed, &schema, &inputs, &columns, 0..rows),
-            Ok(rows)
-        );
-        keyed.look_up(&mut combiner).unwrap();
-        let again: Vec<u32> = (0..rows)
-            .map(|r| match keyed.refs[r] {
-                GIVEN => keyed.groups[r],
-                k => keyed.ids[k as usize],
-            })
-            .collect();
-        assert_eq!(again, first);
-    }
-}
-
-/// A PLAIN key part next to a dictionary column keeps the dictionary cache off: later batches
-/// write keys again.
-#[test]
-fn mixed_encodings_write_their_keys_again() {
-    let catalog = catalog();
-    let job = combine(vec![0, 3], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
-    let inputs = Inputs::of(&job, &catalog).unwrap();
-    let schema = config.schema.clone();
-    let mut keyed = Keyed::new(&schema, &config, 4);
-    let mut combiner = Combiner::new(config).unwrap();
-    let dict = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[10, 20]),
-    };
-    let present = [1u8; 4];
-    let ints = [1i64, 1, 2, 1];
-    let columns = [
-        WcolColumn::DictId {
-            column: 0,
-            ids: &[0, 0, 1, 0],
-            nulls: &present,
-            dictionary: DictRef::Shared(&dict),
-        },
-        WcolColumn::I64 {
-            column: 3,
-            values: IntValues::I64(&ints),
-            nulls: &present,
-        },
-    ];
-    keyed.keep_words(None, 4);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..4), Ok(4));
-    assert_eq!(keyed.n_keys, 3);
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..4), Ok(4));
-    assert_eq!(
-        keyed.n_keys, 3,
-        "PLAIN parts do not cache groups by dict id"
-    );
-    assert!(keyed.refs[..4].iter().all(|&r| r != GIVEN));
+    assert_eq!(groups, [a, b, a, a, b, a, a, b]);
 }
 
 /// With no key, nothing is keyed but the one empty key, when a row is kept; each row takes the
@@ -1152,15 +842,9 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
     let fit = keyed.keys.len() / (schema.key_fixed() + long);
     assert!(fit < n / 2, "{fit} keys fit");
     keyed.mark_runs(columns, 1, 0..n);
-    assert_eq!(
-        keyed.key(&schema, &inputs, columns, 0..n, true),
-        Ok(2 * fit)
-    );
+    assert_eq!(keyed.key(&schema, &inputs, columns, 0..n), Ok(2 * fit));
     assert_eq!(keyed.n_keys, fit);
-    assert_eq!(
-        keyed.key(&schema, &inputs, columns, 2 * fit..n, true),
-        Ok(n)
-    );
+    assert_eq!(keyed.key(&schema, &inputs, columns, 2 * fit..n), Ok(n));
     assert_eq!(keyed.n_keys, n / 2 - fit);
     for r in 2 * fit..n {
         let k = keyed.refs[r];

@@ -2,14 +2,10 @@
 //! batch updates its group's states in its combiner, whose frames go to the reducers, one port
 //! per partition.
 //!
-//! The batch's rows are keyed a segment at a time ([`Keyed`]): each distinct key is written once,
-//! as the schema's tables store it, with its hash, and each kept row points at its key. A row
-//! whose key equals the kept row's before it points at the same key: a run folds into one
-//! group without a lookup. While the combiner finds groups by key
-//! ([`Combiner::finds_by_key`]), a dictionary tuple seen apart also points at its entry's key,
-//! so only new keys are written; while it appends, nothing is looked up. The new keys are
-//! written a key part at a time over the segment ([`build`]): packed when no part is a string,
-//! canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
+//! The batch's rows are keyed a segment at a time ([`Keyed`]): each run of one key is written
+//! once, as the schema's tables store it, with its hash, and each kept row points at its run's
+//! key, so a run folds into one group with one lookup. The keys are written a key part at a
+//! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
 //! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
 //! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
@@ -19,13 +15,7 @@
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the rows take their group from the selection in one pass.
 //!
-//! When every grouping column is dictionary-encoded, and the combiner finds groups by key, a
-//! tuple of dictionary ids maps to its group: a dense slot if the cardinality product fits a
-//! fixed budget, otherwise a hash of the packed ids. Only a tuple not seen since the last flush
-//! or dictionary change is decoded into a key. Equal logical values still share a group,
-//! because a miss still goes through [`Combiner::group_ids`].
-//!
-//! Memory is fixed at open, but for the dictionary cache, which is bounded. A combiner that
+//! Memory is fixed at open. A combiner that
 //! fills mid-batch is flushed, and the batch is taken again from the scanner
 //! ([`super::source::ParquetScan::lent`]) once the flush has gone: nothing is copied.
 //! The scanner still owns the fused selection for the lent batch. A residual mask is kept
@@ -43,41 +33,25 @@ use wcol_aggregate::{key_hash, Fold};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::{DictRef, DictionaryId, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::Combine;
 use super::timings::{since, tick};
 use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
-/// Key parts a schema holds at most.
-const MAX_PARTS: usize = 32;
-/// Packed-id hash keys this many dictionary parts; more parts use dense slots or none.
-const MAX_PACKED_PARTS: usize = 4;
-/// Bytes the dictionary-id cache may hold: dense slots or an open-addressed id-tuple table.
-const DICT_CACHE_BYTES: usize = 256 << 10;
-/// First capacity of the packed-id hash, grown until [`DICT_CACHE_BYTES`].
-const HASH_START: usize = 256;
 /// Bytes of string key parts a segment holds besides the longest key: a segment of long keys
 /// has fewer rows.
 const STRING_KEY_BYTES: usize = 64 * 1024;
 /// No key: before a segment's first kept row.
 const NO_KEY: u32 = u32::MAX;
-/// A row's [`Keyed::refs`]: its group is in [`Keyed::groups`] already, its dictionary entry's.
-const GIVEN: u32 = u32::MAX - 1;
-/// A key's [`Keyed::key_entries`]: no dictionary entry made it.
-const NO_ENTRY: u32 = u32::MAX;
 
-/// Dictionary-native keying: keys written versus dictionary-tuple cache hits.
+/// The scan's keying: kept rows keyed, and the keys written for them and hashed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyingStats {
     /// Keys written: a segment's new keys.
     pub keys_built: u64,
     /// Keys hashed and probed by [`Combiner::group_ids`].
     pub keys_hashed: u64,
-    /// Rows that took a dictionary-tuple cache hit (same-segment key or live group).
-    pub dict_hits: u64,
-    /// Bytes the dictionary-id cache holds, peak across absorbed tasks.
-    pub cache_bytes: u64,
     /// Kept rows keyed.
     pub rows: u64,
     /// Bytes of the keys written, as the schema's tables store them.
@@ -88,9 +62,7 @@ impl KeyingStats {
     pub fn absorb(&mut self, other: Self) {
         self.keys_built += other.keys_built;
         self.keys_hashed += other.keys_hashed;
-        self.dict_hits += other.dict_hits;
         self.rows += other.rows;
-        self.cache_bytes = self.cache_bytes.max(other.cache_bytes);
         self.key_bytes_constructed += other.key_bytes_constructed;
     }
 }
@@ -184,382 +156,15 @@ struct Keyed {
     keys: Box<[u8]>,
     hashes: Box<[u64]>,
     n_keys: usize,
-    /// Each key's dictionary entry, or [`NO_ENTRY`].
-    key_entries: Box<[u32]>,
-    /// Each kept row's key, or [`GIVEN`]; a dropped row's is not read.
+    /// Each kept row's key; a dropped row's is not read.
     refs: Box<[u32]>,
     /// Each key's group: the first `given` keys have one.
     ids: Box<[u32]>,
     given: usize,
     /// Each row's group, for the combiner's update: [`NO_GROUP`] for a dropped row.
     groups: Box<[u32]>,
-    /// Dictionary-id tuple cache: dense slots or a packed-id hash, when every key column is
-    /// dictionary-encoded.
-    cache: DictCache,
-    /// Canonical keys built, cache hits, and group-table probes this output has done.
+    /// Rows keyed, and keys written and hashed, by this output.
     stats: KeyingStats,
-    /// The segment being keyed, counted from open.
-    segment: u64,
-    /// The first segment whose groups live: groups die with a flush, and with another
-    /// dictionary.
-    live_from: u64,
-}
-
-/// A dictionary entry's key in a segment, or its group from a segment.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Slot {
-    #[default]
-    Empty,
-    Key {
-        segment: u64,
-        key: u32,
-    },
-    Group {
-        segment: u64,
-        id: u32,
-    },
-}
-
-/// Dictionary columns of a key, when every part is [`WcolColumn::DictId`].
-struct DictKeys<'a> {
-    n: usize,
-    ids: [&'a [u32]; MAX_PARTS],
-    nulls: [&'a [u8]; MAX_PARTS],
-    values: [DictRef<'a>; MAX_PARTS],
-}
-
-/// A probe into [`DictCache`]: `slot` is [`Slot::Empty`] on a miss whose `at` may be filled.
-#[derive(Clone, Copy)]
-struct Probe {
-    at: usize,
-    tag: u128,
-    slot: Slot,
-}
-
-/// Bounded map from dictionary-id tuples to a segment key or a live group.
-struct DictCache {
-    of: [DictionaryId; MAX_PARTS],
-    n: usize,
-    kind: DictKind,
-}
-
-enum DictKind {
-    Off,
-    Dense {
-        cards: [u32; MAX_PARTS],
-        slots: Vec<Slot>,
-    },
-    Hash {
-        packed: Vec<u128>,
-        slots: Vec<Slot>,
-        mask: usize,
-        occupied: usize,
-    },
-}
-
-impl DictCache {
-    fn new() -> Self {
-        Self {
-            of: [(0, 0, 0); MAX_PARTS],
-            n: 0,
-            kind: DictKind::Off,
-        }
-    }
-
-    fn is_on(&self) -> bool {
-        !matches!(self.kind, DictKind::Off)
-    }
-
-    fn bytes(&self) -> usize {
-        match &self.kind {
-            DictKind::Off => 0,
-            DictKind::Dense { slots, .. } => slots.len() * size_of::<Slot>(),
-            DictKind::Hash { packed, slots, .. } => {
-                packed.len() * size_of::<u128>() + slots.len() * size_of::<Slot>()
-            }
-        }
-    }
-
-    fn bind(&mut self, dicts: &DictKeys<'_>, segment: u64, live_from: &mut u64) {
-        let mut of = [(0, 0, 0); MAX_PARTS];
-        let mut cards = [0u32; MAX_PARTS];
-        for k in 0..dicts.n {
-            of[k] = dicts.values[k].id();
-            cards[k] = dicts.values[k].entry_count() as u32;
-        }
-        if self.n == dicts.n && self.of[..dicts.n] == of[..dicts.n] {
-            return;
-        }
-        *live_from = segment + 1;
-        self.of = of;
-        self.n = dicts.n;
-        self.kind = dict_kind(cards, dicts.n);
-    }
-
-    fn unbind(&mut self, segment: u64, live_from: &mut u64) {
-        if self.n == 0 && matches!(self.kind, DictKind::Off) {
-            return;
-        }
-        *live_from = segment + 1;
-        self.n = 0;
-        self.of = [(0, 0, 0); MAX_PARTS];
-        self.kind = DictKind::Off;
-    }
-
-    /// The tag of `row`'s dictionary-id tuple, read from the ids alone, without touching the
-    /// cache: equal tags are equal tuples, so a row whose tag repeats the last row's needs no
-    /// [`Self::probe`].
-    fn tag(&self, dicts: &DictKeys<'_>, row: usize) -> Option<u128> {
-        let mut ids = [0u32; MAX_PARTS];
-        for (k, id) in ids.iter_mut().enumerate().take(dicts.n) {
-            if dicts.nulls[k][row] == 0 {
-                return None;
-            }
-            *id = dicts.ids[k][row];
-        }
-        match &self.kind {
-            DictKind::Off => None,
-            DictKind::Dense { cards, .. } => dense_index(cards, self.n, &ids).map(|at| at as u128),
-            DictKind::Hash { .. } => Some(pack_ids(&ids, self.n)),
-        }
-    }
-
-    /// The cache's slot for the tuple tagged `tag` ([`Self::tag`]).
-    fn probe(&self, tag: u128) -> Option<Probe> {
-        match &self.kind {
-            DictKind::Off => None,
-            DictKind::Dense { slots, .. } => Some(Probe {
-                at: tag as usize,
-                tag,
-                slot: slots[tag as usize],
-            }),
-            DictKind::Hash {
-                packed,
-                slots,
-                mask,
-                ..
-            } => hash_probe(tag, packed, slots, *mask),
-        }
-    }
-
-    /// Cache `slot` for the tuple `tag` at `at`, where [`Self::probe`] found it. A segment's
-    /// keys keep their positions until [`Keyed::look_up`] stamps their groups, so the hash
-    /// never moves within a segment: past half full it takes no more tuples, and
-    /// [`Self::grow_between_segments`] makes room before the next.
-    fn stamp(&mut self, at: usize, slot: Slot, tag: u128) -> Option<usize> {
-        match &mut self.kind {
-            DictKind::Off => None,
-            DictKind::Dense { slots, .. } => {
-                slots[at] = slot;
-                Some(at)
-            }
-            DictKind::Hash {
-                packed,
-                slots,
-                mask,
-                occupied,
-            } => {
-                if matches!(slots[at], Slot::Empty) {
-                    if *occupied + 1 > (*mask).div_ceil(2) {
-                        return None;
-                    }
-                    *occupied += 1;
-                }
-                packed[at] = tag;
-                slots[at] = slot;
-                Some(at)
-            }
-        }
-    }
-
-    /// Grow a half-full hash, before a segment's first probe.
-    fn grow_between_segments(&mut self) {
-        if let DictKind::Hash { occupied, mask, .. } = &self.kind {
-            if *occupied + 1 > (*mask).div_ceil(2) {
-                self.grow_hash();
-            }
-        }
-    }
-
-    fn stamp_slot(&mut self, at: usize, slot: Slot) {
-        match &mut self.kind {
-            DictKind::Dense { slots, .. } | DictKind::Hash { slots, .. } => {
-                if at < slots.len() {
-                    slots[at] = slot;
-                }
-            }
-            DictKind::Off => {}
-        }
-    }
-
-    fn grow_hash(&mut self) {
-        let next = match &self.kind {
-            DictKind::Hash { mask, .. } => mask.saturating_add(1).saturating_mul(2),
-            _ => return,
-        };
-        if next == 0 || hash_bytes(next) > DICT_CACHE_BYTES {
-            return;
-        }
-        let DictKind::Hash {
-            packed,
-            slots,
-            occupied,
-            ..
-        } = std::mem::replace(&mut self.kind, DictKind::Off)
-        else {
-            return;
-        };
-        let mut new_packed = vec![0u128; next];
-        let mut new_slots = vec![Slot::Empty; next];
-        let new_mask = next - 1;
-        for (i, &slot) in slots.iter().enumerate() {
-            if matches!(slot, Slot::Empty) {
-                continue;
-            }
-            let found = hash_probe(packed[i], &new_packed, &new_slots, new_mask)
-                .expect("a larger dictionary-id hash has an empty slot");
-            new_packed[found.at] = packed[i];
-            new_slots[found.at] = slot;
-        }
-        self.kind = DictKind::Hash {
-            packed: new_packed,
-            slots: new_slots,
-            mask: new_mask,
-            occupied,
-        };
-    }
-}
-
-fn dict_keys<'c>(n: usize, columns: Columns<'_, 'c>) -> Option<DictKeys<'c>> {
-    if n == 0 || n > MAX_PARTS {
-        return None;
-    }
-    let first = match *columns.key(0) {
-        WcolColumn::DictId {
-            ids,
-            nulls,
-            dictionary,
-            ..
-        } => (ids, nulls, dictionary),
-        _ => return None,
-    };
-    let mut ids = [first.0; MAX_PARTS];
-    let mut nulls = [first.1; MAX_PARTS];
-    let mut values = [first.2; MAX_PARTS];
-    for k in 1..n {
-        match *columns.key(k) {
-            WcolColumn::DictId {
-                ids: next_ids,
-                nulls: next_nulls,
-                dictionary,
-                ..
-            } => {
-                ids[k] = next_ids;
-                nulls[k] = next_nulls;
-                values[k] = dictionary;
-            }
-            _ => return None,
-        }
-    }
-    Some(DictKeys {
-        n,
-        ids,
-        nulls,
-        values,
-    })
-}
-
-fn dict_kind(cards: [u32; MAX_PARTS], n: usize) -> DictKind {
-    if n == 0 || cards[..n].contains(&0) {
-        return DictKind::Off;
-    }
-    if let Some(len) = dense_len(&cards, n) {
-        return DictKind::Dense {
-            cards,
-            slots: vec![Slot::Empty; len],
-        };
-    }
-    if n > MAX_PACKED_PARTS {
-        return DictKind::Off;
-    }
-    let cap = HASH_START.next_power_of_two().max(2);
-    let cap = if hash_bytes(cap) > DICT_CACHE_BYTES {
-        2
-    } else {
-        cap
-    };
-    DictKind::Hash {
-        packed: vec![0; cap],
-        slots: vec![Slot::Empty; cap],
-        mask: cap - 1,
-        occupied: 0,
-    }
-}
-
-fn dense_len(cards: &[u32; MAX_PARTS], n: usize) -> Option<usize> {
-    let mut product: u64 = 1;
-    for &c in &cards[..n] {
-        product = product.checked_mul(c as u64)?;
-    }
-    let bytes = product.checked_mul(size_of::<Slot>() as u64)?;
-    (bytes <= DICT_CACHE_BYTES as u64).then_some(product as usize)
-}
-
-fn dense_index(cards: &[u32; MAX_PARTS], n: usize, ids: &[u32; MAX_PARTS]) -> Option<usize> {
-    if ids[0] >= cards[0] {
-        return None;
-    }
-    let mut idx = ids[0] as usize;
-    for k in 1..n {
-        if ids[k] >= cards[k] {
-            return None;
-        }
-        idx = idx
-            .checked_mul(cards[k] as usize)?
-            .checked_add(ids[k] as usize)?;
-    }
-    Some(idx)
-}
-
-fn pack_ids(ids: &[u32; MAX_PARTS], n: usize) -> u128 {
-    let mut packed = 0u128;
-    for (i, &id) in ids.iter().enumerate().take(n.min(MAX_PACKED_PARTS)) {
-        packed |= (id as u128) << (32 * i);
-    }
-    packed
-}
-
-fn hash_bytes(cap: usize) -> usize {
-    cap.saturating_mul(size_of::<u128>() + size_of::<Slot>())
-}
-
-fn mix64(tag: u128) -> u64 {
-    let mut x = (tag as u64).wrapping_add((tag >> 64) as u64);
-    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^ (x >> 32)
-}
-
-fn hash_probe(tag: u128, packed: &[u128], slots: &[Slot], mask: usize) -> Option<Probe> {
-    if mask == 0 && slots.is_empty() {
-        return None;
-    }
-    let mut i = mix64(tag) as usize & mask;
-    for _ in 0..=mask {
-        match slots[i] {
-            Slot::Empty => {
-                return Some(Probe {
-                    at: i,
-                    tag,
-                    slot: Slot::Empty,
-                });
-            }
-            slot if packed[i] == tag => {
-                return Some(Probe { at: i, tag, slot });
-            }
-            _ => i = (i + 1) & mask,
-        }
-    }
-    None
 }
 
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
@@ -689,9 +294,7 @@ impl CombineOutput {
     }
 
     pub(super) fn keying_stats(&self) -> KeyingStats {
-        let mut stats = self.keyed.stats;
-        stats.cache_bytes = stats.cache_bytes.max(self.keyed.cache.bytes() as u64);
-        stats
+        self.keyed.stats
     }
 
     /// The port whose frame is next: a flush's, then, once the scan has ended, each port's
@@ -764,7 +367,7 @@ impl CombineOutput {
         }
         while row < rows {
             let started = tick();
-            let end = segment.key(schema, inputs, columns, row..rows, combiner.finds_by_key())?;
+            let end = segment.key(schema, inputs, columns, row..rows)?;
             if resuming {
                 *resume_ns += since(started);
             } else {
@@ -784,7 +387,6 @@ impl CombineOutput {
                         return Err("an empty combiner takes no row".into());
                     }
                     *resume = Some(at);
-                    segment.flushed();
                     let started = tick();
                     combiner.flush();
                     *flush_ns += since(started);
@@ -883,7 +485,7 @@ fn forward(
     let values = inputs(aggs, columns, 0..rows).map_err(|e| e.describe(scan_inputs))?;
     while row < rows {
         let started = tick();
-        let end = keyed.key(schema, scan_inputs, columns, row..rows, false)?;
+        let end = keyed.key(schema, scan_inputs, columns, row..rows)?;
         *key_ns += since(started);
         let started = tick();
         let stopped = combiner
@@ -943,14 +545,13 @@ impl Keyed {
         )
     }
 
-    /// The most [`Keyed::new`]'s keying holds: its batch's buffers, and its dictionary-id
-    /// cache twice over, as a new one is made before the old goes (`bind`, `grow_hash`).
+    /// The most [`Keyed::new`]'s keying holds: its batch's buffers.
     fn bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
         let (_, keys) = Self::key_room(&config.schema, config, batch_rows);
-        // `kept` and `starts`, `key_offsets`, then `key_entries`, `refs`, `ids`, `groups` and
-        // `heads`; `words`, `hashes` and `folds`.
-        let words = 2 * batch_rows.div_ceil(32) + (batch_rows + 1) + 5 * batch_rows;
-        words * size_of::<u32>() + 3 * batch_rows * size_of::<u64>() + keys + 2 * DICT_CACHE_BYTES
+        // `kept` and `starts`, `key_offsets`, then `refs`, `ids`, `groups` and `heads`; `words`,
+        // `hashes` and `folds`.
+        let words = 2 * batch_rows.div_ceil(32) + (batch_rows + 1) + 4 * batch_rows;
+        words * size_of::<u32>() + 3 * batch_rows * size_of::<u64>() + keys
     }
 
     fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
@@ -967,15 +568,11 @@ impl Keyed {
             keys: vec![0; keys].into(),
             hashes: vec![0; batch_rows].into(),
             n_keys: 0,
-            key_entries: vec![NO_ENTRY; batch_rows].into(),
             refs: vec![NO_KEY; batch_rows].into(),
             ids: vec![NO_GROUP; batch_rows].into(),
             given: 0,
             groups: vec![NO_GROUP; batch_rows].into(),
-            cache: DictCache::new(),
             stats: KeyingStats::default(),
-            segment: 0,
-            live_from: 1,
         }
     }
 
@@ -1004,11 +601,6 @@ impl Keyed {
         core::iter::from_fn(move || at.next(&self.kept).map(|row| row as u32))
     }
 
-    /// The combiner flushed: the groups it gave are gone.
-    fn flushed(&mut self) {
-        self.live_from = self.segment + 1;
-    }
-
     /// Mark which kept rows of `rows` start a run of one key, for [`Keyed::key`] to key them a
     /// segment at a time.
     fn mark_runs(&mut self, columns: Columns<'_, '_>, parts: usize, rows: Range<usize>) {
@@ -1016,29 +608,18 @@ impl Keyed {
     }
 
     /// Key `rows`, their runs marked ([`Keyed::mark_runs`]), as a new segment, until its key
-    /// bytes are full: a dropped row takes no group, and each kept row takes the kept row's
-    /// before it when it starts no run. When the combiner finds groups by key (`hashing`) and
-    /// every key column is dictionary-encoded, a row that starts one otherwise takes its
-    /// id-tuple's group if it has one, else its tuple's key in the segment. Any other row takes
-    /// a new key, and the new keys are written, as the schema's tables store them, and hashed, a
-    /// key part at a time ([`build::write_keys`]). Returns the row after the segment's last.
+    /// bytes are full: a dropped row takes no group, a kept row that starts a run takes a new
+    /// key, and any other the kept row's key before it. The new keys are written, as the
+    /// schema's tables store them, and hashed, a key part at a time ([`build::write_keys`]).
+    /// Returns the row after the segment's last.
     fn key(
         &mut self,
         schema: &Schema,
         inputs: &Inputs,
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-        hashing: bool,
     ) -> Result<usize, String> {
         let n_parts = inputs.keys.len();
-        let dicts = dict_keys(n_parts, columns);
-        match &dicts {
-            Some(keys) => self.cache.bind(keys, self.segment, &mut self.live_from),
-            None => self.cache.unbind(self.segment, &mut self.live_from),
-        }
-        self.cache.grow_between_segments();
-        self.stats.cache_bytes = self.stats.cache_bytes.max(self.cache.bytes() as u64);
-        self.segment += 1;
         (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);
         if self.key_parts == 0 {
             // The one key, the empty one, if any row is kept.
@@ -1052,7 +633,6 @@ impl Keyed {
             }
             return Ok(rows.end);
         }
-        let probing = hashing && self.cache.is_on();
         self.groups[rows.clone()].fill(NO_GROUP);
         // The segment's first kept row starts a run, whatever the row before it.
         if let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) {
@@ -1060,38 +640,14 @@ impl Keyed {
         }
         let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
         let texts = (0..n_parts).filter(|&p| strings >> p & 1 == 1);
-        let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
+        let mut last_ref = NO_KEY;
         let mut end = rows.end;
         let mut kept = KeptRows::new(&self.kept, rows.clone());
         while let Some(row) = kept.next(&self.kept) {
             self.stats.rows += 1;
             if self.starts[row >> 5] >> (row & 31) & 1 == 0 {
-                (self.refs[row], self.groups[row]) = (last_ref, last_group);
+                self.refs[row] = last_ref;
                 continue;
-            }
-            // A dictionary tuple's group or key, while the combiner finds groups by key: hash
-            // aggregation that pays for itself only then.
-            let mut cache_at = None;
-            if let Some(probe) = dicts
-                .as_ref()
-                .filter(|_| probing)
-                .and_then(|keys| self.cache.tag(keys, row))
-                .and_then(|tag| self.cache.probe(tag))
-            {
-                match probe.slot {
-                    Slot::Group { segment, id } if segment >= self.live_from => {
-                        self.stats.dict_hits += 1;
-                        (self.refs[row], self.groups[row]) = (GIVEN, id);
-                        (last_ref, last_group) = (GIVEN, id);
-                        continue;
-                    }
-                    Slot::Key { segment, key } if segment == self.segment => {
-                        self.stats.dict_hits += 1;
-                        (self.refs[row], last_ref) = (key, key);
-                        continue;
-                    }
-                    _ => cache_at = Some((probe.at, probe.tag)),
-                }
             }
             let need = match strings {
                 0 => base,
@@ -1116,7 +672,6 @@ impl Keyed {
             }
             let k = self.n_keys as u32;
             self.heads[self.n_keys] = row as u32;
-            self.key_entries[self.n_keys] = self.stamp_key(k, cache_at);
             self.n_keys += 1;
             self.key_offsets[self.n_keys] = (at + need) as u32;
             (self.refs[row], last_ref) = (k, k);
@@ -1152,28 +707,7 @@ impl Keyed {
         Ok(end)
     }
 
-    /// Point the dictionary cache's entry `cache_at`, a miss, at the segment's new key `k`:
-    /// the key's entry, or [`NO_ENTRY`] when none takes it.
-    fn stamp_key(&mut self, k: u32, cache_at: Option<(usize, u128)>) -> u32 {
-        match cache_at {
-            Some((entry, tag)) => self
-                .cache
-                .stamp(
-                    entry,
-                    Slot::Key {
-                        segment: self.segment,
-                        key: k,
-                    },
-                    tag,
-                )
-                .map(|at| at as u32)
-                .unwrap_or(NO_ENTRY),
-            None => NO_ENTRY,
-        }
-    }
-
-    /// Give the segment's keys their groups, as many as the combiner holds, and a dictionary
-    /// tuple's key's group to its cache slot.
+    /// Give the segment's keys their groups, as many as the combiner holds.
     fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
         let n = self.n_keys;
         self.stats.keys_hashed += n as u64;
@@ -1183,20 +717,6 @@ impl Keyed {
             &self.hashes[..n],
             &mut self.ids[..n],
         )?;
-        for (&entry, &id) in self.key_entries[..self.given]
-            .iter()
-            .zip(&self.ids[..self.given])
-        {
-            if entry != NO_ENTRY {
-                self.cache.stamp_slot(
-                    entry as usize,
-                    Slot::Group {
-                        segment: self.segment,
-                        id,
-                    },
-                );
-            }
-        }
         Ok(())
     }
 
@@ -1229,9 +749,8 @@ impl Keyed {
         }
         let mut kept = KeptRows::new(&self.kept, rows.clone());
         while let Some(row) = kept.next(&self.kept) {
-            match self.refs[row] {
-                GIVEN => {}
-                key if (key as usize) < self.given => self.groups[row] = self.ids[key as usize],
+            match self.refs[row] as usize {
+                key if key < self.given => self.groups[row] = self.ids[key],
                 _ => return row,
             }
         }

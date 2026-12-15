@@ -424,7 +424,7 @@ fn sketches_out_of_place_or_invalid_are_rejected() {
     let rw = s.row_words();
     // The sketch slot of row `r`, and where the sketches start.
     let slot_at = move |r: usize| HEADER + 8 * (r * rw + rw - 1);
-    let sketches = header.sketches.0;
+    let sketches = header.tail.0;
     let cases: [(&str, Edit); 8] = [
         (
             "an empty state's slot",
@@ -562,7 +562,7 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
     let s = packed_schema();
     let payload = encoded_packed(&s, &packed_groups(&s, 4));
     let header = open(&payload, &s).unwrap();
-    let (offsets, key) = (header.offsets, header.keys.0);
+    let key = header.keys.0;
     // Row 0's key: its mask, its first int's 2 bytes, then its float's 8.
     let float = key + 3;
     let cases: [(&str, Edit, DecodeError); 4] = [
@@ -584,8 +584,11 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
             DecodeError::Key,
         ),
         (
-            "a key not its packing's length",
-            Box::new(move |p| bump(p, offsets + 4)),
+            "keys not their packing's length",
+            Box::new(move |p| {
+                bump(p, 36);
+                p.push(0);
+            }),
             DecodeError::Offsets,
         ),
     ];
@@ -667,14 +670,10 @@ fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
             }
             let payload = encoded_packed(s, &g);
             let header = open(&payload, s).unwrap();
-            for at in header.offsets..header.keys.1 {
+            for at in header.keys.0..header.keys.1 {
                 for flip in [1u8, 0x80, 0xff] {
                     let bad = edited(&payload, |p| p[at] ^= flip);
                     let opened = open(&bad, s);
-                    if at < header.keys.0 {
-                        assert!(opened.is_err(), "byte {at} ^ {flip:#x}: an offset accepted");
-                        continue;
-                    }
                     let mut canonical = [0; MAX_FIXED];
                     let canonical = header
                         .keys(&bad)

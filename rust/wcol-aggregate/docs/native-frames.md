@@ -50,25 +50,50 @@ What this says:
 
 ## The frame
 
-The frame is v2's `Batch`, written out:
+A frame is of one of two kinds. A States frame is v2's `Batch` written out: a table's groups,
+as a combiner flushes them, a reducer outputs them, or a spill run's are staged. A Raw frame is
+a forwarding scan's rows: each row's key and hash, and the values its aggregates read, a column
+at a time as the scan's columns hold them (`src/raw.rs`).
 
 As built (`src/frame.rs`), little-endian throughout:
 
 ```text
-header     48 bytes: "V2PF", version 3, flags (bit 0: ranked), 2 zero bytes,
+header     48 bytes: "V2PF", version 4, flags (bit 0: ranked, bit 1: raw), 2 zero bytes,
            schema fingerprint u64, limit u32, offset u32, passed_rows u64,
-           rows u32, key_bytes u32, sketch_bytes u32, 4 zero bytes
-rows       rows × row_words u64, as `agg` lays them out
+           rows u32, key_bytes u32, sketch_bytes u32 (Raw: input bytes), 4 zero bytes
+rows       States only: rows × row_words u64, as `agg` lays them out
 hashes     rows × u64, each key's hash (`schema::key_hash`)
-key_offs   (rows + 1) × u32, from 0
+key_offs   (rows + 1) × u32, from 0, only when a key part is a string
 keys       keys as the schema's tables store them: packed with no string part (`pack.rs`),
            else canonical (`key.rs`)
-sketches   the non-empty sketches end to end, in row order; each row's slot word points into
-           them, and an empty sketch state's slot is 0
+sketches   States: the non-empty sketches end to end, in row order; each row's slot word
+           points into them, and an empty sketch state's slot is 0
+inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its constant (i8);
+           a kind byte a slot (presence only, i64, i32, bool, f64 or f32; bit 7 when presence
+           is sent); then per slot a presence byte a row when sent, and a value a row at its
+           kind's width unless it is presence only
 ```
 
+- **A Raw frame is what forwarding sends.** When combining would not reduce, a scan used to
+  build each kept row's one-row partial: its states, eight bytes a word. Q32's row was 8 + 12 +
+  56 bytes of hash, key and seven state words, plus 4 of offset: 80 bytes. A Raw row is the key and hash and the
+  values as the scan read them: Q32's is 8 + 12 + 8 = 28, its COUNT(*) reading nothing and its two
+  SUMs four bytes each. A column several aggregates read (`SUM(c)`, `SUM(c + 1)`) travels once;
+  a column's presence travels only when one of the frame's rows is NULL.
+- **A reducer reads a Raw row as a group of that row alone** (`raw::decode`, called by
+  `decode_rows`), the states a one-row partial would have carried, so merging, spilling, the
+  append bypass and the finaliser treat both kinds alike. The design had a reducer fold raw
+  values into its table with the scan's `Columns::update`; that kernel writes only the widest
+  columns, and a reducer's columns are as narrow as their values allow and widen, so it was not
+  reused. Folding raw values directly is the step to take if profiles show the decode.
+- **Packed keys carry no offsets.** Every packed key is its packing's length, so the offsets
+  said nothing; they cost Q32 4 bytes a row in both kinds.
+- **A Raw frame refuses a sketch.** APPROX_COUNT_DISTINCT has no raw input, so a schema with one
+  never forwards.
+
 - **`open` checks the whole frame once:** the header, the fingerprint, the exact length, the
-  offsets, every key canonical (what `put_key` would write) and within `max_key_bytes`, or
+  offsets, a Raw frame's inputs (every slot one its aggregate can read, every slot read, the
+  columns exactly its bytes), every key canonical (what `put_key` would write) and within `max_key_bytes`, or
   packed, each its packing's length and the packing of a canonical key, every
   count within `MAX_COUNT`, float MIN and MAX keys canonical, and the sketches valid and tiling
   their bytes exactly. After that nothing in decoding can fail or panic. Hashes are not checked:
@@ -84,8 +109,10 @@ sketches   the non-empty sketches end to end, in row order; each row's slot word
   `unsafe` is needed, which was the decision's reason. Keys and sketches are bytes, so borrowing
   them needs neither; the table reads them from the frame in place, as it read them from PWCL's
   payload, and copying them first would add a copy for nothing.
-- **Rows per frame** is arithmetic (`frame::bytes`, `fits`, `max_rows`): header + 8·row_words +
-  8 + 4 per row, plus each key's and its non-empty sketches' bytes. `size.rs`'s cost model is gone.
+- **Rows per frame** is arithmetic (`frame::bytes`, `fits`, `max_rows`, `raw_bytes`): header +
+  8·row_words + 8 per row for States, 8 plus the inputs' row bytes for Raw, 4 more per row when
+  keys carry offsets, plus each key's and its non-empty sketches' bytes. A schema's limits
+  (`one_row_bytes`) take the larger of the two kinds' one-row frames.
 - **Every frame carries keys as the schema's tables store them.** With no string key part,
   tables keep each key part at the width the plan proved (`pack.rs`), and a reducer of the same
   schema stores keys the same way, so a combiner's table, its forwarded rows and a reducer's

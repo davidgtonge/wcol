@@ -1,41 +1,50 @@
 //! The partial frame: how a job's rows travel to a reducer, and how a reducer sends its groups
 //! on (`docs/native-frames.md`).
 //!
-//! A frame is a [`Batch`] written out, fixed width and little-endian, after a header:
+//! A frame is of one of two kinds, fixed width and little-endian after a header. A States frame
+//! is a [`Batch`] written out: a table's groups, as a scan's combiner flushes them, a reducer
+//! outputs them, or a spill run's are staged. A Raw frame is a forwarding scan's rows, its
+//! aggregates' inputs sent as the scan's columns hold them ([`crate::raw`]).
 //!
 //! ```text
-//! header     "V2PF", version 3, flags (bit 0: ranked), 2 zero bytes, the schema's
+//! header     "V2PF", version 4, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
 //!            fingerprint u64, LIMIT u32 (u32::MAX for none), OFFSET u32, passed rows u64,
-//!            rows u32, key bytes u32, sketch bytes u32, 4 zero bytes
-//! rows       rows × row_words u64, as `agg` lays them out; a sketch's slot is its place in
-//!            the frame's sketch bytes, and 0 when its state is empty
+//!            rows u32, key bytes u32, sketch bytes u32 (Raw: input bytes), 4 zero bytes
+//! rows       States only: rows × row_words u64, as `agg` lays them out; a sketch's slot is its
+//!            place in the frame's sketch bytes, and 0 when its state is empty
 //! hashes     rows × u64, each key's hash (`schema::key_hash`), so that no reducer hashes a key again
-//! key_offs   (rows + 1) × u32, from 0 to the key bytes
+//! key_offs   (rows + 1) × u32, from 0 to the key bytes, only when a key part is a string: a
+//!            packed key is the packing's length
 //! keys       the keys as the schema's tables store them: packed when no part is a string
-//!            (`pack.rs`), else canonical (`key.rs`). A combiner's table sends its keys as
-//!            they lie, and a reducer stores them so, neither packing nor unpacking them
-//! sketches   the non-empty sketches, row by row, end to end
+//!            (`pack.rs`), else canonical (`key.rs`). A combiner sends its keys as they lie,
+//!            and a reducer stores them so, neither packing nor unpacking them
+//! sketches   States: the non-empty sketches, row by row, end to end
+//! inputs     Raw: the rows' aggregate inputs, a column at a time ([`crate::raw`])
 //! ```
 //!
 //! Nothing is compressed, in process or between Durable Objects: in process a frame is copied
 //! once. [`open`] checks a frame whole, once, so that everything after reads it without
 //! checks: every key is canonical or packs a canonical key, every state one the reducer can
-//! hold, and every sketch valid and in its place. Hashes are not checked: that would cost the
-//! hashing they save. A wrong one splits its key's group in two, and harms nothing else.
+//! hold, every sketch valid and in its place, and every input one its aggregates read.
+//! Hashes are not checked: that would cost the hashing they save. A wrong one splits its key's
+//! group in two, and harms nothing else. [`decode_rows`] reads a Raw frame's rows as the states
+//! of groups of a row each, so a reducer applies either kind as it applies a States frame.
 
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
+use crate::raw;
 use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
 
 const MAGIC: &[u8; 4] = b"V2PF";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const RANKED: u8 = 1;
+const RAW: u8 = 2;
 /// Header bytes: a multiple of 8, so rows start 8-aligned in a payload.
 pub const HEADER: usize = 48;
 
@@ -58,28 +67,42 @@ impl Label {
     };
 }
 
+/// What a frame's rows are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Groups' states, as a table holds them.
+    States,
+    /// A forwarding scan's rows, their aggregates' inputs as its columns hold them.
+    Raw,
+}
+
 /// A frame [`open`] has checked, and where its parts lie in its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub label: Label,
     pub passed_rows: u64,
     pub rows: usize,
+    kind: Kind,
     hashes: usize,
-    offsets: usize,
+    /// The key offsets, when a key part is a string.
+    offsets: Option<usize>,
     keys: (usize, usize),
-    sketches: (usize, usize),
+    /// A States frame's sketches, or a Raw frame's inputs.
+    tail: (usize, usize),
 }
 
 impl Header {
-    /// The frame's keys, which its key offsets index, as its schema's tables store them
-    /// ([`Schema::packing`]).
+    /// The frame's keys, as its schema's tables store them ([`Schema::packing`]).
     pub fn keys<'a>(&self, payload: &'a [u8]) -> &'a [u8] {
         &payload[self.keys.0..self.keys.1]
     }
 
-    /// The frame's sketches, where its rows' sketch slots point.
+    /// The frame's sketches, where its rows' sketch slots point: none in a Raw frame.
     pub fn sketches<'a>(&self, payload: &'a [u8]) -> &'a [u8] {
-        &payload[self.sketches.0..self.sketches.1]
+        match self.kind {
+            Kind::States => &payload[self.tail.0..self.tail.1],
+            Kind::Raw => &[],
+        }
     }
 }
 
@@ -102,6 +125,9 @@ pub enum DecodeError {
     State,
     /// A sketch that is not a valid one, or sketches that do not lie end to end in row order.
     Sketch,
+    /// A Raw frame's inputs that are not its aggregates': an aggregate reading a column of a
+    /// kind it cannot, a column no aggregate reads, or columns that are not the bytes left.
+    Inputs,
 }
 
 /// Frames sent or taken: how many, their rows and bytes, and the smallest and largest.
@@ -141,18 +167,49 @@ impl FrameStats {
     }
 }
 
-/// The payload bytes of a frame of `rows` rows of `schema`, with `key_bytes` of keys and
+/// The payload bytes of a States frame of `rows` rows of `schema`, with `key_bytes` of keys and
 /// `sketch_bytes` of sketches.
 pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize) -> usize {
-    HEADER + rows * 8 * (schema.row_words() + 1) + 4 * (rows + 1) + key_bytes + sketch_bytes
+    HEADER + rows * 8 * schema.row_words() + keyed_bytes(schema, rows, key_bytes) + sketch_bytes
 }
 
-/// The least frame bytes, header included, of any writer of `schema`: one group with no string
-/// values and its sketches at their largest, which no writer can cut. A host sizes the slots
-/// frames are written into from it.
+/// The payload bytes of a Raw frame of `rows` rows of `schema`, with `key_bytes` of keys and
+/// `input_bytes` of inputs.
+pub(crate) fn raw_bytes(
+    schema: &Schema,
+    rows: usize,
+    key_bytes: usize,
+    input_bytes: usize,
+) -> usize {
+    HEADER + keyed_bytes(schema, rows, key_bytes) + input_bytes
+}
+
+/// The bytes of `rows` keys' hashes, their offsets when a key part is a string, and
+/// `key_bytes` of keys.
+fn keyed_bytes(schema: &Schema, rows: usize, key_bytes: usize) -> usize {
+    8 * rows + offsets_bytes(schema, rows) + key_bytes
+}
+
+fn offsets_bytes(schema: &Schema, rows: usize) -> usize {
+    match schema.packing() {
+        Packing::Fixed(_) => 0,
+        Packing::Canonical => 4 * (rows + 1),
+    }
+}
+
+/// The most payload bytes a frame of one row of `schema` with `key_bytes` of key takes: a States
+/// frame's with its sketches at their largest, or a Raw frame's with its inputs at theirs.
+pub fn one_row_bytes(schema: &Schema, key_bytes: usize) -> usize {
+    let states = bytes(schema, 1, key_bytes, schema.max_sketch_bytes());
+    let raw = raw_bytes(schema, 1, key_bytes, raw::max_bytes(schema.aggs(), 1));
+    states.max(raw)
+}
+
+/// The least frame bytes, header included, of any writer of `schema`: one row with no string
+/// values, at its largest, which no writer can cut. A host sizes the slots frames are written
+/// into from it.
 pub fn least_bytes(schema: &Schema) -> usize {
-    let key = schema.min_stored_key_bytes();
-    HEADER_BYTES + bytes(schema, 1, key, schema.max_sketch_bytes())
+    HEADER_BYTES + one_row_bytes(schema, schema.min_stored_key_bytes())
 }
 
 /// Whether such a frame fits a payload of `payload` bytes, at most [`MAX_PAYLOAD`].
@@ -166,11 +223,13 @@ pub fn fits(
     bytes(schema, rows, key_bytes, sketch_bytes) <= payload
 }
 
-/// The most rows a frame of `schema` holds in `payload` bytes: each with a shortest key and no
-/// sketches.
+/// The most rows a States frame of `schema` holds in `payload` bytes: each with a shortest key
+/// and no sketches. A Raw frame may hold more; a reducer decodes a frame in slices of at most
+/// this many rows.
 pub fn max_rows(schema: &Schema, payload: usize) -> usize {
-    let row = 8 * (schema.row_words() + 1) + 4 + schema.min_stored_key_bytes();
-    payload.saturating_sub(HEADER + 4) / row
+    let row = 8 * schema.row_words() + keyed_bytes(schema, 1, schema.min_stored_key_bytes())
+        - offsets_bytes(schema, 0);
+    payload.saturating_sub(HEADER + offsets_bytes(schema, 0)) / row
 }
 
 /// The sketch bytes `row`, whose sketches are in `sketches`, adds to a frame: its non-empty
@@ -327,35 +386,11 @@ pub fn encode(
     let len = bytes(schema, n, key_len, sketch_bytes);
     debug_assert!(len <= MAX_PAYLOAD);
     let p = &mut out[HEADER_BYTES..][..len];
-    p[..4].copy_from_slice(MAGIC);
-    p[4] = VERSION;
-    p[5] = if label.ranked { RANKED } else { 0 };
-    p[6..8].fill(0);
-    p[8..16].copy_from_slice(&fingerprint(schema).to_le_bytes());
-    p[16..20].copy_from_slice(&label.limit.to_le_bytes());
-    p[20..24].copy_from_slice(&label.offset.to_le_bytes());
-    p[24..32].copy_from_slice(&passed.to_le_bytes());
-    for (at, value) in [(32, n), (36, key_len), (40, sketch_bytes)] {
-        // Within a payload, so each fits a `u32`.
-        p[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
-    }
-    p[44..48].fill(0);
+    let flags = if label.ranked { RANKED } else { 0 };
+    put_header(p, schema, flags, label, passed, [n, key_len, sketch_bytes]);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
-    let (hash_bytes, rest) = rest.split_at_mut(8 * n);
-    let (offset_bytes, rest) = rest.split_at_mut(4 * (n + 1));
-    for (i, h) in hash_bytes.chunks_exact_mut(8).enumerate() {
-        h.copy_from_slice(&rows.hash(i).to_le_bytes());
-    }
-    let (key_bytes, sketch_out) = rest.split_at_mut(key_len);
-    let mut end = 0;
-    offset_bytes[..4].fill(0);
-    for (i, o) in offset_bytes[4..].chunks_exact_mut(4).enumerate() {
-        let key = rows.key(i);
-        key_bytes[end..end + key.len()].copy_from_slice(key);
-        end += key.len();
-        // Within a payload.
-        o.copy_from_slice(&(end as u32).to_le_bytes());
-    }
+    let keyed = put_keys(rest, schema, n, |i| (rows.key(i), rows.hash(i)));
+    let sketch_out = &mut rest[keyed..];
     let mut at = 0;
     let mut words = row_bytes.chunks_exact_mut(8);
     for i in 0..n {
@@ -386,22 +421,123 @@ pub fn encode(
     HEADER_BYTES + len
 }
 
+/// Write the header of a frame of `schema` at the start of `p`: `counts` are its rows, key
+/// bytes, and sketch or input bytes.
+fn put_header(
+    p: &mut [u8],
+    schema: &Schema,
+    flags: u8,
+    label: Label,
+    passed: u64,
+    counts: [usize; 3],
+) {
+    p[..4].copy_from_slice(MAGIC);
+    p[4] = VERSION;
+    p[5] = flags;
+    p[6..8].fill(0);
+    p[8..16].copy_from_slice(&fingerprint(schema).to_le_bytes());
+    p[16..20].copy_from_slice(&label.limit.to_le_bytes());
+    p[20..24].copy_from_slice(&label.offset.to_le_bytes());
+    p[24..32].copy_from_slice(&passed.to_le_bytes());
+    for (at, value) in [32, 36, 40].into_iter().zip(counts) {
+        // Within a payload, so each fits a `u32`.
+        p[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+    }
+    p[44..48].fill(0);
+}
+
+/// Write `n` keys' hashes, offsets when a key part is a string, and keys at the start of `out`,
+/// `keyed(i)` being key `i`, as `schema` stores it, and its hash. Returns the bytes.
+fn put_keys<'k>(
+    out: &mut [u8],
+    schema: &Schema,
+    n: usize,
+    keyed: impl Fn(usize) -> (&'k [u8], u64),
+) -> usize {
+    let (hash_bytes, rest) = out.split_at_mut(8 * n);
+    for (i, h) in hash_bytes.chunks_exact_mut(8).enumerate() {
+        h.copy_from_slice(&keyed(i).1.to_le_bytes());
+    }
+    let (offset_bytes, key_bytes) = rest.split_at_mut(offsets_bytes(schema, n));
+    let mut end = 0;
+    for i in 0..n {
+        let key = keyed(i).0;
+        key_bytes[end..end + key.len()].copy_from_slice(key);
+        end += key.len();
+    }
+    if !offset_bytes.is_empty() {
+        let (mut at, mut offsets) = (0, offset_bytes.chunks_exact_mut(4));
+        for o in offsets.by_ref().take(1) {
+            o.fill(0);
+        }
+        for (i, o) in offsets.enumerate() {
+            at += keyed(i).0.len();
+            // Within a payload.
+            o.copy_from_slice(&(at as u32).to_le_bytes());
+        }
+    }
+    8 * n + offset_bytes.len() + end
+}
+
+/// Write the `n` forwarded rows a Raw frame of `schema` holds at the start of `out`,
+/// `keyed(i)` being key `i`, as `schema` stores it, and its hash, and their inputs as `inputs`
+/// writes them, `input_bytes` long ([`crate::raw::Shape::write`]). Returns its length.
+pub(crate) fn encode_raw<'k>(
+    out: &mut [u8],
+    schema: &Schema,
+    passed: u64,
+    n: usize,
+    keyed: impl Fn(usize) -> (&'k [u8], u64),
+    input_bytes: usize,
+    inputs: impl FnOnce(&mut [u8]) -> usize,
+) -> usize {
+    let key_len = (0..n).map(|i| keyed(i).0.len()).sum();
+    let len = raw_bytes(schema, n, key_len, input_bytes);
+    debug_assert!(len <= MAX_PAYLOAD);
+    let p = &mut out[HEADER_BYTES..][..len];
+    put_header(
+        p,
+        schema,
+        RAW,
+        Label::NONE,
+        passed,
+        [n, key_len, input_bytes],
+    );
+    let at = HEADER + put_keys(&mut p[HEADER..], schema, n, keyed);
+    let written = inputs(&mut p[at..]);
+    debug_assert_eq!(written, input_bytes);
+    write_header(out, FrameKind::Partial, len);
+    HEADER_BYTES + len
+}
+
 /// Check `payload` whole as a frame of `schema`, and say where its parts lie.
 pub fn open(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     let header = read_header(payload, schema)?;
     check_keys(payload, schema, &header)?;
-    check_rows(payload, schema, &header)?;
+    match header.kind {
+        Kind::States => check_rows(payload, schema, &header),
+        Kind::Raw => match raw::check(
+            &payload[header.tail.0..header.tail.1],
+            header.rows,
+            schema.aggs(),
+        ) {
+            true => Ok(()),
+            false => Err(DecodeError::Inputs),
+        },
+    }?;
     Ok(header)
 }
 
 /// Every key's offsets, from 0 to the keys' length and in order, and every key one the
 /// schema's tables store: packed ([`check_packed_keys`]), or canonical and at most the longest.
 fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), DecodeError> {
-    if let Packing::Fixed(fixed) = schema.packing() {
-        return check_packed_keys(payload, schema, fixed, header);
-    }
+    let at = match (schema.packing(), header.offsets) {
+        (Packing::Fixed(fixed), _) => return check_packed_keys(payload, schema, fixed, header),
+        (Packing::Canonical, Some(at)) => at,
+        (Packing::Canonical, None) => return Err(DecodeError::Offsets),
+    };
     let keys = header.keys(payload);
-    let mut offsets = payload[header.offsets..header.keys.0]
+    let mut offsets = payload[at..header.keys.0]
         .chunks_exact(4)
         .map(|b| le_u32(b, 0) as usize);
     let last = le_u32(payload, header.keys.0 - 4) as usize;
@@ -432,12 +568,7 @@ fn check_packed_keys(
     header: &Header,
 ) -> Result<(), DecodeError> {
     let (keys, w) = (header.keys(payload), fixed.key_len());
-    let offsets = payload[header.offsets..header.keys.0].chunks_exact(4);
-    if keys.len() != header.rows * w
-        || offsets
-            .enumerate()
-            .any(|(i, b)| le_u32(b, 0) as usize != i * w)
-    {
+    if keys.len() != header.rows * w {
         return Err(DecodeError::Offsets);
     }
     if schema.float_keys() | schema.proofs().nullable_keys == 0 {
@@ -474,27 +605,39 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     }
     let zeros = payload[6..8] == [0, 0] && payload[44..48] == [0; 4];
     let flags = payload[5];
-    if &payload[..4] != MAGIC || payload[4] != VERSION || flags & !RANKED != 0 || !zeros {
+    let kind = match flags {
+        0 | RANKED => Kind::States,
+        RAW => Kind::Raw,
+        _ => return Err(DecodeError::Header),
+    };
+    if &payload[..4] != MAGIC || payload[4] != VERSION || !zeros {
         return Err(DecodeError::Header);
     }
     if le_u64(payload, 8) != fingerprint(schema) {
         return Err(DecodeError::Schema);
     }
     let count = |at| le_u32(payload, at) as usize;
-    let (rows, key_bytes, sketch_bytes) = (count(32), count(36), count(40));
+    let (rows, key_bytes, tail_bytes) = (count(32), count(36), count(40));
     // Each count is below a payload's length, unless the length check below fails anyway: a
     // payload is far shorter than `usize::MAX / 8` of anything.
-    if [rows, key_bytes, sketch_bytes]
+    let length = match kind {
+        Kind::States => bytes(schema, rows, key_bytes, tail_bytes),
+        Kind::Raw => raw_bytes(schema, rows, key_bytes, tail_bytes),
+    };
+    if [rows, key_bytes, tail_bytes]
         .iter()
         .any(|&c| c > payload.len())
-        || bytes(schema, rows, key_bytes, sketch_bytes) != payload.len()
+        || length != payload.len()
     {
         return Err(DecodeError::Length);
     }
-    let hashes = HEADER + 8 * schema.row_words() * rows;
+    let hashes = match kind {
+        Kind::States => HEADER + 8 * schema.row_words() * rows,
+        Kind::Raw => HEADER,
+    };
     let offsets = hashes + 8 * rows;
-    let keys = offsets + 4 * (rows + 1);
-    let sketches = keys + key_bytes;
+    let keys = offsets + offsets_bytes(schema, rows);
+    let tail = keys + key_bytes;
     Ok(Header {
         label: Label {
             limit: le_u32(payload, 16),
@@ -503,10 +646,11 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
         },
         passed_rows: le_u64(payload, 24),
         rows,
+        kind,
         hashes,
-        offsets,
-        keys: (keys, sketches),
-        sketches: (sketches, payload.len()),
+        offsets: (keys > offsets).then_some(offsets),
+        keys: (keys, tail),
+        tail: (tail, payload.len()),
     })
 }
 
@@ -560,7 +704,8 @@ fn sketch_end(sketches: &[u8], slot: u64, at: usize) -> Result<usize, DecodeErro
 
 /// Copy rows `rows` of `payload`, which [`open`] accepted as `header`: their key offsets into
 /// the frame's keys ([`Header::keys`]) to `key_offsets`, their keys' hashes to `hashes`, and
-/// their words to `out`.
+/// their states to `out`: a Raw frame's rows as the states of groups of a row each
+/// ([`raw::decode`]).
 pub fn decode_rows(
     payload: &[u8],
     schema: &Schema,
@@ -575,13 +720,34 @@ pub fn decode_rows(
     for (h, b) in hashes.iter_mut().zip(hash_bytes.chunks_exact(8)) {
         *h = le_u64(b, 0);
     }
-    let offsets = &payload[header.offsets + 4 * rows.start..][..4 * (rows.len() + 1)];
-    for (o, b) in key_offsets.iter_mut().zip(offsets.chunks_exact(4)) {
-        *o = le_u32(b, 0);
+    let key_offsets = &mut key_offsets[..=rows.len()];
+    match (header.offsets, schema.packing()) {
+        (Some(at), _) => {
+            let offsets = &payload[at + 4 * rows.start..][..4 * (rows.len() + 1)];
+            for (o, b) in key_offsets.iter_mut().zip(offsets.chunks_exact(4)) {
+                *o = le_u32(b, 0);
+            }
+        }
+        (None, Packing::Fixed(fixed)) => {
+            for (o, i) in key_offsets.iter_mut().zip(rows.start..) {
+                // Within a payload.
+                *o = (i * fixed.key_len()) as u32;
+            }
+        }
+        // `open` refuses canonical keys without their offsets.
+        (None, Packing::Canonical) => {}
     }
-    let words = &payload[HEADER + 8 * rw * rows.start..][..8 * rw * rows.len()];
-    for (w, b) in out.iter_mut().zip(words.chunks_exact(8)) {
-        *w = le_u64(b, 0);
+    match header.kind {
+        Kind::States => {
+            let words = &payload[HEADER + 8 * rw * rows.start..][..8 * rw * rows.len()];
+            for (w, b) in out.iter_mut().zip(words.chunks_exact(8)) {
+                *w = le_u64(b, 0);
+            }
+        }
+        Kind::Raw => {
+            let inputs = &payload[header.tail.0..header.tail.1];
+            raw::decode(inputs, header.rows, schema.aggs(), rows, out);
+        }
     }
 }
 

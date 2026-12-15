@@ -1234,9 +1234,12 @@ fn the_table_is_counted_at_its_fullest_and_once_dropped() {
             live: order
         }
     );
-    // Everything `bytes_for` counts but the partitions' starts, a forwarded row and the list
-    // of the table's columns.
-    let rest = 4 * (3 + 1) + 8 * s.row_words() as u64 + s.columns().heap_bytes() as u64;
+    // Everything `bytes_for` counts but the partitions' starts, a group's row, the list of
+    // the table's columns, and how a Raw frame's inputs are laid out.
+    let rest = 4 * (3 + 1)
+        + 8 * s.row_words() as u64
+        + s.columns().heap_bytes() as u64
+        + crate::raw::Shape::bytes_for(s.aggs().len()) as u64;
     assert_eq!(
         table.total().allocated + rest,
         Combiner::bytes_for(&local).unwrap() as u64

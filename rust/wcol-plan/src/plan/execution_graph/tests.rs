@@ -694,6 +694,34 @@ fn having_goes_where_groups_are_whole() {
 }
 
 #[test]
+fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
+    let bound = Some(wcol_aggregate::CountBound {
+        aggregate: 1,
+        min: 3,
+        max: u64::MAX,
+    });
+    // One family: each reducer drops the groups HAVING does, and a shard writes the rest.
+    let sql = "SELECT a, COUNT(DISTINCT b), COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2";
+    let one = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2";
+    let (exec, _) = built(one, 2, Some(4096));
+    assert_eq!(finalisers(&exec).len(), 2);
+    assert!(graph_tasks(&exec).iter().all(|task| match &task.program {
+        TaskProgram::Reducer(reducer) => reducer.having.is_some(),
+        TaskProgram::Finaliser(finaliser) => finaliser.input == FinaliseInput::Stream,
+        _ => true,
+    }));
+    // Two families: no partition holds its groups whole before the merge, so one finaliser
+    // merges them, keeps those HAVING does, and writes them.
+    let (exec, _) = built(sql, 2, Some(4096));
+    let exports = finalisers(&exec);
+    assert_eq!(exports.len(), 1);
+    assert!(matches!(
+        exports[0].input,
+        FinaliseInput::Merge { having, .. } if having == bound
+    ));
+}
+
+#[test]
 fn whole_group_distinct_is_ranked_on_reducers() {
     // Q13 on the hits sample: each phrase is whole on one reducer, so the reducers rank its
     // distinct count; without a rank they would send every phrase.

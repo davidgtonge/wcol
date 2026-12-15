@@ -366,8 +366,10 @@ pub(crate) fn build_hash_graph(
     };
     // A shard per partition, written from that partition alone, needs whole groups there. An
     // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
-    // added by the one merging finaliser below.
-    if hash_parquet_shard_export(&steps, root_output) && keys == aggregate.0 {
+    // added by the one merging finaliser below. So is a HAVING the reducers cannot apply, as
+    // only that finaliser sees each group whole.
+    let shards = keys == aggregate.0 && (whole || having.is_none());
+    if hash_parquet_shard_export(&steps, root_output) && shards {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
             let program = v2_finaliser(family_count, FinaliseInput::Stream)?;

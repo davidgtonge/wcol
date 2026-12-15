@@ -833,6 +833,25 @@ mod tests {
     }
 
     #[test]
+    fn a_query_groups_by_at_most_max_group_keys_keys() {
+        let keys = |n: usize| {
+            let keys: Vec<String> = (1..=n).map(|k| format!("Income + {k}")).collect();
+            let keys = keys.join(", ");
+            format!("SELECT {keys}, COUNT(*) FROM hits GROUP BY {keys}")
+        };
+        assert_eq!(
+            plan(&keys(MAX_GROUP_KEYS))
+                .unwrap()
+                .aggregate()
+                .unwrap()
+                .group_by
+                .len(),
+            MAX_GROUP_KEYS
+        );
+        assert!(plan(&keys(MAX_GROUP_KEYS + 1)).is_err());
+    }
+
+    #[test]
     fn a_computed_column_takes_arguments_of_its_type() {
         for sql in [
             "SELECT length(Income), COUNT(*) FROM hits GROUP BY length(Income)",

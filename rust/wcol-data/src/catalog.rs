@@ -18,5 +18,7 @@ pub struct CatalogColumn {
     pub max_rep: u8,
 }
 
-/// Most `GROUP BY` columns a running aggregate may have, including a hidden `COUNT(DISTINCT)` key.
-pub const MAX_GROUP_KEYS: usize = 4;
+/// Most `GROUP BY` columns a query may have. A group's key parts are a 32-bit mask in the
+/// combiner's and the reducer's schema (`wcol-aggregate`'s `Schema`), and a
+/// `COUNT(DISTINCT)` adds its column as one more part.
+pub const MAX_GROUP_KEYS: usize = 31;

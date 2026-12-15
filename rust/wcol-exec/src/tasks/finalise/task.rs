@@ -14,9 +14,9 @@
 //!   slot's rows sent as it lands. A sort holds them all, and so does a late read's
 //!   join. With no producers the tail ends as the task opens.
 
+use wcol_aggregate::frame;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
-use wcol_aggregate::table::Batch;
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
@@ -267,7 +267,7 @@ impl Merge {
     pub(crate) fn offer(
         values: &mut FinalValues,
         tail: &mut Tail,
-        groups: Batch<'_>,
+        groups: impl frame::Rows,
     ) -> Result<bool, FinaliseError> {
         if tail.sink.pending_port().is_some() {
             return Ok(false);

@@ -846,7 +846,7 @@ impl StreamPoolSession {
         max_work: usize,
     ) -> (u32, bool) {
         let out = &mut outputs[0];
-        let to_port = |frame: &OutputFrame| {
+        let to_port = |frame: &mut OutputFrame| {
             let written = out.len;
             let Some(room) = out.room() else {
                 return Ok(false);
@@ -882,7 +882,7 @@ impl StreamPoolSession {
         error: &mut Option<WcolError>,
         task: &mut ReduceTask,
         max_work: usize,
-        mut output: impl FnMut(&OutputFrame) -> WcolResult<bool>,
+        mut output: impl FnMut(&mut OutputFrame) -> WcolResult<bool>,
     ) -> (u32, bool) {
         use wcol_aggregate::{step, Action, Event};
         let mut work = 0;
@@ -911,9 +911,9 @@ impl StreamPoolSession {
                         }
                     })
                 }
-                Action::Output { op, frame } => {
+                Action::Output { op, mut frame } => {
                     let started = tick();
-                    let took = output(&frame);
+                    let took = output(&mut frame);
                     task.output_ns += since(started);
                     took.inspect(|&took| {
                         if took {
@@ -998,7 +998,7 @@ impl StreamPoolSession {
                         // The finaliser reads each frame's groups where the reducer staged them,
                         // and refuses a frame while the tail's rows wait for room in port 0.
                         let (values, tail) = (&mut m.values, &mut f.tail);
-                        let keep = |frame: &OutputFrame| match frame.groups() {
+                        let keep = |frame: &mut OutputFrame| match frame.groups() {
                             Some(groups) => {
                                 crate::tasks::finalise::Merge::offer(values, tail, groups)
                                     .map_err(WcolError::from)

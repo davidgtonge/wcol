@@ -30,12 +30,11 @@
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame;
-use wcol_aggregate::frame::DecodeError;
+use wcol_aggregate::frame::{DecodeError, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::sketch;
 use wcol_aggregate::stream::MAX_PAYLOAD;
-use wcol_aggregate::table::Batch;
 
 use crate::kernels::sort::{
     cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
@@ -189,17 +188,17 @@ impl FinalValues {
         self.push_groups(frame.groups())
     }
 
-    /// `groups`, of the schema, read where they lie: a decoded frame's, or those a reducer has
-    /// staged for its next frame. Their keys are as the schema's tables store them.
-    pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
+    /// `groups`, of the schema, read where they lie: a decoded frame's, or those of a reducer's
+    /// output frame. Their keys are as the schema's tables store them.
+    pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
         let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
         let rows = if self.streams() {
-            let window = |at: usize| at.saturating_sub(self.landed).min(groups.len());
+            let window = |at: usize| at.saturating_sub(self.landed).min(groups.count());
             let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
-            self.landed = self.landed.saturating_add(groups.len());
+            self.landed = self.landed.saturating_add(groups.count());
             rows
         } else {
-            0..groups.len()
+            0..groups.count()
         };
         for row in rows {
             let schema = &self.schema;
@@ -208,10 +207,10 @@ impl FinalValues {
             for (part, column) in read_key(schema, key).zip(keys.iter_mut()) {
                 push_part(column, part)?;
             }
-            let words = &groups.rows[row * rw..][..rw];
+            let (words, sketches) = groups.row(row, rw);
             let cells = agg::spans(schema.aggs()).zip(schema.specs());
             for (((g, span), spec), column) in cells.zip(aggregates.iter_mut()) {
-                push_state(column, g, spec.kind, &words[span], groups.sketches)?;
+                push_state(column, g, spec.kind, &words[span], sketches)?;
             }
             self.rows += 1;
             let last = self.rows - 1;

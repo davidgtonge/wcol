@@ -1,7 +1,7 @@
 use super::*;
 use crate::agg::State;
 use crate::pack::{CANONICAL, MAX_FIXED};
-use crate::schema::{put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::schema::{key_hash, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{DENSE, SPARSE};
 use crate::stream::MAX_FRAME;
 use crate::testutil::{spec, Groups};

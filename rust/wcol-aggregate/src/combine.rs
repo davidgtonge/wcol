@@ -787,7 +787,7 @@ impl Combiner {
                 return Err(CombineError::Internal("a forwarded drain without its rows"));
             }
         };
-        let n = frame::fitting(schema, self.config.frame_bytes - HEADER_BYTES, &mut run);
+        let (n, _) = frame::fitting(schema, self.config.frame_bytes - HEADER_BYTES, &mut run);
         if n == 0 {
             return Err(CombineError::Internal(
                 "a group does not fit an empty frame",

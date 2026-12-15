@@ -28,7 +28,7 @@ use core::ops::Range;
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
-use crate::schema::{fnv, is_canonical_key, key_hash, packed_key_check, Schema};
+use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
@@ -194,18 +194,17 @@ pub struct Staged<'a> {
     pub packing: &'a Packing,
 }
 
-/// Add the group `key`, `row` (its sketches in `sketches`) to `frame`, which holds `n` rows of
-/// `schema`, when a frame of one more row still [`fits`] `payload`. The key goes as `schema`'s
-/// tables store it, and is hashed here: a staged key comes from a spill run, which keeps no
-/// hash, or a folded pair's group. `Ok(false)`, with nothing changed, when it does not. The
-/// buffers hold such a frame's most rows, keys and sketches, so whatever fits the frame fits
+/// Add the group of `key` and its hash, and `row` (its sketches in `sketches`), to `frame`,
+/// which holds `n` rows of `schema`, when a frame of one more row still [`fits`] `payload`. The
+/// key goes as `schema`'s tables store it. `Ok(false)`, with nothing changed, when it does not.
+/// The buffers hold such a frame's most rows, keys and sketches, so whatever fits the frame fits
 /// them; `Full` means they do not.
 pub fn stage(
     schema: &Schema,
     payload: usize,
     frame: &mut Staged,
     n: usize,
-    key: &[u8],
+    (key, hash): (&[u8], u64),
     row: &[u64],
     sketches: &[u8],
 ) -> Result<bool, sketch::Full> {
@@ -221,7 +220,7 @@ pub fn stage(
         return Ok(false);
     }
     stored.store(frame.packing, key, &mut frame.keys[start..]);
-    frame.hashes[n] = key_hash(schema, stored, &frame.keys[start..end]);
+    frame.hashes[n] = hash;
     // `end` is within a payload.
     frame.key_offsets[n + 1] = end as u32;
     let rw = schema.row_words();
@@ -245,6 +244,24 @@ pub trait Rows {
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]);
 }
 
+impl<R: Rows + ?Sized> Rows for &mut R {
+    fn count(&self) -> usize {
+        R::count(self)
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        R::key(self, i)
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        R::hash(self, i)
+    }
+
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
+        R::row(self, i, words)
+    }
+}
+
 impl Rows for Batch<'_> {
     fn count(&self) -> usize {
         Batch::len(self)
@@ -263,22 +280,26 @@ impl Rows for Batch<'_> {
     }
 }
 
-/// How many of `rows`, from the first, one frame of `schema` holds in `payload` bytes: the
-/// layout a frame is then written to, decided before any byte is.
-pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
+/// How many of `rows`, from the first, one frame of `schema` holds in `payload` bytes, and that
+/// frame's payload bytes: the layout a frame is then written to, decided before any byte is.
+pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> (usize, usize) {
     let (sketched, rw) = (has_sketches(schema), schema.row_words());
     let (mut keys, mut sketches) = (0, 0);
     for n in 0..rows.count() {
-        keys += rows.key(n).len();
-        if sketched {
-            let (row, arena) = rows.row(n, rw);
-            sketches += row_sketch_bytes(schema, row, arena);
+        let key = rows.key(n).len();
+        let sketch = match sketched {
+            true => {
+                let (row, arena) = rows.row(n, rw);
+                row_sketch_bytes(schema, row, arena)
+            }
+            false => 0,
+        };
+        if !fits(schema, payload, n + 1, keys + key, sketches + sketch) {
+            return (n, bytes(schema, n, keys, sketches));
         }
-        if !fits(schema, payload, n + 1, keys, sketches) {
-            return n;
-        }
+        (keys, sketches) = (keys + key, sketches + sketch);
     }
-    rows.count()
+    (rows.count(), bytes(schema, rows.count(), keys, sketches))
 }
 
 /// Write `rows`, groups of `schema` that [`fits`] one frame, as a Partial frame at the start of

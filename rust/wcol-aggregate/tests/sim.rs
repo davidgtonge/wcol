@@ -609,7 +609,13 @@ enum Request {
 }
 
 impl Request {
-    fn of(action: &Action) -> Option<Self> {
+    fn of(action: &mut Action) -> Option<Self> {
+        if let Action::Output { op, frame } = action {
+            return Some(Request::Output {
+                op: *op,
+                bytes: encoded(frame),
+            });
+        }
         Some(match *action {
             Action::Write { op, run, bytes } => Request::Write {
                 op,
@@ -628,10 +634,6 @@ impl Request {
                 offset,
                 len: buf.len(),
             },
-            Action::Output { op, frame } => Request::Output {
-                op,
-                bytes: encoded(frame),
-            },
             Action::Seal { op, run } => Request::Seal { op, run },
             Action::Grow {
                 op,
@@ -642,7 +644,9 @@ impl Request {
                 extra: extra_bytes,
                 temporary: temporary_bytes,
             },
-            Action::NeedInput | Action::Finished | Action::Failed(_) => return None,
+            Action::Output { .. } | Action::NeedInput | Action::Finished | Action::Failed(_) => {
+                return None
+            }
         })
     }
 
@@ -658,7 +662,7 @@ impl Request {
 }
 
 /// `frame` encoded, as a host writes it into its slot.
-fn encoded(frame: OutputFrame) -> Vec<u8> {
+fn encoded(frame: &mut OutputFrame) -> Vec<u8> {
     let mut bytes = vec![0; frame.bytes()];
     frame.write(&mut bytes);
     bytes
@@ -953,7 +957,7 @@ fn host_run(
         held += std::mem::take(&mut host.carries);
         let before = live_bytes();
         reset_peak();
-        let action = step(&mut r, event);
+        let mut action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
         let budget = floor + granted + std::mem::take(&mut lent);
         held += live_bytes() - before;
@@ -965,7 +969,7 @@ fn host_run(
             kept,
         });
         (stats.peak, stats.held) = (stats.peak.max(peak), held);
-        let Some(request) = Request::of(&action) else {
+        let Some(request) = Request::of(&mut action) else {
             assert!(
                 unanswered.is_none(),
                 "dropped {unanswered:?} for {action:?}"
@@ -1084,7 +1088,7 @@ fn host_run(
                 buf.copy_from_slice(&runs[&run][offset..offset + buf.len()]);
                 stats.reads += 1;
             }
-            Action::Output { frame, .. } => out.extend_from_slice(&encoded(frame)),
+            Action::Output { mut frame, .. } => out.extend_from_slice(&encoded(&mut frame)),
             Action::Seal { run, .. } => {
                 let bytes = runs.get_mut(&run).expect("sealed an unwritten run");
                 tamper(run, bytes, &writes[&run]);
@@ -1406,6 +1410,109 @@ fn a_block_read_from_an_earlier_offset_fails_the_reducer() {
         }
     };
     assert_eq!(attempt(replay).err(), Some(Error::CorruptRun(0)));
+}
+
+/// Assert each group of `bytes`, a reducer's output frames written in `schema`, carries its
+/// key's hash: the next reducer finds the group by it, and hashes nothing again.
+fn assert_hashes_carried(schema: &Schema, bytes: &[u8], case: &str) {
+    for (kind, len, at) in output_frames(bytes) {
+        if kind != FRAME_PARTIAL {
+            continue;
+        }
+        let payload = &bytes[at + HEADER_BYTES..][..len];
+        let header = frame::open(payload, schema).unwrap();
+        let n = header.rows;
+        let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+        let mut rows = vec![0; n * schema.row_words()];
+        frame::decode_rows(
+            payload,
+            schema,
+            &header,
+            0..n,
+            &mut offsets,
+            &mut hashes,
+            &mut rows,
+        );
+        let keys = header.keys(payload);
+        for (i, &hash) in hashes.iter().enumerate() {
+            let mut canonical = [0; wcol_aggregate::pack::MAX_FIXED];
+            let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+            let key = schema.packing().unpack(stored, &mut canonical);
+            assert_eq!(hash, canonical_hash(schema, key), "{case}: group {i}");
+        }
+    }
+}
+
+/// Each frame of `bytes`: its kind, payload length, and where it starts.
+fn output_frames(bytes: &[u8]) -> impl Iterator<Item = (u8, usize, usize)> + '_ {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        let header = bytes.get(at..at + HEADER_BYTES)?;
+        let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let frame = (header[5], len, at);
+        at += HEADER_BYTES + len;
+        Some(frame)
+    })
+}
+
+#[test]
+fn output_frames_carry_each_groups_hash_resident_or_spilled() {
+    // A group sent straight from the table carries the hash it arrived with, padded or not; a
+    // group folded from pairs, or kept by a rank's round over them, its own group's hash.
+    let mut rng = Rng(91);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let (stream, _) = input(&mut rng, keys, 3, 200, 300);
+        let (schema, lacked) = (
+            keys.schema(),
+            AggSpec {
+                kind: 2,
+                column: 9,
+                agg: Agg::SumInt,
+            },
+        );
+        let specs = [vec![lacked], schema.specs().to_vec()].concat();
+        let union = Schema::new(
+            schema.key_parts(),
+            schema.float_keys(),
+            schema.string_keys(),
+            specs,
+        )
+        .unwrap();
+        for (groups, emit) in [(100_000, None), (20, None), (20, Some(union))] {
+            let c = Config {
+                emit: emit.clone(),
+                ..config(schema.clone(), 1, groups, 64)
+            };
+            let written = emit.unwrap_or(schema.clone());
+            let (out, _) = run(c, vec![stream.clone()], 3, 1_000, NEVER).unwrap();
+            assert_hashes_carried(&written, &out, &format!("{keys:?}, {groups} groups"));
+        }
+    }
+    let top = Limit {
+        fetch: Some(10),
+        rank: Some(0),
+        ..Limit::default()
+    };
+    for pairs in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings] {
+        let snaps = (0..3).map(|_| distinct_snapshot(&mut rng, pairs, 150, 40, 30));
+        let (stream, _) = stream_of(&pairs.schema(), snaps.collect());
+        for (groups, limit) in [
+            (100_000, Limit::default()),
+            (40, Limit::default()),
+            (40, top.clone()),
+        ] {
+            if limit.rank.is_some() && pairs.groups().is_none() {
+                continue;
+            }
+            let c = Config {
+                limit,
+                ..config(pairs.schema(), 1, groups, 1)
+            };
+            let (out, _) = run(c, vec![stream.clone()], 4, 2_000, NEVER).unwrap();
+            let case = format!("{pairs:?}, {groups} groups");
+            assert_hashes_carried(pairs.schema().output(), &out, &case);
+        }
+    }
 }
 
 #[test]

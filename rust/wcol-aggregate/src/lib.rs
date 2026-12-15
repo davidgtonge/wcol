@@ -82,8 +82,9 @@ pub struct Config {
     /// whose key such a frame cannot hold fails the reducer ([`Error::KeyTooLong`]).
     pub frame_bytes: usize,
     /// The schema output frames are written in, when it is not the schema's output: one of the
-    /// same key parts, whose aggregates include the output's, matched by wire kind and column,
-    /// and are empty in every row for the rest. Reducers of one grouping key but different
+    /// same key parts, stored as the output stores them ([`Schema::packing`]), whose aggregates
+    /// include the output's, matched by wire kind and column, and are empty in every row for the
+    /// rest. Reducers of one grouping key but different
     /// aggregates pad their output to one schema, so that one finaliser reads it all.
     pub emit: Option<Schema>,
     /// Resident groups at most while receiving, a spill starting when a new group does not fit
@@ -203,22 +204,92 @@ pub enum Action<'a> {
     Failed(Error),
 }
 
-/// One output frame, held as the groups the reducer staged rather than encoded: the host
-/// encodes it where it sends it, its output slot ([`OutputFrame::write`]), or reads the groups
-/// where they lie ([`OutputFrame::groups`]). They stay put until the host completes the output.
-#[derive(Clone, Copy)]
+/// One output frame, held as its groups rather than encoded: the host encodes it where it
+/// sends it, its output slot ([`OutputFrame::write`]), or reads the groups where they lie
+/// ([`OutputFrame::groups`]). They stay put until the host completes the output.
 pub struct OutputFrame<'a> {
     bytes: usize,
     partial: Option<Partial<'a>>,
 }
 
 /// A Partial frame's groups and what its header says.
-#[derive(Clone, Copy)]
 struct Partial<'a> {
     schema: &'a Schema,
     label: frame::Label,
     passed: u64,
-    groups: Batch<'a>,
+    groups: OutputGroups<'a>,
+}
+
+/// Where an output frame's groups lie: staged by the reducer (groups folded from pairs, or a
+/// rank's kept ones), or a run of the table's own, read in place as the combiner's are.
+enum OutputGroups<'a> {
+    Staged(Batch<'a>),
+    Table(TableRows<'a>),
+}
+
+/// The table's groups `ids`, in id order: each row read out of the table's columns into `row`,
+/// and with [`Config::emit`] padded into `padded` as `from` maps its words.
+struct TableRows<'a> {
+    table: &'a GroupTable,
+    ids: core::ops::Range<usize>,
+    row: &'a mut [u64],
+    emit: Option<(&'a [Option<u32>], &'a mut [u64])>,
+}
+
+impl frame::Rows for TableRows<'_> {
+    fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        self.table.key(self.ids.start + i)
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        self.table.hash(self.ids.start + i)
+    }
+
+    fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
+        self.table.row(self.ids.start + i, self.row);
+        // Padding moves sketch slots as they are: they still point into the table's sketches.
+        match &mut self.emit {
+            Some((from, padded)) => {
+                spill::pad(from, self.row, padded);
+                (padded, self.table.sketches())
+            }
+            None => (self.row, self.table.sketches()),
+        }
+    }
+}
+
+impl frame::Rows for OutputGroups<'_> {
+    fn count(&self) -> usize {
+        match self {
+            OutputGroups::Staged(batch) => batch.count(),
+            OutputGroups::Table(rows) => rows.count(),
+        }
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        match self {
+            OutputGroups::Staged(batch) => batch.key(i),
+            OutputGroups::Table(rows) => rows.key(i),
+        }
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        match self {
+            OutputGroups::Staged(batch) => frame::Rows::hash(batch, i),
+            OutputGroups::Table(rows) => rows.hash(i),
+        }
+    }
+
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
+        match self {
+            OutputGroups::Staged(batch) => frame::Rows::row(batch, i, words),
+            OutputGroups::Table(rows) => rows.row(i, words),
+        }
+    }
 }
 
 impl<'a> OutputFrame<'a> {
@@ -233,27 +304,29 @@ impl<'a> OutputFrame<'a> {
     }
 
     /// Encode it at the start of `out`, at least [`OutputFrame::bytes`] long.
-    pub fn write(&self, out: &mut [u8]) {
-        match self.partial {
+    pub fn write(&mut self, out: &mut [u8]) {
+        match &mut self.partial {
             Some(p) => {
-                let len = frame::encode(out, p.schema, p.label, p.passed, p.groups);
+                let len = frame::encode(out, p.schema, p.label, p.passed, &mut p.groups);
                 debug_assert_eq!(len, self.bytes);
             }
             None => stream::write_header(out, FrameKind::End, 0),
         }
     }
 
-    /// A Partial frame's groups, rows of [`Config::written`]; none for the End frame.
-    pub fn groups(&self) -> Option<Batch<'a>> {
-        self.partial.map(|p| p.groups)
+    /// A Partial frame's groups, rows of [`Config::written`] read where they lie; none for the
+    /// End frame.
+    pub fn groups(&mut self) -> Option<impl frame::Rows + use<'_, 'a>> {
+        self.partial.as_mut().map(|p| &mut p.groups)
     }
 }
 
 impl std::fmt::Debug for OutputFrame<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let groups = self.partial.as_ref().map(|p| frame::Rows::count(&p.groups));
         f.debug_struct("OutputFrame")
             .field("bytes", &self.bytes)
-            .field("groups", &self.groups().map(|g| g.len()))
+            .field("groups", &groups)
             .finish()
     }
 }
@@ -324,8 +397,8 @@ pub enum Invalid {
     IoBytes,
     /// `sketch_bytes` is below twice a row's longest sketches.
     SketchBytes,
-    /// An `emit` schema of pairs, of other key parts than the output's, or lacking one of its
-    /// aggregates.
+    /// An `emit` schema of pairs, of other key parts than the output's, storing them otherwise,
+    /// or lacking one of its aggregates.
     Emit,
     /// `groups` is outside `1..u32::MAX`.
     Groups,
@@ -517,8 +590,8 @@ struct Pass {
 /// Where a pass's groups come from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// The table's groups, in `ws.order` from `next`: pairs in key order, so that each group's
-    /// pairs fold, and groups in table order.
+    /// The table's pairs, in `ws.order` from `next`: in key order, so that each group's pairs
+    /// fold.
     Table { next: usize },
     /// The groups a rank's round over the table kept, in `round`, from `next`: their records
     /// in `ws.arena` ([`rank`]).
@@ -601,8 +674,13 @@ enum Phase {
     },
     /// Reading a partition's segments back into the table ([`Reducer::rebuild`]).
     Rebuilding,
-    /// Outputting the table's groups.
+    /// Outputting the table's pairs, folded into groups, or a rank's groups kept of them.
     Outputting(Pass),
+    /// Sending the table's groups from group `next`, in id order, a frame at a time read where
+    /// they lie.
+    Sending {
+        next: usize,
+    },
     /// Sending the End frame (after an empty partial if no frame has been sent).
     Closing,
     Finished,
@@ -688,12 +766,13 @@ enum Growth {
     Blocks,
 }
 
-/// A group a pass holds while it takes contributions: its key, its row, and its sketches.
-/// When a merge finds `sketches` full, the group's sketches move to `spare`, which then holds
-/// only them, and the two swap: each holds a row's longest sketches twice, the group's and the
-/// most a merge adds, so the merge then fits.
+/// A group a pass holds while it takes contributions: its key and the key's hash, its row, and
+/// its sketches. When a merge finds `sketches` full, the group's sketches move to `spare`, which
+/// then holds only them, and the two swap: each holds a row's longest sketches twice, the
+/// group's and the most a merge adds, so the merge then fits.
 struct Group {
     key: Box<[u8]>,
+    hash: u64,
     row: Box<[u64]>,
     sketches: Arena,
     spare: Arena,
@@ -705,6 +784,7 @@ impl Group {
         let (key_bytes, words, sketches) = group_sizes(key, schema);
         Ok(Self {
             key: filled(key_bytes, 0)?,
+            hash: 0,
             row: filled(words, 0)?,
             sketches: Arena::new(sketches)?,
             spare: Arena::new(sketches)?,
@@ -732,7 +812,7 @@ struct Workspace {
     ids: Box<[u32]>,
     sink: Arena,
     /// Resident group ids, [`spill::ORDER_WORDS`] words a group: by partition while spilling,
-    /// sorted by key to output pairs, in table order to output groups.
+    /// and in the order pairs are output.
     order: Box<[u32]>,
     /// Where each partition's groups start in `order` while spilling, its segment in the run
     /// being written, and the group its pairs share.
@@ -1499,12 +1579,14 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     })
 }
 
-/// Whether `emit` pads `out` ([`Config::emit`]): groups of the same key parts, and each of
-/// `out`'s aggregates among its own.
+/// Whether `emit` pads `out` ([`Config::emit`]): groups of the same key parts, stored alike so
+/// that a table's keys go into its frames as they lie, and each of `out`'s aggregates among its
+/// own.
 fn pads(out: &Schema, emit: &Schema) -> bool {
     let keys = |s: &Schema| (s.key_parts(), s.float_keys(), s.string_keys());
     !emit.pairs()
         && keys(emit) == keys(out)
+        && emit.packing() == out.packing()
         && out.specs().iter().all(|have| emit.specs().contains(have))
 }
 
@@ -1649,6 +1731,10 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             r.ws.sink.clear();
             r.frame_sent = true;
         }
+        (Phase::Sending { next }, Io::Output { groups, .. }) => {
+            *next += groups;
+            r.frame_sent = true;
+        }
         (&mut Phase::Sealing { run, then, widen }, Io::Seal { .. }) => {
             spill::sealed(r, run, then, widen)?
         }
@@ -1707,6 +1793,10 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                 r.charge(Charge::Finalize);
                 spill::output_step(r, m)?;
             }
+            Phase::Sending { next } => {
+                r.charge(Charge::Finalize);
+                spill::send(r, next)?;
+            }
             Phase::Sealing { run, .. } => {
                 r.charge(Charge::Other);
                 issue(r, Io::Seal { run: run.id });
@@ -1763,6 +1853,13 @@ fn action(r: &mut Reducer) -> Action<'_> {
             op,
             extra_bytes: extra,
             temporary_bytes: temporary,
+        },
+        (Phase::Sending { next }, Some((op, Io::Output { groups, bytes }))) => Action::Output {
+            op,
+            frame: OutputFrame {
+                bytes,
+                partial: Some(sent(r, next..next + groups)),
+            },
         },
         (_, Some((op, Io::Output { groups, bytes }))) => Action::Output {
             op,
@@ -2023,13 +2120,39 @@ fn staged(r: &Reducer, n: usize) -> Partial<'_> {
         schema: written,
         label: r.dims.label,
         passed: if r.frame_sent { 0 } else { r.passed_rows },
-        groups: Batch {
+        groups: OutputGroups::Staged(Batch {
             key_offsets: &ws.key_offsets[..=n],
             keys: &ws.keys,
             hashes: &ws.hashes[..n],
             rows: &ws.rows[..n * written.row_words()],
             sketches: ws.sink.bytes(),
-        },
+        }),
+    }
+}
+
+/// The table's groups `ids` as a Partial frame, labelled as [`staged`] labels it.
+fn sent(r: &mut Reducer, ids: core::ops::Range<usize>) -> Partial<'_> {
+    Partial {
+        schema: r.config.written(),
+        label: r.dims.label,
+        passed: if r.frame_sent { 0 } else { r.passed_rows },
+        groups: OutputGroups::Table(table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), ids)),
+    }
+}
+
+/// `table`'s groups `ids`, read through the workspace's row, and padded row as `emit_from` maps
+/// its words.
+pub(crate) fn table_rows<'a>(
+    table: &'a GroupTable,
+    ws: &'a mut Workspace,
+    emit_from: Option<&'a [Option<u32>]>,
+    ids: core::ops::Range<usize>,
+) -> TableRows<'a> {
+    TableRows {
+        table,
+        ids,
+        row: &mut ws.record,
+        emit: emit_from.map(|from| (from, &mut ws.padded[..])),
     }
 }
 

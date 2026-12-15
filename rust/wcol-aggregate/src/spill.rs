@@ -67,14 +67,15 @@ use crate::columns::Widen;
 use crate::fold;
 use crate::frame;
 use crate::key;
-use crate::pack::MAX_FIXED;
+use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
-use crate::schema::{group_hash, Keys, Schema};
+use crate::schema::{group_hash, key_hash, Keys, Schema};
+use crate::stream::HEADER_BYTES;
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{
-    filled, issue, make_room, output, refit, upserted, vec_with, Charge, Error, Group, Growth, Io,
-    Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    filled, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge, Error, Group,
+    Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -322,7 +323,7 @@ fn repack(r: &mut Reducer) -> Result<bool, Error> {
     let len = key.len();
     ws.held.key[..len].copy_from_slice(key);
     table.row(0, &mut ws.record);
-    hold(aggs, &mut ws.held, &ws.record, table.sketches())?;
+    hold(aggs, &mut ws.held, hash, &ws.record, table.sketches())?;
     clear(table);
     let batch = Batch {
         key_offsets: &[0, len as u32],
@@ -1038,42 +1039,65 @@ fn fitting(
 }
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
-/// partition's. Pairs go in key order, so that each group's pairs are adjacent and fold, unless
-/// the pairs have no group parts: then they are all of the one group, and fold in table order.
-/// Groups go in table order, a rank having cut them first without sorting them all.
+/// partition's. Groups go in table order, straight from the table, a rank having cut them first
+/// without sorting them all. Pairs go in key order, so that each group's pairs are adjacent and
+/// fold, unless the pairs have no group parts: then they are all of the one group, and fold in
+/// table order.
 pub(crate) fn output_table(r: &mut Reducer) {
     r.charge(Charge::Finalize);
-    let stage = match r.config.schema.keys() {
-        Keys::Pairs { .. } => {
-            if r.config.schema.group_layout().fixed() == 0 {
-                table_order(&mut r.ws.order[..r.table.len()]);
-            } else {
-                sort_groups(&r.table, &mut r.ws.order);
-            }
-            match r.dims.rank {
-                Some(_) => Stage::Counts {
-                    round: rank::Round::default(),
-                },
-                None => Stage::Frames,
-            }
+    let ws = &mut r.ws;
+    if let Keys::Groups(_) = r.config.schema.keys() {
+        if let Some(rank) = r.dims.rank {
+            rank::cut_table(
+                &mut r.table,
+                rank.word,
+                r.config.ties(),
+                &mut ws.top,
+                &mut ws.order,
+                &mut ws.held.key,
+            );
         }
-        Keys::Groups(_) => {
-            let ws = &mut r.ws;
-            if let Some(rank) = r.dims.rank {
-                rank::cut_table(
-                    &mut r.table,
-                    rank.word,
-                    r.config.ties(),
-                    &mut ws.top,
-                    &mut ws.order,
-                    &mut ws.held.key,
-                );
-            }
-            table_order(&mut ws.order[..r.table.len()]);
-            Stage::Frames
-        }
+        r.phase = Phase::Sending { next: 0 };
+        return;
+    }
+    if r.config.schema.group_layout().fixed() == 0 {
+        table_order(&mut ws.order[..r.table.len()]);
+    } else {
+        sort_groups(&r.table, &mut ws.order);
+    }
+    let stage = match r.dims.rank {
+        Some(_) => Stage::Counts {
+            round: rank::Round::default(),
+        },
+        None => Stage::Frames,
     };
     r.phase = pass(r, Source::Table { next: 0 }, stage);
+}
+
+/// Send the table's groups from `next` as one frame, as many as fit it, read where they lie;
+/// or, every group sent, empty the table for the next partition.
+pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
+    let end = r.table.len();
+    if next == end {
+        output_done(r);
+        return Ok(());
+    }
+    let mut rows = table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), next..end);
+    let (groups, bytes) = frame::fitting(r.config.written(), r.dims.payload, &mut rows);
+    // An empty frame takes a group's row and sketches at their largest: only a key longer than a
+    // frame holds does not fit it.
+    if groups == 0 {
+        return Err(Error::KeyTooLong);
+    }
+    r.charge(Charge::Output);
+    issue(
+        r,
+        Io::Output {
+            groups,
+            bytes: HEADER_BYTES + bytes,
+        },
+    );
+    Ok(())
 }
 
 /// A pass over `source` from its start into `stage`: a pass over the table goes on folding the
@@ -1178,8 +1202,8 @@ fn output_done(r: &mut Reducer) {
     next_partition(r);
 }
 
-/// Take the resident group `next` in `ws.order` into the held group, putting the held group
-/// first. False, having taken nothing, when putting the held group sent the buffer instead.
+/// Take the resident pair `next` in `ws.order` into the held group, putting the held pair
+/// first. False, having taken nothing, when putting the held pair sent the buffer instead.
 fn take_resident(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<bool, Error> {
     if m.held.is_some() && !put_held(r, m)? {
         return Ok(false);
@@ -1189,13 +1213,21 @@ fn take_resident(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<bool, Err
     let key = table.key(id);
     table.row(id, &mut ws.record);
     ws.held.key[..key.len()].copy_from_slice(key);
-    hold(aggs, &mut ws.held, &ws.record, table.sketches())?;
+    hold(
+        aggs,
+        &mut ws.held,
+        table.hash(id),
+        &ws.record,
+        table.sketches(),
+    )?;
     m.held = Some(key.len());
     Ok(true)
 }
 
-/// Start `g` afresh on `row`, whose sketches are in `sketches`; the caller sets its key.
-fn hold(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
+/// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
+/// caller sets its key.
+fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
+    g.hash = hash;
     g.row.copy_from_slice(row);
     g.sketches.clear();
     agg::copy_sketches(aggs, &mut g.row, sketches, &mut g.sketches)
@@ -1220,17 +1252,19 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
 }
 
 /// Hold group `i` of those a rank's round kept, from its record; its key is this many bytes.
+/// A record keeps no hash: its key, a group folded from pairs, is hashed here, once a kept group.
 fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
-    let (ws, aggs) = (&mut r.ws, r.config.schema.aggs());
+    let (ws, schema) = (&mut r.ws, &r.config.schema);
     let record = ws.kept[i].record(&ws.arena);
     let (key, (state, sketches)) = (
         rank::record_key(record),
         rank::record_parts(record, r.dims.row_words),
     );
     rank::get_words(state, &mut ws.record);
-    agg::locate_sketches(aggs, &mut ws.record, sketches, 0);
+    agg::locate_sketches(schema.aggs(), &mut ws.record, sketches, 0);
     ws.held.key[..key.len()].copy_from_slice(key);
-    hold(aggs, &mut ws.held, &ws.record, sketches)?;
+    let hash = key_hash(schema.output(), &CANONICAL, key);
+    hold(schema.aggs(), &mut ws.held, hash, &ws.record, sketches)?;
     Ok(key.len())
 }
 
@@ -1241,10 +1275,9 @@ enum Held {
     Folded(usize),
 }
 
-/// Put the held group in the sink's buffer, as [`put`] does. When the held group is a pair,
-/// fold it into its group instead, putting the folded group first if the pair is of another.
-/// True when the held group was taken; false, having taken nothing, when the buffer was sent
-/// instead.
+/// Fold the held pair into its group, putting the folded group in the sink's buffer first, as
+/// [`put`] does, if the pair is of another. True when the held pair was taken; false, having
+/// taken nothing, when the buffer was sent instead.
 ///
 /// A pair folds by its canonical parts: a packed one is unpacked, the folded group's key being
 /// canonical.
@@ -1252,18 +1285,10 @@ fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
     let mut unpacked = [0; MAX_FIXED];
     let (schema, ws) = (&r.config.schema, &mut r.ws);
-    // Only pairs fold: any other key goes as it is stored.
-    let pair = schema
-        .pairs()
-        .then(|| schema.packing().unpack(&ws.held.key[..held], &mut unpacked));
-    let value_at = pair.and_then(|pair| schema.pair_value_at(pair));
-    let (Some(value_at), Some(pair)) = (value_at, pair) else {
-        let put = put(r, m, Held::Group(held))?;
-        if put {
-            m.held = None;
-        }
-        return Ok(put);
-    };
+    let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
+    let value_at = schema.pair_value_at(pair).ok_or(Error::Internal(
+        "a pass over the table holds groups, not pairs",
+    ))?;
     let folded = m.sink.folded;
     let same = folded == Some(value_at) && ws.folded.key[..value_at] == pair[..value_at];
     match folded.filter(|_| !same) {
@@ -1292,7 +1317,8 @@ fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
 }
 
 /// Fold `pair`, a held pair unpacked with its row `row`, into the folded group when `same`,
-/// else start the folded group with it.
+/// else start the folded group with it: its key the pair's group part, hashed as
+/// [`Schema::output`] hashes it.
 fn fold_pair(
     schema: &Schema,
     pair: &[u8],
@@ -1307,7 +1333,8 @@ fn fold_pair(
         merge_into(schema.aggs(), folded, row, sketches)
     } else {
         folded.key[..value_at].copy_from_slice(&pair[..value_at]);
-        hold(schema.aggs(), folded, row, sketches)
+        let hash = group_hash(schema, &CANONICAL, pair);
+        hold(schema.aggs(), folded, hash, row, sketches)
     }
 }
 
@@ -1321,6 +1348,7 @@ fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
         Held::Group(len) => (&ws.held.key[..len], &ws.held),
         Held::Folded(len) => (&ws.folded.key[..len], &ws.folded),
     };
+    let hash = group.hash;
     let (row, sketches, aggs) = (&group.row[..], group.sketches.bytes(), s.aggs());
     let put = match &mut m.sink.stage {
         Stage::Counts { round } => {
@@ -1362,7 +1390,7 @@ fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
                 d.payload,
                 &mut frame,
                 n,
-                key,
+                (key, hash),
                 row,
                 sketches,
             )
@@ -1382,7 +1410,7 @@ fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
 }
 
 /// `row`, an output row, padded to [`crate::Config::emit`] in `out`, as `from` maps its words.
-fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
+pub(crate) fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
     for (word, from) in out.iter_mut().zip(from) {
         *word = from.map_or(0, |at| row[at as usize]);
     }
@@ -1524,7 +1552,7 @@ mod tests {
             }
             let arena = g.sketches.bytes().as_ptr();
             match i {
-                0 => hold(aggs, &mut g, &row, &sketches),
+                0 => hold(aggs, &mut g, 0, &row, &sketches),
                 _ => merge_into(aggs, &mut g, &row, &sketches),
             }
             .unwrap();

@@ -4,6 +4,7 @@ use std::ops::Range;
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::frame::{decode_rows, open};
+use crate::pack::MAX_FIXED;
 use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
@@ -40,7 +41,7 @@ fn rows(seed: u64, n: usize, distinct: u64) -> Groups {
 /// and approx distinct see.
 fn rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
     let s = schema();
-    let mut g = Groups::new(s.row_words());
+    let mut g = Groups::of(&s);
     let mut key = vec![0; s.max_key_bytes()];
     for (int, string, v) in rows {
         let len = put_key(&s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
@@ -139,7 +140,7 @@ fn number_config(groups: usize, partitions: u32) -> CombinerConfig {
 
 fn number_rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
     let s = numbers();
-    let mut g = Groups::new(s.row_words());
+    let mut g = Groups::of(&s);
     let mut key = vec![0; s.max_key_bytes()];
     for (int, string, v) in rows {
         let len = put_key(&s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
@@ -306,7 +307,8 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
         .collect();
     let quarters: Vec<f64> = values.iter().map(|&v| v as f64 / 4.0).collect();
     let present = vec![1; values.len()];
-    let batch = input.batch(rows.clone());
+    let stored = input.stored(s.packing());
+    let batch = stored.batch(rows.clone());
     let mut ids = vec![0; rows.len()];
     let n = c.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
     let inputs: Vec<(Input, i8)> = s
@@ -343,6 +345,7 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
 /// fills, and at the end. Once the combiner forwards, the rest of each slice is forwarded from
 /// its raw values.
 fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
+    let stored = input.stored(c.config.schema.packing());
     let mut sent = Vec::new();
     let mut raw = None;
     let mut at = 0;
@@ -353,7 +356,7 @@ fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
             if c.forwarding() {
                 let raw = raw.get_or_insert_with(|| Raw::of(input));
                 let inputs = raw.inputs();
-                let rows = forwarded(input, raw, &inputs);
+                let rows = forwarded(&stored, raw, &inputs);
                 let kept: Vec<u32> = (at as u32..end as u32).collect();
                 forward_rows(c, &rows, &kept, &mut sent);
                 at = end;
@@ -389,13 +392,13 @@ fn decoded(s: &Schema, sent: &Sent) -> Vec<(u32, Groups, u64)> {
                 &mut hashes,
                 &mut words,
             );
-            let mut g = Groups::new(rw);
+            let mut g = Groups::of(s);
             let (keys, sketches) = (header.keys(payload), header.sketches(payload));
             let mut canonical = [0; MAX_FIXED];
             for i in 0..n {
                 let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
-                let key = header.packing(s).unpack(stored, &mut canonical);
-                assert_eq!(hashes[i], crate::key::hash(key), "row {i}'s hash");
+                let key = s.packing().unpack(stored, &mut canonical);
+                assert_eq!(hashes[i], key_hash(s, &CANONICAL, key), "row {i}'s hash");
                 g.push_sketched(s.aggs(), key, &words[i * rw..][..rw], sketches);
             }
             (*p, g, header.passed_rows)
@@ -512,7 +515,7 @@ fn passed_rows_go_on_each_flushs_first_frame() {
 fn pairs_route_by_their_group_or_by_the_whole_pair() {
     // GROUP BY one int, COUNT(DISTINCT) of an int: the pair's value is the second part.
     let s = Schema::new(2, 0, 0, vec![spec(COUNT_DISTINCT, Agg::Count)]).unwrap();
-    let mut input = Groups::new(s.row_words());
+    let mut input = Groups::of(&s);
     let mut key = vec![0; s.max_key_bytes()];
     for group in 0..4 {
         for value in 0..200 {
@@ -679,7 +682,8 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
     let strings = schema();
     let sketch_only = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
     for s in [&strings, &sketch_only] {
-        let smallest = HEADER_BYTES + frame::bytes(s, 1, s.key_fixed(), s.max_sketch_bytes());
+        let key = s.min_stored_key_bytes();
+        let smallest = HEADER_BYTES + frame::bytes(s, 1, key, s.max_sketch_bytes());
         let at = |frame_bytes| CombinerConfig {
             schema: s.clone(),
             groups: 4,
@@ -1018,7 +1022,7 @@ fn forwarded_rows_resume_when_the_order_fills_and_merge_like_local() {
             kept.len() as u64
         );
         let only: Vec<Groups> = vec![{
-            let mut g = Groups::new(s.row_words());
+            let mut g = Groups::of(&s);
             for &r in &kept {
                 g.push(input.key(r as usize), input.row(r as usize));
             }

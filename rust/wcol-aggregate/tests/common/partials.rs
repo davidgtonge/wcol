@@ -13,6 +13,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
+use wcol_aggregate::pack::{Packing, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
 use wcol_aggregate::sketch;
 use wcol_aggregate::sketch::Slot;
@@ -319,25 +320,31 @@ pub fn distinct_counts_snapshot(snap: &PartialSnapshot) -> Result<PartialSnapsho
     })
 }
 
-/// `snapshot`'s groups as the payloads of partial frames of `schema`, each as full as it fits. The
-/// first carries the snapshot's passed rows; a snapshot of no groups is one empty frame.
+/// `snapshot`'s groups as the payloads of partial frames of `schema`, each as full as it fits,
+/// their keys as `schema`'s tables store them. The first carries the snapshot's passed rows; a
+/// snapshot of no groups is one empty frame.
 pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<u8>>, String> {
-    frames_hashed(schema, snapshot, wcol_aggregate::key_hash)
+    frames_hashed(schema, snapshot, canonical_hash)
+}
+
+/// The hash a scan gives `key`, a canonical key of `schema`.
+pub fn canonical_hash(schema: &Schema, key: &[u8]) -> u64 {
+    wcol_aggregate::key_hash(schema, &wcol_aggregate::pack::CANONICAL, key)
 }
 
 /// [`frames_of`], each key carrying `hash` of its canonical bytes: a producer's, or a
-/// pathological one.
+/// pathological one. A key past the widths `schema` proves is an error: it has no frame.
 pub fn frames_hashed(
     schema: &Schema,
     snapshot: &PartialSnapshot,
-    hash: fn(&[u8]) -> u64,
+    hash: fn(&Schema, &[u8]) -> u64,
 ) -> Result<Vec<Vec<u8>>, String> {
     let label = Label {
         limit: snapshot.limit,
         offset: snapshot.offset,
         ranked: snapshot.order_groups_by_count,
     };
-    let mut key = vec![0; schema.max_key_bytes()];
+    let (mut key, mut stored) = (vec![0; schema.max_key_bytes()], [0; MAX_FIXED]);
     let mut pending = Pending::default();
     let (mut payloads, mut frame) = (Vec::new(), vec![0; MAX_FRAME]);
     let mut encode = |pending: &mut Pending, payloads: &mut Vec<Vec<u8>>| {
@@ -356,9 +363,18 @@ pub fn frames_hashed(
             .map(key_part)
             .collect::<Result<Vec<_>, _>>()?;
         let len = put_key(schema, &parts, &mut key).map_err(|e| format!("a key: {e:?}"))?;
+        let stored = match schema.packing() {
+            Packing::Canonical => &key[..len],
+            Packing::Fixed(fixed) => {
+                fixed
+                    .pack(&key[..len], &mut stored)
+                    .ok_or("a key past its proven widths")?;
+                &stored[..fixed.key_len()]
+            }
+        };
         let (mut row, sketches) = row_of(schema, group)?;
         let rows = pending.offsets.len() - 1;
-        let keys = pending.keys.len() + len;
+        let keys = pending.keys.len() + stored.len();
         let all = pending.sketches.len() + sketches.len();
         if rows > 0 && !frame::fits(schema, MAX_PAYLOAD, rows + 1, keys, all) {
             encode(&mut pending, &mut payloads);
@@ -372,9 +388,9 @@ pub fn frames_hashed(
                 at += len;
             }
         }
-        pending.keys.extend_from_slice(&key[..len]);
+        pending.keys.extend_from_slice(stored);
         pending.offsets.push(pending.keys.len() as u32);
-        pending.hashes.push(hash(&key[..len]));
+        pending.hashes.push(hash(schema, &key[..len]));
         pending.rows.extend_from_slice(&row);
         pending.sketches.extend_from_slice(&sketches);
     }
@@ -440,7 +456,9 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
             let stats = agg::spans(schema.aggs())
                 .map(|(g, span)| stat_of(g, &row[span], sketches))
                 .collect::<Result<_, _>>()?;
-            let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+            let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+            let mut canonical = [0; MAX_FIXED];
+            let key = schema.packing().unpack(stored, &mut canonical);
             let key = read_key(schema, key).map(partial_key_part).collect();
             Ok(PartialGroup { key, stats })
         })

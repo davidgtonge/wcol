@@ -319,7 +319,7 @@ impl Schema {
     /// The canonical keys a row's key is made of, one after the other, each with the key parts
     /// it holds: the group's, then a pair's value's. A group's second holds none, and has no
     /// bytes.
-    pub(crate) fn segments(&self) -> [(Layout, Range<usize>); 2] {
+    pub fn segments(&self) -> [(Layout, Range<usize>); 2] {
         let k = self.key_parts;
         match &self.keys {
             Keys::Groups(layout) => [(*layout, 0..k), (Layout::new(0, 0), k..k)],
@@ -340,6 +340,15 @@ impl Schema {
     /// The longest key: one whose row alone fills a frame in the worst case.
     pub fn max_key_bytes(&self) -> usize {
         self.max_key_bytes_in(MAX_PAYLOAD)
+    }
+
+    /// The shortest key as a table, its spill runs and frames store it ([`Schema::packing`]):
+    /// every packed key's length, or a canonical key's fixed part, its strings empty.
+    pub fn min_stored_key_bytes(&self) -> usize {
+        match &self.packing {
+            Packing::Fixed(fixed) => fixed.key_len(),
+            Packing::Canonical => self.key_fixed(),
+        }
     }
 
     /// The longest key as a table, and its spill runs, store it ([`Schema::packing`]): every
@@ -467,6 +476,44 @@ pub(crate) fn keys(
     })
 }
 
+/// The hash of `key`, a row's key of `schema` stored as `packing` says: its segments' values
+/// folded in order ([`key::Fold`]).
+pub fn key_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
+    fold(schema, packing, key, 2).finish()
+}
+
+/// For pairs, the hash of a row's group, `key` stored as `packing` says: its key's fold stopped
+/// after the group's segment, the hash the group's key has in [`Schema::output`]. A group's own
+/// key's, otherwise.
+pub fn group_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
+    fold(schema, packing, key, 1).finish()
+}
+
+/// The fold of `key`'s first `segments` segments.
+fn fold(schema: &Schema, packing: &Packing, key: &[u8], segments: usize) -> key::Fold {
+    let segments = &schema.segments()[..segments];
+    match packing {
+        Packing::Fixed(fixed) => {
+            // A segment of parts packs its mask, then a field a part.
+            let fields = segments
+                .iter()
+                .filter(|(_, parts)| !parts.is_empty())
+                .map(|(_, parts)| 1 + parts.len())
+                .sum();
+            fixed.fold(key::Fold::START, key, fields)
+        }
+        Packing::Canonical => {
+            let (mut fold, mut at) = (key::Fold::START, 0);
+            for (layout, _) in segments {
+                let len = layout.len_of(&key[at..]);
+                fold = layout.fold(fold, &key[at..at + len]);
+                at += len;
+            }
+            fold
+        }
+    }
+}
+
 /// Write at the start of `key` the key whose every part is NULL, and return its length: none for
 /// an ungrouped group, a NULL value's for an ungrouped pair.
 pub fn null_key(schema: &Schema, key: &mut [u8]) -> usize {
@@ -526,21 +573,6 @@ pub(crate) fn is_canonical_key(schema: &Schema, key: &[u8]) -> bool {
         }
     }
     at == key.len()
-}
-
-/// Whether `keys` are back-to-back keys of `schema`, each [`Schema::key_fixed`] long, with no
-/// NULL part, for a schema of integer parts only: such keys are canonical whatever their values,
-/// so most frames' keys are checked without visiting their parts.
-pub(crate) fn are_integer_keys(schema: &Schema, keys: &[u8]) -> bool {
-    let w = schema.key_fixed();
-    if schema.string_keys | schema.float_keys != 0 || w == 0 || !keys.len().is_multiple_of(w) {
-        return false;
-    }
-    let [(group, _), (_, value)] = schema.segments();
-    // A pair's value has a mask of its own, after its group's key.
-    let value_at = (!value.is_empty()).then_some(group.fixed());
-    keys.chunks_exact(w)
-        .all(|k| key::mask(k) == 0 && value_at.is_none_or(|at| key::mask(&k[at..]) == 0))
 }
 
 /// The parts of `key`, a row's key of `schema` that a frame's check accepted, in order: what

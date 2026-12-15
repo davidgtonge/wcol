@@ -62,14 +62,15 @@ use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
 use frame::DecodeError;
-pub use key::{hash as key_hash, Layout};
+pub use key::{Fold, Layout};
+pub use schema::{group_hash, key_hash};
 use schema::{Keys, Schema};
 use sketch::Arena;
 pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, KeyForm, Part};
+use table::{upsert, Batch, Consumed, GroupTable, Part};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -1399,7 +1400,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         return Err(invalid(Invalid::StartGroups));
     }
     let (s, out) = (&config.schema, config.schema.output());
-    let (row_words, max_key, fixed_key) = (s.row_words(), s.max_stored_key_bytes(), s.key_fixed());
+    let (row_words, max_key) = (s.row_words(), s.max_stored_key_bytes());
     if config.key_bytes < s.max_key_bytes() {
         return Err(invalid(Invalid::KeyBytes));
     }
@@ -1433,6 +1434,8 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         frame::max_rows(written, payload),
     );
     let frame_rows = in_rows.max(out_rows);
+    // Each of them a shortest key, as either schema stores it, and the strings beside.
+    let fixed_key = s.min_stored_key_bytes().max(written.min_stored_key_bytes());
     let slice_words = mul(in_rows, row_words)?.max(mul(out_rows, written.row_words())?);
     // A frame's string values are within its payload.
     let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
@@ -1869,8 +1872,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         sketches: f.header.sketches(payload),
     };
     let before = r.table.len();
-    let consumed =
-        upsert(&mut r.table, batch, f.header.form, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {
@@ -1951,18 +1953,22 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
         // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
         let ws = &mut r.ws;
-        let len = schema::null_key(schema, &mut ws.keys);
+        let mut null = [0; pack::MAX_FIXED];
+        let len = schema::null_key(schema, &mut null);
+        let packing = schema.packing();
+        let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
+        packing.store(&pack::CANONICAL, &null[..len], &mut ws.keys);
         let zeros = &mut ws.rows[..r.dims.row_words];
         zeros.fill(0);
         let one = Batch {
-            key_offsets: &[0, len as u32],
+            key_offsets: &[0, stored as u32],
             keys: &ws.keys,
-            hashes: &[key::hash(&ws.keys[..len])],
+            hashes: &[schema::key_hash(schema, packing, &ws.keys[..stored])],
             rows: zeros,
             sketches: &[],
         };
         // Empty states fit any widths.
-        upsert(&mut r.table, one, KeyForm::Canonical, &mut ws.ids).map_err(Error::Aggregate)?;
+        upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
     match (r.target, r.table.is_empty()) {
         (None, _) => spill::output_table(r),

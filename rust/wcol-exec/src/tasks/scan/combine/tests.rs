@@ -5,6 +5,7 @@ use wcol_data::SelectionMask;
 
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::combine::Route;
+use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::ColumnKind;
@@ -391,7 +392,22 @@ fn key_finding(
 /// Key `k` of the segment.
 fn key_at<'k>(keyed: &'k Keyed, schema: &'k Schema, k: u32) -> Vec<Part<'k>> {
     let span = keyed.key_offsets[k as usize] as usize..keyed.key_offsets[k as usize + 1] as usize;
-    read_key(schema, &keyed.keys[span]).collect()
+    let stored = &keyed.keys[span];
+    match schema.packing() {
+        Packing::Canonical => read_key(schema, stored).collect(),
+        packing => {
+            let mut canonical = [0; MAX_FIXED];
+            let key = packing.unpack(stored, &mut canonical);
+            read_key(schema, key)
+                .map(|part| match part {
+                    Part::Null => Part::Null,
+                    Part::Int(v) => Part::Int(v),
+                    Part::Float(v) => Part::Float(v),
+                    Part::Bytes(_) => unreachable!("a packed key has no string"),
+                })
+                .collect()
+        }
+    }
 }
 
 /// A range's kept rows are its set selection bits, from a row within a word to one within
@@ -457,7 +473,7 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
 
 /// Floats key by value: -0.0 is 0.0, and a NaN, equal to nothing, starts a key of its own.
 #[test]
-fn a_float_keys_by_its_value_and_a_nan_starts_a_key() {
+fn a_float_keys_by_its_canonical_value() {
     let (schema, inputs, mut keyed) = keying(vec![1], 6);
     let column = [WcolColumn::F64 {
         column: 1,
@@ -466,12 +482,118 @@ fn a_float_keys_by_its_value_and_a_nan_starts_a_key() {
     }];
     keyed.keep_words(None, 6);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..6), Ok(6));
-    assert_eq!(keyed.refs[..6], [0, 0, 1, 2, 3, 3]);
-    assert_eq!(keyed.n_keys, 4);
+    // -0.0 runs on from 0.0, and a NaN from a NaN.
+    assert_eq!(keyed.refs[..6], [0, 0, 1, 1, 2, 2]);
+    assert_eq!(keyed.n_keys, 3);
     let [Part::Float(zero)] = key_at(&keyed, &schema, 0)[..] else {
         panic!("{:?}", key_at(&keyed, &schema, 0));
     };
     assert_eq!(zero.to_bits(), 0.0f64.to_bits());
+}
+
+/// Keys written a column at a time are the canonical keys of the rows' values, packed, and
+/// hash as those do: plain and dictionary columns alike, narrow integers widened, floats
+/// canonical, NULLs masked, with rows dropped and runs taken.
+#[test]
+fn column_keys_pack_and_hash_as_their_canonical_keys() {
+    let ints = DictionaryValues {
+        scope: 0,
+        column: 3,
+        entries: DictEntries::int64(&[10, -20, i64::MAX, i64::MIN]),
+    };
+    let floats = DictionaryValues {
+        scope: 0,
+        column: 1,
+        entries: DictEntries::double(&[0.0, -0.0, 1.5, f64::NAN, -2.0]),
+    };
+    let rows: usize = 96;
+    // Runs of a value, as in sorted files, and values seen apart.
+    let mut x = 23u64;
+    let mut pick = |n: u64| {
+        (0..rows)
+            .map(|r| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match r % 4 {
+                    0 => x % n,
+                    _ => (r as u64 / 4) % n,
+                }
+            })
+            .collect::<Vec<u64>>()
+    };
+    let (g, g_nulls, f, f_nulls, g2, g2_nulls) =
+        (pick(5), pick(5), pick(5), pick(5), pick(4), pick(5));
+    let g: Vec<i32> = g.iter().map(|&v| v as i32 * -7_000).collect();
+    let present = |nulls: &[u64]| nulls.iter().map(|&n| u8::from(n != 0)).collect::<Vec<u8>>();
+    let (g_nulls, f_nulls, g2_nulls) = (present(&g_nulls), present(&f_nulls), present(&g2_nulls));
+    let ids = |v: &[u64]| v.iter().map(|&i| i as u32).collect::<Vec<u32>>();
+    let (f_ids, g2_ids) = (ids(&f), ids(&g2));
+    let plain = WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&g),
+        nulls: &g_nulls,
+    };
+    let float_dict = WcolColumn::DictId {
+        column: 1,
+        ids: &f_ids,
+        nulls: &f_nulls,
+        dictionary: DictRef::Shared(&floats),
+    };
+    let int_dict = WcolColumn::DictId {
+        column: 3,
+        ids: &g2_ids,
+        nulls: &g2_nulls,
+        dictionary: DictRef::Shared(&ints),
+    };
+    let parts_of = |r: usize, columns: &[u32]| -> Vec<Part<'static>> {
+        columns
+            .iter()
+            .map(|&c| match c {
+                0 if g_nulls[r] != 0 => Part::Int(i64::from(g[r])),
+                1 if f_nulls[r] != 0 => {
+                    Part::Float([0.0, -0.0, 1.5, f64::NAN, -2.0][f[r] as usize])
+                }
+                3 if g2_nulls[r] != 0 => Part::Int([10, -20, i64::MAX, i64::MIN][g2[r] as usize]),
+                _ => Part::Null,
+            })
+            .collect()
+    };
+    // Every third row dropped.
+    let kept: Vec<u32> = (0..rows.div_ceil(32))
+        .map(|w| {
+            (0..32)
+                .filter(|b| (w * 32 + b) % 3 != 2)
+                .fold(0, |m, b| m | 1 << b)
+        })
+        .collect();
+    for (group_by, batch) in [
+        (vec![0, 1, 3], vec![plain, float_dict, int_dict]),
+        (vec![1, 3], vec![float_dict, int_dict]),
+    ] {
+        for hashing in [false, true] {
+            let (schema, inputs, mut keyed) = keying(group_by.clone(), rows);
+            let Packing::Fixed(fixed) = schema.packing() else {
+                panic!("numeric keys pack");
+            };
+            keyed.keep_words(Some(&kept), rows);
+            let end = key_finding(&mut keyed, &schema, &inputs, &batch, 0..rows, hashing);
+            assert_eq!(end, Ok(rows));
+            let mut canonical = vec![0; schema.max_key_bytes()];
+            let mut packed = [0; MAX_FIXED];
+            for r in (0..rows).filter(|r| r % 3 != 2) {
+                let parts = parts_of(r, &group_by);
+                let len = put_key(&schema, &parts, &mut canonical).unwrap();
+                fixed.pack(&canonical[..len], &mut packed).unwrap();
+                let k = keyed.refs[r] as usize;
+                let stored =
+                    &keyed.keys[keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize];
+                assert_eq!(stored, &packed[..fixed.key_len()], "row {r}: {parts:?}");
+                let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+                assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
+            }
+        }
+    }
 }
 
 /// With one dictionary column as the key, each entry is keyed once a segment: its later rows

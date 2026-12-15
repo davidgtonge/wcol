@@ -1,5 +1,6 @@
 use super::*;
 use crate::agg::State;
+use crate::pack::CANONICAL;
 use crate::schema::{put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{DENSE, SPARSE};
 use crate::stream::MAX_FRAME;
@@ -31,7 +32,7 @@ const WORDS: [&[u8]; 4] = [b"alpha", b"", b"be", b"gamma delta"];
 /// `n` groups of [`schema`]: some parts NULL, a `-0.0`, empty and non-empty sketches.
 fn groups(n: usize) -> Groups {
     let s = schema();
-    let mut g = Groups::new(s.row_words());
+    let mut g = Groups::of(&s);
     let mut key = vec![0; s.max_key_bytes()];
     for i in 0..n {
         let parts = [
@@ -109,13 +110,13 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
             &mut rows[start * rw..],
         );
     }
-    let mut g = Groups::new(rw);
+    let mut g = Groups::of(s);
     let keys = header.keys(payload);
     let mut canonical = [0; MAX_FIXED];
     for i in 0..n {
         let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
-        let key = header.packing(s).unpack(stored, &mut canonical);
-        assert_eq!(hashes[i], crate::key::hash(key), "row {i}'s hash");
+        let key = s.packing().unpack(stored, &mut canonical);
+        assert_eq!(hashes[i], key_hash(s, &CANONICAL, key), "row {i}'s hash");
         g.push_sketched(
             s.aggs(),
             key,
@@ -145,7 +146,7 @@ fn groups_round_trip_whatever_the_slices() {
 fn a_range_of_a_batch_encodes_as_that_range_alone() {
     let s = schema();
     let g = groups(12);
-    let mut alone = Groups::new(s.row_words());
+    let mut alone = Groups::of(&s);
     for i in 5..9 {
         alone.push_sketched(s.aggs(), g.key(i), g.row(i), &g.sketches);
     }
@@ -173,7 +174,7 @@ fn pairs_and_ungrouped_rows_round_trip() {
     for (s, parts) in cases {
         let mut key = vec![0; s.max_key_bytes()];
         let len = put_key(&s, &parts, &mut key).unwrap();
-        let mut g = Groups::new(s.row_words());
+        let mut g = Groups::of(&s);
         for count in 1..4 {
             let mut row = vec![0; s.row_words()];
             row[0] = count;
@@ -189,7 +190,7 @@ fn pairs_and_ungrouped_rows_round_trip() {
 #[test]
 fn an_empty_frame_round_trips() {
     let s = schema();
-    let g = Groups::new(s.row_words());
+    let g = Groups::of(&s);
     let payload = encoded(&s, g.all());
     assert_eq!(payload.len(), bytes(&s, 0, 0, 0));
     assert_eq!(decoded(&s, &payload, 1).1, g);
@@ -198,9 +199,9 @@ fn an_empty_frame_round_trips() {
 #[test]
 fn frames_hold_max_rows_shortest_rows_and_a_longest_key_alone() {
     let s = Schema::new(2, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
-    let n = max_rows(&s, MAX_PAYLOAD);
-    assert!(fits(&s, MAX_PAYLOAD, n, n * s.key_fixed(), 0));
-    assert!(!fits(&s, MAX_PAYLOAD, n + 1, (n + 1) * s.key_fixed(), 0));
+    let (n, key) = (max_rows(&s, MAX_PAYLOAD), s.min_stored_key_bytes());
+    assert!(fits(&s, MAX_PAYLOAD, n, n * key, 0));
+    assert!(!fits(&s, MAX_PAYLOAD, n + 1, (n + 1) * key, 0));
     let s = schema();
     assert!(fits(
         &s,
@@ -285,7 +286,7 @@ fn malformed_headers_and_offsets_are_rejected() {
     let keys_end = open(&payload, &s).unwrap().keys.1;
     let cases: [(&str, Edit, DecodeError); 9] = [
         ("magic", Box::new(|p| p[0] = b'P'), DecodeError::Header),
-        ("version", Box::new(|p| p[4] = 1), DecodeError::Header),
+        ("version", Box::new(|p| p[4] = 2), DecodeError::Header),
         ("flags", Box::new(|p| p[5] |= 2), DecodeError::Header),
         ("zero bytes", Box::new(|p| p[45] = 1), DecodeError::Header),
         (
@@ -327,6 +328,7 @@ fn malformed_headers_and_offsets_are_rejected() {
 
 /// A one-row frame of `s` whose key is `key`, its rows `row`.
 fn one_row(s: &Schema, key: &[u8], row: &[u64]) -> Vec<u8> {
+    // Keys a frame rejects, which have no hash of their values.
     let mut g = Groups::new(s.row_words());
     g.push(key, row);
     encoded(s, g.all())
@@ -377,16 +379,12 @@ fn keys_that_put_key_would_not_write_are_rejected() {
         Err(DecodeError::Key),
         "short"
     );
-    // Without strings, a key shorter than its fixed part.
+    // Without strings, a key not its packing's length: a canonical one.
     let numeric = Schema::new(1, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
     let mut key = vec![0; numeric.max_key_bytes()];
     let len = put_key(&numeric, &[Part::Int(5)], &mut key).unwrap();
-    let short = one_row(&numeric, &key[..len - 1], &row);
-    assert_eq!(
-        open(&short, &numeric),
-        Err(DecodeError::Key),
-        "short, numeric"
-    );
+    let canonical = one_row(&numeric, &key[..len], &row);
+    assert_eq!(open(&canonical, &numeric), Err(DecodeError::Offsets));
 }
 
 #[test]
@@ -503,61 +501,6 @@ fn no_byte_changed_anywhere_makes_open_panic() {
 /// Row `v`'s key parts, its NULL-able part NULL when asked.
 type KeyParts<'a> = &'a dyn Fn(i64, bool) -> Vec<Part<'static>>;
 
-#[test]
-fn fixed_width_keys_are_accepted_only_when_each_is_canonical() {
-    // Grouped, pairs, pairs of an ungrouped COUNT(DISTINCT), and a float: frames of keys
-    // without strings, with and without a NULL part. Flipping any offset or key byte, `open`
-    // accepts only what a check of each key at the frame's offsets accepts.
-    let distinct = spec(COUNT_DISTINCT, Agg::Count);
-    let ints = |a: i64, b: Option<i64>| [Part::Int(a), b.map_or(Part::Null, Part::Int)];
-    let cases: [(Schema, KeyParts); 4] = [
-        (
-            Schema::new(2, 0, 0, vec![spec(0, Agg::Count)]).unwrap(),
-            &|v, null| ints(v * 1000 + 7, (!null).then_some(-v)).to_vec(),
-        ),
-        (Schema::new(2, 0, 0, vec![distinct]).unwrap(), &|v, null| {
-            ints(v, (!null).then_some(v << 40)).to_vec()
-        }),
-        (Schema::new(1, 0, 0, vec![distinct]).unwrap(), &|v, null| {
-            ints(0, (!null).then_some(v))[1..].to_vec()
-        }),
-        (
-            Schema::new(1, 1, 0, vec![spec(0, Agg::Count)]).unwrap(),
-            &|v, null| {
-                vec![if null {
-                    Part::Null
-                } else {
-                    Part::Float(v as f64 / 2.0)
-                }]
-            },
-        ),
-    ];
-    for (s, parts) in &cases {
-        for null_row in [None, Some(2)] {
-            let mut g = Groups::new(s.row_words());
-            let mut key = vec![0; s.max_key_bytes()];
-            for v in 0..4 {
-                let len = put_key(s, &parts(v, null_row == Some(v)), &mut key).unwrap();
-                g.push(&key[..len], &[1]);
-            }
-            let payload = encoded(s, g.all());
-            let header = open(&payload, s).unwrap();
-            for at in header.offsets..header.keys.1 {
-                for flip in [1u8, 0x80, 0xff] {
-                    let bad = edited(&payload, |p| p[at] ^= flip);
-                    let Ok(h) = open(&bad, s) else { continue };
-                    let offset = |i: usize| le_u32(&bad, h.offsets + 4 * i) as usize;
-                    for i in 0..h.rows {
-                        let k = &h.keys(&bad)[offset(i)..offset(i + 1)];
-                        let ok = k.len() == s.key_fixed() && is_canonical_key(s, k);
-                        assert!(ok, "byte {at} ^ {flip:#x}: row {i}'s key {k:?}");
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// GROUP BY (int, float, int) with COUNT(*): the first int proven to fit 2 bytes and never
 /// NULL, the float and the last int NULL-able, the last proven to fit 4. Its tables store a
 /// key in 15 bytes: a one-byte NULL mask, 2, 8 and 4.
@@ -575,7 +518,7 @@ fn packed_schema() -> Schema {
 /// `n` groups of `s`, a [`packed_schema`], with canonical keys: negative and positive ints,
 /// NULLs, and row 0's float neither NULL nor zero.
 fn packed_groups(s: &Schema, n: usize) -> Groups {
-    let mut g = Groups::new(s.row_words());
+    let mut g = Groups::of(s);
     let mut key = vec![0; s.max_key_bytes()];
     for i in 0..n as i64 {
         let parts = [
@@ -595,57 +538,10 @@ fn packed_groups(s: &Schema, n: usize) -> Groups {
     g
 }
 
-/// Groups whose keys are already as `packing` stores them, hashed as canonical keys.
-struct Stored<'a> {
-    batch: Batch<'a>,
-    packing: &'a Packing,
-}
-
-impl Rows for Stored<'_> {
-    fn count(&self) -> usize {
-        self.batch.len()
-    }
-
-    fn key(&self, i: usize) -> &[u8] {
-        self.batch.key(i)
-    }
-
-    fn hash(&self, i: usize) -> u64 {
-        self.batch.hashes[i]
-    }
-
-    fn packing(&self) -> &Packing {
-        self.packing
-    }
-
-    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
-        (&self.batch.rows[i * words..][..words], self.batch.sketches)
-    }
-}
-
 /// A frame of `canonical`, groups of `s`, its keys packed as `s`'s tables store them.
 fn encoded_packed(s: &Schema, canonical: &Groups) -> Vec<u8> {
-    let Packing::Fixed(fixed) = s.packing() else {
-        panic!("a schema whose tables pack keys")
-    };
-    let (all, w) = (canonical.all(), fixed.key_len());
-    let mut keys = vec![0; all.len() * w];
-    for i in 0..all.len() {
-        fixed.pack(all.key(i), &mut keys[i * w..]).unwrap();
-    }
-    let offsets: Vec<u32> = (0..=all.len()).map(|i| (i * w) as u32).collect();
-    let batch = Batch {
-        key_offsets: &offsets,
-        keys: &keys,
-        ..all
-    };
-    let mut out = vec![0; MAX_FRAME];
-    let rows = Stored {
-        batch,
-        packing: s.packing(),
-    };
-    let len = encode(&mut out, s, LABEL, 77, rows);
-    out[HEADER_BYTES..len].to_vec()
+    assert!(matches!(s.packing(), Packing::Fixed(_)));
+    encoded(s, canonical.stored(s.packing()).all())
 }
 
 #[test]
@@ -655,10 +551,7 @@ fn packed_keys_go_as_tables_store_them_and_unpack_to_the_same_groups() {
     let payload = encoded_packed(&s, &g);
     for slice in [1, 7, 40] {
         let (header, back) = decoded(&s, &payload, slice);
-        assert_eq!(
-            (header.form, header.label, header.rows),
-            (KeyForm::Stored, LABEL, 40)
-        );
+        assert_eq!((header.label, header.rows), (LABEL, 40));
         assert_eq!(header.keys(&payload).len(), 40 * 15);
         assert_eq!(back, g, "slices of {slice}");
     }
@@ -715,55 +608,75 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
         .with_proofs(wider)
         .unwrap();
     assert_eq!(open(&payload, &wider), Err(DecodeError::Schema));
-    // Its canonical frame does not depend on proofs.
-    let canonical = encoded(&s, packed_groups(&s, 4).all());
-    assert_eq!(
-        open(&canonical, &wider).map(|h| h.form),
-        Ok(KeyForm::Canonical)
-    );
-    // A schema whose tables keep keys whole takes no packed keys.
-    let packed_flag = edited(&encoded(&schema(), groups(4).all()), |p| p[5] |= PACKED);
-    assert_eq!(open(&packed_flag, &schema()), Err(DecodeError::Header));
+    // Version 2's packed keys flag is no flag of version 3's.
+    let packed_flag = edited(&payload, |p| p[5] |= 2);
+    assert_eq!(open(&packed_flag, &s), Err(DecodeError::Header));
 }
 
 #[test]
 fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
+    // Grouped, pairs, pairs of an ungrouped COUNT(DISTINCT), a float, a [`packed_schema`], and
+    // integers proven never NULL: frames of keys without strings, with and without a NULL part.
     // Flipping any offset or key byte, `open` accepts only keys of the packing's length that
-    // unpack to canonical keys: checked key by key for [`packed_schema`], and as a whole for
-    // integers never NULL, whose every key of that length packs one.
-    let specs = vec![spec(0, Agg::Count)];
-    let ints = Proofs {
+    // unpack to canonical keys: checked key by key, and as a whole for integers never NULL,
+    // whose every key of that length packs one.
+    let count = || vec![spec(0, Agg::Count)];
+    let distinct = spec(COUNT_DISTINCT, Agg::Count);
+    let ints = |a: i64, b: Option<i64>| [Part::Int(a), b.map_or(Part::Null, Part::Int)];
+    let or_null = |null: bool, part| if null { Part::Null } else { part };
+    let never_null = Proofs {
         key_widths: vec![2, 4],
         nullable_keys: 0,
-        ..Proofs::none(2, &specs)
+        ..Proofs::none(2, &count())
     };
-    let ints = Schema::new(2, 0, 0, specs)
+    let never_null = Schema::new(2, 0, 0, count())
         .unwrap()
-        .with_proofs(ints)
+        .with_proofs(never_null)
         .unwrap();
-    let mut int_groups = Groups::new(ints.row_words());
-    let mut key = vec![0; ints.max_key_bytes()];
-    for v in 0..4 {
-        let len = put_key(&ints, &[Part::Int(v - 2), Part::Int(v << 20)], &mut key).unwrap();
-        int_groups.push(&key[..len], &[1]);
-    }
-    let s = packed_schema();
-    for (s, g) in [(&s, packed_groups(&s, 4)), (&ints, int_groups)] {
-        let payload = encoded_packed(s, &g);
-        let header = open(&payload, s).unwrap();
+    let cases: [(Schema, KeyParts); 6] = [
+        (Schema::new(2, 0, 0, count()).unwrap(), &|v, null| {
+            ints(v * 1000 + 7, (!null).then_some(-v)).to_vec()
+        }),
+        (Schema::new(2, 0, 0, vec![distinct]).unwrap(), &|v, null| {
+            ints(v, (!null).then_some(v << 40)).to_vec()
+        }),
+        (Schema::new(1, 0, 0, vec![distinct]).unwrap(), &|v, null| {
+            ints(0, (!null).then_some(v))[1..].to_vec()
+        }),
+        (Schema::new(1, 1, 0, count()).unwrap(), &|v, null| {
+            vec![or_null(null, Part::Float(v as f64 / 2.0))]
+        }),
+        (packed_schema(), &|v, null| {
+            let float = or_null(null, Part::Float(v as f64 / 2.0));
+            vec![Part::Int(v - 2), float, or_null(null, Part::Int(-v << 20))]
+        }),
+        (never_null, &|v, _| {
+            vec![Part::Int(v - 2), Part::Int(v << 20)]
+        }),
+    ];
+    for (s, parts) in &cases {
         let Packing::Fixed(fixed) = s.packing() else {
             panic!("a schema whose tables pack keys")
         };
-        let w = fixed.key_len();
-        for at in header.offsets..header.keys.1 {
-            for flip in [1u8, 0x80, 0xff] {
-                let bad = edited(&payload, |p| p[at] ^= flip);
-                let Ok(h) = open(&bad, s) else { continue };
-                assert!(at >= h.keys.0, "byte {at} ^ {flip:#x}: an offset accepted");
-                let mut canonical = [0; MAX_FIXED];
-                for k in h.keys(&bad).chunks(w) {
-                    let key = s.packing().unpack(k, &mut canonical);
-                    assert!(is_canonical_key(s, key), "byte {at} ^ {flip:#x}: {k:?}");
+        for null_row in [None, Some(2)] {
+            let mut g = Groups::of(s);
+            let mut key = vec![0; s.max_key_bytes()];
+            for v in 0..4 {
+                let len = put_key(s, &parts(v, null_row == Some(v)), &mut key).unwrap();
+                g.push(&key[..len], &[1]);
+            }
+            let payload = encoded_packed(s, &g);
+            let header = open(&payload, s).unwrap();
+            for at in header.offsets..header.keys.1 {
+                for flip in [1u8, 0x80, 0xff] {
+                    let bad = edited(&payload, |p| p[at] ^= flip);
+                    let Ok(h) = open(&bad, s) else { continue };
+                    assert!(at >= h.keys.0, "byte {at} ^ {flip:#x}: an offset accepted");
+                    let mut canonical = [0; MAX_FIXED];
+                    for k in h.keys(&bad).chunks(fixed.key_len()) {
+                        let key = s.packing().unpack(k, &mut canonical);
+                        assert!(is_canonical_key(s, key), "byte {at} ^ {flip:#x}: {k:?}");
+                    }
                 }
             }
         }

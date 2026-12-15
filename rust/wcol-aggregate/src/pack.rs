@@ -18,6 +18,7 @@
 //! it rather than store another key.
 
 use crate::bytes::{be_u32, be_u64, copy_short};
+use crate::key::Fold;
 
 /// The most bytes of a key with no string part: a pair's two masks and 32 numeric parts.
 pub const MAX_FIXED: usize = 8 + 8 * 32;
@@ -169,6 +170,28 @@ impl Fixed {
         u64::from_be_bytes(word)
     }
 
+    /// Fold the first `fields` fields of the packed key `packed`, as their canonical words: a
+    /// canonical key's mask and numeric words, in its order ([`crate::key::Fold`]).
+    pub(crate) fn fold(&self, mut fold: Fold, packed: &[u8], fields: usize) -> Fold {
+        for i in 0..fields {
+            fold = fold.word(self.field(packed, i));
+        }
+        fold
+    }
+
+    /// Write `word`, field `i`'s canonical word, into the packed key `key`. `false`, with
+    /// nothing written, when it does not fit the field's width: a proof broken.
+    #[inline]
+    pub fn put(&self, i: usize, word: u64, key: &mut [u8]) -> bool {
+        let (f, at) = (self.fields[i], usize::from(self.starts[i]));
+        if !f.holds(word) {
+            return false;
+        }
+        let packed = usize::from(f.packed);
+        copy_short(&mut key[at..at + packed], &word.to_be_bytes()[8 - packed..]);
+        true
+    }
+
     /// Write the canonical key that `packed` holds at the start of `out`.
     fn unpack(&self, packed: &[u8], out: &mut [u8]) {
         let (mut at, mut to) = (0, 0);
@@ -197,20 +220,32 @@ impl Packing {
         }
     }
 
-    /// Write the canonical key `stored` holds at the start of `out`, returning its length.
-    pub fn unpack_into(&self, stored: &[u8], out: &mut [u8]) -> usize {
-        match self {
-            Self::Canonical => out[..stored.len()].copy_from_slice(stored),
-            Self::Fixed(fixed) => fixed.unpack(stored, out),
+    /// The length of `key`, stored as `from` stores keys, once stored as this packing stores
+    /// them ([`Packing::store`]).
+    pub fn stored_len(&self, from: &Packing, key: &[u8]) -> usize {
+        match (self, from) {
+            _ if self == from => key.len(),
+            (Self::Canonical, Self::Fixed(fixed)) => fixed.canonical,
+            (Self::Canonical, Self::Canonical) => key.len(),
+            (Self::Fixed(fixed), _) => fixed.len,
         }
-        self.canonical_len(stored)
     }
 
-    /// The length of the canonical key `stored` holds.
-    pub fn canonical_len(&self, stored: &[u8]) -> usize {
+    /// Write `key`, stored as `from` stores keys, at the start of `out` as this packing stores
+    /// them: copied, or unpacked and packed again. Panics on a value past this packing's
+    /// widths, which a key within the same proofs never has.
+    pub fn store(&self, from: &Packing, key: &[u8], out: &mut [u8]) {
+        if self == from {
+            out[..key.len()].copy_from_slice(key);
+            return;
+        }
+        let mut canonical = [0; MAX_FIXED];
+        let key = from.unpack(key, &mut canonical);
         match self {
-            Self::Canonical => stored.len(),
-            Self::Fixed(fixed) => fixed.canonical,
+            Self::Canonical => out[..key.len()].copy_from_slice(key),
+            Self::Fixed(fixed) => fixed
+                .pack(key, out)
+                .expect("a key within the proofs it is packed by"),
         }
     }
 }
@@ -267,7 +302,12 @@ mod tests {
         for (k, s) in keys.iter().zip(&packed) {
             let mut out = [0; MAX_FIXED];
             assert_eq!(p.unpack(s, &mut out), &k[..]);
-            assert_eq!(p.canonical_len(s), k.len());
+            assert_eq!(CANONICAL.stored_len(&p, s), k.len());
+            CANONICAL.store(&p, s, &mut out);
+            assert_eq!(&out[..k.len()], &k[..]);
+            assert_eq!(p.stored_len(&CANONICAL, k), s.len());
+            p.store(&CANONICAL, k, &mut out);
+            assert_eq!(&out[..s.len()], &s[..]);
         }
         for (a, pa) in keys.iter().zip(&packed) {
             for (b, pb) in keys.iter().zip(&packed) {
@@ -300,7 +340,8 @@ mod tests {
         let key = b"\0\0\0\0\0\0\0\x02ab";
         let mut out = [0; MAX_FIXED];
         assert_eq!(CANONICAL.unpack(key, &mut out), &key[..]);
-        assert_eq!(CANONICAL.unpack_into(key, &mut out), key.len());
+        assert_eq!(CANONICAL.stored_len(&CANONICAL, key), key.len());
+        CANONICAL.store(&CANONICAL, key, &mut out);
         assert_eq!(&out[..key.len()], key);
     }
 }

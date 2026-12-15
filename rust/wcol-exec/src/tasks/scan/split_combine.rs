@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
@@ -125,8 +126,10 @@ pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, Strin
         let decoded =
             reduce::frames::decode(schema, &whole[HEADER_BYTES..]).map_err(|e| format!("{e:?}"))?;
         let (batch, rw) = (decoded.groups(), schema.row_words());
+        let mut canonical = [0; MAX_FIXED];
         for i in 0..batch.len() {
-            groups.push((batch.key(i).to_vec(), batch.rows[i * rw..][..rw].to_vec()));
+            let key = schema.packing().unpack(batch.key(i), &mut canonical);
+            groups.push((key.to_vec(), batch.rows[i * rw..][..rw].to_vec()));
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

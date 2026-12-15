@@ -22,6 +22,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{write, Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
+use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
@@ -71,6 +72,7 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
     let rw = schema.row_words();
     let max_key = schema.max_key_bytes();
     let mut key_buf = vec![0u8; rows * max_key];
+    let mut canonical = vec![0u8; max_key];
     let mut offsets = vec![0u32; rows + 1];
     let mut states = vec![0u64; rows * rw];
     let mut klen = 0u32;
@@ -85,13 +87,16 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
             }
             _ => [Part::Int(k), Part::Int(k.wrapping_mul(0x9e37))],
         };
-        let used = match schema.key_parts() {
-            1 => put_key(schema, &parts[..1], &mut key_buf[klen as usize..]),
-            _ => put_key(schema, &parts, &mut key_buf[klen as usize..]),
+        let len = match schema.key_parts() {
+            1 => put_key(schema, &parts[..1], &mut canonical),
+            _ => put_key(schema, &parts, &mut canonical),
         }
         .unwrap();
+        // As the schema's tables store it: what a frame carries.
+        let packing = schema.packing();
+        packing.store(&CANONICAL, &canonical[..len], &mut key_buf[klen as usize..]);
         offsets[i] = klen;
-        klen += used as u32;
+        klen += packing.stored_len(&CANONICAL, &canonical[..len]) as u32;
         let row = &mut states[i * rw..][..rw];
         for ((agg, span), state) in agg::spans(schema.aggs()).zip([
             State::Count(1),
@@ -125,7 +130,10 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
         let keys = &key_buf[start as usize..offsets[at + n] as usize];
         let hashes: Vec<u64> = local
             .windows(2)
-            .map(|w| wcol_aggregate::key_hash(&keys[w[0] as usize..w[1] as usize]))
+            .map(|w| {
+                let key = &keys[w[0] as usize..w[1] as usize];
+                wcol_aggregate::key_hash(schema, schema.packing(), key)
+            })
             .collect();
         let batch = Batch {
             key_offsets: &local,

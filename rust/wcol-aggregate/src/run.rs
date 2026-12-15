@@ -10,7 +10,7 @@
 //!
 //! - the keys: each [`Key::Fixed`] key's bytes, or the end of each varying key in the key
 //!   bytes, a little-endian `u32`;
-//! - each key's hash ([`crate::key::hash`]), a little-endian `u64`: carried with the key, so that
+//! - each key's hash ([`crate::schema::key_hash`]), a little-endian `u64`: carried with the key, so that
 //!   a partition's rebuild never hashes one;
 //! - each state column, every group's value at the segment's width for it, little-endian;
 //! - when groups carry sketches, the end of each group's sketches in the sketch bytes;

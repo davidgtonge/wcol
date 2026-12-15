@@ -70,8 +70,8 @@ use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
-use crate::schema::{Keys, Schema};
-use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, KeyForm, Part};
+use crate::schema::{group_hash, Keys, Schema};
+use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{
     filled, issue, make_room, output, refit, upserted, vec_with, Charge, Error, Group, Growth, Io,
     Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
@@ -331,7 +331,7 @@ fn repack(r: &mut Reducer) -> Result<bool, Error> {
         rows: &ws.held.row,
         sketches: ws.held.sketches.bytes(),
     };
-    match upsert(table, batch, KeyForm::Stored, &mut ws.ids) {
+    match upsert(table, batch, &mut ws.ids) {
         Ok(Consumed::All) => Ok(table.sketches().len() < used),
         _ => Err(Error::Internal("a group does not fit its own table again")),
     }
@@ -523,12 +523,10 @@ fn partition_of(t: &GroupTable, s: &Schema, id: usize, split: Split) -> (usize, 
             None,
         ),
         (By::Group, level) => {
-            let group = group_of(s, t.key(id), &mut unpacked);
-            let hash = key::hash(group);
-            let digits = if level <= HALF {
-                hash
-            } else {
-                key::rehash(group)
+            let hash = group_hash(s, s.packing(), t.key(id));
+            let digits = match level <= HALF {
+                true => hash,
+                false => key::rehash(group_of(s, t.key(id), &mut unpacked)),
             };
             (digits, Some(hash))
         }
@@ -972,7 +970,7 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
         sketches: &block[run::sketch_bytes(block, shape, n)],
     };
     let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, KeyForm::Stored, &mut ws.ids);
+    let consumed = upsert(&mut r.table, batch, &mut ws.ids);
     let consumed = consumed.map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
     if let Some(b) = r.rebuild.as_mut() {

@@ -21,7 +21,7 @@
 //! taking rows and draining frames never allocate. A combiner never spills: a flush is how it
 //! makes room, and the reducers merge what several flushes send.
 //!
-//! A group's reducer is the high half of its key's hash ([`crate::key::hash`]), which the scan
+//! A group's reducer is the high half of its key's hash ([`crate::key::Fold`]), which the scan
 //! makes with the key, so every scan of a job sends a group to the same one. Frames carry the
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
@@ -31,11 +31,10 @@ use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
-use crate::key;
-use crate::pack::{Packing, CANONICAL, MAX_FIXED};
-use crate::schema::Schema;
+use crate::pack::{Packing, CANONICAL};
+use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, Find, GroupTable, KeyForm, Refused, TableMemory};
+use crate::table::{self, clear, group, Bytes, Find, GroupTable, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -214,8 +213,9 @@ impl Drain {
 
 /// A lent batch's rows to forward, borrowed from the scan until their frames are taken.
 pub struct Forwarded<'a> {
-    /// The batch's keys: key `k` is `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash
-    /// `hashes[k]` ([`crate::key::hash`]).
+    /// The batch's keys, as the schema's tables store them ([`Schema::packing`]): key `k` is
+    /// `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash `hashes[k]`
+    /// ([`crate::schema::key_hash`]).
     pub key_offsets: &'a [u32],
     pub keys: &'a [u8],
     pub hashes: &'a [u64],
@@ -243,7 +243,6 @@ enum Run<'a> {
     Table {
         table: &'a GroupTable,
         ids: &'a [u32],
-        packing: &'a Packing,
         /// A group's row, read out of the table's columns on its way into the frame.
         scratch: &'a mut [u64],
     },
@@ -262,12 +261,10 @@ impl Run<'_> {
             Run::Table {
                 table,
                 ids,
-                packing,
                 scratch,
             } => Run::Table {
                 table,
                 ids: &ids[..n],
-                packing,
                 scratch,
             },
             Run::Forwarded {
@@ -310,13 +307,6 @@ impl Rows for Run<'_> {
         }
     }
 
-    fn packing(&self) -> &Packing {
-        match self {
-            Run::Table { packing, .. } => packing,
-            Run::Forwarded { .. } => &CANONICAL,
-        }
-    }
-
     fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
         match self {
             Run::Table {
@@ -333,6 +323,7 @@ impl Rows for Run<'_> {
                 ids,
                 aggs,
                 scratch,
+                ..
             } => {
                 encode_one(aggs, rows.inputs, ids[i] as usize, scratch)
                     .expect("inputs checked when forwarded");
@@ -526,7 +517,8 @@ impl Combiner {
                     let (key_bytes, hash) = rows
                         .key_of(row)
                         .ok_or(CombineError::Internal("a forwarded row without a key"))?;
-                    let p = partition_of(&self.config, key_bytes, hash);
+                    let packing = self.config.schema.packing();
+                    let p = partition_of(&self.config, packing, key_bytes, hash);
                     last = Some((key, p));
                     p
                 }
@@ -563,8 +555,9 @@ impl Combiner {
         Ok(stopped)
     }
 
-    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`
-    /// and its hash `hashes[i]` ([`crate::key::hash`]): the offsets need not start at 0, so a
+    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`,
+    /// as the schema's tables store it ([`Schema::packing`]), and its hash `hashes[i]`
+    /// ([`crate::schema::key_hash`]): the offsets need not start at 0, so a
     /// batch resumes at row `k` with `key_offsets[k..]` and `hashes[k..]`. New
     /// groups are inserted with every state empty. Returns how many leading keys have
     /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
@@ -589,10 +582,7 @@ impl Combiner {
         };
         let before = table.len();
         let key = |i: usize| &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-        let grouped = match group(table, key, |i| hashes[i], KeyForm::Canonical, &mut ids[..n]) {
-            (_, Some(Refused::Unproven)) => return Err(CombineError::Agg(AggError::Unproven)),
-            (grouped, _) => grouped,
-        };
+        let (grouped, _) = group(table, key, |i| hashes[i], &mut ids[..n]);
         let inserted = table.len() - before;
         self.stats.inserted += inserted as u64;
         self.stats.updated += (grouped - inserted) as u64;
@@ -651,8 +641,15 @@ impl Combiner {
     /// `KeyTooLong` unless every key fits a frame of the config's: string keys may not.
     fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
         let schema = &self.config.schema;
-        if schema.string_parts() == 0 {
-            return Ok(());
+        if let Packing::Fixed(fixed) = schema.packing() {
+            let len = fixed.key_len() as u32;
+            return match key_offsets
+                .windows(2)
+                .all(|w| w[1].wrapping_sub(w[0]) == len)
+            {
+                true => Ok(()),
+                false => Err(CombineError::Internal("a key not packed as the schema's")),
+            };
         }
         let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
         match key_offsets
@@ -669,9 +666,10 @@ impl Combiner {
         self.table.as_ref().is_none_or(GroupTable::is_empty) && !self.drain.busy()
     }
 
-    /// The partition `key` goes to, as every scan of the job sends it.
+    /// The partition the canonical `key` goes to, as every scan of the job sends it.
     pub fn partition(&self, key: &[u8]) -> u32 {
-        partition_of(&self.config, key, key::hash(key))
+        let hash = key_hash(&self.config.schema, &CANONICAL, key);
+        partition_of(&self.config, &CANONICAL, key, hash)
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
@@ -692,16 +690,9 @@ impl Combiner {
         let rows = self.stats.rows - self.adapt_seen;
         self.adapt_seen = self.stats.rows;
         self.stats.flushes += 1;
-        let mut canonical = [0; MAX_FIXED];
+        let packing = self.config.schema.packing();
         for id in 0..n {
-            self.partition[id] = match self.config.route {
-                Route::Key => route(table.hash(id), self.config.partitions),
-                Route::Group => {
-                    let packing = self.config.schema.packing();
-                    let key = packing.unpack(table.key(id), &mut canonical);
-                    partition_of(&self.config, key, table.hash(id))
-                }
-            };
+            self.partition[id] = partition_of(&self.config, packing, table.key(id), table.hash(id));
         }
         sort_by_partition(
             &self.partition[..n],
@@ -789,7 +780,6 @@ impl Combiner {
             (Source::Table { .. }, _) => Run::Table {
                 table: self.table.as_ref().expect("a table drain has its table"),
                 ids,
-                packing: schema.packing(),
                 scratch: &mut self.row,
             },
             (Source::Forwarded, Some(rows)) => Run::Forwarded {
@@ -834,21 +824,18 @@ impl Combiner {
     }
 }
 
-/// The partition of `key`'s group, `hash` being the key's: under [`Route::Group`] a pair goes
-/// by its group's key, whose hash is made here.
-fn partition_of(c: &CombinerConfig, key: &[u8], hash: u64) -> u32 {
-    let hash = match c.route {
-        Route::Key => hash,
-        Route::Group => match c.schema.group_layout().len_of(key) {
-            len if len == key.len() => hash,
-            len => key::hash(&key[..len]),
-        },
+/// The partition of `key`'s group, `key` stored as `packing` says and `hash` being its hash:
+/// under [`Route::Group`] a pair goes by its group's hash, folded here.
+fn partition_of(c: &CombinerConfig, packing: &Packing, key: &[u8], hash: u64) -> u32 {
+    let hash = match (c.route, c.schema.pairs()) {
+        (Route::Group, true) => group_hash(&c.schema, packing, key),
+        _ => hash,
     };
     route(hash, c.partitions)
 }
 
 /// Multiply-shift: the hash's high half, spread evenly over `partitions`.
-fn route(hash: u64, partitions: u32) -> u32 {
+pub(crate) fn route(hash: u64, partitions: u32) -> u32 {
     (((hash >> 32) * u64::from(partitions)) >> 32) as u32
 }
 

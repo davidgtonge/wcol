@@ -4,16 +4,16 @@
 //! A frame is a [`Batch`] written out, fixed width and little-endian, after a header:
 //!
 //! ```text
-//! header     "V2PF", version, flags (bit 0: ranked, bit 1: packed keys), 2 zero bytes, the
-//!            schema's fingerprint u64, LIMIT u32 (u32::MAX for none), OFFSET u32, passed
-//!            rows u64, rows u32, key bytes u32, sketch bytes u32, 4 zero bytes
+//! header     "V2PF", version 3, flags (bit 0: ranked), 2 zero bytes, the schema's
+//!            fingerprint u64, LIMIT u32 (u32::MAX for none), OFFSET u32, passed rows u64,
+//!            rows u32, key bytes u32, sketch bytes u32, 4 zero bytes
 //! rows       rows × row_words u64, as `agg` lays them out; a sketch's slot is its place in
 //!            the frame's sketch bytes, and 0 when its state is empty
-//! hashes     rows × u64, each key's hash (`key::hash`), so that no reducer hashes a key again
+//! hashes     rows × u64, each key's hash (`schema::key_hash`), so that no reducer hashes a key again
 //! key_offs   (rows + 1) × u32, from 0 to the key bytes
-//! keys       canonical keys (`key.rs`), or with bit 1 the keys as the schema's tables store
-//!            them (`pack.rs`): a combiner's table sends its keys as they lie, and a reducer
-//!            stores them so, neither packing nor unpacking them
+//! keys       the keys as the schema's tables store them: packed when no part is a string
+//!            (`pack.rs`), else canonical (`key.rs`). A combiner's table sends its keys as
+//!            they lie, and a reducer stores them so, neither packing nor unpacking them
 //! sketches   the non-empty sketches, row by row, end to end
 //! ```
 //!
@@ -27,17 +27,15 @@ use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
-use crate::key;
-use crate::pack::{Fixed, Packing, CANONICAL, MAX_FIXED};
-use crate::schema::{are_integer_keys, fnv, is_canonical_key, Schema};
+use crate::pack::{Fixed, Packing, MAX_FIXED};
+use crate::schema::{fnv, is_canonical_key, key_hash, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
-use crate::table::{Batch, KeyForm};
+use crate::table::Batch;
 
 const MAGIC: &[u8; 4] = b"V2PF";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const RANKED: u8 = 1;
-const PACKED: u8 = 2;
 /// Header bytes: a multiple of 8, so rows start 8-aligned in a payload.
 pub const HEADER: usize = 48;
 
@@ -66,8 +64,6 @@ pub struct Header {
     pub label: Label,
     pub passed_rows: u64,
     pub rows: usize,
-    /// How its keys are written: canonical, or as the schema's tables store them.
-    pub(crate) form: KeyForm,
     hashes: usize,
     offsets: usize,
     keys: (usize, usize),
@@ -75,7 +71,8 @@ pub struct Header {
 }
 
 impl Header {
-    /// The frame's keys, which its key offsets index.
+    /// The frame's keys, which its key offsets index, as its schema's tables store them
+    /// ([`Schema::packing`]).
     pub fn keys<'a>(&self, payload: &'a [u8]) -> &'a [u8] {
         &payload[self.keys.0..self.keys.1]
     }
@@ -84,21 +81,12 @@ impl Header {
     pub fn sketches<'a>(&self, payload: &'a [u8]) -> &'a [u8] {
         &payload[self.sketches.0..self.sketches.1]
     }
-
-    /// How the frame's keys are stored: [`CANONICAL`], or as `schema`'s tables store them.
-    pub fn packing<'s>(&self, schema: &'s Schema) -> &'s Packing {
-        match self.form {
-            KeyForm::Canonical => &CANONICAL,
-            KeyForm::Stored => schema.packing(),
-        }
-    }
 }
 
 /// Why [`open`] rejected a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Not a frame of this version: its magic, version, flags or zero bytes, or packed keys
-    /// for a schema whose tables keep them canonical.
+    /// Not a frame of this version: its magic, version, flags or zero bytes.
     Header,
     /// A frame of another schema.
     Schema,
@@ -106,8 +94,8 @@ pub enum DecodeError {
     Length,
     /// Key offsets that do not start at 0, decrease, or do not end at the key bytes.
     Offsets,
-    /// A key that is not a canonical key of the schema, or longer than any group's, or packed,
-    /// one that does not pack a canonical key.
+    /// A key that is not one the schema's tables store: not a canonical key, or longer than
+    /// any group's, or packed, one that does not pack a canonical key.
     Key,
     /// A state the reducer cannot hold: a count past [`MAX_COUNT`], or a float MIN or MAX
     /// that is not canonical.
@@ -163,7 +151,8 @@ pub fn bytes(schema: &Schema, rows: usize, key_bytes: usize, sketch_bytes: usize
 /// values and its sketches at their largest, which no writer can cut. A host sizes the slots
 /// frames are written into from it.
 pub fn least_bytes(schema: &Schema) -> usize {
-    HEADER_BYTES + bytes(schema, 1, schema.key_fixed(), schema.max_sketch_bytes())
+    let key = schema.min_stored_key_bytes();
+    HEADER_BYTES + bytes(schema, 1, key, schema.max_sketch_bytes())
 }
 
 /// Whether such a frame fits a payload of `payload` bytes, at most [`MAX_PAYLOAD`].
@@ -180,7 +169,7 @@ pub fn fits(
 /// The most rows a frame of `schema` holds in `payload` bytes: each with a shortest key and no
 /// sketches.
 pub fn max_rows(schema: &Schema, payload: usize) -> usize {
-    let row = 8 * (schema.row_words() + 1) + 4 + schema.key_fixed();
+    let row = 8 * (schema.row_words() + 1) + 4 + schema.min_stored_key_bytes();
     payload.saturating_sub(HEADER + 4) / row
 }
 
@@ -194,8 +183,8 @@ pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize 
 }
 
 /// A frame being filled group by group, in buffers its sender owns: its first rows' key
-/// offsets (from 0), canonical keys, their hashes and rows, and their sketches. The keys
-/// [`stage`] is given are stored as `packing` says.
+/// offsets (from 0), keys as the frame's schema stores them, their hashes and rows, and their
+/// sketches. The keys [`stage`] is given are stored as `packing` says.
 pub struct Staged<'a> {
     pub key_offsets: &'a mut [u32],
     pub keys: &'a mut [u8],
@@ -206,10 +195,11 @@ pub struct Staged<'a> {
 }
 
 /// Add the group `key`, `row` (its sketches in `sketches`) to `frame`, which holds `n` rows of
-/// `schema`, when a frame of one more row still [`fits`] `payload`. The key is hashed here,
-/// from its canonical bytes: a staged key comes from a spill run, which keeps no hash. `Ok(false)`, with nothing
-/// changed, when it does not. The buffers hold such a frame's most rows, keys and sketches, so
-/// whatever fits the frame fits them; `Full` means they do not.
+/// `schema`, when a frame of one more row still [`fits`] `payload`. The key goes as `schema`'s
+/// tables store it, and is hashed here: a staged key comes from a spill run, which keeps no
+/// hash, or a folded pair's group. `Ok(false)`, with nothing changed, when it does not. The
+/// buffers hold such a frame's most rows, keys and sketches, so whatever fits the frame fits
+/// them; `Full` means they do not.
 pub fn stage(
     schema: &Schema,
     payload: usize,
@@ -224,14 +214,14 @@ pub fn stage(
     if n == 0 {
         frame.key_offsets[0] = 0;
     }
-    let start = frame.key_offsets[n] as usize;
-    let end = start + frame.packing.canonical_len(key);
+    let (start, stored) = (frame.key_offsets[n] as usize, schema.packing());
+    let end = start + stored.stored_len(frame.packing, key);
     let sketch_bytes = frame.sketches.used() + row_sketch_bytes(schema, row, sketches);
     if !fits(schema, payload, n + 1, end, sketch_bytes) {
         return Ok(false);
     }
-    frame.packing.unpack_into(key, &mut frame.keys[start..]);
-    frame.hashes[n] = key::hash(&frame.keys[start..end]);
+    stored.store(frame.packing, key, &mut frame.keys[start..]);
+    frame.hashes[n] = key_hash(schema, stored, &frame.keys[start..end]);
     // `end` is within a payload.
     frame.key_offsets[n + 1] = end as u32;
     let rw = schema.row_words();
@@ -246,14 +236,10 @@ pub fn stage(
 pub trait Rows {
     /// How many groups.
     fn count(&self) -> usize;
-    /// Group `i`'s key, stored as [`Rows::packing`] says.
+    /// Group `i`'s key, as the frame's schema's tables store it ([`Schema::packing`]).
     fn key(&self, i: usize) -> &[u8];
-    /// Group `i`'s key's hash ([`key::hash`]).
+    /// Group `i`'s key's hash ([`crate::schema::key_hash`]).
     fn hash(&self, i: usize) -> u64;
-    /// How the keys are stored: canonical unless the source packs them.
-    fn packing(&self) -> &Packing {
-        &CANONICAL
-    }
     /// Group `i`'s states, `words` of them, and the bytes their sketch slots point into: read
     /// where they lie, or written into the source's own scratch.
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]);
@@ -296,8 +282,8 @@ pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> usize {
 }
 
 /// Write `rows`, groups of `schema` that [`fits`] one frame, as a Partial frame at the start of
-/// `out`, and return its length. Keys go as `rows` store them: packed ones only as the
-/// schema's tables pack them, which is how the frame's reader stores them.
+/// `out`, and return its length. Keys go as `rows` hold them, as the schema's tables store
+/// them, which is how the frame's reader stores them too.
 pub fn encode(
     out: &mut [u8],
     schema: &Schema,
@@ -306,17 +292,6 @@ pub fn encode(
     mut rows: impl Rows,
 ) -> usize {
     let (n, rw) = (rows.count(), schema.row_words());
-    let form = match rows.packing() {
-        Packing::Canonical => KeyForm::Canonical,
-        packing => {
-            assert_eq!(
-                packing,
-                schema.packing(),
-                "keys packed another way than the schema's"
-            );
-            KeyForm::Stored
-        }
-    };
     let key_len = (0..n).map(|i| rows.key(i).len()).sum();
     // Read only for sketches: a row written into scratch is then written once.
     let sketch_bytes = match has_sketches(schema) {
@@ -333,13 +308,9 @@ pub fn encode(
     let p = &mut out[HEADER_BYTES..][..len];
     p[..4].copy_from_slice(MAGIC);
     p[4] = VERSION;
-    let packed = match form {
-        KeyForm::Canonical => 0,
-        KeyForm::Stored => PACKED,
-    };
-    p[5] = if label.ranked { RANKED } else { 0 } | packed;
+    p[5] = if label.ranked { RANKED } else { 0 };
     p[6..8].fill(0);
-    p[8..16].copy_from_slice(&fingerprint(schema, form).to_le_bytes());
+    p[8..16].copy_from_slice(&fingerprint(schema).to_le_bytes());
     p[16..20].copy_from_slice(&label.limit.to_le_bytes());
     p[20..24].copy_from_slice(&label.offset.to_le_bytes());
     p[24..32].copy_from_slice(&passed.to_le_bytes());
@@ -402,11 +373,10 @@ pub fn open(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     Ok(header)
 }
 
-/// Every key's offsets, from 0 to the keys' length and in order, and every key canonical and
-/// at most the longest. Integer keys with no NULL part, at offsets a key's width apart, are
-/// canonical as a whole; any other frame is checked key by key, which finds its fault.
+/// Every key's offsets, from 0 to the keys' length and in order, and every key one the
+/// schema's tables store: packed ([`check_packed_keys`]), or canonical and at most the longest.
 fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), DecodeError> {
-    if let Packing::Fixed(fixed) = header.packing(schema) {
+    if let Packing::Fixed(fixed) = schema.packing() {
         return check_packed_keys(payload, schema, fixed, header);
     }
     let keys = header.keys(payload);
@@ -416,14 +386,6 @@ fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
     let last = le_u32(payload, header.keys.0 - 4) as usize;
     if offsets.next() != Some(0) || last != keys.len() {
         return Err(DecodeError::Offsets);
-    }
-    let w = schema.key_fixed();
-    let regular = offsets
-        .clone()
-        .enumerate()
-        .all(|(i, end)| end == (i + 1) * w);
-    if regular && are_integer_keys(schema, keys) {
-        return Ok(());
     }
     let longest = schema.max_key_bytes();
     let mut start = 0;
@@ -461,7 +423,7 @@ fn check_packed_keys(
     if schema.float_keys() | schema.proofs().nullable_keys == 0 {
         return Ok(());
     }
-    let (packing, mut canonical) = (header.packing(schema), [0; MAX_FIXED]);
+    let (packing, mut canonical) = (schema.packing(), [0; MAX_FIXED]);
     match keys
         .chunks_exact(w.max(1))
         .all(|key| is_canonical_key(schema, packing.unpack(key, &mut canonical)))
@@ -471,13 +433,13 @@ fn check_packed_keys(
     }
 }
 
-/// The fingerprint a frame of `schema` carries: the schema's, and for keys in `form`
-/// [`KeyForm::Stored`] the proofs they were packed by, which canonical keys do not depend on.
-fn fingerprint(schema: &Schema, form: KeyForm) -> u64 {
+/// The fingerprint a frame of `schema` carries: the schema's, and for keys that pack, the
+/// proofs they are packed by, which canonical keys do not depend on.
+fn fingerprint(schema: &Schema) -> u64 {
     let proofs = schema.proofs();
-    match form {
-        KeyForm::Canonical => schema.fingerprint(),
-        KeyForm::Stored => proofs
+    match schema.packing() {
+        Packing::Canonical => schema.fingerprint(),
+        Packing::Fixed(_) => proofs
             .key_widths
             .iter()
             .copied()
@@ -493,20 +455,10 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     }
     let zeros = payload[6..8] == [0, 0] && payload[44..48] == [0; 4];
     let flags = payload[5];
-    let form = match flags & PACKED {
-        0 => KeyForm::Canonical,
-        _ => KeyForm::Stored,
-    };
-    let packs = matches!(schema.packing(), Packing::Fixed(_));
-    if &payload[..4] != MAGIC
-        || payload[4] != VERSION
-        || flags & !(RANKED | PACKED) != 0
-        || (form == KeyForm::Stored && !packs)
-        || !zeros
-    {
+    if &payload[..4] != MAGIC || payload[4] != VERSION || flags & !RANKED != 0 || !zeros {
         return Err(DecodeError::Header);
     }
-    if le_u64(payload, 8) != fingerprint(schema, form) {
+    if le_u64(payload, 8) != fingerprint(schema) {
         return Err(DecodeError::Schema);
     }
     let count = |at| le_u32(payload, at) as usize;
@@ -532,7 +484,6 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
         },
         passed_rows: le_u64(payload, 24),
         rows,
-        form,
         hashes,
         offsets,
         keys: (keys, sketches),

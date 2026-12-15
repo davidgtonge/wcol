@@ -8,8 +8,8 @@ pub mod hll;
 
 use crate::agg::{self, Agg, AggError};
 use crate::columns::{Layout, Widths};
-use crate::pack::Packing;
-use crate::schema::AggSpec;
+use crate::pack::{Packing, MAX_FIXED};
+use crate::schema::{AggSpec, Schema};
 use crate::sketch::Slot;
 use crate::table::{self, Batch, Consumed, GroupTable};
 use crate::ConfigError;
@@ -29,7 +29,7 @@ pub fn open(
 /// [`table::upsert`], with ids of its own.
 pub fn upsert(t: &mut GroupTable, batch: Batch) -> Result<Consumed, AggError> {
     let mut ids = vec![0; batch.len()];
-    table::upsert(t, batch, table::KeyForm::Canonical, &mut ids)
+    table::upsert(t, batch, &mut ids)
 }
 
 /// Group `id`'s states as a row.
@@ -60,8 +60,15 @@ impl Rng {
     }
 }
 
+/// A hash of keys that a test's tables only compare as bytes: any one, as long as the test
+/// hashes each key by it alone. Keys whose hash must be a scan's hash them by
+/// [`crate::schema::key_hash`].
+pub fn hash(key: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(key)
+}
+
 /// Owned groups, keys and rows of `row_words` words and their sketches, laid out as a
-/// [`Batch`].
+/// [`Batch`]: each canonical key hashed as a scan hashes it, by its schema, or by [`hash`].
 #[derive(Debug, PartialEq)]
 pub struct Groups {
     pub offsets: Vec<u32>,
@@ -70,9 +77,11 @@ pub struct Groups {
     pub rows: Vec<u64>,
     pub sketches: Vec<u8>,
     row_words: usize,
+    schema: Option<Schema>,
 }
 
 impl Groups {
+    /// Groups whose keys only a table compares, hashed by [`hash`].
     pub fn new(row_words: usize) -> Self {
         Self {
             offsets: vec![0],
@@ -81,6 +90,15 @@ impl Groups {
             rows: Vec::new(),
             sketches: Vec::new(),
             row_words,
+            schema: None,
+        }
+    }
+
+    /// Groups of `schema`, each canonical key hashed as a scan hashes it.
+    pub fn of(schema: &Schema) -> Self {
+        Self {
+            schema: Some(schema.clone()),
+            ..Self::new(schema.row_words())
         }
     }
 
@@ -88,7 +106,10 @@ impl Groups {
         assert_eq!(row.len(), self.row_words);
         self.keys.extend_from_slice(key);
         self.offsets.push(self.keys.len() as u32);
-        self.hashes.push(crate::key::hash(key));
+        self.hashes.push(match &self.schema {
+            Some(s) => crate::schema::key_hash(s, &crate::pack::CANONICAL, key),
+            None => hash(key),
+        });
         self.rows.extend_from_slice(row);
     }
 
@@ -107,6 +128,33 @@ impl Groups {
 
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
+    }
+
+    /// These groups, their canonical keys as `packing` stores them, their hashes kept.
+    pub fn stored(&self, packing: &Packing) -> Groups {
+        let mut keys = Vec::new();
+        let mut offsets = vec![0];
+        for i in 0..self.len() {
+            match packing {
+                Packing::Canonical => keys.extend_from_slice(self.key(i)),
+                Packing::Fixed(f) => {
+                    let mut packed = [0; MAX_FIXED];
+                    f.pack(self.key(i), &mut packed)
+                        .expect("a key its packing holds");
+                    keys.extend_from_slice(&packed[..f.key_len()]);
+                }
+            }
+            offsets.push(keys.len() as u32);
+        }
+        Groups {
+            offsets,
+            keys,
+            hashes: self.hashes.clone(),
+            rows: self.rows.clone(),
+            sketches: self.sketches.clone(),
+            row_words: self.row_words,
+            schema: self.schema.clone(),
+        }
     }
 
     pub fn key(&self, i: usize) -> &[u8] {

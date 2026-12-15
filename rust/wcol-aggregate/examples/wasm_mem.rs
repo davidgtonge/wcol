@@ -26,6 +26,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
+use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema;
 use wcol_aggregate::schema::{AggSpec, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
@@ -110,9 +111,13 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
             let parts = &parts[..1 + usize::from(shape.float_key)];
             let len =
                 schema::put_key(schema, parts, &mut key).expect("parts of the schema's types");
-            keys.extend_from_slice(&key[..len]);
+            // As the schema's tables store it: what a frame carries.
+            let (packing, canonical) = (schema.packing(), &key[..len]);
+            let at = keys.len();
+            keys.resize(at + packing.stored_len(&CANONICAL, canonical), 0);
+            packing.store(&CANONICAL, canonical, &mut keys[at..]);
             offsets.push(keys.len() as u32);
-            hashes.push(wcol_aggregate::key_hash(&key[..len]));
+            hashes.push(wcol_aggregate::key_hash(schema, &CANONICAL, &key[..len]));
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let mut row = vec![0; rw];
             for (g, span) in agg::spans(schema.aggs()) {

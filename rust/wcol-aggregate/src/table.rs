@@ -3,7 +3,7 @@
 //! Keys are stored as the schema's [`Packing`] says ([`crate::pack`]). With no string part,
 //! every key packs to one length: group `id`'s is the `len` bytes at `id * len`. With one,
 //! keys are canonical bytes in an arena: group `id`'s is `keys[offsets[id]..offsets[id + 1]]`.
-//! Either way each key's hash ([`crate::key::hash`]) is kept beside it: it comes with the key,
+//! Either way each key's hash ([`crate::key::Fold`]) is kept beside it: it comes with the key,
 //! is never computed here, and growing the index reads no key. Keys are appended, and dropped
 //! only all at once or by a retain.
 //!
@@ -13,8 +13,8 @@
 //! insertion order; only ids below [`GroupTable::len`] are readable.
 //!
 //! The table and its spill segments hold stored keys, packed or not: packing keeps canonical
-//! equality and order. Keys arrive canonical from frames and the scan, and stored from a
-//! segment ([`KeyForm`]). A key leaving for a frame or a rank's ties is unpacked first.
+//! equality and order. Keys arrive stored, from frames, the scan and segments alike, and a
+//! frame takes them as they lie.
 //!
 //! The index is open addressing: a slot holds a tag (seven bits of the key's hash) and a group
 //! id, and a probe reads the tags of eight slots at once, at triangular steps between groups of
@@ -43,7 +43,7 @@
 use crate::agg::AggError;
 use crate::bytes::le_u64;
 use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
-use crate::pack::{Fixed, Packing, MAX_FIXED};
+use crate::pack::{Fixed, Packing};
 use crate::sketch::Arena;
 use crate::{regrow, vec_with, ConfigError, Invalid};
 
@@ -258,9 +258,9 @@ pub(crate) enum Find {
     Append,
 }
 
-/// Seven bits of a key's hash that choose neither its reducer nor its slot ([`crate::key::hash`]):
+/// Seven bits of a key's hash that choose neither its reducer nor its slot ([`crate::key::Fold`]):
 /// the lowest of the high half, which a reducer's keys still spread over.
-fn tag_of(hash: u64) -> u8 {
+pub(crate) fn tag_of(hash: u64) -> u8 {
     (hash >> 32) as u8 & 0x7f
 }
 
@@ -478,7 +478,7 @@ pub(crate) struct GrowNs {
 pub struct Batch<'a> {
     pub key_offsets: &'a [u32],
     pub keys: &'a [u8],
-    /// Each key's hash ([`crate::key::hash`]).
+    /// Each key's hash ([`crate::key::Fold`]).
     pub hashes: &'a [u64],
     pub rows: &'a [u64],
     pub sketches: &'a [u8],
@@ -519,23 +519,6 @@ pub(crate) enum Part {
     Keys,
     /// The sketch arena.
     Sketches,
-}
-
-/// How the keys a table is given come: canonical, as frames and the scan give them, packed here
-/// when the schema packs; or as the table stores them, as a spill segment holds them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyForm {
-    Canonical,
-    Stored,
-}
-
-/// Why [`group`] gave no group: the table has no room for a new one, for want of the [`Part`],
-/// or the key breaks what the plan proved of it ([`AggError::Unproven`]). Either way the table
-/// is unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refused {
-    Full(Part),
-    Unproven,
 }
 
 impl GroupTable {
@@ -592,7 +575,7 @@ impl GroupTable {
         self.keys.key(id)
     }
 
-    /// Group `id`'s key's hash ([`crate::key::hash`]).
+    /// Group `id`'s key's hash ([`crate::key::Fold`]).
     pub(crate) fn hash(&self, id: usize) -> u64 {
         self.keys.hash(id)
     }
@@ -710,60 +693,36 @@ pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
 /// Keys [`group`] takes the hashes of before it looks any up.
 const PROBE_AHEAD: usize = 16;
 
-/// The group of each key `key(i)`, in `form`, whose hash is `hash(i)`, into `ids[i]`, the
-/// table's or one inserted for it, whose states are not there until its caller fills them
-/// ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and the scan's
-/// combiner. Returns how many leading keys have groups and, when that is not all, why the next
-/// has none: it is new and a part has no room for it, or it breaks a proof. That key and every
-/// later one leave the table unchanged.
+/// The group of each key `key(i)`, as the table stores keys, whose hash is `hash(i)`, into
+/// `ids[i]`, the table's or one inserted for it, whose states are not there until its caller
+/// fills them ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and
+/// the scan's combiner. Returns how many leading keys have groups and, when that is not all,
+/// the [`Part`] with no room for the next, which is new. That key and every later one leave the
+/// table unchanged.
 pub(crate) fn group<'k>(
     t: &mut GroupTable,
     key: impl Fn(usize) -> &'k [u8],
     hash: impl Fn(usize) -> u64,
-    form: KeyForm,
     ids: &mut [u32],
-) -> (usize, Option<Refused>) {
-    // The length a key packs to, or 0 when keys go in as they come.
-    let len = match (&t.keys.store, form) {
-        (Store::Fixed { packing, .. }, KeyForm::Canonical) => packing.key_len(),
-        _ => 0,
-    };
-    let mut packed = [0; PROBE_AHEAD * MAX_FIXED];
+) -> (usize, Option<Part>) {
     let mut hashes = [0; PROBE_AHEAD];
     for start in (0..ids.len()).step_by(PROBE_AHEAD) {
-        let ahead = PROBE_AHEAD.min(ids.len() - start);
-        let mut ready = 0;
-        while ready < ahead {
-            if let (Store::Fixed { packing, .. }, 1..) = (&t.keys.store, len) {
-                if packing
-                    .pack(key(start + ready), &mut packed[ready * len..])
-                    .is_none()
-                {
-                    break;
-                }
-            }
-            hashes[ready] = hash(start + ready);
-            ready += 1;
+        let hashes = &mut hashes[..PROBE_AHEAD.min(ids.len() - start)];
+        for (j, h) in hashes.iter_mut().enumerate() {
+            *h = hash(start + j);
         }
         if t.find == Find::ByKey {
-            t.index.touch(&hashes[..ready]);
+            t.index.touch(hashes);
         }
-        for (j, &hash) in hashes[..ready].iter().enumerate() {
-            let stored = match len {
-                0 => key(start + j),
-                _ => &packed[j * len..(j + 1) * len],
-            };
+        for (j, &hash) in hashes.iter().enumerate() {
             let placed = match t.find {
-                Find::ByKey => place(t, stored, hash),
-                Find::Append => push(t, stored, hash),
+                Find::ByKey => place(t, key(start + j), hash),
+                Find::Append => push(t, key(start + j), hash),
             };
             match placed {
                 Ok(id) => ids[start + j] = id as u32,
-                Err(part) => return (start + j, Some(Refused::Full(part))),
+                Err(part) => return (start + j, Some(part)),
             }
-        }
-        if ready < ahead {
-            return (start + ready, Some(Refused::Unproven));
         }
     }
     (ids.len(), None)
@@ -809,9 +768,8 @@ fn forget_from(t: &mut GroupTable, from: usize) {
     t.len = from;
 }
 
-/// Merge each row of `batch`, its keys in `form`, into its key's group, inserting groups while
-/// the groups and the
-/// key arena have room, `ids` holding each row's group. The batch's states merge a column at a
+/// Merge each row of `batch`, its keys as the table stores them, into its key's group,
+/// inserting groups while the groups and the key arena have room, `ids` holding each row's group. The batch's states merge a column at a
 /// time ([`Columns::merge`]) up to the first row a column cannot take at its width
 /// ([`Consumed::Narrow`]) or whose sketches do not fit the arena: every column then holds
 /// exactly the rows before it, and the groups those rows did not reach are taken back, so the
@@ -822,16 +780,11 @@ fn forget_from(t: &mut GroupTable, from: usize) {
 pub(crate) fn upsert(
     t: &mut GroupTable,
     batch: Batch,
-    form: KeyForm,
     ids: &mut [u32],
 ) -> Result<Consumed, AggError> {
     let (n, before, rw) = (batch.len(), t.len, t.states.row_words());
     let (key, hash) = (|i| batch.key(i), |i| batch.hashes[i]);
-    let (m, full) = match group(t, key, hash, form, &mut ids[..n]) {
-        (m, None) => (m, None),
-        (m, Some(Refused::Full(part))) => (m, Some(part)),
-        (_, Some(Refused::Unproven)) => return Err(AggError::Unproven),
-    };
+    let (m, full) = group(t, key, hash, &mut ids[..n]);
     t.states.extend(t.len);
     let (ids, rows) = (&ids[..m], &batch.rows[..m * rw]);
     match t.states.merge(ids, rows, &mut t.sketches, batch.sketches)? {
@@ -1135,7 +1088,7 @@ fn packing_of(keys: &Keys) -> Packing {
 mod tests {
     use super::*;
     use crate::agg::{merge_row, read_at, write_at, Agg, State};
-    use crate::pack::{Field, CANONICAL};
+    use crate::pack::{Field, CANONICAL, MAX_FIXED};
     use crate::testutil::{open, row_of, upsert, Groups, Rng};
     use std::collections::HashMap;
     use std::mem::size_of;
@@ -1633,7 +1586,7 @@ mod tests {
         let mut seen = HashMap::new();
         let (a, b) = (0u64..)
             .find_map(|k| {
-                let h = crate::key::hash(&k.to_le_bytes());
+                let h = crate::testutil::hash(&k.to_le_bytes());
                 seen.insert(tag_of(h), k).map(|first| (first, k))
             })
             .unwrap();
@@ -1768,9 +1721,10 @@ mod tests {
     #[test]
     fn a_table_of_packed_keys_holds_what_a_canonical_one_does() {
         let (rows, packing) = (canonical_input(17, 4000, 900), packed());
+        let stored = rows.stored(&packing);
         let mut t = open(1, 0, 0, &AGGS, &packing).unwrap();
         let mut from = 0;
-        while let Consumed::Full(n, part) = upsert(&mut t, rows.batch(from..4000)).unwrap() {
+        while let Consumed::Full(n, part) = upsert(&mut t, stored.batch(from..4000)).unwrap() {
             assert_eq!(part, Part::Groups, "packed keys grow with the groups");
             let to = 2 * t.capacity(part);
             grow(&mut t, part, to).unwrap();
@@ -1802,7 +1756,7 @@ mod tests {
         let mut t = open(1000, 0, 0, &AGGS, &packing).unwrap();
         let mut expect = open(1000, 1000 * 20, 0, &AGGS, &CANONICAL).unwrap();
         let both = |t: &mut GroupTable, expect: &mut GroupTable, rows: &Groups| {
-            upsert(t, rows.all()).unwrap();
+            upsert(t, rows.stored(&packing).all()).unwrap();
             upsert(expect, rows.all()).unwrap();
         };
         both(&mut t, &mut expect, &canonical_input(1, 2000, 600));
@@ -1818,68 +1772,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_breaks_a_proof_fails_without_changing_the_table() {
-        let packing = packed();
-        let mut t = open(16, 0, 0, &AGGS, &packing).unwrap();
-        upsert(&mut t, canonical_input(4, 50, 10).all()).unwrap();
-        let before = unpacked(&t, &packing);
-        let mut past_i32 = canonical(5);
-        past_i32[4..12].copy_from_slice(&(i64::from(i32::MAX) + 1).to_be_bytes());
-        let mut short = canonical(5);
-        short.pop();
-        for key in [past_i32, short] {
-            let mut rows = Groups::new(RW);
-            rows.push(&key, &row(1, 1));
-            assert_eq!(
-                upsert(&mut t, rows.all()),
-                Err(AggError::Unproven),
-                "{key:?}"
-            );
-        }
-        assert_eq!(unpacked(&t, &packing), before);
-        // A table that proves no part NULL refuses a NULL one.
-        let none_null = Packing::Fixed(Fixed::new(&[Field::mask(1, false), Field::numeric(8)]));
-        let mut t = open(4, 0, 0, &AGGS, &none_null).unwrap();
-        let mut rows = Groups::new(RW);
-        let null = [1u32.to_be_bytes().as_slice(), &0u64.to_be_bytes()].concat();
-        rows.push(&null, &row(1, 1));
-        assert_eq!(upsert(&mut t, rows.all()), Err(AggError::Unproven));
-        assert!(t.is_empty());
-    }
-
-    /// Keys are hashed [`PROBE_AHEAD`] at a time, so one that breaks a proof may come before,
-    /// at or after a batch's start: the keys before it have their groups, and no later key does.
-    #[test]
-    fn grouping_stops_at_a_key_that_breaks_a_proof_wherever_it_falls() {
-        let packing = packed();
-        let mut bad = canonical(5);
-        bad[4..12].copy_from_slice(&(i64::from(i32::MAX) + 1).to_be_bytes());
-        for at in [0, 1, PROBE_AHEAD - 1, PROBE_AHEAD, 2 * PROBE_AHEAD + 3] {
-            let mut keys: Vec<Vec<u8>> = (0..3 * PROBE_AHEAD as u64)
-                .map(|k| canonical(k % 9))
-                .collect();
-            keys[at] = bad.clone();
-            let mut t = open(64, 0, 0, &AGGS, &packing).unwrap();
-            let mut ids = vec![u32::MAX; keys.len()];
-            let refused = Some(Refused::Unproven);
-            let hash = |i: usize| crate::key::hash(&keys[i]);
-            let form = KeyForm::Canonical;
-            assert_eq!(
-                group(&mut t, |i| &keys[i], hash, form, &mut ids),
-                (at, refused)
-            );
-            let before: Vec<_> = keys[..at].iter().collect();
-            for (key, &id) in before.iter().zip(&ids) {
-                let mut out = [0; MAX_FIXED];
-                assert_eq!(packing.unpack(t.key(id as usize), &mut out), key.as_slice());
-            }
-            let distinct: std::collections::HashSet<_> = before.into_iter().collect();
-            assert_eq!(t.len(), distinct.len(), "at {at}");
-            assert!(ids[at..].iter().all(|&id| id == u32::MAX), "at {at}");
-        }
-    }
-
-    #[test]
     fn a_new_packed_group_without_room_for_its_sketches_is_taken_back() {
         let aggs = [Agg::Count, Agg::Sketch];
         let packing = packed();
@@ -1887,6 +1779,7 @@ mod tests {
             let (_, row, sketch) = sketched(k, values);
             let mut g = Groups::new(3);
             g.push(&canonical(k), &row);
+            let g = g.stored(&packed());
             let one = Batch {
                 sketches: &sketch,
                 ..g.all()

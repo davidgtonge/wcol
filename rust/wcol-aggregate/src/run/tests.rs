@@ -103,7 +103,7 @@ fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> 
 }
 
 fn hash_of(g: &Group) -> u64 {
-    crate::key::hash(&g.0)
+    crate::testutil::hash(&g.0)
 }
 
 /// The groups of a whole block of `n` at the start of `b`, as a reader takes them.
@@ -118,7 +118,11 @@ fn taken(b: &[u8], shape: Shape, n: usize) -> Vec<Group> {
                 })
                 .collect();
             let key = keys[key_in(b, shape, n, i)].to_vec();
-            assert_eq!(hash(b, shape, n, i), crate::key::hash(&key), "its hash");
+            assert_eq!(
+                hash(b, shape, n, i),
+                crate::testutil::hash(&key),
+                "its hash"
+            );
             (key, state, sketches[sketches_in(b, shape, n, i)].to_vec())
         })
         .collect()

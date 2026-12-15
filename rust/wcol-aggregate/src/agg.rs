@@ -827,7 +827,7 @@ fn key_to_f64(key: u64) -> f64 {
 
 /// One value for each class DuckDB's order treats as equal: every NaN as `f64::NAN`, and
 /// `-0.0` as `0.0`. Float keys and float aggregates both use it.
-pub(crate) fn canonical(v: f64) -> f64 {
+pub fn canonical(v: f64) -> f64 {
     if v.is_nan() {
         f64::NAN
     } else if v == 0.0 {

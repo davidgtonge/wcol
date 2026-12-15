@@ -1,4 +1,5 @@
 use wcol_aggregate::frame;
+use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{FrameKind, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
@@ -82,7 +83,7 @@ fn a_frames_final_values_stay_within_their_bound() {
         let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
         let schema = schema.output().clone();
         let most = frame::max_rows(&schema, MAX_PAYLOAD);
-        let longest = MAX_PAYLOAD - frame::bytes(&schema, 1, schema.key_fixed(), 0);
+        let longest = MAX_PAYLOAD - frame::bytes(&schema, 1, schema.min_stored_key_bytes(), 0);
         let texts = schema.string_keys() != 0;
         for (rows, text) in [(most, 0)].into_iter().chain(texts.then_some((1, longest))) {
             let (offsets, keys, words) = groups(&schema, rows, text);
@@ -112,7 +113,8 @@ fn a_frames_final_values_stay_within_their_bound() {
 }
 
 /// `rows` groups of `schema`, every number part 0, the first string part `text` bytes long and
-/// any other empty, their states empty: a frame's keys, its key offsets and its rows.
+/// any other empty, their states empty: a frame's keys, as the schema's tables store them, its
+/// key offsets and its rows.
 fn groups(schema: &Schema, rows: usize, text: usize) -> (Vec<u32>, Vec<u8>, Vec<u64>) {
     let strings = schema.string_keys().count_ones() as usize;
     let numbers = schema.key_parts() - strings;
@@ -122,6 +124,9 @@ fn groups(schema: &Schema, rows: usize, text: usize) -> (Vec<u32>, Vec<u8>, Vec<
         key.extend_from_slice(&(len as u32).to_be_bytes());
         key.resize(key.len() + len, b'a');
     }
+    let canonical = std::mem::take(&mut key);
+    key.resize(schema.packing().stored_len(&CANONICAL, &canonical), 0);
+    schema.packing().store(&CANONICAL, &canonical, &mut key);
     let mut offsets = vec![0];
     let mut keys = Vec::with_capacity(rows * key.len());
     for _ in 0..rows {

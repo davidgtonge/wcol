@@ -12,6 +12,8 @@ use wcol_aggregate::agg::{write, Agg, Input, IntRows, State, NO_GROUP};
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
+use wcol_aggregate::key_hash;
+use wcol_aggregate::pack::{Packing, CANONICAL};
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
@@ -53,8 +55,8 @@ fn config(schema: Schema, mode: CombineMode) -> CombinerConfig {
     }
 }
 
-fn partition(key: &[u8]) -> u32 {
-    let hash = wcol_aggregate::key_hash(key);
+fn partition(schema: &Schema, key: &[u8]) -> u32 {
+    let hash = key_hash(schema, &CANONICAL, key);
     (((hash >> 32) * u64::from(PARTITIONS)) >> 32) as u32
 }
 
@@ -94,16 +96,24 @@ fn combiner(
     while row < ROWS {
         let n = (ROWS - row).min(BATCH);
         offsets[0] = 0;
+        let mut canonical = [0u8; 32];
         for i in 0..n {
             let at = offsets[i] as usize;
-            let len = put_key(
-                schema,
-                &[Part::Int(a[row + i]), Part::Int(b[row + i])],
-                &mut key_buf[at..],
-            )
-            .unwrap();
-            offsets[i + 1] = (at + len) as u32;
-            hashes[i] = wcol_aggregate::key_hash(&key_buf[at..at + len]);
+            let parts = [Part::Int(a[row + i]), Part::Int(b[row + i])];
+            let len = put_key(schema, &parts, &mut canonical).unwrap();
+            hashes[i] = key_hash(schema, &CANONICAL, &canonical[..len]);
+            // The combiner takes keys as its table stores them.
+            let stored = match schema.packing() {
+                Packing::Fixed(fixed) => {
+                    fixed.pack(&canonical[..len], &mut key_buf[at..]).unwrap();
+                    fixed.key_len()
+                }
+                Packing::Canonical => {
+                    key_buf[at..at + len].copy_from_slice(&canonical[..len]);
+                    len
+                }
+            };
+            offsets[i + 1] = (at + stored) as u32;
             refs[i] = i as u32;
         }
         c.pass(n as u64);
@@ -207,7 +217,13 @@ fn forward(
         }
         let hashes: Vec<u64> = offsets[p][..=n]
             .windows(2)
-            .map(|w| wcol_aggregate::key_hash(&keys[p][w[0] as usize..w[1] as usize]))
+            .map(|w| {
+                key_hash(
+                    schema,
+                    schema.packing(),
+                    &keys[p][w[0] as usize..w[1] as usize],
+                )
+            })
             .collect();
         let batch = Batch {
             key_offsets: &offsets[p][..=n],
@@ -225,14 +241,16 @@ fn forward(
     let mut tmp = [0u8; 32];
     for i in 0..ROWS {
         let len = put_key(schema, &[Part::Int(a[i]), Part::Int(b[i])], &mut tmp).unwrap();
-        let p = partition(&tmp[..len]) as usize;
+        let p = partition(schema, &tmp[..len]) as usize;
         if filled[p] == cap {
             encoded(p, &mut offsets, &mut keys, &mut rows, &mut filled);
         }
         let n = filled[p];
         let at = offsets[p][n] as usize;
-        keys[p][at..at + len].copy_from_slice(&tmp[..len]);
-        offsets[p][n + 1] = (at + len) as u32;
+        // As the schema's tables store it: what a frame carries.
+        let packing = schema.packing();
+        packing.store(&CANONICAL, &tmp[..len], &mut keys[p][at..]);
+        offsets[p][n + 1] = (at + packing.stored_len(&CANONICAL, &tmp[..len])) as u32;
         let row = &mut rows[p][n * rw..][..rw];
         row.fill(0);
         write(Agg::Count, &mut row[0..1], State::Count(1)).unwrap();

@@ -31,6 +31,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
+use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::sketch;
 use wcol_aggregate::stream::MAX_PAYLOAD;
@@ -189,9 +190,9 @@ impl FinalValues {
     }
 
     /// `groups`, of the schema, read where they lie: a decoded frame's, or those a reducer has
-    /// staged for its next frame.
+    /// staged for its next frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, groups: Batch<'_>) -> Result<(), ValuesError> {
-        let rw = self.schema.row_words();
+        let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
         let rows = if self.streams() {
             let window = |at: usize| at.saturating_sub(self.landed).min(groups.len());
             let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
@@ -203,7 +204,8 @@ impl FinalValues {
         for row in rows {
             let schema = &self.schema;
             let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
-            for (part, column) in read_key(schema, groups.key(row)).zip(keys.iter_mut()) {
+            let key = schema.packing().unpack(groups.key(row), &mut canonical);
+            for (part, column) in read_key(schema, key).zip(keys.iter_mut()) {
                 push_part(column, part)?;
             }
             let words = &groups.rows[row * rw..][..rw];
@@ -458,7 +460,7 @@ pub(crate) fn frame_bytes(schema: &Schema) -> usize {
     };
     let row = 2 * width(false) + size_of::<usize>() + width(true);
     let empty = frame::bytes(schema, 0, 0, 0);
-    let per_group = frame::bytes(schema, 1, schema.key_fixed(), 0) - empty;
+    let per_group = frame::bytes(schema, 1, schema.min_stored_key_bytes(), 0) - empty;
     let room = MAX_PAYLOAD - empty;
     let shortest_keys = (row * room).div_ceil(per_group);
     let longest_text = row + 3 * (room - per_group);

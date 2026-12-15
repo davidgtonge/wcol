@@ -20,24 +20,60 @@ use core::cmp::Ordering;
 
 use crate::bytes::{be_u32, be_u64};
 
-/// A canonical key's hash: made once, where the key is made, then carried with it, in frames
-/// and tables, so that packing the key, widening its states or rebuilding a table never
-/// changes it and nothing hashes it again. Each use reads bits the others do not, so that the
-/// keys of one reducer, which all share the bits that chose it, still spread over the rest:
+/// A key's hash, folded a value at a time, segment by segment: the segment's NULL mask, its
+/// numeric parts' words, then its string parts' values, each hashed alone. Every form of a key
+/// gives the same values in the same order: its canonical bytes ([`Layout::fold`]), its packed
+/// fields ([`crate::pack::Fixed::fold`]) and a batch's columns, so each hashes it alike, and a
+/// pair's group hashes as its fold stopped after the group's segment
+/// ([`crate::schema::group_hash`]).
+///
+/// The hash is made once, where the key is made, then carried with it, in frames and tables,
+/// so that packing the key, widening its states or rebuilding a table never changes it and
+/// nothing hashes it again. Each use reads bits the others do not, so that the keys of one
+/// reducer, which all share the bits that chose it, still spread over the rest:
 ///
 /// - the high half chooses the key's reducer, by multiply-shift ([`crate::combine`]);
 /// - a table's slot is the low bits, and its tag the high half's lowest seven
 ///   ([`crate::table`]): a reducer's keys spread over those while reducers are far fewer than
 ///   `2^25`.
 ///
-/// It is xxh3 with a fixed seed: any seed, as long as every scan of a job uses the same one.
-pub fn hash(key: &[u8]) -> u64 {
-    xxhash_rust::xxh3::xxh3_64_with_seed(key, SEED)
+/// A word folds in by one folded multiply, and the finish spreads the last over every bit:
+/// any seed, as long as every scan of a job uses the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fold(u64);
+
+impl Fold {
+    pub const START: Self = Self(SEED);
+
+    /// Fold in one word: a NULL mask, or a numeric part's canonical word.
+    #[inline(always)]
+    pub fn word(self, word: u64) -> Self {
+        let product = u128::from(self.0 ^ word) * u128::from(MULTIPLIER);
+        Self(product as u64 ^ (product >> 64) as u64)
+    }
+
+    /// Fold in a string part's value.
+    pub fn string(self, value: &[u8]) -> Self {
+        self.word(xxhash_rust::xxh3::xxh3_64_with_seed(value, SEED))
+    }
+
+    /// The hash: the fold's bits mixed into every bit of it (MurmurHash3's finish).
+    #[inline(always)]
+    pub fn finish(self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
 }
 
 const SEED: u64 = 0x5743_4f4c_5632;
+/// Odd, and its bits mixed: wyhash's first secret.
+const MULTIPLIER: u64 = 0xa076_1d64_78bd_642f;
 
-/// A second hash of a canonical key, independent of [`hash`]: digits for the partitions of a
+/// A second hash of a canonical key, independent of its [`Fold`]: digits for the partitions of a
 /// spill past those the hash's low half gives ([`crate::spill`]).
 pub(crate) fn rehash(key: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(key, !SEED)
@@ -91,6 +127,25 @@ impl Layout {
             }
         }
         (at <= bytes.len()).then_some(at)
+    }
+
+    /// Fold this layout's key, the start of `key`: its mask, numeric words, then string values.
+    /// A layout of no parts has no key, and folds nothing.
+    pub fn fold(self, mut fold: Fold, key: &[u8]) -> Fold {
+        if self.numeric + self.strings == 0 {
+            return fold;
+        }
+        fold = fold.word(u64::from(mask(key)));
+        for q in 0..self.numeric {
+            fold = fold.word(self.numeric(key, q));
+        }
+        let mut at = self.strings_at();
+        for _ in 0..self.strings {
+            let len = be_u32(key, at) as usize;
+            fold = fold.string(&key[at + 4..][..len]);
+            at += 4 + len;
+        }
+        fold
     }
 
     /// Where numeric part `q` starts, counting numeric parts only.
@@ -173,6 +228,121 @@ pub fn cmp(a: &[u8], b: &[u8]) -> Ordering {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
+
+    /// The hash of a key of numeric parts, none NULL, as a scan folds them.
+    fn hash(words: &[u64]) -> u64 {
+        words
+            .iter()
+            .fold(Fold::START.word(0), |f, &w| f.word(w))
+            .finish()
+    }
+
+    /// Pearson's statistic of `n` buckets' counts, at most five deviations past its mean for
+    /// the hash to pass as uniform.
+    fn uniform(what: &str, counts: &[u64]) {
+        let (n, total) = (counts.len() as f64, counts.iter().sum::<u64>() as f64);
+        let expected = total / n;
+        let chi2: f64 = counts
+            .iter()
+            .map(|&c| (c as f64 - expected).powi(2) / expected)
+            .sum();
+        let df = n - 1.0;
+        assert!(
+            chi2 < df + 5.0 * (2.0 * df).sqrt(),
+            "{what}: chi-square {chi2:.0} over {df} degrees of freedom"
+        );
+    }
+
+    /// Keys a plan meets: dense, strided, dates, floats, correlated composite keys and grids.
+    fn key_sets() -> Vec<(&'static str, Vec<Vec<u64>>)> {
+        let n = 1u64 << 16;
+        let float = |v: f64| crate::agg::canonical(v).to_bits();
+        vec![
+            ("dense", (0..n).map(|i| vec![i]).collect()),
+            (
+                "negative",
+                (0..n).map(|i| vec![(-(i as i64)) as u64]).collect(),
+            ),
+            ("stride 1024", (0..n).map(|i| vec![i << 10]).collect()),
+            ("stride 2^32", (0..n).map(|i| vec![i << 32]).collect()),
+            ("stride 2^48", (0..n).map(|i| vec![i << 48]).collect()),
+            (
+                "dates",
+                (0..n).map(|i| vec![1_600_000_000 + i * 86_400]).collect(),
+            ),
+            ("floats", (0..n).map(|i| vec![float(i as f64)]).collect()),
+            (
+                "tenths",
+                (0..n).map(|i| vec![float(i as f64 / 10.0)]).collect(),
+            ),
+            ("(i, i)", (0..n).map(|i| vec![i, i]).collect()),
+            (
+                "(i, -i)",
+                (0..n).map(|i| vec![i, i.wrapping_neg()]).collect(),
+            ),
+            ("(i, i + 1)", (0..n).map(|i| vec![i, i + 1]).collect()),
+            ("grid", (0..n).map(|i| vec![i >> 8, i & 255]).collect()),
+            ("(0, i)", (0..n).map(|i| vec![0, i]).collect()),
+            ("(i, 0, i)", (0..n).map(|i| vec![i, 0, i]).collect()),
+        ]
+    }
+
+    /// A key's reducer, its table slot and its tag each spread evenly, and a reducer's keys
+    /// still spread over slots and tags: the bits each use reads are uniform on keys a plan
+    /// meets.
+    #[test]
+    fn hashes_spread_over_reducers_slots_and_tags() {
+        for (what, keys) in key_sets() {
+            let hashes: Vec<u64> = keys.iter().map(|k| hash(k)).collect();
+            let mut reducers = vec![0; 128];
+            let (mut slots, mut tags) = (vec![0; 1024], vec![0; 128]);
+            let (mut slots_of_one, mut tags_of_one) = (vec![0; 64], vec![0; 32]);
+            for &h in &hashes {
+                let reducer = crate::combine::route(h, 128);
+                reducers[reducer as usize] += 1;
+                slots[h as usize % 1024] += 1;
+                tags[usize::from(crate::table::tag_of(h))] += 1;
+                if reducer < 4 {
+                    slots_of_one[h as usize % 64] += 1;
+                    tags_of_one[usize::from(crate::table::tag_of(h)) % 32] += 1;
+                }
+            }
+            uniform(&format!("{what}: reducers"), &reducers);
+            uniform(&format!("{what}: slots"), &slots);
+            uniform(&format!("{what}: tags"), &tags);
+            uniform(&format!("{what}: a reducer's slots"), &slots_of_one);
+            uniform(&format!("{what}: a reducer's tags"), &tags_of_one);
+        }
+    }
+
+    /// Flipping any bit of a key's words flips each bit of its hash half the time.
+    #[test]
+    fn every_key_bit_reaches_every_hash_bit() {
+        let mut rng = Rng::new(17);
+        let samples = 4000;
+        let mut flips = vec![[0u32; 64]; 128];
+        for _ in 0..samples {
+            let key = [rng.next(), rng.next()];
+            let h = hash(&key);
+            for bit in 0..128 {
+                let mut flipped = key;
+                flipped[bit / 64] ^= 1 << (bit % 64);
+                let diff = h ^ hash(&flipped);
+                for (out, count) in flips[bit].iter_mut().enumerate() {
+                    *count += (diff >> out) as u32 & 1;
+                }
+            }
+        }
+        for (bit, counts) in flips.iter().enumerate() {
+            for (out, &count) in counts.iter().enumerate() {
+                let p = f64::from(count) / f64::from(samples);
+                assert!(
+                    (0.45..=0.55).contains(&p),
+                    "key bit {bit} flips hash bit {out} with probability {p:.3}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parts_are_found_where_the_layout_puts_them() {

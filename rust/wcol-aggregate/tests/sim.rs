@@ -19,13 +19,14 @@ mod partials;
 
 use partials::hll::Hll;
 use partials::{
-    canonical_keys, distinct_counts_snapshot, finalize_groups, frames_hashed, frames_of,
-    merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart,
+    canonical_hash, canonical_keys, distinct_counts_snapshot, finalize_groups, frames_hashed,
+    frames_of, merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart,
     PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
+use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema;
 use wcol_aggregate::schema::{AggSpec, Schema};
 use wcol_aggregate::stream;
@@ -333,14 +334,14 @@ fn labelled_input(
 /// One input stream of `snaps` as partial frames of `schema`, each as full as it fits, then End;
 /// and `snaps` with the keys a node sends, which the oracle merges.
 fn stream_of(schema: &Schema, snaps: Vec<PartialSnapshot>) -> (Vec<u8>, Vec<PartialSnapshot>) {
-    stream_hashed(schema, snaps, wcol_aggregate::key_hash)
+    stream_hashed(schema, snaps, canonical_hash)
 }
 
 /// [`stream_of`], each key carrying `hash` of its canonical bytes.
 fn stream_hashed(
     schema: &Schema,
     snaps: Vec<PartialSnapshot>,
-    hash: fn(&[u8]) -> u64,
+    hash: fn(&Schema, &[u8]) -> u64,
 ) -> (Vec<u8>, Vec<PartialSnapshot>) {
     let mut bytes = Vec::new();
     let mut out = vec![0; MAX_FRAME];
@@ -1303,17 +1304,20 @@ fn a_corrupt_run_fails_the_reducer() {
     for (tamper, case) in cases {
         assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
     }
-    // A block of run 0 a copy of the one before it: each passed its check where it was written,
-    // so only its place gives the copy away. Numeric groups, one a block, make blocks of one
-    // length.
+    // A block of run 0 a copy of the one before it in its segment: each passed its check where
+    // it was written, so only its place gives the copy away. Numeric groups, one a block, make
+    // blocks of one length. A block does not know its segment, so a copy into the next
+    // segment's first block is not caught.
     let repeat: Tamper = |run, b, writes| {
         if run == 0 {
             let blocks = blocks(b, writes);
-            let pair = blocks.windows(2).find(|w| w[0].len() == w[1].len());
-            let [first, second] = pair.expect("two blocks of one length") else {
-                unreachable!()
-            };
-            b.copy_within(first.clone(), second.start);
+            // A write that opens a segment starts with its header before its block.
+            let second = (1..blocks.len())
+                .find(|&i| {
+                    writes[i].start == blocks[i].start && blocks[i - 1].len() == blocks[i].len()
+                })
+                .expect("two blocks of one length in a segment");
+            b.copy_within(blocks[second - 1].clone(), blocks[second].start);
         }
     };
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
@@ -1487,8 +1491,8 @@ fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
 fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_is_invalid() {
     let sketched = config(Approx::A4.schema(), 1, 4, 0);
     let schema = &sketched.schema;
-    let smallest =
-        HEADER_BYTES + frame::bytes(schema, 1, schema.key_fixed(), schema.max_sketch_bytes());
+    let key = schema.min_stored_key_bytes();
+    let smallest = HEADER_BYTES + frame::bytes(schema, 1, key, schema.max_sketch_bytes());
     let fits = Config {
         frame_bytes: smallest,
         ..sketched.clone()
@@ -1536,7 +1540,8 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
     let batch = Batch {
         key_offsets: &[0, over.len() as u32],
         keys: &over,
-        hashes: &[wcol_aggregate::key_hash(&over)],
+        // Not a key of the schema: a frame rejects it whatever its hash.
+        hashes: &[0],
         rows: &[0, 0],
         sketches: &[],
     };
@@ -2004,13 +2009,19 @@ fn narrow_schema(width: u8) -> Schema {
 }
 
 /// Keys packed to the plan's widths spill, merge and come out as canonical ones do: integers of
-/// both signs and NULLs in one byte, then two. A value past its width fails the job.
+/// both signs and NULLs in one byte, then two. A value past its width has no frame, and a frame
+/// packed by other proofs fails the job.
 #[test]
 fn narrow_keys_match_the_oracle_across_spills() {
+    let snapshots = |rng: &mut Rng, distinct| -> Vec<_> {
+        (0..4)
+            .map(|_| snapshot(rng, Keys::Numeric, 150, distinct))
+            .collect()
+    };
     for (width, distinct) in [(1, 120), (2, 3000)] {
         let mut rng = Rng(width.into());
         let streams: Vec<_> = (0..3)
-            .map(|_| input(&mut rng, Keys::Numeric, 4, 150, distinct))
+            .map(|_| stream_of(&narrow_schema(width), snapshots(&mut rng, distinct)))
             .collect();
         let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
@@ -2021,18 +2032,25 @@ fn narrow_keys_match_the_oracle_across_spills() {
         {
             let c = config(narrow_schema(width), 3, groups, io);
             let (out, stats) = run_grown(c, bytes.clone(), seed as u64 + 1, chunk);
-            let (got, passed, _) = read_output(&grouped_schema(), &out);
+            let (got, passed, _) = read_output(&narrow_schema(width), &out);
             assert_same(&got, &expect, &format!("width {width} groups {groups}"));
             assert_eq!(passed, expect_passed);
             assert_eq!(groups < expect.len(), stats.writes > 0, "{stats:?}");
         }
     }
-    let mut rng = Rng(9);
-    let (wide, _) = input(&mut rng, Keys::Numeric, 2, 150, 300);
+    let wide = snapshots(&mut Rng(9), 300);
+    assert!(wide
+        .iter()
+        .any(|s| frames_of(&narrow_schema(1), s).is_err()));
+    let (wide, _) = stream_of(&Keys::Numeric.schema(), wide);
     let c = config(narrow_schema(1), 1, 100_000, 64);
+    let schema = DecodeError::Schema;
     assert_eq!(
         run(c, vec![wide], 1, 100, NEVER).err(),
-        Some(Error::Aggregate(AggError::Unproven))
+        Some(Error::Decode {
+            stream: 0,
+            error: schema
+        })
     );
 }
 
@@ -2539,8 +2557,8 @@ fn small_sketches_fill_output_frames() {
     // with the shortest output sketch, and with the longest.
     let schema = shape.schema();
     let fit = |sketch: usize| {
-        let fits =
-            |n: usize| frame::fits(&schema, MAX_PAYLOAD, n, n * schema.key_fixed(), n * sketch);
+        let key = schema.min_stored_key_bytes();
+        let fits = |n: usize| frame::fits(&schema, MAX_PAYLOAD, n, n * key, n * sketch);
         (1..).take_while(|&n| fits(n)).count()
     };
     let lengths = expect
@@ -2783,19 +2801,20 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
         agg: Agg::Count,
     };
     let schema = Schema::new(1, 0, 0, vec![count]).unwrap();
+    let packing = schema.packing();
     let (mut stream, mut frame) = (Vec::new(), vec![0; 2 * MAX_FRAME]);
     let mut key = vec![0; schema.max_key_bytes()];
     for first in (0..400).step_by(100) {
         let (mut key_offsets, mut keys) = (vec![0], Vec::new());
+        let mut hashes = Vec::new();
         for v in first..first + 100 {
             let n = schema::put_key(&schema, &[schema::Part::Int(v)], &mut key).unwrap();
-            keys.extend_from_slice(&key[..n]);
+            let at = keys.len();
+            keys.resize(at + packing.stored_len(&CANONICAL, &key[..n]), 0);
+            packing.store(&CANONICAL, &key[..n], &mut keys[at..]);
             key_offsets.push(keys.len() as u32);
+            hashes.push(canonical_hash(&schema, &key[..n]));
         }
-        let hashes: Vec<u64> = key_offsets
-            .windows(2)
-            .map(|w| wcol_aggregate::key_hash(&keys[w[0] as usize..w[1] as usize]))
-            .collect();
         let batch = Batch {
             key_offsets: &key_offsets,
             keys: &keys,
@@ -3092,7 +3111,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             schema::put_key(&s, &[Part::Int(k as i64), Part::Bytes(&text)], &mut key).unwrap();
         keys.extend_from_slice(&key[..len]);
         offsets.push(keys.len() as u32);
-        hashes.push(wcol_aggregate::key_hash(&key[..len]));
+        hashes.push(canonical_hash(&s, &key[..len]));
         values.push(rng.next() as i64);
     }
     let present = vec![1; values.len()];
@@ -3143,14 +3162,14 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
 
 // --- Partitions: one hash for every key, and pairs split by their own hash -------------------
 
-/// A key's hash from its canonical bytes.
-type Hash = fn(&[u8]) -> u64;
+/// A key's hash from its canonical bytes and their schema.
+type Hash = fn(&Schema, &[u8]) -> u64;
 
 /// Every key's hash, as a pathological producer might give them.
-const ONE_HASH: Hash = |_| 0x5eed_5eed_5eed_5eed;
+const ONE_HASH: Hash = |_, _| 0x5eed_5eed_5eed_5eed;
 
 /// What each key carries, named: the producers' hash, and [`ONE_HASH`].
-const HASHES: [(&str, Hash); 2] = [("hashed", wcol_aggregate::key_hash), ("one hash", ONE_HASH)];
+const HASHES: [(&str, Hash); 2] = [("hashed", canonical_hash), ("one hash", ONE_HASH)];
 
 /// A group's number and a value, `None` being NULL.
 type Pair = (usize, Option<usize>);

@@ -100,9 +100,8 @@ pub struct Config {
     /// Packed keys take their length a group, in no arena ([`Schema::packing`]), so for them
     /// this is only that least.
     pub key_bytes: usize,
-    /// Bytes of resident sketches at most, at least twice a row's longest sketches: room for a
-    /// group's sketches and those a merge into them makes. A spill also starts when a row's
-    /// sketches need more.
+    /// Bytes of resident sketches at most, at least [`Config::min_sketch_bytes`]. A spill also
+    /// starts when a row's sketches need more.
     pub sketch_bytes: usize,
     /// Bytes per spill write and per segment read: a segment's header and a block of one
     /// longest group (a longest key and a row) at least ([`Config::min_io_bytes`]).
@@ -865,6 +864,12 @@ impl Config {
         frame::least_bytes(self.written())
     }
 
+    /// The least `sketch_bytes` for `schema`: twice a row's longest sketches, room for a group's
+    /// sketches and those a merge into them makes.
+    pub fn min_sketch_bytes(schema: &Schema) -> usize {
+        2 * schema.max_sketch_bytes()
+    }
+
     /// The least `io_bytes` for `schema`: a segment's header and a block of one longest group,
     /// every column at its widest, which a segment's first read holds.
     pub fn min_io_bytes(schema: &Schema) -> usize {
@@ -1106,7 +1111,7 @@ fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
     (
         groups,
         share(config.key_bytes, s.max_key_bytes()),
-        share(config.sketch_bytes, 2 * s.max_sketch_bytes()),
+        share(config.sketch_bytes, Config::min_sketch_bytes(s)),
     )
 }
 
@@ -1474,12 +1479,12 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
     Ok(total)
 }
 
-/// Bytes [`Group::new`] allocates.
 /// The held group's key bytes: a stored key, or a rank's kept folded one.
 fn held_key(d: &Dims) -> usize {
     d.max_key.max(d.folded_key.unwrap_or(0))
 }
 
+/// Bytes [`Group::new`] allocates.
 fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
     let (key, words, sketches) = group_sizes(key, schema);
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)
@@ -1500,7 +1505,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     if config.io_bytes < Config::min_io_bytes(s) {
         return Err(invalid(Invalid::IoBytes));
     }
-    if config.sketch_bytes < 2 * s.max_sketch_bytes() {
+    if config.sketch_bytes < Config::min_sketch_bytes(s) {
         return Err(invalid(Invalid::SketchBytes));
     }
     let limit = &config.limit;

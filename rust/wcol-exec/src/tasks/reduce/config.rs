@@ -459,10 +459,10 @@ fn table_size(
 }
 
 /// The sketch arena planned for `groups` groups: [`SKETCH_BYTES`] a group for each approx
-/// distinct, and at least twice one group's longest sketches, as the reducer needs.
+/// distinct, and never less than a reducer takes ([`Config::min_sketch_bytes`]).
 fn sketch_bytes(schema: &Schema, groups: usize) -> usize {
     let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
-    planned.max(2 * schema.max_sketch_bytes())
+    planned.max(Config::min_sketch_bytes(schema))
 }
 
 /// The key arena planned for `groups` groups ([`Config::key_bytes`]): for keys with a string

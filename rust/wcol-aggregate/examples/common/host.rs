@@ -63,7 +63,7 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
     let record = Config::min_io_bytes(&schema);
     Config {
         key_bytes: groups.saturating_mul(per_group).max(schema.max_key_bytes()),
-        sketch_bytes: sketches.max(2 * schema.max_sketch_bytes()),
+        sketch_bytes: sketches.max(Config::min_sketch_bytes(&schema)),
         schema,
         inputs,
         frame_bytes: MAX_FRAME,

@@ -22,8 +22,17 @@ It runs on Node 22.18 or later, which runs TypeScript without `tsx`, so the job 
 
 Every query runs on the single-thread executor, with the hints
 `{"hashReducers":4,"targetGroupBytes":65536}`. With four reducers of 64 KiB tables, the eight
-spilling queries spill on 500k rows, and Q13, Q16, Q32 and Q33 also merge runs before their last
-pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
+spilling queries spill on 500k rows.
+
+Two more run on the native host's default memory path, named `Q32 shared` and `A3 shared`: the
+hints `{"hashReducers":4}` and `--memory 33554432` (32 MiB). With no `targetGroupBytes`, the
+host sizes each reducer's table to its share of the budget, with room for a move
+([native host](native-host.md), section 6). Q32's floors and the host's structures take 23 MB
+of the 32 MiB, so its reducers grow to their shares, spill and rebuild; A3's sketches widen its
+reducers' states as they grow. The gate counts their grants and refusals: no growth within a
+share may be refused.
+
+It compares each query's values with `scripts/speed-gate-baseline.json`.
 
 ## What it compares
 
@@ -32,7 +41,8 @@ pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
 | `peak_bytes`: engine memory at its peak | counted run | 1% |
 | `allocations` | counted run | 3% |
 | `reserved_peak_bytes`: the most the host reserved | timed run | 1% |
-| `spilled_bytes`, `spill_runs`, `merged_bytes`, `spill_read_bytes` | timed run | 0 |
+| `grants`, `refusals` of a growth by the host | timed run | 0 |
+| `spilled_bytes`, `spill_runs`, `partitions_rebuilt`, `spill_read_bytes` | timed run | 0 |
 | `widenings` of a column of group states | timed run | 0 |
 | `decompressed_bytes`, `materialized_bytes` by the scans | timed run | 0 |
 | `key_bytes_built`, `keys_hashed` | timed run | 0 |
@@ -51,7 +61,7 @@ pass. It compares each query's values with `scripts/speed-gate-baseline.json`.
 
 ## Cost
 
-On an M4, the counters take 1–3 s for the 13 queries, and cachegrind 44 s. CI's job also
+On an M4, the counters took 1–3 s for the 13 planned queries, and cachegrind 44 s. CI's job also
 builds `native_bench` in release, with its dependencies cached. The job runs beside `check`, so
 it adds runner minutes, not waiting.
 
@@ -110,8 +120,8 @@ counts here are arm64's.
 - **I/O.** That includes spill file latency and the I/O threads' overlap with work.
 - **Threading.** That includes contention, idle workers, scheduling and lock waits. The gate
   runs one thread.
-- **Scale.** Full hits holds 100M rows, with tables of millions of groups. Budgets are not
-  tested: the gate sets no `--memory`, so no growth is refused.
+- **Scale.** Full hits holds 100M rows, with tables of millions of groups. Only the two shared
+  cases run within a budget, and one budget.
 - **arm64.** Instructions are counted on x86-64. NEON paths are not counted.
 
 Wall-clock time stays a manual A/B on a quiet machine:

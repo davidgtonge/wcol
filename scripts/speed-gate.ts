@@ -15,6 +15,10 @@
  * Every query runs on the single-thread executor, whose counters repeat exactly from run to
  * run. With `--threads`, I/O threads interleave with the worker, and peak memory and
  * allocations vary from run to run.
+ *
+ * A few queries also run on the native host's default memory path, under `<query> shared`:
+ * no `targetGroupBytes`, so the host sizes each reducer's table to its share of `--memory`
+ * (`docs/native-host.md` section 6).
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -31,6 +35,14 @@ const HINTS = { hashReducers: 4, targetGroupBytes: 65_536 };
 /** The queries that spill under `HINTS`, and five that do not: aggregates without groups, a
  * small group by, a string filter, a top-k that reads late, and a filtered string group by. */
 const QUERIES = ["Q2", "Q4", "Q7", "Q8", "Q9", "Q13", "Q16", "Q20", "Q23", "Q31", "Q32", "Q33", "Q37"];
+/** The native host's default: four reducers, each table sized to its share of `MEMORY`. */
+const SHARED_HINTS = { hashReducers: 4 };
+/** 32 MiB, where Q32's floors and the host's structures take 23 MB: its reducers' shares hold
+ * a fraction of their groups, so they grow to them, spill and rebuild. */
+const MEMORY = 32 << 20;
+/** The queries run on that path: Q32, and A3, whose sketches widen the reducers' states as
+ * they grow. A refusal of a growth within a share would fail the gate. */
+const SHARED_QUERIES = ["Q32", "A3"];
 /** How much instructions may grow by. They repeat to about a millionth under cachegrind; at 3%
  * Q32 passed its rank breaking ties by unpacking both keys again (+2.7% on 500k rows). */
 const INSTRUCTION_SLACK = 0.01;
@@ -41,6 +53,8 @@ type Volume = { runs: number; records: number; bytes: number };
 type Counted = { peak_bytes: number; allocations: number };
 type Run = {
   reserved_peak_bytes: number;
+  grants: number;
+  refusals: number;
   spilled_bytes: number;
   pipeline: {
     combine: { bytes: number };
@@ -60,6 +74,8 @@ const COUNTERS: Record<string, { of: (counted: Counted, run: Run) => number; sla
   peak_bytes: { of: (counted) => counted.peak_bytes, slack: 0.01 },
   allocations: { of: (counted) => counted.allocations, slack: 0.03 },
   reserved_peak_bytes: { of: (_, run) => run.reserved_peak_bytes, slack: 0.01 },
+  grants: { of: (_, run) => run.grants, slack: 0 },
+  refusals: { of: (_, run) => run.refusals, slack: 0 },
   spilled_bytes: { of: (_, run) => run.spilled_bytes, slack: 0 },
   spill_runs: { of: (_, run) => run.pipeline.reduce.spill.spilled.runs, slack: 0 },
   partitions_rebuilt: { of: (_, run) => run.pipeline.reduce.spill.rebuilt, slack: 0 },
@@ -101,7 +117,7 @@ function describe(change: Change): string {
   const verdict = failed(change) ? "FAIL" : now < (base ?? 0) ? "smaller" : "within slack";
   const delta = base === undefined ? "not in the baseline" : base === 0 ? "from 0" : `${(((now - base) / base) * 100).toFixed(2)}%`;
   const values = `${base?.toLocaleString("en") ?? "-"} → ${now.toLocaleString("en")}`;
-  return `${query.padEnd(4)} ${counter.padEnd(20)} ${values.padStart(31)}  ${delta.padStart(9)}  slack ${slack * 100}%  ${verdict}`;
+  return `${query.padEnd(10)} ${counter.padEnd(20)} ${values.padStart(31)}  ${delta.padStart(9)}  slack ${slack * 100}%  ${verdict}`;
 }
 
 /** A query's counters from its report. */
@@ -112,15 +128,22 @@ function counters(report: Report): Record<string, number> {
   return Object.fromEntries(Object.entries(COUNTERS).map(([name, counter]) => [name, counter.of(report.counted, run)]));
 }
 
-/** `native_bench`'s arguments: one timed run after the counted one, one scan, one thread. */
-const benchArgs = [FILE, "--runs", "1", "--nodes", "1", "--hints", JSON.stringify(HINTS)];
+/** A query the gate runs, under the name its values go by, and `native_bench`'s arguments for
+ * it past the common ones. */
+type Case = { name: string; sql: string; args: string[] };
 
-/** Run `queries` through `native_bench`, under `wrap` (a command and its arguments) if given. */
-function runBench(bench: string, queries: string[], wrap: string[] = []) {
-  const [command, ...args] = [...wrap, bench, ...benchArgs];
+/** `native_bench`'s arguments: one timed run after the counted one, one scan, one thread. */
+const benchArgs = [FILE, "--runs", "1", "--nodes", "1"];
+
+/** Run `cases`, which share their arguments, through `native_bench`, under `wrap` (a command
+ * and its arguments) if given. */
+function runBench(bench: string, cases: Case[], wrap: string[] = []) {
+  const caseArgs = cases[0]?.args ?? [];
+  assert(cases.every((c) => c.args === caseArgs), "cases of one run share their arguments");
+  const [command, ...args] = [...wrap, bench, ...benchArgs, ...caseArgs];
   assert(command !== undefined, "no command");
   const ran = spawnSync(command, args, {
-    input: queries.map((name) => JSON.stringify({ name, sql: sqlOf.get(name) })).join("\n"),
+    input: cases.map(({ name, sql }) => JSON.stringify({ name, sql })).join("\n"),
     encoding: "utf8",
     maxBuffer: 64 << 20,
   });
@@ -128,12 +151,12 @@ function runBench(bench: string, queries: string[], wrap: string[] = []) {
   return { reports: ran.stdout.trim().split("\n").map((line) => JSON.parse(line) as Report), stderr: ran.stderr };
 }
 
-/** The instructions `native_bench` executes for `query`, footer read, counted and timed run all. */
-function instructions(bench: string, query: string): number {
-  const { reports, stderr } = runBench(bench, [query], ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null"]);
+/** The instructions `native_bench` executes for `c`, footer read, counted and timed run all. */
+function instructions(bench: string, c: Case): number {
+  const { reports, stderr } = runBench(bench, [c], ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null"]);
   reports.forEach(counters);
   const refs = /I\s+refs:\s+([\d,]+)/.exec(stderr)?.[1];
-  assert(refs !== undefined, `${query}: no instruction count from cachegrind: ${stderr.slice(-500)}`);
+  assert(refs !== undefined, `${c.name}: no instruction count from cachegrind: ${stderr.slice(-500)}`);
   return Number(refs.replaceAll(",", ""));
 }
 
@@ -142,6 +165,14 @@ const unknown = [...flags].filter((flag) => flag !== "--update" && flag !== "--i
 assert(unknown.length === 0, `unknown arguments ${unknown.join(" ")}: use --instructions, --update`);
 const sqlOf = new Map(catalogQueries(ROOT).map((query) => [query.name, query.sql]));
 assert(fs.existsSync(FILE), `missing ${FILE}`);
+const caseOf = (args: string[], suffix: string) => (query: string) => {
+  const sql = sqlOf.get(query);
+  assert(sql !== undefined, `${query} is not a supported catalog query`);
+  return { name: `${query}${suffix}`, sql, args };
+};
+const planned = QUERIES.map(caseOf(["--hints", JSON.stringify(HINTS)], ""));
+const shared = SHARED_QUERIES.map(caseOf(["--hints", JSON.stringify(SHARED_HINTS), "--memory", `${MEMORY}`], " shared"));
+const CASES = [...planned, ...shared];
 
 const rust = path.join(ROOT, "rust");
 if (process.env.NATIVE_BENCH === undefined) {
@@ -151,26 +182,28 @@ if (process.env.NATIVE_BENCH === undefined) {
 const bench = process.env.NATIVE_BENCH ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(rust, "target"), "release/native_bench");
 
 const started = performance.now();
-const measured: Measured = Object.fromEntries(runBench(bench, QUERIES).reports.map((report) => [report.name, counters(report)]));
-assert(QUERIES.every((name) => name in measured), `native_bench did not answer every query of ${QUERIES.join(", ")}`);
+const reports = [planned, shared].flatMap((cases) => runBench(bench, cases).reports);
+const measured: Measured = Object.fromEntries(reports.map((report) => [report.name, counters(report)]));
+const names = CASES.map((c) => c.name);
+assert(names.every((name) => name in measured), `native_bench did not answer every query of ${names.join(", ")}`);
 const countersMs = performance.now() - started;
 if (flags.has("--instructions")) {
-  for (const query of QUERIES) {
+  for (const c of CASES) {
     const at = performance.now();
-    measured[query] = { ...measured[query], instructions: instructions(bench, query) };
-    console.log(`${query}: ${measured[query]?.instructions?.toLocaleString("en")} instructions (${((performance.now() - at) / 1000).toFixed(1)} s under cachegrind)`);
+    measured[c.name] = { ...measured[c.name], instructions: instructions(bench, c) };
+    console.log(`${c.name}: ${measured[c.name]?.instructions?.toLocaleString("en")} instructions (${((performance.now() - at) / 1000).toFixed(1)} s under cachegrind)`);
   }
 }
 
 const baseline: Measured = fs.existsSync(BASELINE) ? JSON.parse(fs.readFileSync(BASELINE, "utf8")) : {};
-const kept = (query: string) => (flags.has("--instructions") ? {} : { instructions: baseline[query]?.instructions });
-const written = Object.fromEntries(QUERIES.map((query) => [query, { ...measured[query], ...kept(query) }]));
+const kept = (name: string) => (flags.has("--instructions") ? {} : { instructions: baseline[name]?.instructions });
+const written = Object.fromEntries(names.map((name) => [name, { ...measured[name], ...kept(name) }]));
 fs.mkdirSync(path.dirname(MEASURED), { recursive: true });
 fs.writeFileSync(MEASURED, `${JSON.stringify(written, null, 2)}\n`);
 
 const changes = compare(baseline, measured);
 const instructionsMeasured = flags.has("--instructions") ? " and instructions" : ", instructions not measured";
-console.log(`\nspeed gate: ${QUERIES.length} queries, ${Object.keys(COUNTERS).length} counters each (${(countersMs / 1000).toFixed(1)} s)${instructionsMeasured}`);
+console.log(`\nspeed gate: ${CASES.length} queries, ${Object.keys(COUNTERS).length} counters each (${(countersMs / 1000).toFixed(1)} s)${instructionsMeasured}`);
 changes.forEach((change) => console.log(describe(change)));
 if (flags.has("--update")) {
   fs.writeFileSync(BASELINE, `${JSON.stringify(written, null, 2)}\n`);

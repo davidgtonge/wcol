@@ -1,6 +1,6 @@
 {
   "Q2": {
-    "peak_bytes": 5997489,
+    "peak_bytes": 5997537,
     "allocations": 1021,
     "reserved_peak_bytes": 7772824,
     "spilled_bytes": 0,
@@ -14,10 +14,10 @@
     "keys_hashed": 17,
     "frame_bytes": 152,
     "host_copy_bytes": 0,
-    "instructions": 170162091
+    "instructions": 158167304
   },
   "Q4": {
-    "peak_bytes": 10157476,
+    "peak_bytes": 10157556,
     "allocations": 6008,
     "reserved_peak_bytes": 13135419,
     "spilled_bytes": 670815,
@@ -29,12 +29,12 @@
     "materialized_bytes": 0,
     "key_bytes_built": 414972,
     "keys_hashed": 34581,
-    "frame_bytes": 1107760,
+    "frame_bytes": 1003729,
     "host_copy_bytes": 0,
-    "instructions": 504308573
+    "instructions": 487184543
   },
   "Q7": {
-    "peak_bytes": 6270717,
+    "peak_bytes": 6270797,
     "allocations": 2636,
     "reserved_peak_bytes": 11576639,
     "spilled_bytes": 0,
@@ -46,13 +46,13 @@
     "materialized_bytes": 0,
     "key_bytes_built": 180,
     "keys_hashed": 15,
-    "frame_bytes": 464,
+    "frame_bytes": 436,
     "host_copy_bytes": 0,
-    "instructions": 115412375
+    "instructions": 115626348
   },
   "Q8": {
-    "peak_bytes": 11442513,
-    "allocations": 9691,
+    "peak_bytes": 11442283,
+    "allocations": 9683,
     "reserved_peak_bytes": 14417815,
     "spilled_bytes": 1793294,
     "spill_runs": 43,
@@ -63,13 +63,13 @@
     "materialized_bytes": 0,
     "key_bytes_built": 832224,
     "keys_hashed": 34676,
-    "frame_bytes": 1525648,
+    "frame_bytes": 1179032,
     "host_copy_bytes": 0,
-    "instructions": 819370265
+    "instructions": 798625249
   },
   "Q9": {
-    "peak_bytes": 15546929,
-    "allocations": 12957,
+    "peak_bytes": 15546763,
+    "allocations": 12949,
     "reserved_peak_bytes": 22036209,
     "spilled_bytes": 1793294,
     "spill_runs": 43,
@@ -80,12 +80,12 @@
     "materialized_bytes": 0,
     "key_bytes_built": 854208,
     "keys_hashed": 36508,
-    "frame_bytes": 1586384,
+    "frame_bytes": 1234483,
     "host_copy_bytes": 0,
-    "instructions": 1189296513
+    "instructions": 1117824269
   },
   "Q13": {
-    "peak_bytes": 14931182,
+    "peak_bytes": 14931262,
     "allocations": 158613,
     "reserved_peak_bytes": 17918783,
     "spilled_bytes": 7289468,
@@ -99,10 +99,10 @@
     "keys_hashed": 24009,
     "frame_bytes": 2222508,
     "host_copy_bytes": 0,
-    "instructions": 1198112841
+    "instructions": 1198827049
   },
   "Q16": {
-    "peak_bytes": 14380760,
+    "peak_bytes": 14380840,
     "allocations": 289049,
     "reserved_peak_bytes": 17334258,
     "spilled_bytes": 7689877,
@@ -116,10 +116,10 @@
     "keys_hashed": 67917,
     "frame_bytes": 3074980,
     "host_copy_bytes": 0,
-    "instructions": 1901841711
+    "instructions": 1895817310
   },
   "Q20": {
-    "peak_bytes": 25399429,
+    "peak_bytes": 25399477,
     "allocations": 973,
     "reserved_peak_bytes": 27035395,
     "spilled_bytes": 0,
@@ -133,10 +133,10 @@
     "keys_hashed": 5,
     "frame_bytes": 104,
     "host_copy_bytes": 0,
-    "instructions": 505323152
+    "instructions": 505297205
   },
   "Q23": {
-    "peak_bytes": 105459661,
+    "peak_bytes": 105459701,
     "allocations": 83212,
     "reserved_peak_bytes": 117722663,
     "spilled_bytes": 0,
@@ -150,11 +150,11 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 4069221913
+    "instructions": 4068604328
   },
   "Q31": {
-    "peak_bytes": 21024019,
-    "allocations": 10246,
+    "peak_bytes": 21024067,
+    "allocations": 10232,
     "reserved_peak_bytes": 24359327,
     "spilled_bytes": 1755819,
     "spill_runs": 40,
@@ -165,13 +165,13 @@
     "materialized_bytes": 0,
     "key_bytes_built": 1284000,
     "keys_hashed": 64200,
-    "frame_bytes": 5598984,
+    "frame_bytes": 5153469,
     "host_copy_bytes": 0,
-    "instructions": 1007553991
+    "instructions": 993198811
   },
   "Q32": {
-    "peak_bytes": 19125856,
-    "allocations": 91165,
+    "peak_bytes": 19125876,
+    "allocations": 91145,
     "reserved_peak_bytes": 22450549,
     "spilled_bytes": 27768699,
     "spill_runs": 487,
@@ -182,12 +182,12 @@
     "materialized_bytes": 0,
     "key_bytes_built": 11540140,
     "keys_hashed": 349917,
-    "frame_bytes": 44059640,
+    "frame_bytes": 42146750,
     "host_copy_bytes": 0,
-    "instructions": 5798639133
+    "instructions": 5683009714
   },
   "Q33": {
-    "peak_bytes": 29475527,
+    "peak_bytes": 29475607,
     "allocations": 505389,
     "reserved_peak_bytes": 32333366,
     "spilled_bytes": 27411768,
@@ -201,10 +201,10 @@
     "keys_hashed": 239152,
     "frame_bytes": 9885276,
     "host_copy_bytes": 0,
-    "instructions": 3409332664
+    "instructions": 3411095154
   },
   "Q37": {
-    "peak_bytes": 48167736,
+    "peak_bytes": 48167816,
     "allocations": 2632,
     "reserved_peak_bytes": 54477253,
     "spilled_bytes": 0,
@@ -218,6 +218,6 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 140733477
+    "instructions": 140732108
   }
 }

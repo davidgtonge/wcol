@@ -824,7 +824,6 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::default();
     let columns = vec![ResultColumn {
-        kind: wcol_exec::tasks::finalise::json::ResultKind::Value,
         name: "s".into(),
         column: 0,
     }];

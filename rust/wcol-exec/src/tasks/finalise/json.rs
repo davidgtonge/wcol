@@ -10,25 +10,13 @@ use std::fmt::Write;
 
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
-use crate::program::codec::{
-    push_str, push_u32, read_list, read_str, read_u32, read_u8, LogicalWireError,
-};
+use crate::program::codec::{push_str, push_u32, read_list, read_str, read_u32, LogicalWireError};
 
-/// One result column: its name, the row column id that holds it, and what its values are.
+/// One result column: its name and the row column id that holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultColumn {
     pub name: String,
     pub column: u32,
-    pub kind: ResultKind,
-}
-
-/// What a result column's values mean to a client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResultKind {
-    /// As printed.
-    Value,
-    /// A timestamp, printed as its seconds since the epoch, UTC.
-    Seconds,
 }
 
 pub fn encode_result_columns(columns: &[ResultColumn]) -> Vec<u8> {
@@ -42,10 +30,6 @@ pub(crate) fn push_result_columns(out: &mut Vec<u8>, columns: &[ResultColumn]) {
     for column in columns {
         push_str(out, &column.name);
         push_u32(out, column.column);
-        out.push(match column.kind {
-            ResultKind::Value => 0,
-            ResultKind::Seconds => 1,
-        });
     }
 }
 
@@ -64,18 +48,11 @@ pub(crate) fn read_result_columns(
         Ok(ResultColumn {
             name: read_str(bytes)?,
             column: read_u32(bytes)?,
-            kind: match read_u8(bytes)? {
-                0 => ResultKind::Value,
-                1 => ResultKind::Seconds,
-                _ => return Err(LogicalWireError::UnknownTag),
-            },
         })
     })
 }
 
-/// `{"columns":[..],"rows":[[..],..]}`, written as rows arrive, with `"seconds":[..]` after
-/// the columns naming, by index, those that hold timestamps as seconds since the epoch, UTC,
-/// when any does. With a row cap above zero, at
+/// `{"columns":[..],"rows":[[..],..]}`, written as rows arrive. With a row cap above zero, at
 /// most that many rows print, and a body with rows past it ends `"truncated":true`.
 struct JsonRows {
     columns: Vec<ResultColumn>,
@@ -95,14 +72,6 @@ impl JsonRows {
                 out.push(',');
             }
             write_json_string(out, column.name.as_bytes());
-        }
-        let seconds = columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| column.kind == ResultKind::Seconds);
-        for (written, (index, _)) in seconds.enumerate() {
-            out.push_str(if written == 0 { "],\"seconds\":[" } else { "," });
-            out.push_str(&index.to_string());
         }
         out.push_str("],\"rows\":[");
         let left = match row_cap {
@@ -387,7 +356,6 @@ mod tests {
     #[test]
     fn result_columns_round_trip() {
         let columns = vec![ResultColumn {
-            kind: ResultKind::Value,
             name: "count_star()".into(),
             column: 3,
         }];
@@ -413,22 +381,18 @@ mod tests {
         batch.set_row_count(2).unwrap();
         let columns = vec![
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "f".into(),
                 column: 2,
             },
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "k".into(),
                 column: 0,
             },
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "s".into(),
                 column: 1,
             },
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "k2".into(),
                 column: 0,
             },
@@ -451,7 +415,6 @@ mod tests {
         batch.push_i64_column(0, vec![7], vec![1]);
         batch.set_row_count(1).unwrap();
         let columns = [ResultColumn {
-            kind: ResultKind::Value,
             name: "k".into(),
             column: 0,
         }];
@@ -485,12 +448,10 @@ mod tests {
     fn a_sink_drained_through_any_room_prints_what_row_frames_print() {
         let columns = vec![
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "name".into(),
                 column: 1,
             },
             ResultColumn {
-                kind: ResultKind::Value,
                 name: "key".into(),
                 column: 0,
             },

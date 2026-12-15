@@ -5,7 +5,6 @@ use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
-use wcol_exec::tasks::finalise::json::ResultKind;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -22,7 +21,6 @@ pub struct Column<'a> {
 pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
-    pub kind: ResultKind,
 }
 
 /// Where one result column comes from.
@@ -304,7 +302,6 @@ fn output_items<'a>(
                 out.push(OutputItem {
                     name: column.name.to_string(),
                     source: OutputSource::Column(id as u32),
-                    kind: ResultKind::Value,
                 });
             }
             continue;
@@ -317,23 +314,9 @@ fn output_items<'a>(
             Some(alias) => alias.0.to_string(),
             None => output_name(&item.expr),
         };
-        let kind = result_kind(&item.expr);
-        out.push(OutputItem { name, source, kind });
+        out.push(OutputItem { name, source });
     }
     Ok(out)
-}
-
-/// What `expr`'s values are: `toDateTime` and `DATE_TRUNC` give timestamps, which print as
-/// their seconds.
-fn result_kind(expr: &Expr<'_>) -> ResultKind {
-    match expr {
-        Expr::Call { name, .. }
-            if ["todatetime", "date_trunc"].contains(&name.0.to_ascii_lowercase().as_str()) =>
-        {
-            ResultKind::Seconds
-        }
-        _ => ResultKind::Value,
-    }
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,

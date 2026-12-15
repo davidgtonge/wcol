@@ -4,6 +4,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
     TableMeta,
 };
+use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_predicate::CmpOp;
@@ -24,6 +25,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
         int_range: None,
     };
     ParquetMetadataCatalog {
+        row_id: None,
         leaf_physical: Vec::new(),
         leaf_distinct_upper: Vec::new(),
         leaf_dictionary_bytes: Vec::new(),
@@ -66,6 +68,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
     let logical = WcolLogicalPlan {
         table: "hits".into(),
+        computed: Vec::new(),
         columns: vec![0, 1],
         filter: vec![gt(0, 3)],
         body: Body::Aggregate(Aggregate {
@@ -305,7 +308,6 @@ fn source() -> ScanSource {
     ScanSource {
         source: 0,
         groups: node_groups(&plan).unwrap().remove(0)[..1].to_vec(),
-        row_id: Some(2),
         scan: SIZED,
         claim_units: Vec::new(),
     }
@@ -325,7 +327,14 @@ fn on_node(kinds: Vec<OpKind>) -> Vec<Operator> {
 }
 
 fn output(operators: &[Operator]) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
-    scan_output(operators, NodeId(0), &source(), 4096)
+    scan_output(operators, NodeId(0), &source(), &row_id(), 4096)
+}
+
+fn row_id() -> [Computed; 1] {
+    [Computed {
+        id: 2,
+        expr: ColumnExpr::RowId,
+    }]
 }
 
 fn key(column: u32) -> SortKey {
@@ -374,7 +383,8 @@ fn parquet() -> OpKind {
 #[test]
 fn a_gather_scan_keeps_its_filter_and_one_combine() {
     let plan = grouped_plan(&[NodeId(0)]);
-    let (filter, output) = scan_output(&plan.operators, NodeId(0), &source(), 4096).unwrap();
+    let (filter, output) =
+        scan_output(&plan.operators, NodeId(0), &source(), &row_id(), 4096).unwrap();
     assert_eq!(filter, vec![gt(0, 3)]);
     assert_eq!(
         output,

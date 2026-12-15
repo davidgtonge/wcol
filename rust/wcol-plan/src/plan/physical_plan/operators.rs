@@ -1,6 +1,7 @@
 //! Physical operators and the finished plan.
 
 use super::*;
+use wcol_exec::program::compute::Computed;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpKind {
@@ -110,6 +111,8 @@ pub struct PlannerMetrics {
 pub struct WcolPhysicalPlan {
     pub root: u32,
     pub operators: Vec<Operator>,
+    /// The columns its scans compute from those they decode ([`Computed`]).
+    pub computed: Vec<Computed>,
     pub fetches: Vec<FetchRequest>,
     pub logical_reads: Vec<LogicalRead>,
     pub metrics: PlannerMetrics,

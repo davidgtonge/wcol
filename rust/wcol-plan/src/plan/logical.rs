@@ -1,5 +1,6 @@
 //! The logical plan: what a query asks of one table, without storage.
 
+use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, SortKey};
 use wcol_predicate::Predicate;
 
@@ -11,6 +12,8 @@ pub struct WcolLogicalPlan {
     pub table: String,
     /// The columns the scan reads, ascending and without repeats.
     pub columns: Vec<u32>,
+    /// The columns the scan computes from those it reads, each from columns before it.
+    pub computed: Vec<Computed>,
     /// A conjunction: the rows that pass every predicate. Empty keeps every row.
     pub filter: Vec<Predicate>,
     pub body: Body,

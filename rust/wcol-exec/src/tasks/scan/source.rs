@@ -15,14 +15,14 @@ use wcol_parquet::{reservation, Action, Batch, Error, Event, Scanner};
 
 use super::scan_memory::ScanMemory;
 
-use crate::program::row_id::{row_id, row_position, RowPosition};
+use crate::kernels::compute;
+use crate::program::row_id::{row_position, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
-use wcol_data::catalog::CatalogColumn;
 use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
 
-use super::program::ScanSource;
+use super::program::ScanProgram;
 
 /// The tickets of this scan's reads, apart from claim tickets.
 const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
@@ -47,7 +47,7 @@ pub enum Next<'s> {
     Done,
 }
 
-/// A scan of one [`ScanSource`]'s chunks.
+/// A scan of one [`ScanProgram`]'s chunks.
 pub struct ParquetScan {
     scanner: Scanner,
     /// Each footer column's catalog name, for errors.
@@ -162,13 +162,10 @@ pub type Lent<'s> = (WcolBatch<'s>, Option<&'s [u32]>);
 impl ParquetScan {
     /// Open a scan of `source` with the settings its planner sized: its claim units if it has
     /// any, else its row groups in order.
-    pub fn open(
-        source: &ScanSource,
-        catalog: &[CatalogColumn],
-        batch_rows: usize,
-        dictionaries: Dictionaries,
-    ) -> Result<Self, String> {
-        let footer = source.footer(catalog).map_err(|err| err.to_string())?;
+    pub fn open(program: &ScanProgram, dictionaries: Dictionaries) -> Result<Self, String> {
+        let (source, catalog) = (&program.source, &program.catalog);
+        let batch_rows = program.batch_rows as usize;
+        let footer = program.footer().map_err(|err| err.to_string())?;
         let names: Vec<String> = footer
             .columns
             .iter()
@@ -581,7 +578,19 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         }
     }
     if let Some(ids) = row_ids.as_mut() {
-        fill_row_ids(ids, *source, file_row_group, *rows_lent, batch.rows)?;
+        let batch_rows = ids.ids.len();
+        let out = ids.ids.get_mut(..batch.rows).ok_or_else(|| {
+            format!(
+                "a batch of {} rows past the scan's {batch_rows}",
+                batch.rows
+            )
+        })?;
+        let first = RowPosition {
+            source: *source,
+            row_group: file_row_group,
+            row: *rows_lent,
+        };
+        compute::row_ids(out, first)?;
     }
     *rows_lent += batch.rows as u64;
     Ok(())
@@ -658,29 +667,6 @@ fn rows_named(mut ids: Vec<i64>, source: u16, row_groups: &[u32]) -> Vec<Vec<u64
         }
     }
     rows
-}
-
-fn fill_row_ids(
-    ids: &mut RowIds,
-    source: u16,
-    row_group: u32,
-    first: u64,
-    rows: usize,
-) -> Result<(), String> {
-    let batch_rows = ids.ids.len();
-    let slots = ids
-        .ids
-        .get_mut(..rows)
-        .ok_or_else(|| format!("a batch of {rows} rows past the scan's {batch_rows}"))?;
-    for (row, slot) in (first..).zip(slots) {
-        *slot = row_id(RowPosition {
-            source,
-            row_group,
-            row,
-        })
-        .ok_or_else(|| format!("row {row} of row group {row_group} has no id"))?;
-    }
-    Ok(())
 }
 
 fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {

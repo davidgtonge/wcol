@@ -1195,7 +1195,7 @@ fn exports_write_duckdbs_rows() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
-    use wcol_exec::tasks::finalise::json::ResultColumn;
+    use wcol_exec::tasks::finalise::json::{ResultColumn, ResultKind};
     use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
@@ -1243,6 +1243,7 @@ fn range_scans_send_each_row_to_one_range() {
                     ResultColumn {
                         name: name.to_string(),
                         column,
+                        kind: ResultKind::Value,
                     }
                 })
                 .collect();
@@ -2109,7 +2110,7 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let [(_, scan)] = scan_tasks(exec)[..] else {
         panic!("one scan");
     };
-    let footer = scan.source.footer(&scan.catalog).unwrap();
+    let footer = scan.footer().unwrap();
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let bound = wcol_parquet::footer_budgets(&footer.footer, &columns).unwrap();
     let settings = scan.source.scan;

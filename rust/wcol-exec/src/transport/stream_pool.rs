@@ -1464,6 +1464,7 @@ mod tests {
             batch
         };
         let column = crate::tasks::finalise::json::ResultColumn {
+            kind: crate::tasks::finalise::json::ResultKind::Value,
             name: "k".into(),
             column: 0,
         };

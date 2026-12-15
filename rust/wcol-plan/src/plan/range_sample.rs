@@ -162,6 +162,7 @@ mod tests {
 
     fn catalog_int(min: i64, max: i64) -> ParquetMetadataCatalog {
         ParquetMetadataCatalog {
+            row_id: None,
             tables: Vec::new(),
             leaf_physical: vec![2],
             leaf_distinct_upper: vec![None],
@@ -211,6 +212,7 @@ mod tests {
             nulls_first: false,
         }];
         let metadata = ParquetMetadataCatalog {
+            row_id: None,
             tables: Vec::new(),
             leaf_physical: vec![6],
             leaf_distinct_upper: vec![Some(100)],

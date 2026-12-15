@@ -937,6 +937,36 @@ the v2 host the model's scans keep their rows instead of sending them:
 - **Checked:** `resident_graph_retains_rows_and_resumes_through_the_stream_pool` runs the
   model on both hosts and requires the same moments, sample and round partials, byte for byte.
 
+## Computed columns (2026-12-15)
+
+An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`,
+`DATE_TRUNC('minute', toDateTime(EventTime))`, `length(URL)`) is a column the scan computes:
+`ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
+table's columns and the row id, each read from columns before it. The planner makes one for
+each distinct expression (`Columns::resolve` in `sql_parser/plan.rs`) and gives it statistics
+from its input's (`ParquetMetadataCatalog::with_computed`), so it estimates groups and picks
+exchanges as for any column. Scan wire version 3.
+
+- The row id is one of them (`ColumnExpr::RowId`). The source still fills it, before the
+  filter, which may read it: only the source knows where its rows are.
+- The others are filled after the filter (`kernels/compute.rs`, `Computing`), a batch at a
+  time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
+  views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
+- Integer sums are checked at their input's width on the rows the filter keeps, so an
+  overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
+- On a dictionary column an expression is applied once an entry, keeping the rows' ids; the
+  derived entries may repeat, and the combiner groups by value, not by id. The floor counts
+  each column's rows and a derived dictionary of at most twice the scanner's dictionary room.
+- A rows output (no top-k) keeps its dictionaries past their row group, so it refuses
+  computed columns; no plan makes one.
+- `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
+  in seconds too. The oracle reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
+
+Not done: a key that is a function of another key (Q35's three sums of `ClientIP`, Q34's
+constant) still widens the combiner's key; grouping by `ClientIP` alone and computing the
+others after the limit would be cheaper, and is safe only where the footer's bounds show no
+sum overflows.
+
 ## Open questions
 
 - **Read cancellation:** the stream pool has no cancel export. A claim or read the host gives

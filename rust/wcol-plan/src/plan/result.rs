@@ -11,7 +11,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColum
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::finalise::json::{ResultColumn, ResultKind};
 
 /// The aggregate under a plan's coordinator operators: group keys and aggregates.
 fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
@@ -51,6 +51,7 @@ pub fn result_columns(
                         OutputSource::Column(_) => return Err(misfit(item)),
                     };
                     Ok(ResultColumn {
+                        kind: item.kind,
                         name: item.name.clone(),
                         column,
                     })
@@ -64,6 +65,7 @@ pub fn result_columns(
             .iter()
             .enumerate()
             .map(|(index, &column)| ResultColumn {
+                kind: ResultKind::Value,
                 name: name(column),
                 column: index as u32,
             });
@@ -71,6 +73,7 @@ pub fn result_columns(
             .iter()
             .enumerate()
             .map(|(index, agg)| ResultColumn {
+                kind: ResultKind::Value,
                 name: aggregate_name(agg, &name),
                 column: (group_by.len() + index) as u32,
             });
@@ -95,6 +98,7 @@ pub fn result_columns(
     Ok(emitted
         .into_iter()
         .map(|column| ResultColumn {
+            kind: ResultKind::Value,
             name: name(column),
             column,
         })
@@ -107,6 +111,7 @@ pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, St
         .iter()
         .map(|item| match item.source {
             OutputSource::Column(column) => Ok(ResultColumn {
+                kind: item.kind,
                 name: item.name.clone(),
                 column,
             }),

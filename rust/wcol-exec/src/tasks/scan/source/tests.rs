@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::row_id::row_id;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::column::Problem;
 
@@ -161,29 +162,6 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
         assert!(copied <= charged, "{physical:?}: {copied} > {charged}");
         assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
     }
-}
-
-#[test]
-fn row_ids_go_on_through_a_row_group_from_its_rows_lent() {
-    let mut ids = RowIds {
-        column: 5,
-        ids: vec![0; 4],
-        present: vec![1; 4],
-    };
-    fill_row_ids(&mut ids, 2, 7, 100, 3).unwrap();
-    let id = |row| {
-        row_id(RowPosition {
-            source: 2,
-            row_group: 7,
-            row,
-        })
-        .unwrap()
-    };
-    assert_eq!(ids.ids[..3], [id(100), id(101), id(102)]);
-    assert!(
-        fill_row_ids(&mut ids, 2, 7, 0, 5).is_err(),
-        "past the batch"
-    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Col
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
+use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::ResultColumn;
@@ -26,7 +27,7 @@ use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
     groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
-use wcol_exec::tasks::scan::program::{ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::program::{row_id_of, ScanProgram, ScanSource};
 use wcol_parquet::Plan;
 
 /// One worker slot's scan and the reads the plan expects it to make.
@@ -90,6 +91,14 @@ fn row_id_catalog_column() -> CatalogColumn {
         type_length: 0,
         max_def: 0,
         max_rep: 0,
+    }
+}
+
+/// The catalog entry of a computed column: every one is an INT64 ([`ColumnExpr`]).
+fn computed_catalog_column() -> CatalogColumn {
+    CatalogColumn {
+        name: "__computed".to_string(),
+        ..row_id_catalog_column()
     }
 }
 
@@ -238,15 +247,16 @@ fn scan_program(
     plan: &WcolPhysicalPlan,
     node: NodeId,
     mut source: ScanSource,
+    computed: &[Computed],
     catalog: &[CatalogColumn],
     batch_rows: u32,
     reads: Reads,
 ) -> Result<ScanProgram, String> {
-    let (filter, output) = scan_output(&plan.operators, node, &source, COMBINER_BYTES)
+    let (filter, output) = scan_output(&plan.operators, node, &source, computed, COMBINER_BYTES)
         .map_err(|refusal| refusal.to_string())?;
     source.scan = size_groups(
         &source.groups,
-        source.row_id,
+        row_id_of(computed),
         catalog,
         reads,
         batch_rows,
@@ -258,6 +268,7 @@ fn scan_program(
         batch_rows,
         catalog: catalog.to_vec(),
         source,
+        computed: computed.to_vec(),
         filter,
         output,
     };
@@ -376,9 +387,19 @@ pub(crate) fn node_programs(
             _ => false,
         })
     });
-    if row_id.is_some() {
+    // Computed columns are numbered after the row id, which keeps its place without them.
+    if row_id.is_some() || !plan.computed.is_empty() {
         catalog.push(row_id_catalog_column());
     }
+    catalog.extend(plan.computed.iter().map(|_| computed_catalog_column()));
+    let computed: Vec<Computed> = row_id
+        .map(|id| Computed {
+            id,
+            expr: ColumnExpr::RowId,
+        })
+        .into_iter()
+        .chain(plan.computed.iter().cloned())
+        .collect();
     let object_ids: Vec<&str> = objects.iter().map(|(id, _)| *id).collect();
     // Uncompressed bytes are the decode work; compressed sizes hide dense string columns.
     let uncompressed: std::collections::HashMap<(&str, u32, u32), u64> = objects
@@ -408,7 +429,6 @@ pub(crate) fn node_programs(
             let source = ScanSource {
                 source: scan.source,
                 groups: scan.groups,
-                row_id,
                 // Unsized until `scan_program` decides the scan's output.
                 scan: ScannerSettings {
                     page_bytes: 0,
@@ -420,7 +440,7 @@ pub(crate) fn node_programs(
                 },
                 claim_units: scan.claim_units,
             };
-            let program = scan_program(plan, node, source, &catalog, batch_rows, reads)?;
+            let program = scan_program(plan, node, source, &computed, &catalog, batch_rows, reads)?;
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
                 node,

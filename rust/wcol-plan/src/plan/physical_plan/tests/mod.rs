@@ -49,6 +49,7 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
 
 pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
     ParquetMetadataCatalog {
+        row_id: None,
         tables: vec![TableMeta {
             table: "respondents".into(),
             objects: vec![ParquetObject {
@@ -93,6 +94,7 @@ pub(super) fn pruned_scan(predicates: Vec<Predicate>, chunks: Vec<ChunkMeta>) ->
 /// `columns` of every row of `respondents`.
 pub(super) fn scan(columns: Vec<u32>) -> WcolLogicalPlan {
     WcolLogicalPlan {
+        computed: Vec::new(),
         table: "respondents".into(),
         columns,
         filter: Vec::new(),

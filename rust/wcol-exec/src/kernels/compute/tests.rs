@@ -1,0 +1,201 @@
+use super::*;
+use wcol_data::{DictionaryValues, Entry};
+
+/// A batch of an INT32 column 0, an INT64 column 1, and a text column 2 of dictionary ids.
+fn columns<'a>(
+    int32: &'a [i32],
+    int64: &'a [i64],
+    ids: &'a [u32],
+    present: &'a [u8],
+    words: &'a DictionaryValues,
+) -> [WcolColumn<'a>; 3] {
+    [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I32(int32),
+            nulls: present,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(int64),
+            nulls: present,
+        },
+        WcolColumn::DictId {
+            column: 2,
+            ids,
+            nulls: present,
+            dictionary: DictRef::Shared(words),
+        },
+    ]
+}
+
+fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
+    match *column {
+        WcolColumn::I64 {
+            values: IntValues::I64(values),
+            nulls,
+            ..
+        } => values
+            .iter()
+            .zip(nulls)
+            .map(|(&v, &p)| (p != 0).then_some(v))
+            .collect(),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => ids
+            .iter()
+            .zip(nulls)
+            .map(|(&id, &p)| {
+                (p != 0).then(|| match dictionary.as_entries().get(id as usize) {
+                    Some(Entry::Int(v)) => v,
+                    other => panic!("{other:?}"),
+                })
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn computed(id: u32, expr: ColumnExpr) -> Computed {
+    Computed { id, expr }
+}
+
+/// Each expression on plain integers, a dictionary and text: the minute of an hour and its
+/// start floor negative seconds as timestamps do, and a byte length is a dictionary's, once an
+/// entry, so equal lengths share no id but are equal values.
+#[test]
+fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
+    let words = DictionaryValues {
+        scope: 7,
+        column: 2,
+        entries: DictEntries::byte_arrays(&[&b"ab"[..], b"", b"xy", b"hello"]),
+    };
+    let int32 = [5, -6, 7, 0];
+    let int64 = [3_599, -1, 61, 7_260];
+    let (ids, present) = ([3, 0, 2, 1], [1, 1, 0, 1]);
+    let columns = columns(&int32, &int64, &ids, &present, &words);
+    let batch = WcolBatch {
+        row_count: 4,
+        dict_scope: 7,
+        columns: &columns,
+    };
+    let exprs = [
+        computed(10, ColumnExpr::Constant(1)),
+        computed(
+            11,
+            ColumnExpr::AddInt {
+                column: 0,
+                delta: -1,
+            },
+        ),
+        computed(12, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(13, ColumnExpr::MinuteOfHour { seconds: 1 }),
+        computed(14, ColumnExpr::ByteLength { text: 2 }),
+        // One computed column read by another: the start of the minute, plus a minute.
+        computed(
+            15,
+            ColumnExpr::AddInt {
+                column: 12,
+                delta: 60,
+            },
+        ),
+    ];
+    let mut computing = Computing::open(&exprs, &[0, 1, 2], 4).unwrap();
+    computing.fill(&batch, None).unwrap();
+    let mut room = Vec::new();
+    let lent = computing.lend(&batch, &mut room).unwrap();
+    let got: Vec<_> = lent.columns[3..].iter().map(ints).collect();
+    let (some, none) = (Some, None::<i64>);
+    assert_eq!(
+        got,
+        vec![
+            vec![some(1), some(1), some(1), some(1)],
+            vec![some(4), some(-7), none, some(-1)],
+            vec![some(3_540), some(-60), none, some(7_260)],
+            vec![some(59), some(59), none, some(1)],
+            vec![some(5), some(2), none, some(0)],
+            vec![some(3_600), some(0), none, some(7_320)],
+        ]
+    );
+    let WcolColumn::DictId { dictionary, .. } = lent.columns[7] else {
+        panic!("a text column's length keeps its dictionary's ids");
+    };
+    assert_eq!(dictionary.id(), (7, 14, 4));
+}
+
+/// An integer sum is checked at its column's width on the rows a filter keeps, not on the
+/// rows it drops, which the scanner may leave holding anything.
+#[test]
+fn an_overflow_fails_only_on_a_kept_row() {
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
+    };
+    let int32 = [i32::MIN, 5, i32::MIN, 1];
+    let int64 = [0; 4];
+    let (ids, present) = ([0; 4], [1, 1, 0, 1]);
+    let columns = columns(&int32, &int64, &ids, &present, &words);
+    let batch = WcolBatch {
+        row_count: 4,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let exprs = [computed(
+        9,
+        ColumnExpr::AddInt {
+            column: 0,
+            delta: -1,
+        },
+    )];
+    let mut computing = Computing::open(&exprs, &[0, 1, 2], 4).unwrap();
+    // Row 0 overflows INT32; row 2 would, but it is NULL.
+    let error = computing.fill(&batch, None).unwrap_err();
+    assert!(error.contains("row 0"), "{error}");
+    computing.fill(&batch, Some(&[0b1110])).unwrap();
+    let mut room = Vec::new();
+    let lent = computing.lend(&batch, &mut room).unwrap();
+    assert_eq!(ints(&lent.columns[3])[1..], [Some(4), None, Some(0)]);
+}
+
+/// A computed column's input is read, or computed before it, and its id is new.
+#[test]
+fn a_computed_column_reads_only_what_comes_before_it() {
+    let later = [
+        computed(
+            5,
+            ColumnExpr::AddInt {
+                column: 6,
+                delta: 1,
+            },
+        ),
+        computed(6, ColumnExpr::Constant(0)),
+    ];
+    assert!(Computing::open(&later, &[0], 8).is_err());
+    let taken = [computed(0, ColumnExpr::Constant(0))];
+    assert!(Computing::open(&taken, &[0], 8).is_err());
+}
+
+#[test]
+fn row_ids_go_on_through_a_row_group_from_its_first_row() {
+    let first = RowPosition {
+        source: 2,
+        row_group: 7,
+        row: 100,
+    };
+    let mut ids = [0; 3];
+    row_ids(&mut ids, first).unwrap();
+    let id = |row| row_id(RowPosition { row, ..first }).unwrap();
+    assert_eq!(ids, [id(100), id(101), id(102)]);
+    let last = RowPosition {
+        row: crate::program::row_id::MAX_GROUP_ROWS - 1,
+        ..first
+    };
+    assert!(
+        row_ids(&mut ids, last).is_err(),
+        "a row past a row group's ids"
+    );
+}

@@ -617,11 +617,16 @@ fn a_streamed_merge_waits_for_room_and_sends_each_group_once() {
 #[cfg(feature = "coordinator")]
 #[test]
 fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
-    use crate::tasks::finalise::json::{rows_json, ResultColumn};
+    use crate::tasks::finalise::json::{rows_json, ResultColumn, ResultKind};
     let inputs = scans(GROUPS, 3, 5000);
+    // The fourth column's values are named timestamps: the header says so, the rows the same.
     let columns: Vec<ResultColumn> = [("region", 1), ("url", 0), ("n", 2), ("max", 5)]
         .into_iter()
         .map(|(name, column)| ResultColumn {
+            kind: match name {
+                "max" => ResultKind::Seconds,
+                _ => ResultKind::Value,
+            },
             name: name.into(),
             column,
         })
@@ -649,6 +654,9 @@ fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
             printed
         );
         assert_eq!(printed.ends_with(",\"truncated\":true}"), row_cap == 7);
+        assert!(printed.starts_with(
+            "{\"columns\":[\"region\",\"url\",\"n\",\"max\"],\"seconds\":[3],\"rows\":["
+        ));
     }
 }
 

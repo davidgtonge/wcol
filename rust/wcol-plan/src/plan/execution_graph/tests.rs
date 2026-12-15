@@ -309,8 +309,8 @@ fn the_reducer_accepts_every_clickbench_reducer() {
     // (`build_ops`), so their reducers read partials.
     let mut expected = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q17",
-        "Q30", "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40", "Q41", "D1", "D3", "D4", "D5",
-        "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
+        "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37", "Q38", "Q40", "Q41", "Q42", "D1",
+        "D3", "D4", "D5", "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
     ];
     expected.sort_unstable();
     assert_eq!(accepted, expected);
@@ -468,12 +468,12 @@ fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::tasks::scan::program::{decode_scan_program, RowSend, Rows, ScanSource};
     let catalog = crate::plan::catalog_from_footer(&flat_footer());
     let program = ScanProgram {
+        computed: Vec::new(),
         batch_rows: 512,
         catalog: catalog.clone(),
         source: ScanSource {
             source: 0,
             groups: Vec::new(),
-            row_id: None,
             scan: ScannerSettings {
                 page_bytes: 1 << 20,
                 dictionary_bytes: 1 << 20,
@@ -742,6 +742,7 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::default();
     let columns = vec![ResultColumn {
+        kind: wcol_exec::tasks::finalise::json::ResultKind::Value,
         name: "s".into(),
         column: 0,
     }];
@@ -882,8 +883,8 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
         .collect();
     ranked.sort_unstable();
     let mut expected = vec![
-        "Q12", "Q13", "Q14", "Q15", "Q16", "Q30", "Q31", "Q32", "Q33", "Q36", "Q37", "Q38", "Q40",
-        "Q41", "D5",
+        "Q12", "Q13", "Q14", "Q15", "Q16", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37",
+        "Q38", "Q40", "Q41", "D5",
     ];
     expected.sort_unstable();
     assert_eq!(ranked, expected);

@@ -13,6 +13,7 @@ use crate::program::codec::{
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
     read_var_signed, read_var_u32, LogicalWireError,
 };
+use crate::program::compute::{decode_computed, encode_computed, ColumnExpr, Computed};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
@@ -25,7 +26,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 2;
+const SCAN_WIRE_VERSION: u8 = 3;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -34,24 +35,25 @@ pub struct ScanSource {
     /// ReadAt source (index into the job's sources) of the object it reads.
     pub source: u16,
     pub groups: Vec<IngestGroup>,
-    /// Column the scan fills with each row's row id, if any.
-    pub row_id: Option<u32>,
     pub scan: ScannerSettings,
     /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
     pub claim_units: Vec<ClaimUnit>,
 }
 
-impl ScanSource {
-    pub fn footer(&self, catalog: &[CatalogColumn]) -> Result<ScanFooter, Unscannable> {
-        groups_footer(&self.groups, self.row_id, catalog)
-    }
+/// The columns a scan of `groups` that computes `computed` lends: its chunks' columns,
+/// ascending, then those it computes, in order.
+pub fn lent_columns(groups: &[IngestGroup], computed: &[Computed]) -> Vec<u32> {
+    let mut columns = chunk_columns(groups);
+    columns.extend(computed.iter().map(|column| column.id));
+    columns
+}
 
-    /// The columns a scan of this source lends: its chunks' columns, ascending, then its row id.
-    pub fn lent_columns(&self) -> Vec<u32> {
-        let mut columns = chunk_columns(&self.groups);
-        columns.extend(self.row_id);
-        columns
-    }
+/// The column of `computed` that holds row ids, if one does.
+pub fn row_id_of(computed: &[Computed]) -> Option<u32> {
+    computed
+        .iter()
+        .find(|column| column.expr == ColumnExpr::RowId)
+        .map(|column| column.id)
 }
 
 /// One scan of the host: its source, the rows it keeps, and what it makes of them.
@@ -60,12 +62,22 @@ pub struct ScanProgram {
     pub batch_rows: u32,
     pub catalog: Vec<CatalogColumn>,
     pub source: ScanSource,
+    /// Columns computed from those read ([`ColumnExpr`]), each from columns before it.
+    pub computed: Vec<Computed>,
     /// Rows pass every predicate. Empty: every row passes.
     pub filter: Vec<Predicate>,
     pub output: ScanOutput,
 }
 
 impl ScanProgram {
+    pub fn footer(&self) -> Result<ScanFooter, Unscannable> {
+        groups_footer(&self.source.groups, self.row_id(), &self.catalog)
+    }
+
+    pub fn row_id(&self) -> Option<u32> {
+        row_id_of(&self.computed)
+    }
+
     /// The heap the decoded program holds: a session holds it beside what its task allocates
     /// while the task opens, so the scan's floor counts it ([`super::task::task_bytes`]).
     /// Counted from lengths, as the decoder allocates its lists and strings exactly
@@ -84,6 +96,7 @@ impl ScanProgram {
             + groups.sum::<usize>()
             + vec_bytes(&self.source.claim_units)
             + units.sum::<usize>()
+            + vec_bytes(&self.computed)
             + vec_bytes(&self.filter)
             + self.filter.iter().map(predicate_bytes).sum::<usize>()
             + output_bytes(&self.output)
@@ -263,6 +276,10 @@ pub enum RowSend {
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = vec![SCAN_WIRE_VERSION];
     encode_source(&program.source, &mut body);
+    push_u32(&mut body, program.computed.len() as u32);
+    for computed in &program.computed {
+        encode_computed(computed, &mut body);
+    }
     push_u32(&mut body, program.filter.len() as u32);
     for predicate in &program.filter {
         encode_predicate(predicate, &mut body);
@@ -290,6 +307,7 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
         return Err(wire(LogicalWireError::BadVersion));
     }
     let source = decode_source(&mut body).map_err(wire)?;
+    let computed = read_list(&mut body, decode_computed).map_err(wire)?;
     let filter = read_list(&mut body, decode_predicate).map_err(wire)?;
     let output = decode_output(&mut body).map_err(wire)?;
     if !body.is_empty() {
@@ -299,6 +317,7 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
         batch_rows,
         catalog,
         source,
+        computed,
         filter,
         output,
     })
@@ -306,7 +325,6 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     push_var(out, u64::from(source.source));
-    push_option(out, source.row_id.map(u64::from));
     encode_scanner_settings(&source.scan, out);
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
@@ -333,9 +351,6 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
 
 fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     let source = u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
-    let row_id = read_option(cur)?
-        .map(|column| u32::try_from(column).map_err(|_| LogicalWireError::UnknownTag))
-        .transpose()?;
     let scan = decode_scanner_settings(cur)?;
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
@@ -365,7 +380,6 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     Ok(ScanSource {
         source,
         groups,
-        row_id,
         scan,
         claim_units,
     })

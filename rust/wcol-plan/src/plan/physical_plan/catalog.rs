@@ -1,6 +1,8 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use super::*;
+use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,17 @@ pub struct ParquetMetadataCatalog {
     pub leaf_min_bytes: Vec<Option<Vec<u8>>>,
     /// Footer chunk statistics: lexicographic max per leaf when available.
     pub leaf_max_bytes: Vec<Option<Vec<u8>>>,
+    /// The column after the leaves, which a scan may fill with row ids ([`row_id_column`]).
+    /// Computed columns follow it ([`Self::with_computed`]).
+    pub row_id: Option<u32>,
+}
+
+/// The smaller of two bounds, either of which may be unknown.
+fn min_known(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (known, None) | (None, known) => known,
+    }
 }
 
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
@@ -79,7 +92,66 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 
 impl ParquetMetadataCatalog {
     pub fn row_id_column(&self) -> Option<u32> {
-        row_id_column(self.leaf_physical.len())
+        self.row_id
+    }
+
+    /// These statistics and `computed`'s, each bounded from its input's as its expression
+    /// maps them, so the planner sizes a computed column as any other.
+    pub fn with_computed(&self, computed: &[Computed]) -> Self {
+        let mut out = self.clone();
+        for column in computed {
+            let (physical, distinct, range) = out.computed_statistics(&column.expr);
+            let at = column.id as usize;
+            let set = |at: usize| at + 1;
+            out.leaf_physical.resize(set(at), -1);
+            out.leaf_physical[at] = physical;
+            out.leaf_distinct_upper.resize(set(at), None);
+            out.leaf_distinct_upper[at] = distinct;
+            out.leaf_min_i64.resize(set(at), None);
+            out.leaf_min_i64[at] = range.map(|(min, _)| min);
+            out.leaf_max_i64.resize(set(at), None);
+            out.leaf_max_i64[at] = range.map(|(_, max)| max);
+        }
+        out
+    }
+
+    /// A computed column's physical type (always INT64), its distinct bound and its range,
+    /// from its input's. A sum that may overflow has no range: the scan checks each row.
+    fn computed_statistics(&self, expr: &ColumnExpr) -> (i32, Option<u64>, Option<(i64, i64)>) {
+        let column = |id: u32| {
+            let at = id as usize;
+            let distinct = self.leaf_distinct_upper.get(at).copied().flatten();
+            let min = self.leaf_min_i64.get(at).copied().flatten();
+            let max = self.leaf_max_i64.get(at).copied().flatten();
+            let physical = self.leaf_physical.get(at).copied();
+            (physical, distinct, min.zip(max))
+        };
+        let (distinct, range) = match *expr {
+            ColumnExpr::RowId => (None, None),
+            ColumnExpr::Constant(value) => (Some(1), Some((value, value))),
+            ColumnExpr::AddInt { column: id, delta } => {
+                let (physical, distinct, range) = column(id);
+                let width = match physical {
+                    Some(physical_type::INT32) => i64::from(i32::MIN)..=i64::from(i32::MAX),
+                    _ => i64::MIN..=i64::MAX,
+                };
+                let add = |value: i64| value.checked_add(delta).filter(|sum| width.contains(sum));
+                let range = range.and_then(|(min, max)| Some((add(min)?, add(max)?)));
+                (distinct, range)
+            }
+            ColumnExpr::TruncMinute { seconds } => {
+                let (_, distinct, range) = column(seconds);
+                let floor = |value: i64| value.div_euclid(60) * 60;
+                let range = range.map(|(min, max)| (floor(min), floor(max)));
+                let minutes = range.and_then(|(min, max)| u64::try_from((max - min) / 60 + 1).ok());
+                (min_known(distinct, minutes), range)
+            }
+            ColumnExpr::MinuteOfHour { seconds } => {
+                (min_known(column(seconds).1, Some(60)), Some((0, 59)))
+            }
+            ColumnExpr::ByteLength { text } => (column(text).1, None),
+        };
+        (physical_type::INT64, distinct, range)
     }
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
@@ -133,6 +205,7 @@ impl ParquetMetadataCatalog {
             leaf_max_i64,
             leaf_min_bytes,
             leaf_max_bytes,
+            row_id: row_id_column(leaves.len()),
         }
     }
 }

@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 
 use wcol_exec::tasks::scan::program::{
-    scan_computations, Combine, RowSend, Rows, ScanOutput, ScanSource, TopK,
+    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanSource, TopK,
 };
 
 use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
+use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{
     ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
 };
@@ -351,6 +352,7 @@ pub fn scan_output(
     operators: &[Operator],
     node: NodeId,
     source: &ScanSource,
+    computed: &[Computed],
     table_bytes: u64,
 ) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
     fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
@@ -468,7 +470,9 @@ pub fn scan_output(
                 (None, _) => RowSend::Coordinator,
             };
             ScanOutput::Rows(Rows {
-                columns: project.cloned().unwrap_or_else(|| source.lent_columns()),
+                columns: project
+                    .cloned()
+                    .unwrap_or_else(|| lent_columns(&source.groups, computed)),
                 top_k,
                 send,
             })

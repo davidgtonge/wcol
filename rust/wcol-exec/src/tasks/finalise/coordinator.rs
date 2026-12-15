@@ -13,7 +13,7 @@ use crate::program::types::SortKey;
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-const COORDINATOR_WIRE_VERSION: u8 = 1;
+const COORDINATOR_WIRE_VERSION: u8 = 2;
 
 /// One column of a coordinator Parquet sink, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +205,7 @@ mod tests {
     #[test]
     fn a_json_step_round_trips() {
         let columns = vec![ResultColumn {
+            kind: crate::tasks::finalise::json::ResultKind::Value,
             name: "count_star()".into(),
             column: 3,
         }];

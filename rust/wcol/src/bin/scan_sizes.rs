@@ -106,10 +106,7 @@ struct NodeScan {
 }
 
 fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
-    let footer = scan
-        .source
-        .footer(&scan.catalog)
-        .map_err(|err| err.to_string())?;
+    let footer = scan.footer().map_err(|err| err.to_string())?;
     let batch_rows = scan.batch_rows as usize;
     let held = scan.output.dictionaries();
     let bounds =

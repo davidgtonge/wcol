@@ -16,7 +16,6 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
         source: 0,
         groups: two_row_groups(),
-        row_id: None,
         scan: ScannerSettings {
             page_bytes: 1 << 20,
             dictionary_bytes: 1 << 20,
@@ -31,6 +30,7 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
         batch_rows: 512,
         catalog: catalog(),
         source,
+        computed: Vec::new(),
         filter,
         output,
     }

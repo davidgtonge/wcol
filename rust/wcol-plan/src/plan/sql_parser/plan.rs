@@ -2,7 +2,9 @@
 
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
+use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_exec::tasks::finalise::json::ResultKind;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{Literal, Predicate};
 
@@ -19,6 +21,7 @@ pub struct Column<'a> {
 pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
+    pub kind: ResultKind,
 }
 
 /// Where one result column comes from.
@@ -66,6 +69,7 @@ pub fn plan_query<'a>(
         None => Vec::new(),
     };
 
+    let mut cols = Columns::new(columns);
     let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
@@ -76,10 +80,7 @@ pub fn plan_query<'a>(
             Expr::Int(ordinal) => &select_ordinal(*ordinal, &query.select)?.expr,
             other => other,
         };
-        if !matches!(expr, Expr::Ident(_)) {
-            return Err(PlanError::Unsupported("GROUP BY on an expression"));
-        }
-        let id = expr_to_col_id(expr, columns).ok_or(PlanError::UnknownColumn)?;
+        let id = cols.resolve(expr)?;
         if agg.group_by.contains(&id) {
             continue;
         }
@@ -104,7 +105,7 @@ pub fn plan_query<'a>(
                     kind: AggKind::CountStar,
                     offset: 0,
                 }
-            } else if let Some((column, offset)) = agg_arg(arg, columns) {
+            } else if let Some((column, offset)) = agg_arg(arg, &mut cols)? {
                 // Text aggregates stay in the plan; executors reject what they cannot run.
                 AggExpr {
                     column: Some(column),
@@ -143,7 +144,7 @@ pub fn plan_query<'a>(
     if grouped || !aggregate_query {
         for item in &query.order_by {
             let target = if grouped {
-                group_order(&item.expr, columns, &query.select, &agg)?
+                group_order(&item.expr, &cols, &query.select, &agg)?
             } else {
                 // Every key must be a plain column: dropping one would return rows in the
                 // wrong order.
@@ -161,10 +162,17 @@ pub fn plan_query<'a>(
         }
     }
 
-    let output = output_items(&query.select, columns, aggregate_query.then_some(&agg))?;
+    let output = output_items(&query.select, &cols, aggregate_query.then_some(&agg))?;
     let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+    scanned.extend(
+        cols.computed
+            .iter()
+            .filter_map(|column| column.expr.input()),
+    );
+    // A computed column is read through its inputs.
+    scanned.retain(|&id| (id as usize) < columns.len());
     scanned.extend(&select);
     if !aggregate_query {
         scanned.extend(sort.iter().filter_map(|key| match key.target {
@@ -184,6 +192,7 @@ pub fn plan_query<'a>(
     let logical = WcolLogicalPlan {
         table: query.from.0.to_string(),
         columns: scanned,
+        computed: cols.computed,
         filter,
         body,
         sort,
@@ -256,11 +265,7 @@ fn order_by_target<'q, 'a>(
     })
 }
 
-fn aggregate_index<'a>(
-    expr: &Expr<'a>,
-    columns: &[Column<'a>],
-    aggregates: &[AggExpr],
-) -> Option<u32> {
+fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, aggregates: &[AggExpr]) -> Option<u32> {
     let Expr::Agg {
         func,
         arg,
@@ -271,7 +276,7 @@ fn aggregate_index<'a>(
     };
     aggregates
         .iter()
-        .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, columns))
+        .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, cols))
         .map(|index| index as u32)
 }
 
@@ -279,18 +284,19 @@ fn aggregate_index<'a>(
 /// keys and aggregates; a row query selects source columns (`*` expands to all of them).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
-    columns: &[Column<'a>],
+    cols: &Columns<'_, 'a>,
     aggregate: Option<&Aggregate>,
 ) -> Result<Vec<OutputItem>, PlanError> {
+    let columns = cols.table;
     let mut out = Vec::with_capacity(select.len());
     for item in select {
         let source = if let Some(agg) = aggregate {
-            if let Some(index) = aggregate_index(&item.expr, columns, &agg.aggregates) {
+            if let Some(index) = aggregate_index(&item.expr, cols, &agg.aggregates) {
                 OutputSource::Aggregate(index)
             } else {
                 let not_grouped =
                     PlanError::Unsupported("selected column is neither a key nor an aggregate");
-                let id = expr_to_col_id(&item.expr, columns).ok_or(not_grouped)?;
+                let id = cols.find(&item.expr).ok_or(not_grouped)?;
                 let key = agg
                     .group_by
                     .iter()
@@ -303,6 +309,7 @@ fn output_items<'a>(
                 out.push(OutputItem {
                     name: column.name.to_string(),
                     source: OutputSource::Column(id as u32),
+                    kind: ResultKind::Value,
                 });
             }
             continue;
@@ -315,9 +322,23 @@ fn output_items<'a>(
             Some(alias) => alias.0.to_string(),
             None => output_name(&item.expr),
         };
-        out.push(OutputItem { name, source });
+        let kind = result_kind(&item.expr);
+        out.push(OutputItem { name, source, kind });
     }
     Ok(out)
+}
+
+/// What `expr`'s values are: `toDateTime` and `DATE_TRUNC` give timestamps, which print as
+/// their seconds.
+fn result_kind(expr: &Expr<'_>) -> ResultKind {
+    match expr {
+        Expr::Call { name, .. }
+            if ["todatetime", "date_trunc"].contains(&name.0.to_ascii_lowercase().as_str()) =>
+        {
+            ResultKind::Seconds
+        }
+        _ => ResultKind::Value,
+    }
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
@@ -358,6 +379,100 @@ fn output_name(expr: &Expr<'_>) -> String {
             format!("({} {op} {})", output_name(left), output_name(right))
         }
         _ => "?column?".to_string(),
+    }
+}
+
+/// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each
+/// expression, numbered after the table's columns and the row id that follows them.
+#[derive(Clone)]
+struct Columns<'q, 'a> {
+    table: &'q [Column<'a>],
+    computed: Vec<Computed>,
+}
+
+impl<'q, 'a> Columns<'q, 'a> {
+    fn new(table: &'q [Column<'a>]) -> Self {
+        Self {
+            table,
+            computed: Vec::new(),
+        }
+    }
+
+    /// The column `expr` is, if the query has it already.
+    fn find(&self, expr: &Expr<'_>) -> Option<u32> {
+        let mut probe = self.clone();
+        let id = probe.resolve(expr).ok()?;
+        (probe.computed.len() == self.computed.len()).then_some(id)
+    }
+
+    /// The column `expr` is: a table column, or the column computing it, added if new.
+    fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let computed = match expr {
+            Expr::Ident(Ident(name)) => {
+                return find_column(name, self.table).ok_or(PlanError::UnknownColumn)
+            }
+            Expr::Int(value) => ColumnExpr::Constant(*value),
+            Expr::Binary { op, left, right } => {
+                let (column, delta) = match (op, left.as_ref(), right.as_ref()) {
+                    (BinOp::Add, column, Expr::Int(k)) | (BinOp::Add, Expr::Int(k), column) => {
+                        (column, *k)
+                    }
+                    (BinOp::Sub, column, Expr::Int(k)) => (
+                        column,
+                        k.checked_neg()
+                            .ok_or(PlanError::Unsupported("an integer past INT64"))?,
+                    ),
+                    _ => {
+                        return Err(PlanError::Unsupported(
+                            "arithmetic but a column plus an integer",
+                        ))
+                    }
+                };
+                ColumnExpr::AddInt {
+                    column: self.resolve_kind(column, ColumnKind::Number)?,
+                    delta,
+                }
+            }
+            Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
+                // Integer seconds since the epoch, UTC, as the table stores them.
+                ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
+                ("date_trunc", [Expr::Str(unit), seconds])
+                    if unit.eq_ignore_ascii_case("minute") =>
+                {
+                    ColumnExpr::TruncMinute {
+                        seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
+                    }
+                }
+                ("length" | "strlen", [text]) => ColumnExpr::ByteLength {
+                    text: self.resolve_kind(text, ColumnKind::Text)?,
+                },
+                _ => return Err(PlanError::Unsupported("a function other than a column's")),
+            },
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "an expression the scan cannot compute",
+                ))
+            }
+        };
+        if let Some(found) = self.computed.iter().find(|column| column.expr == computed) {
+            return Ok(found.id);
+        }
+        let id = u32::try_from(self.table.len() + 1 + self.computed.len())
+            .map_err(|_| PlanError::Unsupported("too many columns"))?;
+        self.computed.push(Computed { id, expr: computed });
+        Ok(id)
+    }
+
+    /// [`Self::resolve`] of an expression that must be of `kind`: every computed column is a
+    /// number.
+    fn resolve_kind(&mut self, expr: &Expr<'_>, kind: ColumnKind) -> Result<u32, PlanError> {
+        let id = self.resolve(expr)?;
+        let of = column_kind(id, self.table).unwrap_or(ColumnKind::Number);
+        if of == kind {
+            Ok(id)
+        } else {
+            Err(PlanError::Unsupported("an argument of the wrong type"))
+        }
     }
 }
 
@@ -413,7 +528,20 @@ fn agg_kind(func: AggFn) -> AggKind {
     }
 }
 
-fn agg_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
+/// The column an aggregate reads, and the small integer it adds to each value (`SUM(x + 1)`,
+/// ClickBench's Q29, adds it to the sum, where a computed column per offset would not):
+/// a computed column, added if new, when it is any other expression.
+fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
+    if let Some(found) = offset_arg(expr, cols.table) {
+        return Ok(Some(found));
+    }
+    match expr {
+        Expr::Star => Ok(None),
+        _ => cols.resolve(expr).map(|id| Some((id, 0))),
+    }
+}
+
+fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     match expr {
         Expr::Ident(_) => expr_to_col_id(expr, columns).map(|id| (id, 0)),
         Expr::Binary { op, left, right } => {
@@ -436,16 +564,16 @@ fn agg_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
 /// `GROUP BY` column.
 fn group_order<'a>(
     order_expr: &Expr<'a>,
-    columns: &[Column<'a>],
+    cols: &Columns<'_, 'a>,
     select: &[super::SelectItem<'a>],
     agg: &Aggregate,
 ) -> Result<SortTarget, PlanError> {
     let expr = order_by_target(order_expr, select)?;
-    if let Some(index) = aggregate_index(expr, columns, &agg.aggregates) {
+    if let Some(index) = aggregate_index(expr, cols, &agg.aggregates) {
         return Ok(SortTarget::Aggregate(index));
     }
     let not_grouped = PlanError::Unsupported("ORDER BY is neither a key nor an aggregate");
-    let id = expr_to_col_id(expr, columns).ok_or(not_grouped)?;
+    let id = cols.find(expr).ok_or(not_grouped)?;
     if agg.group_by.contains(&id) {
         Ok(SortTarget::Column(id))
     } else {
@@ -453,17 +581,18 @@ fn group_order<'a>(
     }
 }
 
-fn aggregate_matches_expr<'a>(
+fn aggregate_matches_expr(
     func: AggFn,
-    arg: &Expr<'a>,
+    arg: &Expr<'_>,
     distinct: bool,
     aggregate: &AggExpr,
-    columns: &[Column<'a>],
+    cols: &Columns<'_, '_>,
 ) -> bool {
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
         return aggregate.kind == AggKind::CountStar;
     }
-    let Some((column, offset)) = agg_arg(arg, columns) else {
+    let found = offset_arg(arg, cols.table).or_else(|| cols.find(arg).map(|id| (id, 0)));
+    let Some((column, offset)) = found else {
         return false;
     };
     if aggregate.column != Some(column) || aggregate.offset != offset {
@@ -668,6 +797,52 @@ mod tests {
             .iter()
             .map(|key| (column(key), key.descending))
             .collect()
+    }
+
+    /// Each expression a query groups, aggregates or orders by is one computed column,
+    /// numbered after the table's columns and its row id, however often it is written; the
+    /// scan reads what it is computed from.
+    #[test]
+    fn expressions_become_computed_columns_once_each() {
+        let plan = plan(
+            "SELECT 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) AS m, \
+             AVG(length(URL)), COUNT(*) FROM hits \
+             GROUP BY 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) \
+             ORDER BY DATE_TRUNC('minute', toDateTime(CounterID)), Income - 1",
+        )
+        .unwrap();
+        let computed = |id, expr| Computed { id, expr };
+        assert_eq!(
+            plan.computed,
+            vec![
+                computed(4, ColumnExpr::Constant(1)),
+                computed(
+                    5,
+                    ColumnExpr::AddInt {
+                        column: 1,
+                        delta: -1
+                    }
+                ),
+                computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
+                computed(7, ColumnExpr::ByteLength { text: 2 }),
+            ]
+        );
+        assert_eq!(plan.columns, vec![0, 1, 2]);
+        assert_eq!(plan.aggregate().unwrap().group_by, vec![4, 5, 6]);
+        assert_eq!(sort_columns(&plan), vec![(6, false), (5, false)]);
+    }
+
+    #[test]
+    fn a_computed_column_takes_arguments_of_its_type() {
+        for sql in [
+            "SELECT length(Income), COUNT(*) FROM hits GROUP BY length(Income)",
+            "SELECT URL - 1, COUNT(*) FROM hits GROUP BY URL - 1",
+            "SELECT toDateTime(URL), COUNT(*) FROM hits GROUP BY toDateTime(URL)",
+            "SELECT DATE_TRUNC('hour', CounterID), COUNT(*) FROM hits \
+             GROUP BY DATE_TRUNC('hour', CounterID)",
+        ] {
+            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+        }
     }
 
     #[test]

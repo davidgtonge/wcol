@@ -7,6 +7,7 @@ mod duckdb;
 mod jobs;
 
 use std::path::Path;
+use wcol_exec::program::compute::{ColumnExpr, Computed};
 
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
@@ -60,6 +61,7 @@ fn sent_columns(scan: &ScanProgram) -> Vec<ResultColumn> {
                 .get(column as usize)
                 .map_or("row_id".into(), |entry| entry.name.clone()),
             column,
+            kind: wcol_exec::tasks::finalise::json::ResultKind::Value,
         })
         .collect()
 }
@@ -287,7 +289,10 @@ fn row_ids_are_positions_in_the_file() {
     let file = std::fs::read(&path).unwrap();
     let mut scan = scans(&path, "SELECT d, p FROM t WHERE p > 1000", 1).remove(0);
     let id = scan.program.catalog.len() as u32;
-    scan.program.source.row_id = Some(id);
+    scan.program.computed.push(Computed {
+        id,
+        expr: ColumnExpr::RowId,
+    });
     scan.program.source.source = 3;
     let ScanOutput::Rows(rows) = &mut scan.program.output else {
         panic!("a scan of rows");

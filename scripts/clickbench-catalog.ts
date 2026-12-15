@@ -9,7 +9,7 @@ export type CatalogQuery = { name: string; sql: string };
 
 /** The queries in the TSV that the planner refuses. ClickBench's others it refuses are left out
  * of the TSV (README.md, "Status"). */
-export const UNSUPPORTED = new Set(["Q18", "Q35", "Q42"]);
+export const UNSUPPORTED = new Set(["Q18"]);
 
 /** Every query in the TSV, supported or not: ClickBench's `Q…` and WCOL's own. */
 export function tsvQueries(root: string): CatalogQuery[] {

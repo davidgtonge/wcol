@@ -83,12 +83,20 @@ export function expectedSql(oracle: Oracle, ours: readonly string[][]): string {
   return ourKeys + oracle.grouped.replace(/\bfrom\s+hits\b/i, `FROM hits SEMI JOIN ours ON ${on.join(" AND ")}`);
 }
 
-/** `sql` as DuckDB runs it on this file, unchanged otherwise: date literals as day numbers. */
+/** `sql` as DuckDB runs it on this file, unchanged otherwise: date literals as day numbers,
+ * and ClickBench's `toDateTime` of integer seconds as a UTC timestamp, whose minute WCOL
+ * answers as seconds again. */
 export function duckSql(sql: string): string {
-  return sql.replace(
-    /(EventDate\s*(?:>=|<=|<>|=|<|>)\s*)'(\d{4}-\d{2}-\d{2})'/g,
-    (_, head: string, date: string) => `${head}${Date.parse(`${date}T00:00:00Z`) / 86_400_000}`,
-  );
+  return sql
+    .replace(
+      /(EventDate\s*(?:>=|<=|<>|=|<|>)\s*)'(\d{4}-\d{2}-\d{2})'/g,
+      (_, head: string, date: string) => `${head}${Date.parse(`${date}T00:00:00Z`) / 86_400_000}`,
+    )
+    .replace(/\btoDateTime\((\w+)\)/g, "make_timestamp($1 * 1000000)")
+    .replace(
+      /\bDATE_TRUNC\('minute', (make_timestamp\(\w+ \* 1000000\))\)/g,
+      "CAST(epoch(date_trunc('minute', $1)) AS BIGINT)",
+    );
 }
 
 /** Whether every top-level ORDER BY key is an output column: an ordinal, alias or item. */

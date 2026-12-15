@@ -18,7 +18,6 @@ fn source() -> ScanSource {
     ScanSource {
         source: 7,
         groups: two_row_groups(),
-        row_id: Some(3),
         scan: SIZED,
         claim_units: vec![ClaimUnit {
             id: 9,
@@ -32,6 +31,19 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
         batch_rows: 512,
         catalog: catalog(),
         source: source(),
+        computed: vec![
+            Computed {
+                id: 3,
+                expr: ColumnExpr::RowId,
+            },
+            Computed {
+                id: 4,
+                expr: ColumnExpr::AddInt {
+                    column: 2,
+                    delta: -3,
+                },
+            },
+        ],
         filter,
         output,
     }
@@ -87,9 +99,13 @@ fn round_trip(program: &ScanProgram) -> ScanProgram {
 }
 
 #[test]
-fn a_source_lends_its_chunks_columns_then_its_row_id() {
-    assert_eq!(source().lent_columns(), [0, 2, 3]);
-    let footer = source().footer(&catalog()).unwrap();
+fn a_scan_lends_its_chunks_columns_then_those_it_computes() {
+    let program = program(Vec::new(), ScanOutput::Combine(Vec::new()));
+    assert_eq!(
+        lent_columns(&program.source.groups, &program.computed),
+        [0, 2, 3, 4]
+    );
+    let footer = program.footer().unwrap();
     assert_eq!(
         (footer.columns, footer.row_groups, footer.row_id),
         (vec![0, 2], vec![5, 3], Some(3))

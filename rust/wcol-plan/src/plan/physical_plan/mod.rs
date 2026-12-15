@@ -102,6 +102,14 @@ pub fn lower_to_physical(
         return Err(PlanError::BadConfig);
     }
     config.validate()?;
+    // A computed column is sized from its inputs' statistics, as its expression maps them.
+    let with_computed;
+    let metadata = if logical.computed.is_empty() {
+        metadata
+    } else {
+        with_computed = metadata.with_computed(&logical.computed);
+        &with_computed
+    };
     let mut seen = nodes.to_vec();
     seen.sort();
     if seen.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -161,6 +169,7 @@ pub fn lower_to_physical(
     let mut plan = WcolPhysicalPlan {
         root,
         operators,
+        computed: logical.computed.clone(),
         fetches,
         logical_reads,
         metrics,

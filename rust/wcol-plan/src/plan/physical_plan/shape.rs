@@ -11,16 +11,38 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(PlanError::Unsupported("scan columns are not ascending"));
     }
-    let scanned = |column: &u32| plan.columns.binary_search(column).is_ok();
-    let read = plan.filter.iter().map(Predicate::column);
+    // A computed column reads a scanned column or one computed before it.
+    let mut available = plan.columns.clone();
+    for column in &plan.computed {
+        let input = column.expr.input();
+        if available.contains(&column.id) || input.is_some_and(|id| !available.contains(&id)) {
+            return Err(PlanError::Unsupported(
+                "a computed column reads a column not before it",
+            ));
+        }
+        available.push(column.id);
+    }
+    let scanned = |column: &u32| available.contains(column);
+    // The filter runs before the scan computes its columns.
+    if !plan
+        .filter
+        .iter()
+        .all(|predicate| plan.columns.binary_search(&predicate.column()).is_ok())
+    {
+        return Err(PlanError::Unsupported(
+            "a filter on a column the scan does not read",
+        ));
+    }
     let read: Vec<u32> = match &plan.body {
-        Body::Rows { project } => read.chain(project.iter().flatten().copied()).collect(),
+        Body::Rows { project } => project.iter().flatten().copied().collect(),
         Body::Aggregate(agg) => {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
                 return Err(PlanError::Unsupported("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
-            read.chain(agg.group_by.iter().copied())
+            agg.group_by
+                .iter()
+                .copied()
                 .chain(agg.aggregates.iter().filter_map(|agg| agg.column))
                 .collect()
         }
@@ -126,6 +148,7 @@ fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
 pub(super) fn build_metadata_plan(answer: MetadataAnswer) -> Result<WcolPhysicalPlan, PlanError> {
     let plan = WcolPhysicalPlan {
         root: 0,
+        computed: Vec::new(),
         operators: vec![Operator {
             id: 0,
             node: None,

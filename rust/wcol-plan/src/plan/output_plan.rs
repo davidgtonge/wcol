@@ -146,6 +146,7 @@ mod tests {
         let plan = WcolPhysicalPlan {
             root: 0,
             operators: vec![sink],
+            computed: Vec::new(),
             fetches: vec![],
             logical_reads: vec![],
             metrics: PlannerMetrics {

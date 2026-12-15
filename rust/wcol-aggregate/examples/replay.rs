@@ -289,14 +289,6 @@ fn main() {
         let (wall, stats) = time_run(&unique, config);
         print_stats(&format!("start {start}"), wall, stats, clock_ns);
     }
-    println!("--- growth_factor (unique, start 4096) ---");
-    for factor in [2u8, 4, 8] {
-        let mut config = host::config(s.clone(), 1, rows);
-        config.start_groups = 4096.min(config.groups);
-        config.growth_factor = factor;
-        let (wall, stats) = time_run(&unique, config);
-        print_stats(&format!("growth {factor}x"), wall, stats, clock_ns);
-    }
     println!("--- LIMIT (unique, pre-sized, COUNT DESC) ---");
     for keep in [0u64, 10, 100, 1000] {
         let mut config = host::config(s.clone(), 1, rows);

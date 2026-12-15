@@ -92,11 +92,9 @@ pub struct Config {
     /// [`Config::block_memory`], rather than split a partition.
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
-    /// `groups`. Its arenas open at the same share. A full part grows by [`growth_factor`], up
-    /// to the config's size, as the host grants it ([`Action::Grow`]), before the table spills.
+    /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
+    /// config's size, as the host grants it ([`Action::Grow`]), before the table spills.
     pub start_groups: usize,
-    /// How many times a full part grows: 2 doubles. Values below 2 are treated as 2.
-    pub growth_factor: u8,
     /// Bytes of resident keys at most, at least [`Schema::max_key_bytes`]; a spill also
     /// starts when a new group's key does not fit them. Only keys with a string part are held
     /// in an arena: packed keys take their length a group ([`Schema::packing`]).
@@ -1093,10 +1091,9 @@ impl ReduceStats {
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
-/// table takes any row. A part that would open past half its size opens at its size: it never
-/// grows from more than half ([`next_size`]).
+/// table takes any row. A part that would open past [`half`] its size opens at its size.
 fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
-    let snap = |open: usize, most: usize| match open > most.div_ceil(2) {
+    let snap = |open: usize, most: usize| match open > half(most) {
         true => most,
         false => open,
     };
@@ -1126,23 +1123,28 @@ fn most(config: &Config, part: Part) -> usize {
     }
 }
 
-/// The size a part of `have` grows to on its way to `most`, its last step. The size it grows
-/// from is at most half of `most`, rounded up, so the old buffer a growth holds beside its new
-/// one is bounded ([`growth_bytes`]). Bytes grow through the smallest of `most / factor`,
-/// `most / factor²`, and so on, each rounded up, past `have`. Groups grow through sizes that
-/// fill their index ([`table::index_full`]): an index follows its table's groups, so a size
-/// that only budgets chose would give the same groups a larger index, as the budget grew.
-fn next_size(part: Part, have: usize, most: usize, factor: usize) -> usize {
-    let factor = factor.max(2);
-    let from_most = most.div_ceil(factor);
+/// The largest size a part grows to `most`, its config's size, from: half of it, rounded up.
+/// A part opens at `most` rather than past it ([`opening`]) and steps to it from no more
+/// ([`next_size`]), so the old buffer a growth holds beside its new one is bounded
+/// ([`growth_bytes`]).
+fn half(most: usize) -> usize {
+    most.div_ceil(2)
+}
+
+/// The size a part of `have` grows to on its way to `most`, about double: the smallest past
+/// `have` up to [`half`] of `most`, and then `most`. Groups step through sizes that fill their
+/// index ([`table::index_full`]): an index follows its table's groups, so a size that only
+/// budgets chose would give the same groups a larger index, as the budget grew. Bytes step
+/// through `most / 2`, `most / 4`, and so on, each rounded up.
+fn next_size(part: Part, have: usize, most: usize) -> usize {
     match part {
-        Part::Groups => table::index_full(have.saturating_mul(factor) / 2 + 1)
-            .filter(|&to| to <= from_most)
+        Part::Groups => table::index_full(have + 1)
+            .filter(|&to| to <= half(most))
             .unwrap_or(most),
         Part::Keys | Part::Sketches => {
             let mut to = most;
-            while to.div_ceil(factor) > have {
-                to = to.div_ceil(factor);
+            while half(to) > have {
+                to = half(to);
             }
             to
         }
@@ -1150,18 +1152,18 @@ fn next_size(part: Part, have: usize, most: usize, factor: usize) -> usize {
 }
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
-/// or in a rebuild, past the config's size, by the growth factor, when the room is likely to
-/// hold the partition ([`spill::projected`]); or to the largest size short of it that the table
-/// and `ws.order` hold in [`table_room`]. Spill when it cannot grow, and only a spill makes room. A part past the config's size counts the others at least at theirs:
-/// it grows into room past the whole table at the config's size, never into room the others
-/// have yet to take, so a table that grew and one opened at full size grow alike.
+/// or in a rebuild, past the config's size, to double, when the room is likely to hold the
+/// partition ([`spill::projected`]); or to the largest size short of it that the table and
+/// `ws.order` hold in [`table_room`]. Spill when it cannot grow, and only a spill makes room.
+/// A part past the config's size counts the others at least at theirs: it grows into room past
+/// the whole table at the config's size, never into room the others have yet to take, so a
+/// table that grew and one opened at full size grow alike.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
-    let factor = r.config.growth_factor.max(2) as usize;
     let past = have >= most && matches!(r.phase, Phase::Rebuilding);
     let to = match past {
-        true => have.saturating_mul(factor),
-        false => next_size(part, have, most, factor),
+        true => have.saturating_mul(2),
+        false => next_size(part, have, most),
     };
     let (t, packing) = (&r.table, r.config.schema.packing());
     let temporary = old_buffer(part, have, t.states().largest(), packing)
@@ -1383,8 +1385,8 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
 }
 
 /// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
-/// grow one at a time, each from at most half its part's size, rounded up ([`next_size`]), so
-/// a growth's is the largest buffer of a part that grows, at that size, `ws.order` included;
+/// grow one at a time, each from at most [`half`] its part's size, so a growth's is the
+/// largest buffer of a part that grows, at that size, `ws.order` included;
 /// the index is freed before its new one is allocated. A widening holds the column it widens,
 /// at most the config's groups at the width it widens from.
 fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
@@ -1399,7 +1401,7 @@ fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
     .into_iter()
     .filter(|&(part, open)| open < most(config, part))
     .try_fold(widening, |largest, (part, _)| {
-        let from = most(config, part).div_ceil(2);
+        let from = half(most(config, part));
         Ok(largest.max(old_buffer(part, from, widest, s.packing())?))
     })
 }
@@ -2259,7 +2261,6 @@ mod tests {
                             emit: None,
                             groups,
                             start_groups: start.clamp(1, groups),
-                            growth_factor: 2,
                             key_bytes: key * arena,
                             sketch_bytes: 2 * sketch * arena,
                             io_bytes: Config::min_io_bytes(&schema),
@@ -2287,7 +2288,7 @@ mod tests {
                                     full + old <= bytes,
                                     "{part:?} from {have} of {most}, opened at {open}"
                                 );
-                                have = next_size(part, have, most, 2);
+                                have = next_size(part, have, most);
                                 walked += 1;
                             }
                             assert_eq!(have, most);
@@ -2313,7 +2314,7 @@ mod tests {
         ] {
             let mut have = 4096.min(most.div_ceil(2));
             while have < most {
-                let to = next_size(Part::Groups, have, most, 2);
+                let to = next_size(Part::Groups, have, most);
                 assert!(to > have && to <= most, "{have} to {to} of {most}");
                 if to < most {
                     assert_eq!(

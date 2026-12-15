@@ -1121,7 +1121,6 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize) -> Config {
         groups,
         // The smallest table, so every test grows it as far as it can.
         start_groups: 1,
-        growth_factor: 2,
         key_bytes: arena(max_key, max_key),
         sketch_bytes: arena(max_sketches, 2 * max_sketches),
         io_bytes: least.saturating_add(io),

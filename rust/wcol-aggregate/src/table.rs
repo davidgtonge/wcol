@@ -339,21 +339,26 @@ impl Index {
     }
 }
 
-/// The fewest groups, at least `n`, that fill an index: three quarters of a power of two, the
-/// most groups [`slot_count`] gives that power of two's slots. `None` past `usize`.
-pub(crate) fn index_full(n: usize) -> Option<usize> {
-    n.div_ceil(3).checked_next_power_of_two()?.checked_mul(3)
+/// The most groups an index of `slots` holds: three quarters of them, so that a probe soon
+/// meets an empty slot.
+fn holds(slots: usize) -> usize {
+    slots / 4 * 3
 }
 
-/// Index slots for `groups`: at least `4 / 3` of them, a power of two, at least eight.
+/// Index slots for `groups`: the fewest that hold them ([`holds`]), a power of two, at least
+/// eight. `None` past `usize`.
 pub(crate) fn slot_count(groups: usize) -> Option<usize> {
-    Some(
-        groups
-            .checked_mul(4)?
-            .div_ceil(3)
-            .checked_next_power_of_two()?
-            .max(8),
-    )
+    let mut slots: usize = 8;
+    while holds(slots) < groups {
+        slots = slots.checked_mul(2)?;
+    }
+    Some(slots)
+}
+
+/// The fewest groups, at least `n`, that fill an index: the most the slots [`slot_count`] gives
+/// `n` groups hold. `None` past `usize`.
+pub(crate) fn index_full(n: usize) -> Option<usize> {
+    slot_count(n).map(holds)
 }
 
 /// Bytes of an index slot: its tag and its id.
@@ -652,23 +657,30 @@ pub fn bytes_for(
         return Err(ConfigError::TooLarge);
     }
     let total = || {
-        let keys = match packing {
-            Packing::Fixed(fixed) => groups.checked_mul(fixed.key_len())?,
-            // Offsets and the arena.
-            Packing::Canonical => groups
-                .checked_add(1)?
-                .checked_mul(4)?
-                .checked_add(key_bytes)?,
+        let (keys, hashes) = key_buffers(groups, packing)?;
+        let arena = match packing {
+            Packing::Fixed(_) => 0,
+            Packing::Canonical => key_bytes,
         };
-        // A hash a group.
-        let keys = keys.checked_add(groups.checked_mul(8)?)?;
         let states = groups.checked_mul(state_bytes)?;
         let index = slot_count(groups)?.checked_mul(SLOT_BYTES)?;
-        keys.checked_add(states)?
+        keys.checked_add(arena)?
+            .checked_add(hashes)?
+            .checked_add(states)?
             .checked_add(index)?
             .checked_add(sketch_bytes)
     };
     total().ok_or(ConfigError::TooLarge)
+}
+
+/// Bytes of a table's key buffers for `groups`, but a canonical key arena: its packed keys, or
+/// its canonical keys' end offsets, and its hashes. `None` past `usize`.
+fn key_buffers(groups: usize, packing: &Packing) -> Option<(usize, usize)> {
+    let keys = match packing {
+        Packing::Fixed(fixed) => groups.checked_mul(fixed.key_len())?,
+        Packing::Canonical => groups.checked_add(1)?.checked_mul(4)?,
+    };
+    Some((keys, groups.checked_mul(8)?))
 }
 
 pub(crate) fn grow_tick() -> Option<std::time::Instant> {
@@ -1058,11 +1070,7 @@ pub(crate) fn largest_buffer(
 ) -> Result<usize, ConfigError> {
     let largest = || match (part, packing) {
         (Part::Groups, _) => {
-            let keys = match packing {
-                Packing::Fixed(fixed) => n.checked_mul(fixed.key_len())?,
-                Packing::Canonical => n.checked_add(1)?.checked_mul(4)?,
-            };
-            let hashes = n.checked_mul(8)?;
+            let (keys, hashes) = key_buffers(n, packing)?;
             Some(keys.max(hashes).max(n.checked_mul(column)?))
         }
         (Part::Keys, Packing::Fixed(_)) => Some(0),
@@ -1612,6 +1620,23 @@ mod tests {
             (t.key(1), read_at(&AGGS, &row_of(&t, 1), 0)),
             (&b.to_le_bytes()[..], State::Count(22))
         );
+    }
+
+    /// An index takes the fewest slots, a power of two and at least eight, that keep it at most
+    /// three quarters full, and `index_full` is the most groups those slots hold.
+    #[test]
+    fn an_index_is_at_most_three_quarters_full_and_index_full_fills_it() {
+        for n in 1..5000 {
+            let slots = slot_count(n).unwrap();
+            assert!(slots.is_power_of_two() && 4 * n <= 3 * slots, "{n}");
+            assert!(
+                slots == 8 || 4 * n > 3 * (slots / 2),
+                "{n}: half the slots hold it"
+            );
+            let full = index_full(n).unwrap();
+            assert!(full >= n && slot_count(full) == Some(slots), "{n}");
+            assert!(slot_count(full + 1).unwrap() > slots, "{n}");
+        }
     }
 
     #[test]

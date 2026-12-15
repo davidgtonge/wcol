@@ -221,7 +221,7 @@ memory, not for a table past its preferred size. The config's table size is now 
 a reducer prefers, near the cache; its target, which `bytes_for` counts, is the hard limit.
 
 - While receiving, nothing changes: the table grows to the config's size and spills there.
-- In a rebuild, a part at the config's size asks to grow past it, by the growth factor, or to
+- In a rebuild, a part at the config's size asks to grow past it, to double, or to
   the largest size that fits, into what the kept blocks leave of `block_memory`
   (`table_room`). The other parts count at least at their config's size, so a part grows only
   into room past the whole preferred table, never into room the others have yet to take: a
@@ -237,8 +237,8 @@ a reducer prefers, near the cache; its target, which `bytes_for` counts, is the 
   |---|---|---|---|
   | none (round six) | 2,048, 1,085 MiB | 2,048, 2,261 MiB | 2,051, 4,955 MiB |
   | the largest size that fits | 0, 961 MiB | 145, 2,014 MiB | 1,238, 5,319 MiB |
-  | the growth factor or nothing | 1, 962 MiB | 1,024, 2,287 MiB | 897, 4,826 MiB |
-  | the growth factor when projected to fit | 0, 962 MiB | 266, 2,105 MiB | 929, 4,849 MiB |
+  | doubling, or nothing | 1, 962 MiB | 1,024, 2,287 MiB | 897, 4,826 MiB |
+  | doubling when projected to fit | 0, 962 MiB | 266, 2,105 MiB | 929, 4,849 MiB |
 
   Q33 still splits its first partitions in each reducer: the kept blocks fill the budget when
   the rebuild starts, and a partition frees its blocks only as it reads them, oldest last.

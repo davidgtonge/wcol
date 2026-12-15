@@ -152,7 +152,6 @@ pub(crate) fn sized_config(
         emit: output.emit,
         groups,
         start_groups: groups.min(START_GROUPS),
-        growth_factor: 2,
         key_bytes,
         sketch_bytes,
         limit,

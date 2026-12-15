@@ -1046,16 +1046,27 @@ fn most(config: &Config, part: Part) -> usize {
     }
 }
 
-/// The size a part of `have` grows to on its way to `most`: the smallest of `most`, `most/factor`,
-/// and so on, each rounded up, past `have`. The size it grows from is at most half of `most`,
-/// rounded up, so the old buffer a growth holds beside its new one is bounded ([`growth_bytes`]).
-fn next_size(have: usize, most: usize, factor: usize) -> usize {
+/// The size a part of `have` grows to on its way to `most`, its last step. The size it grows
+/// from is at most half of `most`, rounded up, so the old buffer a growth holds beside its new
+/// one is bounded ([`growth_bytes`]). Bytes grow through the smallest of `most / factor`,
+/// `most / factor²`, and so on, each rounded up, past `have`. Groups grow through sizes that
+/// fill their index ([`table::index_full`]): an index follows its table's groups, so a size
+/// that only budgets chose would give the same groups a larger index, as the budget grew.
+fn next_size(part: Part, have: usize, most: usize, factor: usize) -> usize {
     let factor = factor.max(2);
-    let mut to = most;
-    while to.div_ceil(factor) > have {
-        to = to.div_ceil(factor);
+    let from_most = most.div_ceil(factor);
+    match part {
+        Part::Groups => table::index_full(have.saturating_mul(factor) / 2 + 1)
+            .filter(|&to| to <= from_most)
+            .unwrap_or(most),
+        Part::Keys | Part::Sketches => {
+            let mut to = most;
+            while to.div_ceil(factor) > have {
+                to = to.div_ceil(factor);
+            }
+            to
+        }
     }
-    to
 }
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
@@ -1070,7 +1081,7 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let past = have >= most && matches!(r.phase, Phase::Rebuilding);
     let to = match past {
         true => have.saturating_mul(factor),
-        false => next_size(have, most, factor),
+        false => next_size(part, have, most, factor),
     };
     let (t, packing) = (&r.table, r.config.schema.packing());
     let temporary = old_buffer(part, have, t.states().largest(), packing)
@@ -2154,7 +2165,7 @@ mod tests {
                                     full + old <= bytes,
                                     "{part:?} from {have} of {most}, opened at {open}"
                                 );
-                                have = next_size(have, most, 2);
+                                have = next_size(part, have, most, 2);
                                 walked += 1;
                             }
                             assert_eq!(have, most);
@@ -2164,5 +2175,33 @@ mod tests {
             }
         }
         assert!(walked > 200);
+    }
+
+    /// The fewest groups that make a table grow need the index the growth builds, whatever the
+    /// budget: the index follows the groups, not the size the budget allows.
+    #[test]
+    fn groups_grow_through_sizes_that_fill_their_index() {
+        for most in [
+            5_000_usize,
+            786_432,
+            855_119,
+            1_710_238,
+            3_420_476,
+            100_000_000,
+        ] {
+            let mut have = 4096.min(most.div_ceil(2));
+            while have < most {
+                let to = next_size(Part::Groups, have, most, 2);
+                assert!(to > have && to <= most, "{have} to {to} of {most}");
+                if to < most {
+                    assert_eq!(
+                        table::slot_count(have + 1),
+                        table::slot_count(to),
+                        "{have} to {to} of {most}"
+                    );
+                }
+                have = to;
+            }
+        }
     }
 }

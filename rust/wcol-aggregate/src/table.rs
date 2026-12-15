@@ -339,8 +339,14 @@ impl Index {
     }
 }
 
+/// The fewest groups, at least `n`, that fill an index: three quarters of a power of two, the
+/// most groups [`slot_count`] gives that power of two's slots. `None` past `usize`.
+pub(crate) fn index_full(n: usize) -> Option<usize> {
+    n.div_ceil(3).checked_next_power_of_two()?.checked_mul(3)
+}
+
 /// Index slots for `groups`: at least `4 / 3` of them, a power of two, at least eight.
-fn slot_count(groups: usize) -> Option<usize> {
+pub(crate) fn slot_count(groups: usize) -> Option<usize> {
     Some(
         groups
             .checked_mul(4)?

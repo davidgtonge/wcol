@@ -243,10 +243,8 @@ impl ParquetScan {
 
     /// Drop the rows that fail `bound`, a predicate on a planned column, from the next row
     /// group on ([`Scanner::bound`]).
-    pub fn bound(&mut self, bound: wcol_predicate::Predicate) -> Result<(), String> {
-        self.scanner
-            .bound(bound)
-            .map_err(|error| describe(error, &self.names, &self.lending.row_groups))
+    pub fn bound(&mut self, bound: wcol_predicate::Predicate) {
+        self.scanner.bound(bound);
     }
 
     /// Encoding-level kernel coverage for this scan so far.

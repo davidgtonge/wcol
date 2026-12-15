@@ -219,7 +219,7 @@ fn scan_bounded(
             "lent exactly when the step lent a batch"
         );
         if let Some(bound) = bound {
-            scanner.bound(bound)?;
+            scanner.bound(bound);
         }
         // Row groups are given when the scan waits on them, or at random; reads complete when
         // it waits on them, or at random.

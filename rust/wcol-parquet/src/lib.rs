@@ -245,6 +245,13 @@ enum Progress {
     Lent { rows: usize },
 }
 
+/// The last [`Scanner::bound`]: compiled into the plans, or to be when the next row group
+/// begins.
+enum Bound {
+    Compiled(Predicate),
+    Pending(Predicate),
+}
+
 /// What a step decided, before anything is lent.
 enum Step {
     Read(Read),
@@ -291,10 +298,7 @@ pub struct Scanner {
     plans: Vec<state::ColumnPlan>,
     /// The fused predicates [`Scanner::set_fusion`] gave, and the last [`Scanner::bound`].
     specs: Vec<Predicate>,
-    bound: Option<Predicate>,
-    /// Each planned column's predicates with that bound, compiled for the next row group to
-    /// begin, while one has yet to.
-    bounded: Option<Vec<Vec<CompiledPredicate>>>,
+    bound: Option<Bound>,
     /// The rows to keep ([`state::Fusion::rows`]).
     rows: Option<Vec<Vec<u64>>>,
     selection: selection::Selection,
@@ -747,7 +751,6 @@ impl Scanner {
             plans: vec![state::ColumnPlan::keep(); n],
             specs: Vec::new(),
             bound: None,
-            bounded: None,
             rows: None,
             selection: selection::Selection::all(config.batch_rows),
             counters: Counters::default(),
@@ -779,7 +782,6 @@ impl Scanner {
         }
         self.specs = fusion.specs;
         self.bound = None;
-        self.bounded = None;
         self.order_columns();
         Ok(())
     }
@@ -789,14 +791,37 @@ impl Scanner {
     /// its predicates: its pages chose their kernels, and its dictionaries their acceptance,
     /// by them. A bound drops only rows its host drops anyway, such as a top-k's
     /// (`TopKOp::bound` in `wcol-exec`), so it changes what is decoded, never the answer.
-    pub fn bound(&mut self, bound: Predicate) -> Result<(), Error> {
-        if self.bound.as_ref() == Some(&bound) {
-            return Ok(());
+    ///
+    /// The bound is compiled with the fused predicates when the next row group begins, so a
+    /// host may give one after every batch: only the last before a row group compiles. One
+    /// that does not compile fails the scan then ([`Setting::Fusion`]).
+    pub fn bound(&mut self, bound: Predicate) {
+        if let Some(Bound::Compiled(given) | Bound::Pending(given)) = &self.bound {
+            if *given == bound {
+                return;
+            }
         }
+        self.bound = Some(Bound::Pending(bound));
+    }
+
+    /// Compile a bound given since the plans last took one into them, with the fused
+    /// predicates.
+    fn compile_bound(&mut self) -> Result<(), Error> {
+        let bound = match self.bound.take() {
+            Some(Bound::Pending(bound)) => bound,
+            compiled => {
+                self.bound = compiled;
+                return Ok(());
+            }
+        };
         let mut specs = self.specs.clone();
-        specs.push(bound.clone());
-        self.bounded = Some(self.column_preds(&specs)?);
-        self.bound = Some(bound);
+        specs.push(bound);
+        let preds = self.column_preds(&specs)?;
+        for (plan, preds) in self.plans.iter_mut().zip(preds) {
+            plan.preds = preds;
+        }
+        self.order_columns();
+        self.bound = specs.pop().map(Bound::Compiled);
         Ok(())
     }
 
@@ -960,7 +985,7 @@ impl Scanner {
     fn run(&mut self, event: Event<'_>) -> Result<Step, Error> {
         self.take(event)?;
         if let Progress::Lent { rows } = self.progress {
-            self.keep(rows);
+            self.keep(rows)?;
         }
         loop {
             if let Some(step) = self.read() {
@@ -1026,14 +1051,14 @@ impl Scanner {
             }
         }
         if idle {
-            self.begin();
+            self.begin()?;
         }
         Ok(())
     }
 
     /// Begin decoding the first row group given, passing over those of no rows, and split the
     /// string buffer for it. The outputs are empty, since batches end with row groups.
-    fn begin(&mut self) {
+    fn begin(&mut self) -> Result<(), Error> {
         let n = self.config.columns.len();
         self.progress = Progress::Idle;
         while let Some(&g) = self.row_groups.first() {
@@ -1043,12 +1068,7 @@ impl Scanner {
                 self.chunks.drain(..n);
                 continue;
             }
-            if let Some(bounded) = self.bounded.take() {
-                for (plan, preds) in self.plans.iter_mut().zip(bounded) {
-                    plan.preds = preds;
-                }
-                self.order_columns();
-            }
+            self.compile_bound()?;
             self.columns.clear();
             for (slot, &index) in self.config.columns.iter().enumerate() {
                 let column = self.footer.column_type(g, index).expect("checked");
@@ -1068,8 +1088,9 @@ impl Scanner {
             self.queue.clear();
             self.done = 0;
             self.fill(rows);
-            return;
+            return Ok(());
         }
+        Ok(())
     }
 
     /// Begin the next batch of a row group of `rows` rows, every row selected but those the
@@ -1088,7 +1109,7 @@ impl Scanner {
 
     /// Keep the rows read past the lent batch of `rows` rows, and end the row group if the
     /// batch was its last.
-    fn keep(&mut self, rows: usize) {
+    fn keep(&mut self, rows: usize) -> Result<(), Error> {
         for (output, region) in self.outputs.iter_mut().zip(&self.regions) {
             output.keep_from(rows, &mut self.strings[region.clone()]);
         }
@@ -1096,14 +1117,14 @@ impl Scanner {
         let total = self.footer.row_groups[self.row_groups[0]];
         if self.done < total {
             self.fill(total);
-            return;
+            return Ok(());
         }
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
         self.row_groups.remove(0);
         self.chunks.drain(..self.config.columns.len());
-        self.begin();
+        self.begin()
     }
 
     /// Free what buffers it can, and issue the next read, dropping buffers as the schedule

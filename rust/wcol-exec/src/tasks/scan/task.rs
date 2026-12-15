@@ -267,7 +267,7 @@ impl ScanTask {
                 // Once the batch is no longer lent: the scanner applies it to the next row
                 // group it begins.
                 if let Some(bound) = output.bound() {
-                    source.bound(bound).map_err(ScanTaskError::Scan)?;
+                    source.bound(bound);
                 }
                 Ok(action)
             }

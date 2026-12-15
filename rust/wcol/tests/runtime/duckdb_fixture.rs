@@ -101,3 +101,25 @@ fn null_group_key_matches_duckdb() {
     assert_eq!(count_of(&groups, Value::Null), Some(589));
     assert_eq!(count_of(&groups, json!(7)), Some(188));
 }
+
+#[test]
+fn a_computed_column_is_null_where_its_input_is() {
+    // From the DuckDB answers above: d - 1 has d's 51 groups, NULL among them, and the
+    // aggregates of p - 1 and d + 1 skip the rows where p and d are NULL.
+    let groups = rows(
+        "duckdb_nulls.parquet",
+        "SELECT d - 1, COUNT(*) FROM t GROUP BY d - 1",
+        1024,
+    );
+    assert_eq!(groups.len(), 51);
+    assert_eq!(count_of(&groups, Value::Null), Some(589));
+    assert_eq!(count_of(&groups, json!(6)), Some(188));
+    let sql = "SELECT COUNT(d + 1), SUM(d + 1), MIN(p - 1), MAX(p - 1) FROM t";
+    for batch_rows in [7, 1024, 4096] {
+        assert_eq!(
+            rows("duckdb_nulls.parquet", sql, batch_rows),
+            [json!([9411, 230628 + 9411, 436796, 4294646784i64])],
+            "batch {batch_rows}"
+        );
+    }
+}

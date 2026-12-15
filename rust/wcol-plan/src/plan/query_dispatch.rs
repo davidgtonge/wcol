@@ -94,11 +94,16 @@ fn row_id_catalog_column() -> CatalogColumn {
     }
 }
 
-/// The catalog entry of a computed column: every one is an INT64 ([`ColumnExpr`]).
-fn computed_catalog_column() -> CatalogColumn {
+/// The catalog entry of a computed column: every one is an INT64 ([`ColumnExpr`]), NULL where
+/// its input is, so the reducer proves nothing of it that its input's entry does not prove.
+fn computed_catalog_column(input: Option<&CatalogColumn>) -> CatalogColumn {
+    let int64 = row_id_catalog_column();
     CatalogColumn {
         name: "__computed".to_string(),
-        ..row_id_catalog_column()
+        kind: int64.kind,
+        physical: int64.physical,
+        type_length: int64.type_length,
+        ..input.cloned().unwrap_or(int64)
     }
 }
 
@@ -391,7 +396,16 @@ pub(crate) fn node_programs(
     if row_id.is_some() || !plan.computed.is_empty() {
         catalog.push(row_id_catalog_column());
     }
-    catalog.extend(plan.computed.iter().map(|_| computed_catalog_column()));
+    for column in &plan.computed {
+        let input =
+            match column.expr.input() {
+                Some(id) => Some(catalog.get(id as usize).ok_or_else(|| {
+                    format!("computed column {} reads no column {id}", column.id)
+                })?),
+                None => None,
+            };
+        catalog.push(computed_catalog_column(input));
+    }
     let computed: Vec<Computed> = row_id
         .map(|id| Computed {
             id,

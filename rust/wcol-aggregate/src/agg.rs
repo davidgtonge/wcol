@@ -343,7 +343,8 @@ pub enum FloatRows<'a> {
 /// `$body` with `$v` bound to the slice an [`IntRows`] or [`FloatRows`] holds, whatever its
 /// width: one match outside a loop, so the loop is compiled for each width rather than
 /// matching each row. The body reads a row as `i64::from(v[i])` or `f64::from(v[i])`, which is
-/// no conversion at all for the 64-bit widths.
+/// no conversion at all for the 64-bit widths. For [`IntEntries`], `$v` is a function reading
+/// entry `id` as an `i64`, at the dictionary's width.
 macro_rules! by_width {
     (IntRows, $rows:expr, |$v:ident| $body:expr) => {
         match $rows {
@@ -358,6 +359,22 @@ macro_rules! by_width {
             #[allow(clippy::useless_conversion)]
             $crate::agg::FloatRows::F64($v) => $body,
             $crate::agg::FloatRows::F32($v) => $body,
+        }
+    };
+    (IntEntries, $entries:expr, |$v:ident| $body:expr) => {
+        match $entries {
+            IntEntries::Bools(e) => {
+                let $v = |id: usize| i64::from(e[id]);
+                $body
+            }
+            IntEntries::Int32(e) => {
+                let $v = |id: usize| i64::from(i32::from_le_bytes(fixed(e, id)));
+                $body
+            }
+            IntEntries::Int64(e) => {
+                let $v = |id: usize| i64::from_le_bytes(fixed(e, id));
+                $body
+            }
         }
     };
 }
@@ -412,11 +429,7 @@ impl IntEntries<'_> {
     /// Entry `id`. Panics past the last, as a slice index does.
     #[inline]
     pub fn get(&self, id: usize) -> i64 {
-        match *self {
-            IntEntries::Bools(e) => i64::from(e[id]),
-            IntEntries::Int32(e) => i64::from(i32::from_le_bytes(fixed(e, id))),
-            IntEntries::Int64(e) => i64::from_le_bytes(fixed(e, id)),
-        }
+        by_width!(IntEntries, *self, |entry| entry(id))
     }
 
     /// Whether both lend the same bytes, so one fold serves both.
@@ -577,8 +590,8 @@ pub(crate) fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>)
             present,
         } => {
             let ids = &ids[rows.clone()];
-            fold_needed(need, groups, &present[rows], |i| {
-                entries.get(ids[i] as usize)
+            by_width!(IntEntries, entries, |entry| {
+                fold_needed(need, groups, &present[rows], |i| entry(ids[i] as usize))
             })
         }
     }

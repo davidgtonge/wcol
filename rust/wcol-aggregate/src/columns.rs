@@ -912,6 +912,10 @@ impl Columns {
     /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
     /// count would pass [`MAX_COUNT`] or an integer sum not fit, that state unchanged but the
     /// batch's earlier runs and other aggregates applied, so it is terminal.
+    ///
+    /// Never inlined: a batch's call is nothing to its loops, and in a function of their own
+    /// their registers and layout do not shift with whatever else the scan inlines.
+    #[inline(never)]
     pub(crate) fn update(
         &mut self,
         groups: &[u32],

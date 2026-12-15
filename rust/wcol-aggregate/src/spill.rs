@@ -668,7 +668,7 @@ pub(crate) fn sealed(
     }
     let find = match then {
         Then::Receive => {
-            r.intake = bypass::next(r.intake);
+            r.intake = bypass::next(r.intake, bypass::RECEIVING);
             r.intake.find()
         }
         Then::Rebuild | Then::Finish => Find::ByKey,

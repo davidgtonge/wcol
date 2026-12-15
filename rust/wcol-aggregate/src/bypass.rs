@@ -1,12 +1,13 @@
-//! The adaptive aggregation bypass: a receiving table whose fillings combine almost nothing
-//! stops looking rows' keys up.
+//! The adaptive aggregation bypass: a table whose fillings combine almost nothing stops looking
+//! rows' keys up. A reducer's receiving table and a scan's combiner each have their own.
 //!
-//! A filling of the table, from empty to spilled, finds each row's group by key
+//! A filling of the table, from empty to spilled or flushed, finds each row's group by key
 //! ([`Find::ByKey`]), counting the bytes its rows brought and those of the rows that found a
-//! group, which its spill so did not write. A saving under one byte in [`SAVES_UNDER`] has the
-//! next [`APPENDED`] fillings take each row as a group of its own ([`Find::Append`]): they skip
-//! the probe every new key starts with, and the spill writes their rows as they came, which the
-//! partitions' rebuild combines. The filling after them finds groups by key again, and measures.
+//! group, which its spill or its frames so did not carry. A saving under one byte in its
+//! table's threshold ([`RECEIVING`], `combine::COMBINING`) has the next [`APPENDED`] fillings
+//! take each row as a group of its own ([`Find::Append`]): they skip the probe every new key
+//! starts with, and send their rows on as they came, which the partitions' rebuild, or the
+//! reducers, combine. The filling after them finds groups by key again, and measures.
 //!
 //! Bytes count, not rows: a repeated long key saves more than a repeated short one. A row's
 //! bytes are its key's and [`fixed`]'s, its sketches aside. A filling's rows meet only that
@@ -15,12 +16,13 @@
 //!
 //! An appending table holds a key in as many groups as it came, so it must spill rather than
 //! output: only a reducer that has spilled appends, and such a reducer spills every table it
-//! receives into.
+//! receives into. A combiner's frames are partials, which may repeat a key.
 
 use crate::table::Find;
 
-/// A filling that saves under one byte in this many has the next fillings append: 1%.
-const SAVES_UNDER: u64 = 100;
+/// A reducer's receiving filling that saves under one byte in this many has the next fillings
+/// append: 1%. What it appends it spills, and a rebuild combines it again.
+pub(crate) const RECEIVING: u64 = 100;
 
 /// Fillings appended before one finds groups by key again.
 const APPENDED: u32 = 8;
@@ -48,10 +50,11 @@ impl Intake {
     }
 }
 
-/// The intake of the filling after `spilled`.
-pub(crate) fn next(spilled: Intake) -> Intake {
-    match spilled {
-        Intake::ByKey { brought, saved } if saved.saturating_mul(SAVES_UNDER) < brought => {
+/// The intake of the filling after `filled`, by a table that appends when a filling saves under
+/// one byte in `saves_under`.
+pub(crate) fn next(filled: Intake, saves_under: u64) -> Intake {
+    match filled {
+        Intake::ByKey { brought, saved } if saved.saturating_mul(saves_under) < brought => {
             Intake::Append { more: APPENDED - 1 }
         }
         Intake::Append { more } if more > 0 => Intake::Append { more: more - 1 },
@@ -89,15 +92,18 @@ mod tests {
     #[test]
     fn a_filling_saving_under_one_percent_appends_the_next_eight_then_measures_again() {
         let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        let mut i = next(by_key(10_000, 99));
+        let mut i = next(by_key(10_000, 99), RECEIVING);
         let mut appended = 0;
         while i.find() == Find::Append {
             appended += 1;
-            i = next(i);
+            i = next(i, RECEIVING);
         }
         assert_eq!((appended, i), (APPENDED, Intake::FIRST));
-        assert_eq!(next(by_key(10_000, 100)), Intake::FIRST);
-        assert_eq!(next(Intake::FIRST), Intake::FIRST);
+        assert_eq!(next(by_key(10_000, 100), RECEIVING), Intake::FIRST);
+        assert_eq!(next(Intake::FIRST, RECEIVING), Intake::FIRST);
+        // Another threshold: a tenth.
+        assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
+        assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);
     }
 
     #[test]

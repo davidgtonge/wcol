@@ -362,6 +362,18 @@ fn key(
     batch: &[WcolColumn<'_>],
     rows: Range<usize>,
 ) -> Result<usize, String> {
+    key_finding(keyed, schema, inputs, batch, rows, true)
+}
+
+/// [`key`], for a combiner that finds groups by key, or does not (`hashing`).
+fn key_finding(
+    keyed: &mut Keyed,
+    schema: &Schema,
+    inputs: &Inputs,
+    batch: &[WcolColumn<'_>],
+    rows: Range<usize>,
+    hashing: bool,
+) -> Result<usize, String> {
     let mut places = Places::default();
     let batch = WcolBatch {
         row_count: rows.end,
@@ -373,7 +385,7 @@ fn key(
         batch: batch.columns,
         places: &places,
     };
-    keyed.key(schema, inputs, columns, rows)
+    keyed.key(schema, inputs, columns, rows, hashing)
 }
 
 /// Key `k` of the segment.
@@ -490,6 +502,38 @@ fn a_dictionary_entry_is_keyed_once_a_segment() {
     assert_eq!(keyed.refs[4..8], [0, 1, 1, 2]);
     assert_eq!(keyed.n_keys, 3);
     assert_eq!(key_at(&keyed, &schema, 0), int(20));
+}
+
+/// While the combiner appends, a run of one dictionary tuple still takes one key, found by its
+/// ids, a NULL part matching any NULL; an entry seen apart is keyed again, the cache unprobed.
+#[test]
+fn an_appending_combiner_keys_dictionary_runs_by_their_ids_alone() {
+    let (schema, inputs, mut keyed) = keying(vec![0], 8);
+    let entries = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::int64(&[10, 20, 30]),
+    };
+    let column = [WcolColumn::DictId {
+        column: 0,
+        ids: &[0, 0, 1, 1, 2, 0, 2, 2],
+        nulls: &[1, 1, 1, 0, 0, 1, 1, 1],
+        dictionary: DictRef::Shared(&entries),
+    }];
+    keyed.keep_words(None, 8);
+    let keyed_rows = key_finding(&mut keyed, &schema, &inputs, &column, 0..8, false);
+    assert_eq!(keyed_rows, Ok(8));
+    // 10, 10, 20, NULL, NULL, 10, 30, 30.
+    assert_eq!(keyed.refs[..8], [0, 0, 1, 2, 2, 3, 4, 4]);
+    let keys: Vec<_> = (0..5).map(|k| key_at(&keyed, &schema, k)).collect();
+    let int = |v| vec![Part::Int(v)];
+    assert_eq!(keys, [int(10), int(20), vec![Part::Null], int(10), int(30)]);
+    assert_eq!(keyed.stats.dict_hits, 0);
+    // Finding groups by key, the 10 seen apart takes its first key from the cache.
+    let keyed_rows = key_finding(&mut keyed, &schema, &inputs, &column, 0..8, true);
+    assert_eq!(keyed_rows, Ok(8));
+    assert_eq!(keyed.refs[..8], [0, 0, 1, 2, 2, 0, 3, 3]);
+    assert_eq!(keyed.stats.dict_hits, 1);
 }
 
 /// A dictionary entry's group, once given, goes to its later rows with no key written, in this

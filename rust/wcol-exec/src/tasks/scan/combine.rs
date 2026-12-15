@@ -4,8 +4,10 @@
 //!
 //! The batch's rows are keyed a segment at a time ([`Keyed`]): each distinct key is written once,
 //! and each kept row points at its key. A row whose key equals the kept row's before it points at
-//! the same key, and with one dictionary column as the key, a row points at its entry's key, so
-//! only new keys are written. The combiner gives each key its group ([`Combiner::group_ids`]), then
+//! the same key, its dictionary ids compared when every key column has them, else its values:
+//! a run folds into one group without a lookup. While the combiner finds groups by key
+//! ([`Combiner::finds_by_key`]), a dictionary tuple seen apart also points at its entry's key,
+//! so only new keys are written; while it appends, nothing is looked up. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
 //! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
 //! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
@@ -15,9 +17,9 @@
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the rows take their group from the selection in one pass.
 //!
-//! When every grouping column is dictionary-encoded, a tuple of dictionary ids maps to its
-//! group: a dense slot if the cardinality product fits a fixed budget, otherwise a hash of the
-//! packed ids. Only a tuple not seen since the last flush or dictionary change is decoded into
+//! When every grouping column is dictionary-encoded, and the combiner finds groups by key, a
+//! tuple of dictionary ids maps to its group: a dense slot if the cardinality product fits a
+//! fixed budget, otherwise a hash of the packed ids. Only a tuple not seen since the last flush or dictionary change is decoded into
 //! a canonical key. Equal logical values still share a group, because a miss still goes through
 //! `put_key` and [`Combiner::group_ids`]. Mixed or PLAIN keys keep the canonical path.
 //!
@@ -459,6 +461,18 @@ fn dict_keys<'c>(n: usize, columns: Columns<'_, 'c>) -> Option<DictKeys<'c>> {
     })
 }
 
+/// Whether rows `a` and `b` hold one dictionary-id tuple: each part NULL in both, or the same
+/// entry of its column's dictionary.
+fn same_ids(keys: &DictKeys<'_>, a: usize, b: usize) -> bool {
+    (0..keys.n).all(|k| {
+        let (nulls, ids) = (keys.nulls[k], keys.ids[k]);
+        match (nulls[a] != 0, nulls[b] != 0) {
+            (true, true) => ids[a] == ids[b],
+            (present_a, present_b) => present_a == present_b,
+        }
+    })
+}
+
 fn dict_kind(cards: [u32; MAX_PARTS], n: usize) -> DictKind {
     if n == 0 || cards[..n].contains(&0) {
         return DictKind::Off;
@@ -751,7 +765,7 @@ impl CombineOutput {
         }
         while row < rows {
             let started = tick();
-            let end = segment.key(schema, inputs, columns, row..rows)?;
+            let end = segment.key(schema, inputs, columns, row..rows, combiner.finds_by_key())?;
             if resuming {
                 *resume_ns += since(started);
             } else {
@@ -870,7 +884,7 @@ fn forward(
     let values = inputs(aggs, columns, 0..rows).map_err(|e| e.describe(scan_inputs))?;
     while row < rows {
         let started = tick();
-        let end = keyed.key(schema, scan_inputs, columns, row..rows)?;
+        let end = keyed.key(schema, scan_inputs, columns, row..rows, false)?;
         *key_ns += since(started);
         let started = tick();
         let stopped = combiner
@@ -989,16 +1003,18 @@ impl Keyed {
     }
 
     /// Key `rows` as a new segment, until its key bytes are full: a dropped row takes no group,
-    /// and each kept row takes the kept row's before it when their values are equal. When every
-    /// key column is dictionary-encoded, a row takes its id-tuple's group if it has one, else
-    /// its tuple's key in the segment, without decoding a canonical key. Any other row takes a
-    /// new key. Returns the row after the segment's last.
+    /// and each kept row takes the kept row's before it when their keys are equal, by their
+    /// dictionary ids when every key column is dictionary-encoded. When the combiner finds
+    /// groups by key (`hashing`), such a row otherwise takes its id-tuple's group if it has one,
+    /// else its tuple's key in the segment, without decoding a canonical key. Any other row takes
+    /// a new key. Returns the row after the segment's last.
     fn key(
         &mut self,
         schema: &Schema,
         inputs: &Inputs,
         columns: Columns<'_, '_>,
         rows: Range<usize>,
+        hashing: bool,
     ) -> Result<usize, String> {
         let n_parts = inputs.keys.len();
         let dicts = dict_keys(n_parts, columns);
@@ -1028,80 +1044,67 @@ impl Keyed {
         let (mut values, mut last) = ([Value::Null; MAX_PARTS], [Value::Null; MAX_PARTS]);
         let mut parts = [Part::Null; MAX_PARTS];
         let (mut last_ref, mut last_group) = (NO_KEY, NO_GROUP);
-        let mut last_tag: Option<u128> = None;
-        let mut last_was_dict = false;
+        let mut last_row = None;
+        let probing = hashing && self.cache.is_on();
         self.groups[rows.clone()].fill(NO_GROUP);
         let mut kept = KeptRows::new(&self.kept, rows.clone());
         while let Some(row) = kept.next(&self.kept) {
             self.stats.rows += 1;
-            if self.cache.is_on() {
-                if let Some(tag) = dicts.as_ref().and_then(|keys| self.cache.tag(keys, row)) {
-                    // A run of one tuple, common in sorted files, takes the run's key unprobed.
-                    if last_tag == Some(tag) && last_ref != NO_KEY {
-                        self.stats.dict_hits += 1;
-                        (self.refs[row], self.groups[row]) = (last_ref, last_group);
-                        last_was_dict = true;
-                        continue;
+            // A run of one key, common in sorted files, takes the run's key unprobed: dictionary
+            // ids as they are, which index the batch's dictionaries alike, and other values
+            // once read. Equal values make equal keys: `put_key` writes -0.0 as 0.0, and a hash
+            // of equal text is equal. A NaN equals nothing, so it starts a key, which the
+            // combiner groups; a NaN's dictionary entry is one value, so it does not.
+            let same = match &dicts {
+                Some(keys) => last_row.is_some_and(|last| same_ids(keys, last, row)),
+                None => {
+                    for (k, v) in values[..n_parts].iter_mut().enumerate() {
+                        *v = value(columns.key(k), row);
                     }
-                    if let Some(probe) = self.cache.probe(tag) {
-                        last_tag = Some(tag);
-                        match probe.slot {
-                            Slot::Group { segment, id } if segment >= self.live_from => {
-                                self.stats.dict_hits += 1;
-                                (self.refs[row], self.groups[row]) = (GIVEN, id);
-                                (last_ref, last_group) = (GIVEN, id);
-                                last_was_dict = true;
-                                continue;
-                            }
-                            Slot::Key { segment, key } if segment == self.segment => {
-                                self.stats.dict_hits += 1;
-                                (self.refs[row], last_ref) = (key, key);
-                                last_was_dict = true;
-                                continue;
-                            }
-                            _ => {
-                                for (k, v) in values[..n_parts].iter_mut().enumerate() {
-                                    *v = value(columns.key(k), row);
-                                }
-                                last[..n_parts].copy_from_slice(&values[..n_parts]);
-                                for (part_of, &v) in
-                                    parts[..n_parts].iter_mut().zip(&values[..n_parts])
-                                {
-                                    *part_of = part(v, inputs.hashed);
-                                }
-                                match self.write_new_key(
-                                    schema,
-                                    &parts[..n_parts],
-                                    Some((probe.at, probe.tag)),
-                                )? {
-                                    Some(k) => (self.refs[row], last_ref) = (k, k),
-                                    None => return Ok(row),
-                                }
-                                last_was_dict = true;
-                                continue;
-                            }
-                        }
-                    }
+                    last_row.is_some() && values[..n_parts] == last[..n_parts]
                 }
-                last_tag = None;
-            }
-            for (k, v) in values[..n_parts].iter_mut().enumerate() {
-                *v = value(columns.key(k), row);
-            }
-            // Equal values make equal keys: `put_key` writes -0.0 as 0.0, and a hash of equal text
-            // is equal. A NaN equals nothing, so it starts a key, which the combiner groups.
-            // A dictionary-tuple hit does not refresh `last`, so a following NULL must not
-            // join that hit by comparing against a stale Null.
-            if !last_was_dict && last_ref != NO_KEY && values[..n_parts] == last[..n_parts] {
+            };
+            if same {
                 (self.refs[row], self.groups[row]) = (last_ref, last_group);
                 continue;
             }
-            last_was_dict = false;
-            last[..n_parts].copy_from_slice(&values[..n_parts]);
+            last_row = Some(row);
+            // A dictionary tuple's group or key, while the combiner finds groups by key: hash
+            // aggregation that pays for itself only then.
+            let mut cache_at = None;
+            if let Some(probe) = dicts
+                .as_ref()
+                .filter(|_| probing)
+                .and_then(|keys| self.cache.tag(keys, row))
+                .and_then(|tag| self.cache.probe(tag))
+            {
+                match probe.slot {
+                    Slot::Group { segment, id } if segment >= self.live_from => {
+                        self.stats.dict_hits += 1;
+                        (self.refs[row], self.groups[row]) = (GIVEN, id);
+                        (last_ref, last_group) = (GIVEN, id);
+                        continue;
+                    }
+                    Slot::Key { segment, key } if segment == self.segment => {
+                        self.stats.dict_hits += 1;
+                        (self.refs[row], last_ref) = (key, key);
+                        continue;
+                    }
+                    _ => cache_at = Some((probe.at, probe.tag)),
+                }
+            }
+            match dicts {
+                Some(_) => {
+                    for (k, v) in values[..n_parts].iter_mut().enumerate() {
+                        *v = value(columns.key(k), row);
+                    }
+                }
+                None => last[..n_parts].copy_from_slice(&values[..n_parts]),
+            }
             for (part_of, &v) in parts[..n_parts].iter_mut().zip(&values[..n_parts]) {
                 *part_of = part(v, inputs.hashed);
             }
-            match self.write_new_key(schema, &parts[..n_parts], None)? {
+            match self.write_new_key(schema, &parts[..n_parts], cache_at)? {
                 Some(k) => (self.refs[row], last_ref) = (k, k),
                 None => return Ok(row),
             }

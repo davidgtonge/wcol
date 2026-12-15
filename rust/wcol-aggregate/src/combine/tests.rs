@@ -431,6 +431,32 @@ fn frames_merge_to_the_rows_whatever_the_flushes() {
     }
 }
 
+/// A filling whose keys found groups for under a twentieth of their bytes has the next fillings
+/// append each key as a group of its own, and the one after them find groups by key again:
+/// frames then repeat keys, which merge to the same groups. Keys that repeat within a filling
+/// keep finding them.
+#[test]
+fn fillings_that_find_few_groups_append_and_still_merge_to_the_rows() {
+    let s = schema();
+    for (seed, distinct, appends) in [(3, 1_000_000, true), (4, 20, false)] {
+        let input = rows(seed, 3000, distinct);
+        let expect = merged(&s, [input.all()]);
+        let mut c = Combiner::new(config(50, 5)).unwrap();
+        let sent = combine(&mut c, &input, 7);
+        let got = merged(&s, decoded(&s, &sent).iter().map(|(_, g, _)| g.all()));
+        assert_eq!(got, expect, "{distinct} distinct");
+        let stats = c.stats();
+        match appends {
+            // Sixty fillings of 50 keys: one by key, eight appended, and again.
+            true => assert!(
+                stats.appended > stats.inserted / 2 && stats.inserted - stats.appended > 100,
+                "{stats:?}"
+            ),
+            false => assert_eq!(stats.appended, 0, "{stats:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_flush_sends_each_partition_in_full_frames_in_order() {
     let s = schema();

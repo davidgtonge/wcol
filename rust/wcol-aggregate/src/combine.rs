@@ -10,6 +10,13 @@
 //! [`CombineMode::Adaptive`] starts local and, after a flush whose groups are most of the rows
 //! that went in, switches to forwarding for the rest of the scan.
 //!
+//! Local combining is two reductions. The scan gives a run of rows with equal keys one key
+//! (`wcol-exec`'s keying), which folds the run into one group without a lookup. The table then
+//! finds each key's group by hash, which folds keys that recur apart. A filling whose keys found
+//! groups for under one byte in [`COMBINING`] has the next fillings append each key as a group
+//! of its own, the probe skipped ([`crate::bypass`]): runs still fold, and the reducers combine
+//! the rest, as they combine what several flushes send.
+//!
 //! Every buffer is allocated by [`Combiner::new`], [`Combiner::bytes_for`] bytes of them;
 //! taking rows and draining frames never allocate. A combiner never spills: a flush is how it
 //! makes room, and the reducers merge what several flushes send.
@@ -20,6 +27,7 @@
 //! not crowd its table's slots.
 
 use crate::agg::{Agg, AggError, Input};
+use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
@@ -27,7 +35,7 @@ use crate::key;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::schema::Schema;
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, KeyForm, Refused, TableMemory};
+use crate::table::{self, clear, group, Bytes, Find, GroupTable, KeyForm, Refused, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -100,6 +108,8 @@ pub struct CombineStats {
     pub rows: u64,
     pub inserted: u64,
     pub updated: u64,
+    /// Keys appended as groups of their own, unlooked-up ([`COMBINING`]), within `inserted`.
+    pub appended: u64,
     pub flushes: u64,
     /// Encoded frames taken by the host.
     pub sent: FrameStats,
@@ -114,6 +124,7 @@ impl CombineStats {
         self.rows += other.rows;
         self.inserted += other.inserted;
         self.updated += other.updated;
+        self.appended += other.appended;
         self.flushes += other.flushes;
         self.sent.absorb(other.sent);
         self.table.absorb(other.table);
@@ -140,6 +151,12 @@ const ADAPT_WINDOW: u64 = 1 << 18;
 const ADAPT_GROUPS: u64 = 4;
 const ADAPT_ROWS: u64 = 5;
 
+/// A filling whose keys found groups for under one byte in this many has the next fillings
+/// append ([`crate::bypass`]): a twentieth. A key the table finds saves a pair the reducer would
+/// otherwise take, but a probe costs every key that reaches the table, and runs, folded before
+/// it, take most repeats.
+pub(crate) const COMBINING: u64 = 20;
+
 pub struct Combiner {
     config: CombinerConfig,
     /// The local-combining scratch pad; absent while forwarding, which sorts lent rows by
@@ -159,6 +176,8 @@ pub struct Combiner {
     /// the frame.
     row: Box<[u64]>,
     stats: CombineStats,
+    /// How this filling finds keys' groups, and what finding them saved.
+    intake: Intake,
     /// The rows applied at the last flush, so Adaptive sees this filling's rows.
     adapt_seen: u64,
     adapt_in: u64,
@@ -425,6 +444,7 @@ impl Combiner {
             drain: Drain::None,
             row: filled(rw, 0)?,
             stats: CombineStats::default(),
+            intake: Intake::FIRST,
             adapt_seen: 0,
             adapt_in: 0,
             adapt_out: 0,
@@ -435,6 +455,12 @@ impl Combiner {
     /// Whether rows skip the table's hash probe: each becomes a one-row partial.
     pub fn forwarding(&self) -> bool {
         self.table.is_none()
+    }
+
+    /// Whether the table finds keys' groups by hash this filling: a key repeated apart then
+    /// folds into one group. False while forwarding, or appending each key ([`COMBINING`]).
+    pub fn finds_by_key(&self) -> bool {
+        self.table.is_some() && self.intake.find() == Find::ByKey
     }
 
     /// Rows applied, groups inserted vs updated, bytes of frames sent, table flushes, and the
@@ -570,6 +596,15 @@ impl Combiner {
         let inserted = table.len() - before;
         self.stats.inserted += inserted as u64;
         self.stats.updated += (grouped - inserted) as u64;
+        match &mut self.intake {
+            Intake::ByKey { .. } if grouped == 0 => {}
+            Intake::ByKey { brought, saved } => {
+                let fixed = bypass::fixed(self.config.schema.row_words());
+                let (b, s) = bypass::took(&key_offsets[..=grouped], &ids[..grouped], before, fixed);
+                (*brought, *saved) = (*brought + b, *saved + s);
+            }
+            Intake::Append { .. } => self.stats.appended += grouped as u64,
+        }
         table.fill_states();
         Ok(grouped)
     }
@@ -789,7 +824,10 @@ impl Combiner {
         // The table stays whole until its groups are written.
         self.drain = Drain::None;
         if let Source::Table { rows } = source {
-            clear(self.table.as_mut().expect("a table drain has its table"));
+            let table = self.table.as_mut().expect("a table drain has its table");
+            clear(table);
+            self.intake = bypass::next(self.intake, COMBINING);
+            table.set_find(self.intake.find());
             self.maybe_adapt(rows, end);
         }
         Ok(Some((partition, len)))

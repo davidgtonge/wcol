@@ -391,8 +391,10 @@ fn decoded(s: &Schema, sent: &Sent) -> Vec<(u32, Groups, u64)> {
             );
             let mut g = Groups::new(rw);
             let (keys, sketches) = (header.keys(payload), header.sketches(payload));
+            let mut canonical = [0; MAX_FIXED];
             for i in 0..n {
-                let key = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+                let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+                let key = header.packing(s).unpack(stored, &mut canonical);
                 assert_eq!(hashes[i], crate::key::hash(key), "row {i}'s hash");
                 g.push_sketched(s.aggs(), key, &words[i * rw..][..rw], sketches);
             }

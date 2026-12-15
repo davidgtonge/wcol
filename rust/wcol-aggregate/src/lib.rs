@@ -1870,7 +1870,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     };
     let before = r.table.len();
     let consumed =
-        upsert(&mut r.table, batch, KeyForm::Canonical, &mut r.ws.ids).map_err(Error::Aggregate)?;
+        upsert(&mut r.table, batch, f.header.form, &mut r.ws.ids).map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {

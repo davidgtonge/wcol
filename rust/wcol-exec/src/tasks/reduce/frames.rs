@@ -1,8 +1,11 @@
 //! Reading the reducer's frames (`wcol-aggregate/docs/native-frames.md`): a frame's groups
-//! decoded.
+//! decoded, their keys canonical.
+
+use std::borrow::Cow;
 
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Header};
+use wcol_aggregate::pack::{Packing, MAX_FIXED};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::table::Batch;
 
@@ -11,6 +14,8 @@ pub(crate) struct Decoded<'p> {
     payload: &'p [u8],
     pub(crate) header: Header,
     offsets: Vec<u32>,
+    /// The frame's keys, or, when it packs them, their canonical keys.
+    keys: Cow<'p, [u8]>,
     hashes: Vec<u64>,
     rows: Vec<u64>,
 }
@@ -30,13 +35,32 @@ pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'
         &mut hashes,
         &mut rows,
     );
+    let keys = canonical_keys(header.packing(schema), header.keys(payload), &mut offsets);
     Ok(Decoded {
         payload,
         header,
         offsets,
+        keys,
         hashes,
         rows,
     })
+}
+
+/// `keys`, stored as `packing` says at `offsets`, as canonical keys, and `offsets` moved to
+/// where those lie. A combiner's frame packs its keys; tasks other than reducers read few.
+fn canonical_keys<'p>(packing: &Packing, keys: &'p [u8], offsets: &mut [u32]) -> Cow<'p, [u8]> {
+    if *packing == Packing::Canonical {
+        return Cow::Borrowed(keys);
+    }
+    let (mut canonical, mut key) = (Vec::new(), [0; MAX_FIXED]);
+    let mut start = 0;
+    for end in &mut offsets[1..] {
+        let stored = &keys[start..*end as usize];
+        canonical.extend_from_slice(packing.unpack(stored, &mut key));
+        // Far below `u32::MAX`: a frame's rows times the longest key with no string part.
+        (start, *end) = (*end as usize, canonical.len() as u32);
+    }
+    Cow::Owned(canonical)
 }
 
 impl Decoded<'_> {
@@ -44,7 +68,7 @@ impl Decoded<'_> {
     pub(crate) fn groups(&self) -> Batch<'_> {
         Batch {
             key_offsets: &self.offsets,
-            keys: self.header.keys(self.payload),
+            keys: &self.keys,
             hashes: &self.hashes,
             rows: &self.rows,
             sketches: self.header.sketches(self.payload),

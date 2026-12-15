@@ -395,11 +395,7 @@ impl Schema {
             let [c0, c1, c2, c3] = s.column.to_le_bytes();
             [s.kind, c0, c1, c2, c3, s.agg as u8]
         });
-        // FNV-1a: stable across builds and hosts, which every task's copy must be.
-        head.chain(specs)
-            .fold(0xcbf2_9ce4_8422_2325, |hash: u64, b| {
-                (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-            })
+        head.chain(specs).fold(0xcbf2_9ce4_8422_2325, fnv)
     }
 
     pub(crate) fn is_string(&self, part: usize) -> bool {
@@ -409,6 +405,12 @@ impl Schema {
     pub(crate) fn is_float(&self, part: usize) -> bool {
         (self.float_keys >> part) & 1 == 1
     }
+}
+
+/// One byte of FNV-1a: stable across builds and hosts, which every task's copy of a
+/// fingerprint must be.
+pub(crate) fn fnv(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
 }
 
 /// Bits `0..parts` set.

@@ -55,19 +55,21 @@ The frame is v2's `Batch`, written out:
 As built (`src/frame.rs`), little-endian throughout:
 
 ```text
-header     48 bytes: "V2PF", version 2, flags (bit 0: ranked), 2 zero bytes,
+header     48 bytes: "V2PF", version 2, flags (bit 0: ranked, bit 1: packed keys), 2 zero bytes,
            schema fingerprint u64, limit u32, offset u32, passed_rows u64,
            rows u32, key_bytes u32, sketch_bytes u32, 4 zero bytes
 rows       rows × row_words u64, as `agg` lays them out
 hashes     rows × u64, each key's hash (`key::hash`)
 key_offs   (rows + 1) × u32, from 0
-keys       canonical keys (`key.rs`), as the table holds them
+keys       canonical keys (`key.rs`), or with bit 1 keys as the schema's tables store them
+           (`pack.rs`)
 sketches   the non-empty sketches end to end, in row order; each row's slot word points into
            them, and an empty sketch state's slot is 0
 ```
 
 - **`open` checks the whole frame once:** the header, the fingerprint, the exact length, the
-  offsets, every key canonical (what `put_key` would write) and within `max_key_bytes`, every
+  offsets, every key canonical (what `put_key` would write) and within `max_key_bytes`, or
+  packed, each its packing's length and the packing of a canonical key, every
   count within `MAX_COUNT`, float MIN and MAX keys canonical, and the sketches valid and tiling
   their bytes exactly. After that nothing in decoding can fail or panic. Hashes are not checked:
   that would cost the hashing they save, and a wrong one only splits its key's group.
@@ -83,9 +85,15 @@ sketches   the non-empty sketches end to end, in row order; each row's slot word
   payload, and copying them first would add a copy for nothing.
 - **Rows per frame** is arithmetic (`frame::bytes`, `fits`, `max_rows`): header + 8·row_words +
   8 + 4 per row, plus each key's and its non-empty sketches' bytes. `size.rs`'s cost model is gone.
+- **A combiner's table sends its keys as it stores them.** With no string key part, tables
+  keep each key part at the width the plan proved (`pack.rs`), and a reducer of the same schema
+  stores keys the same way, so the frame carries them packed and neither end packs or unpacks
+  them. Keys with a string part, forwarded rows and a spill's staged frames stay canonical.
+  Readers other than a reducer's table (the finaliser) unpack them when they decode a frame.
 - **The schema** is not repeated in each frame. The plan gives both ends the schema, and the
   frame carries a fingerprint of it (FNV-1a over the key layout and each aggregate's kind,
-  column and `Agg`), so a mismatch is an error, not a misread.
+  column and `Agg`), so a mismatch is an error, not a misread. A frame of packed keys adds the
+  proofs that packed them (each key part's width and which may be NULL) to its fingerprint.
 
 ## LZ4 on DO edges only
 

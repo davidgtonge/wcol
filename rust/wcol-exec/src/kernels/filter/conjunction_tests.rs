@@ -17,6 +17,7 @@ fn text_col(name: &str) -> CatalogColumn {
         type_length: 0,
         max_def: 1,
         max_rep: 0,
+        null_free: false,
     }
 }
 
@@ -121,6 +122,7 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         type_length: 0,
         max_def: 1,
         max_rep: 0,
+        null_free: false,
     };
     let mut filter = BatchFilter::from_predicates(
         &[Predicate::Compare {
@@ -167,6 +169,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
         type_length: 0,
         max_def: 1,
         max_rep: 0,
+        null_free: false,
     }];
     let bools = [1u8, 0, 1, 0, 1];
     let (int32, int64) = (bools.map(i32::from), bools.map(i64::from));

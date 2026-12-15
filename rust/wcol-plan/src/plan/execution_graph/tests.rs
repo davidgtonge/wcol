@@ -321,7 +321,7 @@ fn the_reducer_accepts_every_clickbench_reducer() {
 fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
-        catalog: crate::plan::catalog_from_footer(&flat_footer()),
+        catalog: crate::plan::catalog_from_footers(&[("", &flat_footer())]),
         group_by: vec![0],
         aggregates: vec![wcol_exec::program::types::AggExpr {
             kind: wcol_exec::program::types::AggKind::CountStar,
@@ -467,7 +467,7 @@ fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
     use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
     use wcol_exec::tasks::scan::program::{decode_scan_program, RowSend, Rows, ScanSource};
-    let catalog = crate::plan::catalog_from_footer(&flat_footer());
+    let catalog = crate::plan::catalog_from_footers(&[("", &flat_footer())]);
     let program = ScanProgram {
         computed: Vec::new(),
         batch_rows: 512,
@@ -631,7 +631,7 @@ fn a_finaliser_v2_cannot_read_is_refused() {
     let err = finaliser_program(
         1,
         FinaliseInput::Stream,
-        crate::plan::catalog_from_footer(&flat_footer()),
+        crate::plan::catalog_from_footers(&[("", &flat_footer())]),
         vec![9],
         Vec::new(),
         Vec::new(),
@@ -969,4 +969,28 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
     ];
     expected.sort_unstable();
     assert_eq!(ranked, expected);
+}
+
+/// A column is null-free when every object's footer counts no NULL in it: a chunk without the
+/// count, or counting one, in any object leaves it as its schema says.
+#[test]
+fn a_column_is_null_free_when_every_footer_counts_no_null() {
+    let footer = flat_footer();
+    let one = crate::plan::catalog_from_footers(&[("a", &footer)]);
+    let free = one
+        .iter()
+        .position(|column| column.null_free)
+        .expect("a column the fixture counts no NULL in");
+    let frees = |catalog: &[wcol_data::catalog::CatalogColumn]| {
+        catalog.iter().filter(|c| c.null_free).count()
+    };
+    for count in [None, Some(1)] {
+        let mut other = footer.clone();
+        for chunk in other.chunks.iter_mut().filter(|c| c.leaf as usize == free) {
+            chunk.null_count = count;
+        }
+        let both = crate::plan::catalog_from_footers(&[("a", &footer), ("b", &other)]);
+        assert!(!both[free].null_free, "a chunk counting {count:?}");
+        assert_eq!(frees(&both), frees(&one) - 1, "a chunk counting {count:?}");
+    }
 }

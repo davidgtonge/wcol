@@ -285,6 +285,7 @@ mod tests {
                 type_length: 0,
                 max_def: 0,
                 max_rep: 0,
+                null_free: false,
             }],
             row_groups: vec![group(0, 4, 10), group(1, 100, READ_BYTES + 5)],
         }

@@ -117,8 +117,11 @@ inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its 
   tables keep each key part at the width the plan proved (`pack.rs`), and a reducer of the same
   schema stores keys the same way, so a combiner's table, its forwarded rows and a reducer's
   output all send them packed, and neither end packs or unpacks them. A key that breaks a proof
-  is caught where it is first packed, in the scan. Readers other than a table (the finaliser)
-  unpack a key when they read its values.
+  is caught where it is first packed, in the scan. A part carries no NULL mask when its column
+  is REQUIRED, or when every row group's statistics in every file count no NULL in it
+  (`CatalogColumn::null_free`): Q32's key is 12 bytes, not 13, on files that say so. A NULL in
+  such a part is caught where it is packed, as a value too wide is. Readers other than a table
+  (the finaliser) unpack a key when they read its values.
 - **The schema** is not repeated in each frame. The plan gives both ends the schema, and the
   frame carries a fingerprint of it (FNV-1a over the key layout and each aggregate's kind,
   column and `Agg`), so a mismatch is an error, not a misread. A frame of packed keys adds the

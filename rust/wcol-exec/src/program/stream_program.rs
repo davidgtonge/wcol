@@ -121,6 +121,11 @@ impl<'a> PlanCursor<'a> {
             let type_length = i32::from_le_bytes(cur.array()?);
             let max_def = cur.u8()?;
             let max_rep = cur.u8()?;
+            let null_free = match cur.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(WcolError::from("column null proof is invalid")),
+            };
             let name_len = u16::from_le_bytes(cur.array()?) as usize;
             let name_bytes = cur.bytes(name_len)?;
             let name = std::str::from_utf8(name_bytes)
@@ -133,6 +138,7 @@ impl<'a> PlanCursor<'a> {
                 type_length,
                 max_def,
                 max_rep,
+                null_free,
             })
         })
     }
@@ -150,6 +156,7 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
         out.extend_from_slice(&column.type_length.to_le_bytes());
         out.push(column.max_def);
         out.push(column.max_rep);
+        out.push(u8::from(column.null_free));
         let name = column.name.as_bytes();
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name);

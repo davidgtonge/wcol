@@ -14,6 +14,7 @@ pub fn catalog() -> Vec<CatalogColumn> {
         type_length: 0,
         max_def,
         max_rep: 0,
+        null_free: false,
     };
     vec![
         column("id", ColumnKind::Number, 2, 0),

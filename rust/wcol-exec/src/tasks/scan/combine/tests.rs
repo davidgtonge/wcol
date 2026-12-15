@@ -31,6 +31,7 @@ fn catalog() -> Vec<CatalogColumn> {
         type_length: 0,
         max_def: 1,
         max_rep: 0,
+        null_free: false,
     };
     vec![
         column("g", ColumnKind::Number, INT64),
@@ -41,6 +42,10 @@ fn catalog() -> Vec<CatalogColumn> {
         CatalogColumn {
             max_def: 0,
             ..column("n", ColumnKind::Number, INT32)
+        },
+        CatalogColumn {
+            null_free: true,
+            ..column("m", ColumnKind::Number, INT32)
         },
     ]
 }
@@ -856,20 +861,20 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
 }
 
 /// A key that breaks what the plan proved of its column, a value wider than the column's type
-/// or a NULL in a column that has none, fails the scan rather than packing wrong; the rows
-/// before it key.
+/// or a NULL in a column that has none, REQUIRED or with statistics that count none, fails the
+/// scan rather than packing wrong; the rows before it key.
 #[test]
 fn a_key_past_its_proofs_is_an_error() {
-    let (schema, inputs, mut keyed) = keying(vec![5], 2);
-    let Packing::Fixed(fixed) = schema.packing() else {
-        panic!("an integer key packs");
-    };
-    assert_eq!(fixed.key_len(), 4, "a REQUIRED INT32 needs no mask");
     let wide: (&[i64], &[u8]) = (&[1, 1 << 40], &[1, 1]);
     let null: (&[i64], &[u8]) = (&[1, 2], &[1, 0]);
-    for (values, nulls) in [wide, null] {
+    for ((values, nulls), id) in [(wide, 5), (null, 5), (null, 6)] {
+        let (schema, inputs, mut keyed) = keying(vec![id], 2);
+        let Packing::Fixed(fixed) = schema.packing() else {
+            panic!("an integer key packs");
+        };
+        assert_eq!(fixed.key_len(), 4, "column {id}'s INT32 needs no mask");
         let column = [WcolColumn::I64 {
-            column: 5,
+            column: id,
             values: IntValues::I64(values),
             nulls,
         }];

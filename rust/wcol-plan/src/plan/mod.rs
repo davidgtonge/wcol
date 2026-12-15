@@ -27,4 +27,4 @@ pub use physical_plan::{
     lower_to_physical, CrossSlot, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig, SinkKind,
     Tables, WcolPhysicalPlan,
 };
-pub use query_dispatch::{catalog_from_footer, plan_query_graph, plan_query_job, plan_sql};
+pub use query_dispatch::{catalog_from_footers, plan_query_graph, plan_query_job, plan_sql};

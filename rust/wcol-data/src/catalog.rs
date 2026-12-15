@@ -16,6 +16,17 @@ pub struct CatalogColumn {
     pub type_length: i32,
     pub max_def: u8,
     pub max_rep: u8,
+    /// Whether the footers' statistics count no NULL in any row group of the column. A claim of
+    /// the files, not of their schema: a reader decodes by `max_def`, and whatever trusts it
+    /// checks it where it does (a key packed without a NULL mask fails on a NULL).
+    pub null_free: bool,
+}
+
+impl CatalogColumn {
+    /// Whether a row may be NULL: OPTIONAL, and not proven free of NULLs.
+    pub fn may_be_null(&self) -> bool {
+        self.max_def > 0 && !self.null_free
+    }
 }
 
 /// Most `GROUP BY` columns a query may have. A group's key parts are a 32-bit mask in the

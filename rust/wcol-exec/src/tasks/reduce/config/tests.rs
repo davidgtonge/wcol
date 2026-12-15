@@ -24,6 +24,7 @@ fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
         type_length: 0,
         max_def: 1,
         max_rep: 0,
+        null_free: false,
     }
 }
 
@@ -620,4 +621,13 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
     assert_eq!(pairs.proofs().key_widths, [8, 4], "the value is a key part");
     assert_eq!(pairs.output().proofs().key_widths, [8], "the group's parts");
     assert_eq!(pairs.output().proofs().counts_rows, counted);
+    // Statistics that count no NULL clear a key part's mask, which packing checks, but not a
+    // COUNT's proof, which nothing would check.
+    catalog[USER as usize].null_free = true;
+    let p = schema(&[USER, REGION], &aggregates, &catalog)
+        .unwrap()
+        .proofs()
+        .clone();
+    assert_eq!(p.nullable_keys, 0, "neither key part may be NULL");
+    assert_eq!(p.counts_rows, [true, true, false, true]);
 }

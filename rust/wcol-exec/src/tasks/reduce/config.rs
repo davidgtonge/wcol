@@ -416,7 +416,7 @@ fn proofs(keys: &[&CatalogColumn], aggregates: &[AggExpr], catalog: &[CatalogCol
             _ => required(agg.column),
         })
         .collect();
-    let nullable = keys.iter().enumerate().filter(|(_, c)| c.max_def > 0);
+    let nullable = keys.iter().enumerate().filter(|(_, c)| c.may_be_null());
     Proofs {
         key_widths,
         nullable_keys: nullable.fold(0, |mask, (part, _)| mask | 1 << part),

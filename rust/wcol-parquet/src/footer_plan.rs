@@ -23,6 +23,8 @@ pub struct Chunk {
     pub max_bytes: Option<Vec<u8>>,
     /// Footer `distinct_count` for this chunk, when present and non-negative.
     pub distinct_count: Option<u64>,
+    /// Footer `null_count` for this chunk, when present and non-negative.
+    pub null_count: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +73,7 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
         distinct_count: info
             .distinct_count
             .and_then(|count| u64::try_from(count).ok()),
+        null_count: info.null_count.and_then(|count| u64::try_from(count).ok()),
     }
 }
 
@@ -109,6 +112,18 @@ pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (Vec<Option<i64>>,
         }
     }
     (mins, maxs)
+}
+
+/// Whether each leaf's chunks all count no NULL in their statistics. These take the chunks
+/// borrowed, as a table's span several footers.
+pub fn leaf_null_free(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<bool> {
+    let mut free = vec![true; leaves.len()];
+    for chunk in chunks {
+        if let Some(free) = free.get_mut(chunk.leaf as usize) {
+            *free &= chunk.null_count == Some(0);
+        }
+    }
+    free
 }
 
 /// One optional byte bound per leaf.

@@ -49,8 +49,8 @@ pub use counters::Counters;
 #[cfg(not(target_arch = "wasm32"))]
 pub use footer_plan::open_plan;
 pub use footer_plan::{
-    leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, plan_footer,
-    Leaf, Plan,
+    leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
+    plan_footer, Leaf, Plan,
 };
 pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, PageKernel};
 pub use writer::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};

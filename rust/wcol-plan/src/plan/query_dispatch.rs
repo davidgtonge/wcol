@@ -40,12 +40,22 @@ pub struct NodeProgram {
     pub work: Option<TaskWork>,
 }
 
-/// Parquet leaves as the tasks' catalog: BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY are text.
-pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
-    footer
-        .leaves
+/// The Parquet leaves of `objects`, of one schema, as the tasks' catalog: BYTE_ARRAY and
+/// FIXED_LEN_BYTE_ARRAY are text, and a leaf is null-free when every object's statistics count
+/// no NULL in it.
+pub fn catalog_from_footers(objects: &[(&str, &Plan)]) -> Vec<CatalogColumn> {
+    let leaves = objects
+        .first()
+        .map_or(&[][..], |(_, footer)| &footer.leaves[..]);
+    let chunks: Vec<_> = objects
         .iter()
-        .map(|leaf| CatalogColumn {
+        .flat_map(|(_, footer)| &footer.chunks)
+        .collect();
+    let null_free = wcol_parquet::leaf_null_free(leaves, &chunks);
+    leaves
+        .iter()
+        .zip(null_free)
+        .map(|(leaf, null_free)| CatalogColumn {
             name: leaf.name.clone(),
             kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
                 ColumnKind::Text
@@ -56,6 +66,7 @@ pub fn catalog_from_footer(footer: &Plan) -> Vec<CatalogColumn> {
             type_length: leaf.type_length.unwrap_or(-1),
             max_def: leaf.max_def,
             max_rep: leaf.max_rep,
+            null_free,
         })
         .collect()
 }
@@ -73,11 +84,11 @@ pub(crate) struct Table<'a> {
 impl<'a> Table<'a> {
     /// Table `name`, backed by `objects`, which share one schema.
     pub fn new(name: &str, objects: &'a [(&'a str, &'a Plan)]) -> Result<Self, String> {
-        let footer = same_schema(objects)?;
+        same_schema(objects)?;
         Ok(Self {
             objects,
             metadata: ParquetMetadataCatalog::from_footers(name, objects),
-            catalog: catalog_from_footer(footer),
+            catalog: catalog_from_footers(objects),
         })
     }
 }
@@ -91,6 +102,7 @@ fn row_id_catalog_column() -> CatalogColumn {
         type_length: 0,
         max_def: 0,
         max_rep: 0,
+        null_free: true,
     }
 }
 

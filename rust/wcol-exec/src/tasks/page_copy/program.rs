@@ -131,6 +131,7 @@ mod tests {
                 type_length: 0,
                 max_def: 0,
                 max_rep: 0,
+                null_free: false,
             }],
             row_groups: vec![CopiedRowGroup {
                 input,

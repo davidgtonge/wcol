@@ -210,8 +210,7 @@ try {
       maxNodes: Number(MAX_NODES),
       minBytesPerNode: 1,
       // A small budget forces reducers to spill runs to R2 (eg. 65536).
-      // The hard ceiling stays the 32 MiB default; only the flush target shrinks.
-      ...(TARGET_GROUP_BYTES ? { targetGroupBytes: TARGET_GROUP_BYTES, hardGroupBytes: 32 * 1024 * 1024 } : {}),
+      ...(TARGET_GROUP_BYTES ? { targetGroupBytes: TARGET_GROUP_BYTES } : {}),
     });
     const message = posted.body.error ?? "";
     if (posted.status === 400 && /unsupported|unexpected token/i.test(message)) {

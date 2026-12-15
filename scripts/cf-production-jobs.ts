@@ -235,8 +235,6 @@ const reducerInstance = process.env.REDUCER_INSTANCE;
 /** How many scans may be open at once. Each reducer then holds at most this many edges. */
 const maxActiveIngress = process.env.MAX_ACTIVE_INGRESS ? Number(process.env.MAX_ACTIVE_INGRESS) : undefined;
 const targetGroupBytes = Number(process.env.TARGET_GROUP_BYTES ?? 16 * 1024 * 1024);
-/** Unset: the planner makes an explicit target the hard ceiling too. */
-const hardGroupBytes = process.env.HARD_GROUP_BYTES ? Number(process.env.HARD_GROUP_BYTES) : undefined;
 const only = new Set(
   (process.env.ONLY ?? "")
     .split(",")
@@ -270,7 +268,7 @@ async function runQuery(
         : // The JSON default prints 1000 rows; RegionID groups number about 9000.
           { format: "json", rowCap: ORACLE_ROW_CAP },
     ...(query.hashReducers != null ? { hashReducers: query.hashReducers } : {}),
-    ...(groupSpill ? { groupSpill: true, targetGroupBytes, ...(hardGroupBytes ? { hardGroupBytes } : {}) } : {}),
+    ...(groupSpill ? { groupSpill: true, targetGroupBytes } : {}),
     ...(maxNodes != null ? { maxNodes } : {}),
     ...(maxActiveIngress != null ? { maxActiveIngress } : {}),
     ...(reducerRuntime ? { reducers: reducerRuntime } : {}),

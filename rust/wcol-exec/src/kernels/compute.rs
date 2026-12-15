@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use wcol_data::mask::for_each_set;
+
 use wcol_data::{
     DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolBatch, WcolColumn,
 };
@@ -368,8 +370,7 @@ fn add_int(
             delta,
             rows,
             selected,
-            values,
-            nulls,
+            (values, nulls),
         ),
         WcolColumn::I64 {
             values: IntValues::I32(v),
@@ -384,8 +385,7 @@ fn add_int(
                 delta,
                 rows,
                 selected,
-                values,
-                nulls,
+                (values, nulls),
             )
         }
         WcolColumn::DictId {
@@ -401,7 +401,15 @@ fn add_int(
                 _ => return Err(AddError::NotInteger),
             };
             let entry = |row: usize| entries.int(ids[row] as usize);
-            add_rows(entry, present, width, delta, rows, selected, values, nulls)
+            add_rows(
+                entry,
+                present,
+                width,
+                delta,
+                rows,
+                selected,
+                (values, nulls),
+            )
         }
         WcolColumn::I64 {
             values: IntValues::Bools(_),
@@ -418,7 +426,6 @@ enum AddError {
     Overflow(usize),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_rows(
     value: impl Fn(usize) -> Option<i64>,
     present: &[u8],
@@ -426,8 +433,7 @@ fn add_rows(
     delta: i64,
     rows: usize,
     selected: Option<&[u32]>,
-    values: &mut [i64],
-    nulls: &mut [u8],
+    (values, nulls): (&mut [i64], &mut [u8]),
 ) -> Result<(), AddError> {
     for (row, out) in values[..rows].iter_mut().enumerate() {
         *out = value(row).unwrap_or(0).wrapping_add(delta);
@@ -441,23 +447,17 @@ fn add_rows(
     };
     let failed = match selected {
         None => (0..rows).find(|&row| fails(row)),
-        Some(words) => kept_rows(words).find(|&row| fails(row)),
+        Some(words) => {
+            let mut failed = None;
+            for_each_set(words, |row| {
+                if failed.is_none() && fails(row) {
+                    failed = Some(row);
+                }
+            });
+            failed
+        }
     };
     failed.map_or(Ok(()), |row| Err(AddError::Overflow(row)))
-}
-
-/// The rows mask `words` keeps, ascending.
-fn kept_rows(words: &[u32]) -> impl Iterator<Item = usize> + '_ {
-    words.iter().enumerate().flat_map(|(at, &word)| {
-        let mut bits = word;
-        std::iter::from_fn(move || {
-            (bits != 0).then(|| {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                (at << 5) + bit
-            })
-        })
-    })
 }
 
 /// The ids of `out.len()` rows from `first` on: what [`ColumnExpr::RowId`] holds.

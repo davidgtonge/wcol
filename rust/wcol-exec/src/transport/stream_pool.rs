@@ -1042,7 +1042,8 @@ impl StreamPoolSession {
         (work as u32, spill)
     }
 
-    /// Write the tail's queued bytes into port 0's slot: whether any went.
+    /// Write the tail's queued bytes into port 0's slot: whether the tail moved on, bytes
+    /// going or rows that print none, past a row cap, leaving.
     fn write_tail(out: &mut OutPort, sink: &mut RowSink) -> Result<bool, FinaliseError> {
         let written = out.len;
         let Some(room) = out.room() else {
@@ -1053,6 +1054,9 @@ impl StreamPoolSession {
             return Ok(false);
         }
         let n = sink.write(0, room).map_err(FinaliseError::Tail)?;
+        if n == 0 && sink.pending_port().is_none() {
+            return Ok(true);
+        }
         // A frame that does not fit what is left goes in the next slot.
         if n == 0 && written == 0 {
             return Err(FinaliseError::Tail(
@@ -1408,6 +1412,47 @@ mod tests {
         };
         buf[..bytes.len()].copy_from_slice(bytes);
         s.input_commit(port, bytes.len() as u32).unwrap();
+    }
+
+    /// A JSON tail whose cap falls on a batch's last row learns it has truncated only from the
+    /// next batch's first row, which prints nothing: a write left with only that batch sends
+    /// no bytes, and is no frame too large for its slot.
+    #[cfg(feature = "coordinator")]
+    #[test]
+    fn a_tail_left_with_rows_past_its_cap_writes_nothing_and_goes_on() {
+        let batch = |keys: Vec<i64>| {
+            let mut batch = wcol_data::OwnedWcolBatch::empty();
+            batch.push_i64_column(0, keys.clone(), vec![1; keys.len()]);
+            batch.set_row_count(keys.len()).unwrap();
+            batch
+        };
+        let column = crate::tasks::finalise::json::ResultColumn {
+            name: "k".into(),
+            column: 0,
+        };
+        let mut sink = RowSink::json(vec![column], 2);
+        sink.push(batch(vec![1, 2])).unwrap();
+        let mut out = OutPort::new(1024);
+        while sink.pending_port().is_some() {
+            let wrote = StreamPoolSession::write_tail(&mut out, &mut sink);
+            assert!(matches!(wrote, Ok(true)));
+        }
+        let rows = std::str::from_utf8(&out.buf.as_ref().unwrap()[..out.len]).unwrap();
+        assert!(rows.ends_with("[2]"), "{rows}");
+        sink.push(batch(vec![3])).unwrap();
+        let mut out = OutPort::new(1024);
+        assert!(matches!(
+            StreamPoolSession::write_tail(&mut out, &mut sink),
+            Ok(true)
+        ));
+        assert_eq!((out.len, sink.pending_port()), (0, None));
+        sink.end().unwrap();
+        assert!(matches!(
+            StreamPoolSession::write_tail(&mut out, &mut sink),
+            Ok(true)
+        ));
+        let close = std::str::from_utf8(&out.buf.as_ref().unwrap()[..out.len]).unwrap();
+        assert!(close.ends_with(",\"truncated\":true}"), "{close}");
     }
 
     #[test]

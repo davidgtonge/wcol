@@ -216,20 +216,24 @@ fn a_key_hashes_alike_in_every_form() {
             fixed.pack(canonical, &mut packed).unwrap();
             let packed = &packed[..fixed.key_len()];
             let (hash, group) = folded(&s, &parts);
-            assert_eq!(key_hash(&s, &CANONICAL, canonical), hash, "{parts:?}");
-            assert_eq!(key_hash(&s, s.packing(), packed), hash, "{parts:?}");
-            assert_eq!(group_hash(&s, &CANONICAL, canonical), group, "{parts:?}");
-            assert_eq!(group_hash(&s, s.packing(), packed), group, "{parts:?}");
+            assert_eq!(canonical_key_hash(&s, canonical), hash, "{parts:?}");
+            assert_eq!(key_hash(&s, packed), hash, "{parts:?}");
+            assert_eq!(
+                fold(&s, &CANONICAL, canonical, 1).finish(),
+                group,
+                "{parts:?}"
+            );
+            assert_eq!(group_hash(&s, packed), group, "{parts:?}");
             if s.pairs() {
                 // The group's own key, in the schema its pairs fold into.
                 let out = s.output();
                 let group_len = s.pair_value_at(canonical).unwrap();
-                let own = key_hash(out, &CANONICAL, &canonical[..group_len]);
+                let own = canonical_key_hash(out, &canonical[..group_len]);
                 assert_eq!(own, group, "{parts:?}");
                 let Packing::Fixed(out_fixed) = out.packing() else {
                     panic!("numeric keys pack")
                 };
-                let own_packed = key_hash(out, out.packing(), &packed[..out_fixed.key_len()]);
+                let own_packed = key_hash(out, &packed[..out_fixed.key_len()]);
                 assert_eq!(own_packed, group, "{parts:?}");
             }
         }
@@ -242,7 +246,7 @@ fn keys_hash_apart_by_their_nulls_and_strings_and_alike_by_canonical_floats() {
     let hash = |s: &Schema, parts: &[Part]| {
         let mut key = vec![0; s.max_key_bytes()];
         let len = put_key(s, parts, &mut key).unwrap();
-        key_hash(s, &CANONICAL, &key[..len])
+        canonical_key_hash(s, &key[..len])
     };
     let ints = Schema::new(2, 0, 0, vec![count]).unwrap();
     let null = hash(&ints, &[Part::Null, Part::Int(7)]);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::agg::State;
-use crate::pack::{CANONICAL, MAX_FIXED};
-use crate::schema::{key_hash, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::pack::MAX_FIXED;
+use crate::schema::{canonical_key_hash, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{DENSE, SPARSE};
 use crate::stream::MAX_FRAME;
 use crate::testutil::{spec, Groups};
@@ -116,7 +116,7 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
     for i in 0..n {
         let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
         let key = s.packing().unpack(stored, &mut canonical);
-        assert_eq!(hashes[i], key_hash(s, &CANONICAL, key), "row {i}'s hash");
+        assert_eq!(hashes[i], canonical_key_hash(s, key), "row {i}'s hash");
         g.push_sketched(
             s.aggs(),
             key,

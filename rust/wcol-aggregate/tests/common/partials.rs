@@ -329,7 +329,7 @@ pub fn frames_of(schema: &Schema, snapshot: &PartialSnapshot) -> Result<Vec<Vec<
 
 /// The hash a scan gives `key`, a canonical key of `schema`.
 pub fn canonical_hash(schema: &Schema, key: &[u8]) -> u64 {
-    wcol_aggregate::key_hash(schema, &wcol_aggregate::pack::CANONICAL, key)
+    wcol_aggregate::canonical_key_hash(schema, key)
 }
 
 /// [`frames_of`], each key carrying `hash` of its canonical bytes: a producer's, or a

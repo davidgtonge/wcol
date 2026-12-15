@@ -117,7 +117,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
             keys.resize(at + packing.stored_len(&CANONICAL, canonical), 0);
             packing.store(&CANONICAL, canonical, &mut keys[at..]);
             offsets.push(keys.len() as u32);
-            hashes.push(wcol_aggregate::key_hash(schema, &CANONICAL, &key[..len]));
+            hashes.push(wcol_aggregate::canonical_key_hash(schema, &key[..len]));
             let (count, v) = (1 + rng.below(8) as u64, rng.below(2000) as i64 - 1000);
             let mut row = vec![0; rw];
             for (g, span) in agg::spans(schema.aggs()) {

@@ -63,7 +63,7 @@ pub use columns::Widths;
 pub use combine::CombineStats;
 use frame::DecodeError;
 pub use key::{Fold, Layout};
-pub use schema::key_hash;
+pub use schema::{canonical_key_hash, key_hash};
 use schema::{Keys, Schema};
 use sketch::Arena;
 pub use spill::{SpillStats, Volume};
@@ -2071,7 +2071,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         let one = Batch {
             key_offsets: &[0, stored as u32],
             keys: &ws.keys,
-            hashes: &[schema::key_hash(schema, packing, &ws.keys[..stored])],
+            hashes: &[schema::key_hash(schema, &ws.keys[..stored])],
             rows: zeros,
             sketches: &[],
         };

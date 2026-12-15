@@ -628,7 +628,7 @@ impl Keyed {
                 .is_some()
             {
                 (self.n_keys, self.key_offsets[1]) = (1, 0);
-                self.hashes[0] = key_hash(schema, schema.packing(), &[]);
+                self.hashes[0] = key_hash(schema, &[]);
                 self.stats.keys_built += 1;
             }
             return Ok(rows.end);

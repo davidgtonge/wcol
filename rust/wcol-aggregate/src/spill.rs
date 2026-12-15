@@ -67,10 +67,10 @@ use crate::columns::Widen;
 use crate::fold;
 use crate::frame;
 use crate::key;
-use crate::pack::{CANONICAL, MAX_FIXED};
+use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
-use crate::schema::{group_hash, key_hash, Keys, Schema};
+use crate::schema::{canonical_key_hash, group_hash, Keys, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{
@@ -524,7 +524,7 @@ fn partition_of(t: &GroupTable, s: &Schema, id: usize, split: Split) -> (usize, 
             None,
         ),
         (By::Group, level) => {
-            let hash = group_hash(s, s.packing(), t.key(id));
+            let hash = group_hash(s, t.key(id));
             let digits = match level <= HALF {
                 true => hash,
                 false => key::rehash(group_of(s, t.key(id), &mut unpacked)),
@@ -1263,7 +1263,7 @@ fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
     rank::get_words(state, &mut ws.record);
     agg::locate_sketches(schema.aggs(), &mut ws.record, sketches, 0);
     ws.held.key[..key.len()].copy_from_slice(key);
-    let hash = key_hash(schema.output(), &CANONICAL, key);
+    let hash = canonical_key_hash(schema.output(), key);
     hold(schema.aggs(), &mut ws.held, hash, &ws.record, sketches)?;
     Ok(key.len())
 }
@@ -1293,8 +1293,9 @@ fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
     let same = folded == Some(value_at) && ws.folded.key[..value_at] == pair[..value_at];
     match folded.filter(|_| !same) {
         None => {
+            let group = (!same).then(|| group_hash(schema, &ws.held.key[..held]));
             let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
-            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, same)?;
+            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, group)?;
         }
         Some(_) if r.fold == Fold::Continues => {
             return Err(Error::Internal("pairs split by their hash hold two groups"));
@@ -1306,9 +1307,18 @@ fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
                 return Ok(false);
             }
             let (schema, ws) = (&r.config.schema, &mut r.ws);
+            let group = group_hash(schema, &ws.held.key[..held]);
             let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
             let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
-            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, false)?;
+            fold_pair(
+                schema,
+                pair,
+                value_at,
+                row,
+                sketches,
+                &mut ws.folded,
+                Some(group),
+            )?;
         }
     }
     m.held = None;
@@ -1316,9 +1326,9 @@ fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Fold `pair`, a held pair unpacked with its row `row`, into the folded group when `same`,
-/// else start the folded group with it: its key the pair's group part, hashed as
-/// [`Schema::output`] hashes it.
+/// Fold `pair`, a held pair unpacked with its row `row`, into the folded group; or, given the
+/// hash of the pair's group ([`group_hash`]), start the folded group with it: its key the
+/// pair's group part.
 fn fold_pair(
     schema: &Schema,
     pair: &[u8],
@@ -1326,15 +1336,15 @@ fn fold_pair(
     row: &mut [u64],
     sketches: &[u8],
     folded: &mut Group,
-    same: bool,
+    group: Option<u64>,
 ) -> Result<(), Error> {
     fold::contribute(schema, pair, value_at, row);
-    if same {
-        merge_into(schema.aggs(), folded, row, sketches)
-    } else {
-        folded.key[..value_at].copy_from_slice(&pair[..value_at]);
-        let hash = group_hash(schema, &CANONICAL, pair);
-        hold(schema.aggs(), folded, hash, row, sketches)
+    match group {
+        None => merge_into(schema.aggs(), folded, row, sketches),
+        Some(hash) => {
+            folded.key[..value_at].copy_from_slice(&pair[..value_at]);
+            hold(schema.aggs(), folded, hash, row, sketches)
+        }
     }
 }
 

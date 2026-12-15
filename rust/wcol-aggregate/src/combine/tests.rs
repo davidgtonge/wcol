@@ -4,8 +4,8 @@ use std::ops::Range;
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::frame::{decode_rows, open};
-use crate::pack::MAX_FIXED;
-use crate::schema::{put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::pack::{CANONICAL, MAX_FIXED};
+use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{self, Slot};
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::{Batch, Consumed};
@@ -398,7 +398,7 @@ fn decoded(s: &Schema, sent: &Sent) -> Vec<(u32, Groups, u64)> {
             for i in 0..n {
                 let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
                 let key = s.packing().unpack(stored, &mut canonical);
-                assert_eq!(hashes[i], key_hash(s, &CANONICAL, key), "row {i}'s hash");
+                assert_eq!(hashes[i], canonical_key_hash(s, key), "row {i}'s hash");
                 g.push_sketched(s.aggs(), key, &words[i * rw..][..rw], sketches);
             }
             (*p, g, header.passed_rows)

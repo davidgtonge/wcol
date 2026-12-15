@@ -166,21 +166,19 @@ fn write_packed(
     keys: &mut [u8],
 ) -> Result<(), Fault> {
     let keys = &mut keys[..s.heads.len() * fixed.key_len()];
-    let (mut field, mut fits) = (0, true);
-    for (_, parts) in schema.segments() {
+    let mut fits = true;
+    for (segment, (_, parts)) in schema.segments().into_iter().enumerate() {
         if parts.is_empty() {
             continue;
         }
         mask_words(columns, parts.clone(), s.heads, s.words);
         fold_words(s.folds, s.words);
-        fits &= fixed.put_column(field, s.words, keys);
-        field += 1;
-        for p in parts {
+        fits &= fixed.put_column(fixed.mask_field(segment), s.words, keys);
+        for (i, p) in parts.enumerate() {
             let float = schema.float_keys() >> p & 1 == 1;
             gather(columns.key(p), p, float, hashed, s.heads, s.words)?;
             fold_words(s.folds, s.words);
-            fits &= fixed.put_column(field, s.words, keys);
-            field += 1;
+            fits &= fixed.put_column(fixed.part_field(segment, i), s.words, keys);
         }
     }
     match fits {

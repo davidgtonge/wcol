@@ -127,12 +127,11 @@ impl<'a> Ties<'a> {
         key::cmp(a, b)
     }
 
-    /// A stored key's NULL mask. A grouped key packs its mask, then each part, a field each
-    /// ([`Schema::packing`]): its mask is the first.
+    /// A stored key's NULL mask, of its one segment's parts ([`crate::pack::Fixed::mask_field`]).
     fn mask(self, key: &[u8]) -> u32 {
         match self.packing {
             // A mask is 4 canonical bytes.
-            Packing::Fixed(fixed) => fixed.field(key, 0) as u32,
+            Packing::Fixed(fixed) => fixed.field(key, fixed.mask_field(0)) as u32,
             Packing::Canonical => key::mask(key),
         }
     }
@@ -146,7 +145,7 @@ impl<'a> Ties<'a> {
     /// key has no string part.
     fn part<'k>(self, p: usize, key: &'k [u8]) -> Ordered<'k> {
         let bits = match self.packing {
-            Packing::Fixed(fixed) => fixed.field(key, 1 + p),
+            Packing::Fixed(fixed) => fixed.field(key, fixed.part_field(0, p)),
             Packing::Canonical => {
                 let layout = self.out.group_layout();
                 let (strings, before) = (self.out.string_keys(), (1u32 << p) - 1);

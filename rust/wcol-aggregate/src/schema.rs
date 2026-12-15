@@ -8,7 +8,7 @@ use crate::agg::{self, Agg};
 use crate::columns;
 use crate::frame;
 use crate::key::{self, Layout};
-use crate::pack::{Field, Fixed, Packing, CANONICAL};
+use crate::pack::{Fixed, Packing, Segment, CANONICAL};
 use crate::run;
 use crate::sketch::MAX_SKETCH;
 use crate::stream::MAX_PAYLOAD;
@@ -247,14 +247,11 @@ impl Schema {
             return Packing::Canonical;
         }
         let (widths, nullable) = (&self.proofs.key_widths, self.proofs.nullable_keys);
-        let fields = self.segments().into_iter().flat_map(|(_, parts)| {
-            let segment = parts_mask(parts.end) & !parts_mask(parts.start);
-            let null = nullable & segment != 0;
-            let mask = (!parts.is_empty()).then(|| Field::mask(parts.len(), null));
-            mask.into_iter()
-                .chain(parts.map(|p| Field::numeric(widths[p])))
+        let segments = self.segments().map(|(_, parts)| Segment {
+            nullable: nullable & parts_mask(parts.end) & !parts_mask(parts.start) != 0,
+            widths: &widths[parts],
         });
-        Packing::Fixed(Fixed::new(&fields.collect::<Vec<_>>()))
+        Packing::Fixed(Fixed::new(&segments))
     }
 
     pub fn aggs(&self) -> &[Agg] {
@@ -481,35 +478,32 @@ pub(crate) fn keys(
     })
 }
 
-/// The hash of `key`, a row's key of `schema` stored as `packing` says: its segments' values
-/// folded in order ([`key::Fold`]).
-pub fn key_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
-    fold(schema, packing, key, 2).finish()
+/// The hash of `key`, a row's key of `schema` as its tables store it ([`Schema::packing`]): its
+/// segments' values folded in order ([`key::Fold`]).
+pub fn key_hash(schema: &Schema, key: &[u8]) -> u64 {
+    fold(schema, schema.packing(), key, 2).finish()
 }
 
-/// For pairs, the hash of a row's group, `key` stored as `packing` says: its key's fold stopped
+/// The hash of `key`, a row's canonical key of `schema` ([`put_key`]): the one it has stored
+/// ([`key_hash`]).
+pub fn canonical_key_hash(schema: &Schema, key: &[u8]) -> u64 {
+    fold(schema, &CANONICAL, key, 2).finish()
+}
+
+/// For pairs, the hash of a row's group, `key` as the tables store it: its key's fold stopped
 /// after the group's segment, the hash the group's key has in [`Schema::output`]. A group's own
 /// key's, otherwise.
-pub(crate) fn group_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
-    fold(schema, packing, key, 1).finish()
+pub(crate) fn group_hash(schema: &Schema, key: &[u8]) -> u64 {
+    fold(schema, schema.packing(), key, 1).finish()
 }
 
-/// The fold of `key`'s first `segments` segments.
+/// The fold of `key`'s first `segments` segments, `key` stored as `packing` says.
 fn fold(schema: &Schema, packing: &Packing, key: &[u8], segments: usize) -> key::Fold {
-    let segments = &schema.segments()[..segments];
     match packing {
-        Packing::Fixed(fixed) => {
-            // A segment of parts packs its mask, then a field a part.
-            let fields = segments
-                .iter()
-                .filter(|(_, parts)| !parts.is_empty())
-                .map(|(_, parts)| 1 + parts.len())
-                .sum();
-            fixed.fold(key::Fold::START, key, fields)
-        }
+        Packing::Fixed(fixed) => fixed.fold(key::Fold::START, key, segments),
         Packing::Canonical => {
             let (mut fold, mut at) = (key::Fold::START, 0);
-            for (layout, _) in segments {
+            for (layout, _) in &schema.segments()[..segments] {
                 let len;
                 (fold, len) = layout.fold(fold, &key[at..]);
                 at += len;
@@ -590,9 +584,11 @@ pub(crate) fn packed_key_check<'a>(
 ) -> impl Fn(&[u8]) -> bool + 'a {
     let segments = schema.segments();
     move |key| {
-        let mut field = 0;
-        for (_, parts) in segments.iter().filter(|(_, parts)| !parts.is_empty()) {
-            let mask = fixed.field(key, field);
+        for (s, (_, parts)) in segments.iter().enumerate() {
+            if parts.is_empty() {
+                continue;
+            }
+            let mask = fixed.field(key, fixed.mask_field(s));
             let floats = (schema.float_keys >> parts.start) & parts_mask(parts.len());
             if mask >> parts.len() != 0 {
                 return false;
@@ -600,7 +596,7 @@ pub(crate) fn packed_key_check<'a>(
             // A part neither NULL nor a float holds any word.
             let checked = mask | u64::from(floats);
             for bit in (0..parts.len()).filter(|bit| checked >> bit & 1 == 1) {
-                let word = fixed.field(key, field + 1 + bit);
+                let word = fixed.field(key, fixed.part_field(s, bit));
                 let ok = match mask >> bit & 1 == 1 {
                     true => word == 0,
                     false => agg::canonical(f64::from_bits(word)).to_bits() == word,
@@ -609,7 +605,6 @@ pub(crate) fn packed_key_check<'a>(
                     return false;
                 }
             }
-            field += 1 + parts.len();
         }
         true
     }

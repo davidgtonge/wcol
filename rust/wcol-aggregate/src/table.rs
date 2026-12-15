@@ -1094,7 +1094,7 @@ fn packing_of(keys: &Keys) -> Packing {
 mod tests {
     use super::*;
     use crate::agg::{merge_row, read_at, write_at, Agg, State};
-    use crate::pack::{Field, CANONICAL, MAX_FIXED};
+    use crate::pack::{Segment, CANONICAL, MAX_FIXED};
     use crate::testutil::{open, row_of, upsert, Groups, Rng};
     use std::collections::HashMap;
     use std::mem::size_of;
@@ -1642,7 +1642,10 @@ mod tests {
             Ok(4 * 4 + 8 * 3 + 10 + 3 * 4 + 5 * 8 + 5)
         );
         // Packed keys of 5 bytes take 5 a group and a hash, whatever the key bytes.
-        let five = Packing::Fixed(Fixed::new(&[Field::mask(1, true), Field::numeric(4)]));
+        let five = Packing::Fixed(Fixed::new(&[Segment {
+            nullable: true,
+            widths: &[4],
+        }]));
         assert_eq!(
             bytes_for(3, 99, 5, 4, &five),
             Ok(5 * 3 + 8 * 3 + 3 * 4 + 5 * 8 + 5)
@@ -1678,11 +1681,10 @@ mod tests {
 
     /// Keys of an INT32 part that may be NULL and an INT64 one, packed to 13 bytes of 20.
     fn packed() -> Packing {
-        Packing::Fixed(Fixed::new(&[
-            Field::mask(2, true),
-            Field::numeric(4),
-            Field::numeric(8),
-        ]))
+        Packing::Fixed(Fixed::new(&[Segment {
+            nullable: true,
+            widths: &[4, 8],
+        }]))
     }
 
     /// A canonical key of [`packed`]'s parts for `k`: NULL, negative and INT32's extremes among

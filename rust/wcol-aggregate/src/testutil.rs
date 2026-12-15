@@ -62,7 +62,7 @@ impl Rng {
 
 /// A hash of keys that a test's tables only compare as bytes: any one, as long as the test
 /// hashes each key by it alone. Keys whose hash must be a scan's hash them by
-/// [`crate::schema::key_hash`].
+/// [`crate::schema::canonical_key_hash`].
 pub fn hash(key: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(key)
 }
@@ -107,7 +107,7 @@ impl Groups {
         self.keys.extend_from_slice(key);
         self.offsets.push(self.keys.len() as u32);
         self.hashes.push(match &self.schema {
-            Some(s) => crate::schema::key_hash(s, &crate::pack::CANONICAL, key),
+            Some(s) => crate::schema::canonical_key_hash(s, key),
             None => hash(key),
         });
         self.rows.extend_from_slice(row);

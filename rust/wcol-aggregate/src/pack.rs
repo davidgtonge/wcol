@@ -30,7 +30,7 @@ const MAX_FIELDS: usize = 2 + 32;
 /// `packed` bytes stored. The dropped bytes are zero, or for a `signed` field copies of the
 /// stored bytes' sign bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Field {
+struct Field {
     canonical: u8,
     packed: u8,
     signed: bool,
@@ -38,7 +38,7 @@ pub struct Field {
 
 impl Field {
     /// A NULL mask of `parts` key parts, none of which may be NULL unless `nullable`.
-    pub fn mask(parts: usize, nullable: bool) -> Self {
+    fn mask(parts: usize, nullable: bool) -> Self {
         Self {
             canonical: 4,
             packed: if nullable { parts.div_ceil(8) as u8 } else { 0 },
@@ -47,7 +47,7 @@ impl Field {
     }
 
     /// A numeric part whose values fit `width` bytes as signed integers: 8 for a float.
-    pub fn numeric(width: u8) -> Self {
+    fn numeric(width: u8) -> Self {
         Self {
             canonical: 8,
             packed: width,
@@ -93,6 +93,16 @@ pub enum Packing {
     Fixed(Fixed),
 }
 
+/// One canonical key of a row's key ([`crate::schema::Schema::segments`]), as packed: when it
+/// has parts, a field of its NULL mask, none of which may be NULL unless `nullable`, then a
+/// field a numeric part, its values fitting its `widths` entry in bytes as signed integers: 8
+/// for a float. A segment of no parts packs no field.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment<'a> {
+    pub nullable: bool,
+    pub widths: &'a [u8],
+}
+
 /// Keys of one length: their canonical fields, the first `count` of `fields`, each cut to its
 /// packed width. Held in place, so a table's copy allocates nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +111,8 @@ pub struct Fixed {
     /// Where each field starts in a packed key.
     starts: [u16; MAX_FIELDS],
     count: usize,
+    /// The first field of each of a row key's two segments, then the end of the last.
+    segments: [u8; 3],
     len: usize,
     canonical: usize,
 }
@@ -109,27 +121,53 @@ pub struct Fixed {
 pub static CANONICAL: Packing = Packing::Canonical;
 
 impl Fixed {
-    /// Keys of `fields`: at most a pair's two masks and 32 numeric parts, as a schema has.
-    pub fn new(fields: &[Field]) -> Self {
-        assert!(fields.len() <= MAX_FIELDS, "{} key fields", fields.len());
-        let mut held = [Field::numeric(8); MAX_FIELDS];
-        held[..fields.len()].copy_from_slice(fields);
+    /// Keys of `segments`, a row key's at most two: at most a pair's two masks and 32 numeric
+    /// parts, as a schema has.
+    pub fn new(segments: &[Segment]) -> Self {
+        assert!(segments.len() <= 2, "{} key segments", segments.len());
+        let (mut fields, mut count) = ([Field::numeric(8); MAX_FIELDS], 0);
+        let mut firsts = [0; 3];
+        for (s, segment) in segments.iter().enumerate() {
+            let parts = segment.widths.iter().map(|&w| Field::numeric(w));
+            let mask = Field::mask(segment.widths.len(), segment.nullable);
+            for field in (!segment.widths.is_empty())
+                .then_some(mask)
+                .into_iter()
+                .chain(parts)
+            {
+                assert!(count < MAX_FIELDS, "more than {MAX_FIELDS} key fields");
+                (fields[count], count) = (field, count + 1);
+            }
+            firsts[s + 1..].fill(count as u8);
+        }
+        let fields_of = &fields[..count];
         let mut starts = [0; MAX_FIELDS];
-        for i in 1..fields.len() {
+        for i in 1..count {
             // A packed key is at most `MAX_FIXED` bytes.
-            starts[i] = starts[i - 1] + u16::from(fields[i - 1].packed);
+            starts[i] = starts[i - 1] + u16::from(fields_of[i - 1].packed);
         }
         Self {
-            fields: held,
+            fields,
             starts,
-            count: fields.len(),
-            len: fields.iter().map(|f| usize::from(f.packed)).sum(),
-            canonical: fields.iter().map(|f| usize::from(f.canonical)).sum(),
+            count,
+            segments: firsts,
+            len: fields_of.iter().map(|f| usize::from(f.packed)).sum(),
+            canonical: fields_of.iter().map(|f| usize::from(f.canonical)).sum(),
         }
     }
 
     fn fields(&self) -> &[Field] {
         &self.fields[..self.count]
+    }
+
+    /// The field of segment `s`'s NULL mask: a segment's first, when it has parts.
+    pub fn mask_field(&self, s: usize) -> usize {
+        usize::from(self.segments[s])
+    }
+
+    /// The field of segment `s`'s part `i`: after its mask, a field a part.
+    pub fn part_field(&self, s: usize, i: usize) -> usize {
+        self.mask_field(s) + 1 + i
     }
 
     /// Every packed key's length.
@@ -170,10 +208,11 @@ impl Fixed {
         u64::from_be_bytes(word)
     }
 
-    /// Fold the first `fields` fields of the packed key `packed`, as their canonical words: a
-    /// canonical key's mask and numeric words, in its order ([`crate::key::Fold`]).
-    pub(crate) fn fold(&self, mut fold: Fold, packed: &[u8], fields: usize) -> Fold {
-        for i in 0..fields {
+    /// Fold the first `segments` segments of the packed key `packed`, their fields as their
+    /// canonical words: a canonical key's mask and numeric words, in its order
+    /// ([`crate::key::Fold`]).
+    pub(crate) fn fold(&self, mut fold: Fold, packed: &[u8], segments: usize) -> Fold {
+        for i in 0..usize::from(self.segments[segments]) {
             fold = fold.word(self.field(packed, i));
         }
         fold
@@ -291,11 +330,14 @@ mod tests {
 
     fn fixed() -> Fixed {
         Fixed::new(&[
-            Field::mask(2, true),
-            Field::numeric(4),
-            Field::numeric(8),
-            Field::mask(1, false),
-            Field::numeric(8),
+            Segment {
+                nullable: true,
+                widths: &[4, 8],
+            },
+            Segment {
+                nullable: false,
+                widths: &[8],
+            },
         ])
     }
 
@@ -361,24 +403,24 @@ mod tests {
     #[test]
     fn a_column_of_words_puts_the_fields_its_keys_pack() {
         // A mask of 9 parts, 2 bytes, then a field of each width.
-        let widths = 1..=8u8;
-        let fields: Vec<Field> = core::iter::once(Field::mask(9, true))
-            .chain(widths.clone().map(Field::numeric))
-            .collect();
-        let f = Fixed::new(&fields);
+        let widths = [1, 2, 3, 4, 5, 6, 7, 8, 8];
+        let f = Fixed::new(&[Segment {
+            nullable: true,
+            widths: &widths,
+        }]);
         let mut rng = Rng::new(11);
         let n = 50;
         let words: Vec<Vec<u64>> = (0..n)
             .map(|_| {
                 let mask = rng.next() & 0x1ff;
-                let value = |w: u8| ((rng.next() as i64) >> (64 - 8 * u32::from(w))) as u64;
+                let mut value = |w: u8| ((rng.next() as i64) >> (64 - 8 * u32::from(w))) as u64;
                 core::iter::once(mask)
-                    .chain(widths.clone().map(value))
+                    .chain(widths.iter().map(|&w| value(w)))
                     .collect()
             })
             .collect();
         let mut keys = vec![0; n * f.key_len()];
-        for i in 0..fields.len() {
+        for i in 0..f.fields().len() {
             let column: Vec<u64> = words.iter().map(|k| k[i]).collect();
             assert!(f.put_column(i, &column, &mut keys));
         }

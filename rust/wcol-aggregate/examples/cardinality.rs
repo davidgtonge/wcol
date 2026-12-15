@@ -12,11 +12,11 @@ use wcol_aggregate::agg::{write, Agg, Input, IntRows, State, NO_GROUP};
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
-use wcol_aggregate::key_hash;
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
+use wcol_aggregate::{canonical_key_hash, key_hash};
 
 const ROWS: usize = 200_000;
 const PARTITIONS: u32 = 64;
@@ -56,7 +56,7 @@ fn config(schema: Schema, mode: CombineMode) -> CombinerConfig {
 }
 
 fn partition(schema: &Schema, key: &[u8]) -> u32 {
-    let hash = key_hash(schema, &CANONICAL, key);
+    let hash = canonical_key_hash(schema, key);
     (((hash >> 32) * u64::from(PARTITIONS)) >> 32) as u32
 }
 
@@ -101,7 +101,7 @@ fn combiner(
             let at = offsets[i] as usize;
             let parts = [Part::Int(a[row + i]), Part::Int(b[row + i])];
             let len = put_key(schema, &parts, &mut canonical).unwrap();
-            hashes[i] = key_hash(schema, &CANONICAL, &canonical[..len]);
+            hashes[i] = canonical_key_hash(schema, &canonical[..len]);
             // The combiner takes keys as its table stores them.
             let packing = schema.packing();
             let stored = packing.stored_len(&CANONICAL, &canonical[..len]);
@@ -210,13 +210,7 @@ fn forward(
         }
         let hashes: Vec<u64> = offsets[p][..=n]
             .windows(2)
-            .map(|w| {
-                key_hash(
-                    schema,
-                    schema.packing(),
-                    &keys[p][w[0] as usize..w[1] as usize],
-                )
-            })
+            .map(|w| key_hash(schema, &keys[p][w[0] as usize..w[1] as usize]))
             .collect();
         let batch = Batch {
             key_offsets: &offsets[p][..=n],

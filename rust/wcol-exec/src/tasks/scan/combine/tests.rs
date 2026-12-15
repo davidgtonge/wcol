@@ -5,6 +5,7 @@ use wcol_data::SelectionMask;
 
 use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};
+use wcol_aggregate::canonical_key_hash;
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
@@ -180,7 +181,7 @@ fn text_keys_are_written_as_their_canonical_keys() {
                 let k = keyed.refs[r] as usize;
                 let span = keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize;
                 assert_eq!(&keyed.keys[span], &canonical[..len], "row {r}: {parts:?}");
-                let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+                let hash = canonical_key_hash(&schema, &canonical[..len]);
                 assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
             }
         }
@@ -664,7 +665,7 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
             let stored =
                 &keyed.keys[keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize];
             assert_eq!(stored, &packed[..fixed.key_len()], "row {r}: {parts:?}");
-            let hash = key_hash(&schema, &CANONICAL, &canonical[..len]);
+            let hash = canonical_key_hash(&schema, &canonical[..len]);
             assert_eq!(keyed.hashes[k], hash, "row {r}: {parts:?}");
         }
     }
@@ -1779,17 +1780,22 @@ fn pair_routing_spreads_a_skewed_distinct_column_that_group_routing_concentrates
     let heavy = 4_000i64;
     let light_groups = 7i64;
     let light_values = 8i64;
-    let mut key = vec![0u8; schema.max_key_bytes()];
+    let (mut key, mut stored) = (vec![0u8; schema.max_key_bytes()], [0; MAX_FIXED]);
+    let mut partition = |combiner: &Combiner, parts: &[Part]| {
+        let n = put_key(&schema, parts, &mut key).unwrap();
+        let packing = schema.packing();
+        packing.store(&CANONICAL, &key[..n], &mut stored);
+        let len = packing.stored_len(&CANONICAL, &key[..n]);
+        combiner.partition(&stored[..len]) as usize
+    };
     let mut loads = |combiner: &Combiner| {
         let mut load = vec![0u64; 8];
         for v in 0..heavy {
-            let n = put_key(&schema, &[Part::Int(0), Part::Int(v)], &mut key).unwrap();
-            load[combiner.partition(&key[..n]) as usize] += 1;
+            load[partition(combiner, &[Part::Int(0), Part::Int(v)])] += 1;
         }
         for g in 1..=light_groups {
             for v in 0..light_values {
-                let n = put_key(&schema, &[Part::Int(g), Part::Int(v)], &mut key).unwrap();
-                load[combiner.partition(&key[..n]) as usize] += 1;
+                load[partition(combiner, &[Part::Int(g), Part::Int(v)])] += 1;
             }
         }
         load

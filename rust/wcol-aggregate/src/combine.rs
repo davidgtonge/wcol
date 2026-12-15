@@ -31,7 +31,7 @@ use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::encode::encode_one;
 use crate::frame::{self, FrameStats, Label, Rows};
-use crate::pack::{Packing, CANONICAL};
+use crate::pack::Packing;
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, group, Bytes, GroupTable, TableMemory};
@@ -511,8 +511,7 @@ impl Combiner {
                     let (key_bytes, hash) = rows
                         .key_of(row)
                         .ok_or(CombineError::Internal("a forwarded row without a key"))?;
-                    let packing = self.config.schema.packing();
-                    let p = partition_of(&self.config, packing, key_bytes, hash);
+                    let p = partition_of(&self.config, key_bytes, hash);
                     last = Some((key, p));
                     p
                 }
@@ -661,10 +660,10 @@ impl Combiner {
         self.table.as_ref().is_none_or(GroupTable::is_empty) && !self.drain.busy()
     }
 
-    /// The partition the canonical `key` goes to, as every scan of the job sends it.
+    /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
+    /// sends it.
     pub fn partition(&self, key: &[u8]) -> u32 {
-        let hash = key_hash(&self.config.schema, &CANONICAL, key);
-        partition_of(&self.config, &CANONICAL, key, hash)
+        partition_of(&self.config, key, key_hash(&self.config.schema, key))
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
@@ -685,9 +684,8 @@ impl Combiner {
         let rows = self.stats.rows - self.adapt_seen;
         self.adapt_seen = self.stats.rows;
         self.stats.flushes += 1;
-        let packing = self.config.schema.packing();
         for id in 0..n {
-            self.partition[id] = partition_of(&self.config, packing, table.key(id), table.hash(id));
+            self.partition[id] = partition_of(&self.config, table.key(id), table.hash(id));
         }
         sort_by_partition(
             &self.partition[..n],
@@ -819,11 +817,11 @@ impl Combiner {
     }
 }
 
-/// The partition of `key`'s group, `key` stored as `packing` says and `hash` being its hash:
-/// under [`Route::Group`] a pair goes by its group's hash, folded here.
-fn partition_of(c: &CombinerConfig, packing: &Packing, key: &[u8], hash: u64) -> u32 {
+/// The partition of `key`'s group, `key` as the schema's tables store it and `hash` being its
+/// hash: under [`Route::Group`] a pair goes by its group's hash, folded here.
+fn partition_of(c: &CombinerConfig, key: &[u8], hash: u64) -> u32 {
     let hash = match (c.route, c.schema.pairs()) {
-        (Route::Group, true) => group_hash(&c.schema, packing, key),
+        (Route::Group, true) => group_hash(&c.schema, key),
         _ => hash,
     };
     route(hash, c.partitions)

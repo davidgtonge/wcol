@@ -132,7 +132,7 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
             .windows(2)
             .map(|w| {
                 let key = &keys[w[0] as usize..w[1] as usize];
-                wcol_aggregate::key_hash(schema, schema.packing(), key)
+                wcol_aggregate::key_hash(schema, key)
             })
             .collect();
         let batch = Batch {

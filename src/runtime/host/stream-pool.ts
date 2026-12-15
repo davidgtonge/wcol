@@ -422,8 +422,11 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
           return;
         }
 
-        // Granted: a Durable Object reserves its task's planned size at open, and nothing grows
-        // past it. Answered here, so growing needs no spill bucket.
+        // Granted, whatever it asks: a Durable Object keeps no byte count to grant from. A
+        // reducer's table grows only up to the size it was planned at, but a top-k's kept rows
+        // and the rows a row finaliser's sort or join holds grow past theirs, so here only the
+        // isolate's memory bounds them; the native pool refuses a growth its budget lacks.
+        // Answered here, so growing needs no spill bucket.
         if (status & STEP_SPILL_EXEC && wasm.wcs_sp_spill_op(handle) === SPILL_OP_GROW) {
           if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw new Error("wcs_sp_spill_complete failed");
           madeProgress = true;

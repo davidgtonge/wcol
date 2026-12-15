@@ -1595,7 +1595,7 @@ fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
 }
 
 #[test]
-fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_is_invalid() {
+fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_or_repacks_keys_is_invalid() {
     let sketched = config(Approx::A4.schema(), 1, 4, 0);
     let schema = &sketched.schema;
     let key = schema.min_stored_key_bytes();
@@ -1624,6 +1624,15 @@ fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_is_invalid() {
             Err(ConfigError::Invalid(why))
         );
     }
+    // Keys packed by other proofs: a table's keys go into its frames as they lie.
+    let repacked = Config {
+        emit: Some(narrow_schema(1)),
+        ..config(grouped_schema(), 1, 4, 0)
+    };
+    assert_eq!(
+        Reducer::bytes_for(&repacked).map(drop),
+        Err(ConfigError::Invalid(Invalid::Emit))
+    );
 }
 
 #[test]

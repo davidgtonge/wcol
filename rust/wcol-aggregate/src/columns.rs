@@ -689,14 +689,13 @@ impl Columns {
     }
 
     /// The first `n` groups' counts in the state whose words start at `word`, in id order, each
-    /// with its id: the column's width is matched once, not once a group.
+    /// with its id: the column's width is matched once, not once a group. `word` starts an
+    /// aggregate's state, as a rank's does ([`crate::Config::limit`]); any other is a bug.
     pub(crate) fn each_count(&self, word: usize, n: usize, mut f: impl FnMut(usize, u64)) {
         let a = self.layout.at.iter().position(|&w| w == word);
-        let Some(Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) =
-            a.map(|a| self.layout.places[a])
-        else {
-            return (0..n).for_each(|id| f(id, 0));
-        };
+        let a = a.expect("a word that starts an aggregate's state");
+        let (Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) =
+            self.layout.places[a];
         match &self.stores[c] {
             Store::Values(v) => each!(v, v => {
                 for (id, x) in v[..n].iter().enumerate() {

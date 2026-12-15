@@ -638,7 +638,8 @@ impl Combiner {
         Ok(n)
     }
 
-    /// `KeyTooLong` unless every key fits a frame of the config's: string keys may not.
+    /// Every key as the schema's tables store it: packed at the packing's length, else
+    /// `Internal`; canonical within a frame of the config's, else `KeyTooLong`.
     fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
         let schema = &self.config.schema;
         if let Packing::Fixed(fixed) = schema.packing() {

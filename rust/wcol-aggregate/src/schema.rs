@@ -490,7 +490,7 @@ pub fn key_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
 /// For pairs, the hash of a row's group, `key` stored as `packing` says: its key's fold stopped
 /// after the group's segment, the hash the group's key has in [`Schema::output`]. A group's own
 /// key's, otherwise.
-pub fn group_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
+pub(crate) fn group_hash(schema: &Schema, packing: &Packing, key: &[u8]) -> u64 {
     fold(schema, packing, key, 1).finish()
 }
 

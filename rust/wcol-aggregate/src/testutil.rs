@@ -8,7 +8,7 @@ pub mod hll;
 
 use crate::agg::{self, Agg, AggError};
 use crate::columns::{Layout, Widths};
-use crate::pack::{Packing, MAX_FIXED};
+use crate::pack::{Packing, CANONICAL};
 use crate::schema::{AggSpec, Schema};
 use crate::sketch::Slot;
 use crate::table::{self, Batch, Consumed, GroupTable};
@@ -135,15 +135,9 @@ impl Groups {
         let mut keys = Vec::new();
         let mut offsets = vec![0];
         for i in 0..self.len() {
-            match packing {
-                Packing::Canonical => keys.extend_from_slice(self.key(i)),
-                Packing::Fixed(f) => {
-                    let mut packed = [0; MAX_FIXED];
-                    f.pack(self.key(i), &mut packed)
-                        .expect("a key its packing holds");
-                    keys.extend_from_slice(&packed[..f.key_len()]);
-                }
-            }
+            let at = keys.len();
+            keys.resize(at + packing.stored_len(&CANONICAL, self.key(i)), 0);
+            packing.store(&CANONICAL, self.key(i), &mut keys[at..]);
             offsets.push(keys.len() as u32);
         }
         Groups {

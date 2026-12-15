@@ -63,7 +63,7 @@ pub use columns::Widths;
 pub use combine::CombineStats;
 use frame::DecodeError;
 pub use key::{Fold, Layout};
-pub use schema::{group_hash, key_hash};
+pub use schema::key_hash;
 use schema::{Keys, Schema};
 use sketch::Arena;
 pub use spill::{SpillStats, Volume};

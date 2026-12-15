@@ -13,7 +13,7 @@ use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, 
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::key_hash;
-use wcol_aggregate::pack::{Packing, CANONICAL};
+use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
@@ -103,16 +103,9 @@ fn combiner(
             let len = put_key(schema, &parts, &mut canonical).unwrap();
             hashes[i] = key_hash(schema, &CANONICAL, &canonical[..len]);
             // The combiner takes keys as its table stores them.
-            let stored = match schema.packing() {
-                Packing::Fixed(fixed) => {
-                    fixed.pack(&canonical[..len], &mut key_buf[at..]).unwrap();
-                    fixed.key_len()
-                }
-                Packing::Canonical => {
-                    key_buf[at..at + len].copy_from_slice(&canonical[..len]);
-                    len
-                }
-            };
+            let packing = schema.packing();
+            let stored = packing.stored_len(&CANONICAL, &canonical[..len]);
+            packing.store(&CANONICAL, &canonical[..len], &mut key_buf[at..]);
             offsets[i + 1] = (at + stored) as u32;
             refs[i] = i as u32;
         }

@@ -210,7 +210,8 @@ impl Fixed {
             5 => put::<5>(f, at, len, words, keys),
             6 => put::<6>(f, at, len, words, keys),
             7 => put::<7>(f, at, len, words, keys),
-            _ => put::<8>(f, at, len, words, keys),
+            8 => put::<8>(f, at, len, words, keys),
+            _ => unreachable!("a field is at most 8 bytes"),
         }
     }
 

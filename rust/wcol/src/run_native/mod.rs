@@ -478,15 +478,16 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
             })
         }
         TaskProgram::Finaliser(finaliser) => match finaliser.input {
-            finalise::FinaliseInput::Merge { partition, .. } => {
-                TaskProgram::Finaliser(finalise::FinaliseProgram {
-                    input: finalise::FinaliseInput::Merge {
-                        spill_target: SpillTarget::Bytes(target),
-                        partition,
-                    },
-                    ..finaliser.clone()
-                })
-            }
+            finalise::FinaliseInput::Merge {
+                partition, having, ..
+            } => TaskProgram::Finaliser(finalise::FinaliseProgram {
+                input: finalise::FinaliseInput::Merge {
+                    spill_target: SpillTarget::Bytes(target),
+                    partition,
+                    having,
+                },
+                ..finaliser.clone()
+            }),
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => program.clone(),
         },
         TaskProgram::Scan(_) => program.clone(),

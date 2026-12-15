@@ -1,6 +1,7 @@
 //! Physical operators and the finished plan.
 
 use super::*;
+use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,10 +22,11 @@ pub enum OpKind {
         group_by: Vec<u32>,
         aggregates: Vec<AggExpr>,
     },
-    /// Merges [`OpKind::PartialAggregate`] states.
+    /// Merges [`OpKind::PartialAggregate`] states, keeping the groups `having` does.
     FinalAggregate {
         group_by: Vec<u32>,
         aggregates: Vec<AggExpr>,
+        having: Option<CountBound>,
     },
     Exchange,
     /// Rows are hash-partitioned onto `partitions` reducers. Gather is [`OpKind::Exchange`].

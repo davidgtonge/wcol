@@ -74,6 +74,7 @@ fn distributed_aggregate_coalesces_inside_each_node() {
     let OpKind::FinalAggregate {
         group_by,
         aggregates,
+        ..
     } = &root.kind
     else {
         panic!("root is not the final aggregate");

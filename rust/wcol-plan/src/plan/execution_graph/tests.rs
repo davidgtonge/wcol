@@ -309,8 +309,8 @@ fn the_reducer_accepts_every_clickbench_reducer() {
     // (`build_ops`), so their reducers read partials.
     let mut expected = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q17",
-        "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37", "Q38", "Q40", "Q41", "Q42", "D1",
-        "D3", "D4", "D5", "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
+        "Q27", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37", "Q38", "Q40", "Q41", "Q42",
+        "D1", "D3", "D4", "D5", "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
     ];
     expected.sort_unstable();
     assert_eq!(accepted, expected);
@@ -334,6 +334,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         ties: vec![0],
         spill: spill.map(|(target, partition)| (SpillTarget::Bytes(target), partition)),
         emit_aggregates: None,
+        having: None,
     }
 }
 
@@ -532,6 +533,7 @@ fn a_gather_finaliser_reads_the_scans_partials() {
     let merge = FinaliseInput::Merge {
         spill_target: SpillTarget::Bytes(spill_target),
         partition: 0,
+        having: None,
     };
     assert_eq!(finaliser.input, merge);
     // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
@@ -557,6 +559,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     let merge = FinaliseInput::Merge {
         spill_target: SpillTarget::Bytes(spill_target),
         partition: 2,
+        having: None,
     };
     assert_eq!(finaliser.input, merge);
     assert_eq!(finaliser.steps, steps);
@@ -588,6 +591,7 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let merge = FinaliseInput::Merge {
         spill_target: share,
         partition: 2,
+        having: None,
     };
     assert_eq!(root_program(&exec).input, merge);
 }
@@ -637,6 +641,56 @@ fn a_finaliser_v2_cannot_read_is_refused() {
         err,
         Refusal::Finaliser(wcol_exec::tasks::reduce::Unsupported::NoSuchColumn(9))
     );
+}
+
+#[test]
+fn having_goes_where_groups_are_whole() {
+    let reducers = |exec: &ExecutionPlan| -> Vec<HashReducerProgram> {
+        graph_tasks(exec)
+            .iter()
+            .filter_map(|task| match &task.program {
+                TaskProgram::Reducer(reducer) => Some(reducer.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let merging = |exec: &ExecutionPlan| match root_program(exec).input {
+        FinaliseInput::Merge { having, .. } => having,
+        input => panic!("{input:?}"),
+    };
+    let bound = Some(wcol_aggregate::CountBound {
+        aggregate: 0,
+        min: 3,
+        max: u64::MAX,
+    });
+    let ranked = "ORDER BY c DESC LIMIT 5";
+    // One family partitioned by `a`: each reducer holds its groups whole, drops those HAVING
+    // does, then ranks the rest.
+    let sql = format!("SELECT a, COUNT(*) AS c FROM flat GROUP BY a HAVING COUNT(*) > 2 {ranked}");
+    let (exec, _) = built(&sql, 2, None);
+    let on = reducers(&exec);
+    assert_eq!(on.len(), 2);
+    assert!(on.iter().all(|r| r.having == bound && r.rank == Some(0)));
+    assert_eq!(merging(&exec), None);
+    // Two families each hold part of a group: only the finaliser's merge sees it whole, and no
+    // reducer ranks what HAVING has yet to drop.
+    let sql = format!(
+        "SELECT a, COUNT(*) AS c, COUNT(DISTINCT b) FROM flat GROUP BY a \
+         HAVING COUNT(*) > 2 {ranked}"
+    );
+    let (exec, _) = built(&sql, 2, None);
+    let on = reducers(&exec);
+    assert_eq!(on.len(), 4);
+    assert!(on.iter().all(|r| r.having.is_none() && r.rank.is_none()));
+    assert_eq!(merging(&exec), bound);
+    // A gather's finaliser merges the scans' partials into whole groups.
+    let (exec, _) = built(
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2",
+        1,
+        None,
+    );
+    assert_eq!(opcodes(&exec), [OP_SCAN, OP_FINALISE]);
+    assert_eq!(merging(&exec), bound);
 }
 
 #[test]

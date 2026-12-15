@@ -57,6 +57,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         ties: Vec::new(),
         spill: Some((SpillTarget::Bytes(16 << 20), 0)),
         emit_aggregates: None,
+        having: None,
     }
 }
 
@@ -405,6 +406,7 @@ fn the_limit_and_sizes_come_from_the_program() {
             fetch: Some(10),
             rank: Some(0),
             ties: vec![0],
+            having: None,
         }
     );
     assert_eq!(c.inputs, 3);

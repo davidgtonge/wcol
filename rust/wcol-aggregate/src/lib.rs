@@ -116,9 +116,14 @@ pub struct Config {
     pub limit: Limit,
 }
 
-/// The query's LIMIT as the planner gives the reducer: rows to skip, rows to fetch, the
-/// aggregate whose count ranks the groups (`ORDER BY count DESC`), and the order of groups tied
-/// on it. Every output partial is labelled with it; inputs' own labels are ignored.
+/// The query's HAVING and LIMIT as the planner gives the reducer: the count its groups must
+/// have, rows to skip, rows to fetch, the aggregate whose count ranks the groups
+/// (`ORDER BY count DESC`), and the order of groups tied on it. Every output partial is
+/// labelled with the limit; inputs' own labels are ignored.
+///
+/// HAVING drops a group before the rank sees it, so the planner gives it only to a reducer whose
+/// groups are whole: the reducers of a graph partitioned by the group keys, or else the
+/// finaliser's merge.
 ///
 /// A rank under a limit keeps only the `skip + fetch` first groups in rank order: the highest
 /// count first, then the tie order. It holds that many counts and keys to find them, and for
@@ -136,6 +141,16 @@ pub struct Limit {
     /// The output's key parts that order groups of one count, each ascending with NULLs last,
     /// as the query's ORDER BY does; groups they leave tied go by canonical key.
     pub ties: Vec<usize>,
+    pub having: Option<CountBound>,
+}
+
+/// A HAVING over one COUNT of a grouped query, which has no COUNT(DISTINCT): the groups whose
+/// count of aggregate `aggregate` is within `min..=max`. None are when `min > max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountBound {
+    pub aggregate: usize,
+    pub min: u64,
+    pub max: u64,
 }
 
 /// An operation's identity. 64 bits, so ids never repeat within a job.
@@ -406,6 +421,9 @@ pub enum Invalid {
     Rank,
     /// The tie order names a part past the output's key parts.
     Ties,
+    /// A HAVING over something other than a COUNT of a grouped query, or with a COUNT(DISTINCT),
+    /// whose groups fold only as they are output.
+    Having,
     /// A combiner with no partitions to send to.
     Partitions,
     /// A `frame_bytes` past [`stream::MAX_FRAME`], or below a frame of one group with no string
@@ -1516,6 +1534,12 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     }
     if limit.ties.iter().any(|&part| part >= out.key_parts()) {
         return Err(invalid(Invalid::Ties));
+    }
+    if let Some(having) = limit.having {
+        let count = out.aggs().get(having.aggregate) == Some(&agg::Agg::Count);
+        if !out.grouped() || s.pairs() || !count {
+            return Err(invalid(Invalid::Having));
+        }
     }
     let written = config.written();
     if config.emit.is_some() && !pads(out, written) {

@@ -114,6 +114,7 @@ pub(super) fn grouped(
         body: Body::Aggregate(Aggregate {
             group_by,
             aggregates,
+            having: None,
         }),
         ..scan(columns)
     }

@@ -2,11 +2,12 @@
 
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
+use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::ResultKind;
 use wcol_predicate::float_key::float_text_literal;
-use wcol_predicate::{Literal, Predicate};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use wcol_data::catalog::ColumnKind;
 
@@ -53,9 +54,6 @@ pub fn plan_query<'a>(
     query: &'a Query<'a>,
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    if query.having.is_some() {
-        return Err(PlanError::Unsupported("HAVING"));
-    }
     let row_count = |value: u64| {
         u32::try_from(value)
             .map(u64::from)
@@ -73,6 +71,7 @@ pub fn plan_query<'a>(
     let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        having: None,
     };
     for expr in &query.group_by {
         // `GROUP BY 1` names the first SELECT item.
@@ -99,26 +98,7 @@ pub fn plan_query<'a>(
             distinct,
         } = &item.expr
         {
-            let aggregate = if matches!((func, arg.as_ref()), (AggFn::Count, Expr::Star)) {
-                AggExpr {
-                    column: None,
-                    kind: AggKind::CountStar,
-                    offset: 0,
-                }
-            } else if let Some((column, offset)) = agg_arg(arg, &mut cols)? {
-                // Text aggregates stay in the plan; executors reject what they cannot run.
-                AggExpr {
-                    column: Some(column),
-                    kind: if *distinct && matches!(func, AggFn::Count) {
-                        AggKind::CountDistinct
-                    } else {
-                        agg_kind(*func)
-                    },
-                    offset,
-                }
-            } else {
-                return Err(PlanError::Unsupported("aggregate argument is not a column"));
-            };
+            let aggregate = aggregate_of(*func, arg, *distinct, &mut cols)?;
             if !agg.aggregates.contains(&aggregate) {
                 agg.aggregates.push(aggregate);
             }
@@ -137,6 +117,15 @@ pub fn plan_query<'a>(
             }
         }
     }
+    agg.having = match &query.having {
+        None => None,
+        Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
+        Some(having) => {
+            let mut bound = None;
+            count_bound(having, &mut cols, &mut agg.aggregates, &mut bound)?;
+            bound
+        }
+    };
     let aggregate_query = grouped || !agg.aggregates.is_empty();
 
     // An ungrouped aggregate is one row: its ORDER BY is a no-op.
@@ -528,6 +517,118 @@ fn agg_kind(func: AggFn) -> AggKind {
     }
 }
 
+/// The aggregate `func(arg)`, of distinct values when `distinct`.
+fn aggregate_of(
+    func: AggFn,
+    arg: &Expr,
+    distinct: bool,
+    cols: &mut Columns<'_, '_>,
+) -> Result<AggExpr, PlanError> {
+    if matches!((func, arg), (AggFn::Count, Expr::Star)) {
+        return Ok(AggExpr {
+            column: None,
+            kind: AggKind::CountStar,
+            offset: 0,
+        });
+    }
+    let (column, offset) =
+        agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
+    // Text aggregates stay in the plan; executors reject what they cannot run.
+    Ok(AggExpr {
+        column: Some(column),
+        kind: if distinct && matches!(func, AggFn::Count) {
+            AggKind::CountDistinct
+        } else {
+            agg_kind(func)
+        },
+        offset,
+    })
+}
+
+/// Narrow `bound` to the groups HAVING `expr` keeps: a conjunction of comparisons of one
+/// COUNT with integers. Its count joins `aggregates` if it is not among them.
+fn count_bound(
+    expr: &Expr,
+    cols: &mut Columns<'_, '_>,
+    aggregates: &mut Vec<AggExpr>,
+    bound: &mut Option<CountBound>,
+) -> Result<(), PlanError> {
+    let (count, op, value) = match expr {
+        Expr::And(left, right) => {
+            count_bound(left, cols, aggregates, bound)?;
+            return count_bound(right, cols, aggregates, bound);
+        }
+        Expr::Compare { op, left, right } => match (left.as_ref(), right.as_ref()) {
+            (count @ Expr::Agg { .. }, value) => (count, *op, value),
+            (value, count @ Expr::Agg { .. }) => (count, op.mirror(), value),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "HAVING compares a count with an integer",
+                ))
+            }
+        },
+        _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+    };
+    let (
+        Expr::Agg {
+            func,
+            arg,
+            distinct,
+        },
+        Some(Literal::Int(value)),
+    ) = (count, expr_to_literal(value))
+    else {
+        return Err(PlanError::Unsupported(
+            "HAVING compares a count with an integer",
+        ));
+    };
+    let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
+    if !matches!(aggregate.kind, AggKind::Count | AggKind::CountStar) {
+        return Err(PlanError::Unsupported(
+            "HAVING over an aggregate other than COUNT",
+        ));
+    }
+    let index = match aggregates.iter().position(|have| *have == aggregate) {
+        Some(index) => index,
+        None => {
+            aggregates.push(aggregate);
+            aggregates.len() - 1
+        }
+    };
+    let (min, max) = counts_where(op, value)?;
+    *bound = Some(match *bound {
+        None => CountBound {
+            aggregate: index,
+            min,
+            max,
+        },
+        Some(had) if had.aggregate == index => CountBound {
+            min: had.min.max(min),
+            max: had.max.min(max),
+            ..had
+        },
+        Some(_) => return Err(PlanError::Unsupported("HAVING over more than one count")),
+    });
+    Ok(())
+}
+
+/// The counts `count op value` holds for, inclusive: `(1, 0)`, none, when no count does.
+fn counts_where(op: CmpOp, value: i64) -> Result<(u64, u64), PlanError> {
+    const NONE: (u64, u64) = (1, 0);
+    let count = u64::try_from(value);
+    Ok(match op {
+        CmpOp::Gt => (count.map_or(0, |count| count + 1), u64::MAX),
+        CmpOp::GtEq => (count.unwrap_or(0), u64::MAX),
+        CmpOp::Lt => count
+            .ok()
+            .and_then(|count| count.checked_sub(1))
+            .map_or(NONE, |below| (0, below)),
+        CmpOp::LtEq => count.map_or(NONE, |count| (0, count)),
+        CmpOp::Eq => count.map_or(NONE, |count| (count, count)),
+        CmpOp::NotEq => return Err(PlanError::Unsupported("HAVING count <> n")),
+    })
+}
+
 /// The column an aggregate reads, and the small integer it adds to each value (`SUM(x + 1)`,
 /// ClickBench's Q29, adds it to the sum, where a computed column per offset would not):
 /// a computed column, added if new, when it is any other expression.
@@ -833,6 +934,55 @@ mod tests {
     }
 
     #[test]
+    fn having_bounds_one_count() {
+        let having = |sql: &str| {
+            let plan = plan(sql)?;
+            let agg = plan
+                .aggregate()
+                .cloned()
+                .ok_or(PlanError::Unsupported("rows"))?;
+            Ok::<_, PlanError>((agg.having, agg.aggregates.len()))
+        };
+        let q = |having: &str| {
+            format!("SELECT CounterID, COUNT(*) FROM hits GROUP BY CounterID HAVING {having}")
+        };
+        let bound = |aggregate, min, max| {
+            Some(CountBound {
+                aggregate,
+                min,
+                max,
+            })
+        };
+        let cases = [
+            ("COUNT(*) > 100000", bound(0, 100_001, u64::MAX)),
+            ("5 < COUNT(*) AND COUNT(*) <= 10", bound(0, 6, 10)),
+            ("COUNT(*) = 7 AND COUNT(*) >= -3", bound(0, 7, 7)),
+            ("COUNT(*) < 0", bound(0, 1, 0)),
+        ];
+        for (condition, expect) in cases {
+            assert_eq!(having(&q(condition)), Ok((expect, 1)), "{condition}");
+        }
+        // A count the SELECT list lacks is aggregated for HAVING alone.
+        let sql = "SELECT CounterID, SUM(Income) FROM hits GROUP BY CounterID \
+                   HAVING COUNT(Income) >= 2";
+        assert_eq!(having(sql), Ok((bound(1, 2, u64::MAX), 2)));
+        let refused = [
+            q("SUM(Income) > 1"),
+            q("COUNT(*) <> 3"),
+            q("COUNT(*) > 1 AND COUNT(Income) > 1"),
+            q("COUNT(*) > 1.5"),
+            q("COUNT(DISTINCT Income) > 1"),
+            "SELECT COUNT(*) FROM hits HAVING COUNT(*) > 1".into(),
+        ];
+        for sql in refused {
+            assert!(
+                matches!(plan(&sql), Err(PlanError::Unsupported(_))),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn a_query_groups_by_at_most_max_group_keys_keys() {
         let keys = |n: usize| {
             let keys: Vec<String> = (1..=n).map(|k| format!("Income + {k}")).collect();
@@ -1062,6 +1212,7 @@ mod tests {
                     kind: AggKind::Sum,
                     offset: 0,
                 }],
+                having: None,
             })
         );
     }

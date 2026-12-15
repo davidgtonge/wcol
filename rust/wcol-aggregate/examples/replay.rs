@@ -299,6 +299,7 @@ fn main() {
                 fetch: Some(keep),
                 rank: Some(0),
                 ties: Vec::new(),
+                having: None,
             };
         }
         let (wall, stats) = time_run(&unique, config);

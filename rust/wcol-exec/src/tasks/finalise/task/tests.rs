@@ -40,6 +40,7 @@ fn program(query: Query) -> FinaliseProgram {
         input: FinaliseInput::Merge {
             spill_target: SpillTarget::Bytes(TARGET),
             partition: INPUTS as u32,
+            having: None,
         },
         catalog: catalog(),
         group_by: query.group_by.to_vec(),
@@ -768,6 +769,7 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
         input: FinaliseInput::Merge {
             spill_target: SpillTarget::Bytes(1 << 20),
             partition: INPUTS as u32,
+            having: None,
         },
         ..program(q)
     };

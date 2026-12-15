@@ -952,6 +952,26 @@ pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
     retain_ids(t, &mut ids);
 }
 
+/// Keep the groups whose count in row word `word` is within `counts`. `ids` holds at least the
+/// table's groups.
+pub(crate) fn retain_counts(
+    t: &mut GroupTable,
+    word: usize,
+    counts: std::ops::RangeInclusive<u64>,
+    ids: &mut [u32],
+) {
+    let mut kept = 0;
+    t.each_count(word, |id, count| {
+        if counts.contains(&count) {
+            ids[kept] = id as u32;
+            kept += 1;
+        }
+    });
+    if kept < t.len() {
+        retain_ids(t, &mut ids[..kept]);
+    }
+}
+
 /// Keep only `ids`, in increasing id order, and rebuild the index. `ids` is sorted in place.
 pub(crate) fn retain_ids(t: &mut GroupTable, ids: &mut [u32]) {
     ids.sort_unstable();

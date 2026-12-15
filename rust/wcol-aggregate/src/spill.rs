@@ -72,7 +72,7 @@ use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
 use crate::schema::{canonical_key_hash, group_hash, Keys, Schema};
 use crate::stream::HEADER_BYTES;
-use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
+use crate::table::{clear, retain_counts, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{
     filled, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge, Error, Group,
     Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
@@ -1043,14 +1043,18 @@ fn fitting(
 }
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
-/// partition's. Groups go in table order, straight from the table, a rank having cut them first
-/// without sorting them all. Pairs go in key order, so that each group's pairs are adjacent and
-/// fold, unless the pairs have no group parts: then they are all of the one group, and fold in
-/// table order.
+/// partition's. Groups go in table order, straight from the table, those a HAVING drops gone
+/// and a rank having cut them first without sorting them all. Pairs go in key order, so that
+/// each group's pairs are adjacent and fold, unless the pairs have no group parts: then they
+/// are all of the one group, and fold in table order.
 pub(crate) fn output_table(r: &mut Reducer) {
     r.charge(Charge::Finalize);
     let ws = &mut r.ws;
     if let Keys::Groups(_) = r.config.schema.keys() {
+        if let Some(having) = r.config.limit.having {
+            let word = agg::row_words(&r.config.schema.aggs()[..having.aggregate]);
+            retain_counts(&mut r.table, word, having.min..=having.max, &mut ws.order);
+        }
         if let Some(rank) = r.dims.rank {
             rank::cut_table(
                 &mut r.table,

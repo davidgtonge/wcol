@@ -1,5 +1,6 @@
 //! The logical plan: what a query asks of one table, without storage.
 
+use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, SortKey};
 use wcol_predicate::Predicate;
@@ -35,6 +36,8 @@ pub enum Body {
 pub struct Aggregate {
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
+    /// The groups HAVING keeps, before any order or limit.
+    pub having: Option<CountBound>,
 }
 
 /// Rows `skip..skip + fetch` of the body's, in its order; to the end without `fetch`.

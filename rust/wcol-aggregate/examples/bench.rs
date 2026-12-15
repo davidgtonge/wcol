@@ -281,6 +281,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
         fetch: Some(fetch),
         rank: Some(0),
         ties: Vec::new(),
+        having: None,
     };
     vec![
         base("few groups, hot keys", 200, 1.0),

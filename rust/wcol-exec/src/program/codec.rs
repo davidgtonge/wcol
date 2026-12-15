@@ -6,6 +6,7 @@
 
 use super::stream_program::{encode_catalog, PlanCursor};
 use super::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -470,4 +471,34 @@ pub fn decode_schema_inputs(
         return Err(WcolError::from("trailing bytes in aggregates"));
     }
     Ok((catalog, group_by, aggregates))
+}
+
+/// A HAVING's count bound, or none: a reducer's and a merging finaliser's.
+pub fn encode_count_bound(out: &mut Vec<u8>, having: Option<CountBound>) {
+    match having {
+        None => out.push(0),
+        Some(CountBound {
+            aggregate,
+            min,
+            max,
+        }) => {
+            out.push(1);
+            push_u32(out, aggregate as u32);
+            push_u64(out, min);
+            push_u64(out, max);
+        }
+    }
+}
+
+/// The count bound [`encode_count_bound`] wrote.
+pub fn decode_count_bound(cur: &mut PlanCursor<'_>) -> WcolResult<Option<CountBound>> {
+    Ok(match cur.u8()? {
+        0 => None,
+        1 => Some(CountBound {
+            aggregate: cur.u32()? as usize,
+            min: cur.u64()?,
+            max: cur.u64()?,
+        }),
+        tag => return Err(WcolError::msg(format!("count bound tag {tag}"))),
+    })
 }

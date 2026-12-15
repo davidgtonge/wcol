@@ -38,6 +38,7 @@ fn program(run: Run) -> Vec<u8> {
         ties: Vec::new(),
         spill: Some((SpillTarget::Bytes(run.spill), 2)),
         emit_aggregates: None,
+        having: None,
     };
     super::encode_program(&program)
 }

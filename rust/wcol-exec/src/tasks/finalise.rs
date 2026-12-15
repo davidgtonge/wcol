@@ -18,11 +18,14 @@ pub use task::{config, task_bytes, FinaliseError};
 pub(crate) use task::{FinaliseTask, Input, Merge, Rows, Streamed};
 pub use values::ValuesError;
 
-use crate::program::codec::{decode_schema_inputs, encode_schema_inputs};
+use crate::program::codec::{
+    decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
+};
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
 use crate::program::types::AggExpr;
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
+use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 
@@ -46,10 +49,12 @@ pub enum FinaliseInput {
     /// Partials that may share groups: a gather's scans, or reducers whose COUNT(DISTINCT)s
     /// were partitioned by (group, value). A table merges them, sized to `spill_target` as a
     /// reducer's is, spilling to the runs of `partition`'s session (`reducer_spill_session`)
-    /// when it fills.
+    /// when it fills. Its groups are whole, so it applies `having` where the reducers before it
+    /// could not ([`wcol_aggregate::Limit`]).
     Merge {
         spill_target: SpillTarget,
         partition: u32,
+        having: Option<CountBound>,
     },
     /// One reducer's output, every group once and final: each frame's rows go to the tail as
     /// it lands, with no table. A shard export.
@@ -90,6 +95,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         MERGE => FinaliseInput::Merge {
             spill_target: decode_target(&mut cur)?,
             partition: cur.u32()?,
+            having: decode_count_bound(&mut cur)?,
         },
         STREAM if producer_count == 1 => FinaliseInput::Stream,
         STREAM => return Err(WcolError::from("a streaming finaliser reads one producer")),
@@ -125,10 +131,12 @@ pub(crate) fn encode_input(out: &mut Vec<u8>, input: FinaliseInput) {
         FinaliseInput::Merge {
             spill_target,
             partition,
+            having,
         } => {
             out.push(MERGE);
             encode_target(out, spill_target);
             out.extend_from_slice(&partition.to_le_bytes());
+            encode_count_bound(out, having);
         }
         FinaliseInput::Stream => out.push(STREAM),
         FinaliseInput::Rows => out.push(ROWS),

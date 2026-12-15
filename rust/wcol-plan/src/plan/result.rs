@@ -19,6 +19,7 @@ fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
         OpKind::FinalAggregate {
             group_by,
             aggregates,
+            ..
         } => Some((group_by.as_slice(), aggregates.as_slice())),
         OpKind::MetadataAggregate { aggregates, .. } => Some((&[][..], aggregates.as_slice())),
         _ => None,

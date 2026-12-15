@@ -33,8 +33,8 @@ use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
-    input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, Error, Event,
-    Invalid, Limit, Op, OutputFrame, Reducer, Widths,
+    input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, CountBound, Error,
+    Event, Invalid, Limit, Op, OutputFrame, Reducer, Widths,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -1690,6 +1690,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
         fetch,
         rank,
         ties: Vec::new(),
+        having: None,
     };
     let cases = [
         (Limit::default(), NO_LABEL),
@@ -1739,6 +1740,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
         fetch,
         rank: Some(0),
         ties: Vec::new(),
+        having: None,
     };
     let limits = [
         limit(0, Some(10)),
@@ -1822,6 +1824,7 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
         fetch: Some(keep as u64),
         rank: Some(0),
         ties: vec![0, 1],
+        having: None,
     };
     for groups in [100_000, 300] {
         let mut c = config(grouped_schema(), 1, groups, 64);
@@ -1853,6 +1856,7 @@ fn a_rank_of_long_tied_keys_keeps_the_top_resident_or_spilled() {
         fetch: Some(fetch),
         rank: Some(0),
         ties: vec![2, 0, 1],
+        having: None,
     };
     for fetch in [1, 100] {
         for groups in [100_000, 300] {
@@ -1903,6 +1907,7 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
         fetch: Some(20),
         rank: Some(1),
         ties: Vec::new(),
+        having: None,
     };
     for groups in [100_000, 50] {
         let mut c = config(schema.clone(), 1, groups, 64);
@@ -1938,6 +1943,83 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
     }
     let mut c = config(grouped_schema(), 1, 10, 0);
     c.limit.rank = Some(0);
+    assert!(Reducer::new(c).is_ok());
+}
+
+#[test]
+fn having_drops_groups_before_the_rank_resident_or_spilled() {
+    let mut rng = Rng(41);
+    let streams: Vec<_> = (0..3)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 200, 400))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (all, _) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let mut counts: Vec<u64> = all.values().map(|stats| stats[0].0).collect();
+    counts.sort_unstable();
+    let median = counts[counts.len() / 2];
+    assert!(counts[0] < median && median < counts[counts.len() - 1]);
+    // At least, at most and exactly the median, and no count at all.
+    for (min, max) in [(median, u64::MAX), (0, median), (median, median), (1, 0)] {
+        let kept: Summary = all
+            .iter()
+            .filter(|(_, stats)| (min..=max).contains(&stats[0].0))
+            .map(|(key, stats)| (key.clone(), stats.clone()))
+            .collect();
+        let having = Some(CountBound {
+            aggregate: 0,
+            min,
+            max,
+        });
+        for rank in [None, Some(0)] {
+            let limit = Limit {
+                skip: 0,
+                fetch: Some(5),
+                rank,
+                ties: vec![0, 1],
+                having,
+            };
+            // Resident, then spilled into partitions that split.
+            for (groups, io) in [(100_000, 64), (40, 1)] {
+                let mut c = config(grouped_schema(), 3, groups, io);
+                c.limit = limit.clone();
+                let (out, _) = run(c, bytes.clone(), 1, 3_000, NEVER).unwrap();
+                let (got, ..) = read_output(&grouped_schema(), &out);
+                let case = format!("{limit:?}, {groups} groups");
+                assert_top(Keys::Numeric, &got, &kept, &limit, &case);
+            }
+        }
+    }
+}
+
+#[test]
+fn having_must_bound_a_count_of_whole_groups() {
+    let bound = |aggregate| CountBound {
+        aggregate,
+        min: 2,
+        max: u64::MAX,
+    };
+    let count = |kind, column| AggSpec {
+        kind,
+        column,
+        agg: Agg::Count,
+    };
+    let distinct = schema::COUNT_DISTINCT;
+    let pairs = Schema::new(2, 0b10, 0, vec![count(0, u32::MAX), count(distinct, 4)]).unwrap();
+    let ungrouped = Schema::new(0, 0, 0, vec![count(0, u32::MAX)]).unwrap();
+    for (schema, aggregate) in [
+        (grouped_schema(), 1),
+        (grouped_schema(), 99),
+        (pairs, 0),
+        (ungrouped, 0),
+    ] {
+        let mut c = config(schema, 1, 10, 0);
+        c.limit.having = Some(bound(aggregate));
+        let why = Invalid::Having;
+        assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+    }
+    let mut c = config(grouped_schema(), 1, 10, 0);
+    c.limit.having = Some(bound(0));
     assert!(Reducer::new(c).is_ok());
 }
 
@@ -2402,6 +2484,7 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
         fetch: Some(10),
         rank: Some(0),
         ties: vec![1, 0],
+        having: None,
     };
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings]
         .into_iter()
@@ -2781,6 +2864,7 @@ fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
             fetch,
             rank: fetch.map(|_| 1),
             ties: Vec::new(),
+            having: None,
         };
         let (out, stats) = run(c, vec![bytes.clone()], 2, 5_000, NEVER).unwrap();
         (approx_output(shape, &out).0, stats)
@@ -2814,6 +2898,7 @@ fn a_rank_cannot_name_an_approx_distinct() {
         fetch: Some(10),
         rank: Some(rank),
         ties: Vec::new(),
+        having: None,
     };
     c.limit = rank(1);
     assert!(Reducer::bytes_for(&c).is_ok());
@@ -2863,6 +2948,7 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
                 fetch,
                 rank: count.filter(|_| schema.grouped()),
                 ties: Vec::new(),
+                having: None,
             };
             let opened = |c: Config| {
                 let before = live_bytes();
@@ -3478,6 +3564,7 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
         fetch: Some(3),
         rank: Some(0),
         ties: vec![0],
+        having: None,
     };
     for shape in shapes {
         let schema = shape.schema();

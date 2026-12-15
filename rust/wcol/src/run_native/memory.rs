@@ -310,6 +310,7 @@ mod tests {
             fetch: None,
             rank: None,
             ties: Vec::new(),
+            having: None,
             spill: Some((target, 0)),
             emit_aggregates: None,
         }

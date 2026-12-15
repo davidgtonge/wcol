@@ -39,6 +39,7 @@ pub fn reduce(
         fetch,
         rank,
         ties: Vec::new(),
+        having: None,
     };
     let output = reduce::Output {
         emit,

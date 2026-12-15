@@ -59,8 +59,8 @@ impl From<FinaliseError> for WcolError {
 }
 
 /// The reducer config of a merging finaliser of `program` and `spill_target`, on a host whose group
-/// target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with no LIMIT or
-/// rank, as its final values sort and limit.
+/// target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with its input's
+/// HAVING and no LIMIT or rank, as its final values sort and limit.
 pub fn config(
     program: &FinaliseProgram,
     spill_target: SpillTarget,
@@ -69,7 +69,14 @@ pub fn config(
     let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
         .map_err(FinaliseError::Unsupported)?;
     let inputs = program.producer_count as usize;
-    let limit = Limit::default();
+    let having = match program.input {
+        FinaliseInput::Merge { having, .. } => having,
+        FinaliseInput::Stream | FinaliseInput::Rows => None,
+    };
+    let limit = Limit {
+        having,
+        ..Limit::default()
+    };
     sized_config(
         schema,
         inputs,
@@ -224,6 +231,7 @@ impl FinaliseTask {
             FinaliseInput::Merge {
                 spill_target,
                 partition,
+                ..
             } => {
                 if spill_target == SpillTarget::HostShare {
                     return Err(FinaliseError::Unsupported(Unsupported::Unsized).into());

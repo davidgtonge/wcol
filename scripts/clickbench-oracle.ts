@@ -96,7 +96,9 @@ export function duckSql(sql: string): string {
     .replace(
       /\bDATE_TRUNC\('minute', (make_timestamp\(\w+ \* 1000000\))\)/g,
       "CAST(epoch(date_trunc('minute', $1)) AS BIGINT)",
-    );
+    )
+    // ClickHouse's `length` of a string counts bytes, as WCOL's does; DuckDB's counts characters.
+    .replace(/\blength\(/gi, "strlen(");
 }
 
 /** Whether every top-level ORDER BY key is an output column: an ordinal, alias or item. */

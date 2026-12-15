@@ -1,11 +1,12 @@
 //! The hash reducer program's wire.
 
 use crate::program::codec::{
-    decode_agg, decode_schema_inputs, encode_agg, encode_schema_inputs, push_u32, push_u64,
-    read_list,
+    decode_agg, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
+    encode_schema_inputs, push_u32, push_u64, read_list,
 };
 use crate::program::stream_program::PlanCursor;
 use crate::program::types::AggExpr;
+use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 
@@ -21,6 +22,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         fetch,
         rank,
         ties,
+        having,
         spill,
         emit_aggregates,
     } = program;
@@ -39,6 +41,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
     for &part in ties {
         push_u32(out, part);
     }
+    encode_count_bound(out, *having);
     match spill {
         Some((target, partition)) => {
             out.push(1);
@@ -72,6 +75,8 @@ pub struct HashReducerProgram {
     /// The group-by positions that order groups tied on the rank's count, each ascending with
     /// NULLs last ([`wcol_aggregate::Limit::ties`]).
     pub ties: Vec<u32>,
+    /// The HAVING it applies to its groups, which are whole ([`wcol_aggregate::Limit`]).
+    pub having: Option<CountBound>,
     /// The spill target and the partition, when spill is on.
     pub spill: Option<(SpillTarget, u32)>,
     /// When set, output frames are projected onto this aggregate list (the query's union
@@ -99,6 +104,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
     let ties = (0..cur.u32()?)
         .map(|_| cur.u32())
         .collect::<WcolResult<Vec<u32>>>()?;
+    let having = decode_count_bound(cur)?;
     let spill = match cur.u8()? {
         0 => None,
         _ => Some((decode_target(cur)?, cur.u32()?)),
@@ -129,6 +135,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         fetch,
         rank,
         ties,
+        having,
         spill,
         emit_aggregates,
     })

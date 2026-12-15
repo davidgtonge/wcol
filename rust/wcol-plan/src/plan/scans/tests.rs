@@ -74,6 +74,7 @@ fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
         body: Body::Aggregate(Aggregate {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
+            having: None,
         }),
         sort: vec![SortKey {
             target: SortTarget::Aggregate(0),

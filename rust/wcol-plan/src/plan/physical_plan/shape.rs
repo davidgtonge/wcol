@@ -85,7 +85,8 @@ pub(super) fn metadata_answer(
         return Ok(None);
     };
     let after = !plan.sort.is_empty() || plan.limit.is_some();
-    if after || !agg.group_by.is_empty() || agg.aggregates.is_empty() || !plan.filter.is_empty() {
+    let kept = !plan.filter.is_empty() || agg.having.is_some();
+    if after || !agg.group_by.is_empty() || agg.aggregates.is_empty() || kept {
         return Ok(None);
     }
     // Only the aggregated columns may be read; anything else needs the rows.

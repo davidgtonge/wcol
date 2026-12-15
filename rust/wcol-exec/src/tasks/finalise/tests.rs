@@ -31,6 +31,7 @@ fn program() -> FinaliseProgram {
         input: FinaliseInput::Merge {
             spill_target: SpillTarget::Bytes(16 << 20),
             partition: 3,
+            having: None,
         },
         catalog: vec![
             column("URL", ColumnKind::Text, 6),
@@ -150,6 +151,7 @@ fn another_program_is_not_a_finaliser() {
         ties: Vec::new(),
         spill: None,
         emit_aggregates: None,
+        having: None,
     });
     let err = decode_finalise_program(&reducer).unwrap_err();
     assert!(err.to_string().contains("not a finaliser"), "{err}");

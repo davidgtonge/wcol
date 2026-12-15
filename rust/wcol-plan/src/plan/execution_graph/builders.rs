@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan::refusal::Refusal;
+use wcol_aggregate::CountBound;
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
@@ -82,6 +83,7 @@ pub(crate) fn build_aggregate_graph(
     let input = FinaliseInput::Merge {
         spill_target: SpillTarget::Bytes(config.hash_aggregate.target_group_bytes),
         partition: 0,
+        having: final_having(plan),
     };
     let program = finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
         .map_err(|refusal| refusal.to_string())?;
@@ -133,10 +135,19 @@ fn final_aggregate(plan: &WcolPhysicalPlan) -> Result<(Vec<u32>, Vec<AggExpr>), 
             OpKind::FinalAggregate {
                 group_by,
                 aggregates,
+                ..
             } => Some((group_by.clone(), aggregates.clone())),
             _ => None,
         })
         .ok_or_else(|| "aggregate graph has no final aggregate".into())
+}
+
+/// The groups the plan's final aggregate keeps.
+fn final_having(plan: &WcolPhysicalPlan) -> Option<CountBound> {
+    plan.operators.iter().find_map(|op| match op.kind {
+        OpKind::FinalAggregate { having, .. } => having,
+        _ => None,
+    })
 }
 
 /// The task at the root of `producer_count` streams of row frames, a row query's, a late
@@ -271,9 +282,16 @@ pub(crate) fn build_hash_graph(
             fetch = *limit;
         }
     }
-    // Complementary families each count part of a group: no reducer holds a whole count.
+    // A reducer holds whole groups when one family's scans partition by the group keys, and
+    // applies HAVING; otherwise the finaliser's merge does, and no reducer may rank what HAVING
+    // has yet to drop. Complementary families each count part of a group: no reducer holds a
+    // whole count.
+    let having = final_having(plan);
+    let whole = family_count == 1 && keys == aggregate.0;
     let (rank, ties) = match rank_count_aggregate(plan) {
-        Some((aggregate, ties)) if family_count == 1 => (Some(aggregate), ties),
+        Some((aggregate, ties)) if family_count == 1 && (whole || having.is_none()) => {
+            (Some(aggregate), ties)
+        }
         _ => (None, Vec::new()),
     };
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
@@ -297,6 +315,7 @@ pub(crate) fn build_hash_graph(
                 fetch,
                 rank,
                 ties: ties.clone(),
+                having: having.filter(|_| whole),
                 spill: spill.then_some((target, 0)),
                 emit_aggregates: emit_aggregates.clone(),
             },
@@ -394,6 +413,7 @@ pub(crate) fn build_hash_graph(
             FinaliseInput::Merge {
                 spill_target: target,
                 partition: scan_ports,
+                having: having.filter(|_| !whole),
             },
         )?,
         request_count: 0,
@@ -455,6 +475,7 @@ pub(super) fn rank_count_aggregate(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<
             OpKind::FinalAggregate {
                 aggregates: aggs,
                 group_by: groups,
+                ..
             } => {
                 aggregates = Some(aggs.as_slice());
                 group_by = groups.as_slice();

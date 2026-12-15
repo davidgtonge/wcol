@@ -2334,20 +2334,37 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     }
 }
 
+/// A distinct count over no rows outputs what the oracle does: an ungrouped one its one empty
+/// row, held as its NULL value's pair even when the plan proves the column never NULL.
 #[test]
 fn a_count_distinct_over_no_rows_outputs_what_the_oracle_does() {
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None); 4])]);
+    let required = |schema: Schema| {
+        let (parts, specs) = (schema.key_parts(), schema.specs().to_vec());
+        let width = |p: usize| match schema.float_keys() >> p & 1 {
+            1 => 8,
+            _ => 4,
+        };
+        let proofs = schema::Proofs {
+            key_widths: (0..parts).map(width).collect(),
+            nullable_keys: 0,
+            ..schema::Proofs::none(parts, &specs)
+        };
+        schema.with_proofs(proofs).unwrap()
+    };
     for pairs in [Pairs::Ungrouped, Pairs::Numeric] {
         let expect = match pairs.groups() {
             Some(_) => Summary::new(),
             None => empty_row.clone(),
         };
-        for inputs in [0, 2] {
-            let c = config(pairs.schema(), inputs, 1, 4);
-            let (out, _) = run(c, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
-            assert_eq!(read_output(&pairs.schema(), &out), (expect.clone(), 0, 1));
+        for schema in [pairs.schema(), required(pairs.schema())] {
+            for inputs in [0, 2] {
+                let c = config(schema.clone(), inputs, 1, 4);
+                let (out, _) = run(c, vec![end.clone(); inputs], 1, 9, NEVER).unwrap();
+                assert_eq!(read_output(&schema, &out), (expect.clone(), 0, 1));
+            }
         }
     }
 }

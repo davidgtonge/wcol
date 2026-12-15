@@ -156,7 +156,7 @@ impl Schema {
     ///
     /// A schema of pairs passes the proofs of its group parts and other aggregates on to the
     /// schema of its output.
-    pub fn with_proofs(mut self, proofs: Proofs) -> Result<Self, ConfigError> {
+    pub fn with_proofs(mut self, mut proofs: Proofs) -> Result<Self, ConfigError> {
         let widths =
             proofs.key_widths.len() == self.key_parts
                 && proofs.key_widths.iter().enumerate().all(|(part, &w)| {
@@ -180,6 +180,11 @@ impl Schema {
                 counts_rows: proofs.counts_rows.clone(),
             };
             **output = output.as_ref().clone().with_proofs(folded)?;
+        }
+        // An ungrouped pair's value may be NULL whatever the plan proves of its column: a
+        // reducer over no rows holds its one group as the NULL value's pair (`null_key`).
+        if self.pairs() && !self.grouped() {
+            proofs.nullable_keys |= 1 << (self.key_parts - 1);
         }
         self.columns = columns::Layout::new(&self.aggs, &proofs.counts_rows);
         self.proofs = proofs;

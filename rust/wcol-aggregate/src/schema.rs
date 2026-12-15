@@ -505,8 +505,8 @@ fn fold(schema: &Schema, packing: &Packing, key: &[u8], segments: usize) -> key:
         Packing::Canonical => {
             let (mut fold, mut at) = (key::Fold::START, 0);
             for (layout, _) in segments {
-                let len = layout.len_of(&key[at..]);
-                fold = layout.fold(fold, &key[at..at + len]);
+                let len;
+                (fold, len) = layout.fold(fold, &key[at..]);
                 at += len;
             }
             fold
@@ -573,6 +573,41 @@ pub(crate) fn is_canonical_key(schema: &Schema, key: &[u8]) -> bool {
         }
     }
     at == key.len()
+}
+
+/// Whether a key packed by `fixed`, the schema's packing, is the packing of a canonical key,
+/// checked on its fields with no key unpacked. A field holds its canonical word's low bytes
+/// and the rest follow from them, so only what [`is_canonical_key`] checks of a word can fail:
+/// a mask bit past its segment's parts, a NULL part's word not zero, a float not canonical.
+pub(crate) fn packed_key_check<'a>(
+    schema: &'a Schema,
+    fixed: &'a Fixed,
+) -> impl Fn(&[u8]) -> bool + 'a {
+    let segments = schema.segments();
+    move |key| {
+        let mut field = 0;
+        for (_, parts) in segments.iter().filter(|(_, parts)| !parts.is_empty()) {
+            let mask = fixed.field(key, field);
+            let floats = (schema.float_keys >> parts.start) & parts_mask(parts.len());
+            if mask >> parts.len() != 0 {
+                return false;
+            }
+            // A part neither NULL nor a float holds any word.
+            let checked = mask | u64::from(floats);
+            for bit in (0..parts.len()).filter(|bit| checked >> bit & 1 == 1) {
+                let word = fixed.field(key, field + 1 + bit);
+                let ok = match mask >> bit & 1 == 1 {
+                    true => word == 0,
+                    false => agg::canonical(f64::from_bits(word)).to_bits() == word,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            field += 1 + parts.len();
+        }
+        true
+    }
 }
 
 /// The parts of `key`, a row's key of `schema` that a frame's check accepted, in order: what

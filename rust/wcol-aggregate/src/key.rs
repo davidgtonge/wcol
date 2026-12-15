@@ -130,10 +130,11 @@ impl Layout {
     }
 
     /// Fold this layout's key, the start of `key`: its mask, numeric words, then string values.
-    /// A layout of no parts has no key, and folds nothing.
-    pub fn fold(self, mut fold: Fold, key: &[u8]) -> Fold {
+    /// With the fold, the key's length, so a pair's value key is found with no second walk. A
+    /// layout of no parts has no key, and folds nothing.
+    pub fn fold(self, mut fold: Fold, key: &[u8]) -> (Fold, usize) {
         if self.numeric + self.strings == 0 {
-            return fold;
+            return (fold, 0);
         }
         fold = fold.word(u64::from(mask(key)));
         for q in 0..self.numeric {
@@ -145,7 +146,7 @@ impl Layout {
             fold = fold.string(&key[at + 4..][..len]);
             at += 4 + len;
         }
-        fold
+        (fold, at)
     }
 
     /// Where numeric part `q` starts, counting numeric parts only.

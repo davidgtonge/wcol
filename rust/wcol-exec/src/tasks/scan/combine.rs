@@ -177,10 +177,10 @@ struct Keyed {
     /// The kept rows that start a run of one key, as `kept` lays its bits out, for keys that
     /// pack ([`packed::mark_runs`]).
     starts: Box<[u32]>,
-    /// For keys that pack, each new key's row, its segment's NULL mask and its hash's fold, as
-    /// they are written ([`packed::write_keys`]).
+    /// For keys that pack, each new key's row, its word of the field being written and its
+    /// hash's fold, as they are written ([`packed::write_keys`]).
     heads: Box<[u32]>,
-    masks: Box<[u32]>,
+    words: Box<[u64]>,
     folds: Box<[Fold]>,
     /// The segment's keys, as the schema's tables store them: key `k` is
     /// `keys[key_offsets[k]..key_offsets[k + 1]]`, and its hash `hashes[k]`, made with it and
@@ -958,10 +958,10 @@ impl Keyed {
     /// cache twice over, as a new one is made before the old goes (`bind`, `grow_hash`).
     fn bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
         let (_, keys) = Self::key_room(&config.schema, config, batch_rows);
-        // `kept` and `starts`, `key_offsets`, then `key_entries`, `refs`, `ids`, `groups`,
-        // `heads` and `masks`; `hashes` and `folds`.
-        let words = 2 * batch_rows.div_ceil(32) + (batch_rows + 1) + 6 * batch_rows;
-        words * size_of::<u32>() + 2 * batch_rows * size_of::<u64>() + keys + 2 * DICT_CACHE_BYTES
+        // `kept` and `starts`, `key_offsets`, then `key_entries`, `refs`, `ids`, `groups` and
+        // `heads`; `words`, `hashes` and `folds`.
+        let words = 2 * batch_rows.div_ceil(32) + (batch_rows + 1) + 5 * batch_rows;
+        words * size_of::<u32>() + 3 * batch_rows * size_of::<u64>() + keys + 2 * DICT_CACHE_BYTES
     }
 
     fn new(schema: &Schema, config: &CombinerConfig, batch_rows: usize) -> Self {
@@ -972,7 +972,7 @@ impl Keyed {
             kept: vec![0; batch_rows.div_ceil(32)].into(),
             starts: vec![0; batch_rows.div_ceil(32)].into(),
             heads: vec![0; batch_rows].into(),
-            masks: vec![0; batch_rows].into(),
+            words: vec![0; batch_rows].into(),
             folds: vec![Fold::START; batch_rows].into(),
             key_offsets: vec![0; batch_rows + 1].into(),
             keys: vec![0; keys].into(),
@@ -1136,7 +1136,7 @@ impl Keyed {
         let (n, len) = (self.n_keys, fixed.key_len());
         let scratch = packed::Scratch {
             heads: &self.heads[..n],
-            masks: &mut self.masks[..n],
+            words: &mut self.words[..n],
             folds: &mut self.folds[..n],
         };
         let keys = &mut self.keys[..n * len];

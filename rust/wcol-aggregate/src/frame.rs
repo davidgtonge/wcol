@@ -27,8 +27,8 @@ use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::bytes::{le_u32, le_u64};
-use crate::pack::{Fixed, Packing, MAX_FIXED};
-use crate::schema::{fnv, is_canonical_key, key_hash, Schema};
+use crate::pack::{Fixed, Packing};
+use crate::schema::{fnv, is_canonical_key, key_hash, packed_key_check, Schema};
 use crate::sketch::{self, Arena, Slot};
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
@@ -402,9 +402,8 @@ fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
     Ok(())
 }
 
-/// Packed keys: each its packing's length, and each the packing of a canonical key. A key
-/// whose dropped bytes its kept ones give packs the key it unpacks to, so it is one when that
-/// key is canonical; with no float part and no part that may be NULL, every key is.
+/// Packed keys: each its packing's length, and each the packing of a canonical key
+/// ([`packed_key_check`]); with no float part and no part that may be NULL, every key is.
 fn check_packed_keys(
     payload: &[u8],
     schema: &Schema,
@@ -423,10 +422,9 @@ fn check_packed_keys(
     if schema.float_keys() | schema.proofs().nullable_keys == 0 {
         return Ok(());
     }
-    let (packing, mut canonical) = (schema.packing(), [0; MAX_FIXED]);
     match keys
         .chunks_exact(w.max(1))
-        .all(|key| is_canonical_key(schema, packing.unpack(key, &mut canonical)))
+        .all(packed_key_check(schema, fixed))
     {
         true => Ok(()),
         false => Err(DecodeError::Key),

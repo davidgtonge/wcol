@@ -179,17 +179,39 @@ impl Fixed {
         fold
     }
 
-    /// Write `word`, field `i`'s canonical word, into the packed key `key`. `false`, with
-    /// nothing written, when it does not fit the field's width: a proof broken.
-    #[inline]
-    pub fn put(&self, i: usize, word: u64, key: &mut [u8]) -> bool {
-        let (f, at) = (self.fields[i], usize::from(self.starts[i]));
-        if !f.holds(word) {
-            return false;
+    /// Write `words`, field `i`'s canonical words of consecutive keys, into field `i` of those
+    /// keys, packed one after another at the start of `keys`. `false` when a word does not fit
+    /// the field's width: a proof broken, and the keys then mean nothing.
+    pub fn put_column(&self, i: usize, words: &[u64], keys: &mut [u8]) -> bool {
+        /// The field of `width` bytes at `at` of each key: the width a constant, so a word's
+        /// store is a move or two.
+        fn put<const WIDTH: usize>(
+            f: Field,
+            at: usize,
+            len: usize,
+            w: &[u64],
+            k: &mut [u8],
+        ) -> bool {
+            let mut fits = true;
+            for (key, &word) in k.chunks_exact_mut(len).zip(w) {
+                fits &= f.holds(word);
+                key[at..at + WIDTH].copy_from_slice(&word.to_be_bytes()[8 - WIDTH..]);
+            }
+            fits
         }
-        let packed = usize::from(f.packed);
-        copy_short(&mut key[at..at + packed], &word.to_be_bytes()[8 - packed..]);
-        true
+        let (f, at, len) = (self.fields[i], usize::from(self.starts[i]), self.len);
+        let keys = &mut keys[..words.len() * len];
+        match f.packed {
+            0 => put::<0>(f, at, len, words, keys),
+            1 => put::<1>(f, at, len, words, keys),
+            2 => put::<2>(f, at, len, words, keys),
+            3 => put::<3>(f, at, len, words, keys),
+            4 => put::<4>(f, at, len, words, keys),
+            5 => put::<5>(f, at, len, words, keys),
+            6 => put::<6>(f, at, len, words, keys),
+            7 => put::<7>(f, at, len, words, keys),
+            _ => put::<8>(f, at, len, words, keys),
+        }
     }
 
     /// Write the canonical key that `packed` holds at the start of `out`.
@@ -333,6 +355,44 @@ mod tests {
         let mut long = fits.clone();
         long.push(0);
         assert_eq!(pack(&f, &long), None, "long");
+    }
+
+    #[test]
+    fn a_column_of_words_puts_the_fields_its_keys_pack() {
+        // A mask of 9 parts, 2 bytes, then a field of each width.
+        let widths = 1..=8u8;
+        let fields: Vec<Field> = core::iter::once(Field::mask(9, true))
+            .chain(widths.clone().map(Field::numeric))
+            .collect();
+        let f = Fixed::new(&fields);
+        let mut rng = Rng::new(11);
+        let n = 50;
+        let words: Vec<Vec<u64>> = (0..n)
+            .map(|_| {
+                let mask = rng.next() & 0x1ff;
+                let value = |w: u8| ((rng.next() as i64) >> (64 - 8 * u32::from(w))) as u64;
+                core::iter::once(mask)
+                    .chain(widths.clone().map(value))
+                    .collect()
+            })
+            .collect();
+        let mut keys = vec![0; n * f.key_len()];
+        for i in 0..fields.len() {
+            let column: Vec<u64> = words.iter().map(|k| k[i]).collect();
+            assert!(f.put_column(i, &column, &mut keys));
+        }
+        for (k, key) in words.iter().zip(keys.chunks(f.key_len())) {
+            let mut canonical = (k[0] as u32).to_be_bytes().to_vec();
+            k[1..]
+                .iter()
+                .for_each(|w| canonical.extend(w.to_be_bytes()));
+            assert_eq!(pack(&f, &canonical).unwrap(), key);
+        }
+        for (i, wide) in [(0, 0x1_0000), (1, 0x80), (4, 1 << 31), (7, 1 << 55)] {
+            let mut column = vec![0; n];
+            column[n / 2] = wide;
+            assert!(!f.put_column(i, &column, &mut keys), "field {i}: {wide:#x}");
+        }
     }
 
     #[test]

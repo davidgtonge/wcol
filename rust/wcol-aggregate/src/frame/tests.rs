@@ -1,6 +1,6 @@
 use super::*;
 use crate::agg::State;
-use crate::pack::CANONICAL;
+use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::schema::{put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch::{DENSE, SPARSE};
 use crate::stream::MAX_FRAME;
@@ -617,9 +617,9 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
 fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
     // Grouped, pairs, pairs of an ungrouped COUNT(DISTINCT), a float, a [`packed_schema`], and
     // integers proven never NULL: frames of keys without strings, with and without a NULL part.
-    // Flipping any offset or key byte, `open` accepts only keys of the packing's length that
-    // unpack to canonical keys: checked key by key, and as a whole for integers never NULL,
-    // whose every key of that length packs one.
+    // Flipping any offset or key byte, `open` accepts exactly the keys of the packing's length
+    // that unpack to canonical keys: checked key by key, and as a whole for integers never
+    // NULL, whose every key of that length packs one.
     let count = || vec![spec(0, Agg::Count)];
     let distinct = spec(COUNT_DISTINCT, Agg::Count);
     let ints = |a: i64, b: Option<i64>| [Part::Int(a), b.map_or(Part::Null, Part::Int)];
@@ -670,13 +670,17 @@ fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
             for at in header.offsets..header.keys.1 {
                 for flip in [1u8, 0x80, 0xff] {
                     let bad = edited(&payload, |p| p[at] ^= flip);
-                    let Ok(h) = open(&bad, s) else { continue };
-                    assert!(at >= h.keys.0, "byte {at} ^ {flip:#x}: an offset accepted");
-                    let mut canonical = [0; MAX_FIXED];
-                    for k in h.keys(&bad).chunks(fixed.key_len()) {
-                        let key = s.packing().unpack(k, &mut canonical);
-                        assert!(is_canonical_key(s, key), "byte {at} ^ {flip:#x}: {k:?}");
+                    let opened = open(&bad, s);
+                    if at < header.keys.0 {
+                        assert!(opened.is_err(), "byte {at} ^ {flip:#x}: an offset accepted");
+                        continue;
                     }
+                    let mut canonical = [0; MAX_FIXED];
+                    let canonical = header
+                        .keys(&bad)
+                        .chunks(fixed.key_len())
+                        .all(|k| is_canonical_key(s, s.packing().unpack(k, &mut canonical)));
+                    assert_eq!(opened.is_ok(), canonical, "byte {at} ^ {flip:#x}");
                 }
             }
         }

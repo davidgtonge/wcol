@@ -163,11 +163,12 @@ impl ScanOutput {
     }
 
     /// How the scan holds its batches' dictionaries, which a planner sizes it for: rows
-    /// outputs keep rows past the scanner's step, and combines are done with each batch.
+    /// outputs keep rows past the scanner's step, but a top-k copies the rows it keeps out of
+    /// their dictionaries, and combines are done with each batch.
     pub fn dictionaries(&self) -> Dictionaries {
         match self {
-            Self::Rows(_) => Dictionaries::Copied,
-            Self::Combine(_) => Dictionaries::Lent,
+            Self::Rows(rows) if rows.top_k.is_none() => Dictionaries::Copied,
+            Self::Rows(_) | Self::Combine(_) => Dictionaries::Lent,
         }
     }
 }

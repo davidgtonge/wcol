@@ -74,7 +74,8 @@ fn gt_zero() -> Predicate {
 }
 
 /// A rows scan keeps rows past the scanner's step, so it reserves room to copy each row
-/// group's dictionaries; a combine reads the scanner's own and reserves none.
+/// group's dictionaries; a top-k copies its rows out of theirs, and a combine reads the
+/// scanner's own, so neither reserves any.
 #[test]
 fn only_a_rows_scan_reserves_dictionary_copies() {
     let reserved = |output| {
@@ -82,7 +83,24 @@ fn only_a_rows_scan_reserves_dictionary_copies() {
         task.memory().dictionary_copy_reserved
     };
     assert!(reserved(rows(RowSend::Coordinator)) > 0);
+    assert_eq!(reserved(top_k(3)), 0);
     assert_eq!(reserved(count_by(vec![0], 1)), 0);
+}
+
+/// The first `n` rows by column 0 of columns 0 and 2, to the coordinator.
+fn top_k(n: u64) -> ScanOutput {
+    ScanOutput::Rows(Rows {
+        columns: vec![0, 2],
+        top_k: Some(crate::tasks::scan::program::TopK {
+            keys: vec![SortKey {
+                target: SortTarget::Column(0),
+                descending: false,
+                nulls_first: false,
+            }],
+            n,
+        }),
+        send: RowSend::Coordinator,
+    })
 }
 
 /// A combine writes a port per partition, its frames at most a slot: a slot too small for
@@ -238,17 +256,8 @@ fn rows_to_the_coordinator_open_and_first_ask_for_a_read() {
 /// A rows output builds each batch's views of its columns in one room, allocated once.
 #[test]
 fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
-    let rows = Rows {
-        columns: vec![0, 2],
-        top_k: Some(crate::tasks::scan::program::TopK {
-            keys: vec![SortKey {
-                target: SortTarget::Column(0),
-                descending: false,
-                nulls_first: false,
-            }],
-            n: 3,
-        }),
-        send: RowSend::Coordinator,
+    let ScanOutput::Rows(rows) = top_k(3) else {
+        unreachable!("a top-k is a rows output")
     };
     let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
     let values: Vec<i64> = (0..64).rev().collect();
@@ -263,12 +272,67 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
         dict_scope: 0,
         columns: &columns,
     };
-    output.take(&batch, None).unwrap();
+    output.take(&batch, None, None).unwrap();
     let room = (output.views.as_ptr(), output.views.capacity());
     assert!(room.1 >= 2, "the first batch built two views there");
     for _ in 0..3 {
-        output.take(&batch, None).unwrap();
+        output.take(&batch, None, None).unwrap();
         assert_eq!((output.views.as_ptr(), output.views.capacity()), room);
+    }
+}
+
+/// A top-k whose rows outgrow its room asks its host for more and holds the batch, its
+/// residual filter's mask kept, until the host answers; granted, it goes on in the batch from
+/// the row it stopped at, and refused, it fails.
+#[test]
+fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
+    use crate::transport::spill::decode_grow;
+    let ScanOutput::Rows(rows) = top_k(3) else {
+        unreachable!("a top-k is a rows output")
+    };
+    let values: Vec<i64> = (0..64).rev().collect();
+    let present = vec![1u8; values.len()];
+    let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
+        column,
+        values: IntValues::I64(&values),
+        nulls: &present,
+    });
+    let batch = WcolBatch {
+        row_count: values.len(),
+        dict_scope: 0,
+        columns: &columns,
+    };
+    // Rows of values 0 to 9 pass the residual filter: the batch's last ten.
+    let residual = || {
+        let mut mask = SelectionMask::with_rows(values.len());
+        (54..64).for_each(|row| mask.set_selected(row, true));
+        mask
+    };
+    for granted in [true, false] {
+        let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
+        output.top_k.as_mut().unwrap().room = Room::new(0);
+        output.take(&batch, None, Some(residual())).unwrap();
+        let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
+        assert!(plan.extra_bytes > 0);
+        assert!(output.holding());
+        let kept = output.top_k.as_mut().unwrap();
+        if !granted {
+            assert!(kept.room.answer(false).unwrap_err().contains("refused"));
+            continue;
+        }
+        kept.room.answer(true).unwrap();
+        while output.holding() {
+            output.offer(&batch, None).unwrap();
+            if output.growing().is_some() {
+                output.top_k.as_mut().unwrap().room.answer(true).unwrap();
+            }
+        }
+        let best = output.top_k.as_mut().unwrap().op.finish().unwrap().unwrap();
+        let mut room = Vec::new();
+        let WcolColumn::I64 { values, .. } = best.view_with(&mut room).columns[0] else {
+            panic!("column 0 is integers");
+        };
+        assert_eq!(values, IntValues::I64(&[0, 1, 2]));
     }
 }
 

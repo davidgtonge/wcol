@@ -176,6 +176,7 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
             }
             Action::Progress => {}
             Action::Wait => panic!("the scan waits, but every read was answered"),
+            Action::Grow => task.grown(true).unwrap(),
             Action::Finished => break,
         }
     }

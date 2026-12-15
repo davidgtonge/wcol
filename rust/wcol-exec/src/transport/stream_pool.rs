@@ -708,7 +708,7 @@ impl StreamPoolSession {
             Driver::Scan(scan) => (
                 Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work)
                     + Self::step_resident(&mut self.error, scan),
-                false,
+                scan.task.growth().is_some(),
             ),
             Driver::PageCopy(copy) => (
                 Self::step_reading_ports(&mut self.outputs, &mut self.error, copy, max_work),
@@ -1027,6 +1027,11 @@ impl StreamPoolSession {
                         Ok(Streamed::NeedBytes) => Self::feed_stream(inputs, &mut s.stream),
                         Err(e) => Err(e),
                     },
+                    // Its held rows' room comes first: nothing is read until it is granted.
+                    Input::Rows(r) if r.growth().is_some() => {
+                        spill = true;
+                        break;
+                    }
                     Input::Rows(r) => Self::feed_rows(inputs, r, &mut f.tail, &mut f.ended),
                 }
                 .map_err(WcolError::from)
@@ -1223,7 +1228,8 @@ impl StreamPoolSession {
                     }
                 }
                 TaskAction::Progress => work += 1,
-                TaskAction::Wait => break,
+                // A growth is the step's spill op (`step`).
+                TaskAction::Wait | TaskAction::Grow => break,
                 TaskAction::Finished => reading.finished = true,
             }
         }
@@ -1362,12 +1368,30 @@ impl StreamPoolSession {
         }
     }
 
+    /// The growth a task that keeps rows waits on, encoded: a top-k's, or a row finaliser's.
+    fn growth(&self) -> Option<&[u8]> {
+        match &self.driver {
+            Driver::Scan(scan) => scan.task.growth(),
+            Driver::Finalise(f) => match &f.input {
+                Input::Rows(rows) => rows.growth(),
+                Input::Merge(_) | Input::Stream(_) => None,
+            },
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::PageCopy(_) => None,
+        }
+    }
+
     pub fn spill_op(&self) -> u8 {
-        self.reduce_task().map_or(0, |task| task.spill.op_code())
+        match self.growth() {
+            Some(_) => crate::transport::spill::SPILL_OP_GROW,
+            None => self.reduce_task().map_or(0, |task| task.spill.op_code()),
+        }
     }
 
     pub fn spill_append_bytes(&self) -> &[u8] {
-        self.reduce_task().map_or(&[], |task| task.spill.plan())
+        match self.growth() {
+            Some(plan) => plan,
+            None => self.reduce_task().map_or(&[], |task| task.spill.plan()),
+        }
     }
 
     /// The part the pending run put uploads: the task's part buffer, or, when the host takes parts
@@ -1394,10 +1418,23 @@ impl StreamPoolSession {
         }
     }
 
+    /// The host ran the waiting op: a reducer's spill op or growth, or the growth of a task
+    /// that keeps rows.
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        self.reduce_task_mut()
-            .ok_or_else(|| WcolError::from("spill on a session that does not spill"))?
-            .complete_spill(ok)
+        let no_spill = || WcolError::from("spill on a session that does not spill");
+        match &mut self.driver {
+            Driver::Reduce(task) => task.complete_spill(ok),
+            Driver::Scan(scan) => scan
+                .task
+                .grown(ok)
+                .map_err(|err| WcolError::msg(err.to_string())),
+            Driver::Finalise(f) => match &mut f.input {
+                Input::Merge(m) => m.reduce.complete_spill(ok),
+                Input::Rows(rows) => rows.grown(ok).map_err(WcolError::from),
+                Input::Stream(_) => Err(no_spill()),
+            },
+            Driver::Echo { .. } | Driver::PageCopy(_) => Err(no_spill()),
+        }
     }
 }
 

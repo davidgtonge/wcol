@@ -31,7 +31,7 @@ use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::RunParts;
+use crate::transport::spill::{Room, RunParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -122,10 +122,9 @@ pub fn task_bytes(
 }
 
 /// What a rows finaliser holds besides its slots that its program bounds: each port's rows
-/// decoded from its slot, at most twice the slot, and its sink's state. Not counted, as its
-/// program does not carry the rows' width (its catalog is empty): the rows a sort or a late
-/// read's join holds until the end past those, and the producers' dictionaries its decoders
-/// keep. A counted run checks them (`docs/native-host.md` section 6).
+/// decoded from its slot, at most twice the slot, and its sink's state. The rows a sort or a
+/// late read's join holds until the end, past those, grow its room by grants ([`Rows`]), as
+/// its program does not carry the rows' width (its catalog is empty).
 fn rows_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
     let decoded = (program.producer_count as usize)
         .checked_mul(slots.input)?
@@ -146,9 +145,12 @@ pub(crate) struct Stream {
     pub(crate) stream: StreamState,
 }
 
-/// A row finaliser: each producer's stream, and the scope its rows leave in.
+/// A row finaliser: each producer's stream, the scope its rows leave in, and the room for the
+/// rows its tail holds, which its host grants as they arrive: it reads no more, and does not
+/// end, until what they need ([`Tail::held`]) fits.
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
+    room: Room,
     /// The (port, scope) the last rows arrived in, and the scope they left in. Producers number
     /// their scopes from their own row groups, so two can send the same scope with different
     /// dictionaries: rows leave in a fresh scope each time the (port, scope) they arrive in
@@ -245,6 +247,7 @@ impl FinaliseTask {
             }
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
+                room: Room::new(0),
                 scope: None,
                 copied: 0,
             }),
@@ -334,6 +337,23 @@ impl Stream {
 }
 
 impl Rows {
+    /// The growth it waits on its host for, encoded: room for the rows its tail holds.
+    pub(crate) fn growth(&self) -> Option<&[u8]> {
+        self.room.asking()
+    }
+
+    /// The host granted the growth asked for, or refused it, which fails the task.
+    pub(crate) fn grown(&mut self, ok: bool) -> Result<(), FinaliseError> {
+        self.room.answer(ok).map_err(FinaliseError::Tail)
+    }
+
+    /// Ask for room for what `tail` holds, if it holds more than its room.
+    fn ask(&mut self, tail: &Tail) {
+        if tail.held() > self.room.bytes() {
+            self.room.ask(tail.held());
+        }
+    }
+
     /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`.
     pub(crate) fn feed(
         &mut self,
@@ -366,6 +386,7 @@ impl Rows {
             rows.rescope(left);
             tail.push(rows)?;
         }
+        self.ask(tail);
         Ok(())
     }
 

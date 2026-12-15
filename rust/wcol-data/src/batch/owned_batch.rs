@@ -63,16 +63,165 @@ impl OwnedColumn {
                 nulls: Vec::new(),
                 dict: dictionary.keep(),
             },
-            WcolColumn::Utf8 { column, .. } => {
+            WcolColumn::Utf8 { column, .. } => Self::empty_utf8(column, rows),
+        }
+    }
+
+    /// No rows yet of `col`'s column as [`Self::empty_like`] makes it, but a dictionary column
+    /// as its entries' plain values, at their width: it holds no dictionary.
+    fn empty_resolved(col: &WcolColumn<'_>, rows: usize) -> Self {
+        let WcolColumn::DictId {
+            column, dictionary, ..
+        } = *col
+        else {
+            return Self::empty_like(col, rows);
+        };
+        let ints = |values| Self::I64 {
+            column,
+            values,
+            nulls: Vec::new(),
+        };
+        let floats = |values| Self::F64 {
+            column,
+            values,
+            nulls: Vec::new(),
+        };
+        match dictionary.as_entries() {
+            Entries::Bools(_) => ints(IntVec::Bools(Vec::new())),
+            Entries::Int32(_) => ints(IntVec::I32(Vec::new())),
+            Entries::Int64(_) => ints(IntVec::I64(Vec::new())),
+            Entries::Float(_) => floats(FloatVec::F32(Vec::new())),
+            Entries::Double(_) => floats(FloatVec::F64(Vec::new())),
+            Entries::Bytes(..) => Self::empty_utf8(column, rows),
+        }
+    }
+
+    fn empty_utf8(column: u32, rows: usize) -> Self {
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0);
+        Self::Utf8 {
+            column,
+            offsets,
+            bytes: Vec::new(),
+            nulls: Vec::new(),
+        }
+    }
+
+    /// Emptied, its room kept, if it already has the layout `like` has, which holds no rows.
+    fn clear_like(&mut self, like: &Self) -> bool {
+        let same = match (&*self, like) {
+            (Self::I64 { values, .. }, Self::I64 { values: to, .. }) => {
+                std::mem::discriminant(values) == std::mem::discriminant(to)
+            }
+            (Self::F64 { values, .. }, Self::F64 { values: to, .. }) => {
+                std::mem::discriminant(values) == std::mem::discriminant(to)
+            }
+            (Self::Utf8 { .. }, Self::Utf8 { .. }) => true,
+            _ => false,
+        };
+        if !same || self.column() != like.column() {
+            return false;
+        }
+        match self {
+            Self::I64 { values, nulls, .. } => {
+                nulls.clear();
+                values.clear();
+            }
+            Self::F64 { values, nulls, .. } => {
+                nulls.clear();
+                values.clear();
+            }
+            Self::Utf8 {
+                offsets,
+                bytes,
+                nulls,
+                ..
+            } => {
+                offsets.clear();
+                offsets.push(0);
+                bytes.clear();
+                nulls.clear();
+            }
+            Self::DictId { .. } => return false,
+        }
+        true
+    }
+
+    /// No rows yet of its column, kind and width, with room for `rows` rows and, a string
+    /// column, `strings` bytes. A dictionary's ids have none: they index one dictionary.
+    fn empty_with(&self, rows: usize, strings: usize) -> Result<Self, String> {
+        let column = self.column();
+        Ok(match self {
+            Self::I64 { values, .. } => Self::I64 {
+                column,
+                values: values.with_capacity(rows),
+                nulls: Vec::with_capacity(rows),
+            },
+            Self::F64 { values, .. } => Self::F64 {
+                column,
+                values: values.with_capacity(rows),
+                nulls: Vec::with_capacity(rows),
+            },
+            Self::Utf8 { .. } => {
                 let mut offsets = Vec::with_capacity(rows + 1);
                 offsets.push(0);
                 Self::Utf8 {
                     column,
                     offsets,
-                    bytes: Vec::new(),
-                    nulls: Vec::new(),
+                    bytes: Vec::with_capacity(strings),
+                    nulls: Vec::with_capacity(rows),
                 }
             }
+            Self::DictId { .. } => return Err("concat of dictionary ids".to_string()),
+        })
+    }
+
+    /// Bytes its buffers take on the heap, and its dictionary's entries, whoever else shares
+    /// them.
+    fn heap_bytes(&self) -> usize {
+        let bytes = |len: usize, width: usize| len * width;
+        match self {
+            Self::I64 { values, nulls, .. } => values.heap_bytes() + nulls.capacity(),
+            Self::F64 { values, nulls, .. } => values.heap_bytes() + nulls.capacity(),
+            Self::DictId {
+                ids, nulls, dict, ..
+            } => {
+                bytes(ids.capacity(), size_of::<u32>())
+                    + nulls.capacity()
+                    + dict.entries.byte_len()
+                    + DICTIONARY_BYTES
+            }
+            Self::Utf8 {
+                offsets,
+                bytes: data,
+                nulls,
+                ..
+            } => bytes(offsets.capacity(), size_of::<u32>()) + data.capacity() + nulls.capacity(),
+        }
+    }
+
+    /// The most a plain copy of its first `rows` rows takes, as a sort or a join makes one:
+    /// eight bytes a value and one a null; a string's offset and its bytes, a dictionary
+    /// string's entry included.
+    fn plain_bytes(&self, rows: usize) -> usize {
+        let strings = rows * (size_of::<u32>() + 1) + size_of::<u32>();
+        match self {
+            Self::I64 { .. } | Self::F64 { .. } => rows * (size_of::<i64>() + 1),
+            Self::DictId {
+                ids, nulls, dict, ..
+            } => match dict.as_entries() {
+                Entries::Bytes(..) => {
+                    let entries = dict.as_entries();
+                    let present = ids.iter().zip(nulls).filter(|(_, &present)| present != 0);
+                    strings
+                        + present
+                            .filter_map(|(&id, _)| entries.bytes(id as usize))
+                            .map(<[u8]>::len)
+                            .sum::<usize>()
+                }
+                _ => rows * (size_of::<i64>() + 1),
+            },
+            Self::Utf8 { bytes, .. } => strings + bytes.len(),
         }
     }
 
@@ -121,6 +270,21 @@ impl OwnedColumn {
             _ => false,
         }
     }
+}
+
+/// What a dictionary holds on the heap besides its entries: its shared vectors' headers.
+const DICTIONARY_BYTES: usize = 128;
+
+/// The most a column's vectors take for its first row, besides a string's bytes: a vector's
+/// least room is 4 values, or 8 of a byte (`RawVec`'s `MIN_NON_ZERO_CAP`), so 32 bytes of
+/// values, 8 of nulls, and two string offsets.
+const LEAST_ROOM_BYTES: usize = 64;
+
+/// How a refill keeps a dictionary column's rows: as ids into its dictionary, or as values.
+#[derive(Clone, Copy)]
+enum Ids {
+    Kept,
+    Resolved,
 }
 
 /// Owned batch for one poll step (local WCOL edge).
@@ -404,6 +568,17 @@ impl OwnedWcolBatch {
     /// `src`'s column at the same place, kind and width, so a batch refilled again and again,
     /// as top-k refills an evicted row's, allocates only as its columns grow.
     pub fn refill_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+        self.refill(src, rows, Ids::Kept)
+    }
+
+    /// This batch's rows become rows `rows` of `src` as [`Self::refill_from`] makes them, but
+    /// each dictionary column's rows as its entries' values: the batch holds no dictionary,
+    /// so it keeps none alive, and it may refill from one lent only for the step.
+    pub fn refill_resolved(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+        self.refill(src, rows, Ids::Resolved)
+    }
+
+    fn refill(&mut self, src: &WcolBatch<'_>, rows: &[usize], ids: Ids) -> Result<(), String> {
         if rows.iter().any(|&row| row >= src.row_count) {
             return Err("gather row out of range".to_string());
         }
@@ -414,16 +589,114 @@ impl OwnedWcolBatch {
         self.columns
             .reserve_exact(src.columns.len() - self.columns.len());
         for (at, col) in src.columns.iter().enumerate() {
+            let empty = || match ids {
+                Ids::Kept => OwnedColumn::empty_like(col, rows.len()),
+                Ids::Resolved => OwnedColumn::empty_resolved(col, rows.len()),
+            };
             match self.columns.get_mut(at) {
                 Some(dest) => {
-                    if !dest.clear_for(col) {
-                        *dest = OwnedColumn::empty_like(col, rows.len());
+                    let cleared = match ids {
+                        Ids::Kept => dest.clear_for(col),
+                        Ids::Resolved => dest.clear_like(&empty()),
+                    };
+                    if !cleared {
+                        *dest = empty();
                     }
                 }
-                None => self.columns.push(OwnedColumn::empty_like(col, rows.len())),
+                None => self.columns.push(empty()),
             }
         }
         self.gather(src, rows)
+    }
+
+    /// The rows of `batches`, in order, in one batch: each column's room is reserved once for
+    /// all of them. Every batch has the first's columns, none a dictionary's ids, and no mask.
+    pub fn concat(batches: &[&OwnedWcolBatch]) -> Result<Self, String> {
+        let mut out = Self::empty();
+        let Some(first) = batches.first() else {
+            return Ok(out);
+        };
+        let rows: usize = batches.iter().map(|batch| batch.row_count).sum();
+        out.dict_scope = first.dict_scope;
+        out.columns.reserve_exact(first.columns.len());
+        for (at, col) in first.columns.iter().enumerate() {
+            let strings: usize = batches
+                .iter()
+                .map(|batch| match batch.columns.get(at) {
+                    Some(OwnedColumn::Utf8 { bytes, .. }) => bytes.len(),
+                    _ => 0,
+                })
+                .sum();
+            out.columns.push(col.empty_with(rows, strings)?);
+        }
+        let (mut views, mut all) = (Vec::new(), Vec::new());
+        for batch in batches {
+            if batch.selection.is_some() {
+                return Err("concat of a masked batch".to_string());
+            }
+            let view = batch.view_with(&mut views);
+            all.clear();
+            all.extend(0..view.row_count);
+            out.gather(&view, &all)?;
+        }
+        Ok(out)
+    }
+
+    /// Bytes its buffers take on the heap, and the dictionaries its columns hold, each in full
+    /// whoever shares it: what holding it keeps alive, at most.
+    pub fn heap_bytes(&self) -> usize {
+        let columns = self.columns.capacity() * size_of::<OwnedColumn>();
+        let mask = self
+            .selection
+            .as_ref()
+            .and_then(SelectionMask::words)
+            .map_or(0, size_of_val);
+        columns
+            + mask
+            + self
+                .columns
+                .iter()
+                .map(OwnedColumn::heap_bytes)
+                .sum::<usize>()
+    }
+
+    /// The most refilling a batch with row `row` of `view` ([`Self::refill_resolved`]) adds
+    /// to its heap: in each column, the column itself, its vectors' least room and the row's
+    /// string.
+    pub fn row_heap_bound(view: &WcolBatch<'_>, row: usize) -> usize {
+        view.columns
+            .iter()
+            .map(|col| {
+                let string = match *col {
+                    WcolColumn::Utf8 {
+                        offsets,
+                        lengths,
+                        bytes,
+                        ..
+                    } => utf8_span(offsets, lengths, bytes, row).len(),
+                    WcolColumn::DictId {
+                        ids, dictionary, ..
+                    } => dictionary
+                        .as_entries()
+                        .bytes(ids[row] as usize)
+                        .map_or(0, <[u8]>::len),
+                    WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => 0,
+                };
+                size_of::<OwnedColumn>() + LEAST_ROOM_BYTES + string
+            })
+            .sum()
+    }
+
+    /// The most a plain copy of its rows takes, as a sort or a late read's join makes one
+    /// ([`OwnedColumn::plain_bytes`]).
+    pub fn plain_bytes(&self) -> usize {
+        let columns = self.columns.len() * size_of::<OwnedColumn>();
+        columns
+            + self
+                .columns
+                .iter()
+                .map(|col| col.plain_bytes(self.row_count))
+                .sum::<usize>()
     }
 
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
@@ -470,6 +743,15 @@ impl OwnedWcolBatch {
                     gather(nulls, present, rows);
                 }
                 (
+                    dest,
+                    WcolColumn::DictId {
+                        ids: from,
+                        nulls: present,
+                        dictionary,
+                        ..
+                    },
+                ) => gather_resolved(dest, from, present, dictionary.as_entries(), rows)?,
+                (
                     OwnedColumn::Utf8 {
                         offsets,
                         bytes,
@@ -488,7 +770,9 @@ impl OwnedWcolBatch {
                     let len: usize = rows.iter().map(|&row| span(row).len()).sum();
                     // The last offset is the largest: if it fits, every one does.
                     u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
-                    bytes.reserve(len);
+                    // Exact: a refilled row's room is what its string needs, as a top-k counts
+                    // it, not a doubling.
+                    bytes.reserve_exact(len);
                     offsets.reserve(rows.len());
                     for &row in rows {
                         bytes.extend_from_slice(span(row));
@@ -558,6 +842,79 @@ impl OwnedWcolBatch {
             columns: out.as_slice(),
         }
     }
+}
+
+/// Append rows `rows` of a dictionary column, `ids` and `present`, to `dest`, a plain column
+/// of its `entries`' kind and width, as their values: a null row's is zero, or empty.
+fn gather_resolved(
+    dest: &mut OwnedColumn,
+    ids: &[u32],
+    present: &[u8],
+    entries: Entries<'_>,
+    rows: &[usize],
+) -> Result<(), String> {
+    let missing = |row: usize| format!("dictionary id {} out of range", ids[row]);
+    let int = |row: usize| match present[row] {
+        0 => Ok(0),
+        _ => entries.int(ids[row] as usize).ok_or_else(|| missing(row)),
+    };
+    let float = |row: usize| match present[row] {
+        0 => Ok(0.0),
+        _ => entries.float(ids[row] as usize).ok_or_else(|| missing(row)),
+    };
+    match (dest, entries) {
+        (
+            OwnedColumn::I64 { values, nulls, .. },
+            Entries::Bools(_) | Entries::Int32(_) | Entries::Int64(_),
+        ) => {
+            for &row in rows {
+                // Each entry fits the width its column was made at for these entries.
+                match values {
+                    IntVec::I64(v) => v.push(int(row)?),
+                    IntVec::I32(v) => v.push(int(row)? as i32),
+                    IntVec::Bools(v) => v.push(int(row)? as u8),
+                }
+            }
+            gather(nulls, present, rows);
+        }
+        (OwnedColumn::F64 { values, nulls, .. }, Entries::Float(_) | Entries::Double(_)) => {
+            for &row in rows {
+                match values {
+                    FloatVec::F64(v) => v.push(float(row)?),
+                    FloatVec::F32(v) => v.push(float(row)? as f32),
+                }
+            }
+            gather(nulls, present, rows);
+        }
+        (
+            OwnedColumn::Utf8 {
+                offsets,
+                bytes,
+                nulls,
+                ..
+            },
+            Entries::Bytes(..),
+        ) => {
+            let span = |row: usize| match present[row] {
+                0 => Ok(&[][..]),
+                _ => entries.bytes(ids[row] as usize).ok_or_else(|| missing(row)),
+            };
+            let mut len = 0usize;
+            for &row in rows {
+                len += span(row)?.len();
+            }
+            u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
+            bytes.reserve_exact(len);
+            offsets.reserve(rows.len());
+            for &row in rows {
+                bytes.extend_from_slice(span(row)?);
+                offsets.push(bytes.len() as u32);
+            }
+            gather(nulls, present, rows);
+        }
+        _ => return Err("gather column type mismatch".to_string()),
+    }
+    Ok(())
 }
 
 /// Offsets and bytes of each row's dictionary string; a null row is empty.
@@ -817,5 +1174,52 @@ mod tests {
             panic!("{:?}", view.columns[0]);
         };
         assert_eq!((values, nulls), (crate::IntValues::I64(&[20]), &[0][..]));
+    }
+
+    /// A resolved refill copies its row out of the row's dictionary, keeping none alive, and
+    /// adds at most the row's bound to the heap; such rows concatenate into one plain batch, in
+    /// the order given, its room exact.
+    #[test]
+    fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
+        let dictionary = DictionaryValues {
+            scope: 1,
+            column: 1,
+            entries: DictEntries::byte_arrays(&[&b"short"[..], b"a longer string"]),
+        };
+        let mut source = OwnedWcolBatch::empty();
+        source.push_i64_column(0, vec![1, 2, 3], vec![1, 0, 1]);
+        source.push_dict_id_column(1, vec![1, 0, 1], vec![1, 1, 0], dictionary);
+        source.push_utf8_column(2, vec![0, 2, 2, 5], b"abcde".to_vec(), vec![1, 1, 1]);
+        source.set_row_count(3).unwrap();
+        let mut columns = Vec::new();
+        let view = source.view_with(&mut columns);
+        let rows: Vec<OwnedWcolBatch> = [2, 0, 1]
+            .into_iter()
+            .map(|row| {
+                let mut kept = OwnedWcolBatch::empty();
+                let before = kept.heap_bytes();
+                kept.refill_resolved(&view, &[row]).unwrap();
+                let grew = kept.heap_bytes() - before;
+                assert!(
+                    grew <= OwnedWcolBatch::row_heap_bound(&view, row),
+                    "row {row}"
+                );
+                kept
+            })
+            .collect();
+        let all = OwnedWcolBatch::concat(&rows.iter().collect::<Vec<_>>()).unwrap();
+
+        let mut want = OwnedWcolBatch::empty();
+        want.push_i64_column(0, vec![3, 1, 2], vec![1, 1, 0]);
+        let strings = b"a longer stringshort".to_vec();
+        want.push_utf8_column(1, vec![0, 0, 15, 20], strings, vec![0, 1, 1]);
+        want.push_utf8_column(2, vec![0, 3, 5, 5], b"cdeab".to_vec(), vec![1, 1, 1]);
+        want.set_row_count(3).unwrap();
+        let (mut got_columns, mut want_columns) = (Vec::new(), Vec::new());
+        assert_eq!(
+            all.view_with(&mut got_columns).columns,
+            want.view_with(&mut want_columns).columns
+        );
+        assert_eq!(all.heap_bytes(), all.plain_bytes());
     }
 }

@@ -8,7 +8,7 @@ use std::mem;
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
-use crate::kernels::topk::TopKOp;
+use crate::kernels::topk::{Offered, TopKOp};
 use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
@@ -24,10 +24,9 @@ use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::row_sink::SINK_BYTES;
-use crate::tasks::scan::program::scanner::{
-    scan_bytes, scan_config, Dictionaries, ScanFooter, Unscannable,
-};
+use crate::tasks::scan::program::scanner::{scan_bytes, scan_config, ScanFooter, Unscannable};
 use crate::transport::port_budget::{port_bytes, Slots, OUTPUT_SLOTS};
+use crate::transport::spill::Room;
 use wcol_aggregate::combine::Combiner;
 use wcol_parquet::footer::Chunk;
 
@@ -49,6 +48,9 @@ pub enum Action {
     Progress,
     /// Nothing can be done until a read the host holds completes.
     Wait,
+    /// Nothing can be done until the host answers the growth the task asks for
+    /// ([`ScanTask::growth`]) with [`ScanTask::grown`].
+    Grow,
     /// Every byte the task sends has been taken.
     Finished,
 }
@@ -118,12 +120,21 @@ enum Phase {
 /// where the program says.
 struct RowOutput {
     columns: ProjectOp,
-    top_k: Option<TopKOp>,
+    top_k: Option<Kept>,
     /// The planned column the top-k's bound filters in the scanner ([`bound_column`]).
     bounded: Option<u32>,
     sink: RowSink,
     /// Room for the program's columns of each batch, as [`ScanTask`]'s for the batch's.
     views: Vec<WcolColumn<'static>>,
+}
+
+/// A top-k, and the room its kept rows may take, which grows as its host grants it.
+struct Kept {
+    op: TopKOp,
+    room: Room,
+    /// The residual filter's mask of the batch the top-k stopped in for room, kept until it
+    /// goes on: fused bits stay in the scanner, and the filter does not run again.
+    selection: Option<SelectionMask>,
 }
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
@@ -217,6 +228,21 @@ impl ScanTask {
                 } = self;
                 let mut views = emptied_views(mem::take(room));
                 let action = 'scan: {
+                    if let Output::Rows(rows) = output {
+                        if rows.growing().is_some() {
+                            break 'scan Ok(Action::Grow);
+                        }
+                        if rows.holding() {
+                            let (batch, fused) = source
+                                .lent(&mut views)
+                                .map_err(ScanTaskError::Scan)?
+                                .ok_or(ScanTaskError::Scan(
+                                    "a held batch is no longer lent".into(),
+                                ))?;
+                            rows.offer(&batch, fused).map_err(ScanTaskError::Scan)?;
+                            break 'scan Ok(Action::Progress);
+                        }
+                    }
                     if let Output::Combine(combines) = output {
                         if combines.holding() {
                             let (batch, fused) = source
@@ -272,6 +298,27 @@ impl ScanTask {
                 Ok(action)
             }
         }
+    }
+
+    /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
+    /// for the rows its top-k keeps. Until it is answered the task does nothing.
+    pub fn growth(&self) -> Option<&[u8]> {
+        match &self.output {
+            Output::Rows(rows) => rows.growing(),
+            Output::Combine(_) => None,
+        }
+    }
+
+    /// The host granted the growth the task asked for, or refused it, which fails the task.
+    pub fn grown(&mut self, ok: bool) -> Result<(), ScanTaskError> {
+        let kept = match &mut self.output {
+            Output::Rows(rows) => rows.top_k.as_mut(),
+            Output::Combine(_) => None,
+        };
+        kept.ok_or_else(|| ScanTaskError::Scan("a growth answered with none asked for".into()))?
+            .room
+            .answer(ok)
+            .map_err(ScanTaskError::Scan)
     }
 
     /// The host's answer to claim `ticket`: a unit's id, or `NO_UNIT`, in 4 bytes.
@@ -488,10 +535,7 @@ pub fn task_bytes(
         ScanOutput::Rows(rows) => {
             let batch_rows = program.batch_rows as usize;
             let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
-            let copy = Dictionaries::Copied.copy_bytes(&footer.footer, config.dictionary_bytes);
-            let row_groups = footer.footer.row_groups.len();
-            row_output_bytes(rows, batch_rows, config.string_bytes, copy, row_groups)
-                .ok_or_else(too_large)?
+            row_output_bytes(rows, batch_rows, config.string_bytes).ok_or_else(too_large)?
         }
         ScanOutput::Combine(_) => 0,
     };
@@ -564,33 +608,32 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
     program + read
 }
 
-/// What a rows output holds besides the scanner's copy of a row group's dictionaries, its
-/// sink's state and its room for its columns' views included. Without a top-k: a batch of
-/// selected rows, copied and staged until its frames are written. With one of `n`: its rows,
-/// each a batch of its own, their sort keys, and the sorted batch it sends at the end, with
-/// their plain strings, each row's at most a batch's (the scanner's `string_bytes`); and the
-/// dictionary copies those rows keep alive, as a copied row keeps its dictionary, at most one
-/// a row group.
-fn row_output_bytes(
-    rows: &Rows,
-    batch_rows: usize,
-    string_bytes: usize,
-    copy: usize,
-    row_groups: usize,
-) -> Option<usize> {
+/// What a rows output holds besides the scanner's, its sink's state and its room for its
+/// columns' views included. Without a top-k: a batch of selected rows, copied and staged
+/// until its frames are written, with their plain strings. With one of `n`: its own
+/// structures ([`TopKOp::bytes_for`]), the batch it answers with no rows, and the room its
+/// rows start with ([`top_k_room`]). Its rows keep no dictionary, so the scanner lends them
+/// (`ScanOutput::dictionaries`), and rows longer than its room grow it by grants.
+fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Option<usize> {
     let columns = rows.columns.len();
     let held = match &rows.top_k {
         None => rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?,
         Some(top) => {
             let n = usize::try_from(top.n).ok()?;
-            let kept = rows_bytes(n.checked_add(1)?, n.checked_mul(3)?, columns)?;
-            let strings = n.checked_mul(2)?.checked_mul(string_bytes)?;
-            let dictionaries = n.min(row_groups).checked_mul(copy)?;
-            kept.checked_add(strings)?.checked_add(dictionaries)?
+            TopKOp::bytes_for(n, top.keys.len())?
+                .checked_add(rows_bytes(1, 0, columns)?)?
+                .checked_add(top_k_room(n, columns)?)?
         }
     };
     held.checked_add(SINK_BYTES)?
         .checked_add(views_bytes(columns))
+}
+
+/// The room a top-k of `n` rows of `columns` columns starts with, in its scan's floor: the
+/// rows with no strings, each a batch of its own, kept and copied once at the end. A top-k
+/// whose rows need more asks its host as it keeps them ([`Offered::Needs`]).
+fn top_k_room(n: usize, columns: usize) -> Option<usize> {
+    rows_bytes(n, n, columns)?.checked_mul(2)
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a
@@ -616,13 +659,7 @@ fn take(
     timings.filter += since(started);
     let started = tick();
     let taken = match output {
-        Output::Rows(rows) => {
-            let selected = match &residual {
-                Some(mask) => mask.words(),
-                None => fused_words,
-            };
-            rows.take(batch, selected)
-        }
+        Output::Rows(rows) => rows.take(batch, fused_words, residual),
         Output::Combine(combines) => combines.begin(batch, fused_words, residual),
     };
     timings.build += since(started);
@@ -964,7 +1001,13 @@ impl RowOutput {
                     .collect::<Result<Vec<_>, _>>()?;
                 let n =
                     usize::try_from(top.n).map_err(|_| format!("top-k {} does not fit", top.n))?;
-                Ok(TopKOp::new(keys, n))
+                let room = top_k_room(n, rows.columns.len())
+                    .ok_or_else(|| format!("top-k {n} does not fit"))?;
+                Ok(Kept {
+                    op: TopKOp::new(keys, n),
+                    room: Room::new(room),
+                    selection: None,
+                })
             })
             .transpose()
             .map_err(ScanTaskError::Open)?;
@@ -982,25 +1025,64 @@ impl RowOutput {
     /// The top-k's bound on its planned column, for the scanner to drop the rows that fail it.
     fn bound(&self) -> Option<Predicate> {
         let column = self.bounded?;
-        let mut bound = self.top_k.as_ref()?.bound()?;
+        let mut bound = self.top_k.as_ref()?.op.bound()?;
         bound.set_column(column);
         Some(bound)
     }
 
-    /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all without):
-    /// to the top-k, which copies those it keeps, or copied once and queued as frames.
-    fn take(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<(), String> {
-        let mut columns = emptied_views(mem::take(&mut self.views));
-        let view = self.columns.select(batch, &mut columns)?;
-        let kept = match self.top_k.as_mut() {
-            Some(top_k) => top_k.push_batch(&view, selected).map(|()| None),
-            None => OwnedWcolBatch::from_view(&view, selected).map(Some),
-        };
-        self.views = emptied_views(columns);
-        match kept? {
-            Some(rows) => self.send(rows),
-            None => Ok(()),
+    /// The growth the top-k waits for, encoded.
+    fn growing(&self) -> Option<&[u8]> {
+        self.top_k.as_ref()?.room.asking()
+    }
+
+    /// Whether the top-k stopped in the lent batch for room, and goes on in it.
+    fn holding(&self) -> bool {
+        self.top_k.as_ref().is_some_and(|kept| kept.op.resuming())
+    }
+
+    /// The program's columns of `batch`'s rows that `residual` or else `fused` keeps (mask
+    /// words; all without): to the top-k, which copies those it keeps, or copied once and
+    /// queued as frames.
+    fn take(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        fused: Option<&[u32]>,
+        residual: Option<SelectionMask>,
+    ) -> Result<(), String> {
+        match self.top_k.as_mut() {
+            Some(kept) => {
+                kept.selection = residual;
+                self.offer(batch, fused)
+            }
+            None => {
+                let selected = residual.as_ref().map_or(fused, SelectionMask::words);
+                let mut columns = emptied_views(mem::take(&mut self.views));
+                let rows = self
+                    .columns
+                    .select(batch, &mut columns)
+                    .and_then(|view| OwnedWcolBatch::from_view(&view, selected));
+                self.views = emptied_views(columns);
+                self.send(rows?)
+            }
         }
+    }
+
+    /// Offer `batch`'s selected rows to the top-k, from where it stopped in it if it did: it
+    /// stops again, asking its host for room, where a row it keeps needs more than it has.
+    fn offer(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> Result<(), String> {
+        let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
+        let selected = kept.selection.as_ref().map_or(fused, SelectionMask::words);
+        let mut columns = emptied_views(mem::take(&mut self.views));
+        let offered = self
+            .columns
+            .select(batch, &mut columns)
+            .and_then(|view| kept.op.push_batch(&view, selected, kept.room.bytes()));
+        self.views = emptied_views(columns);
+        match offered? {
+            Offered::All => kept.selection = None,
+            Offered::Needs(bytes) => kept.room.ask(bytes),
+        }
+        Ok(())
     }
 
     /// The top-k's rows, if any, then the end of every stream.
@@ -1008,7 +1090,7 @@ impl RowOutput {
         if let Some(batch) = self
             .top_k
             .as_mut()
-            .map(TopKOp::finish)
+            .map(|kept| kept.op.finish())
             .transpose()?
             .flatten()
         {

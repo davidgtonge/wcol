@@ -1109,6 +1109,48 @@ fn a_row_finalisers_floor_is_its_slots_and_the_rows_it_decodes() {
     );
 }
 
+/// A sort holds its rows until the end, past a row finaliser's floor: it asks its host for
+/// room for them before it reads on, room for the two copies the sort makes included, and the
+/// task fails if the host refuses.
+#[test]
+fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() {
+    use super::{FinaliseError, RowPort, Rows};
+    use crate::transport::spill::{decode_grow, Room};
+    let bytes = row_batches(|b, r| (b * 300 + r) as i64);
+    let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
+    for granted in [true, false] {
+        let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+        let mut rows = Rows {
+            ports: vec![RowPort::Waiting],
+            room: Room::new(0),
+            scope: None,
+            copied: 0,
+        };
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        rows.feed(0, first, &mut tail).unwrap();
+        let held = tail.held();
+        let plan = decode_grow(rows.growth().expect("held rows ask for room")).unwrap();
+        assert!(plan.extra_bytes >= held as u64, "{plan:?} for {held}");
+        let mut ingress = RowBatchWcsIngress::new();
+        ingress.feed(first).unwrap();
+        let batches = ingress.take_batches();
+        let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes();
+        assert_eq!(held, batches.iter().map(hold).sum::<usize>());
+        match granted {
+            true => {
+                rows.grown(true).unwrap();
+                assert_eq!(rows.growth(), None);
+                rows.feed(0, rest, &mut tail).unwrap();
+                assert!(rows.end(0, &mut tail).unwrap());
+            }
+            false => {
+                let error = rows.grown(false).unwrap_err();
+                assert!(matches!(&error, FinaliseError::Tail(why) if why.contains("refused")));
+            }
+        }
+    }
+}
+
 /// A late read's row-id column in these tests.
 const ROW_ID: u32 = 9;
 

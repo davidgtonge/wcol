@@ -25,6 +25,72 @@ impl GrowPlan {
     }
 }
 
+/// The least a [`Room`] grows by, so a task keeping many rows asks its host once in a while,
+/// not once a row.
+const ROOM_STEP: u64 = 64 << 10;
+
+/// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
+/// as a reducer's table grows: a top-k's kept rows, or the rows a row finaliser's sort or join
+/// holds. Rows have nowhere to spill, so a refused growth fails the task: memory stays bounded
+/// and counted, but a run may be refused while it runs, not only before it opens.
+#[derive(Debug)]
+pub(crate) struct Room {
+    /// What the task may keep: its floor's part, and each growth granted.
+    bytes: u64,
+    /// The growth asked for and its encoded plan, until the host answers.
+    asking: Option<(u64, Vec<u8>)>,
+}
+
+impl Room {
+    /// The room its floor gives a task: `bytes`.
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self {
+            bytes: bytes as u64,
+            asking: None,
+        }
+    }
+
+    /// What the task may keep: `usize::MAX` past what an address holds.
+    pub(crate) fn bytes(&self) -> usize {
+        usize::try_from(self.bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Ask the host for room to keep `needs` bytes, and at least [`ROOM_STEP`] more. Extra:
+    /// the task keeps it until it ends.
+    pub(crate) fn ask(&mut self, needs: usize) {
+        let extra = (needs as u64)
+            .saturating_sub(self.bytes)
+            .max(ROOM_STEP)
+            .next_multiple_of(ROOM_STEP);
+        let plan = GrowPlan {
+            extra_bytes: extra,
+            temporary_bytes: 0,
+        };
+        self.asking = Some((extra, encode_grow(plan)));
+    }
+
+    /// The growth the host has yet to answer, encoded ([`decode_grow`]).
+    pub(crate) fn asking(&self) -> Option<&[u8]> {
+        self.asking.as_ref().map(|(_, plan)| plan.as_slice())
+    }
+
+    /// The host granted the growth asked for, or refused it, which fails the task.
+    pub(crate) fn answer(&mut self, ok: bool) -> Result<(), String> {
+        let (extra, _) = self
+            .asking
+            .take()
+            .ok_or("a growth answered with none asked for")?;
+        if !ok {
+            return Err(format!(
+                "the host refused {extra} more bytes for the rows the task keeps, past its {}",
+                self.bytes
+            ));
+        }
+        self.bytes = self.bytes.saturating_add(extra);
+        Ok(())
+    }
+}
+
 pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
     [plan.extra_bytes, plan.temporary_bytes]
         .iter()

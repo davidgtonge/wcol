@@ -131,6 +131,33 @@ impl IntVec {
         Ok(())
     }
 
+    /// None yet, at this width, with room for `rows`.
+    pub fn with_capacity(&self, rows: usize) -> Self {
+        match self {
+            Self::I64(_) => Self::I64(Vec::with_capacity(rows)),
+            Self::I32(_) => Self::I32(Vec::with_capacity(rows)),
+            Self::Bools(_) => Self::Bools(Vec::with_capacity(rows)),
+        }
+    }
+
+    /// Emptied, its room kept.
+    pub fn clear(&mut self) {
+        match self {
+            Self::I64(v) => v.clear(),
+            Self::I32(v) => v.clear(),
+            Self::Bools(v) => v.clear(),
+        }
+    }
+
+    /// Bytes its room takes on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::I64(v) => v.capacity() * size_of::<i64>(),
+            Self::I32(v) => v.capacity() * size_of::<i32>(),
+            Self::Bools(v) => v.capacity(),
+        }
+    }
+
     /// Emptied, its room kept, if it is of `values`' width; untouched if not.
     pub fn clear_for(&mut self, values: IntValues<'_>) -> bool {
         match (self, values) {
@@ -199,6 +226,27 @@ impl FloatVec {
             _ => return Err("float columns of different widths".to_string()),
         }
         Ok(())
+    }
+
+    pub fn with_capacity(&self, rows: usize) -> Self {
+        match self {
+            Self::F64(_) => Self::F64(Vec::with_capacity(rows)),
+            Self::F32(_) => Self::F32(Vec::with_capacity(rows)),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match self {
+            Self::F64(v) => v.clear(),
+            Self::F32(v) => v.clear(),
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::F64(v) => v.capacity() * size_of::<f64>(),
+            Self::F32(v) => v.capacity() * size_of::<f32>(),
+        }
     }
 
     /// Emptied, its room kept, if it is of `values`' width; untouched if not.

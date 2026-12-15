@@ -1,17 +1,26 @@
 //! Bounded top-k over the same row order as [`sort_rows`](super::sort::sort_rows).
 //!
 //! The operator keeps the best `n` rows. A bounded `n` does not use the full-sort byte budget.
+//! A kept row is copied out of its dictionaries, so it keeps none alive and may come from a
+//! batch whose dictionaries are lent only for its step. What kept rows hold is measured, and
+//! kept only within the room its caller gives it: past that, the operator stops and says how
+//! much it needs ([`Offered::Needs`]), for its caller's host to grant.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::kernels::sort::{cmp_sort_presence, sort_rows, RowSortKey};
 use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
 };
 use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
+
+use crate::kernels::sort::{cmp_sort_presence, RowSortKey};
+
+/// What kept rows may need at once, as a multiple of what they hold: the rows, and the one
+/// sorted batch [`TopKOp::finish`] copies them into before it lets them go.
+const HELD_COPIES: usize = 2;
 
 pub struct TopKOp {
     keys: Vec<RowSortKey>,
@@ -22,6 +31,21 @@ pub struct TopKOp {
     empty: Option<OwnedWcolBatch>,
     heap: BinaryHeap<HeapItem>,
     seq: u64,
+    /// Bytes the kept rows and their keys hold on the heap ([`slot_bytes`]).
+    held: usize,
+    /// The row of the batch being offered to offer next: set when the operator stopped for
+    /// room, so the same batch offered again goes on from it.
+    resume: Option<usize>,
+}
+
+/// How far offering a batch got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offered {
+    /// Every row was offered.
+    All,
+    /// A row to keep needs this much room, past what was given: offer the same batch again,
+    /// with at least that much, and it goes on from that row.
+    Needs(usize),
 }
 
 impl TopKOp {
@@ -33,11 +57,13 @@ impl TopKOp {
             empty: None,
             heap: BinaryHeap::new(),
             seq: 0,
+            held: 0,
+            resume: None,
         }
     }
 
-    /// The best `n` rows of `batches`, in sort order. `n == 0` is an empty batch with the
-    /// input schema once any batch has been seen.
+    /// The best `n` rows of `batches`, in sort order, with no bound on their room. `n == 0`
+    /// is an empty batch with the input schema once any batch has been seen.
     pub fn take(
         keys: Vec<RowSortKey>,
         n: usize,
@@ -47,7 +73,7 @@ impl TopKOp {
         for batch in batches {
             let mut col_view = Vec::new();
             let selected = batch.selection_mask().and_then(SelectionMask::words);
-            op.push_batch(&batch.view_with(&mut col_view), selected)?;
+            op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX)?;
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".to_string())
@@ -56,17 +82,19 @@ impl TopKOp {
 
 impl TopKOp {
     /// Offer the rows `selected` selects, mask words of `view`'s rows, or all of them without;
-    /// the rows kept are copied, one at a time.
+    /// the rows kept are copied, one at a time, while what they need at once, the rows and
+    /// their sorted copy at the end, fits `room` bytes.
     pub fn push_batch(
         &mut self,
         view: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-    ) -> Result<(), String> {
+        room: usize,
+    ) -> Result<Offered, String> {
         if self.empty.is_none() {
             self.empty = Some(empty_like(view)?);
         }
         if self.n == 0 {
-            return Ok(());
+            return Ok(Offered::All);
         }
         let key_columns = self
             .keys
@@ -78,36 +106,63 @@ impl TopKOp {
                     .ok_or_else(|| format!("topk column {} was not decoded", key.column))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for row in 0..view.row_count {
+        for row in self.resume.take().unwrap_or(0)..view.row_count {
             if selected.is_none_or(|words| is_set(words, row)) {
-                self.offer(view, &key_columns, row)?;
+                if let Some(needs) = self.offer(view, &key_columns, row, room)? {
+                    self.resume = Some(row);
+                    return Ok(Offered::Needs(needs));
+                }
             }
         }
-        Ok(())
+        Ok(Offered::All)
     }
 
-    /// Keep `row` if it is among the best `n` so far. A row is compared where it lies; only a
-    /// kept row's key and cells are copied, into the key and batch of the row it evicts.
+    /// Whether it stopped in a batch for room, and goes on in it when offered it again.
+    pub fn resuming(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    /// What a top-k of `n` rows on `keys` keys holds besides its kept rows: its vectors of
+    /// rows and of heap items, each at most twice `n` as it grows, and each row's key.
+    pub fn bytes_for(n: usize, keys: usize) -> Option<usize> {
+        let piece = keys.checked_mul(size_of::<Piece>())?;
+        let row = size_of::<OwnedWcolBatch>() + size_of::<HeapItem>() + piece;
+        n.checked_mul(2)?.checked_mul(row)
+    }
+
+    /// Keep `row` if it is among the best `n` so far and what it needs fits `room`; the
+    /// room it needs if not. A row is compared where it lies; only a kept row's key and
+    /// cells are copied, into the key and batch of the row it evicts.
     fn offer(
         &mut self,
         view: &WcolBatch<'_>,
         key_columns: &[&WcolColumn<'_>],
         row: usize,
-    ) -> Result<(), String> {
-        let (slot, mut parts) = if self.rows.len() < self.n {
-            self.rows.push(OwnedWcolBatch::empty());
-            (self.rows.len() - 1, Vec::with_capacity(self.keys.len()))
-        } else {
+        room: usize,
+    ) -> Result<Option<usize>, String> {
+        let evicts = self.rows.len() >= self.n;
+        if evicts {
             let worst = self.heap.peek().expect("heap holds n rows");
             // A row tied with the worst on every key arrived after it, so it loses too.
             if cmp_row(key_columns, row, &worst.parts)? != Ordering::Less {
-                return Ok(());
+                return Ok(None);
             }
+        }
+        let grows = OwnedWcolBatch::row_heap_bound(view, row) + key_bytes(key_columns, row)?;
+        let needs = HELD_COPIES * (self.held + grows);
+        if needs > room {
+            return Ok(Some(needs));
+        }
+        let (slot, mut parts) = if evicts {
             let HeapItem { slot, parts, .. } = self.heap.pop().expect("heap holds n rows");
             (slot, parts)
+        } else {
+            self.rows.push(OwnedWcolBatch::empty());
+            (self.rows.len() - 1, Vec::with_capacity(self.keys.len()))
         };
+        let before = slot_bytes(&self.rows[slot], &parts);
         // An evicted row's batch is refilled where it lies, its columns' room kept.
-        self.rows[slot].refill_from(view, &[row])?;
+        self.rows[slot].refill_resolved(view, &[row])?;
         for (at, (col, &key)) in key_columns.iter().zip(&self.keys).enumerate() {
             let part = cell_part(col, row)?;
             match parts.get_mut(at) {
@@ -118,13 +173,14 @@ impl TopKOp {
                 }),
             }
         }
+        self.held = self.held - before + slot_bytes(&self.rows[slot], &parts);
         self.heap.push(HeapItem {
             parts,
             seq: self.seq,
             slot,
         });
         self.seq += 1;
-        Ok(())
+        Ok(None)
     }
 
     /// A predicate every row it could still keep passes, once it keeps `n`: the first key at
@@ -157,20 +213,42 @@ impl TopKOp {
     }
 
     /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
-    /// `None` if no batch came. The kept rows go into the answer: none is kept after.
+    /// `None` if no batch came. The kept rows are copied once into the answer, the heap's
+    /// order being the sort's, ties in arrival order; none is kept after.
     pub fn finish(&mut self) -> Result<Option<OwnedWcolBatch>, String> {
         if self.rows.is_empty() {
             return Ok(self.empty.clone());
         }
-        let mut items: Vec<HeapItem> = self.heap.drain().collect();
-        items.sort_by_key(|item| item.seq);
-        let kept: Vec<OwnedWcolBatch> = items
-            .iter()
-            .map(|item| std::mem::take(&mut self.rows[item.slot]))
-            .collect();
+        let items = std::mem::take(&mut self.heap).into_sorted_vec();
+        let kept: Vec<&OwnedWcolBatch> = items.iter().map(|item| &self.rows[item.slot]).collect();
+        let sorted = OwnedWcolBatch::concat(&kept)?;
         self.rows.clear();
-        sort_rows(&kept, &self.keys).map(Some)
+        self.held = 0;
+        Ok(Some(sorted))
     }
+}
+
+/// What a kept row's batch and its key's cells hold on the heap.
+fn slot_bytes(row: &OwnedWcolBatch, parts: &[Piece]) -> usize {
+    let cells: usize = parts
+        .iter()
+        .map(|piece| match &piece.cell {
+            Cell::Bytes(bytes) => bytes.capacity(),
+            Cell::Null | Cell::Int(_) | Cell::Float(_) => 0,
+        })
+        .sum();
+    row.heap_bytes() + cells
+}
+
+/// The string bytes of `row`'s key cells, which a kept row copies besides its columns.
+fn key_bytes(key_columns: &[&WcolColumn<'_>], row: usize) -> Result<usize, String> {
+    key_columns.iter().try_fold(0, |sum, col| {
+        Ok(sum
+            + match cell_part(col, row)? {
+                Part::Bytes(bytes) => bytes.len(),
+                Part::Null | Part::Int(_) | Part::Float(_) => 0,
+            })
+    })
 }
 
 fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {
@@ -230,6 +308,8 @@ impl Cell {
     fn set(&mut self, part: Part<'_>) {
         if let (Cell::Bytes(bytes), Part::Bytes(from)) = (&mut *self, part) {
             bytes.clear();
+            // Exact, as a kept row's room is counted.
+            bytes.reserve_exact(from.len());
             bytes.extend_from_slice(from);
             return;
         }

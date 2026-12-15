@@ -22,6 +22,14 @@ use crate::tasks::row_sink::RowSink;
 pub(crate) struct Tail {
     steps: Vec<Step>,
     pub(crate) sink: RowSink,
+    /// What the rows a sort or join holds need at once ([`hold_bytes`]), until they go.
+    held: usize,
+}
+
+/// What holding `batch` until the end needs: the batch, its dictionaries included, and the
+/// two plain copies a sort or a join makes of its rows before it lets them go.
+fn hold_bytes(batch: &OwnedWcolBatch) -> usize {
+    batch.heap_bytes() + 2 * batch.plain_bytes()
 }
 
 enum Step {
@@ -57,6 +65,7 @@ impl Tail {
         let mut tail = Self {
             steps: Vec::with_capacity(steps.len()),
             sink: RowSink::rows(slot_bytes),
+            held: 0,
         };
         for step in steps {
             match step {
@@ -109,12 +118,21 @@ impl Tail {
         self.push_from(0, batch)
     }
 
+    /// What the rows a sort or join holds need at once, for its task to have granted before
+    /// it reads on: past its floor, which counts only a slot's rows as they pass.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+
     /// Run `batch` through the steps from `first` into the sink, until a sort holds it. No step
     /// or sink is given an empty batch.
     fn push_from(&mut self, first: usize, mut batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
         for step in &mut self.steps[first..] {
             if batch.row_count() == 0 {
                 return Ok(());
+            }
+            if matches!(step, Step::Sort { .. } | Step::RowsById { .. }) {
+                self.held += hold_bytes(&batch);
             }
             match step.take(batch).map_err(FinaliseError::Tail)? {
                 Some(rows) => batch = rows,

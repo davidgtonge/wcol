@@ -514,13 +514,16 @@ fail first at an end gone (`Slot::take_task`,
   - a scan task: `scan::task::task_bytes`: its source, its program's row-group chunks and the
     footer it reads them by (`source_bytes`: 48 KiB for one column of full hits' 226 row
     groups, 76 KiB for two), `scan_bytes`, its combiner's `bytes_for` and keying workspace
-    (`combine::keying_bytes`) or its row output's rows, a top-k's and the dictionary copies
-    they keep included (`row_output_bytes`), and its output slots;
+    (`combine::keying_bytes`) or its row output's rows (`row_output_bytes`), and its output
+    slots. A top-k's floor is its own structures and room for its rows with no strings
+    (`top_k_room`); it copies each row it keeps out of its dictionaries, so the scanner lends
+    them rather than copying them, and asks a grant when its rows' strings outgrow its room;
   - the finaliser: `finalise::task_bytes`, a merging one's reducer floored as a reducer's, a
     rows one's rows decoded from its slots and its sink (`rows_held_bytes`), and its slots.
-    A rows finaliser's program does not carry its rows' width, so no floor counts the rows a
-    sort or a late read's join holds past those, or the producers' dictionaries its decoders
-    keep: the counted run checks them.
+    A rows finaliser's program does not carry its rows' width, so the rows a sort or a late
+    read's join holds past those, and the two copies it makes of them at the end, are
+    granted as they arrive (`Tail::held`): it reads on only once they fit.
+  Rows have nowhere to spill, so a refused grant for them fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
@@ -593,6 +596,8 @@ row on the subsets, the worst spiller) is the case to measure first.
     spill run's put, commit and read: no new channel, accessor or Wasm export. Its payload is
     the two sizes. The host completes it ok, granted, or not, refused, which reaches the
     reducer as `Event::Refused`. Permanent and temporary bytes stay separate throughout.
+    A top-k scan and a rows finaliser send the same op, with no temporary bytes, for the rows
+    they keep (`spill::Room`), and the host grants it as it grants a reducer's.
 - **How it runs:**
   1. **Floors are reserved at open,** as above. A plan whose floors exceed the budget is a
      typed error. The rest of the budget is the pool.
@@ -1234,8 +1239,8 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
    Objects; `wcol::native_job` and the `native_run` command run a JSON job.
    `run_native::check_budget` sums each task's floor before any opens: a scan's new
-   `scan::task::task_bytes` (scanner, combine tables, slots; a rows output's batch and top-k
-   rows allocate on top), a reducer's and a finaliser's `task_bytes`. The floors overstated
+   `scan::task::task_bytes` (scanner, combine tables, slots, a rows output's batch and
+   top-k), a reducer's and a finaliser's `task_bytes`. The floors overstated
    what tasks open with, by up to 10 times on 500k at four workers (Q8: 521 MiB of floors, a
    56 MiB measured peak), so a budget set from them refused jobs that fit. **Settled in stage
    6:** a reducer's floor is its table at its opening size, what lets it spill, and its table

@@ -322,6 +322,7 @@ mod tests {
                     copy.complete_read(ticket, vec![byte; read.length as usize])
                         .unwrap();
                 }
+                Action::Grow => panic!("a page copy keeps no rows"),
                 Action::Finished => return (out, asked),
             }
         }

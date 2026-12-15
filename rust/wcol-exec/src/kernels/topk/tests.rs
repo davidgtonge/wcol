@@ -54,7 +54,8 @@ fn offered(keys: &[RowSortKey], n: usize, batches: &[OwnedWcolBatch]) -> TopKOp 
     let mut op = TopKOp::new(keys.to_vec(), n);
     for batch in batches {
         let mut room = Vec::new();
-        op.push_batch(&batch.view_with(&mut room), None).unwrap();
+        op.push_batch(&batch.view_with(&mut room), None, usize::MAX)
+            .unwrap();
     }
     op
 }
@@ -165,7 +166,7 @@ fn rows_the_bound_drops_are_never_kept() {
             });
             dropped += view.row_count - kept;
             offered_rows += view.row_count;
-            bounded.push_batch(&view, words).unwrap();
+            bounded.push_batch(&view, words, usize::MAX).unwrap();
         }
         let every = offered(&keys, n, &batches).finish().unwrap();
         let got = bounded.finish().unwrap();
@@ -178,5 +179,31 @@ fn rows_the_bound_drops_are_never_kept() {
     assert!(
         dropped * 4 > offered_rows,
         "the bound dropped {dropped} of {offered_rows} rows"
+    );
+}
+
+/// A top-k stops at the row it cannot keep in its room, saying what it needs; offered the same
+/// batch again with that room, it goes on from that row, and keeps the rows it would have kept
+/// with room to spare.
+#[test]
+fn a_top_k_short_of_room_stops_and_goes_on_from_the_same_row() {
+    let ids: Vec<i64> = (0..40).collect();
+    let firsts: Vec<_> = ids.iter().map(|id| Some(id * 7 % 40)).collect();
+    let rows = [batch(&ids, &firsts, &[None; 40])];
+    let keys = [key(1, false, false)];
+    let mut op = TopKOp::new(keys.to_vec(), 10);
+    let (mut room, mut asks) = (0, 0);
+    let mut columns = Vec::new();
+    let view = rows[0].view_with(&mut columns);
+    while let Offered::Needs(needs) = op.push_batch(&view, None, room).unwrap() {
+        assert!(needs > room, "{needs} past {room}");
+        assert!(op.resuming());
+        (room, asks) = (needs, asks + 1);
+    }
+    assert!(asks >= 10, "each row kept grows its room: {asks} asks");
+    let every = offered(&keys, 10, &rows).finish().unwrap();
+    assert_eq!(
+        op.finish().unwrap().as_ref().map(ids_of),
+        every.as_ref().map(ids_of)
     );
 }

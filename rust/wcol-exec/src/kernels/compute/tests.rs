@@ -103,11 +103,13 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
             },
         ),
     ];
-    let mut computing = Computing::open(&exprs, &[0, 1, 2], 4).unwrap();
+    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
     computing.fill(&batch, None).unwrap();
-    let mut room = Vec::new();
-    let lent = computing.lend(&batch, &mut room).unwrap();
-    let got: Vec<_> = lent.columns[3..].iter().map(ints).collect();
+    let got: Vec<_> = computing
+        .with(&batch, |lent| {
+            Ok(lent.columns[3..].iter().map(ints).collect())
+        })
+        .unwrap();
     let (some, none) = (Some, None::<i64>);
     assert_eq!(
         got,
@@ -120,10 +122,11 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
             vec![some(3_600), some(0), none, some(7_320)],
         ]
     );
-    let WcolColumn::DictId { dictionary, .. } = lent.columns[7] else {
-        panic!("a text column's length keeps its dictionary's ids");
-    };
-    assert_eq!(dictionary.id(), (7, 14, 4));
+    let derived = computing.with(&batch, |lent| match lent.columns[7] {
+        WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id()),
+        _ => Err("a text column's length keeps its dictionary's ids".into()),
+    });
+    assert_eq!(derived.unwrap(), (7, 14, 4));
 }
 
 /// An integer sum is checked at its column's width on the rows a filter keeps, not on the
@@ -151,14 +154,13 @@ fn an_overflow_fails_only_on_a_kept_row() {
             delta: -1,
         },
     )];
-    let mut computing = Computing::open(&exprs, &[0, 1, 2], 4).unwrap();
+    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
     // Row 0 overflows INT32; row 2 would, but it is NULL.
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(error.contains("row 0"), "{error}");
     computing.fill(&batch, Some(&[0b1110])).unwrap();
-    let mut room = Vec::new();
-    let lent = computing.lend(&batch, &mut room).unwrap();
-    assert_eq!(ints(&lent.columns[3])[1..], [Some(4), None, Some(0)]);
+    let sums = computing.with(&batch, |lent| Ok(ints(&lent.columns[3])));
+    assert_eq!(sums.unwrap()[1..], [Some(4), None, Some(0)]);
 }
 
 /// A computed column's input is read, or computed before it, and its id is new.
@@ -174,9 +176,9 @@ fn a_computed_column_reads_only_what_comes_before_it() {
         ),
         computed(6, ColumnExpr::Constant(0)),
     ];
-    assert!(Computing::open(&later, &[0], 8).is_err());
+    assert!(Computing::open(&later, |id| id == 0, 8).is_err());
     let taken = [computed(0, ColumnExpr::Constant(0))];
-    assert!(Computing::open(&taken, &[0], 8).is_err());
+    assert!(Computing::open(&taken, |id| id == 0, 8).is_err());
 }
 
 #[test]

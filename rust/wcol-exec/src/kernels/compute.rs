@@ -4,8 +4,10 @@
 //! entry, its rows keeping their ids: entries that become equal stay apart in the dictionary,
 //! and a group is found by its value, never by its id.
 
+use std::mem;
 use std::sync::Arc;
 
+use wcol_data::emptied_views;
 use wcol_data::mask::for_each_set;
 
 use wcol_data::{
@@ -21,6 +23,8 @@ const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
 /// A scan's computed columns, in the order each may read the ones before it.
 pub struct Computing {
     columns: Vec<Column>,
+    /// Room for a batch's views with the computed ones, kept across batches.
+    room: Vec<WcolColumn<'static>>,
 }
 
 struct Column {
@@ -54,21 +58,25 @@ enum Held {
 }
 
 impl Computing {
-    /// Open `computed` over a scan that reads `read` columns, for batches of up to `batch_rows`
-    /// rows: each input must be a read column or a computed column before it, and each id
-    /// new.
-    pub fn open(computed: &[Computed], read: &[u32], batch_rows: usize) -> Result<Self, String> {
+    /// Open `computed` over a scan that reads the columns `read` says, for batches of up to
+    /// `batch_rows` rows: each input must be a read column or a computed column before it,
+    /// and each id new.
+    pub fn open(
+        computed: &[Computed],
+        read: impl Fn(u32) -> bool,
+        batch_rows: usize,
+    ) -> Result<Self, String> {
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
         for Computed { id, expr } in computed {
             if *expr == ColumnExpr::RowId {
                 return Err(format!("row id {id} is the source's to fill"));
             }
-            if read.contains(id) || columns.iter().any(|column| column.id == *id) {
+            if read(*id) || columns.iter().any(|column| column.id == *id) {
                 return Err(format!("computed column {id} is already a column"));
             }
             let input = match expr.input() {
                 None => Input::Nothing,
-                Some(from) if read.contains(&from) => Input::Read(from),
+                Some(from) if read(from) => Input::Read(from),
                 Some(from) => Input::Computed(
                     columns
                         .iter()
@@ -93,11 +101,10 @@ impl Computing {
                 held: Held::Plain,
             });
         }
-        Ok(Self { columns })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.columns.is_empty()
+        Ok(Self {
+            columns,
+            room: Vec::new(),
+        })
     }
 
     pub fn computes(&self, id: u32) -> bool {
@@ -145,23 +152,35 @@ impl Computing {
         Ok(())
     }
 
-    /// `batch`'s columns and then the computed ones [`Self::fill`] wrote for it, in `room`.
-    pub fn lend<'v, 'a>(
-        &'a self,
-        batch: &WcolBatch<'a>,
-        room: &'v mut Vec<WcolColumn<'a>>,
-    ) -> Result<WcolBatch<'v>, String> {
-        room.reserve_exact(batch.columns.len() + self.columns.len());
-        room.extend_from_slice(batch.columns);
-        for at in 0..self.columns.len() {
-            room.push(view(&self.columns, at, batch)?);
-        }
-        Ok(WcolBatch {
-            row_count: batch.row_count,
-            dict_scope: batch.dict_scope,
-            columns: room,
-        })
+    /// `f` of `batch` with the computed columns [`Self::fill`] last wrote for it after its own.
+    pub fn with<T>(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut room = emptied_views(mem::take(&mut self.room));
+        let result = lend(&self.columns, batch, &mut room).and_then(|batch| f(&batch));
+        self.room = emptied_views(room);
+        result
     }
+}
+
+/// `batch`'s columns and then `columns`', in `room`.
+fn lend<'v, 'a>(
+    columns: &'a [Column],
+    batch: &WcolBatch<'a>,
+    room: &'v mut Vec<WcolColumn<'a>>,
+) -> Result<WcolBatch<'v>, String> {
+    room.reserve_exact(batch.columns.len() + columns.len());
+    room.extend_from_slice(batch.columns);
+    for at in 0..columns.len() {
+        room.push(view(columns, at, batch)?);
+    }
+    Ok(WcolBatch {
+        row_count: batch.row_count,
+        dict_scope: batch.dict_scope,
+        columns: room,
+    })
 }
 
 fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> Result<WcolColumn<'a>, String> {

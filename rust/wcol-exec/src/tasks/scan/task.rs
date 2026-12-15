@@ -91,10 +91,9 @@ pub struct ScanTask {
     /// Room for a lent batch's column views, built in it for each batch the scan lends and
     /// each forwarding write: allocated once, the floor counting it ([`views_bytes`]).
     views: Vec<WcolColumn<'static>>,
-    /// The program's computed columns besides its row ids, which the source fills, and room
-    /// for a batch's views with them.
-    computing: Computing,
-    computed_views: Vec<WcolColumn<'static>>,
+    /// The program's computed columns besides its row ids, which the source fills: boxed, so
+    /// a scan that computes none holds one pointer.
+    computing: Option<Box<Computing>>,
 }
 
 /// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
@@ -171,10 +170,16 @@ impl ScanTask {
                     .map_err(ScanTaskError::Combine)?,
             )),
         };
-        let mut read = source.planned_columns().to_vec();
-        read.extend(program.row_id());
-        let computing = Computing::open(&computed_after_filter(program)?, &read, batch_rows)
-            .map_err(ScanTaskError::Open)?;
+        let after = computed_after_filter(program)?;
+        let computing = if after.is_empty() {
+            None
+        } else {
+            let (planned, row_id) = (source.planned_columns(), program.row_id());
+            let read = |id: u32| planned.contains(&id) || row_id == Some(id);
+            let computing =
+                Computing::open(&after, read, batch_rows).map_err(ScanTaskError::Open)?;
+            Some(Box::new(computing))
+        };
         let filter = if program.filter.is_empty() {
             None
         } else {
@@ -188,11 +193,10 @@ impl ScanTask {
             if !fused.specs.is_empty() || fused.rows.is_some() {
                 source.set_fusion(fused).map_err(ScanTaskError::Open)?;
             }
-            if let Some(predicate) = split
-                .remaining
-                .iter()
-                .find(|predicate| computing.computes(predicate.column()))
-            {
+            if let Some(predicate) = split.remaining.iter().find(|predicate| {
+                let column = predicate.column();
+                computing.as_ref().is_some_and(|c| c.computes(column))
+            }) {
                 return Err(ScanTaskError::Open(format!(
                     "a filter on computed column {}",
                     predicate.column()
@@ -221,7 +225,6 @@ impl ScanTask {
             residual_rows: 0,
             views: Vec::new(),
             computing,
-            computed_views: Vec::new(),
         })
     }
 
@@ -249,7 +252,6 @@ impl ScanTask {
                     residual_rows,
                     views: room,
                     computing,
-                    computed_views,
                 } = self;
                 let mut views = emptied_views(mem::take(room));
                 let action = 'scan: {
@@ -264,10 +266,8 @@ impl ScanTask {
                                 .ok_or(ScanTaskError::Scan(
                                     "a held batch is no longer lent".into(),
                                 ))?;
-                            with_computed(&batch, computing, computed_views, |batch| {
-                                rows.offer(batch, fused)
-                            })
-                            .map_err(ScanTaskError::Scan)?;
+                            with_computed(&batch, computing, |batch| rows.offer(batch, fused))
+                                .map_err(ScanTaskError::Scan)?;
                             break 'scan Ok(Action::Progress);
                         }
                     }
@@ -282,10 +282,8 @@ impl ScanTask {
                             // The filter is not run again: residual bits are kept, fused bits
                             // stay pinned in the scanner, and computations before `active`
                             // have already consumed this batch.
-                            with_computed(&batch, computing, computed_views, |batch| {
-                                combines.feed(batch, fused)
-                            })
-                            .map_err(ScanTaskError::Scan)?;
+                            with_computed(&batch, computing, |batch| combines.feed(batch, fused))
+                                .map_err(ScanTaskError::Scan)?;
                             break 'scan Ok(Action::Progress);
                         }
                     }
@@ -308,8 +306,7 @@ impl ScanTask {
                             if filter.is_some() {
                                 *residual_rows += batch.row_count as u64;
                             }
-                            let computed = (&mut *computing, &mut *computed_views);
-                            take(&batch, fused, filter.as_mut(), computed, timings, output)?;
+                            take(&batch, fused, filter.as_mut(), computing, timings, output)?;
                             Ok(Action::Progress)
                         }
                         Next::Stepped => Ok(Action::Progress),
@@ -688,7 +685,7 @@ fn take(
     batch: &WcolBatch<'_>,
     fused_words: Option<&[u32]>,
     filter: Option<&mut BatchFilter>,
-    (computing, computed_views): (&mut Computing, &mut Vec<WcolColumn<'static>>),
+    computing: &mut Option<Box<Computing>>,
     timings: &mut Timings,
     output: &mut Output,
 ) -> Result<(), ScanTaskError> {
@@ -704,37 +701,34 @@ fn take(
     };
     timings.filter += since(started);
     let started = tick();
-    let selected = residual
-        .as_ref()
-        .and_then(SelectionMask::words)
-        .or(fused_words);
-    let taken = computing.fill(batch, selected).and_then(|()| {
-        with_computed(batch, computing, computed_views, |batch| match output {
-            Output::Rows(rows) => rows.take(batch, fused_words, residual),
-            Output::Combine(combines) => combines.begin(batch, fused_words, residual),
-        })
+    if let Some(computing) = computing.as_mut() {
+        let selected = residual
+            .as_ref()
+            .and_then(SelectionMask::words)
+            .or(fused_words);
+        computing
+            .fill(batch, selected)
+            .map_err(ScanTaskError::Scan)?;
+    }
+    let taken = with_computed(batch, computing, |batch| match output {
+        Output::Rows(rows) => rows.take(batch, fused_words, residual),
+        Output::Combine(combines) => combines.begin(batch, fused_words, residual),
     });
     timings.build += since(started);
     taken.map_err(ScanTaskError::Scan)
 }
 
-/// `f` of `batch` with the columns `computing` last filled for it, in `room`: of `batch`
-/// itself when it computes none, so a scan that computes nothing pays one check a batch.
+/// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the
+/// scan computes none, so it pays one check a batch.
 fn with_computed<T>(
     batch: &WcolBatch<'_>,
-    computing: &Computing,
-    room: &mut Vec<WcolColumn<'static>>,
+    computing: &mut Option<Box<Computing>>,
     f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    if computing.is_empty() {
-        return f(batch);
+    match computing {
+        None => f(batch),
+        Some(computing) => computing.with(batch, f),
     }
-    let mut views = emptied_views(mem::take(room));
-    let result = computing
-        .lend(batch, &mut views)
-        .and_then(|batch| f(&batch));
-    *room = emptied_views(views);
-    result
 }
 
 /// The columns a scan computes after its filter: all but its row ids, which its source

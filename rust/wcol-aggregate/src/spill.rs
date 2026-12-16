@@ -521,25 +521,33 @@ fn order_by_partition(r: &mut Reducer, split: Split) {
 /// Group `id`'s digit at `split`, and when it splits by group, the hash of its group part: from
 /// the hash it carries, or for a group part or past the first half's levels from its unpacked
 /// key.
+#[inline]
 fn partition_of(t: &GroupTable, s: &Schema, id: usize, split: Split) -> (usize, Option<u64>) {
-    let mut unpacked = [0; MAX_FIXED];
     let (hash, group) = match (split.by, split.level) {
         (By::Key, ..=HALF) => (t.hash(id), None),
-        (By::Key, _) => (
-            key::rehash(s.packing().unpack(t.key(id), &mut unpacked)),
-            None,
-        ),
-        (By::Group, level) => {
+        (By::Group, ..=HALF) => {
             let hash = group_hash(s, t.key(id));
-            let digits = match level <= HALF {
-                true => hash,
-                false => key::rehash(group_of(s, t.key(id), &mut unpacked)),
-            };
-            (digits, Some(hash))
+            (hash, Some(hash))
         }
+        _ => rehashed(s, t.key(id), split.by),
     };
     let level = u32::from((split.level - 1) % HALF + 1);
     (((hash as u32) >> (32 - BITS * level)) as usize % FAN, group)
+}
+
+/// Past the first half's levels, a second hash of the key `stored`, or of its group part when it
+/// splits by group, and the group part's hash. Out of line: the first half's levels, which most
+/// groups take, unpack nothing, so they never clear a key-sized buffer.
+#[inline(never)]
+fn rehashed(s: &Schema, stored: &[u8], by: By) -> (u64, Option<u64>) {
+    let mut unpacked = [0; MAX_FIXED];
+    match by {
+        By::Key => (key::rehash(s.packing().unpack(stored, &mut unpacked)), None),
+        By::Group => (
+            key::rehash(group_of(s, stored, &mut unpacked)),
+            Some(group_hash(s, stored)),
+        ),
+    }
 }
 
 /// The partition of the group at `written` in `ws.order`.

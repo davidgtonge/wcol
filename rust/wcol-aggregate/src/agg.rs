@@ -18,9 +18,10 @@
 
 use core::ops::Range;
 
+use crate::arena::{self, Arena, Slot};
 #[cfg(test)]
 use crate::bytes::copy_short;
-use crate::sketch::{self, Arena, Slot};
+use crate::sketch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agg {
@@ -105,7 +106,7 @@ pub fn merge_row(
             growth += sketch::growth(arena, slot(d), sketch_in(s, sketches));
         }
     }
-    if growth > sketch::room(arena) {
+    if growth > arena::room(arena) {
         return Err(AggError::Full);
     }
     for (agg, span) in spans(aggs) {
@@ -136,7 +137,7 @@ pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
 /// the state is empty, whose slot is stale.
 pub fn sketch_in<'a>(w: &[u64], bytes: &'a [u8]) -> &'a [u8] {
     match slot(w) {
-        Some(slot) => sketch::get(bytes, slot),
+        Some(slot) => arena::get(bytes, slot),
         None => &sketch::EMPTY,
     }
 }
@@ -156,7 +157,7 @@ pub fn row_sketches<'a>(
 pub fn locate_sketches(aggs: &[Agg], row: &mut [u64], bytes: &[u8], from: usize) {
     let mut at = from;
     for (_, span) in spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch) {
-        let len = sketch::len(&bytes[at..]);
+        let len = arena::len(&bytes[at..]);
         row[span.start + 1] = Slot::of(at..at + len).word();
         at += len;
     }
@@ -175,11 +176,11 @@ pub fn copy_sketches(
     row: &mut [u64],
     from: &[u8],
     to: &mut Arena,
-) -> Result<(), sketch::Full> {
+) -> Result<(), arena::Full> {
     for (_, span) in spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch) {
         let w = &mut row[span];
         if let Some(slot) = slot(w) {
-            w[1] = sketch::copy(to, sketch::get(from, slot))?.word();
+            w[1] = arena::copy(to, arena::get(from, slot))?.word();
         }
     }
     Ok(())

@@ -1475,8 +1475,8 @@ mod tests {
     use crate::testutil::hll::Hll;
 
     use super::*;
+    use crate::arena::Slot;
     use crate::pack::CANONICAL;
-    use crate::sketch::Slot;
     use crate::testutil::{open, upsert, Groups, Rng};
 
     #[test]

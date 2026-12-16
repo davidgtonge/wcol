@@ -7,10 +7,10 @@ use core::ops::Range;
 pub mod hll;
 
 use crate::agg::{self, Agg, AggError};
+use crate::arena::Slot;
 use crate::columns::{Layout, Widths};
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{AggSpec, Schema};
-use crate::sketch::Slot;
 use crate::table::{self, Batch, Consumed, GroupTable};
 use crate::ConfigError;
 

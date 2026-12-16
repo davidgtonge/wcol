@@ -41,11 +41,11 @@
 //! overlap instead of following one another.
 
 use crate::agg::AggError;
+use crate::arena::Arena;
 use crate::bytes::{copy_short, le_u64};
 use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
 use crate::frame::put_keyed;
 use crate::pack::{Fixed, Packing};
-use crate::sketch::Arena;
 use crate::{regrow, vec_with, ConfigError, Invalid};
 
 pub(crate) struct GroupTable {
@@ -1579,7 +1579,7 @@ mod tests {
         values.for_each(|v| hll.insert_i64(v));
         let mut sketch = Vec::new();
         hll.encode(&mut sketch);
-        let slot = crate::sketch::Slot::of(0..sketch.len());
+        let slot = crate::arena::Slot::of(0..sketch.len());
         (key(k), [1, 1, slot.word()], sketch)
     }
 

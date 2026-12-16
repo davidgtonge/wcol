@@ -1,6 +1,5 @@
-//! The HyperLogLog sketch of `approx_count_distinct`: its encoding, merged in place, its
-//! estimate, and the arena that holds a holder's sketches
-//! ([sparse sketches](../docs/sparse-sketches.md)). Precision is fixed at 14 bits (16,384
+//! The HyperLogLog sketch of `approx_count_distinct`: its encoding, merged in place in its
+//! holder's [`Arena`], and its estimate ([sparse sketches](../docs/sparse-sketches.md)). Precision is fixed at 14 bits (16,384
 //! registers, about 0.8% standard error) so that sketches from any worker merge.
 //!
 //! A sketch is sparse (tag [`SPARSE`], a `u32` count, then 3-byte `(register u16, rank u8)`
@@ -12,8 +11,8 @@
 //! Sketches here are valid: decoding checks what arrives (every rank at most [`MAX_RANK`](crate::agg::MAX_RANK)),
 //! and [`merge`] keeps them so.
 //!
-//! An [`Arena`] allocates by bumping. A sketch that outgrows its slot moves to a new one,
-//! sparse capacities doubling, and the old slot is abandoned until [`Arena::clear`]. A sparse
+//! A sketch that outgrows its slot moves to a new one, sparse capacities doubling, and the old
+//! slot is abandoned until [`Arena::clear`]. A sparse
 //! slot holds fewer than twice its sketch's entries, and the entries of the slots a sketch
 //! abandoned sum to less than its current slot's. So an arena holds less than four times its
 //! live sketches' bytes, plus each abandoned slot's 5-byte head: [`SLACK`] a sketch. (Doubling
@@ -21,8 +20,8 @@
 //! [`Arena::new`].
 
 use crate::agg::{MAX_RANK, REGISTERS};
+use crate::arena::{bump, get, room, Arena, Full, Slot};
 use crate::bytes::le_u32;
-use crate::{filled, ConfigError};
 
 pub const SPARSE: u8 = 0;
 pub const DENSE: u8 = 1;
@@ -108,41 +107,6 @@ fn put_entries(sketch: &mut [u8], n: usize) {
     sketch[1..HEAD].copy_from_slice(&(n as u32).to_le_bytes());
 }
 
-/// Where a sketch lies in its holder's bytes, and the bytes it may grow into there. A row holds
-/// it as one word ([`Slot::word`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slot {
-    at: u32,
-    capacity: u32,
-}
-
-impl Slot {
-    /// The sketch in `range` of its holder's bytes, which a `u32` reaches (a frame's payload, a
-    /// run group's sketches): nothing to grow into.
-    pub fn of(range: core::ops::Range<usize>) -> Self {
-        Self {
-            at: range.start as u32,
-            capacity: range.len() as u32,
-        }
-    }
-
-    pub fn word(self) -> u64 {
-        u64::from(self.at) | u64::from(self.capacity) << 32
-    }
-
-    pub fn from_word(word: u64) -> Self {
-        Self {
-            at: word as u32,
-            capacity: (word >> 32) as u32,
-        }
-    }
-
-    /// The bytes of its holder the slot spans.
-    pub fn range(self) -> core::ops::Range<usize> {
-        self.at as usize..self.at as usize + self.capacity as usize
-    }
-}
-
 /// Whether `sketch` is exactly one sketch: a known tag, a sparse count at most [`SPARSE_MAX`]
 /// with its entries in register order and ranks at least 1, and every rank at most
 /// [`MAX_RANK`], as this module keeps them.
@@ -172,12 +136,6 @@ pub fn is_valid(sketch: &[u8]) -> bool {
     }
 }
 
-/// The sketch at `slot` in its holder's `bytes`.
-pub fn get(bytes: &[u8], slot: Slot) -> &[u8] {
-    let bytes = &bytes[slot.at as usize..][..slot.capacity as usize];
-    &bytes[..len(bytes)]
-}
-
 /// The distinct count `sketch` estimates: the standard estimator, with the small-range
 /// correction while registers are still empty. It sums in register order, so
 /// the estimate is the same to the bit wherever it is taken.
@@ -204,53 +162,6 @@ pub fn estimate(sketch: &[u8]) -> f64 {
     match raw <= 2.5 * m && zeros > 0 {
         true => m * (m / f64::from(zeros)).ln(),
         false => raw,
-    }
-}
-
-/// The arena has no room for a merge's new slot. Nothing was changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Full;
-
-/// A holder's sketches: bytes and how many are used, allocated by bumping.
-pub struct Arena {
-    bytes: Box<[u8]>,
-    used: usize,
-}
-
-impl Arena {
-    /// `len` bytes, every slot's offset and capacity fitting a `u32`.
-    pub fn new(len: usize) -> Result<Self, ConfigError> {
-        u32::try_from(len).map_err(|_| ConfigError::TooLarge)?;
-        Ok(Self {
-            bytes: filled(len, 0)?,
-            used: 0,
-        })
-    }
-
-    /// Lengthen to `len` bytes, every slot where it was. `len` must fit a `u32`, as in
-    /// [`Arena::new`].
-    pub(crate) fn grow(&mut self, len: usize) -> Result<(), ConfigError> {
-        u32::try_from(len).map_err(|_| ConfigError::TooLarge)?;
-        crate::lengthen(&mut self.bytes, len, 0)
-    }
-
-    /// Abandon every slot.
-    pub fn clear(&mut self) {
-        self.used = 0;
-    }
-
-    pub fn used(&self) -> usize {
-        self.used
-    }
-
-    /// The bytes its slots are in.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.used]
-    }
-
-    /// Bytes [`Arena::new`] allocates.
-    pub fn capacity(&self) -> usize {
-        self.bytes.len()
     }
 }
 
@@ -293,7 +204,7 @@ fn plan(arena: &Arena, dst: Option<Slot>, src: &[u8]) -> Plan {
         (_, DENSE) => Plan::Dense,
         _ => match union(d, src) {
             n if n > SPARSE_MAX => Plan::Dense,
-            n if at(n) <= slot.capacity as usize => Plan::InPlace(slot, n),
+            n if at(n) <= slot.capacity() => Plan::InPlace(slot, n),
             n => Plan::Sparse(entries_for(n)),
         },
     }
@@ -312,11 +223,6 @@ pub fn growth(arena: &Arena, dst: Option<Slot>, src: &[u8]) -> usize {
     plan(arena, dst, src).bytes()
 }
 
-/// Bytes left in `arena`.
-pub fn room(arena: &Arena) -> usize {
-    arena.bytes.len() - arena.used
-}
-
 /// Merge `src` into the sketch at `dst` (`None`: none yet), returning where the result lies:
 /// in `dst`'s slot, or in a new one, abandoning `dst`'s. Fails, changing nothing, when the
 /// arena has no room for a new slot ([`growth`]).
@@ -325,14 +231,13 @@ pub fn merge(arena: &mut Arena, dst: Option<Slot>, src: &[u8]) -> Result<Slot, F
     if plan.bytes() > room(arena) {
         return Err(Full);
     }
-    let place = |slot: Slot| slot.at as usize..(slot.at + slot.capacity) as usize;
     match plan {
         Plan::Raise(slot) => {
-            raise(&mut arena.bytes[place(slot)][1..DENSE_BYTES], src);
+            raise(&mut arena.bytes[slot.range()][1..DENSE_BYTES], src);
             return Ok(slot);
         }
         Plan::InPlace(slot, n) => {
-            merge_back(&mut arena.bytes[place(slot)], src, n);
+            merge_back(&mut arena.bytes[slot.range()], src, n);
             return Ok(slot);
         }
         Plan::Sparse(_) | Plan::Dense => {}
@@ -352,24 +257,6 @@ pub fn merge(arena: &mut Arena, dst: Option<Slot>, src: &[u8]) -> Result<Slot, F
         }
     }
     Ok(bump(arena, plan.bytes()))
-}
-
-/// Copy `src` into a new slot of exactly its length, for a holder that only collects sketches
-/// or starts a group afresh. Fails, changing nothing, when the arena has no room.
-pub fn copy(arena: &mut Arena, src: &[u8]) -> Result<Slot, Full> {
-    if src.len() > room(arena) {
-        return Err(Full);
-    }
-    arena.bytes[arena.used..][..src.len()].copy_from_slice(src);
-    Ok(bump(arena, src.len()))
-}
-
-/// Take the next `len` bytes of `arena` as a slot.
-fn bump(arena: &mut Arena, len: usize) -> Slot {
-    // The arena's length fits a `u32` (`Arena::new`), so its offsets and slots do.
-    let slot = Slot::of(arena.used..arena.used + len);
-    arena.used += len;
-    slot
 }
 
 /// The first of `d`'s entries in `from..end` whose register is at least `r` (`end` if none), by
@@ -771,14 +658,5 @@ mod tests {
         let slot = merge(&mut a, None, &EMPTY).unwrap();
         assert_eq!(get(a.bytes(), slot), &EMPTY[..]);
         assert_eq!(len(&EMPTY), EMPTY.len());
-    }
-
-    #[test]
-    #[cfg(target_pointer_width = "64")]
-    fn an_arena_past_u32_is_too_large() {
-        assert_eq!(
-            Arena::new(u32::MAX as usize + 1).map(drop),
-            Err(ConfigError::TooLarge)
-        );
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::sketch;
 use crate::testutil::Rng;
 
 const MAX_KEY: usize = 40;

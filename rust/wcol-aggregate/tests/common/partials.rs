@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::arena::Slot;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::{Packing, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
 use wcol_aggregate::sketch;
-use wcol_aggregate::sketch::Slot;
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_predicate::float_key::{canonical_f64, float_key, key_to_f64};

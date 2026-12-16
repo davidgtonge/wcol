@@ -33,11 +33,12 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
+use crate::arena::{self, Arena, Slot};
 use crate::bytes::{copy_short, le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
 use crate::raw;
 use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
-use crate::sketch::{self, Arena, Slot};
+use crate::sketch;
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
 
@@ -266,7 +267,7 @@ pub fn stage(
     (key, hash): (&[u8], u64),
     row: &[u64],
     sketches: &[u8],
-) -> Result<bool, sketch::Full> {
+) -> Result<bool, arena::Full> {
     // A frame's first group puts its key first, whatever slice the workspace held before: a
     // rebuild's decoded slices start where they lie in their block.
     if n == 0 {

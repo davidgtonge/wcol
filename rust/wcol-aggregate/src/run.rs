@@ -40,8 +40,8 @@
 
 use core::ops::Range;
 
+use crate::arena;
 use crate::bytes::{le_u32, le_u64};
-use crate::sketch;
 
 /// How a segment frames its keys: each the same length, or each its own, at most `max` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,9 +302,7 @@ fn framed(b: &[u8], shape: Shape, n: usize) -> bool {
 fn sketches_framed(bytes: &[u8], count: usize) -> bool {
     let mut at = 0;
     for _ in 0..count {
-        let len = bytes
-            .get(at..at + sketch::HEAD)
-            .and_then(sketch::framed_len);
+        let len = bytes.get(at..at + arena::HEAD).and_then(arena::framed_len);
         match len {
             Some(len) => at += len,
             None => return false,

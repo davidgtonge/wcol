@@ -88,7 +88,7 @@ mod tests {
             contribute(&s, present, &mut row);
             match &mut group {
                 Some(group) => {
-                    let mut none = crate::sketch::Arena::new(0).unwrap();
+                    let mut none = crate::arena::Arena::new(0).unwrap();
                     merge_row(s.aggs(), group, &mut none, &row, &[]).unwrap()
                 }
                 None => group = Some(row),

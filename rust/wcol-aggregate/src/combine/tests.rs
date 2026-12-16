@@ -3,10 +3,11 @@ use std::ops::Range;
 
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
+use crate::arena::Slot;
 use crate::frame::{decode_rows, open};
 use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
-use crate::sketch::{self, Slot};
+use crate::sketch;
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::{Batch, Consumed};
 use crate::testutil::{self, row_of, spec, upsert, Groups, Rng};

@@ -21,8 +21,9 @@ use core::ops::Range;
 use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
+use crate::arena::{self, Arena};
 use crate::bytes::le_u64;
-use crate::sketch::{self, Arena};
+use crate::sketch;
 use crate::table::States;
 use crate::{regrow, vec_with, ConfigError};
 
@@ -980,7 +981,7 @@ impl Columns {
                 }
                 growth += sketch::growth(arena, agg::slot(w), &sketch::of_value(v));
             }
-            if growth > sketch::room(arena) {
+            if growth > arena::room(arena) {
                 return Ok(i);
             }
             for (c, input) in sketched() {
@@ -1207,7 +1208,7 @@ fn merge_words(
                 growth += sketch::growth(arena, agg::slot(d), agg::sketch_in(s, sketches));
             }
         }
-        if growth > sketch::room(arena) {
+        if growth > arena::room(arena) {
             return Ok(i);
         }
         for (c, agg, w) in words() {

@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agg;
+pub mod arena;
 mod bypass;
 mod bytes;
 mod columns;
@@ -58,6 +59,7 @@ pub mod table;
 mod testutil;
 
 use agg::AggError;
+use arena::Arena;
 use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
@@ -65,7 +67,6 @@ use frame::DecodeError;
 pub use key::{Fold, Layout};
 pub use schema::{canonical_key_hash, key_hash};
 use schema::{Keys, Schema};
-use sketch::Arena;
 pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,

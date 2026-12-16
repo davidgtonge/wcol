@@ -29,6 +29,14 @@ pub enum ColumnExpr {
     MinuteOfHour { seconds: u32 },
     /// The bytes of a text column.
     ByteLength { text: u32 },
+    /// A text column with the first match of `pattern` replaced by `replacement`, as DuckDB's
+    /// `REGEXP_REPLACE` (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a
+    /// backslash. A value with no match is itself.
+    RegexpReplace {
+        text: u32,
+        pattern: String,
+        replacement: String,
+    },
     /// `CASE WHEN when THEN then ELSE otherwise END` of text: `then`'s value where every
     /// predicate holds, else `otherwise`, NULL when there is none. A predicate on NULL does
     /// not hold.
@@ -53,7 +61,7 @@ impl ColumnExpr {
             Self::RowId | Self::Constant(_) => None,
             Self::AddInt { column, .. } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::ByteLength { text } => Some(text),
+            Self::ByteLength { text } | Self::RegexpReplace { text, .. } => Some(text),
             Self::Case { then, .. } => Some(then),
         }
     }
@@ -69,10 +77,10 @@ impl ColumnExpr {
             .chain(tested.iter().map(Predicate::column))
     }
 
-    /// What its rows are: text for a `CASE`, else integers.
+    /// What its rows are: text for a replacement or a `CASE`, else integers.
     pub fn kind(&self) -> ColumnKind {
         match self {
-            Self::Case { .. } => ColumnKind::Text,
+            Self::RegexpReplace { .. } | Self::Case { .. } => ColumnKind::Text,
             Self::RowId
             | Self::Constant(_)
             | Self::AddInt { .. }
@@ -90,6 +98,7 @@ const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
+const REGEXP_REPLACE: u8 = 7;
 
 pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     push_var(out, u64::from(computed.id));
@@ -115,6 +124,16 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
             push_var(out, u64::from(text));
+        }
+        ColumnExpr::RegexpReplace {
+            text,
+            pattern,
+            replacement,
+        } => {
+            out.push(REGEXP_REPLACE);
+            push_var(out, u64::from(*text));
+            push_str(out, pattern);
+            push_str(out, replacement);
         }
         ColumnExpr::Case {
             when,
@@ -156,6 +175,11 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
         },
+        REGEXP_REPLACE => ColumnExpr::RegexpReplace {
+            text: read_var_u32(cur)?,
+            pattern: read_str(cur)?,
+            replacement: read_str(cur)?,
+        },
         CASE => ColumnExpr::Case {
             when: read_var_list(cur, decode_predicate)?,
             then: read_var_u32(cur)?,
@@ -168,4 +192,46 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         _ => return Err(LogicalWireError::UnknownTag),
     };
     Ok(Computed { id, expr })
+}
+
+#[cfg(test)]
+mod tests {
+    use wcol_predicate::{CmpOp, Literal};
+
+    use super::*;
+
+    /// Text expressions cross the wire whole.
+    #[test]
+    fn text_expressions_round_trip() {
+        let exprs = [
+            ColumnExpr::RegexpReplace {
+                text: 3,
+                pattern: r"^https?://([^/]+)/.*$".into(),
+                replacement: r"\1".into(),
+            },
+            ColumnExpr::Case {
+                when: vec![Predicate::Compare {
+                    column: 1,
+                    op: CmpOp::Eq,
+                    value: Literal::Int(0),
+                }],
+                then: 3,
+                otherwise: Some(String::new()),
+            },
+            ColumnExpr::Case {
+                when: Vec::new(),
+                then: 2,
+                otherwise: None,
+            },
+        ];
+        for (id, expr) in (7..).zip(exprs) {
+            let computed = Computed { id, expr };
+            let mut wire = Vec::new();
+            encode_computed(&computed, &mut wire);
+            let mut cur = &wire[..];
+            assert_eq!(decode_computed(&mut cur).unwrap(), computed);
+            assert!(cur.is_empty());
+            assert!(decode_computed(&mut &wire[..wire.len() - 1]).is_err());
+        }
+    }
 }

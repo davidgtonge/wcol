@@ -13,6 +13,7 @@ wcol-predicate = { path = "../wcol-predicate" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 # The Parquet concat's footer.
 compact-parquet-thrift = "0.4.0"
+regex-lite = "0.1.9"
 
 [features]
 default = []

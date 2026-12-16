@@ -967,8 +967,17 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
-- A text column is computed from a text column of the table (`kernels/compute/text.rs`):
-  `CASE WHEN p THEN text ELSE 'literal' END` (Q39), one `WHEN`, its predicates a
+- A text column is computed from a text column of the table (`kernels/compute/text.rs`).
+  `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's
+  RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value
+  itself), with the `regex-lite` crate compiled once when the scan opens. A pattern
+  `regex-lite` cannot compile, the case-insensitive flag (it folds ASCII case alone), and a
+  rewrite naming a group the pattern lacks are refused when planned. Over a dictionary the
+  entries are replaced once a dictionary and the rows keep their ids, so entries that become
+  equal stay apart and grouping goes by value. Over plain rows only the rows the filter
+  keeps are replaced; a batch's buffer is sized for the most the rewrite can write (each
+  group at most the value, the rewrite's own bytes once a row).
+  `CASE WHEN p THEN text ELSE 'literal' END` (Q39) takes one `WHEN`, its predicates a
   conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
   (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter
   keeps; each row then takes its `THEN` value where the mask holds, else the `ELSE`, NULL

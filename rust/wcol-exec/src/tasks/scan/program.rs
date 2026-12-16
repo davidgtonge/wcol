@@ -133,6 +133,11 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
 
 fn expr_bytes(expr: &ColumnExpr) -> usize {
     match expr {
+        ColumnExpr::RegexpReplace {
+            pattern,
+            replacement,
+            ..
+        } => pattern.len() + replacement.len(),
         ColumnExpr::Case {
             when, otherwise, ..
         } => {

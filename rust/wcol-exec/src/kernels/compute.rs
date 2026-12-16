@@ -19,6 +19,7 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::row_id::{row_id, RowPosition};
 
 mod text;
+pub use text::{Growth, Replace};
 use text::{Text, TextView};
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
@@ -108,6 +109,11 @@ impl Computing {
                 return Err(format!("text column {id} reads a column the scan does not"));
             }
             let kind = match expr {
+                ColumnExpr::RegexpReplace {
+                    pattern,
+                    replacement,
+                    ..
+                } => Kind::Text(Box::new(Text::replace(pattern, replacement, batch_rows)?)),
                 ColumnExpr::Case {
                     when, otherwise, ..
                 } => Kind::Text(Box::new(Text::case(
@@ -142,8 +148,9 @@ impl Computing {
     /// `text_bytes` of a text column's values: each column's rows, and the dictionary it
     /// derives from its input's. The scanner charges a dictionary of `n` entries at least
     /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
-    /// integer entry takes 8, and a `CASE` copies its input's and adds its `ELSE`. A `CASE`'s
-    /// predicates hold a byte for each entry of their columns' dictionaries.
+    /// integer entry takes 8, a replaced text entry the most its replacement writes and 4,
+    /// and a `CASE` copies its input's and adds its `ELSE`. A `CASE`'s predicates hold a byte
+    /// for each entry of their columns' dictionaries.
     pub fn bytes_for(
         computed: &[Computed],
         batch_rows: usize,
@@ -154,6 +161,8 @@ impl Computing {
         let entries = dictionary_bytes / 4;
         let ints = batch_rows * (size_of::<i64>() + 1);
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
+        let most =
+            |growth: Growth, len: usize, rows: usize| growth.most(len, rows).unwrap_or(usize::MAX);
         computed
             .iter()
             .map(|column| match &column.expr {
@@ -164,6 +173,12 @@ impl Computing {
                 | ColumnExpr::Constant(_)
                 | ColumnExpr::AddInt { .. }
                 | ColumnExpr::TruncMinute { .. } => ints,
+                ColumnExpr::RegexpReplace { replacement, .. } => {
+                    let growth = Growth::of(replacement);
+                    let rows = most(growth, text_bytes, batch_rows);
+                    let derived = most(growth, dictionary_bytes, entries);
+                    texts.saturating_add(rows.max(derived.saturating_add(dictionary)))
+                }
                 ColumnExpr::Case {
                     when, otherwise, ..
                 } => {
@@ -293,6 +308,7 @@ fn view<'a>(
                 bytes,
                 nulls,
             },
+            TextView::Replaced { dictionary } => dict(input()?, dictionary),
             TextView::Chosen { ids, dictionary } => dict((ids, nulls), dictionary),
         },
     })
@@ -336,7 +352,9 @@ impl Ints {
                 self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
             }
             (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
-            (ColumnExpr::Case { .. }, _) => Err(format!("computed column {id} is text")),
+            (ColumnExpr::RegexpReplace { .. } | ColumnExpr::Case { .. }, _) => {
+                Err(format!("computed column {id} is text"))
+            }
             (_, None) => Err(format!("computed column {id} has no input")),
         }
     }

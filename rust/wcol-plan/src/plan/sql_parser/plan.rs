@@ -3,6 +3,7 @@
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
+use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_predicate::float_key::float_text_literal;
@@ -454,6 +455,18 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ("length" | "strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
+                ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
+                    Replace::new(pattern, replacement).map_err(|_| {
+                        PlanError::Unsupported(
+                            "a REGEXP_REPLACE pattern or rewrite regex-lite cannot run as RE2 does",
+                        )
+                    })?;
+                    ColumnExpr::RegexpReplace {
+                        text: self.table_text(text)?,
+                        pattern: pattern.to_string(),
+                        replacement: replacement.to_string(),
+                    }
+                }
                 _ => return Err(PlanError::Unsupported("a function other than a column's")),
             },
             Expr::Case {
@@ -1157,6 +1170,34 @@ mod tests {
             "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
              FROM hits GROUP BY s",
+        ] {
+            assert!(plan(sql).is_err(), "{sql}");
+        }
+    }
+
+    /// `REGEXP_REPLACE` of a table's text column is a text column the scan computes; a
+    /// pattern or rewrite `regex-lite` cannot run as RE2 does is refused.
+    #[test]
+    fn a_replacement_becomes_a_text_column() {
+        let texts = plan(
+            "SELECT REGEXP_REPLACE(URL, '^https?://([^/]+)/.*$', '\\1') AS k, \
+             AVG(length(URL)) FROM hits GROUP BY k",
+        )
+        .unwrap();
+        let host = ColumnExpr::RegexpReplace {
+            text: 2,
+            pattern: "^https?://([^/]+)/.*$".into(),
+            replacement: "\\1".into(),
+        };
+        assert_eq!(texts.computed[0], Computed { id: 4, expr: host });
+        assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
+        for sql in [
+            "SELECT REGEXP_REPLACE(Income, 'a', 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(REGEXP_REPLACE(URL, 'a', 'b'), 'b', 'c') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, '(?i)a', 'b') AS k FROM hits GROUP BY k",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
         }

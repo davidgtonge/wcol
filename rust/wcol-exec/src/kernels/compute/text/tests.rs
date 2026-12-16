@@ -6,6 +6,75 @@ use wcol_predicate::{CmpOp, Literal};
 use crate::kernels::compute::{Computing, Kind};
 use crate::program::compute::{ColumnExpr, Computed};
 
+/// ClickBench Q28's: a referrer's host, without `www.`.
+const HOST: &str = r"^https?://(?:www\.)?([^/]+)/.*$";
+
+fn replaced_text(pattern: &str, replacement: &str, value: &str) -> String {
+    let mut replace = Replace::new(pattern, replacement).unwrap();
+    let mut out = Vec::new();
+    replace.replace_into(value, &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+/// As DuckDB's RE2 rewrites: the first match alone, `\0` the match, a group the match leaves
+/// out empty, `\\` a backslash, and a value with no match itself.
+#[test]
+fn a_replacement_rewrites_the_first_match_as_re2_does() {
+    let host = |value| replaced_text(HOST, r"\1", value);
+    assert_eq!(host("https://www.example.com/a/b?c"), "example.com");
+    assert_eq!(host("http://example.com/"), "example.com");
+    // No path, so no match: the value as it is.
+    assert_eq!(host("http://example.com"), "http://example.com");
+    assert_eq!(host(""), "");
+    // `.` does not match a line break, as in RE2.
+    assert_eq!(host("http://a.com/x\ny"), "http://a.com/x\ny");
+    assert_eq!(replaced_text("b", "X", "abcb"), "aXcb");
+    assert_eq!(replaced_text("(b)", r"[\1\0]", "abc"), "a[bb]c");
+    assert_eq!(replaced_text("(z)?b", r"[\1]", "ab"), "a[]");
+    assert_eq!(replaced_text("b", r"\\", "abc"), r"a\c");
+    assert_eq!(replaced_text("é+", "e", "caféé!"), "cafe!");
+}
+
+#[test]
+fn a_rewrite_names_groups_the_pattern_has() {
+    assert_eq!(
+        rewrite(r"<\1|\\>", 2).unwrap(),
+        [
+            Part::Text(b"<"[..].into()),
+            Part::Group(1),
+            Part::Text(br"|\>"[..].into()),
+        ]
+    );
+    for bad in [r"\2", r"\x", "\\"] {
+        assert!(rewrite(bad, 2).is_err(), "accepted {bad}");
+    }
+    assert!(Replace::new("(", "").is_err());
+    assert!(Replace::new(r"\pL", "").is_err());
+    // `regex-lite` folds ASCII case alone, where RE2 folds Unicode's.
+    assert!(Replace::new("(?i)é", "").is_err());
+    assert!(Replace::new("(?si:a)", "").is_err());
+    assert!(Replace::new("(?s)a", "").is_ok());
+}
+
+/// A replacement writes no more than its bound for any value, which a batch's room counts on.
+#[test]
+fn a_replacement_writes_within_its_growth() {
+    for (pattern, replacement) in [
+        (HOST, r"\1"),
+        ("(.)", r"\1\1\1"),
+        ("a", "longer than a"),
+        ("^", r"\0x"),
+    ] {
+        let mut replace = Replace::new(pattern, replacement).unwrap();
+        for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
+            let mut out = Vec::new();
+            replace.replace_into(value, &mut out);
+            let most = Growth::of(replacement).most(value.len(), 1).unwrap();
+            assert!(out.len() <= most, "{pattern} {replacement} {value}");
+        }
+    }
+}
+
 fn text_column(
     column: u32,
     offsets: &'static [u32],
@@ -62,6 +131,17 @@ fn catalog() -> Vec<CatalogColumn> {
         column("Referer", ColumnKind::Text, 6),
         column("SearchEngineID", ColumnKind::Number, 1),
     ]
+}
+
+fn replace_host() -> Computed {
+    Computed {
+        id: 10,
+        expr: ColumnExpr::RegexpReplace {
+            text: 0,
+            pattern: HOST.into(),
+            replacement: r"\1".into(),
+        },
+    }
 }
 
 /// `CASE WHEN SearchEngineID = 0 THEN Referer ELSE otherwise END`.
@@ -253,4 +333,111 @@ fn a_batch_of_text_takes_its_bound() {
     assert_eq!(text.bytes.capacity(), 18 + 1);
     let bound = Computing::bytes_for(&exprs, 2, 0, BYTES.len());
     assert!(bound >= BYTES.len() + 2 + 3 * 4 + 2, "{bound}");
+}
+
+/// Plain rows: a replacement writes the rows a filter keeps, and keeps NULLs.
+#[test]
+fn a_replacement_writes_plain_rows() {
+    const BYTES: &[u8] = b"http://www.a.com/xhttps://b.org/y/zno-hosthttp://c.net/";
+    let columns = [text_column(
+        0,
+        &[0, 18, 35, 35, 42, 55],
+        BYTES,
+        &[1, 1, 0, 1, 1],
+    )];
+    let batch = WcolBatch {
+        row_count: 5,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut computing = Computing::open(&[replace_host()], &catalog(), |id| id == 0, 8).unwrap();
+    let got = |computing: &mut Computing| {
+        computing
+            .with(&batch, |lent| Ok(strings(&lent.columns[1])))
+            .unwrap()
+    };
+    computing.fill(&batch, None).unwrap();
+    let s = |text: &str| Some(text.to_string());
+    assert_eq!(
+        got(&mut computing),
+        [s("a.com"), s("b.org"), None, s("no-host"), s("c.net")]
+    );
+    // Rows the filter drops are not computed.
+    computing.fill(&batch, Some(&[0b10000])).unwrap();
+    assert_eq!(got(&mut computing), [s(""), s(""), None, s(""), s("c.net")]);
+}
+
+/// A dictionary's entries are replaced once a dictionary, the rows keeping their ids and
+/// nulls, so entries that become equal stay apart.
+#[test]
+fn a_replacement_derives_a_dictionary_once() {
+    let words = DictionaryValues {
+        scope: 4,
+        column: 0,
+        entries: DictEntries::byte_arrays(&[
+            &b"http://www.a.com/x"[..],
+            b"https://a.com/y",
+            b"plain",
+        ]),
+    };
+    let columns = [WcolColumn::DictId {
+        column: 0,
+        ids: &[1, 0, 2, 2],
+        nulls: &[1, 1, 1, 0],
+        dictionary: DictRef::Shared(&words),
+    }];
+    let batch = WcolBatch {
+        row_count: 4,
+        dict_scope: 4,
+        columns: &columns,
+    };
+    let mut computing = Computing::open(&[replace_host()], &catalog(), |id| id == 0, 4).unwrap();
+    let derived = |computing: &mut Computing| {
+        computing
+            .with(&batch, |lent| match lent.columns[1] {
+                WcolColumn::DictId {
+                    dictionary, ids, ..
+                } => Ok((
+                    dictionary.as_entries().len(),
+                    dictionary.id(),
+                    ids.to_vec(),
+                    dictionary.as_entries().bytes(0).unwrap().as_ptr(),
+                    strings(&lent.columns[1]),
+                )),
+                ref other => panic!("{other:?}"),
+            })
+            .unwrap()
+    };
+    computing.fill(&batch, None).unwrap();
+    let (len, id, ids, first, got) = derived(&mut computing);
+    let s = |text: &str| Some(text.to_string());
+    assert_eq!(got, [s("a.com"), s("a.com"), s("plain"), None]);
+    assert_eq!((len, id, ids), (3, (4, 10, 3), vec![1, 0, 2, 2]));
+    // The next batch of the same dictionary keeps the derived one.
+    computing.fill(&batch, None).unwrap();
+    assert_eq!(derived(&mut computing).3, first);
+}
+
+/// A batch's replaced text takes no more than its column's bound: rows of at most
+/// `text_bytes` in all grow by the replacement's growth, and the room taken once a batch is
+/// that and no more.
+#[test]
+fn a_batch_of_replaced_text_takes_its_bound() {
+    const BYTES: &[u8] = b"http://www.a.com/xhttps://b.org/y/z";
+    let columns = [text_column(0, &[0, 18, 35], BYTES, &[1, 1])];
+    let batch = WcolBatch {
+        row_count: 2,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let exprs = [replace_host()];
+    let mut computing = Computing::open(&exprs, &catalog(), |id| id == 0, 2).unwrap();
+    computing.fill(&batch, None).unwrap();
+    let Kind::Text(text) = &computing.columns[0].kind else {
+        panic!("a text column")
+    };
+    let most = Growth::of(r"\1").most(BYTES.len(), 2).unwrap();
+    assert_eq!(text.bytes.capacity(), most);
+    let bound = Computing::bytes_for(&exprs, 2, 0, BYTES.len());
+    assert!(bound >= most + 3 * 4 + 2, "{bound}");
 }

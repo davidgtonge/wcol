@@ -20,7 +20,6 @@
 //! of numbers begun in ids that reaches a values page goes on in values, the ids read so far
 //! resolved in place, and ids pages in a batch of values are resolved as they are read.
 
-use std::collections::TryReserveError;
 use std::ops::Range;
 
 use crate::arena::{Arena, TooLarge};
@@ -30,7 +29,7 @@ use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
 use crate::selection::Selection;
 use crate::state::ColumnPlan;
-use crate::{filled, Malformed};
+use crate::{zeroed, Error, Malformed};
 use wcol_data::{DictRef, Entries, FloatVec, IntVec, WcolColumn};
 
 /// Why a column chunk cannot be decoded, and where.
@@ -121,12 +120,12 @@ struct Dictionary {
 
 impl Dictionaries {
     /// Room for `bytes` bytes of dictionaries, allocated here, once.
-    pub fn new(bytes: usize) -> Result<Self, TryReserveError> {
+    pub fn new(bytes: usize) -> Result<Self, Error> {
         Ok(Self {
-            bytes: filled(bytes, 0)?,
-            ends: filled(bytes / 4, 0)?,
+            bytes: zeroed(bytes)?,
+            ends: zeroed(bytes / 4)?,
             used: 0,
-            accept: filled(bytes / 4, 0)?,
+            accept: zeroed(bytes / 4)?,
             accept_used: 0,
         })
     }
@@ -318,25 +317,25 @@ impl Output {
     /// Room for `rows` rows of a column of `physical` type, and for their dictionary ids as
     /// `ids` says. Byte arrays' values go in the column's string region, which is not the
     /// output's.
-    pub fn new(physical: Physical, rows: usize, ids: IdRoom) -> Result<Self, TryReserveError> {
+    pub fn new(physical: Physical, rows: usize, ids: IdRoom) -> Result<Self, Error> {
         let values = match physical {
-            Physical::Boolean => Values::Ints(IntVec::Bools(filled(rows, 0)?)),
-            Physical::Int32 => Values::Ints(IntVec::I32(filled(rows, 0)?)),
-            Physical::Int64 => Values::Ints(IntVec::I64(filled(rows, 0)?)),
-            Physical::Float => Values::Floats(FloatVec::F32(filled(rows, 0.0)?)),
-            Physical::Double => Values::Floats(FloatVec::F64(filled(rows, 0.0)?)),
+            Physical::Boolean => Values::Ints(IntVec::Bools(zeroed(rows)?)),
+            Physical::Int32 => Values::Ints(IntVec::I32(zeroed(rows)?)),
+            Physical::Int64 => Values::Ints(IntVec::I64(zeroed(rows)?)),
+            Physical::Float => Values::Floats(FloatVec::F32(zeroed(rows)?)),
+            Physical::Double => Values::Floats(FloatVec::F64(zeroed(rows)?)),
             Physical::ByteArray | Physical::FixedLenByteArray(_) => Values::Bytes {
-                offsets: filled(rows.saturating_add(1), 0)?,
+                offsets: zeroed(rows.saturating_add(1))?,
                 used: 0,
-                lengths: filled(rows, 0)?,
+                lengths: zeroed(rows)?,
                 lent: false,
             },
         };
         Ok(Self {
-            present: filled(rows, 0)?,
+            present: zeroed(rows)?,
             mode: Mode::Values,
             values,
-            ids: filled(id_rows(rows, ids), 0)?,
+            ids: zeroed(id_rows(rows, ids))?,
             rows: 0,
             passed: 0,
         })

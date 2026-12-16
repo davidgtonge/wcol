@@ -5,7 +5,7 @@
 //! operation id ([`Scanner::read_buffer`]), and reports each completion by that id. Pure kernels
 //! decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`,
 //! and the plan and its phases in `docs/plan.md`.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod arena;
 mod bytes;
@@ -30,6 +30,7 @@ pub mod state;
 mod testing;
 mod writer;
 
+use std::alloc::{alloc_zeroed, Layout};
 use std::collections::TryReserveError;
 use std::ops::Range;
 
@@ -697,21 +698,48 @@ fn room<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
 
 /// `len` copies of `value`, allocated exactly and fallibly: the scanner allocates only when it is
 /// built, and a budget too large for memory is an error, not an abort.
-///
-/// For a zero `value`, `vec!` asks the allocator for zeroed memory, and a large buffer comes as
-/// pages the OS has not touched: a scan faults in only the pages it writes, where writing zeros
-/// over its whole budget at open cost 24 ms a scan on 16 threads of Linux (Q3 on full hits).
-/// `vec!` aborts if the allocator refuses, so a reservation, freed at once, asks first.
 pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserveError> {
-    drop(room::<T>(len)?);
-    Ok(vec![value; len])
+    let mut vec = room(len)?;
+    vec.resize(len, value);
+    Ok(vec)
+}
+
+/// Numbers, for which all-zero bytes are a value: [`zeroed`] hands out zeroed memory as values
+/// of these types, so nothing else may implement it.
+trait Zeroable: Copy {}
+
+impl Zeroable for u8 {}
+impl Zeroable for u32 {}
+impl Zeroable for i32 {}
+impl Zeroable for i64 {}
+impl Zeroable for f32 {}
+impl Zeroable for f64 {}
+
+/// `len` zeros, allocated exactly and fallibly, as memory the allocator zeroed. A large buffer
+/// then comes as pages the OS has not touched, and a scan faults in only the pages it writes:
+/// writing zeros over its whole budget at open cost 24 ms a scan on 16 threads of Linux (Q3 on
+/// full hits). `vec![0; len]` asks for zeroed memory too, but aborts if the allocator refuses.
+#[allow(unsafe_code)]
+fn zeroed<T: Zeroable>(len: usize) -> Result<Vec<T>, Error> {
+    let layout = Layout::array::<T>(len).map_err(|_| Error::OutOfMemory)?;
+    if layout.size() == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `layout` is not zero-sized, as `alloc_zeroed` requires.
+    let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
+    if ptr.is_null() {
+        return Err(Error::OutOfMemory);
+    }
+    // SAFETY: `ptr` holds `len` values of `T`, since all-zero bytes are one, allocated by the
+    // global allocator with the layout a `Vec<T>` of capacity `len` frees with.
+    Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 
 /// `window` buffers of `read_bytes` each, and the list of them, allocated exactly.
-fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Box<[u8]>>, TryReserveError> {
+fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Box<[u8]>>, Error> {
     let mut buffers = room(window)?;
     for _ in 0..window {
-        buffers.push(filled(read_bytes, 0)?.into_boxed_slice());
+        buffers.push(zeroed(read_bytes)?.into_boxed_slice());
     }
     Ok(buffers)
 }
@@ -739,14 +767,14 @@ impl Scanner {
             done: 0,
             order: room(n)?,
             outputs,
-            strings: filled(config.string_bytes, 0)?,
+            strings: zeroed(config.string_bytes)?,
             regions: room(n)?,
             progress: Progress::Idle,
             queue: room(n)?,
             arena: Arena::new(config.page_bytes, n)?,
             dictionaries: Dictionaries::new(config.dictionary_bytes)?,
             decompressor: Decompressor::default(),
-            header: filled(config.header_bytes, 0)?,
+            header: zeroed(config.header_bytes)?,
             buffers: filled(config.window, Buffer::Free)?,
             data: read_buffers(config.window, config.read_bytes)?,
             next_op: 0,
@@ -1395,9 +1423,22 @@ mod tests {
 
     #[test]
     fn a_buffer_too_large_for_memory_is_an_error() {
-        assert!(filled(isize::MAX as usize, 0u8).is_err());
-        assert!(filled(usize::MAX, 0u64).is_err());
+        assert_eq!(zeroed::<u8>(isize::MAX as usize), Err(Error::OutOfMemory));
+        assert_eq!(zeroed::<i64>(usize::MAX), Err(Error::OutOfMemory));
+        assert!(filled(usize::MAX, Some(7u8)).is_err());
+    }
+
+    #[test]
+    fn zeroed_buffers_hold_exactly_their_length_in_zeros() {
+        let empty = zeroed::<u32>(0).unwrap();
+        assert_eq!((empty.len(), empty.capacity()), (0, 0));
+        let doubles = zeroed::<f64>(3).unwrap();
+        assert_eq!((doubles.as_slice(), doubles.capacity()), (&[0.0; 3][..], 3));
         assert_eq!(filled(3, 7u8), Ok(vec![7; 3]));
+        // Memory freed holding values, and handed out again, reads zero. (20 KB: macOS clears
+        // smaller blocks when they are freed, and glibc maps much larger ones afresh.)
+        drop(vec![u32::MAX; 5000]);
+        assert!(zeroed::<u32>(5000).unwrap().iter().all(|&v| v == 0));
     }
 
     #[test]

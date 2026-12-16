@@ -6,10 +6,9 @@
 //! page, so a move changes nothing in it. A move costs at most the live bytes, and happens only
 //! when the end is reached. See `docs/pages-and-codecs.md`.
 
-use std::collections::TryReserveError;
 use std::ops::Range;
 
-use crate::filled;
+use crate::{filled, zeroed, Error};
 
 /// A page that does not fit even with every other page moved to the front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,11 +33,11 @@ pub struct Arena {
 
 impl Arena {
     /// An arena of `bytes` bytes for `slots` columns, allocated here, once.
-    pub fn new(bytes: usize, slots: usize) -> Result<Self, TryReserveError> {
+    pub fn new(bytes: usize, slots: usize) -> Result<Self, Error> {
         let mut order = Vec::new();
         order.try_reserve_exact(slots)?;
         Ok(Self {
-            bytes: filled(bytes, 0)?,
+            bytes: zeroed(bytes)?,
             pages: filled(slots, None)?,
             end: 0,
             peak: 0,

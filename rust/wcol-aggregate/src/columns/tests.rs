@@ -325,6 +325,51 @@ fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
     }
 }
 
+/// Rows put a column at a time, as words or as a frame's bytes, are each group's row as merging
+/// its partials leaves it, in the order the ids come, repeats and all.
+#[test]
+fn rows_put_a_column_at_a_time_are_each_groups_merged_row() {
+    let mut rng = Rng::new(47);
+    for shared in [[false; 6], SHARED] {
+        let layout = Layout::new(&AGGS, &shared);
+        let (groups, rw) = (30, row_words(&AGGS));
+        let mut c = Columns::new(&layout, groups, Widths::Narrowest).unwrap();
+        c.extend(groups);
+        let mut arena = Arena::new(0).unwrap();
+        // A third of the groups take values; the rest read out empty.
+        let mut rows = Vec::new();
+        for _ in 0..200 {
+            let g = 3 * rng.below(groups as u64 / 3) as u32;
+            let row = partial(1 + rng.below(9), value(&mut rng) >> rng.below(64));
+            loop {
+                match c.merge(&[g], &row, &mut arena, &[]).unwrap() {
+                    Merged::All => break,
+                    Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, groups).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
+            rows.push((g, row));
+        }
+        let merged = oracle(groups, &rows);
+        let ids: Vec<u32> = (0..groups as u32)
+            .rev()
+            .step_by(2)
+            .chain([7, 7, 0])
+            .collect();
+        let expect: Vec<u64> = ids
+            .iter()
+            .flat_map(|&id| merged[id as usize].clone())
+            .collect();
+        let mut words = vec![u64::MAX; ids.len() * rw];
+        c.put_rows(&ids, rw, &mut words[..]);
+        assert_eq!(words, expect);
+        let mut bytes = vec![0xa5; 8 * ids.len() * rw];
+        c.put_rows(&ids, rw, &mut bytes[..]);
+        let le: Vec<u8> = expect.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(bytes, le);
+    }
+}
+
 #[test]
 fn a_gathered_column_holds_what_each_groups_states_put_there() {
     let mut rng = Rng::new(43);

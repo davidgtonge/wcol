@@ -273,6 +273,10 @@ impl Rows for Run<'_> {
         self.table.row(self.ids[i] as usize, self.scratch);
         (self.scratch, self.table.sketches())
     }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        self.table.put_rows(self.ids, words, out);
+    }
 }
 
 /// How many of `rows`, rows of `forwarded` whose inputs are laid out as `shape`, one Raw frame

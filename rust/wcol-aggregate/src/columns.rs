@@ -21,6 +21,7 @@ use core::ops::Range;
 use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
+use crate::bytes::le_u64;
 use crate::sketch::{self, Arena};
 use crate::table::States;
 use crate::{regrow, vec_with, ConfigError};
@@ -459,6 +460,37 @@ pub(crate) enum Stop {
     Sketches,
 }
 
+/// Where [`Columns::put_rows`] puts states: rows of words, or a frame's bytes, which hold each
+/// word little-endian.
+pub(crate) trait Words {
+    fn set(&mut self, at: usize, word: u64);
+    fn get(&self, at: usize) -> u64;
+}
+
+impl Words for [u64] {
+    #[inline]
+    fn set(&mut self, at: usize, word: u64) {
+        self[at] = word;
+    }
+
+    #[inline]
+    fn get(&self, at: usize) -> u64 {
+        self[at]
+    }
+}
+
+impl Words for [u8] {
+    #[inline]
+    fn set(&mut self, at: usize, word: u64) {
+        self[8 * at..8 * at + 8].copy_from_slice(&word.to_le_bytes());
+    }
+
+    #[inline]
+    fn get(&self, at: usize) -> u64 {
+        le_u64(self, 8 * at)
+    }
+}
+
 /// Why a column stopped adding at a row: its total, which does not fit the column, or none
 /// when it overflows `i128`.
 struct Halt(usize, Option<i128>);
@@ -653,19 +685,46 @@ impl Columns {
 
     /// Group `id`'s states as a row of [`agg::spans`] holds them: an empty one all zeros.
     pub(crate) fn row(&self, id: usize, out: &mut [u64]) {
+        // Ids are below `u32::MAX` ([`crate::table::bytes_for`]).
+        self.put_rows(&[id as u32], 0, out);
+    }
+
+    /// Groups `ids`' states into `out` as rows of `rw` words, row `k` group `ids[k]`'s as
+    /// [`Columns::row`] reads it: a column at a time, so each column's width is matched once and
+    /// its loop does no more than copy.
+    pub(crate) fn put_rows<W: Words + ?Sized>(&self, ids: &[u32], rw: usize, out: &mut W) {
         let s = &self.stores;
         for (&place, &w) in self.layout.places.iter().zip(&self.layout.at) {
-            match place {
-                Place::Count(c) => out[w] = s[c].int(id) as u64,
-                Place::Int { count, value } => {
-                    let n = s[count].int(id) as u64;
-                    out[w] = n;
-                    agg::set_int(&mut out[w..], if n == 0 { 0 } else { s[value].int(id) });
-                }
+            let (count, value) = match place {
+                Place::Count(c) => (c, None),
+                Place::Int { count, value } => (count, Some(value)),
                 Place::Words(c) => {
                     let Store::Words(words) = &s[c] else { continue };
-                    out[w..w + 2].copy_from_slice(&words[at_words(id)]);
+                    for (k, &id) in ids.iter().enumerate() {
+                        let state = &words[at_words(id as usize)];
+                        out.set(k * rw + w, state[0]);
+                        out.set(k * rw + w + 1, state[1]);
+                    }
+                    continue;
                 }
+            };
+            if let Store::Values(v) = &s[count] {
+                each!(v, v => for (k, &id) in ids.iter().enumerate() {
+                    out.set(k * rw + w, v[id as usize].get() as u64);
+                });
+            }
+            // A state with no values is all zeros: its count, just put, says which.
+            if let Some(Store::Values(v)) = value.map(|c| &s[c]) {
+                each!(v, v => for (k, &id) in ids.iter().enumerate() {
+                    let at = k * rw + w;
+                    let x = match out.get(at) {
+                        0 => 0,
+                        _ => v[id as usize].get(),
+                    };
+                    // Its low word, then its high, as [`agg::set_int`] lays them.
+                    out.set(at + 1, x as u64);
+                    out.set(at + 2, (x >> 64) as u64);
+                });
             }
         }
     }

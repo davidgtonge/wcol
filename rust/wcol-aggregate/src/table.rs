@@ -597,6 +597,17 @@ impl GroupTable {
         self.states.row(id, out);
     }
 
+    /// Groups `ids`' states, `rw` words each, little-endian and end to end in `out`: a frame's
+    /// rows, as [`GroupTable::row`] reads each.
+    pub(crate) fn put_rows(&self, ids: &[u32], rw: usize, out: &mut [u8]) {
+        let len = self.len;
+        assert!(
+            ids.iter().all(|&id| (id as usize) < len),
+            "a group of {len}"
+        );
+        self.states.put_rows(ids, rw, out);
+    }
+
     /// Each group's count in the state whose words start at `word` in a row, with its id, in
     /// id order.
     pub(crate) fn each_count(&self, word: usize, f: impl FnMut(usize, u64)) {

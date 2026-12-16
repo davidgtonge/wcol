@@ -301,6 +301,9 @@ pub trait Rows {
     /// Group `i`'s states, `words` of them, and the bytes their sketch slots point into: read
     /// where they lie, or written into the source's own scratch.
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]);
+    /// Every group's states, `words` of them each as [`Rows::row`] gives them, little-endian
+    /// and end to end in `out`: written as they lie, a table's a column at a time.
+    fn put_rows(&mut self, words: usize, out: &mut [u8]);
 }
 
 impl<R: Rows + ?Sized> Rows for &mut R {
@@ -319,6 +322,10 @@ impl<R: Rows + ?Sized> Rows for &mut R {
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
         R::row(self, i, words)
     }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        R::put_rows(self, words, out)
+    }
 }
 
 impl Rows for Batch<'_> {
@@ -336,6 +343,17 @@ impl Rows for Batch<'_> {
 
     fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
         (&self.rows[i * words..][..words], self.sketches)
+    }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        put_words(&self.rows[..self.len() * words], out);
+    }
+}
+
+/// `words` little-endian and end to end in `out`.
+pub(crate) fn put_words(words: &[u64], out: &mut [u8]) {
+    for (to, word) in out.chunks_exact_mut(8).zip(words) {
+        to.copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -373,7 +391,7 @@ pub fn encode(
 ) -> usize {
     let (n, rw) = (rows.count(), schema.row_words());
     let key_len = (0..n).map(|i| rows.key(i).len()).sum();
-    // Read only for sketches: a row written into scratch is then written once.
+    // Rows are read one at a time only for their sketches.
     let sketch_bytes = match has_sketches(schema) {
         false => 0,
         true => (0..n)
@@ -390,35 +408,35 @@ pub fn encode(
     put_header(p, schema, flags, label, passed, [n, key_len, sketch_bytes]);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
     let keyed = put_keys(rest, schema, [n, key_len], |i| (rows.key(i), rows.hash(i)));
-    let sketch_out = &mut rest[keyed..];
-    let mut at = 0;
-    let mut words = row_bytes.chunks_exact_mut(8);
-    for i in 0..n {
-        let (row, sketches) = rows.row(i, rw);
-        for (g, span) in agg::spans(schema.aggs()) {
-            let w = &row[span];
-            let sketch_words;
-            let state = match (g, w[0]) {
-                (Agg::Sketch, 0) => &[0, 0][..],
-                // Its count, then its slot in this frame, after the sketches before it.
-                (Agg::Sketch, count) => {
-                    let sketch = agg::sketch_in(w, sketches);
-                    let slot = Slot::of(at..at + sketch.len());
-                    sketch_out[slot.range()].copy_from_slice(sketch);
-                    at += sketch.len();
-                    sketch_words = [count, slot.word()];
-                    &sketch_words[..]
-                }
-                _ => w,
-            };
-            // `state` first: zipping stops on it without taking another output word.
-            for (word, out) in state.iter().zip(words.by_ref()) {
-                out.copy_from_slice(&word.to_le_bytes());
-            }
-        }
+    rows.put_rows(rw, row_bytes);
+    if has_sketches(schema) {
+        put_sketches(schema, &mut rows, row_bytes, &mut rest[keyed..]);
     }
     write_header(out, FrameKind::Partial, len);
     HEADER_BYTES + len
+}
+
+/// Point the sketch states of `rows`, already in `row_bytes`, at their sketches, which go end
+/// to end into `out` in row order: each state's count, then its slot in this frame.
+fn put_sketches(schema: &Schema, rows: &mut impl Rows, row_bytes: &mut [u8], out: &mut [u8]) {
+    let (rw, mut at) = (schema.row_words(), 0);
+    for (i, to) in row_bytes.chunks_exact_mut(8 * rw).enumerate() {
+        let (row, sketches) = rows.row(i, rw);
+        for span in sketch_spans(schema.aggs()) {
+            let w = &row[span.clone()];
+            let state = match w[0] {
+                0 => [0, 0],
+                count => {
+                    let sketch = agg::sketch_in(w, sketches);
+                    let slot = Slot::of(at..at + sketch.len());
+                    out[slot.range()].copy_from_slice(sketch);
+                    at += sketch.len();
+                    [count, slot.word()]
+                }
+            };
+            put_words(&state, &mut to[8 * span.start..]);
+        }
+    }
 }
 
 /// Write the header of a frame of `schema` at the start of `p`: `counts` are its rows, key

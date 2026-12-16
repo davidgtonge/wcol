@@ -273,6 +273,12 @@ impl frame::Rows for TableRows<'_> {
             None => (self.row, self.table.sketches()),
         }
     }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        for i in 0..self.count() {
+            frame::put_words(self.row(i, words).0, &mut out[8 * words * i..]);
+        }
+    }
 }
 
 impl frame::Rows for OutputGroups<'_> {
@@ -301,6 +307,13 @@ impl frame::Rows for OutputGroups<'_> {
         match self {
             OutputGroups::Staged(batch) => frame::Rows::row(batch, i, words),
             OutputGroups::Table(rows) => rows.row(i, words),
+        }
+    }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        match self {
+            OutputGroups::Staged(batch) => batch.put_rows(words, out),
+            OutputGroups::Table(rows) => rows.put_rows(words, out),
         }
     }
 }

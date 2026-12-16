@@ -20,8 +20,9 @@ pub fn be_u64(b: &[u8], at: usize) -> u64 {
 
 /// Copy `src` into `dst`, of the same length. Up to 31 items, two overlapping copies of a fixed
 /// size do it, which compile to a few moves: a new group's key or row is mostly 8 to 56 bytes,
-/// where a library call costs more than the copy.
-#[inline]
+/// where a library call costs more than the copy. Always inlined: a call costs about as much
+/// as the copy, and in a loop over keys of one length the length's case is chosen once.
+#[inline(always)]
 pub fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
     fn ends<T: Copy, const K: usize>(dst: &mut [T], src: &[T]) {
         let n = src.len();

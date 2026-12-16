@@ -657,9 +657,11 @@ impl GroupTable {
         }
     }
 
-    /// Group `id`'s key as stored ([`crate::schema::Schema::packing`]).
+    /// Group `id`'s key as stored ([`crate::schema::Schema::packing`]). Its store holds only its
+    /// groups' keys, so a key past them is out of its bounds without a check of its own, which
+    /// ranks reading keys one at a time would pay for each.
     pub fn key(&self, id: usize) -> &[u8] {
-        assert!(id < self.len, "group {id} of {}", self.len);
+        debug_assert!(id < self.len, "group {id} of {}", self.len);
         self.keys.key(id)
     }
 

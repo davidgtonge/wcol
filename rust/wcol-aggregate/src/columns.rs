@@ -18,6 +18,7 @@
 //! as a row holds it ([`Columns::row`]): empty, every word zero, when its count is 0.
 
 use core::ops::Range;
+use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
 use crate::sketch::{self, Arena};
@@ -219,6 +220,10 @@ trait Value: Copy + Ord {
     fn fit(v: i128) -> Option<Self>;
     /// This value little-endian, over `out`, which is its width.
     fn put_le(self, out: &mut [u8]);
+    /// What a column of this type adds from a partial `row` whose state starts at word `w`: an
+    /// unsigned column is a count ([`Values::new`]), and takes the count; a signed one a SUM,
+    /// and takes the sum ([`value_at`]).
+    fn addend(row: &[u64], w: usize) -> i128;
 
     /// What a state of `op` that has seen no values holds.
     fn identity(op: Op) -> Self {
@@ -231,7 +236,7 @@ trait Value: Copy + Ord {
 }
 
 macro_rules! values {
-    ($($t:ty),*) => {$(
+    ($addend:ident: $($t:ty),*) => {$(
         impl Value for $t {
             const ZERO: Self = 0;
             const LEAST: Self = <$t>::MIN;
@@ -248,11 +253,16 @@ macro_rules! values {
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
+            #[inline]
+            fn addend(row: &[u64], w: usize) -> i128 {
+                $addend(row, w)
+            }
         }
     )*};
 }
 
-values!(u8, u16, u32, i8, i16, i32, i64, i128);
+values!(count_at: u8, u16, u32);
+values!(value_at: i8, i16, i32, i64, i128);
 
 /// Only counts are `u64`, and none passes [`MAX_COUNT`]: partials carry counts as `i64`.
 impl Value for u64 {
@@ -270,6 +280,27 @@ impl Value for u64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn addend(row: &[u64], w: usize) -> i128 {
+        count_at(row, w)
+    }
+}
+
+/// A partial row's count at word `w`.
+#[inline]
+fn count_at(row: &[u64], w: usize) -> i128 {
+    i128::from(row[w])
+}
+
+/// A partial row's integer value, in the state whose count is at word `w`: 0 when the state is
+/// empty, whose words may be stale.
+#[inline]
+fn value_at(row: &[u64], w: usize) -> i128 {
+    let s = &row[w..w + 3];
+    match s[0] {
+        0 => 0,
+        _ => agg::int_at(s),
     }
 }
 
@@ -439,89 +470,64 @@ struct Partials<'a> {
     rw: usize,
 }
 
-impl Partials<'_> {
-    #[inline]
-    fn count(self, i: usize, w: usize) -> u64 {
-        self.words[i * self.rw + w]
-    }
-
-    /// Row `i`'s integer value at `w`: 0 when its state is empty, whose words may be stale.
-    #[inline]
-    fn value(self, i: usize, w: usize) -> i128 {
-        let s = &self.words[i * self.rw + w..];
-        match s[0] {
-            0 => 0,
-            _ => agg::int_at(s),
-        }
+impl<'a> Partials<'a> {
+    /// Rows `rows`, each its `rw` words: a column's loop walks them beside their groups' ids,
+    /// with no index to compute or check.
+    fn rows(self, rows: Range<usize>) -> ChunksExact<'a, u64> {
+        self.words[rows.start * self.rw..rows.end * self.rw].chunks_exact(self.rw)
     }
 
     fn state(&self, i: usize, w: usize) -> &[u64] {
         &self.words[i * self.rw + w..][..2]
     }
-
-    /// What an adding column `op` fed from `w` takes from row `i`.
-    #[inline]
-    fn addend(self, op: Op, w: usize, i: usize) -> i128 {
-        match op {
-            Op::Sum => self.value(i, w),
-            _ => i128::from(self.count(i, w)),
-        }
-    }
 }
 
-/// Add each of `rows`' `value` into its group `ids[i]`, in row order, stopping before the first
-/// whose total `T` does not hold.
+/// Add each row's addend from word `w` ([`Value::addend`]) into its group `ids[i]`, in row
+/// order, stopping before the first whose total `T` does not hold.
 fn add_rows<T: Value>(
     col: &mut [T],
     ids: &[u32],
-    rows: Range<usize>,
-    value: impl Fn(usize) -> i128,
+    rows: ChunksExact<u64>,
+    w: usize,
 ) -> Result<(), Halt> {
-    for i in rows {
-        let at = &mut col[ids[i] as usize];
-        let total = at.get().checked_add(value(i)).ok_or(Halt(i, None))?;
+    for (i, (&id, row)) in ids.iter().zip(rows).enumerate() {
+        let at = &mut col[id as usize];
+        let total = at
+            .get()
+            .checked_add(T::addend(row, w))
+            .ok_or(Halt(i, None))?;
         *at = T::fit(total).ok_or(Halt(i, Some(total)))?;
     }
     Ok(())
 }
 
-/// Take back what [`add_rows`] added of `rows`, the last first, so every state passes back
+/// Take back what [`add_rows`] added of these rows, the last first, so every state passes back
 /// through values it held.
-fn take_back_rows<T: Value>(
-    col: &mut [T],
-    ids: &[u32],
-    rows: Range<usize>,
-    value: impl Fn(usize) -> i128,
-) {
-    for i in rows.rev() {
-        let at = &mut col[ids[i] as usize];
-        *at = T::fit(at.get() - value(i)).expect("a value the state held before");
+fn take_back_rows<T: Value>(col: &mut [T], ids: &[u32], rows: ChunksExact<u64>, w: usize) {
+    for (&id, row) in ids.iter().zip(rows).rev() {
+        let at = &mut col[id as usize];
+        *at = T::fit(at.get() - T::addend(row, w)).expect("a value the state held before");
     }
 }
 
-/// The first of `rows` with a value, that `col`'s type does not hold, and that value.
-fn first_unfit<T: Value>(
-    _col: &[T],
-    rows: Range<usize>,
-    present: impl Fn(usize) -> bool,
-    value: impl Fn(usize) -> i128,
-) -> Option<(usize, i128)> {
-    let values = rows.filter(|&i| present(i)).map(|i| (i, value(i)));
-    values.into_iter().find(|&(_, v)| T::fit(v).is_none())
+/// The first of `rows` with a value at `w`, that `col`'s type does not hold, and that value.
+fn first_unfit<T: Value>(_col: &[T], rows: ChunksExact<u64>, w: usize) -> Option<(usize, i128)> {
+    let values = rows.map(|row| (row[w] != 0).then(|| value_at(row, w)));
+    let mut unfit = values.enumerate().filter_map(|(i, v)| Some((i, v?)));
+    unfit.find(|&(_, v)| T::fit(v).is_none())
 }
 
-/// Each of `rows`' values, where present, into its group's least (`MIN`) or greatest:
+/// Each of `rows`' values at `w`, where present, into its group's least (`MIN`) or greatest:
 /// [`first_unfit`] found none that `T` does not hold.
 fn extreme_rows<T: Value, const MIN: bool>(
     col: &mut [T],
     ids: &[u32],
-    rows: Range<usize>,
-    present: impl Fn(usize) -> bool,
-    value: impl Fn(usize) -> i128,
+    rows: ChunksExact<u64>,
+    w: usize,
 ) {
-    for i in rows.filter(|&i| present(i)) {
-        let v = T::fit(value(i)).expect("checked to fit");
-        let at = &mut col[ids[i] as usize];
+    for (&id, row) in ids.iter().zip(rows).filter(|(_, row)| row[w] != 0) {
+        let v = T::fit(value_at(row, w)).expect("checked to fit");
+        let at = &mut col[id as usize];
         *at = if MIN { (*at).min(v) } else { (*at).max(v) };
     }
 }
@@ -745,10 +751,7 @@ impl Columns {
             if !op.extreme() {
                 continue;
             }
-            let present = |i| p.count(i, w) != 0;
-            if let Some((i, need)) =
-                each!(v, v => first_unfit(v, 0..end, present, |i| p.value(i, w)))
-            {
+            if let Some((i, need)) = each!(v, v => first_unfit(v, p.rows(0..end), w)) {
                 (end, stop) = (i, Some(Stop::Widen(Widen { column: c, need })));
             }
         }
@@ -762,8 +765,7 @@ impl Columns {
             if !op.adds() {
                 continue;
             }
-            let value = |i| p.addend(op, w, i);
-            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, ids, 0..end, value)) {
+            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, ids, p.rows(0..end), w)) {
                 take_back(layout, &mut stores[..c], ids, p, i..end);
                 let widen = total.filter(|&need| width_of(op, need).is_some());
                 overflow = widen.is_none();
@@ -779,11 +781,10 @@ impl Columns {
         for (c, store) in stores.iter_mut().enumerate() {
             let (op, w) = (layout.ops[c], layout.feeds[c]);
             let Store::Values(v) = store else { continue };
-            let present = |i| p.count(i, w) != 0;
-            let value = |i| p.value(i, w);
+            let rows = p.rows(0..end);
             match op {
-                Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, 0..end, present, value)),
-                Op::Max => each!(v, v => extreme_rows::<_, false>(v, ids, 0..end, present, value)),
+                Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, rows, w)),
+                Op::Max => each!(v, v => extreme_rows::<_, false>(v, ids, rows, w)),
                 _ => {}
             }
         }
@@ -1050,7 +1051,7 @@ fn check_shared(layout: &Layout, p: Partials, n: usize) -> Result<(), AggError> 
         return Ok(());
     };
     let at = &layout.at;
-    let alike = |a: usize| (0..n).all(|i| p.count(i, at[a]) == p.count(i, at[first]));
+    let alike = |a: usize| p.rows(0..n).all(|row| row[at[a]] == row[at[first]]);
     rest.iter()
         .all(|&a| alike(a))
         .then_some(())
@@ -1063,8 +1064,8 @@ fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, ro
         let (op, w) = (layout.ops[c], layout.feeds[c]);
         let Store::Values(v) = store else { continue };
         if op.adds() {
-            let value = |i| p.addend(op, w, i);
-            each!(v, v => take_back_rows(v, ids, rows.clone(), value));
+            let (ids, rows) = (&ids[rows.clone()], p.rows(rows.clone()));
+            each!(v, v => take_back_rows(v, ids, rows, w));
         }
     }
 }

@@ -986,7 +986,11 @@ pub(crate) fn upsert(
     let (m, full) = group(t, batch.keys(), &mut ids[..n]);
     t.states.extend(t.len);
     let (ids, rows) = (&ids[..m], &batch.rows[..m * rw]);
-    match t.states.merge(ids, rows, &mut t.sketches, batch.sketches)? {
+    // Groups are inserted in row order: when each row inserted one, row `i`'s is `before + i`,
+    // and every row starts its group. Finding where a mixed batch's leading such rows end
+    // would cost about what setting them saves.
+    let (fresh, states) = (if t.len - before == m { m } else { 0 }, &mut t.states);
+    match states.merge(ids, fresh, rows, &mut t.sketches, batch.sketches)? {
         Merged::All => Ok(match full {
             Some(part) => Consumed::Full(m, part),
             None => Consumed::All,

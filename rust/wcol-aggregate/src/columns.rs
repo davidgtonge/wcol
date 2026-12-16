@@ -514,15 +514,30 @@ impl<'a> Partials<'a> {
     }
 }
 
-/// Add each row's addend from word `w` ([`Value::addend`]) into its group `ids[i]`, in row
-/// order, stopping before the first whose total `T` does not hold.
+/// Add row `i`'s addend from word `w` ([`Value::addend`]) of `p` into its group `ids[i]`, for
+/// each `i`, in row order, stopping before the first whose total `T` does not hold. The first
+/// `fresh` rows each start a group of their own, `ids[0] + i`, still empty: its total is the
+/// addend, set without reading the group or adding.
 fn add_rows<T: Value>(
     col: &mut [T],
     ids: &[u32],
-    rows: ChunksExact<u64>,
+    fresh: usize,
+    p: Partials,
     w: usize,
 ) -> Result<(), Halt> {
-    for (i, (&id, row)) in ids.iter().zip(rows).enumerate() {
+    // A loop not needed is not set up: a rebuild's small blocks merge a few rows at a time.
+    if let Some(&first) = ids.first().filter(|_| fresh > 0) {
+        let new = col[first as usize..][..fresh].iter_mut();
+        for (i, (at, row)) in new.zip(p.rows(0..fresh)).enumerate() {
+            let v = T::addend(row, w);
+            *at = T::fit(v).ok_or(Halt(i, Some(v)))?;
+        }
+    }
+    if fresh == ids.len() {
+        return Ok(());
+    }
+    let rest = ids[fresh..].iter().zip(p.rows(fresh..ids.len()));
+    for (i, (&id, row)) in (fresh..).zip(rest) {
         let at = &mut col[id as usize];
         let total = at
             .get()
@@ -780,10 +795,12 @@ impl Columns {
         self.layout.row_words()
     }
 
-    /// Merge partial row `i` of `partials`, rows as [`agg::spans`] lays them out, into group `ids[i]`, for each
-    /// `i`; their sketches are in `sketches`, the groups' in `arena`. Stops at the first row a
-    /// column cannot take at its width, or whose sketches do not fit `arena`, every column then
-    /// holding exactly the rows before it.
+    /// Merge partial row `i` of `partials`, rows as [`agg::spans`] lays them out, into group
+    /// `ids[i]`, for each `i`; their sketches are in `sketches`, the groups' in `arena`. Stops
+    /// at the first row a column cannot take at its width, or whose sketches do not fit
+    /// `arena`, every column then holding exactly the rows before it. The first `fresh` rows
+    /// each start a group of their own, `ids[0] + i`, whose states are empty
+    /// ([`Columns::extend`]): their counts and sums are set, not added.
     ///
     /// `Unproven` when aggregates sharing a count do not count alike, nothing applied; and
     /// `Overflow` when a row's count or sum would pass the widest, the rows before it applied
@@ -791,6 +808,7 @@ impl Columns {
     pub(crate) fn merge(
         &mut self,
         ids: &[u32],
+        fresh: usize,
         partials: &[u64],
         arena: &mut Arena,
         sketches: &[u8],
@@ -824,7 +842,8 @@ impl Columns {
             if !op.adds() {
                 continue;
             }
-            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, ids, p.rows(0..end), w)) {
+            let (applying, fresh) = (&ids[..end], fresh.min(end));
+            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, applying, fresh, p, w)) {
                 take_back(layout, &mut stores[..c], ids, p, i..end);
                 let widen = total.filter(|&need| width_of(op, need).is_some());
                 overflow = widen.is_none();

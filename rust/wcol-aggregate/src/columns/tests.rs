@@ -129,7 +129,7 @@ fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
         while from < n {
             let end = (from + 100).min(n);
             let batch = (&ids[from..end], &words[from * rw..end * rw]);
-            match c.merge(batch.0, batch.1, &mut arena, &[]).unwrap() {
+            match c.merge(batch.0, 0, batch.1, &mut arena, &[]).unwrap() {
                 Merged::All => from = end,
                 Merged::Stopped(k, Stop::Widen(w)) => {
                     let case = format!("seed {seed}, stopped at {}", from + k);
@@ -156,6 +156,59 @@ fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
     }
 }
 
+/// Rows that start groups of their own set their counts and sums, and stop and resume where
+/// adding them to empty states would. Each batch's leading rows start groups, as a table
+/// inserts them; its other rows meet any group so far, those its own rows started too. At a
+/// stop, the groups first met at or after it are dropped, as [`crate::table::upsert`] drops
+/// them, and the batch resumes there.
+#[test]
+fn rows_that_start_their_groups_stop_and_resume_as_merging_into_empty_states() {
+    let (room, rw, mut stops) = (400, row_words(&AGGS), [0, 0]);
+    for seed in 0..40 {
+        let layout = Layout::new(&AGGS, [&[][..], &SHARED[..]][seed as usize % 2]);
+        let mut rng = Rng::new(seed);
+        let mut c = Columns::new(&layout, room, Widths::Narrowest).unwrap();
+        let mut arena = Arena::new(0).unwrap();
+        let (mut applied, mut held) = (Vec::new(), 0);
+        for _ in 0..8 {
+            let (new, old) = (rng.below(30) as usize, rng.below(30) as usize);
+            let mut ids: Vec<u32> = (held..held + new).map(|g| g as u32).collect();
+            let met = (held + new).max(1) as u64;
+            ids.extend((0..old).map(|_| rng.below(met) as u32));
+            let batch: Vec<(u32, Vec<u64>)> = (ids.iter())
+                .map(|&g| (g, partial(rng.below(4), value(&mut rng))))
+                .collect();
+            let words: Vec<u64> = batch.iter().flat_map(|(_, row)| row.clone()).collect();
+            let mut from = 0;
+            while from < ids.len() {
+                let rest = &ids[from..];
+                let fresh = rest.iter().zip(held as u32..).take_while(|(&a, b)| a == *b);
+                let fresh = fresh.count();
+                let met = rest.iter().map(|&g| g as usize + 1).max().unwrap_or(0);
+                c.extend(held.max(met));
+                match c.merge(rest, fresh, &words[from * rw..], &mut arena, &[]) {
+                    Ok(Merged::All) => (from, held) = (ids.len(), held.max(met)),
+                    Ok(Merged::Stopped(k, Stop::Widen(w))) => {
+                        let kept = ids[..from + k].iter().map(|&g| g as usize + 1);
+                        held = kept.fold(held, usize::max);
+                        c.truncate(held);
+                        let prefix = [&applied[..], &batch[..from + k]].concat();
+                        assert_eq!(rows_of(&c, held), oracle(held, &prefix), "seed {seed}");
+                        c.widen(w, room).unwrap();
+                        stops[usize::from(k < fresh)] += 1;
+                        from += k;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            applied.extend(batch);
+        }
+        assert_eq!(rows_of(&c, held), oracle(held, &applied), "seed {seed}");
+    }
+    // Stops among the rows that start groups, and among the others.
+    assert!(stops.iter().all(|&n| n > 20), "{stops:?}");
+}
+
 /// A MIN or MAX column holds its width's identity for a state with no values: widened, the
 /// state takes the new width's, so a later value is its first.
 #[test]
@@ -165,7 +218,7 @@ fn a_widened_min_or_max_keeps_its_empty_states_empty() {
     c.extend(2);
     let mut arena = Arena::new(0).unwrap();
     let mut merge = |c: &mut Columns, g: u32, v: i64| loop {
-        match c.merge(&[g], &partial(1, v), &mut arena, &[]).unwrap() {
+        match c.merge(&[g], 0, &partial(1, v), &mut arena, &[]).unwrap() {
             Merged::All => break,
             Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, 2).unwrap(),
             other => panic!("{other:?}"),
@@ -192,17 +245,17 @@ fn an_overflowing_row_fails_the_merge_with_the_rows_before_it_applied() {
         let mut c = Columns::new(&layout, 2, widths).unwrap();
         c.extend(2);
         let mut arena = Arena::new(0).unwrap();
-        let mut merged = c.merge(&[0], &huge, &mut arena, &[]);
+        let mut merged = c.merge(&[0], 0, &huge, &mut arena, &[]);
         while let Ok(Merged::Stopped(0, Stop::Widen(w))) = merged {
             c.widen(w, 2).unwrap();
-            merged = c.merge(&[0], &huge, &mut arena, &[]);
+            merged = c.merge(&[0], 0, &huge, &mut arena, &[]);
         }
         assert_eq!(merged, Ok(Merged::All));
         // Group 1 takes a row, then group 0's sum passes `i128::MAX`.
         let rows = [partial(1, 7), partial(1, 1), partial(1, 9)].concat();
         let before = rows_of(&c, 2);
         assert_eq!(
-            c.merge(&[1, 0, 1], &rows, &mut arena, &[]),
+            c.merge(&[1, 0, 1], 0, &rows, &mut arena, &[]),
             Err(AggError::Overflow)
         );
         let after = rows_of(&c, 2);
@@ -218,11 +271,11 @@ fn an_overflowing_row_fails_the_merge_with_the_rows_before_it_applied() {
     c.extend(1);
     let mut arena = Arena::new(0).unwrap();
     assert_eq!(
-        c.merge(&[0], &[MAX_COUNT], &mut arena, &[]),
+        c.merge(&[0], 0, &[MAX_COUNT], &mut arena, &[]),
         Ok(Merged::All)
     );
     assert_eq!(
-        c.merge(&[0], &[1], &mut arena, &[]),
+        c.merge(&[0], 0, &[1], &mut arena, &[]),
         Err(AggError::Overflow)
     );
     assert_eq!(first_count(&c), MAX_COUNT);
@@ -237,7 +290,7 @@ fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
     let mut row = partial(3, 4);
     write_at(&AGGS, &mut row, 2, State::Int { count: 2, value: 4 }).unwrap();
     assert_eq!(
-        c.merge(&[0], &row, &mut arena, &[]),
+        c.merge(&[0], 0, &row, &mut arena, &[]),
         Err(AggError::Unproven)
     );
     assert_eq!(rows_of(&c, 1), oracle(1, &[]));
@@ -342,7 +395,7 @@ fn rows_put_a_column_at_a_time_are_each_groups_merged_row() {
             let g = 3 * rng.below(groups as u64 / 3) as u32;
             let row = partial(1 + rng.below(9), value(&mut rng) >> rng.below(64));
             loop {
-                match c.merge(&[g], &row, &mut arena, &[]).unwrap() {
+                match c.merge(&[g], 0, &row, &mut arena, &[]).unwrap() {
                     Merged::All => break,
                     Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, groups).unwrap(),
                     other => panic!("{other:?}"),
@@ -384,7 +437,7 @@ fn a_gathered_column_holds_what_each_groups_states_put_there() {
             let g = 3 * rng.below(groups as u64 / 3) as u32;
             let row = partial(1 + rng.below(9), value(&mut rng) >> rng.below(64));
             loop {
-                match c.merge(&[g], &row, &mut arena, &[]).unwrap() {
+                match c.merge(&[g], 0, &row, &mut arena, &[]).unwrap() {
                     Merged::All => break,
                     Merged::Stopped(0, Stop::Widen(w)) => c.widen(w, groups).unwrap(),
                     other => panic!("{other:?}"),

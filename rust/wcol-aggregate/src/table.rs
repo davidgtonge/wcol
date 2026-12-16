@@ -41,7 +41,7 @@
 //! overlap instead of following one another.
 
 use crate::agg::AggError;
-use crate::bytes::le_u64;
+use crate::bytes::{copy_short, le_u64};
 use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
 use crate::pack::{Fixed, Packing};
 use crate::sketch::Arena;
@@ -95,15 +95,16 @@ trait KeyStore {
     /// Key `id`.
     fn key(&self, id: usize) -> &[u8];
 
-    /// Bytes of keys it has room for besides those it holds: for packed keys, which have room
-    /// for every group's, no bound.
+    /// The bytes its keys are in, end to end, and while a batch puts keys in, those it reserved
+    /// past them.
+    fn bytes(&mut self) -> &mut Vec<u8>;
+
+    /// Bytes of keys it has room for past those it holds: for packed keys, room for every
+    /// group's.
     fn room(&self) -> usize;
 
-    /// Append `key`, which fits.
-    fn push(&mut self, key: &[u8]);
-
-    /// Append the batch's first `n` keys, which fit, at once.
-    fn extend(&mut self, keys: KeyBatch, n: usize);
+    /// Keys put in its bytes end at `ends`: an arena's offsets.
+    fn ended(&mut self, ends: impl Iterator<Item = usize>);
 }
 
 impl KeyStore for Packed {
@@ -112,17 +113,15 @@ impl KeyStore for Packed {
         &self.bytes[id * len..][..len]
     }
 
+    fn bytes(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
     fn room(&self) -> usize {
-        usize::MAX
+        self.bytes.capacity() - self.bytes.len()
     }
 
-    fn push(&mut self, key: &[u8]) {
-        self.bytes.extend_from_slice(key);
-    }
-
-    fn extend(&mut self, keys: KeyBatch, n: usize) {
-        self.bytes.extend_from_slice(keys.span(n));
-    }
+    fn ended(&mut self, _: impl Iterator<Item = usize>) {}
 }
 
 impl KeyStore for Canonical {
@@ -130,23 +129,17 @@ impl KeyStore for Canonical {
         &self.bytes[self.offsets[id] as usize..self.offsets[id + 1] as usize]
     }
 
+    fn bytes(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
     fn room(&self) -> usize {
         self.capacity - self.bytes.len()
     }
 
-    fn push(&mut self, key: &[u8]) {
-        self.bytes.extend_from_slice(key);
+    fn ended(&mut self, ends: impl Iterator<Item = usize>) {
         // Within the arena, whose length fits a `u32`.
-        self.offsets.push(self.bytes.len() as u32);
-    }
-
-    fn extend(&mut self, keys: KeyBatch, n: usize) {
-        // Within the arena, whose length fits a `u32`, as do the batch's offsets.
-        let shift = self.bytes.len() as u32;
-        let first = keys.offsets[0];
-        self.bytes.extend_from_slice(keys.span(n));
-        let ends = keys.offsets[1..=n].iter().map(|&end| end - first + shift);
-        self.offsets.extend(ends);
+        self.offsets.extend(ends.map(|end| end as u32));
     }
 }
 
@@ -319,6 +312,39 @@ impl Index {
         Ok(Self { tags, ids })
     }
 
+    /// Its slots to look up and write: as slices, which keep their bounds in registers while a
+    /// batch writes slots.
+    fn slots(&mut self) -> Slots<'_> {
+        Slots {
+            tags: &mut self.tags,
+            ids: &mut self.ids,
+        }
+    }
+
+    /// Put groups `0..len` back by their hashes into an emptied index. Every key is distinct,
+    /// so each goes in the first empty slot of its probe.
+    fn rebuild(&mut self, len: usize, hash: impl Fn(usize) -> u64) {
+        self.tags.fill(EMPTY);
+        let mut slots = self.slots();
+        for id in 0..len {
+            let hash = hash(id);
+            let slot = slots.find(hash, |_| false).expect_err("distinct keys");
+            slots.put(slot, hash, id);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.tags.len() + 4 * self.ids.len()
+    }
+}
+
+/// An [`Index`]'s slots, borrowed.
+struct Slots<'a> {
+    tags: &'a mut [u8],
+    ids: &'a mut [u32],
+}
+
+impl Slots<'_> {
     /// `Ok(slot)` of the group `same` accepts among those whose tag is `hash`'s, or `Err(slot)`:
     /// the empty slot where its group goes.
     fn find(&self, hash: u64, same: impl Fn(usize) -> bool) -> Result<usize, usize> {
@@ -327,7 +353,7 @@ impl Index {
         let (mut group, mut step) = (hash as usize & mask, 0);
         loop {
             let at = group * 8;
-            let word = le_u64(&self.tags, at);
+            let word = le_u64(self.tags, at);
             let mut found = matching(word, tag);
             while found != 0 {
                 let slot = at + found.trailing_zeros() as usize / 8;
@@ -345,7 +371,7 @@ impl Index {
         }
     }
 
-    /// Read the slots where each hash's probe starts, tags and ids: [`Index::find`] then finds
+    /// Read the slots where each hash's probe starts, tags and ids: [`Slots::find`] then finds
     /// them in cache, and the reads' misses overlap. Only the reads matter, so their value is
     /// kept from the optimizer, which would otherwise drop them.
     fn touch(&self, hashes: &[u64]) {
@@ -353,7 +379,7 @@ impl Index {
         let mut read = 0;
         for &hash in hashes {
             let at = (hash as usize & mask) * 8;
-            read ^= le_u64(&self.tags, at) ^ u64::from(self.ids[at]);
+            read ^= le_u64(self.tags, at) ^ u64::from(self.ids[at]);
         }
         std::hint::black_box(read);
     }
@@ -362,21 +388,6 @@ impl Index {
         self.tags[slot] = tag_of(hash);
         // Ids are below `u32::MAX` ([`bytes_for`]).
         self.ids[slot] = id as u32;
-    }
-
-    /// Put groups `0..len` back by their hashes into an emptied index. Every key is distinct,
-    /// so each goes in the first empty slot of its probe.
-    fn rebuild(&mut self, len: usize, hash: impl Fn(usize) -> u64) {
-        self.tags.fill(EMPTY);
-        for id in 0..len {
-            let hash = hash(id);
-            let slot = self.find(hash, |_| false).expect_err("distinct keys");
-            self.put(slot, hash, id);
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        self.tags.len() + 4 * self.ids.len()
     }
 }
 
@@ -568,10 +579,6 @@ pub(crate) struct KeyBatch<'a> {
 }
 
 impl<'a> KeyBatch<'a> {
-    fn key(&self, i: usize) -> &'a [u8] {
-        &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
-    }
-
     /// The bytes of the first `n` keys, end to end.
     fn span(&self, n: usize) -> &'a [u8] {
         &self.bytes[self.offsets[0] as usize..self.offsets[n] as usize]
@@ -791,25 +798,25 @@ pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
 /// Keys [`group`] takes the hashes of before it looks any up.
 const PROBE_AHEAD: usize = 16;
 
-/// The group of each of the first `ids.len()` of `keys`, as the table stores keys, into `ids[i]`, the table's or one
-/// inserted for it, whose states are not there until its caller fills them
-/// ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and the scan's
-/// combiner. Returns how many leading keys have groups and, when that is not all, the [`Part`]
-/// with no room for the next, which is new. That key and every later one leave the table
-/// unchanged.
+/// The group of each of the first `ids.len()` of `keys`, as the table stores keys, into
+/// `ids[i]`, the table's or one inserted for it, whose states are not there until its caller
+/// fills them ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and
+/// the scan's combiner. Returns how many leading keys have groups and, when that is not all,
+/// the [`Part`] with no room for the next, which is new. That key and every later one leave
+/// the table unchanged.
 ///
 /// The batch's keys go in together: the store's kind and how the table finds groups are matched
-/// once, and appended keys are copied at once, as their hashes are.
+/// once, and the keys and hashes new groups take are copied at once.
 pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usize, Option<Part>) {
+    if ids.is_empty() {
+        return (0, None);
+    }
     let groups = Groups {
         hashes: &mut t.keys.hashes,
         index: &mut t.index,
         held: t.len,
         room: t.groups - t.len,
     };
-    if ids.is_empty() {
-        return (0, None);
-    }
     let (grouped, new, part) = match (&mut t.keys.store, t.find) {
         (Store::Fixed(s), Find::ByKey) => resolve(s, groups, keys, ids),
         (Store::Var(s), Find::ByKey) => resolve(s, groups, keys, ids),
@@ -832,41 +839,63 @@ struct Groups<'t> {
 /// [`group`] by key: each key's group, found by its hash, or inserted for it while the groups
 /// and the store have room. Returns the keys grouped, the groups inserted, and the [`Part`]
 /// that had no room for the next key.
+///
+/// Before any key is looked up, the batch's keys and hashes are copied to where the table's
+/// end, as many as it has room for; after, what new groups did not take is given back. While every
+/// key so far is new, a new group's key and hash are already where they go; after a key finds
+/// its group, a new one's are copied there, its key short ([`copy_short`]). Neither needs a
+/// library call or a check of a vector's capacity.
 fn resolve<S: KeyStore>(
     s: &mut S,
     g: Groups,
     keys: KeyBatch,
     ids: &mut [u32],
 ) -> (usize, usize, Option<Part>) {
-    let mut new = 0;
-    for (c, hashes) in keys.hashes[..ids.len()].chunks(PROBE_AHEAD).enumerate() {
-        g.index.touch(hashes);
-        for (j, &hash) in hashes.iter().enumerate() {
-            let i = c * PROBE_AHEAD + j;
-            let key = keys.key(i);
-            let slot = match g.index.find(hash, |id| s.key(id) == key) {
-                Ok(slot) => {
-                    ids[i] = g.index.ids[slot];
-                    continue;
+    let (used, span) = (s.bytes().len(), keys.span(ids.len()));
+    let limit = used + span.len().min(s.room());
+    s.bytes().extend_from_slice(&span[..limit - used]);
+    g.hashes
+        .extend_from_slice(&keys.hashes[..ids.len().min(g.room)]);
+    let (hashes, mut slots) = (&mut g.hashes[g.held..], g.index.slots());
+    let (mut new, mut end) = (0, used);
+    let (grouped, part) = 'rows: {
+        for (c, chunk) in keys.hashes[..ids.len()].chunks(PROBE_AHEAD).enumerate() {
+            slots.touch(chunk);
+            let at = c * PROBE_AHEAD;
+            let rows = keys.offsets[at..].windows(2).zip(chunk);
+            for (j, (ends, &hash)) in rows.enumerate() {
+                let key = &keys.bytes[ends[0] as usize..ends[1] as usize];
+                let slot = match slots.find(hash, |id| s.key(id) == key) {
+                    Ok(slot) => {
+                        ids[at + j] = slots.ids[slot];
+                        continue;
+                    }
+                    Err(slot) => slot,
+                };
+                if new == g.room {
+                    break 'rows (at + j, Some(Part::Groups));
                 }
-                Err(slot) => slot,
-            };
-            if new == g.room {
-                return (i, new, Some(Part::Groups));
+                if end + key.len() > limit {
+                    break 'rows (at + j, Some(Part::Keys));
+                }
+                if new < at + j {
+                    copy_short(&mut s.bytes()[end..end + key.len()], key);
+                    hashes[new] = hash;
+                }
+                end += key.len();
+                s.ended(std::iter::once(end));
+                let id = g.held + new;
+                slots.put(slot, hash, id);
+                // Ids are below `u32::MAX` ([`bytes_for`]).
+                ids[at + j] = id as u32;
+                new += 1;
             }
-            if key.len() > s.room() {
-                return (i, new, Some(Part::Keys));
-            }
-            let id = g.held + new;
-            s.push(key);
-            g.hashes.push(hash);
-            g.index.put(slot, hash, id);
-            // Ids are below `u32::MAX` ([`bytes_for`]).
-            ids[i] = id as u32;
-            new += 1;
         }
-    }
-    (ids.len(), new, None)
+        (ids.len(), None)
+    };
+    s.bytes().truncate(end);
+    g.hashes.truncate(g.held + new);
+    (grouped, new, part)
 }
 
 /// [`group`] appending: each key a group of its own, unindexed, as many leading keys as the
@@ -882,7 +911,13 @@ fn append<S: KeyStore>(
     // The keys that fit the store: offsets do not decrease.
     let (first, room) = (keys.offsets[0], s.room());
     let n = keys.offsets[1..=rows].partition_point(|&end| ((end - first) as usize) <= room);
-    s.extend(keys, n);
+    let used = s.bytes().len();
+    s.bytes().extend_from_slice(keys.span(n));
+    s.ended(
+        keys.offsets[1..=n]
+            .iter()
+            .map(|&end| used + (end - first) as usize),
+    );
     g.hashes.extend_from_slice(&keys.hashes[..n]);
     for (id, at) in (g.held..).zip(&mut ids[..n]) {
         // Ids are below `u32::MAX` ([`bytes_for`]).
@@ -903,9 +938,10 @@ fn forget_from(t: &mut GroupTable, from: usize) {
         Find::ByKey => t.len,
         Find::Append => from,
     };
+    let slots = t.index.slots();
     for id in (from..indexed).rev() {
-        let slot = t.index.find(t.keys.hash(id), |other| other == id);
-        t.index.tags[slot.expect("a group is indexed")] = EMPTY;
+        let slot = slots.find(t.keys.hash(id), |other| other == id);
+        slots.tags[slot.expect("a group is indexed")] = EMPTY;
     }
     t.keys.truncate(from);
     t.states.truncate(from);

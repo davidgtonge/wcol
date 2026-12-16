@@ -206,8 +206,9 @@ not change it.
     every step.
   - A footer giving a row group a row more or fewer than its pages hold ends in an error naming
     the row group, never a wait on nothing.
-- **Allocation:** `new` allocates exactly `bytes_for`, and `step` nothing. (As built, natively:
-  the integration tests cannot build for Wasm, so the Wasm memory check is phase 5's.)
+- **Allocation:** `new` holds exactly `bytes_for`, never more on the way, with its read window
+  asked for zeroed, and `step` allocates nothing. (As built, natively: the integration tests
+  cannot build for Wasm, so the Wasm memory check is phase 5's.)
 - **Truncation:** test files cut short end in rows or an error, never a panic or a hang. (As
   built, the large files are cut at each chunk and at 200 random points, not at every byte.)
 

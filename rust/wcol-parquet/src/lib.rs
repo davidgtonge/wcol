@@ -697,10 +697,14 @@ fn room<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
 
 /// `len` copies of `value`, allocated exactly and fallibly: the scanner allocates only when it is
 /// built, and a budget too large for memory is an error, not an abort.
+///
+/// For a zero `value`, `vec!` asks the allocator for zeroed memory, and a large buffer comes as
+/// pages the OS has not touched: a scan faults in only the pages it writes, where writing zeros
+/// over its whole budget at open cost 24 ms a scan on 16 threads of Linux (Q3 on full hits).
+/// `vec!` aborts if the allocator refuses, so a reservation, freed at once, asks first.
 pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserveError> {
-    let mut vec = room(len)?;
-    vec.resize(len, value);
-    Ok(vec)
+    drop(room::<T>(len)?);
+    Ok(vec![value; len])
 }
 
 /// `window` buffers of `read_bytes` each, and the list of them, allocated exactly.
@@ -1387,6 +1391,13 @@ mod tests {
         assert_eq!(split, [0..47, 47..52, 52..52, 52..100]);
         // Shares whose sum overflows a u64: 1 first, then the rest, 8, by size.
         assert_eq!(regions(9, &[Some(u64::MAX), Some(1)]), [0..7, 7..9]);
+    }
+
+    #[test]
+    fn a_buffer_too_large_for_memory_is_an_error() {
+        assert!(filled(isize::MAX as usize, 0u8).is_err());
+        assert!(filled(usize::MAX, 0u64).is_err());
+        assert_eq!(filled(3, 7u8), Ok(vec![7; 3]));
     }
 
     #[test]

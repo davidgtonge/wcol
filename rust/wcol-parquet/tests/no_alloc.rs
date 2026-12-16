@@ -2,8 +2,10 @@
 //! uncompressed, V1 and V2, is taken from its header through decompression into the page arena
 //! to its rows, with one [`Decompressor`] and buffers allocated beforehand, and a counting
 //! allocator sees no allocation while that happens. The arena is small enough that its pages
-//! move. The scanner allocates exactly `bytes_for` when it is built, and nothing as it steps:
-//! every fixture column, and synthetic files of several row groups of many pages.
+//! move. The scanner holds exactly `bytes_for` when it is built, never more on the way, with its
+//! read window asked for zeroed (so the OS gives pages it faults in only as reads fill them), and
+//! allocates nothing as it steps: every fixture column, and synthetic files of several row groups
+//! of many pages.
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
@@ -32,17 +34,35 @@ struct Counting;
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    /// Bytes allocated less bytes freed on this thread, the most that reached, and the bytes
+    /// asked for zeroed.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+    static ZEROED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn counted(layout: Layout) {
+    let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+    let _ = LIVE.try_with(|live| {
+        live.set(live.get() + layout.size() as isize);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+    });
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
-        let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size()));
+        counted(layout);
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        counted(layout);
+        let _ = ZEROED.try_with(|n| n.set(n.get() + layout.size()));
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = LIVE.try_with(|live| live.set(live.get() - layout.size() as isize));
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -54,8 +74,19 @@ fn allocs() -> u64 {
     ALLOCS.with(Cell::get)
 }
 
-fn allocated() -> usize {
-    ALLOCATED.with(Cell::get)
+/// What `f` returns, the bytes it left allocated and the most it held at once, and the bytes it
+/// asked for zeroed.
+fn held<T>(f: impl FnOnce() -> T) -> (T, isize, isize, usize) {
+    let (live, zeroed) = (LIVE.with(Cell::get), ZEROED.with(Cell::get));
+    PEAK.with(|peak| peak.set(live));
+    let value = f();
+    let peak = PEAK.with(Cell::get) - live;
+    (
+        value,
+        LIVE.with(Cell::get) - live,
+        peak,
+        ZEROED.with(Cell::get) - zeroed,
+    )
 }
 
 /// Rows per read, and the bytes a read's byte arrays may take.
@@ -223,9 +254,10 @@ struct Seen {
     drops: u64,
 }
 
-/// Build a scanner of `bytes`, the file `footer` describes, checking it allocates exactly
-/// `bytes_for`; then drive it to the end, giving it row groups `order` as it asks and
-/// completing reads in random order, checking that nothing allocates.
+/// Build a scanner of `bytes`, the file `footer` describes, checking it holds exactly
+/// `bytes_for`, never more, with its read window asked for zeroed; then drive it to the end,
+/// giving it row groups `order` as it asks and completing reads in random order, checking that
+/// nothing allocates.
 fn scan(
     bytes: &[u8],
     footer: Footer,
@@ -238,9 +270,15 @@ fn scan(
     let (window, columns, batch_rows) = (config.window, config.columns.len(), config.batch_rows);
     let rows_of = footer.row_groups.clone();
     let mut batched = vec![0u64; rows_of.len()];
-    let before = allocated();
-    let mut scanner = Scanner::new(footer, config).unwrap();
-    assert_eq!(allocated() - before, expected, "allocated when built");
+    let window_bytes = window * config.read_bytes;
+    let (scanner, kept, peak, zeroed) = held(|| Scanner::new(footer, config));
+    let mut scanner = scanner.unwrap();
+    assert_eq!(
+        (kept, peak),
+        (expected as isize, expected as isize),
+        "held when built"
+    );
+    assert!(zeroed >= window_bytes, "{zeroed} bytes asked for zeroed");
     let mut in_flight: Vec<Op> = Vec::with_capacity(window);
     let (mut given, mut next) = (0, Event::Poll);
     let before = allocs();

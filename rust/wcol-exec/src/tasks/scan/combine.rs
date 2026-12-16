@@ -24,10 +24,15 @@
 use std::mem::{self, size_of};
 use std::ops::Range;
 
-use wcol_aggregate::agg::{Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, NO_GROUP};
+use wcol_aggregate::agg::{
+    Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
+    NO_GROUP,
+};
+use wcol_aggregate::arena::Kind;
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
+use wcol_aggregate::text::MAX_TEXT;
 use wcol_aggregate::{key_hash, Fold};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
@@ -530,6 +535,9 @@ fn combine_error(error: CombineError, inputs: &Inputs) -> String {
             "a group key of columns {:?} is longer than a frame holds",
             inputs.keys
         ),
+        CombineError::Agg(AggError::TooLong) => format!(
+            "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
+        ),
         other => format!("the combiner failed: {other:?}"),
     }
 }
@@ -972,7 +980,8 @@ fn emptied<'b>(mut values: Vec<(Input<'_>, i8)>) -> Vec<(Input<'b>, i8)> {
 }
 
 /// `agg`'s input from `rows` of `column` (none for COUNT(*)): COUNT reads only whether each
-/// value is present; the others read numbers, a dictionary's gathered from its entries.
+/// value is present; a text MIN or MAX reads text; the others read numbers, a dictionary's
+/// gathered from its entries.
 fn input<'c>(
     agg: Agg,
     column: Option<&WcolColumn<'c>>,
@@ -995,6 +1004,47 @@ fn input<'c>(
             if agg == Agg::Count =>
         {
             Input::Present(&nulls[rows])
+        }
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+            ..
+        } if agg.held() == Some(Kind::Text) => Input::Text {
+            values: TextRows {
+                starts: match lengths {
+                    Some(_) => &offsets[rows.clone()],
+                    None => &offsets[rows.start..rows.end + 1],
+                },
+                lengths: lengths.map(|lengths| &lengths[rows.clone()]),
+                bytes,
+            },
+            present: &nulls[rows],
+        },
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } if agg.held() == Some(Kind::Text) => match dictionary.as_entries() {
+            Entries::Bytes(ends, bytes) => Input::TextDict {
+                ids: &ids[rows.clone()],
+                entries: TextEntries { ends, bytes },
+                present: &nulls[rows],
+            },
+            _ => {
+                return Err(format!(
+                    "a {agg:?} of column {} reads numbers",
+                    column.column()
+                ))
+            }
+        },
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } if agg.held() == Some(Kind::Text) => {
+            return Err(format!(
+                "a {agg:?} of column {} reads numbers",
+                column.column()
+            ))
         }
         WcolColumn::I64 { values, nulls, .. } => Input::Int {
             values: match values.slice(rows.clone()) {

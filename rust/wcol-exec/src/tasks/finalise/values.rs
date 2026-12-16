@@ -30,12 +30,13 @@
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::arena::Kind;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
-use wcol_aggregate::sketch;
 use wcol_aggregate::stream::MAX_PAYLOAD;
+use wcol_aggregate::{sketch, text};
 
 use crate::kernels::sort::{
     cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
@@ -449,6 +450,7 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
         let extreme = matches!(spec.kind, SUM | MIN | MAX);
         match g {
             Agg::Count | Agg::Sketch => (Resolved::I64, false),
+            Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
             _ => (Resolved::F64, extreme),
         }
@@ -555,8 +557,8 @@ fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), ValuesError> {
     pushed.map_err(ValuesError::Batch)
 }
 
-/// An aggregate's SQL value onto its column: its state in `words`, a sketch's bytes in
-/// `sketches`.
+/// An aggregate's SQL value onto its column: its state in `words`, a held state's bytes (a
+/// sketch, a text value) in `sketches`.
 fn push_state(
     column: &mut PlainCol,
     g: Agg,
@@ -571,9 +573,12 @@ fn push_state(
         ColData::I64(values) => {
             values.push(match (g, count) {
                 (_, 0) => 0,
-                (Agg::Sketch, _) => {
-                    sketch::estimate(agg::sketch_in(words, sketches)).round() as i64
-                }
+                (Agg::Sketch, _) => sketch::estimate(agg::held_in(
+                    wcol_aggregate::arena::Kind::Sketch,
+                    words,
+                    sketches,
+                ))
+                .round() as i64,
                 (_, count) => count as i64,
             });
             column.nulls.push(1);
@@ -597,7 +602,13 @@ fn push_state(
             column.nulls.push(present);
         }
         ColData::Bytes { .. } => {
-            return Err(ValuesError::Batch("an aggregate's column is text".into()));
+            let value = match g {
+                Agg::MinText | Agg::MaxText => {
+                    text::value(agg::held_in(Kind::Text, words, sketches))
+                }
+                _ => return Err(ValuesError::Batch("an aggregate's column is text".into())),
+            };
+            push_bytes(column, value, present).map_err(ValuesError::Batch)?;
         }
     }
     Ok(())

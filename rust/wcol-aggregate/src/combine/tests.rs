@@ -79,7 +79,10 @@ fn summary(s: &Schema, t: &GroupTable) -> Summary {
             let mut row = row_of(t, id);
             let mut sketches = Vec::new();
             for (_, span) in agg::spans(s.aggs()).filter(|(g, _)| *g == Agg::Sketch) {
-                sketches.push(agg::sketch_in(&row[span.clone()], t.sketches()).to_vec());
+                sketches.push(
+                    agg::held_in(crate::arena::Kind::Sketch, &row[span.clone()], t.sketches())
+                        .to_vec(),
+                );
                 row[span.start + 1] = 0;
             }
             (t.key(id).to_vec(), (row, sketches))

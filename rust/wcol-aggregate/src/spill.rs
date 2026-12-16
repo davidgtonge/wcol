@@ -615,8 +615,8 @@ pub(crate) fn spill(
     if shape.sketches > 0 {
         for &id in ids {
             table.row(id as usize, &mut ws.record);
-            let sketches = agg::row_sketches(s.aggs(), &ws.record, table.sketches());
-            run::put_sketches(block, shape, &mut fill, sketches);
+            let held = agg::row_held(s.aggs(), &ws.record, table.sketches());
+            run::put_sketches(block, shape, &mut fill, held);
         }
     }
     for c in 0..widths.len() {
@@ -960,7 +960,7 @@ fn decode_block(r: &mut Reducer) -> Result<(), Error> {
     if shape.sketches > 0 {
         for (j, i) in (from..to).enumerate() {
             let at = run::sketches_in(block, shape, n, i).start;
-            agg::locate_sketches(s.aggs(), &mut rows[j * rw..][..rw], sketches, at);
+            agg::locate_held(s.aggs(), &mut rows[j * rw..][..rw], sketches, at);
         }
     }
     ws.key_offsets[to - from] = run::key_in(block, shape, n, to - 1).end as u32;
@@ -1037,7 +1037,7 @@ fn fitting(
             0 => 0,
             _ => {
                 table.row(id, row);
-                agg::row_sketches(s.aggs(), row, table.sketches())
+                agg::row_held(s.aggs(), row, table.sketches())
                     .map(<[u8]>::len)
                     .sum()
             }
@@ -1281,7 +1281,7 @@ fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) ->
     g.hash = hash;
     g.row.copy_from_slice(row);
     g.sketches.clear();
-    agg::copy_sketches(aggs, &mut g.row, sketches, &mut g.sketches)
+    agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
         .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
 }
 
@@ -1293,7 +1293,7 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
         result => return result.map_err(Error::Aggregate),
     }
     g.spare.clear();
-    agg::copy_sketches(aggs, &mut g.row, g.sketches.bytes(), &mut g.spare)
+    agg::copy_held(aggs, &mut g.row, g.sketches.bytes(), &mut g.spare)
         .map_err(|_| Error::Internal("a group's sketches do not fit its spare arena"))?;
     core::mem::swap(&mut g.sketches, &mut g.spare);
     merge_row(aggs, &mut g.row, &mut g.sketches, row, sketches).map_err(|error| match error {
@@ -1313,7 +1313,7 @@ fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
         rank::record_parts(record, r.dims.row_words),
     );
     rank::get_words(state, &mut ws.record);
-    agg::locate_sketches(schema.aggs(), &mut ws.record, sketches, 0);
+    agg::locate_held(schema.aggs(), &mut ws.record, sketches, 0);
     ws.held.key[..key.len()].copy_from_slice(key);
     let hash = folded_key_hash(schema, key);
     hold(schema.aggs(), &mut ws.held, hash, &ws.record, sketches)?;
@@ -1350,7 +1350,7 @@ fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
             };
             let (state, sketches) = (
                 &mut ws.state[..8 * row.len()],
-                agg::row_sketches(aggs, row, sketches),
+                agg::row_held(aggs, row, sketches),
             );
             rank::put_words(row, state);
             rank::offer(&mut top, round, count, key, state, sketches);
@@ -1546,7 +1546,7 @@ mod tests {
             }
             .unwrap();
             moves += usize::from(g.sketches.bytes().as_ptr() != arena);
-            let got: Vec<_> = agg::row_sketches(aggs, &g.row, g.sketches.bytes()).collect();
+            let got: Vec<_> = agg::row_held(aggs, &g.row, g.sketches.bytes()).collect();
             assert_eq!(got, all.each_ref().map(encoded), "after {i} merges");
         }
         assert_eq!(encoded(&all[0])[0], 1, "the sketches end dense");

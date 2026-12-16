@@ -1,5 +1,5 @@
 //! A table's aggregate states as columns: each aggregate's count, an integer SUM, MIN or MAX's
-//! value, and a float state or sketch as the two words a row holds it in. Every group's value of
+//! value, and a float or held state as the two words a row holds it in. Every group's value of
 //! a column is at that column's one width. An integer column of a reducer's table opens at one
 //! byte and widens, on its own, to the narrowest width that holds what it must take: widths
 //! belong to columns, not to groups. Integer aggregates the plan proves count exactly
@@ -21,10 +21,12 @@ use core::ops::Range;
 use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
-use crate::arena::{self, Arena};
+use crate::arena::{self, Arena, Kind, HEAD};
+
 use crate::bytes::le_u64;
 use crate::sketch;
 use crate::table::States;
+use crate::text::MAX_TEXT;
 use crate::{regrow, vec_with, ConfigError};
 
 mod segment;
@@ -36,7 +38,7 @@ enum Op {
     Sum,
     Min,
     Max,
-    /// A float state or a sketch: two words a group, as a row holds them.
+    /// A float or held state: two words a group, as a row holds them.
     Words(Agg),
 }
 
@@ -931,6 +933,7 @@ impl Columns {
                 Agg::MinInt | Agg::MaxInt => &mut states.min_max_int,
                 Agg::MinFloat | Agg::MaxFloat => &mut states.min_max_float,
                 Agg::Sketch => &mut states.sketch,
+                Agg::MinText | Agg::MaxText => &mut states.min_max_text,
             };
             *kind += len
                 * columns
@@ -942,15 +945,22 @@ impl Columns {
         states
     }
 
-    /// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s sketch, for each sketch
-    /// aggregate `a`, in `arena`: [`Columns::update`]'s sketches, which a scan's combiner
-    /// applies first. A row's sketches insert all or none, so this returns how many leading
-    /// rows were applied: fewer than all when the next row's sketches need more of `arena`
-    /// than is left, nothing of that row changed. A sketch counts values as they are, without
-    /// its offset.
+    /// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s held state, for each
+    /// aggregate `a` with one, in `arena`: a sketch takes the value, a text MIN or MAX keeps it
+    /// when it is the least or greatest yet. [`Columns::update`]'s held states, which a scan's
+    /// combiner applies first. A row's held states change all or none, so this returns how many
+    /// leading rows were applied: fewer than all when the next row's states need more of
+    /// `arena` than is left, nothing of that row changed. A sketch counts values as they are,
+    /// without its offset.
     ///
-    /// `Overflow` past [`MAX_COUNT`], and `Mismatch` for inputs that are not the aggregates'.
-    pub(crate) fn update_sketches(
+    /// A text value takes at most its own bytes and a head, so only when that much may not fit
+    /// is it first compared with the value it would replace: a row's text values are compared
+    /// once, unless the arena is nearly full.
+    ///
+    /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past
+    /// [`MAX_TEXT`], and `Mismatch` for inputs that are not the
+    /// aggregates'.
+    pub(crate) fn update_held(
         &mut self,
         arena: &mut Arena,
         groups: &[u32],
@@ -958,10 +968,10 @@ impl Columns {
     ) -> Result<usize, AggError> {
         let (layout, stores) = (&self.layout, &mut self.stores);
         agg::check_inputs(&layout.aggs, inputs)?;
-        let sketched = || {
+        let held = || {
             let each = layout.places.iter().zip(&layout.aggs).zip(inputs);
-            each.filter_map(|((&place, &agg), &(input, _))| match place {
-                Place::Words(c) if agg == Agg::Sketch => Some((c, input)),
+            each.filter_map(|((&place, &agg), &(input, _))| match (place, agg.held()) {
+                (Place::Words(c), Some(kind)) => Some((c, agg, kind, input)),
                 _ => None,
             })
         };
@@ -970,35 +980,74 @@ impl Columns {
                 continue;
             }
             let at = at_words(g as usize);
-            let mut growth = 0;
-            for (c, input) in sketched() {
-                let (Some(v), Store::Words(words)) = (agg::sketched(input, i)?, &stores[c]) else {
+            let (mut growth, mut most) = (0, 0);
+            for (c, _, kind, input) in held() {
+                let Store::Words(words) = &stores[c] else {
                     continue;
                 };
                 let w = &words[at.clone()];
-                if w[0] == MAX_COUNT {
-                    return Err(AggError::Overflow);
+                match kind {
+                    Kind::Sketch => {
+                        let Some(v) = agg::sketched(input, i)? else {
+                            continue;
+                        };
+                        if w[0] == MAX_COUNT {
+                            return Err(AggError::Overflow);
+                        }
+                        growth += sketch::growth(arena, agg::slot(w), &sketch::of_value(v));
+                    }
+                    Kind::Text => {
+                        let Some(v) = agg::text_at(input, i)? else {
+                            continue;
+                        };
+                        if v.len() > MAX_TEXT {
+                            return Err(AggError::TooLong);
+                        }
+                        if w[0] == MAX_COUNT {
+                            return Err(AggError::Overflow);
+                        }
+                        // Not compared yet: the most it may take.
+                        most += HEAD + v.len();
+                    }
                 }
-                growth += sketch::growth(arena, agg::slot(w), &sketch::of_value(v));
             }
-            if growth > arena::room(arena) {
-                return Ok(i);
+            if growth + most > arena::room(arena) {
+                for (c, agg, _, input) in held() {
+                    let (Some(v), Store::Words(words)) = (text(agg, input, i)?, &stores[c]) else {
+                        continue;
+                    };
+                    growth += agg::text_growth(agg, &words[at.clone()], arena, v);
+                }
+                if growth > arena::room(arena) {
+                    return Ok(i);
+                }
             }
-            for (c, input) in sketched() {
-                let (Some(v), Store::Words(words)) = (agg::sketched(input, i)?, &mut stores[c])
-                else {
+            for (c, agg, kind, input) in held() {
+                let Store::Words(words) = &mut stores[c] else {
                     continue;
                 };
                 let w = &mut words[at.clone()];
-                let merged = sketch::merge(arena, agg::slot(w), &sketch::of_value(v));
-                w[1] = merged.expect("room for the row's sketches").word();
-                w[0] += 1;
+                match kind {
+                    Kind::Sketch => {
+                        let Some(v) = agg::sketched(input, i)? else {
+                            continue;
+                        };
+                        let merged = sketch::merge(arena, agg::slot(w), &sketch::of_value(v));
+                        w[1] = merged.expect("room for the row's sketches").word();
+                        w[0] += 1;
+                    }
+                    Kind::Text => {
+                        if let Some(v) = agg::text_at(input, i)? {
+                            agg::keep_text(agg, w, arena, v);
+                        }
+                    }
+                }
             }
         }
         Ok(groups.len())
     }
 
-    /// Update every aggregate but sketches ([`Columns::update_sketches`]) in group
+    /// Update every aggregate but held states ([`Columns::update_held`]) in group
     /// `groups[i]` with row `i`'s value of its input plus its offset, `inputs` one per
     /// aggregate: what merging each row's one-value partials in row order would leave. A
     /// scan's combiner's columns are at their widest, which hold every count up to
@@ -1049,7 +1098,7 @@ impl Columns {
                     agg::floats(agg, rows, at_words, groups, runs, present, |i| value(i) + k)
                 };
                 match layout.places[a] {
-                    Place::Words(_) if agg == Agg::Sketch => {}
+                    Place::Words(_) if agg.held().is_some() => {}
                     Place::Words(c) => {
                         let Store::Words(rows) = &mut stores[c] else {
                             return Err(AggError::Mismatch);
@@ -1144,6 +1193,15 @@ fn gather_seen<T: Value>(v: &[T], count: &Store, ids: &[u32], out: &mut [u8]) {
     }
 }
 
+/// Row `i`'s value of `input` when `agg` is a text MIN or MAX: `None` for another aggregate,
+/// or a NULL.
+fn text<'a>(agg: Agg, input: Input<'a>, i: usize) -> Result<Option<&'a [u8]>, AggError> {
+    match agg.held() {
+        Some(Kind::Text) => agg::text_at(input, i),
+        _ => Ok(None),
+    }
+}
+
 fn at_words(g: usize) -> Range<usize> {
     2 * g..2 * g + 2
 }
@@ -1173,9 +1231,9 @@ fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, ro
     }
 }
 
-/// Merge the float states and sketches of rows up to `end`, a row at a time, as
-/// [`agg::merge_row`] merges a row: how many rows, fewer than `end` when the next row's
-/// sketches need more of `arena` than is left.
+/// Merge the float and held states of rows up to `end`, a row at a time, as
+/// [`agg::merge_row`] merges a row: how many rows, fewer than `end` when the next row's held
+/// states need more of `arena` than is left.
 fn merge_words(
     layout: &Layout,
     stores: &mut [Store],
@@ -1204,9 +1262,7 @@ fn merge_words(
             };
             let d = &d[at.clone()];
             agg::check(agg, d, s)?;
-            if agg == Agg::Sketch && s[0] != 0 {
-                growth += sketch::growth(arena, agg::slot(d), agg::sketch_in(s, sketches));
-            }
+            growth += agg::held_growth(agg, d, arena, s, sketches);
         }
         if growth > arena::room(arena) {
             return Ok(i);
@@ -1216,9 +1272,9 @@ fn merge_words(
                 continue;
             };
             let d = &mut d[at.clone()];
-            match agg {
-                Agg::Sketch => agg::apply_sketch(d, arena, s, sketches),
-                _ => agg::apply(agg, d, s),
+            match agg.held() {
+                Some(_) => agg::apply_held(agg, d, arena, s, sketches),
+                None => agg::apply(agg, d, s),
             }
         }
     }
@@ -1238,7 +1294,9 @@ fn check_present(layout: &Layout, groups: &[u32], inputs: &[(Input, i8)]) -> Res
         | Int { present, .. }
         | Float { present, .. }
         | IntDict { present, .. }
-        | FloatDict { present, .. } => kept_present(present),
+        | FloatDict { present, .. }
+        | Text { present, .. }
+        | TextDict { present, .. } => kept_present(present),
     });
     proven.then_some(()).ok_or(AggError::Unproven)
 }

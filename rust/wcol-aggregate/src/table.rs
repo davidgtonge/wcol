@@ -450,6 +450,8 @@ pub struct States {
     pub min_max_float: u64,
     /// A sketch's count and slot; its registers are in [`TableMemory::sketches`].
     pub sketch: u64,
+    /// A text MIN or MAX's count and slot; its value is in [`TableMemory::sketches`].
+    pub min_max_text: u64,
 }
 
 /// A table's bytes when it held the most groups, by what holds them ([`memory`]). Live is what
@@ -503,6 +505,7 @@ impl TableMemory {
         s.min_max_int += o.min_max_int;
         s.min_max_float += o.min_max_float;
         s.sketch += o.sketch;
+        s.min_max_text += o.min_max_text;
         self.sketches.absorb(other.sketches);
         self.order.absorb(other.order);
     }
@@ -1598,7 +1601,12 @@ mod tests {
             upsert(t, one)
         }
         let sketches = |t: &GroupTable, id: usize| {
-            crate::agg::sketch_in(&row_of(t, id)[1..], t.sketches()).to_vec()
+            crate::agg::held_in(
+                crate::arena::Kind::Sketch,
+                &row_of(t, id)[1..],
+                t.sketches(),
+            )
+            .to_vec()
         };
         // Room for two small sketches' slots and no more.
         let mut t = open(10, 1000, 2 * 17, &[Agg::Count, Agg::Sketch], &CANONICAL).unwrap();

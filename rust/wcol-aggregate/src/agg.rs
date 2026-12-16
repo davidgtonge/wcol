@@ -10,18 +10,21 @@
 //! AVG keeps a SUM's state; COUNT(*) and COUNT keep a [`Agg::Count`]. Which result to output is
 //! decided when the result is written, not here.
 //!
-//! `approx_count_distinct` keeps a [`Agg::Sketch`]: its count, and the [`Slot`] where its
-//! sketch, in the encoding `sketch.rs` defines, lies in the bytes of the row's holder: a frame's
-//! payload, a run block, or the [`Arena`] of a table or a group. Rows stay a fixed number of
-//! words; sketches cost what they encode in ([sparse sketches](../docs/sparse-sketches.md)). A
-//! row whose sketch merges needs its holder's arena, and the source's bytes.
+//! `approx_count_distinct` keeps a [`Agg::Sketch`], and a text MIN or MAX a [`Agg::MinText`] or
+//! [`Agg::MaxText`]: a held state, its count and the [`Slot`] where its bytes lie in the bytes
+//! of the row's holder: a frame's payload, a run block, or the [`Arena`] of a table or a group.
+//! A sketch is in the encoding `sketch.rs` defines, a value in `text.rs`'s. Rows stay a fixed
+//! number of words; held states cost what they encode in
+//! ([sparse sketches](../docs/sparse-sketches.md)). A row whose held states merge needs its
+//! holder's arena, and the source's bytes.
 
 use core::ops::Range;
 
-use crate::arena::{self, Arena, Slot};
+use crate::arena::{self, Arena, Kind, Slot};
 #[cfg(test)]
 use crate::bytes::copy_short;
 use crate::sketch;
+use crate::text::{self, Side};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agg {
@@ -34,16 +37,42 @@ pub enum Agg {
     MaxFloat,
     /// A count and the [`Slot`] of a HyperLogLog sketch.
     Sketch,
+    /// A count and the [`Slot`] of the least text value, by bytes.
+    MinText,
+    /// A count and the [`Slot`] of the greatest text value, by bytes.
+    MaxText,
 }
 
 impl Agg {
     /// Words this aggregate occupies in a row: its count, then an `i128` (low word first), an
-    /// `f64` sum's bits, a float min/max's [`float_key`], or a sketch's [`Slot::word`].
+    /// `f64` sum's bits, a float min/max's [`float_key`], or a held state's [`Slot::word`].
     pub const fn words(self) -> usize {
         match self {
             Agg::Count => 1,
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => 3,
-            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat | Agg::Sketch => 2,
+            Agg::SumFloat
+            | Agg::MinFloat
+            | Agg::MaxFloat
+            | Agg::Sketch
+            | Agg::MinText
+            | Agg::MaxText => 2,
+        }
+    }
+
+    /// The kind of the state this aggregate holds in its holder's arena, if any.
+    pub const fn held(self) -> Option<Kind> {
+        match self {
+            Agg::Sketch => Some(Kind::Sketch),
+            Agg::MinText | Agg::MaxText => Some(Kind::Text),
+            _ => None,
+        }
+    }
+
+    /// Which value a text MIN or MAX keeps.
+    fn side(self) -> Side {
+        match self {
+            Agg::MinText => Side::Min,
+            _ => Side::Max,
         }
     }
 }
@@ -64,7 +93,8 @@ pub fn row_words(aggs: &[Agg]) -> usize {
 }
 
 /// One aggregate's state, as the boundary reads and writes it. Empty when `count` is zero. A
-/// sketch's state is its count: its registers cross the boundary as bytes, not as a `State`.
+/// held state's is its count: its sketch or value crosses the boundary as bytes, not as a
+/// `State`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Count(u64),
@@ -82,13 +112,15 @@ pub enum AggError {
     /// A key breaks what the plan proved of it ([`crate::schema::Proofs`]): a part wider than
     /// its width, or NULL where no part may be. Nothing was changed.
     Unproven,
-    /// The destination's arena has no room for the row's sketches to grow. Nothing in the row
-    /// or the arena was changed: the holder spills, or moves its sketches, and merges again.
+    /// The destination's arena has no room for the row's held states to grow. Nothing in the
+    /// row or the arena was changed: the holder spills, or moves its states, and merges again.
     Full,
+    /// A text value longer than [`text::MAX_TEXT`]: a MIN or MAX of a cut one could be wrong.
+    TooLong,
 }
 
-/// Merge the partial state `src`, whose sketches are in `sketches`, into `dst`, whose
-/// sketches are in `arena`; both rows are laid out for `aggs`. Either every aggregate is
+/// Merge the partial state `src`, whose held states are in `sketches`, into `dst`, whose
+/// held states are in `arena`; both rows are laid out for `aggs`. Either every aggregate is
 /// merged or, on error, `dst` and `arena` are unchanged.
 pub fn merge_row(
     aggs: &[Agg],
@@ -102,29 +134,27 @@ pub fn merge_row(
     for (agg, span) in spans(aggs) {
         let (d, s) = (&dst[span.clone()], &src[span]);
         check(agg, d, s)?;
-        if agg == Agg::Sketch && s[0] != 0 {
-            growth += sketch::growth(arena, slot(d), sketch_in(s, sketches));
-        }
+        growth += held_growth(agg, d, arena, s, sketches);
     }
     if growth > arena::room(arena) {
         return Err(AggError::Full);
     }
     for (agg, span) in spans(aggs) {
         let (d, s) = (&mut dst[span.clone()], &src[span]);
-        match agg {
-            Agg::Sketch => apply_sketch(d, arena, s, sketches),
-            _ => apply(agg, d, s),
+        match agg.held() {
+            Some(_) => apply_held(agg, d, arena, s, sketches),
+            None => apply(agg, d, s),
         }
     }
     Ok(())
 }
 
-/// Merge `src` into the empty row `dst`, for aggregates without sketches: each state copied,
+/// Merge `src` into the empty row `dst`, for aggregates without held states: each state copied,
 /// and those empty in `src` zeroed, as [`merge_row`] leaves an empty row. Merging into empty
 /// states cannot fail.
 #[cfg(test)]
 pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
-    debug_assert!(!aggs.contains(&Agg::Sketch));
+    debug_assert!(aggs.iter().all(|agg| agg.held().is_none()));
     copy_short(dst, src);
     for (_, span) in spans(aggs) {
         if src[span.start] == 0 {
@@ -133,51 +163,55 @@ pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
     }
 }
 
-/// The sketch a sketch state's words `w` hold, in its holder's `bytes`: the empty sketch when
+/// The state a held state's words `w` hold, in its holder's `bytes`: `kind`'s empty state when
 /// the state is empty, whose slot is stale.
-pub fn sketch_in<'a>(w: &[u64], bytes: &'a [u8]) -> &'a [u8] {
+pub fn held_in<'a>(kind: Kind, w: &[u64], bytes: &'a [u8]) -> &'a [u8] {
     match slot(w) {
         Some(slot) => arena::get(bytes, slot),
-        None => &sketch::EMPTY,
+        None => kind.empty(),
     }
 }
 
-/// `row`'s sketches in its holder's `bytes`, in aggregate order: what a run's group holds.
-pub fn row_sketches<'a>(
+/// Each held state's kind and its words in a row, in aggregate order.
+pub fn held_spans(aggs: &[Agg]) -> impl Iterator<Item = (Kind, Range<usize>)> + Clone + '_ {
+    spans(aggs).filter_map(|(agg, span)| Some((agg.held()?, span)))
+}
+
+/// `row`'s held states in its holder's `bytes`, in aggregate order: what a run's group holds.
+pub fn row_held<'a>(
     aggs: &'a [Agg],
     row: &'a [u64],
     bytes: &'a [u8],
 ) -> impl Iterator<Item = &'a [u8]> + Clone + 'a {
-    let sketches = spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch);
-    sketches.map(move |(_, span)| sketch_in(&row[span], bytes))
+    held_spans(aggs).map(move |(kind, span)| held_in(kind, &row[span], bytes))
 }
 
-/// Point `row`'s sketch slots at `bytes`, which hold its sketches end to end in aggregate
-/// order from `from`, as [`row_sketches`] gives them.
-pub fn locate_sketches(aggs: &[Agg], row: &mut [u64], bytes: &[u8], from: usize) {
+/// Point `row`'s held slots at `bytes`, which hold its states end to end in aggregate order
+/// from `from`, as [`row_held`] gives them.
+pub fn locate_held(aggs: &[Agg], row: &mut [u64], bytes: &[u8], from: usize) {
     let mut at = from;
-    for (_, span) in spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch) {
+    for (_, span) in held_spans(aggs) {
         let len = arena::len(&bytes[at..]);
         row[span.start + 1] = Slot::of(at..at + len).word();
         at += len;
     }
 }
 
-/// A sketch state's slot, unless the state is empty.
+/// A held state's slot, unless the state is empty.
 pub(crate) fn slot(w: &[u64]) -> Option<Slot> {
     (w[0] != 0).then(|| Slot::from_word(w[1]))
 }
 
-/// Copy `row`'s sketches from `from`, the bytes of the holder it was copied from, into `to`,
-/// each in a slot of its length, pointing the row at them. Fails, part done, when `to` has no
-/// room: callers size `to` for every sketch they copy into it.
-pub fn copy_sketches(
+/// Copy `row`'s held states from `from`, the bytes of the holder it was copied from, into
+/// `to`, each in a slot of its length, pointing the row at them. Fails, part done, when `to`
+/// has no room: callers size `to` for every state they copy into it.
+pub fn copy_held(
     aggs: &[Agg],
     row: &mut [u64],
     from: &[u8],
     to: &mut Arena,
 ) -> Result<(), arena::Full> {
-    for (_, span) in spans(aggs).filter(|(agg, _)| *agg == Agg::Sketch) {
+    for (_, span) in held_spans(aggs) {
         let w = &mut row[span];
         if let Some(slot) = slot(w) {
             w[1] = arena::copy(to, arena::get(from, slot))?.word();
@@ -189,7 +223,7 @@ pub fn copy_sketches(
 /// The state in `w`, one aggregate's words of a row (its span from [`spans`]).
 pub fn read(agg: Agg, w: &[u64]) -> State {
     match agg {
-        Agg::Count | Agg::Sketch => State::Count(w[0]),
+        Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => State::Count(w[0]),
         Agg::SumInt | Agg::MinInt | Agg::MaxInt => State::Int {
             count: w[0],
             value: int_at(w),
@@ -205,15 +239,17 @@ pub fn read(agg: Agg, w: &[u64]) -> State {
     }
 }
 
-/// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A sketch's
-/// slot is left for the caller to set.
+/// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A held
+/// state's slot is left for the caller to set.
 pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
     if count > MAX_COUNT {
         return Err(AggError::Overflow);
     }
     match (agg, state) {
-        (Agg::Count | Agg::Sketch, State::Count(count)) => w[0] = count,
+        (Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText, State::Count(count)) => {
+            w[0] = count
+        }
         (Agg::SumInt | Agg::MinInt | Agg::MaxInt, State::Int { count, value }) => {
             w[0] = count;
             set_int(w, value);
@@ -274,7 +310,9 @@ pub(crate) fn check(agg: Agg, d: &[u64], s: &[u64]) -> Result<(), AggError> {
     Ok(())
 }
 
+/// Merge `s` into `d`, of an aggregate that holds no state in an arena ([`apply_held`]).
 pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
+    debug_assert!(agg.held().is_none());
     if s[0] == 0 {
         return;
     }
@@ -284,7 +322,7 @@ pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
     }
     d[0] += s[0];
     match agg {
-        Agg::Count | Agg::Sketch => {}
+        Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => {}
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
@@ -321,6 +359,15 @@ pub enum Input<'a> {
     FloatDict {
         ids: &'a [u32],
         entries: FloatEntries<'a>,
+        present: &'a [u8],
+    },
+    Text {
+        values: TextRows<'a>,
+        present: &'a [u8],
+    },
+    TextDict {
+        ids: &'a [u32],
+        entries: TextEntries<'a>,
         present: &'a [u8],
     },
 }
@@ -475,6 +522,48 @@ impl FloatEntries<'_> {
     }
 }
 
+/// A batch's text values, a row each: row `i`'s bytes start at `starts[i]` in `bytes` and are
+/// `lengths[i]` long, or without lengths, end where row `i + 1`'s start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRows<'a> {
+    pub starts: &'a [u32],
+    pub lengths: Option<&'a [u32]>,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> TextRows<'a> {
+    /// Row `i`'s value. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, i: usize) -> &'a [u8] {
+        let start = self.starts[i] as usize;
+        let end = match self.lengths {
+            Some(lengths) => start + lengths[i] as usize,
+            None => self.starts[i + 1] as usize,
+        };
+        &self.bytes[start..end]
+    }
+}
+
+/// A dictionary's text entries: entry `id` ends at `ends[id]` in `bytes`, where the entry
+/// before it ends, or at 0, it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextEntries<'a> {
+    pub ends: &'a [u32],
+    pub bytes: &'a [u8],
+}
+
+impl<'a> TextEntries<'a> {
+    /// Entry `id`. Panics past the last, as a slice index does.
+    #[inline]
+    pub fn get(self, id: usize) -> &'a [u8] {
+        let start = match id {
+            0 => 0,
+            _ => self.ends[id - 1] as usize,
+        };
+        &self.bytes[start..self.ends[id] as usize]
+    }
+}
+
 /// The `N` bytes of fixed-width entry `id`.
 #[inline]
 fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
@@ -485,7 +574,7 @@ fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
 pub const NO_GROUP: u32 = u32::MAX;
 
 /// `Mismatch` unless there is an input for each aggregate and each reads its input: COUNT any,
-/// an integer aggregate integers, a float one floats, and a sketch either.
+/// an integer aggregate integers, a float one floats, a sketch either, and a text one text.
 pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError> {
     use Input::*;
     let reads = |agg: Agg, input: Input| match agg {
@@ -494,7 +583,11 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
         Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => {
             matches!(input, Float { .. } | FloatDict { .. })
         }
-        Agg::Sketch => !matches!(input, Rows | Present(_)),
+        Agg::Sketch => matches!(
+            input,
+            Int { .. } | IntDict { .. } | Float { .. } | FloatDict { .. }
+        ),
+        Agg::MinText | Agg::MaxText => matches!(input, Text { .. } | TextDict { .. }),
     };
     let reads_all = aggs
         .iter()
@@ -583,9 +676,11 @@ pub(crate) fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>)
     let groups = &groups[rows.clone()];
     match input {
         Rows => count_kept(groups, None),
-        Present(present) | Float { present, .. } | FloatDict { present, .. } => {
-            count_kept(groups, Some(&present[rows]))
-        }
+        Present(present)
+        | Float { present, .. }
+        | FloatDict { present, .. }
+        | Text { present, .. }
+        | TextDict { present, .. } => count_kept(groups, Some(&present[rows])),
         Int { values, present } => by_width!(IntRows, values, |v| {
             let v = &v[rows.clone()];
             fold_needed(need, groups, &present[rows], |i| i64::from(v[i]))
@@ -777,21 +872,66 @@ pub(crate) fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> 
             entries,
             present,
         } => (present, float_key(entries.get(ids[i] as usize)) as i64),
-        Rows | Present(_) => return Err(AggError::Mismatch),
+        Rows | Present(_) | Text { .. } | TextDict { .. } => return Err(AggError::Mismatch),
     };
     Ok((present[i] != 0).then_some(value))
 }
 
-/// Merge sketch state `s`, its sketch in `sketches`, into `d`, its sketch in `arena`, which
-/// [`merge_row`] checked has room.
-pub(crate) fn apply_sketch(d: &mut [u64], arena: &mut Arena, s: &[u64], sketches: &[u8]) {
-    if s[0] == 0 {
-        return;
+/// Row `i`'s text value of `input`, `None` when NULL. `Mismatch` for an input that is not text.
+pub(crate) fn text_at<'a>(input: Input<'a>, i: usize) -> Result<Option<&'a [u8]>, AggError> {
+    let (present, value) = match input {
+        Input::Text { values, present } => (present, values.get(i)),
+        Input::TextDict {
+            ids,
+            entries,
+            present,
+        } => (present, entries.get(ids[i] as usize)),
+        _ => return Err(AggError::Mismatch),
+    };
+    Ok((present[i] != 0).then_some(value))
+}
+
+/// Bytes merging held state `s`, its bytes in `sketches`, into `d`, its bytes in `arena`,
+/// allocates there ([`sketch::growth`], [`text::growth`]): none for an aggregate that holds no
+/// state in an arena, or an empty `s`.
+pub(crate) fn held_growth(agg: Agg, d: &[u64], arena: &Arena, s: &[u64], sketches: &[u8]) -> usize {
+    let Some(kind) = agg.held().filter(|_| s[0] != 0) else {
+        return 0;
+    };
+    let src = held_in(kind, s, sketches);
+    match kind {
+        Kind::Sketch => sketch::growth(arena, slot(d), src),
+        Kind::Text => text::growth(arena, slot(d), text::value(src), agg.side()),
     }
-    let merged = sketch::merge(arena, slot(d), sketch_in(s, sketches));
-    // `merge_row` checked the room for every sketch's growth.
-    d[1] = merged.expect("room for the row's sketches").word();
+}
+
+/// Merge held state `s`, its bytes in `sketches`, into `d`, its bytes in `arena`, which the
+/// caller checked has room ([`held_growth`]).
+pub(crate) fn apply_held(agg: Agg, d: &mut [u64], arena: &mut Arena, s: &[u64], sketches: &[u8]) {
+    let Some(kind) = agg.held().filter(|_| s[0] != 0) else {
+        return;
+    };
+    let src = held_in(kind, s, sketches);
+    let merged = match kind {
+        Kind::Sketch => sketch::merge(arena, slot(d), src),
+        Kind::Text => text::merge(arena, slot(d), text::value(src), agg.side()),
+    };
+    // The caller checked the room for every held state's growth.
+    d[1] = merged.expect("room for the row's held states").word();
     d[0] += s[0];
+}
+
+/// Keep text value `value` in `w`, a text MIN or MAX's words, its bytes in `arena`, which the
+/// caller checked has room ([`text::growth`]).
+pub(crate) fn keep_text(agg: Agg, w: &mut [u64], arena: &mut Arena, value: &[u8]) {
+    let kept = text::merge(arena, slot(w), value, agg.side());
+    w[1] = kept.expect("room for the row's held states").word();
+    w[0] += 1;
+}
+
+/// Bytes keeping text value `value` in `w`, a text MIN or MAX's words, allocates in `arena`.
+pub(crate) fn text_growth(agg: Agg, w: &[u64], arena: &Arena, value: &[u8]) -> usize {
+    text::growth(arena, slot(w), value, agg.side())
 }
 
 pub(crate) fn int_at(w: &[u64]) -> i128 {
@@ -866,7 +1006,7 @@ mod tests {
     }
 
     /// [`update`]'s sketches.
-    fn update_sketches(
+    fn update_held(
         aggs: &[Agg],
         rows: &mut [u64],
         rw: usize,
@@ -875,7 +1015,7 @@ mod tests {
         inputs: &[(Input, i8)],
     ) -> Result<usize, AggError> {
         let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
-        let result = c.update_sketches(arena, groups, inputs);
+        let result = c.update_held(arena, groups, inputs);
         c.rows(rows, rw);
         result
     }
@@ -1192,7 +1332,7 @@ mod tests {
                 merge_row(&[Agg::Sketch], &mut row, &mut arena, &src, &bytes).unwrap();
                 model.merge(&theirs);
                 assert_eq!(
-                    sketch_in(&row, arena.bytes()),
+                    held_in(Kind::Sketch, &row, arena.bytes()),
                     encoded(&model),
                     "{a} and {b}"
                 );
@@ -1212,14 +1352,14 @@ mod tests {
         let mut row = stale;
         merge_row(&aggs, &mut row, &mut arena, &full, &bytes).unwrap();
         assert_eq!(
-            (row[0], sketch_in(&row, arena.bytes())),
+            (row[0], held_in(Kind::Sketch, &row, arena.bytes())),
             (9_000, &sketch[..])
         );
         let before = (row, arena.used());
         merge_row(&aggs, &mut row, &mut arena, &stale, &bytes).unwrap();
         assert_eq!((row, arena.used()), before);
         // An empty state's sketch is the empty sketch, and writing a count leaves the slot.
-        assert_eq!(sketch_in(&stale, &[]), sketch::EMPTY);
+        assert_eq!(held_in(Kind::Sketch, &stale, &[]), sketch::EMPTY);
         write(Agg::Sketch, &mut row, State::Count(3)).unwrap();
         assert_eq!(row, [3, before.0[1]]);
     }
@@ -1251,10 +1391,13 @@ mod tests {
         assert_eq!((row.clone(), arena.bytes().to_vec()), before);
         // The holder moves its sketches to a bigger arena and merges again.
         let mut bigger = Arena::new(1 << 16).unwrap();
-        copy_sketches(&aggs, &mut row, arena.bytes(), &mut bigger).unwrap();
+        copy_held(&aggs, &mut row, arena.bytes(), &mut bigger).unwrap();
         merge_row(&aggs, &mut row, &mut bigger, &src, &bytes).unwrap();
         for (_, span) in spans(&aggs).skip(1) {
-            assert_eq!(sketch_in(&row[span], bigger.bytes()), &dense[..]);
+            assert_eq!(
+                held_in(Kind::Sketch, &row[span], bigger.bytes()),
+                &dense[..]
+            );
         }
     }
 
@@ -1277,7 +1420,10 @@ mod tests {
         merge_row(&aggs, &mut dst, &mut arena, &src, &bytes).unwrap();
         let (_, union) = model_sketch(0..50);
         let sketch = spans(&aggs).nth(1).unwrap().1;
-        assert_eq!(sketch_in(&dst[sketch], arena.bytes()), &union[..]);
+        assert_eq!(
+            held_in(Kind::Sketch, &dst[sketch], arena.bytes()),
+            &union[..]
+        );
         assert_eq!(read_at(&aggs, &dst, 0), State::Count(55));
         assert_eq!(read_at(&aggs, &dst, 1), State::Count(55));
         assert_eq!(read_at(&aggs, &dst, 2), State::Int { count: 2, value: 4 });
@@ -1506,8 +1652,7 @@ mod tests {
                 let dst = &mut merged[id as usize * rw..][..rw];
                 merge_row(&aggs, dst, &mut merged_arena, &src, &sketches).unwrap();
             }
-            let applied =
-                update_sketches(&aggs, &mut updated, rw, &mut updated_arena, &ids, &inputs);
+            let applied = update_held(&aggs, &mut updated, rw, &mut updated_arena, &ids, &inputs);
             assert_eq!(applied, Ok(n), "case {case}");
             update(&aggs, &mut updated, rw, &ids, &inputs).unwrap();
             assert_eq!(updated, merged, "case {case}: {aggs:?}");
@@ -1710,7 +1855,7 @@ mod tests {
                     let mut rows = vec![0; rw * 3];
                     let mut arena = Arena::new(1 << 16).unwrap();
                     update(aggs, &mut rows, rw, &groups, &inputs).unwrap();
-                    let done = update_sketches(aggs, &mut rows, rw, &mut arena, &groups, &inputs);
+                    let done = update_held(aggs, &mut rows, rw, &mut arena, &groups, &inputs);
                     assert_eq!(done.unwrap(), n);
                     (rows, arena.bytes().to_vec())
                 };
@@ -1730,7 +1875,7 @@ mod tests {
             let mut rows = vec![0; rw * 3];
             let mut arena = Arena::new(1 << 16).unwrap();
             update(&float_aggs, &mut rows, rw, &groups, &inputs).unwrap();
-            let done = update_sketches(&float_aggs, &mut rows, rw, &mut arena, &groups, &inputs);
+            let done = update_held(&float_aggs, &mut rows, rw, &mut arena, &groups, &inputs);
             assert_eq!(done.unwrap(), n);
             (rows, arena.bytes().to_vec())
         };
@@ -1748,7 +1893,7 @@ mod tests {
             values: IntRows::I64(&values),
             present: &[1; 3],
         };
-        let result = update_sketches(&aggs, &mut rows, rw, &mut arena, &[0, 1, 0], &[(int, 0)]);
+        let result = update_held(&aggs, &mut rows, rw, &mut arena, &[0, 1, 0], &[(int, 0)]);
         assert_eq!(result, Err(AggError::Overflow));
         assert_eq!(rows[rw..], [MAX_COUNT, 0], "the failing row's state");
         assert_eq!(rows[0], 1, "row 0 applied");
@@ -1769,12 +1914,12 @@ mod tests {
         let ids: Vec<u32> = (0..64).collect();
         let mut rows = vec![0; 64 * rw];
         let mut arena = Arena::new(100).unwrap();
-        let n = update_sketches(&aggs, &mut rows, rw, &mut arena, &ids, &inputs).unwrap();
+        let n = update_held(&aggs, &mut rows, rw, &mut arena, &ids, &inputs).unwrap();
         assert!(0 < n && n < 64, "{n} rows");
         let used = arena.used();
         assert_eq!(rows[n * rw..], vec![0; (64 - n) * rw][..]);
         assert_eq!(
-            update_sketches(&aggs, &mut rows, rw, &mut arena, &ids[n..n + 1], &inputs),
+            update_held(&aggs, &mut rows, rw, &mut arena, &ids[n..n + 1], &inputs),
             Ok(0)
         );
         assert_eq!(arena.used(), used);
@@ -1849,7 +1994,7 @@ mod tests {
         let mut arena = Arena::new(64).unwrap();
         for input in [Input::Rows, Input::Present(&[1])] {
             let (rows, inputs) = (&mut rows[..2], [(input, 0)]);
-            let result = update_sketches(&[Agg::Sketch], rows, 2, &mut arena, &[0], &inputs);
+            let result = update_held(&[Agg::Sketch], rows, 2, &mut arena, &[0], &inputs);
             assert_eq!(result, Err(AggError::Mismatch));
         }
         assert_eq!(rows, [0; 4]);
@@ -1874,5 +2019,288 @@ mod tests {
         {
             assert_eq!(float_key(v), predicates(v), "{v}");
         }
+    }
+
+    /// Plain text rows of `values`, packed end to end.
+    fn text_rows(values: &[&[u8]]) -> (Vec<u32>, Vec<u8>) {
+        let mut starts = vec![0];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(value);
+            starts.push(bytes.len() as u32);
+        }
+        (starts, bytes)
+    }
+
+    /// Each group's text state in `rows` after [`update_held`], as (count, value) for each
+    /// held aggregate: `None` for an empty one.
+    fn texts_of(
+        aggs: &[Agg],
+        rows: &[u64],
+        rw: usize,
+        arena: &Arena,
+    ) -> Vec<Vec<(u64, Option<Vec<u8>>)>> {
+        rows.chunks(rw)
+            .map(|row| {
+                let spans = spans(aggs).filter(|(agg, _)| agg.held() == Some(Kind::Text));
+                spans
+                    .map(|(_, span)| {
+                        let w = &row[span];
+                        let value = (w[0] > 0)
+                            .then(|| text::value(held_in(Kind::Text, w, arena.bytes())).to_vec());
+                        (w[0], value)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_min_and_max_keep_the_least_and_greatest_bytes_skipping_nulls() {
+        let aggs = [Agg::MinText, Agg::Count, Agg::MaxText];
+        let rw = row_words(&aggs);
+        let values: [&[u8]; 7] = [b"b", b"", b"ab", "é".as_bytes(), b"Z", b"null", b"ab"];
+        let (starts, bytes) = text_rows(&values);
+        let present = [1, 1, 1, 1, 1, 0, 1];
+        let input = Input::Text {
+            values: TextRows {
+                starts: &starts,
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &present,
+        };
+        let inputs = [(input, 0), (Input::Rows, 0), (input, 0)];
+        // Group 0 takes rows 0 to 2 and the NULL, group 1 the rest; group 2 only the NULL.
+        let groups = [0, 0, 1, 1, 1, 2, 1];
+        let mut rows = vec![0; 3 * rw];
+        let mut arena = Arena::new(1 << 10).unwrap();
+        let n = update_held(&aggs, &mut rows, rw, &mut arena, &groups, &inputs).unwrap();
+        assert_eq!(n, groups.len());
+        let text = |v: &[u8]| Some(v.to_vec());
+        assert_eq!(
+            texts_of(&aggs, &rows, rw, &arena),
+            [
+                vec![(2, Some(Vec::new())), (2, text(b"b"))],
+                vec![(4, text(b"Z")), (4, text("é".as_bytes()))],
+                vec![(0, None), (0, None)],
+            ]
+        );
+        // Their counts are the held states'; COUNT(*) is the other aggregates' update.
+        assert_eq!(rows[2], 0);
+    }
+
+    #[test]
+    fn dictionary_text_reads_as_its_plain_rows() {
+        let aggs = [Agg::MaxText, Agg::MinText];
+        let rw = row_words(&aggs);
+        let ends = [2, 3, 3, 7];
+        let entries = TextEntries {
+            ends: &ends,
+            bytes: b"hiaxyzw",
+        };
+        let ids = [3, 1, 0, 2, 1, 3];
+        let present = [1, 1, 0, 1, 1, 1];
+        let dict = Input::TextDict {
+            ids: &ids,
+            entries,
+            present: &present,
+        };
+        let values: Vec<&[u8]> = ids.iter().map(|&id| entries.get(id as usize)).collect();
+        let (starts, bytes) = text_rows(&values);
+        let plain = Input::Text {
+            values: TextRows {
+                starts: &starts,
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &present,
+        };
+        let groups = [0, 1, 0, 1, 0, 1];
+        let held = |input| {
+            let mut rows = vec![0; 2 * rw];
+            let mut arena = Arena::new(1 << 10).unwrap();
+            let inputs = [(input, 0), (input, 0)];
+            update_held(&aggs, &mut rows, rw, &mut arena, &groups, &inputs).unwrap();
+            texts_of(&aggs, &rows, rw, &arena)
+        };
+        assert_eq!(held(dict), held(plain));
+        assert_eq!(
+            held(dict)[0],
+            [(2, Some(b"xyzw".to_vec())), (2, Some(b"a".to_vec()))]
+        );
+    }
+
+    #[test]
+    fn a_text_value_past_its_bound_is_refused_never_cut() {
+        let aggs = [Agg::MinText];
+        let rw = row_words(&aggs);
+        let longest = vec![b'a'; text::MAX_TEXT];
+        let longer = vec![b'a'; text::MAX_TEXT + 1];
+        let (starts, bytes) = text_rows(&[&longest, &longer]);
+        let input = Input::Text {
+            values: TextRows {
+                starts: &starts,
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &[1, 1],
+        };
+        let mut rows = vec![0; rw];
+        let mut arena = Arena::new(1 << 16).unwrap();
+        let result = update_held(&aggs, &mut rows, rw, &mut arena, &[0, 0], &[(input, 0)]);
+        assert_eq!(result, Err(AggError::TooLong));
+        assert_eq!(
+            rows[0], 1,
+            "the longest value is kept, the one past it refused"
+        );
+        assert_eq!(texts_of(&aggs, &rows, rw, &arena)[0], [(1, Some(longest))]);
+    }
+
+    #[test]
+    fn text_stops_at_the_first_row_whose_values_do_not_fit_but_not_at_one_kept_in_place() {
+        // An arena with room for three new values of a MIN: the fourth group's row does not
+        // fit, and changes nothing; a lesser value of a group fits its slot and is kept.
+        let aggs = [Agg::MinText];
+        let rw = row_words(&aggs);
+        let values: [&[u8]; 6] = [b"dddd", b"cccc", b"bbbb", b"aaaa", b"zz", b"ccc"];
+        let (starts, bytes) = text_rows(&values);
+        let input = Input::Text {
+            values: TextRows {
+                starts: &starts,
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &[1; 6],
+        };
+        let inputs = [(input, 0)];
+        let mut rows = vec![0; 4 * rw];
+        let mut arena = Arena::new(3 * (arena::HEAD + 4)).unwrap();
+        let groups = [0, 1, 2, 3];
+        assert_eq!(
+            update_held(&aggs, &mut rows, rw, &mut arena, &groups, &inputs),
+            Ok(3)
+        );
+        let used = arena.used();
+        assert_eq!(rows[3 * rw..], [0, 0]);
+        // Rows 4 and 5: a greater value of group 0 and a lesser one of group 1, neither new.
+        let groups = [0, 1, 2, 3, 0, 1];
+        let at_4 = &groups[4..];
+        let shifted = Input::Text {
+            values: TextRows {
+                starts: &starts[4..],
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &[1; 2],
+        };
+        let n = update_held(&aggs, &mut rows, rw, &mut arena, at_4, &[(shifted, 0)]).unwrap();
+        assert_eq!((n, arena.used()), (2, used));
+        let text = |v: &[u8]| Some(v.to_vec());
+        assert_eq!(
+            texts_of(&aggs, &rows, rw, &arena),
+            [
+                vec![(2, text(b"dddd"))],
+                vec![(2, text(b"ccc"))],
+                vec![(1, text(b"bbbb"))],
+                vec![(0, None)],
+            ]
+        );
+    }
+
+    /// `aggs`' row of `counts`, its held states `held` laid end to end, as a frame holds them,
+    /// and their bytes. Every aggregate but a held one is a count.
+    fn held_row(aggs: &[Agg], counts: &[u64], held: &[&[u8]]) -> (Vec<u64>, Vec<u8>) {
+        let mut row = row(
+            aggs,
+            &counts.iter().map(|&c| State::Count(c)).collect::<Vec<_>>(),
+        );
+        let mut bytes = Vec::new();
+        let mut held = held.iter();
+        for (_, span) in held_spans(aggs).map(|(_, span)| ((), span)) {
+            let state = held.next().unwrap();
+            row[span.start + 1] = Slot::of(bytes.len()..bytes.len() + state.len()).word();
+            bytes.extend_from_slice(state);
+        }
+        (row, bytes)
+    }
+
+    /// The text state of `value`.
+    fn text_state(value: &[u8]) -> Vec<u8> {
+        let mut state = vec![text::TEXT];
+        state.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        state.extend_from_slice(value);
+        state
+    }
+
+    #[test]
+    fn text_states_merge_as_min_and_max_and_an_empty_one_is_skipped() {
+        let aggs = [Agg::MinText, Agg::MaxText];
+        let mut arena = Arena::new(1 << 10).unwrap();
+        let mut dst = vec![0; row_words(&aggs)];
+        for (count, min, max) in [
+            (2, b"m".as_slice(), b"m".as_slice()),
+            (3, b"b", b"y"),
+            (1, b"c", b"z"),
+        ] {
+            let (src, bytes) = held_row(
+                &aggs,
+                &[count, count],
+                &[&text_state(min), &text_state(max)],
+            );
+            merge_row(&aggs, &mut dst, &mut arena, &src, &bytes).unwrap();
+        }
+        // An empty state, as a frame carries one, with a value that would win.
+        let empty = text::EMPTY;
+        let (src, bytes) = held_row(&aggs, &[0, 0], &[&empty, &empty]);
+        merge_row(&aggs, &mut dst, &mut arena, &src, &bytes).unwrap();
+        let spans: Vec<_> = held_spans(&aggs).map(|(_, span)| span).collect();
+        let value = |span: &Range<usize>| {
+            text::value(held_in(Kind::Text, &dst[span.clone()], arena.bytes())).to_vec()
+        };
+        assert_eq!((dst[0], value(&spans[0])), (6, b"b".to_vec()));
+        assert_eq!((dst[2], value(&spans[1])), (6, b"z".to_vec()));
+    }
+
+    #[test]
+    fn a_sketch_beside_a_text_min_takes_the_values_it_takes_alone() {
+        let values: Vec<i64> = (0..200).map(|v| v % 70).collect();
+        let ints = Input::Int {
+            values: IntRows::I64(&values),
+            present: &[1; 200],
+        };
+        let words: Vec<Vec<u8>> = values.iter().map(|v| v.to_string().into_bytes()).collect();
+        let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+        let (starts, bytes) = text_rows(&words);
+        let texts = Input::Text {
+            values: TextRows {
+                starts: &starts,
+                lengths: None,
+                bytes: &bytes,
+            },
+            present: &[1; 200],
+        };
+        let groups: Vec<u32> = (0..200).map(|i| i % 3).collect();
+        let sketches = |aggs: &[Agg], inputs: &[(Input, i8)]| {
+            let rw = row_words(aggs);
+            let mut rows = vec![0; 3 * rw];
+            let mut arena = Arena::new(1 << 16).unwrap();
+            update_held(aggs, &mut rows, rw, &mut arena, &groups, inputs).unwrap();
+            let sketch = spans(aggs).find(|(agg, _)| *agg == Agg::Sketch).unwrap().1;
+            rows.chunks(rw)
+                .map(|row| {
+                    (
+                        row[sketch.start],
+                        held_in(Kind::Sketch, &row[sketch.clone()], arena.bytes()).to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let alone = sketches(&[Agg::Sketch], &[(ints, 0)]);
+        let beside = sketches(&[Agg::MinText, Agg::Sketch], &[(texts, 0), (ints, 0)]);
+        assert_eq!(alone, beside);
+        assert!(alone
+            .iter()
+            .all(|(count, sketch)| *count > 60 && sketch.len() > sketch::EMPTY.len()));
     }
 }

@@ -251,7 +251,7 @@ group and the sink, so rows could not carry slots without those holders owning a
   relative to the bytes of the row's holder. `merge_row` takes the source row's bytes and the
   destination's arena; it checks every aggregate and sums the sketches' `growth` against the
   arena's `room` before changing anything, so `Full` leaves the row and the arena as they
-  were. A state of count 0 has a stale slot that nothing reads (`sketch_in`).
+  were. A state of count 0 has a stale slot that nothing reads (`held_in`).
 - **Decode** (`pwcl.rs`) checks each sketch where it lies in the frame and points the row at
   it; a count of 0 with registers set is an error, as before. A dense sketch's check is one
   fold for its highest rank: two searches that stop early (`any`) do not vectorise, and cost
@@ -264,7 +264,7 @@ group and the sink, so rows could not carry slots without those holders owning a
 - **Run records** (`run.rs`) carry their sketches' encodings after the row words. `next`
   frames a record from the sketches' heads (`framed_len`), so a head that frames no valid
   sketch is `Corrupt`, and a record's check covers the rest. Read back, a row's slots are
-  re-pointed at the merge block (`locate_sketches`).
+  re-pointed at the merge block (`locate_held`).
 - **The held and folded groups** (`lib.rs`, `spill.rs`) own two arenas each (above); the
   **sink** owns `MAX_PAYLOAD` bytes, cleared when a frame is sent.
 - **The engine** (`exec/reducer_v2/config.rs`) sized `sketch_bytes` at 1 KiB a sketch a
@@ -411,3 +411,21 @@ small partials cost their entries. Dense data costs what it does today. Stage 4 
 - Changing the sketch or its encoding: v2 must match the engine's bytes.
 - Compressing spill runs beyond the encoding.
 - Reclaiming abandoned slots without a clear.
+
+## Held states: text MIN and MAX (2026-12-16)
+
+The arena now holds two kinds of state, an explicit `arena::Kind`: `Sketch`, as above, and
+`Text`, a text MIN or MAX's value (`text.rs`: tag 2, the length as a `u32`, the bytes). One
+arena, one slot word and one trailer serve both; nothing else became a second arena. Both
+kinds take 2 words in a row, and `Agg::held` names an aggregate's kind, so frames, runs,
+merges and spills move held states without knowing which they are. Where bytes are checked,
+a frame's (`frame::open`) or a run's (`run::Shape::texts`), each state is checked as its
+aggregate's kind, so a sketch never reads as text or the reverse.
+
+A value is compared where it lies, borrowed from the scan's column or a frame, and copied
+only when it replaces the held one: into its slot when it fits, else into a new slot, the old
+one abandoned until the arena clears. A value past `text::MAX_TEXT` (16 KiB) is
+`AggError::TooLong`, never cut, so a row holds at most three, and `Schema::max_sketch_bytes`
+counts each at that length. The combiner's update (`Columns::update_held`) applies a row's
+held states all or none: a text value counts its own length against the arena's room, and is
+compared first only when that much may not fit.

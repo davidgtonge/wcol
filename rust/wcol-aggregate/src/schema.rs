@@ -5,12 +5,12 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg};
+use crate::arena::Kind;
 use crate::columns;
 use crate::frame;
 use crate::key::{self, Layout};
 use crate::pack::{Fixed, Packing, Segment, CANONICAL};
 use crate::run;
-use crate::sketch::MAX_SKETCH;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
 
@@ -114,8 +114,8 @@ impl Schema {
                 (s.kind, s.agg),
                 (0 | 1 | COUNT_DISTINCT, Count)
                     | (2 | 3, SumInt | SumFloat)
-                    | (4, MinInt | MinFloat)
-                    | (5, MaxInt | MaxFloat)
+                    | (4, MinInt | MinFloat | MinText)
+                    | (5, MaxInt | MaxFloat | MaxText)
                     | (APPROX_DISTINCT, Sketch)
             )
         };
@@ -217,6 +217,7 @@ impl Schema {
             key: self.run_key(),
             state: columns::Layout::state_len(widths),
             sketches: self.sketches(),
+            texts: self.texts(),
         }
     }
 
@@ -388,24 +389,27 @@ impl Schema {
         }
     }
 
-    /// The bytes a row's sketches encode in at most: every one a longest sparse sketch.
+    /// The bytes a row's held states encode in at most: every sketch a longest sparse one,
+    /// and every text value [`MAX_TEXT`](crate::text::MAX_TEXT) long.
     pub fn max_sketch_bytes(&self) -> usize {
-        self.sketches() * MAX_SKETCH
+        let held = self.aggs.iter().filter_map(|agg| agg.held());
+        held.map(|kind| kind.max_bytes()).sum()
     }
 
     pub fn string_parts(&self) -> usize {
         self.string_keys.count_ones() as usize
     }
 
-    /// Aggregates with a sketch: each has a trailer entry.
+    /// Aggregates with a held state (a sketch, a text MIN or MAX): each has a trailer entry.
     pub fn sketches(&self) -> usize {
-        self.sketch_spans().count()
+        agg::held_spans(&self.aggs).count()
     }
 
-    /// Each aggregate with a sketch, in order: its index, and its words in a row.
-    pub(crate) fn sketch_spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
-        let spans = agg::spans(&self.aggs).enumerate();
-        spans.filter_map(|(index, (g, words))| (g == Agg::Sketch).then_some((index, words)))
+    /// Which held states are text ([`run::Shape::texts`]): bit `j` for the `j`th.
+    pub(crate) fn texts(&self) -> u32 {
+        let held = agg::held_spans(&self.aggs).enumerate();
+        held.filter(|(_, (kind, _))| *kind == Kind::Text)
+            .fold(0, |mask, (j, _)| mask | 1 << j)
     }
 
     pub fn row_words(&self) -> usize {

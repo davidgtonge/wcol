@@ -57,6 +57,7 @@ pub mod stream;
 pub mod table;
 #[cfg(test)]
 mod testutil;
+pub mod text;
 
 use agg::AggError;
 use arena::Arena;
@@ -921,6 +922,7 @@ impl Config {
             key: schema.run_key(),
             state: layout.group_bytes(Widths::Widest),
             sketches: schema.sketches(),
+            texts: schema.texts(),
         };
         let longest = run::block_len(
             shape,

@@ -71,7 +71,7 @@ fn schema(shape: &Shape) -> Schema {
 fn state(agg: Agg, count: u64, v: i64) -> State {
     match agg {
         // Its registers stay empty: the state only sizes the reducer.
-        Agg::Count | Agg::Sketch => State::Count(count),
+        Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => State::Count(count),
         Agg::SumInt => State::Int {
             count,
             value: i128::from(v) * i128::from(count),

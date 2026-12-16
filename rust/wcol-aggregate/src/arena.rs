@@ -1,26 +1,72 @@
 //! The arena a holder keeps its held states in: a table's, a combiner's, a spill group's or a
-//! ranked group's. A held state is an aggregate's bytes that vary in length, a sketch
-//! (`sketch.rs`), which its row's words point at with a [`Slot`]. A state's first bytes say how
-//! long it is ([`len`]), wherever it lies: in an arena, a frame's payload or a spill block.
+//! ranked group's. A held state is an aggregate's bytes that vary in length, which its row's
+//! words point at with a [`Slot`]: a sketch (`sketch.rs`) or a text MIN or MAX's value
+//! (`text.rs`), the two [`Kind`]s. A state's first byte says which it is, and its first
+//! [`HEAD`] bytes how long it is ([`len`]), wherever it lies: in an arena, a frame's payload or
+//! a spill block.
 //!
 //! An [`Arena`] allocates by bumping. A state that outgrows its slot moves to a new one, and
 //! the old slot is abandoned until [`Arena::clear`]. Nothing allocates after [`Arena::new`].
 
-use crate::sketch;
 use crate::{filled, ConfigError};
+use crate::{sketch, text};
 
-/// A state's head: the bytes its length follows from.
-pub const HEAD: usize = sketch::HEAD;
+/// A state's head: its kind's tag, then a `u32` its length follows from.
+pub const HEAD: usize = 5;
+const _: () = assert!(HEAD == sketch::HEAD);
+
+/// What a held state is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An `approx_count_distinct`'s HyperLogLog sketch, sparse or dense.
+    Sketch,
+    /// A text MIN or MAX's value.
+    Text,
+}
+
+impl Kind {
+    /// The state of an aggregate that has seen no values, as frames and spill runs carry an
+    /// empty one.
+    pub fn empty(self) -> &'static [u8] {
+        match self {
+            Kind::Sketch => &sketch::EMPTY,
+            Kind::Text => &text::EMPTY,
+        }
+    }
+
+    /// The longest state of this kind.
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Kind::Sketch => sketch::MAX_SKETCH,
+            Kind::Text => text::MAX_STATE,
+        }
+    }
+
+    /// The length of the state of this kind whose first [`HEAD`] bytes are `head`, or `None`
+    /// when no valid one starts so: for framing bytes not yet checked, as a spill run's.
+    pub fn framed_len(self, head: &[u8]) -> Option<usize> {
+        match self {
+            Kind::Sketch => sketch::framed_len(head),
+            Kind::Text if head[0] == text::TEXT => text::framed_len(head),
+            Kind::Text => None,
+        }
+    }
+
+    /// Whether `state` is exactly one valid state of this kind.
+    pub fn is_valid(self, state: &[u8]) -> bool {
+        match self {
+            Kind::Sketch => sketch::is_valid(state),
+            Kind::Text => text::is_valid(state),
+        }
+    }
+}
 
 /// The length of the state `state` starts with.
 pub fn len(state: &[u8]) -> usize {
-    sketch::len(state)
-}
-
-/// The length of the state whose first [`HEAD`] bytes are `head`, or `None` when no valid
-/// state starts so: for framing bytes not yet checked, as a spill run's.
-pub fn framed_len(head: &[u8]) -> Option<usize> {
-    sketch::framed_len(head)
+    match state[0] {
+        text::TEXT => text::len(state),
+        _ => sketch::len(state),
+    }
 }
 
 /// Where a state lies in its holder's bytes, and the bytes it may grow into there. A row holds

@@ -9,23 +9,25 @@
 //! ```text
 //! header     "V2PF", version 4, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
 //!            fingerprint u64, LIMIT u32 (u32::MAX for none), OFFSET u32, passed rows u64,
-//!            rows u32, key bytes u32, sketch bytes u32 (Raw: input bytes), 4 zero bytes
-//! rows       States only: rows × row_words u64, as `agg` lays them out; a sketch's slot is its
-//!            place in the frame's sketch bytes, and 0 when its state is empty
+//!            rows u32, key bytes u32, held bytes u32 (Raw: input bytes), 4 zero bytes
+//! rows       States only: rows × row_words u64, as `agg` lays them out; a held state's slot
+//!            (a sketch's, a text value's) is its place in the frame's held bytes, and 0 when
+//!            its state is empty
 //! hashes     rows × u64, each key's hash (`schema::key_hash`), so that no reducer hashes a key again
 //! key_offs   (rows + 1) × u32, from 0 to the key bytes, only when a key part is a string: a
 //!            packed key is the packing's length
 //! keys       the keys as the schema's tables store them: packed when no part is a string
 //!            (`pack.rs`), else canonical (`key.rs`). A combiner sends its keys as they lie,
 //!            and a reducer stores them so, neither packing nor unpacking them
-//! sketches   States: the non-empty sketches, row by row, end to end
+//! held       States: the non-empty held states, row by row, end to end
 //! inputs     Raw: the rows' aggregate inputs, a column at a time ([`crate::raw`])
 //! ```
 //!
 //! Nothing is compressed, in process or between Durable Objects: in process a frame is copied
 //! once. [`open`] checks a frame whole, once, so that everything after reads it without
 //! checks: every key is canonical or packs a canonical key, every state one the reducer can
-//! hold, every sketch valid and in its place, and every input one its aggregates read.
+//! hold, every held state valid, of its aggregate's kind and in its place, and every input one
+//! its aggregates read.
 //! Hashes are not checked: that would cost the hashing they save. A wrong one splits its key's
 //! group in two, and harms nothing else. [`decode_rows`] reads a Raw frame's rows as the states
 //! of groups of a row each, so a reducer applies either kind as it applies a States frame.
@@ -38,7 +40,6 @@ use crate::bytes::{copy_short, le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
 use crate::raw;
 use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
-use crate::sketch;
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
 
@@ -124,7 +125,8 @@ pub enum DecodeError {
     /// A state the reducer cannot hold: a count past [`MAX_COUNT`], or a float MIN or MAX
     /// that is not canonical.
     State,
-    /// A sketch that is not a valid one, or sketches that do not lie end to end in row order.
+    /// A held state that is not a valid one of its aggregate's kind, or held states that do not
+    /// lie end to end in row order.
     Sketch,
     /// A Raw frame's inputs that are not its aggregates': an aggregate reading a column of a
     /// kind it cannot, a column no aggregate reads, or columns that are not the bytes left.
@@ -233,12 +235,12 @@ pub fn max_rows(schema: &Schema, payload: usize) -> usize {
     payload.saturating_sub(HEADER + offsets_bytes(schema, 0)) / row
 }
 
-/// The sketch bytes `row`, whose sketches are in `sketches`, adds to a frame: its non-empty
-/// sketches'.
+/// The held bytes `row`, whose held states are in `sketches`, adds to a frame: its non-empty
+/// held states'.
 pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize {
-    sketch_spans(schema.aggs())
-        .filter(|span| row[span.start] != 0)
-        .map(|span| agg::sketch_in(&row[span], sketches).len())
+    agg::held_spans(schema.aggs())
+        .filter(|(_, span)| row[span.start] != 0)
+        .map(|(kind, span)| agg::held_in(kind, &row[span], sketches).len())
         .sum()
 }
 
@@ -286,7 +288,7 @@ pub fn stage(
     let rw = schema.row_words();
     let dst = &mut frame.rows[n * rw..][..rw];
     dst.copy_from_slice(row);
-    agg::copy_sketches(schema.aggs(), dst, sketches, frame.sketches)?;
+    agg::copy_held(schema.aggs(), dst, sketches, frame.sketches)?;
     Ok(true)
 }
 
@@ -436,18 +438,18 @@ pub fn encode(
     HEADER_BYTES + len
 }
 
-/// Point the sketch states of `rows`, already in `row_bytes`, at their sketches, which go end
-/// to end into `out` in row order: each state's count, then its slot in this frame.
+/// Point the held states of `rows`, already in `row_bytes`, at their bytes, which go end to end
+/// into `out` in row order: each state's count, then its slot in this frame.
 fn put_sketches(schema: &Schema, rows: &mut impl Rows, row_bytes: &mut [u8], out: &mut [u8]) {
     let (rw, mut at) = (schema.row_words(), 0);
     for (i, to) in row_bytes.chunks_exact_mut(8 * rw).enumerate() {
         let (row, sketches) = rows.row(i, rw);
-        for span in sketch_spans(schema.aggs()) {
+        for (kind, span) in agg::held_spans(schema.aggs()) {
             let w = &row[span.clone()];
             let state = match w[0] {
                 0 => [0, 0],
                 count => {
-                    let sketch = agg::sketch_in(w, sketches);
+                    let sketch = agg::held_in(kind, w, sketches);
                     let slot = Slot::of(at..at + sketch.len());
                     out[slot.range()].copy_from_slice(sketch);
                     at += sketch.len();
@@ -701,7 +703,7 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
 }
 
 /// Every row's states: counts the reducer can hold, canonical float MINs and MAXs, and
-/// non-empty sketches that are valid and lie end to end in row order.
+/// non-empty held states that are valid of their kind and lie end to end in row order.
 fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), DecodeError> {
     let rw = schema.row_words();
     let word = |row: usize, w: usize| le_u64(payload, HEADER + 8 * (row * rw + w));
@@ -719,16 +721,22 @@ fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
                         return Err(DecodeError::State);
                     }
                 }
-                Agg::Sketch => {
+                Agg::Sketch | Agg::MinText | Agg::MaxText => {
                     let slot = word(row, span.start + 1);
-                    let end = match count {
-                        0 if slot == 0 => at,
-                        0 => return Err(DecodeError::Sketch),
-                        _ => sketch_end(sketches, slot, at)?,
+                    let end = match (count, g.held()) {
+                        (0, _) if slot == 0 => at,
+                        (_, Some(kind)) if count > 0 => held_end(kind, sketches, slot, at)?,
+                        _ => return Err(DecodeError::Sketch),
                     };
                     at = end;
                 }
-                _ => {}
+                Agg::Count
+                | Agg::SumInt
+                | Agg::MinInt
+                | Agg::MaxInt
+                | Agg::SumFloat
+                | Agg::MinFloat
+                | Agg::MaxFloat => {}
             }
         }
     }
@@ -738,11 +746,17 @@ fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
     }
 }
 
-/// Where the sketch at `slot` ends, when it starts at `at` in `sketches` and is valid.
-fn sketch_end(sketches: &[u8], slot: u64, at: usize) -> Result<usize, DecodeError> {
+/// Where the held state at `slot` ends, when it starts at `at` in `sketches` and is a valid
+/// one of `kind`.
+fn held_end(
+    kind: arena::Kind,
+    sketches: &[u8],
+    slot: u64,
+    at: usize,
+) -> Result<usize, DecodeError> {
     let range = Slot::from_word(slot).range();
     let fits = range.start == at && range.end <= sketches.len();
-    match fits && sketch::is_valid(&sketches[range.clone()]) {
+    match fits && kind.is_valid(&sketches[range.clone()]) {
         true => Ok(range.end),
         false => Err(DecodeError::Sketch),
     }
@@ -797,14 +811,9 @@ pub fn decode_rows(
     }
 }
 
-/// Whether `schema` has a sketch aggregate, whose rows add sketch bytes to a frame.
+/// Whether `schema` has an aggregate with a held state, whose rows add held bytes to a frame.
 pub fn has_sketches(schema: &Schema) -> bool {
-    schema.aggs().contains(&Agg::Sketch)
-}
-
-/// The word spans of a row's sketch states.
-fn sketch_spans(aggs: &[Agg]) -> impl Iterator<Item = Range<usize>> + '_ {
-    agg::spans(aggs).filter_map(|(g, span)| (g == Agg::Sketch).then_some(span))
+    schema.aggs().iter().any(|agg| agg.held().is_some())
 }
 
 #[cfg(test)]

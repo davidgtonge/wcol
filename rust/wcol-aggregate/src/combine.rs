@@ -28,7 +28,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{Agg, AggError, Input};
+use crate::agg::{AggError, Input};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame::{self, FrameStats, Label, Rows};
@@ -55,7 +55,7 @@ pub enum Route {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CombineMode {
     /// Start local. After a flush, if the table emitted nearly as many groups as rows that
-    /// went in, switch to forwarding for the rest of the scan. Sketches stay local.
+    /// went in, switch to forwarding for the rest of the scan. Held states stay local.
     Adaptive,
     /// Always hash-aggregate in the scanner.
     #[default]
@@ -74,7 +74,8 @@ pub struct CombinerConfig {
     /// ([`Schema::max_key_bytes_in`] its payload). Only keys with a string part are held in an
     /// arena: packed keys take their length a group ([`Schema::packing`]).
     pub key_bytes: usize,
-    /// Bytes of sketches the table holds, at least [`Schema::max_sketch_bytes`].
+    /// Bytes of held states (sketches, text values) the table holds, at least
+    /// [`Schema::max_sketch_bytes`].
     pub sketch_bytes: usize,
     /// Reducers, at least 1.
     pub partitions: u32,
@@ -133,7 +134,7 @@ impl CombineStats {
 }
 
 /// Forward from open unless there is no GROUP BY, or the aggregates cannot go in a Raw frame
-/// ([`raw::sends`]): one group always combines, and sketches stay on the local path.
+/// ([`raw::sends`]): one group always combines, and held states stay on the local path.
 fn can_forward(c: &CombinerConfig) -> bool {
     c.schema.key_parts() > 0 && raw::sends(c.schema.aggs())
 }
@@ -571,7 +572,7 @@ impl Combiner {
     /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
     /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
     /// constant added to its values ([`crate::columns::Columns::update`]). Returns how many leading rows were
-    /// applied, each wholly: fewer than all when the sketches' arena is full, the rest
+    /// applied, each wholly: fewer than all when the held states' arena is full, the rest
     /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
     /// terminal: the batch's earlier rows were applied.
     pub fn update(
@@ -591,9 +592,9 @@ impl Combiner {
             .as_mut()
             .ok_or(CombineError::Internal("updates are for local combining"))?
             .states_mut();
-        // Sketches first: they may not fit, and then the other aggregates take the same rows.
-        let n = match aggs.contains(&Agg::Sketch) {
-            true => states.update_sketches(arena, groups, inputs),
+        // Held states first: they may not fit, and then the other aggregates take the same rows.
+        let n = match aggs.iter().any(|agg| agg.held().is_some()) {
+            true => states.update_held(arena, groups, inputs),
             false => Ok(groups.len()),
         };
         let n = n.map_err(CombineError::Agg)?;

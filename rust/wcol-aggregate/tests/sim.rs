@@ -258,7 +258,9 @@ fn snapshot(rng: &mut Rng, keys: Keys, groups: usize, distinct: usize) -> Partia
                     Agg::SumInt | Agg::MinInt | Agg::MaxInt => int_stat(count, v),
                     Agg::SumFloat => float_stat(count, v as f64),
                     Agg::MinFloat | Agg::MaxFloat => float_stat(count, extreme),
-                    Agg::Sketch => unreachable!("KINDS holds no sketch"),
+                    Agg::Sketch | Agg::MinText | Agg::MaxText => {
+                        unreachable!("KINDS holds no held state")
+                    }
                 })
                 .collect::<Vec<_>>();
             PartialGroup { key, stats }
@@ -415,6 +417,7 @@ fn summarize(aggs: &[Agg], groups: &[PartialGroup], into: &mut Summary) {
                         s.sketch.as_ref().expect("a sketch").encode(&mut bytes);
                         Some(Value::Sketch(bytes))
                     }
+                    (_, Agg::MinText | Agg::MaxText) => unreachable!("no simulated text state"),
                 };
                 (s.count, value)
             })

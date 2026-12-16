@@ -119,8 +119,8 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                             Agg::SumFloat => s.sum_f.to_bits().into(),
                             Agg::MinFloat => s.min_f.to_bits().into(),
                             Agg::MaxFloat => s.max_f.to_bits().into(),
-                            Agg::Sketch => {
-                                let bytes = s.sketch.clone().expect("a sketch");
+                            Agg::Sketch | Agg::MinText | Agg::MaxText => {
+                                let bytes = s.held.clone().expect("a held state");
                                 return (s.count, Value::Sketch(bytes));
                             }
                         };

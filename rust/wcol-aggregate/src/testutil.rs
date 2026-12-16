@@ -113,13 +113,13 @@ impl Groups {
         self.rows.extend_from_slice(row);
     }
 
-    /// Push `row` of `aggs`, copying its sketches from `from`, its holder's bytes.
+    /// Push `row` of `aggs`, copying its held states from `from`, its holder's bytes.
     pub fn push_sketched(&mut self, aggs: &[Agg], key: &[u8], row: &[u64], from: &[u8]) {
         self.push(key, row);
         let at = self.rows.len() - row.len();
-        for (_, span) in agg::spans(aggs).filter(|(g, _)| *g == Agg::Sketch) {
+        for (kind, span) in agg::held_spans(aggs) {
             let w = &mut self.rows[at..][span];
-            let sketch = agg::sketch_in(w, from);
+            let sketch = agg::held_in(kind, w, from);
             let start = self.sketches.len();
             self.sketches.extend_from_slice(sketch);
             w[1] = Slot::of(start..self.sketches.len()).word();

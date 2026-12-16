@@ -991,6 +991,20 @@ exchanges as for any column. Scan wire version 3.
   grows it. Its floor counts the most a batch's text can be (the scanner's page or string
   buffer, the larger), the copied dictionary and the predicates' byte for each entry.
 
+`MIN` and `MAX` of a text column (Q21, Q22, Q28) compare bytes, as DuckDB's default collation
+does, and skip NULLs. The scan reads the column's text where it lies, plain rows or a
+dictionary's entries (`Input::Text`, `Input::TextDict`), and the combiner keeps each group's
+value in the arena that holds approx distinct's sketches (`wcol-aggregate/src/arena.rs`, whose
+kinds are `Sketch` and `Text`): it compares the borrowed bytes and copies a value only when it
+replaces the one held, into the held one's slot when it fits. A row's held states are updated
+first, as sketches were, and a row whose values may not fit the arena's room is compared before
+it is applied, so a full arena flushes and nothing is half applied. A value past 16 KiB fails
+the query rather than be cut; a row of four text values at that length would not fit a frame,
+so a query with four is refused when planned (`Invalid::RowTooLarge`). Like sketches, text
+states keep their scan on the combining path: Raw frames carry none. The reducer plans 128
+bytes of arena a group for each, and the finaliser writes each value as text, NULL for a group
+with none.
+
 Not done: a key that is a function of another key (Q35's three sums of `ClientIP`, Q34's
 constant) still widens the combiner's key; grouping by `ClientIP` alone and computing the
 others after the limit would be cheaper, and is safe only where the footer's bounds show no

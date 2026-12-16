@@ -384,7 +384,8 @@ impl PartialOrd for KeyPart {
     }
 }
 
-/// One aggregate's state: its count, the field its kind keeps, and approx distinct's sketch.
+/// One aggregate's state: its count, the field its kind keeps, and a held state's bytes: approx
+/// distinct's sketch, a text MIN or MAX's value.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Stat {
     pub(crate) count: u64,
@@ -394,7 +395,7 @@ pub(crate) struct Stat {
     pub(crate) sum_f: f64,
     pub(crate) min_f: f64,
     pub(crate) max_f: f64,
-    pub(crate) sketch: Option<Vec<u8>>,
+    pub(crate) held: Option<Vec<u8>>,
 }
 
 /// A group of a frame: its key and each aggregate's state.
@@ -459,8 +460,8 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
             }
         }
     }
-    if g == Agg::Sketch {
-        stat.sketch = Some(agg::sketch_in(w, sketches).to_vec());
+    if let Some(kind) = g.held() {
+        stat.held = Some(agg::held_in(kind, w, sketches).to_vec());
     }
     stat
 }

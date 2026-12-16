@@ -70,12 +70,16 @@ impl Key {
 }
 
 /// What a segment's groups hold: keys framed as `key`, `state` bytes of states and `sketches`
-/// sketches.
+/// held states, the `j`th text when bit `j` of `texts` is set and a sketch when not. A row's
+/// held states fit a frame, so a schema has at most a few ([`Schema::max_sketch_bytes`]).
+///
+/// [`Schema::max_sketch_bytes`]: crate::schema::Schema::max_sketch_bytes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub key: Key,
     pub state: usize,
     pub sketches: usize,
+    pub texts: u32,
 }
 
 impl Shape {
@@ -289,8 +293,7 @@ fn framed(b: &[u8], shape: Shape, n: usize) -> bool {
     }
     for i in 0..n {
         let to = end(b, a.ends, i);
-        if to < done || to > sketches.len() || !sketches_framed(&sketches[done..to], shape.sketches)
-        {
+        if to < done || to > sketches.len() || !held_framed(&sketches[done..to], shape) {
             return false;
         }
         done = to;
@@ -298,11 +301,17 @@ fn framed(b: &[u8], shape: Shape, n: usize) -> bool {
     done == sketches.len()
 }
 
-/// Whether `bytes` are `count` sketches' encodings end to end.
-fn sketches_framed(bytes: &[u8], count: usize) -> bool {
+/// Whether `bytes` are a group's held states end to end, each of its kind in `shape`.
+fn held_framed(bytes: &[u8], shape: Shape) -> bool {
     let mut at = 0;
-    for _ in 0..count {
-        let len = bytes.get(at..at + arena::HEAD).and_then(arena::framed_len);
+    for j in 0..shape.sketches {
+        let kind = match shape.texts >> j & 1 {
+            0 => arena::Kind::Sketch,
+            _ => arena::Kind::Text,
+        };
+        let len = bytes
+            .get(at..at + arena::HEAD)
+            .and_then(|head| kind.framed_len(head));
         match len {
             Some(len) => at += len,
             None => return false,
@@ -361,7 +370,8 @@ pub fn keys_mut(block: &mut [u8], shape: Shape, fill: Fill) -> KeysMut<'_> {
     }
 }
 
-/// Put the next group of `fill`'s sketches in `block`, after its key bytes.
+/// Put the next group of `fill`'s held states in `block`, after its key bytes: each its kind's
+/// encoding, as long as that is.
 pub fn put_sketches<'a>(
     block: &mut [u8],
     shape: Shape,

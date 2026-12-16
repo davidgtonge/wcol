@@ -304,13 +304,14 @@ fn the_reducer_accepts_every_clickbench_reducer() {
         .map(|(label, _)| label.as_str())
         .collect();
     accepted.sort_unstable();
-    // Every aggregate with reducers: COUNT(DISTINCT)'s (group, value) pairs (Q4, Q8 to Q11, Q13)
-    // and approx distinct's sketches (A2 to A4) included. A job's scans all combine
-    // (`build_ops`), so their reducers read partials.
+    // Every aggregate with reducers: COUNT(DISTINCT)'s (group, value) pairs (Q4, Q8 to Q11, Q13),
+    // approx distinct's sketches (A2 to A4) and text MIN and MAX (Q21, Q22, Q28) included. A
+    // job's scans all combine (`build_ops`), so their reducers read partials.
     let mut expected = vec![
         "Q4", "Q5", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15", "Q16", "Q17",
-        "Q18", "Q27", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37", "Q38", "Q39", "Q40",
-        "Q41", "Q42", "D1", "D3", "D4", "D5", "S2", "S3", "S4", "S7", "S10", "A2", "A3", "A4",
+        "Q18", "Q21", "Q22", "Q27", "Q28", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36", "Q37",
+        "Q38", "Q39", "Q40", "Q41", "Q42", "D1", "D3", "D4", "D5", "S2", "S3", "S4", "S7", "S10",
+        "A2", "A3", "A4",
     ];
     expected.sort_unstable();
     assert_eq!(accepted, expected);
@@ -965,8 +966,8 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
         .collect();
     ranked.sort_unstable();
     let mut expected = vec![
-        "Q12", "Q13", "Q14", "Q15", "Q16", "Q18", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35", "Q36",
-        "Q37", "Q38", "Q39", "Q40", "Q41", "D5",
+        "Q12", "Q13", "Q14", "Q15", "Q16", "Q18", "Q21", "Q30", "Q31", "Q32", "Q33", "Q34", "Q35",
+        "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "D5",
     ];
     expected.sort_unstable();
     assert_eq!(ranked, expected);

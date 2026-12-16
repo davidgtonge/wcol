@@ -4,6 +4,7 @@
 //! (`wcol-aggregate/docs/hosting.md`), so an error here when a program opens is a planning bug.
 
 use wcol_aggregate::agg::Agg;
+use wcol_aggregate::arena::Kind;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::pack::Packing;
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
@@ -34,6 +35,9 @@ const MIN_STRING_GROUPS: usize = 64;
 /// larger constant would leave the arena unused when sketches are small, holding fewer groups
 /// (`wcol-aggregate/docs/sparse-sketches.md`, stage 4).
 const SKETCH_BYTES: usize = 256;
+/// Arena bytes planned per group for each text MIN or MAX: a value of about 120 bytes, a URL's
+/// or a title's, and its head. A longer value only fills the arena sooner, which spills sooner.
+const TEXT_BYTES: usize = 128;
 /// The least group target, whatever the host plans.
 const MIN_TARGET: u64 = 64 * 1024;
 /// A reducer's table takes one part in this many of its spill target, and the blocks a spill
@@ -325,8 +329,9 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
 
 /// The partials' schema: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
-/// floats. A COUNT(DISTINCT)'s column is the last key part, an integer when the scans hash it.
-/// An approx distinct is a sketch of a number column, as the scans only sketch numbers.
+/// floats, and a text column's MIN and MAX text. A COUNT(DISTINCT)'s column is the last key
+/// part, an integer when the scans hash it. An approx distinct is a sketch of a number column,
+/// as the scans only sketch numbers.
 ///
 /// The one schema function: a job's scans, reducers and finaliser all derive their frames'
 /// schema from the same plan data through it.
@@ -363,20 +368,22 @@ pub fn schema(
     let specs = aggregates
         .iter()
         .map(|agg| {
-            let numeric = |int: Agg, float: Agg| {
-                // Checked: every aggregate but COUNT(*) names a column.
-                let id = agg.column.ok_or(Unsupported::Invalid("no column".into()))?;
-                match column(id)? {
-                    c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id)),
-                    c if is_float(c.physical) => Ok(float),
-                    _ => Ok(int),
-                }
+            // Checked: every aggregate but COUNT(*) names a column.
+            let id = || agg.column.ok_or(Unsupported::Invalid("no column".into()));
+            let numeric = |int: Agg, float: Agg| match column(id()?)? {
+                c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
+                c if is_float(c.physical) => Ok(float),
+                _ => Ok(int),
+            };
+            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind {
+                ColumnKind::Text => Ok(text),
+                ColumnKind::Number => numeric(int, float),
             };
             let kind = match agg.kind {
                 AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => Ok(Agg::Count),
                 AggKind::Sum | AggKind::Avg => numeric(Agg::SumInt, Agg::SumFloat),
-                AggKind::Min => numeric(Agg::MinInt, Agg::MinFloat),
-                AggKind::Max => numeric(Agg::MaxInt, Agg::MaxFloat),
+                AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
+                AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
                 AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
             }?;
             Ok(AggSpec {
@@ -459,11 +466,20 @@ fn table_size(
     (lo, key_bytes(schema, lo), sketch_bytes(schema, lo))
 }
 
-/// The sketch arena planned for `groups` groups: [`SKETCH_BYTES`] a group for each approx
-/// distinct, and never less than a reducer takes ([`Config::min_sketch_bytes`]).
+/// The arena of held states planned for `groups` groups: [`SKETCH_BYTES`] a group for each
+/// approx distinct and [`TEXT_BYTES`] for each text MIN or MAX, and never less than a reducer
+/// takes ([`Config::min_sketch_bytes`]).
 fn sketch_bytes(schema: &Schema, groups: usize) -> usize {
-    let planned = groups.saturating_mul(schema.sketches() * SKETCH_BYTES);
-    planned.max(Config::min_sketch_bytes(schema))
+    let per_group = schema.aggs().iter().filter_map(|agg| agg.held());
+    let per_group: usize = per_group
+        .map(|kind| match kind {
+            Kind::Sketch => SKETCH_BYTES,
+            Kind::Text => TEXT_BYTES,
+        })
+        .sum();
+    groups
+        .saturating_mul(per_group)
+        .max(Config::min_sketch_bytes(schema))
 }
 
 /// The key arena planned for `groups` groups ([`Config::key_bytes`]): for keys with a string

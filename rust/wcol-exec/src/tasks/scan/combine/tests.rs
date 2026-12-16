@@ -1001,7 +1001,7 @@ struct Stat {
 impl Stat {
     fn of(agg: Agg, stat: &testutil::Stat) -> Self {
         let (int, float) = match agg {
-            Agg::Count | Agg::Sketch => (0, 0.0),
+            Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => (0, 0.0),
             Agg::SumInt => (stat.sum_i, 0.0),
             Agg::MinInt => (stat.min_i, 0.0),
             Agg::MaxInt => (stat.max_i, 0.0),
@@ -1036,7 +1036,7 @@ impl Stat {
             return other;
         }
         let (int, float) = match agg {
-            Agg::Count | Agg::Sketch => (0, 0.0),
+            Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => (0, 0.0),
             Agg::SumInt => (self.int + other.int, 0.0),
             Agg::MinInt => (self.int.min(other.int), 0.0),
             Agg::MaxInt => (self.int.max(other.int), 0.0),

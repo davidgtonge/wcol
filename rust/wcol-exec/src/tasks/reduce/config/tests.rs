@@ -169,6 +169,27 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
                 agg(Kind::ApproxDistinct, Some(USER)),
             ],
         ),
+        // A text MIN or MAX: Q21; Q22, beside a COUNT(DISTINCT); and one beside a sketch.
+        program(
+            &[REGION],
+            vec![agg(Kind::Min, Some(URL)), agg(Kind::CountStar, None)],
+        ),
+        program(
+            &[REGION],
+            vec![
+                agg(Kind::Min, Some(URL)),
+                agg(Kind::Max, Some(URL)),
+                agg(Kind::CountStar, None),
+                agg(Kind::CountDistinct, Some(USER)),
+            ],
+        ),
+        program(
+            &[],
+            vec![
+                agg(Kind::Max, Some(URL)),
+                agg(Kind::ApproxDistinct, Some(USER)),
+            ],
+        ),
     ];
     for program in &shapes {
         let config = config(program, 1, MAX_FRAME).unwrap();
@@ -427,7 +448,7 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         )),
         Unsupported::Invalid(_)
     ));
-    // Four sketches do not fit a frame.
+    // Four sketches do not fit a frame, nor do four text values at their longest; three do.
     assert_eq!(
         reject(program(
             &[REGION],
@@ -435,6 +456,12 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         )),
         Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
     );
+    let texts = |n| program(&[REGION], vec![agg(Kind::Min, Some(URL)); n]);
+    assert_eq!(
+        reject(texts(4)),
+        Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
+    );
+    assert!(config(&texts(3), 1, MAX_FRAME).is_ok());
     assert_eq!(
         reject(program(&[], vec![agg(Kind::Sum, Some(URL))])),
         Unsupported::NotANumber(URL)

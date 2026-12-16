@@ -576,7 +576,14 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Result<PartialStat, String> {
         }
     }
     if g == Agg::Sketch {
-        stat.sketch = Some(Hll::decode(agg::sketch_in(w, sketches))?.0);
+        stat.sketch = Some(
+            Hll::decode(agg::held_in(
+                wcol_aggregate::arena::Kind::Sketch,
+                w,
+                sketches,
+            ))?
+            .0,
+        );
     }
     Ok(stat)
 }

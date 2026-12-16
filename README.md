@@ -2,7 +2,7 @@
 
 Distributed SQL over Parquet on Cloudflare. A Rust engine, compiled to Wasm, runs inside Workers and Durable Objects. Native Rust reducers run in Cloudflare Containers when a query's group state is too large for Durable Objects.
 
-It runs 33 of the 43 ClickBench queries (100M rows, one 14.8 GB Parquet file in R2; see [Status](#status)) with nothing running between queries. Each job wakes the Durable Objects it needs. They hibernate when the job ends, and any containers are destroyed.
+It runs the 43 ClickBench queries (100M rows, one 14.8 GB Parquet file in R2; see [Status](#status)) with nothing running between queries. Each job wakes the Durable Objects it needs. They hibernate when the job ends, and any containers are destroyed.
 
 ```text
 POST /jobs ─► coordinator DO ─► plans the SQL into a graph of tasks
@@ -85,15 +85,7 @@ curl -X POST "$WCOL_BASE_URL/jobs" \
 
 WCOL is a research project, not a product. It plans one source table per query: joins and window functions are not supported.
 
-Of ClickBench's 43 queries (numbered Q0–Q42), 39 run, and `npm run clickbench:local` checks them against DuckDB (as does `npm run clickbench:cloudflare` with `CLICKBENCH_TSV=1`). They are listed in `scripts/clickbench-queries.tsv`, beside extra non-ClickBench probes. Q17 has `LIMIT` without `ORDER BY`, so any ten groups are a right answer: its rows are checked as ten distinct groups, each with DuckDB's count (`scripts/clickbench-oracle.ts`), which needs DuckDB on the same file, so on full hits, whose DuckDB answers are cached, it goes unchecked. Expressions a query groups or aggregates by, such as Q35's `ClientIP - 1`, Q42's `DATE_TRUNC('minute', toDateTime(EventTime))` or Q18's `extract(minute FROM toDateTime(EventTime))`, are columns the scan computes (`docs/scan-task.md`); Q42's minutes print as seconds since the epoch, UTC. `HAVING` takes comparisons of one `COUNT` with integers (Q27's `HAVING COUNT(*) > 100000`), applied where a reducer holds whole groups, before it ranks them. The planner refuses four:
-
-| Query | Missing |
-|---|---|
-| Q21, Q22 | `MIN` of a string column |
-| Q28 | `REGEXP_REPLACE`, `MIN` of a string column |
-| Q39 | `CASE WHEN` |
-
-They are left out of the TSV.
+Of ClickBench's 43 queries (numbered Q0–Q42), all 43 run, and `npm run clickbench:local` checks them against DuckDB (as does `npm run clickbench:cloudflare` with `CLICKBENCH_TSV=1`). They are listed in `scripts/clickbench-queries.tsv`, beside extra non-ClickBench probes. Q17 has `LIMIT` without `ORDER BY`, so any ten groups are a right answer: its rows are checked as ten distinct groups, each with DuckDB's count (`scripts/clickbench-oracle.ts`), which needs DuckDB on the same file, so on full hits, whose DuckDB answers are cached, it goes unchecked. Expressions a query groups or aggregates by, such as Q35's `ClientIP - 1`, Q42's `DATE_TRUNC('minute', toDateTime(EventTime))` or Q18's `extract(minute FROM toDateTime(EventTime))`, are columns the scan computes (`docs/scan-task.md`); Q42's minutes print as seconds since the epoch, UTC. `HAVING` takes comparisons of one `COUNT` with integers (Q27's `HAVING COUNT(*) > 100000`), applied where a reducer holds whole groups, before it ranks them. `MIN` and `MAX` of a text column compare bytes (Q21, Q22, Q28), and refuse a value past 16 KiB rather than cut it. `REGEXP_REPLACE` (Q28) replaces the first match as DuckDB's RE2 does, with the `regex-lite` crate, and `CASE WHEN` (Q39) takes one `WHEN` with a text `THEN` and a text or NULL `ELSE`; both are text columns the scan computes. Q21, Q22, Q28 and Q39 are checked natively and against DuckDB on the samples, not yet on Cloudflare.
 
 Contributors, human or AI, should read [AGENTS.md](AGENTS.md), which sets out how the code is meant to be structured.
 

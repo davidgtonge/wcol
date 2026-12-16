@@ -68,7 +68,7 @@ impl Kind {
                 matches!(self, Kind::I64 | Kind::I32 | Kind::Bool)
             }
             Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => matches!(self, Kind::F64 | Kind::F32),
-            Agg::Sketch => false,
+            Agg::Sketch | Agg::MinText | Agg::MaxText => false,
         }
     }
 
@@ -93,15 +93,17 @@ impl Kind {
                 FloatEntries::Double(_) => Kind::F64,
                 FloatEntries::Float(_) => Kind::F32,
             },
-            Input::Rows | Input::Present(_) => return Err(AggError::Mismatch),
+            Input::Rows | Input::Present(_) | Input::Text { .. } | Input::TextDict { .. } => {
+                return Err(AggError::Mismatch)
+            }
         })
     }
 }
 
-/// Whether a schema of `aggs` can send Raw frames: no sketch, which stays on its scan's table,
-/// and few enough aggregates that each has a slot byte.
+/// Whether a schema of `aggs` can send Raw frames: no held state (a sketch, a text MIN or MAX),
+/// which stays on its scan's table, and few enough aggregates that each has a slot byte.
 pub(crate) fn sends(aggs: &[Agg]) -> bool {
-    !aggs.contains(&Agg::Sketch) && aggs.len() < usize::from(NONE)
+    aggs.iter().all(|agg| agg.held().is_none()) && aggs.len() < usize::from(NONE)
 }
 
 /// The most bytes the inputs of `rows` rows of `aggs` take: each aggregate a slot of its own,
@@ -234,7 +236,9 @@ fn present_of(input: Input<'_>) -> Option<&[u8]> {
         | Input::Int { present, .. }
         | Input::Float { present, .. }
         | Input::IntDict { present, .. }
-        | Input::FloatDict { present, .. } => Some(present),
+        | Input::FloatDict { present, .. }
+        | Input::Text { present, .. }
+        | Input::TextDict { present, .. } => Some(present),
     }
 }
 
@@ -269,7 +273,9 @@ fn put_values(out: &mut [u8], input: Input, present: Option<&[u8]>, rows: &[u32]
             FloatEntries::Double(e) => gather_entries::<8>(out, rows, ids, present, e),
             FloatEntries::Float(e) => gather_entries::<4>(out, rows, ids, present, e),
         },
-        Input::Rows | Input::Present(_) => 0,
+        // No slot sends text values: an aggregate reading them holds its state in an arena,
+        // and its schema never sends Raw frames ([`sends`]).
+        Input::Rows | Input::Present(_) | Input::Text { .. } | Input::TextDict { .. } => 0,
     }
 }
 

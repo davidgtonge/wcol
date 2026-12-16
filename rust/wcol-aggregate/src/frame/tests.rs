@@ -509,8 +509,8 @@ fn sketches_out_of_place_or_invalid_are_rejected() {
         assert_eq!(open(&bad, &s), Err(DecodeError::Sketch), "{case}");
     }
     let dense = [&[DENSE][..], &[0; agg::REGISTERS][..]].concat();
-    assert!(sketch::is_valid(&dense));
-    assert!(!sketch::is_valid(&dense[..dense.len() - 1]));
+    assert!(crate::sketch::is_valid(&dense));
+    assert!(!crate::sketch::is_valid(&dense[..dense.len() - 1]));
 }
 
 #[test]
@@ -723,5 +723,78 @@ fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
                 }
             }
         }
+    }
+}
+
+/// GROUP BY a string with a text MIN, a COUNT and a text MAX.
+fn text_schema() -> Schema {
+    let specs = vec![
+        spec(4, Agg::MinText),
+        spec(0, Agg::Count),
+        spec(5, Agg::MaxText),
+    ];
+    Schema::new(1, 0, 0b1, specs).unwrap()
+}
+
+fn text_state(value: &[u8]) -> Vec<u8> {
+    let mut state = vec![crate::text::TEXT];
+    state.extend((value.len() as u32).to_le_bytes());
+    state.extend_from_slice(value);
+    state
+}
+
+/// `n` groups of [`text_schema`], every third with empty states, empty and longer values.
+fn text_groups(n: usize) -> Groups {
+    let s = text_schema();
+    let mut g = Groups::of(&s);
+    let mut key = vec![0; s.max_key_bytes()];
+    for i in 0..n {
+        let name = format!("k{i}");
+        let len = put_key(&s, &[Part::Bytes(name.as_bytes())], &mut key).unwrap();
+        let count = (i % 3) as u64;
+        let mut row = vec![0; s.row_words()];
+        let mut held = Vec::new();
+        for (a, span) in agg::spans(s.aggs()) {
+            agg::write(a, &mut row[span.clone()], State::Count(count)).unwrap();
+            if a.held().is_some() && count > 0 {
+                let state = text_state(WORDS[(i + span.start) % 4]);
+                row[span.start + 1] = Slot::of(held.len()..held.len() + state.len()).word();
+                held.extend(state);
+            }
+        }
+        g.push_sketched(s.aggs(), &key[..len], &row, &held);
+    }
+    g
+}
+
+#[test]
+fn text_states_round_trip_and_invalid_ones_are_rejected() {
+    let s = text_schema();
+    let g = text_groups(9);
+    let payload = encoded(&s, g.all());
+    for slice in [1, 4, 9] {
+        assert_eq!(decoded(&s, &payload, slice).1, g, "slices of {slice}");
+    }
+    // Row 1's MIN is the first state: the empty value.
+    let held = open(&payload, &s).unwrap().tail.0;
+    assert_eq!(payload[held..held + 5], text_state(b"")[..]);
+    let longest = (crate::text::MAX_TEXT as u32 + 1).to_le_bytes();
+    let cases: [(&str, Edit); 3] = [
+        ("a sketch's tag", Box::new(move |p| p[held] = SPARSE)),
+        (
+            "a length past its slot",
+            Box::new(move |p| bump(p, held + 1)),
+        ),
+        (
+            "a length past the longest",
+            Box::new(move |p| p[held + 1..held + 5].copy_from_slice(&longest)),
+        ),
+    ];
+    for (case, edit) in cases {
+        assert_eq!(
+            open(&edited(&payload, edit), &s),
+            Err(DecodeError::Sketch),
+            "{case}"
+        );
     }
 }

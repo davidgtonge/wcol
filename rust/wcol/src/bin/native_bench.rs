@@ -492,6 +492,7 @@ macro_rules! table_memory {
                 "min_max_int": s.min_max_int,
                 "min_max_float": s.min_max_float,
                 "sketch": s.sketch,
+                "min_max_text": s.min_max_text,
             },
             "sketches": part(m.sketches.allocated, m.sketches.live),
             "order": part(m.order.allocated, m.order.live),

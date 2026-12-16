@@ -18,6 +18,7 @@ fn shape(key: Key, sketches: usize) -> Shape {
         key,
         state: STATE,
         sketches,
+        texts: 0,
     }
 }
 
@@ -387,5 +388,29 @@ fn a_header_reads_back_only_whole_and_for_its_framing() {
                 assert_eq!(header(&changed, key, 3), None, "byte {byte} bit {bit}");
             }
         }
+    }
+}
+
+#[test]
+fn held_bytes_frame_as_their_kinds_a_text_where_the_shape_has_one() {
+    let mut text = vec![crate::text::TEXT];
+    text.extend(2u32.to_le_bytes());
+    text.extend(b"ab");
+    // A sketch, then a text MIN or MAX.
+    let shape = Shape {
+        texts: 0b10,
+        ..shape(Key::Fixed(2), 2)
+    };
+    let group = |held: Vec<u8>| vec![(vec![1; 2], vec![0; STATE], held)];
+    let good = [sparse(1), text.clone()].concat();
+    assert!(matches!(checked(shape, &group(good)), Next::Block(_)));
+    let mut longer = text.clone();
+    longer[1] = 3;
+    for bad in [
+        [text.clone(), sparse(1)].concat(),
+        [sparse(1), sparse(2)].concat(),
+        [sparse(1), longer].concat(),
+    ] {
+        assert_eq!(checked(shape, &group(bad)), Next::Corrupt);
     }
 }

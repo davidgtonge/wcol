@@ -505,10 +505,13 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
     }
 }
 
+/// A group and a run of its rows ([`runs`]).
+pub(crate) type Run = (usize, Range<usize>);
+
 /// The runs of `groups`: each a group and its rows, from one of the group's rows up to the next
 /// row of another. A run's other rows are [`NO_GROUP`]'s, so it folds in registers and writes
 /// its group's state once; a keyless batch is one run ([`sole_run`]).
-pub(crate) fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+pub(crate) fn runs(groups: &[u32]) -> impl Iterator<Item = Run> + '_ {
     let sole = sole_run(groups);
     let mut start = if sole.is_some() { groups.len() } else { 0 };
     let each = core::iter::from_fn(move || {
@@ -527,7 +530,7 @@ pub(crate) fn runs(groups: &[u32]) -> impl Iterator<Item = (usize, Range<usize>)
 /// checked sixteen rows at a time without a branch, where a row at a time a branch decides
 /// each. A batch of many groups stops at the first sixteen with a second, so its runs, many of
 /// one or a few rows, are found a row at a time and pay nothing for this.
-fn sole_run(groups: &[u32]) -> Option<(usize, Range<usize>)> {
+fn sole_run(groups: &[u32]) -> Option<Run> {
     let first = groups.iter().position(|&g| g != NO_GROUP)?;
     let g = groups[first];
     let other = |h: u32| (h != g) & (h != NO_GROUP);
@@ -708,19 +711,19 @@ pub(crate) fn same(a: Input, b: Input) -> bool {
     }
 }
 
-/// [`crate::columns::Columns::update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row `i`'s value `value(i)`:
-/// each run folds from the stored state in row order and writes it once, its count checked.
+/// [`crate::columns::Columns::update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row
+/// `i`'s value `value(i)`, read only where `present`, over `runs` of `groups`: each run folds
+/// from the stored state in row order and writes it once, its count checked.
 pub(crate) fn floats(
     agg: Agg,
     rows: &mut [u64],
     at: impl Fn(usize) -> Range<usize>,
     groups: &[u32],
+    runs: &[Run],
     present: &[u8],
-    offset: i8,
     value: impl Fn(usize) -> f64,
 ) -> Result<(), AggError> {
-    let k = f64::from(offset);
-    for (g, run) in runs(groups) {
+    for (g, run) in runs.iter().cloned() {
         let w = &mut rows[at(g)];
         let stored = (w[0] > 0).then_some(w[1]);
         let (start, kept) = (run.start, (&groups[run.clone()], &present[run.clone()]));
@@ -728,7 +731,7 @@ pub(crate) fn floats(
         let mut each = |i: usize| {
             let keep = (kept.0[i - start] != NO_GROUP) & (kept.1[i - start] != 0);
             count += u64::from(keep);
-            keep.then(|| value(i) + k)
+            keep.then(|| value(i))
         };
         let bits = match agg {
             Agg::SumFloat => {
@@ -1434,7 +1437,8 @@ mod tests {
     #[test]
     fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
         // Rows of random aggregates over a few groups, some rows filtered out: every state,
-        // sketch and arena byte as the scan's one-row partials merged would leave them.
+        // sketch and arena byte as the scan's one-row partials merged would leave them. Some
+        // batches hold more runs than an update finds at once.
         let mut rng = Rng::new(23);
         for case in 0..400 {
             let aggs: Vec<Agg> = (0..1 + rng.below(4))
@@ -1442,7 +1446,7 @@ mod tests {
                 .collect();
             let (rw, n, groups) = (
                 row_words(&aggs),
-                1 + rng.below(150) as usize,
+                1 + rng.below([150, 700][case % 2]) as usize,
                 1 + rng.below(6),
             );
             // Aggregates of one column share its slices, and its fold where they can.

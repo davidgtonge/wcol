@@ -579,8 +579,8 @@ fn extreme_rows<T: Value, const MIN: bool>(
     }
 }
 
-/// Runs an update folds before applying them: each column's loop then runs over a chunk, and
-/// the folds stay on the stack.
+/// Runs an update finds at once, which every input then folds before applying them: each
+/// column's loop then runs over a chunk, and the runs and folds stay on the stack.
 const CHUNK: usize = 256;
 
 pub(crate) struct Columns {
@@ -1003,10 +1003,11 @@ impl Columns {
     /// scan's combiner's columns are at their widest, which hold every count up to
     /// [`MAX_COUNT`] and every `i128`.
     ///
-    /// Each run of a group's rows ([`agg::runs`]) folds in registers. COUNTs and integer SUMs,
-    /// MINs and MAXes of the same input fold it once between them, a chunk of runs at a time,
-    /// and each column then applies the chunk's folds in a loop of its own. A float SUM adds
-    /// in row order from the stored sum, so its bits are merging's.
+    /// The batch's runs of a group's rows ([`agg::runs`]) are found once, a chunk at a time,
+    /// and every input folds each chunk's runs in registers. COUNTs and integer SUMs, MINs and
+    /// MAXes of the same input fold it once between them, and each column then applies the
+    /// chunk's folds in a loop of its own. A float SUM adds in row order from the stored sum,
+    /// so its bits are merging's.
     ///
     /// `Mismatch` as [`agg::check_inputs`], or for columns not at their widest; `Unproven` when
     /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
@@ -1028,50 +1029,59 @@ impl Columns {
         check_present(layout, groups, inputs)?;
         let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
         let shares = |b: usize, input| integer(aggs[b]) && agg::same(inputs[b].0, input);
-        for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
-            let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
-                agg::floats(agg, rows, at_words, groups, present, offset, value)
-            };
-            match layout.places[a] {
-                Place::Words(_) if agg == Agg::Sketch => {}
-                Place::Words(c) => {
-                    let Store::Words(rows) = &mut stores[c] else {
-                        return Err(AggError::Mismatch);
-                    };
-                    match input {
-                        Float { values, present } => agg::by_width!(FloatRows, values, |v| {
-                            floats(rows, &|i| f64::from(v[i]), present)
-                        })?,
-                        FloatDict {
-                            ids,
-                            entries,
-                            present,
-                        } => floats(rows, &|i| entries.get(ids[i] as usize), present)?,
-                        _ => return Err(AggError::Mismatch),
+        let mut found = agg::runs(groups);
+        let mut chunk: [agg::Run; CHUNK] = core::array::from_fn(|_| (0, 0..0));
+        let mut folds = [(0, agg::NO_INTS); CHUNK];
+        loop {
+            let mut n = 0;
+            // `zip` asks for a run only while the chunk has room.
+            for (at, run) in chunk.iter_mut().zip(found.by_ref()) {
+                (*at, n) = (run, n + 1);
+            }
+            let runs = &chunk[..n];
+            if runs.is_empty() {
+                return Ok(());
+            }
+            for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
+                let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
+                    let k = f64::from(offset);
+                    agg::floats(agg, rows, at_words, groups, runs, present, |i| value(i) + k)
+                };
+                match layout.places[a] {
+                    Place::Words(_) if agg == Agg::Sketch => {}
+                    Place::Words(c) => {
+                        let Store::Words(rows) = &mut stores[c] else {
+                            return Err(AggError::Mismatch);
+                        };
+                        match input {
+                            Float { values, present } => agg::by_width!(FloatRows, values, |v| {
+                                floats(rows, &|i| f64::from(v[i]), present)
+                            })?,
+                            FloatDict {
+                                ids,
+                                entries,
+                                present,
+                            } => floats(rows, &|i| entries.get(ids[i] as usize), present)?,
+                            _ => return Err(AggError::Mismatch),
+                        }
                     }
-                }
-                // The first aggregate of an input folds it for every one.
-                _ if (0..a).any(|b| shares(b, input)) => {}
-                _ => {
-                    let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
-                    let need =
-                        sharing().fold(agg::Need::default(), |n, b| n.and(agg::Need::of(aggs[b])));
-                    let mut folds = [(0, agg::NO_INTS); CHUNK];
-                    let mut runs = agg::runs(groups).peekable();
-                    while runs.peek().is_some() {
-                        let mut k = 0;
-                        for (g, run) in runs.by_ref().take(CHUNK) {
-                            folds[k] = (g, agg::fold(input, need, groups, run));
-                            k += 1;
+                    // The first aggregate of an input folds it for every one.
+                    _ if (0..a).any(|b| shares(b, input)) => {}
+                    _ => {
+                        let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
+                        let need = sharing().fold(agg::Need::default(), |need, b| {
+                            need.and(agg::Need::of(aggs[b]))
+                        });
+                        for (fold, (g, run)) in folds.iter_mut().zip(runs) {
+                            *fold = (*g, agg::fold(input, need, groups, run.clone()));
                         }
                         for b in sharing() {
-                            apply_folds(layout, stores, b, &folds[..k], inputs[b].1)?;
+                            apply_folds(layout, stores, b, &folds[..n], inputs[b].1)?;
                         }
                     }
                 }
             }
         }
-        Ok(())
     }
 
     /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as

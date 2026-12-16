@@ -85,11 +85,10 @@ the final sinks.
    - Adjacent contributions with the same group key merge with `merge_row`, which already sums
      counts and merges the rest. This holds one group (its key and row) in buffers `new`
      allocates, so `step` still does not allocate.
-4. **One output path for pairs.** Complete pairs come in key order from one of two places, and
-   both feed the same fold, which feeds the existing `Sink::Counts` and `Sink::Frames`:
-   - spilled: the final merge pass, where `put_held` hands on each merged pair;
-   - resident: the table walked in `ws.order`, sorted by `sort_groups`, the sort spilling
-     already uses.
+4. **One output path for pairs.** Complete pairs come in key order from the table, resident or
+   a partition rebuilt from its spill, walked in `ws.order` as `sort_groups` sorts it. Each step
+   `fold_run` folds the run of one group's pairs and feeds the existing `Sink::Counts` and
+   `Sink::Frames`.
    A group is finished when a pair of another group arrives, or the pairs end, so a group never
    spans two frames and nothing needs coalescing. Intermediate passes (`Sink::Run`) write pairs
    unfolded. Resident groups take the same final pass over the table, in table order, cut
@@ -117,8 +116,9 @@ the final sinks.
 - `key.rs`: `Layout::len_of`, the length of a canonical key read from its bytes, which is where
   a pair's value starts.
 - `fold.rs` (new): `contribute`.
-- `lib.rs`, `spill.rs`: a pass's `Source` (runs, or the resident table sorted); the fold between
-  the held pair and the sinks; the folded group's buffers in `Workspace` and `bytes_for`.
+- `lib.rs`, `spill.rs`: a pass's `Source` (the table sorted, or a rank's kept groups); the fold
+  of a run of pairs into the sinks, `fold_run`; the folded group's buffers in `Workspace` and
+  `bytes_for`.
 - `rank.rs`: unchanged; it sees folded counts.
 - `wcol-engine`: `exec/reducer_v2` (the schema) and `ops/query/batch` (the shared text rule).
 - `wcol-plan`: `hash_reducer_for`, `hash_scan_combines`, and the ClickBench lists.

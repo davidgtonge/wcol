@@ -445,7 +445,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
 fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     // Pairs all of one group, which no hash of their group splits. Groups are told apart by
     // their hashes: two sharing 64 bits in one partition would fold as one, which the output
-    // refuses (`put_held`).
+    // refuses (`fold_run`).
     let split = match &r.rebuild {
         None => receiving(&r.config.schema),
         Some(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => Split {
@@ -1133,15 +1133,16 @@ fn pass(r: &mut Reducer, source: Source, stage: Stage) -> Phase {
     })
 }
 
-/// One step of an output pass: take the next group into the held group, sending the buffer
-/// first when the group it ends does not fit.
+/// One step of an output pass: fold the table's next run of one group's pairs, or put the next
+/// kept group, sending the buffer first when the group does not fit.
 pub(crate) fn output_step(r: &mut Reducer, mut m: Pass) -> Result<(), Error> {
     match m.source {
         Source::Table { next } if next == r.table.len() => return drain(r, m),
         Source::Table { next } => {
-            if take_resident(r, &mut m, next)? {
-                m.source = Source::Table { next: next + 1 };
-            }
+            let folded = fold_run(r, &mut m, next)?;
+            m.source = Source::Table {
+                next: next + folded,
+            };
         }
         Source::Kept { next, round } if next == round.kept() => return drain(r, m),
         Source::Kept { next, round } => {
@@ -1163,14 +1164,11 @@ pub(crate) fn output_step(r: &mut Reducer, mut m: Pass) -> Result<(), Error> {
     Ok(())
 }
 
-/// The source is exhausted: put the held group, then the folded one unless it goes on into the
-/// next partition, send the buffer, then end the pass.
+/// The source is exhausted: put the folded group unless it goes on into the next partition,
+/// send the buffer, then end the pass.
 fn drain(r: &mut Reducer, mut m: Pass) -> Result<(), Error> {
-    match (m.held, m.sink.folded, r.fold) {
-        (Some(_), ..) => {
-            put_held(r, &mut m)?;
-        }
-        (None, Some(folded), Fold::Ends) => {
+    match (m.sink.folded, r.fold) {
+        (Some(folded), Fold::Ends) => {
             if put(r, &mut m, Held::Folded(folded))? {
                 m.sink.folded = None;
             }
@@ -1220,26 +1218,53 @@ fn output_done(r: &mut Reducer) {
     next_partition(r);
 }
 
-/// Take the resident pair `next` in `ws.order` into the held group, putting the held pair
-/// first. False, having taken nothing, when putting the held pair sent the buffer instead.
-fn take_resident(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<bool, Error> {
-    if m.held.is_some() && !put_held(r, m)? {
-        return Ok(false);
+/// Fold the pairs from `next` in `ws.order` that are of one group into the folded group, and
+/// return how many: the run of the folded group's pairs, or, when the pair at `next` is of
+/// another group, none, having put the folded group in the sink's buffer, or sent the buffer
+/// when it does not fit ([`put`]). With no group folded, the pair at `next` starts one, empty.
+/// A pair's contribution merges into it ([`fold::contribute`]).
+///
+/// A pair folds by its key as stored: its group part is its group's key as the output holds it
+/// ([`Schema::pair_group`]), so a packed pair is never unpacked.
+fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> {
+    let (schema, table) = (&r.config.schema, &r.table);
+    let pair = table.key(r.ws.order[next] as usize);
+    let (group, _) = schema.pair_group(pair).ok_or(Error::Internal(
+        "a pass over the table holds groups, not pairs",
+    ))?;
+    let folding = m.sink.folded;
+    if folding != Some(group) || r.ws.folded.key[..group] != pair[..group] {
+        if let Some(folded) = folding {
+            if r.fold == Fold::Continues {
+                return Err(Error::Internal("pairs split by their hash hold two groups"));
+            }
+            // The folded group goes first, which takes the whole reducer.
+            if put(r, m, Held::Folded(folded))? {
+                m.sink.folded = None;
+            }
+            return Ok(0);
+        }
+        let g = &mut r.ws.folded;
+        g.key[..group].copy_from_slice(&pair[..group]);
+        g.hash = group_hash(schema, pair);
+        g.row.fill(0);
+        g.sketches.clear();
+        m.sink.folded = Some(group);
     }
-    let id = r.ws.order[next] as usize;
-    let (ws, table, aggs) = (&mut r.ws, &r.table, r.config.schema.aggs());
-    let key = table.key(id);
-    table.row(id, &mut ws.record);
-    ws.held.key[..key.len()].copy_from_slice(key);
-    hold(
-        aggs,
-        &mut ws.held,
-        table.hash(id),
-        &ws.record,
-        table.sketches(),
-    )?;
-    m.held = Some(key.len());
-    Ok(true)
+    let (ws, aggs) = (&mut r.ws, schema.aggs());
+    let mut folded = 0;
+    for &id in &ws.order[next..table.len()] {
+        let (id, pair) = (id as usize, table.key(id as usize));
+        let present = match schema.pair_group(pair) {
+            Some((g, present)) if g == group && pair[..g] == ws.folded.key[..g] => present,
+            _ => break,
+        };
+        table.row(id, &mut ws.record);
+        fold::contribute(schema, present, &mut ws.record);
+        merge_into(aggs, &mut ws.folded, &ws.record, table.sketches())?;
+        folded += 1;
+    }
+    Ok(folded)
 }
 
 /// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
@@ -1292,75 +1317,6 @@ fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
 enum Held {
     Group(usize),
     Folded(usize),
-}
-
-/// Fold the held pair into its group, putting the folded group in the sink's buffer first, as
-/// [`put`] does, if the pair is of another. True when the held pair was taken; false, having
-/// taken nothing, when the buffer was sent instead.
-///
-/// A pair folds by its key as stored: its group part is its group's key as the output holds
-/// it ([`Schema::pair_group`]), so a packed pair is never unpacked.
-fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
-    let held = m.held.ok_or(Error::Internal("no held group"))?;
-    let (schema, ws) = (&r.config.schema, &mut r.ws);
-    let (group, present) = schema
-        .pair_group(&ws.held.key[..held])
-        .ok_or(Error::Internal(
-            "a pass over the table holds groups, not pairs",
-        ))?;
-    let folded = m.sink.folded;
-    let same = folded == Some(group) && ws.folded.key[..group] == ws.held.key[..group];
-    let starts = match folded.filter(|_| !same) {
-        None => !same,
-        Some(_) if r.fold == Fold::Continues => {
-            return Err(Error::Internal("pairs split by their hash hold two groups"));
-        }
-        Some(folded) => {
-            // The folded group goes first, which takes the whole reducer.
-            if !put(r, m, Held::Folded(folded))? {
-                return Ok(false);
-            }
-            true
-        }
-    };
-    let (schema, ws) = (&r.config.schema, &mut r.ws);
-    let pair = &ws.held.key[..held];
-    let hash = starts.then(|| group_hash(schema, pair));
-    let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
-    fold_pair(
-        schema,
-        &pair[..group],
-        present,
-        row,
-        sketches,
-        &mut ws.folded,
-        hash,
-    )?;
-    m.held = None;
-    m.sink.folded = Some(group);
-    Ok(true)
-}
-
-/// Fold a held pair's row `row`, its value `present` or not, into the folded group; or, given
-/// the hash of the pair's group ([`group_hash`]), start the folded group with it: its key
-/// `group`, the pair's group part.
-fn fold_pair(
-    schema: &Schema,
-    group: &[u8],
-    present: bool,
-    row: &mut [u64],
-    sketches: &[u8],
-    folded: &mut Group,
-    hash: Option<u64>,
-) -> Result<(), Error> {
-    fold::contribute(schema, present, row);
-    match hash {
-        None => merge_into(schema.aggs(), folded, row, sketches),
-        Some(hash) => {
-            folded.key[..group.len()].copy_from_slice(group);
-            hold(schema.aggs(), folded, hash, row, sketches)
-        }
-    }
 }
 
 /// Put a held group in the sink's buffer, or, when it does not fit, send the buffer instead.

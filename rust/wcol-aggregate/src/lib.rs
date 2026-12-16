@@ -740,7 +740,7 @@ enum Then {
 }
 
 /// Where a pass puts its groups: output frames, or a rank's round. `folded` is the group the
-/// held pairs fold into, in `ws.folded` (its key this many bytes).
+/// table's pairs fold into, in `ws.folded` (its key this many bytes).
 #[derive(Clone, Copy)]
 struct Sink {
     stage: Stage,

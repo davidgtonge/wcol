@@ -103,7 +103,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
             },
         ),
     ];
-    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
     computing.fill(&batch, None).unwrap();
     let got: Vec<_> = computing
         .with(&batch, |lent| {
@@ -154,7 +154,7 @@ fn an_overflow_fails_only_on_a_kept_row() {
             delta: -1,
         },
     )];
-    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
     // Row 0 overflows INT32; row 2 would, but it is NULL.
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(error.contains("row 0"), "{error}");
@@ -192,7 +192,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
             },
         ),
     ];
-    let mut computing = Computing::open(&exprs, |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(
         error.contains("column 9 overflows INT64 at row 0"),
@@ -221,9 +221,9 @@ fn a_computed_column_reads_only_what_comes_before_it() {
         ),
         computed(6, ColumnExpr::Constant(0)),
     ];
-    assert!(Computing::open(&later, |id| id == 0, 8).is_err());
+    assert!(Computing::open(&later, &[], |id| id == 0, 8).is_err());
     let taken = [computed(0, ColumnExpr::Constant(0))];
-    assert!(Computing::open(&taken, |id| id == 0, 8).is_err());
+    assert!(Computing::open(&taken, &[], |id| id == 0, 8).is_err());
 }
 
 #[test]

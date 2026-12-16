@@ -967,6 +967,16 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
+- A text column is computed from a text column of the table (`kernels/compute/text.rs`):
+  `CASE WHEN p THEN text ELSE 'literal' END` (Q39), one `WHEN`, its predicates a
+  conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
+  (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter
+  keeps; each row then takes its `THEN` value where the mask holds, else the `ELSE`, NULL
+  without one. Over a dictionary the column is a dictionary too: the input's entries and the
+  `ELSE` after them, copied once a dictionary, and an id a row. Over plain rows it writes
+  packed text into a buffer sized once a batch for the most the batch can take, so no row
+  grows it. Its floor counts the most a batch's text can be (the scanner's page or string
+  buffer, the larger), the copied dictionary and the predicates' byte for each entry.
 
 Not done: a key that is a function of another key (Q35's three sums of `ClientIP`, Q34's
 constant) still widens the combiner's key; grouping by `ClientIP` alone and computing the

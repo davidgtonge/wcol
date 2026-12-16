@@ -2,13 +2,14 @@
 //! buffers opened once for a whole batch, in loops over typed slices with the expression and
 //! the input's width chosen outside them. A dictionary column's expression is applied once an
 //! entry, its rows keeping their ids: entries that become equal stay apart in the dictionary,
-//! and a group is found by its value, never by its id.
+//! and a group is found by its value, never by its id. Text expressions are in [`text`].
 
 use std::mem;
 use std::sync::Arc;
 
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
-use wcol_data::mask::for_each_set;
+use wcol_data::mask::{for_each_set, words_for};
 
 use wcol_data::{
     DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolBatch, WcolColumn,
@@ -16,6 +17,9 @@ use wcol_data::{
 
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::row_id::{row_id, RowPosition};
+
+mod text;
+use text::{Text, TextView};
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
@@ -29,11 +33,22 @@ pub struct Computing {
 
 struct Column {
     id: u32,
-    expr: ColumnExpr,
     input: Input,
+    /// The last batch's nulls.
+    nulls: Vec<u8>,
+    kind: Kind,
+}
+
+/// What a column computes, and where it holds the last batch's rows.
+enum Kind {
+    Int(Ints),
+    Text(Box<Text>),
+}
+
+struct Ints {
+    expr: ColumnExpr,
     /// The last batch's rows, when they are plain ([`Held::Plain`]).
     values: Vec<i64>,
-    nulls: Vec<u8>,
     held: Held,
 }
 
@@ -46,7 +61,7 @@ enum Input {
     Computed(usize),
 }
 
-/// How a column holds the last batch's rows.
+/// How an integer column holds the last batch's rows.
 enum Held {
     /// In its values and nulls.
     Plain,
@@ -59,11 +74,12 @@ enum Held {
 }
 
 impl Computing {
-    /// Open `computed` over a scan that reads the columns `read` says, for batches of up to
-    /// `batch_rows` rows: each input must be a read column or a computed column before it,
-    /// and each id new.
+    /// Open `computed` over a scan of `catalog` that reads the columns `read` says, for
+    /// batches of up to `batch_rows` rows: each input must be a read column or a computed
+    /// column before it, a text expression's must be read, and each id new.
     pub fn open(
         computed: &[Computed],
+        catalog: &[CatalogColumn],
         read: impl Fn(u32) -> bool,
         batch_rows: usize,
     ) -> Result<Self, String> {
@@ -87,18 +103,28 @@ impl Computing {
                         })?,
                 ),
             };
-            // A constant's rows are written once, here.
-            let value = match *expr {
-                ColumnExpr::Constant(value) => value,
-                _ => 0,
+            let text = expr.kind() == ColumnKind::Text;
+            if text && !expr.inputs().all(&read) {
+                return Err(format!("text column {id} reads a column the scan does not"));
+            }
+            let kind = match expr {
+                ColumnExpr::Case {
+                    when, otherwise, ..
+                } => Kind::Text(Box::new(Text::case(
+                    when,
+                    otherwise.as_deref(),
+                    catalog,
+                    batch_rows,
+                )?)),
+                // A constant's rows are written once, here.
+                ColumnExpr::Constant(value) => Kind::Int(Ints::new(expr, *value, batch_rows)),
+                _ => Kind::Int(Ints::new(expr, 0, batch_rows)),
             };
             columns.push(Column {
                 id: *id,
-                expr: expr.clone(),
                 input,
-                values: vec![value; batch_rows],
                 nulls: vec![1; batch_rows],
-                held: Held::Plain,
+                kind,
             });
         }
         Ok(Self {
@@ -112,26 +138,47 @@ impl Computing {
     }
 
     /// What `computed` holds at most, for batches of `batch_rows` rows from a scanner whose
-    /// dictionaries take at most `dictionary_bytes`: each column's rows, and the dictionary it
+    /// dictionaries take at most `dictionary_bytes` and whose batches hold at most
+    /// `text_bytes` of a text column's values: each column's rows, and the dictionary it
     /// derives from its input's. The scanner charges a dictionary of `n` entries at least
-    /// `4n` bytes, and a derived entry takes 8.
-    pub fn bytes_for(computed: &[Computed], batch_rows: usize, dictionary_bytes: usize) -> usize {
-        let derived = 2 * dictionary_bytes + size_of::<DictionaryValues>() + ARC_BYTES;
+    /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
+    /// integer entry takes 8, and a `CASE` copies its input's and adds its `ELSE`. A `CASE`'s
+    /// predicates hold a byte for each entry of their columns' dictionaries.
+    pub fn bytes_for(
+        computed: &[Computed],
+        batch_rows: usize,
+        dictionary_bytes: usize,
+        text_bytes: usize,
+    ) -> usize {
+        let dictionary = size_of::<DictionaryValues>() + 2 * ARC_BYTES;
+        let entries = dictionary_bytes / 4;
+        let ints = batch_rows * (size_of::<i64>() + 1);
+        let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
         computed
             .iter()
-            .map(|column| {
-                let rows = batch_rows * (size_of::<i64>() + 1);
-                match column.expr {
-                    ColumnExpr::MinuteOfHour { .. } | ColumnExpr::ByteLength { .. } => {
-                        rows + derived
-                    }
-                    ColumnExpr::RowId
-                    | ColumnExpr::Constant(_)
-                    | ColumnExpr::AddInt { .. }
-                    | ColumnExpr::TruncMinute { .. } => rows,
+            .map(|column| match &column.expr {
+                ColumnExpr::MinuteOfHour { .. } | ColumnExpr::ByteLength { .. } => {
+                    ints + 2 * dictionary_bytes + dictionary
+                }
+                ColumnExpr::RowId
+                | ColumnExpr::Constant(_)
+                | ColumnExpr::AddInt { .. }
+                | ColumnExpr::TruncMinute { .. } => ints,
+                ColumnExpr::Case {
+                    when, otherwise, ..
+                } => {
+                    let otherwise = otherwise.as_ref().map_or(0, String::len);
+                    let rows = text_bytes.saturating_add(batch_rows.saturating_mul(otherwise));
+                    let chosen = batch_rows * size_of::<u32>()
+                        + (dictionary_bytes + size_of::<u32>() + otherwise + dictionary);
+                    let mask = words_for(batch_rows) * size_of::<u32>();
+                    texts
+                        .saturating_add(rows.max(chosen))
+                        .saturating_add(mask)
+                        .saturating_add(when.len().saturating_mul(entries))
                 }
             })
-            .sum()
+            .fold(0, usize::saturating_add)
     }
 
     /// Compute every column for `batch`'s rows that `selected` keeps (mask words; all
@@ -147,10 +194,17 @@ impl Computing {
                 Input::Read(id) => Some(read_column(batch, id)?),
                 Input::Computed(from) => Some(view(done, from, batch)?),
             };
-            if rows > column.values.len() {
+            if rows > column.nulls.len() {
                 return Err(format!("a batch of {rows} rows past the computed column's"));
             }
-            column.compute(input, rows, selected)?;
+            let (id, nulls) = (column.id, &mut column.nulls[..]);
+            match (&mut column.kind, input) {
+                (Kind::Int(ints), input) => ints.compute(id, input, rows, selected, nulls)?,
+                (Kind::Text(text), Some(input)) => {
+                    text.compute(id, input, batch, selected, nulls)?
+                }
+                (Kind::Text(_), None) => return Err(format!("text column {id} has no input")),
+            }
         }
         Ok(())
     }
@@ -202,63 +256,87 @@ fn view<'a>(
     batch: &WcolBatch<'a>,
 ) -> Result<WcolColumn<'a>, String> {
     let column = &columns[at];
-    let rows = batch.row_count;
-    match &column.held {
-        Held::Plain => Ok(WcolColumn::I64 {
-            column: column.id,
-            values: IntValues::I64(&column.values[..rows]),
-            nulls: &column.nulls[..rows],
-        }),
-        Held::Derived { dictionary, .. } => {
-            let input = match column.input {
-                Input::Read(id) => read_column(batch, id)?,
-                Input::Computed(from) => view(columns, from, batch)?,
-                Input::Nothing => return Err("a derived dictionary with no input".into()),
-            };
-            let WcolColumn::DictId { ids, nulls, .. } = input else {
-                return Err(format!(
-                    "computed column {}'s input lost its dictionary",
-                    column.id
-                ));
-            };
-            Ok(WcolColumn::DictId {
-                column: column.id,
-                ids,
-                nulls,
-                dictionary: DictRef::Shared(dictionary),
-            })
+    let (id, rows) = (column.id, batch.row_count);
+    let nulls = &column.nulls[..rows];
+    // A dictionary derived entry by entry has its input's ids and nulls.
+    let input = || -> Result<(&'a [u32], &'a [u8]), String> {
+        let input = match column.input {
+            Input::Read(id) => read_column(batch, id)?,
+            Input::Computed(from) => view(columns, from, batch)?,
+            Input::Nothing => return Err("a derived dictionary with no input".into()),
+        };
+        match input {
+            WcolColumn::DictId { ids, nulls, .. } => Ok((ids, nulls)),
+            _ => Err(format!("computed column {id}'s input lost its dictionary")),
         }
-    }
+    };
+    let dict = |(ids, nulls), dictionary| WcolColumn::DictId {
+        column: id,
+        ids,
+        nulls,
+        dictionary: DictRef::Shared(dictionary),
+    };
+    Ok(match &column.kind {
+        Kind::Int(ints) => match &ints.held {
+            Held::Plain => WcolColumn::I64 {
+                column: id,
+                values: IntValues::I64(&ints.values[..rows]),
+                nulls,
+            },
+            Held::Derived { dictionary, .. } => dict(input()?, dictionary),
+        },
+        Kind::Text(text) => match text.view(rows) {
+            TextView::Plain { offsets, bytes } => WcolColumn::Utf8 {
+                column: id,
+                offsets,
+                lengths: None,
+                bytes,
+                nulls,
+            },
+            TextView::Chosen { ids, dictionary } => dict((ids, nulls), dictionary),
+        },
+    })
 }
 
-impl Column {
+impl Ints {
+    fn new(expr: &ColumnExpr, value: i64, batch_rows: usize) -> Self {
+        Self {
+            expr: expr.clone(),
+            values: vec![value; batch_rows],
+            held: Held::Plain,
+        }
+    }
+
     fn compute(
         &mut self,
+        id: u32,
         input: Option<WcolColumn<'_>>,
         rows: usize,
         selected: Option<&[u32]>,
+        nulls: &mut [u8],
     ) -> Result<(), String> {
-        let id = self.id;
-        match (self.expr.clone(), input) {
+        let column = Out { id, nulls };
+        match (&self.expr, input) {
             (ColumnExpr::Constant(_), _) => Ok(()),
             (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill")),
-            (ColumnExpr::AddInt { delta, .. }, Some(input)) => {
+            (&ColumnExpr::AddInt { delta, .. }, Some(input)) => {
                 // DuckDB adds in the column's type when the integer fits it, else in BIGINT.
                 let wide = i32::try_from(delta).is_err();
                 let add = |x: i64, width: &Width| {
                     x.checked_add(delta)
                         .filter(|sum| wide || width.contains(sum))
                 };
-                self.checked_ints(input, rows, selected, add, "its column's width")
+                self.checked_ints(column, input, rows, selected, add, "its column's width")
             }
             (ColumnExpr::TruncMinute { .. }, Some(input)) => {
                 let floor = |seconds: i64, _: &Width| seconds.div_euclid(60).checked_mul(60);
-                self.checked_ints(input, rows, selected, floor, "INT64")
+                self.checked_ints(column, input, rows, selected, floor, "INT64")
             }
             (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
-                self.map_int(input, rows, |seconds| seconds.rem_euclid(3600) / 60)
+                self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
             }
-            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(input, rows),
+            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
+            (ColumnExpr::Case { .. }, _) => Err(format!("computed column {id} is text")),
             (_, None) => Err(format!("computed column {id} has no input")),
         }
     }
@@ -267,6 +345,7 @@ impl Column {
     /// overflows.
     fn checked_ints(
         &mut self,
+        Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
         rows: usize,
         selected: Option<&[u32]>,
@@ -274,18 +353,12 @@ impl Column {
         overflows: &str,
     ) -> Result<(), String> {
         self.held = Held::Plain;
-        let id = self.id;
-        checked_ints(
-            input,
-            rows,
-            selected,
-            (&mut self.values, &mut self.nulls),
-            f,
-        )
-        .map_err(|error| match error {
-            IntError::NotInteger => format!("computed column {id} needs integers"),
-            IntError::Overflow(row) => {
-                format!("computed column {id} overflows {overflows} at row {row}")
+        checked_ints(input, rows, selected, (&mut self.values, nulls), f).map_err(|error| {
+            match error {
+                IntError::NotInteger => format!("computed column {id} needs integers"),
+                IntError::Overflow(row) => {
+                    format!("computed column {id} overflows {overflows} at row {row}")
+                }
             }
         })
     }
@@ -294,12 +367,17 @@ impl Column {
     /// once an entry. Only the minute of an hour is such an `f`.
     fn map_int(
         &mut self,
+        Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
         rows: usize,
         f: impl Fn(i64) -> i64,
     ) -> Result<(), String> {
         match input {
-            WcolColumn::I64 { values, nulls, .. } => {
+            WcolColumn::I64 {
+                values,
+                nulls: present,
+                ..
+            } => {
                 let out = &mut self.values[..rows];
                 match values {
                     IntValues::I64(v) => out.iter_mut().zip(v).for_each(|(o, &x)| *o = f(x)),
@@ -314,25 +392,30 @@ impl Column {
                             .for_each(|(o, &x)| *o = f(i64::from(x)));
                     }
                 }
-                self.nulls[..rows].copy_from_slice(&nulls[..rows]);
+                nulls[..rows].copy_from_slice(&present[..rows]);
                 self.held = Held::Plain;
                 Ok(())
             }
-            WcolColumn::DictId { dictionary, .. } => self.derive(dictionary, |entries, at| {
+            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
                 entries.int(at).map(&f).ok_or("an integer dictionary entry")
             }),
             WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => {
-                Err(format!("computed column {} needs integers", self.id))
+                Err(format!("computed column {id} needs integers"))
             }
         }
     }
 
-    fn byte_length(&mut self, input: WcolColumn<'_>, rows: usize) -> Result<(), String> {
+    fn byte_length(
+        &mut self,
+        Out { id, nulls }: Out<'_>,
+        input: WcolColumn<'_>,
+        rows: usize,
+    ) -> Result<(), String> {
         match input {
             WcolColumn::Utf8 {
                 offsets,
                 lengths,
-                nulls,
+                nulls: present,
                 ..
             } => {
                 let out = &mut self.values[..rows];
@@ -347,16 +430,16 @@ impl Column {
                         .zip(offsets.windows(2))
                         .for_each(|(o, ends)| *o = i64::from(ends[1].wrapping_sub(ends[0]))),
                 }
-                self.nulls[..rows].copy_from_slice(&nulls[..rows]);
+                nulls[..rows].copy_from_slice(&present[..rows]);
                 self.held = Held::Plain;
                 Ok(())
             }
-            WcolColumn::DictId { dictionary, .. } => self.derive(dictionary, |entries, at| {
+            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
                 let bytes = entries.bytes(at).ok_or("a text dictionary entry")?;
                 Ok(bytes.len() as i64)
             }),
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {} needs text", self.id))
+                Err(format!("computed column {id} needs text"))
             }
         }
     }
@@ -365,6 +448,7 @@ impl Column {
     /// for each dictionary. The last one's goes first, so at most one is held.
     fn derive(
         &mut self,
+        column: u32,
         dictionary: DictRef<'_>,
         entry: impl Fn(Entries<'_>, usize) -> Result<i64, &'static str>,
     ) -> Result<(), String> {
@@ -375,12 +459,12 @@ impl Column {
             let mut bytes = Vec::with_capacity(entries.len() * size_of::<i64>());
             for at in 0..entries.len() {
                 let value = entry(entries, at)
-                    .map_err(|what| format!("computed column {} needs {what}", self.id))?;
+                    .map_err(|what| format!("computed column {column} needs {what}"))?;
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             let dictionary = DictionaryValues {
                 scope: id.0,
-                column: self.id,
+                column,
                 entries: DictEntries::Int64(Arc::new(bytes)),
             };
             self.held = Held::Derived {
@@ -390,6 +474,12 @@ impl Column {
         }
         Ok(())
     }
+}
+
+/// A column's id and the nulls its rows write.
+struct Out<'a> {
+    id: u32,
+    nulls: &'a mut [u8],
 }
 
 /// The integers an integer column holds, at its physical width.

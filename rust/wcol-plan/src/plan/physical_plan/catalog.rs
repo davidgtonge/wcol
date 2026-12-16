@@ -1,6 +1,7 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use super::*;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_parquet::physical_type;
 
@@ -115,8 +116,9 @@ impl ParquetMetadataCatalog {
         out
     }
 
-    /// A computed column's physical type (always INT64), its distinct bound and its range,
-    /// from its input's. A sum that may overflow has no range: the scan checks each row.
+    /// A computed column's physical type (BYTE_ARRAY for text, else INT64), its distinct
+    /// bound and its range, from its input's. A sum that may overflow has no range: the scan
+    /// checks each row. A `CASE` has at most its input's values and one more.
     fn computed_statistics(&self, expr: &ColumnExpr) -> (i32, Option<u64>, Option<(i64, i64)>) {
         let column = |id: u32| {
             let at = id as usize;
@@ -155,8 +157,13 @@ impl ParquetMetadataCatalog {
                 (min_known(column(seconds).1, Some(60)), Some((0, 59)))
             }
             ColumnExpr::ByteLength { text } => (column(text).1, None),
+            ColumnExpr::Case { then, .. } => (column(then).1.map(|n| n.saturating_add(1)), None),
         };
-        (physical_type::INT64, distinct, range)
+        let physical = match expr.kind() {
+            ColumnKind::Text => physical_type::BYTE_ARRAY,
+            ColumnKind::Number => physical_type::INT64,
+        };
+        (physical, distinct, range)
     }
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics

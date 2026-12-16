@@ -2,8 +2,14 @@
 //! id of its own, after the table's columns, and once computed is an ordinary column of the
 //! batch its outputs see.
 
+use wcol_data::catalog::ColumnKind;
+use wcol_predicate::Predicate;
+
 use crate::program::codec::LogicalWireError;
-use crate::program::codec::{push_var, push_var_signed, read_u8, read_var_signed, read_var_u32};
+use crate::program::codec::{
+    decode_predicate, encode_predicate, push_str, push_var, push_var_signed, read_str, read_u8,
+    read_var_list, read_var_signed, read_var_u32,
+};
 
 /// What a computed column holds for each row. Its input is a column the scan reads or one it
 /// computes before it.
@@ -23,6 +29,14 @@ pub enum ColumnExpr {
     MinuteOfHour { seconds: u32 },
     /// The bytes of a text column.
     ByteLength { text: u32 },
+    /// `CASE WHEN when THEN then ELSE otherwise END` of text: `then`'s value where every
+    /// predicate holds, else `otherwise`, NULL when there is none. A predicate on NULL does
+    /// not hold.
+    Case {
+        when: Vec<Predicate>,
+        then: u32,
+        otherwise: Option<String>,
+    },
 }
 
 /// A computed column: its catalog id and what it holds.
@@ -33,13 +47,38 @@ pub struct Computed {
 }
 
 impl ColumnExpr {
-    /// The column it is computed from, if any.
+    /// The column whose values it maps, if any.
     pub fn input(&self) -> Option<u32> {
         match *self {
             Self::RowId | Self::Constant(_) => None,
             Self::AddInt { column, .. } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::ByteLength { text } => Some(text),
+            Self::Case { then, .. } => Some(then),
+        }
+    }
+
+    /// Every column it reads: its input, then those its predicates test.
+    pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
+        let tested: &[Predicate] = match self {
+            Self::Case { when, .. } => when,
+            _ => &[],
+        };
+        self.input()
+            .into_iter()
+            .chain(tested.iter().map(Predicate::column))
+    }
+
+    /// What its rows are: text for a `CASE`, else integers.
+    pub fn kind(&self) -> ColumnKind {
+        match self {
+            Self::Case { .. } => ColumnKind::Text,
+            Self::RowId
+            | Self::Constant(_)
+            | Self::AddInt { .. }
+            | Self::TruncMinute { .. }
+            | Self::MinuteOfHour { .. }
+            | Self::ByteLength { .. } => ColumnKind::Number,
         }
     }
 }
@@ -50,31 +89,51 @@ const ADD_INT: u8 = 2;
 const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
+const CASE: u8 = 6;
 
 pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     push_var(out, u64::from(computed.id));
-    match computed.expr {
+    match &computed.expr {
         ColumnExpr::RowId => out.push(ROW_ID),
-        ColumnExpr::Constant(value) => {
+        &ColumnExpr::Constant(value) => {
             out.push(CONSTANT);
             push_var_signed(out, value);
         }
-        ColumnExpr::AddInt { column, delta } => {
+        &ColumnExpr::AddInt { column, delta } => {
             out.push(ADD_INT);
             push_var(out, u64::from(column));
             push_var_signed(out, delta);
         }
-        ColumnExpr::TruncMinute { seconds } => {
+        &ColumnExpr::TruncMinute { seconds } => {
             out.push(TRUNC_MINUTE);
             push_var(out, u64::from(seconds));
         }
-        ColumnExpr::MinuteOfHour { seconds } => {
+        &ColumnExpr::MinuteOfHour { seconds } => {
             out.push(MINUTE_OF_HOUR);
             push_var(out, u64::from(seconds));
         }
-        ColumnExpr::ByteLength { text } => {
+        &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
             push_var(out, u64::from(text));
+        }
+        ColumnExpr::Case {
+            when,
+            then,
+            otherwise,
+        } => {
+            out.push(CASE);
+            push_var(out, when.len() as u64);
+            for predicate in when {
+                encode_predicate(predicate, out);
+            }
+            push_var(out, u64::from(*then));
+            match otherwise {
+                None => out.push(0),
+                Some(text) => {
+                    out.push(1);
+                    push_str(out, text);
+                }
+            }
         }
     }
 }
@@ -96,6 +155,15 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
+        },
+        CASE => ColumnExpr::Case {
+            when: read_var_list(cur, decode_predicate)?,
+            then: read_var_u32(cur)?,
+            otherwise: match read_u8(cur)? {
+                0 => None,
+                1 => Some(read_str(cur)?),
+                _ => return Err(LogicalWireError::UnknownTag),
+            },
         },
         _ => return Err(LogicalWireError::UnknownTag),
     };

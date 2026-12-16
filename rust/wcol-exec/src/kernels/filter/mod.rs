@@ -42,6 +42,11 @@ impl BatchFilter {
         Ok(SelectionMask::from_words(rows, mask))
     }
 
+    /// Clear the rows of `mask`, words over `batch`'s rows, on which a predicate fails.
+    pub fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> Result<(), String> {
+        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, mask)
+    }
+
     /// AND these predicates onto fused bits `words` (partial fusion: fused bits first), in the
     /// one mask this makes.
     pub fn and_words(

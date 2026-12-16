@@ -184,7 +184,7 @@ impl ScanTask {
             let (planned, row_id) = (source.planned_columns(), program.row_id());
             let read = |id: u32| planned.contains(&id) || row_id == Some(id);
             let computing =
-                Computing::open(&after, read, batch_rows).map_err(ScanTaskError::Open)?;
+                Computing::open(&after, catalog, read, batch_rows).map_err(ScanTaskError::Open)?;
             Some(Box::new(computing))
         };
         let filter = if program.filter.is_empty() {
@@ -626,7 +626,10 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     let batch_rows = program.batch_rows as usize;
     let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
     let lent = footer.columns.len() + usize::from(footer.row_id.is_some()) + after.len();
-    Ok(Computing::bytes_for(&after, batch_rows, config.dictionary_bytes) + views_bytes(lent))
+    // A batch's values of a text column are lent from one page, or packed in its strings.
+    let text_bytes = config.page_bytes.max(config.string_bytes);
+    let held = Computing::bytes_for(&after, batch_rows, config.dictionary_bytes, text_bytes);
+    Ok(held.saturating_add(views_bytes(lent)))
 }
 
 /// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s
@@ -943,7 +946,7 @@ fn split_fusion(
         program
             .computed
             .iter()
-            .filter_map(|column| column.expr.input()),
+            .flat_map(|column| column.expr.inputs()),
     );
     let mut specs = Vec::with_capacity(program.filter.len());
     let mut spec_from_filter = Vec::with_capacity(program.filter.len());

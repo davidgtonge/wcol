@@ -97,6 +97,11 @@ impl ScanProgram {
             + vec_bytes(&self.source.claim_units)
             + units.sum::<usize>()
             + vec_bytes(&self.computed)
+            + self
+                .computed
+                .iter()
+                .map(|c| expr_bytes(&c.expr))
+                .sum::<usize>()
             + vec_bytes(&self.filter)
             + self.filter.iter().map(predicate_bytes).sum::<usize>()
             + output_bytes(&self.output)
@@ -123,6 +128,24 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
         Predicate::Compare { value, .. } => literal_bytes(value),
         Predicate::In { values, .. } => literals_bytes(values),
         Predicate::Like { pattern, .. } => pattern.len(),
+    }
+}
+
+fn expr_bytes(expr: &ColumnExpr) -> usize {
+    match expr {
+        ColumnExpr::Case {
+            when, otherwise, ..
+        } => {
+            vec_bytes(when)
+                + when.iter().map(predicate_bytes).sum::<usize>()
+                + otherwise.as_ref().map_or(0, String::len)
+        }
+        ColumnExpr::RowId
+        | ColumnExpr::Constant(_)
+        | ColumnExpr::AddInt { .. }
+        | ColumnExpr::TruncMinute { .. }
+        | ColumnExpr::MinuteOfHour { .. }
+        | ColumnExpr::ByteLength { .. } => 0,
     }
 }
 

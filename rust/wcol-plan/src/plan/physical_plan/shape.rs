@@ -15,8 +15,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     // A computed column reads a scanned column or one computed before it.
     let mut available = plan.columns.clone();
     for column in &plan.computed {
-        let input = column.expr.input();
-        if available.contains(&column.id) || input.is_some_and(|id| !available.contains(&id)) {
+        let mut inputs = column.expr.inputs();
+        if available.contains(&column.id) || inputs.any(|id| !available.contains(&id)) {
             return Err(PlanError::Unsupported(
                 "a computed column reads a column not before it",
             ));

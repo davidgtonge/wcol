@@ -106,16 +106,31 @@ fn row_id_catalog_column() -> CatalogColumn {
     }
 }
 
-/// The catalog entry of a computed column: every one is an INT64 ([`ColumnExpr`]), NULL where
-/// its input is, so the reducer proves nothing of it that its input's entry does not prove.
-fn computed_catalog_column(input: Option<&CatalogColumn>) -> CatalogColumn {
+/// The catalog entry of a computed column: text a BYTE_ARRAY and the rest INT64
+/// ([`ColumnExpr::kind`]), NULL where its input is, so the reducer proves nothing of it that
+/// its input's entry does not prove. A `CASE` without an `ELSE` may be NULL anywhere.
+fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> CatalogColumn {
     let int64 = row_id_catalog_column();
-    CatalogColumn {
+    let physical = match expr.kind() {
+        ColumnKind::Text => wcol_parquet::physical_type::BYTE_ARRAY,
+        ColumnKind::Number => int64.physical,
+    };
+    let column = CatalogColumn {
         name: "__computed".to_string(),
-        kind: int64.kind,
-        physical: int64.physical,
-        type_length: int64.type_length,
+        kind: expr.kind(),
+        physical,
+        type_length: 0,
         ..input.cloned().unwrap_or(int64)
+    };
+    match expr {
+        ColumnExpr::Case {
+            otherwise: None, ..
+        } => CatalogColumn {
+            max_def: 1,
+            null_free: false,
+            ..column
+        },
+        _ => column,
     }
 }
 
@@ -417,7 +432,7 @@ pub(crate) fn node_programs(
                 })?),
                 None => None,
             };
-        catalog.push(computed_catalog_column(input));
+        catalog.push(computed_catalog_column(&column.expr, input));
     }
     let computed: Vec<Computed> = row_id
         .map(|id| Computed {

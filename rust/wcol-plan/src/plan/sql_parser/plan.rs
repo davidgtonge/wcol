@@ -176,11 +176,7 @@ pub fn plan_query<'a>(
     let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
-    scanned.extend(
-        cols.computed
-            .iter()
-            .filter_map(|column| column.expr.input()),
-    );
+    scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
     // A computed column is read through its inputs.
     scanned.retain(|&id| (id as usize) < columns.len());
     scanned.extend(&select);
@@ -460,6 +456,24 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 _ => return Err(PlanError::Unsupported("a function other than a column's")),
             },
+            Expr::Case {
+                branches,
+                otherwise,
+            } => {
+                let [(when, then)] = &branches[..] else {
+                    return Err(PlanError::Unsupported("CASE with more than one WHEN"));
+                };
+                let otherwise = match otherwise.as_deref() {
+                    None => None,
+                    Some(Expr::Str(text)) => Some(text.to_string()),
+                    Some(_) => return Err(PlanError::Unsupported("CASE whose ELSE is not text")),
+                };
+                ColumnExpr::Case {
+                    when: collect_filters(when, self.table)?,
+                    then: self.table_text(then)?,
+                    otherwise,
+                }
+            }
             _ => {
                 return Err(PlanError::Unsupported(
                     "an expression the scan cannot compute",
@@ -475,16 +489,37 @@ impl<'q, 'a> Columns<'q, 'a> {
         Ok(id)
     }
 
-    /// [`Self::resolve`] of an expression that must be of `kind`: every computed column is a
-    /// number.
+    /// [`Self::resolve`] of an expression that must be of `kind`.
     fn resolve_kind(&mut self, expr: &Expr<'_>, kind: ColumnKind) -> Result<u32, PlanError> {
         let id = self.resolve(expr)?;
-        let of = column_kind(id, self.table).unwrap_or(ColumnKind::Number);
-        if of == kind {
+        if self.kind(id) == Some(kind) {
             Ok(id)
         } else {
             Err(PlanError::Unsupported("an argument of the wrong type"))
         }
+    }
+
+    /// The text column of the table `expr` names: a text expression's input, which the scan
+    /// reads ([`ColumnExpr::kind`]).
+    fn table_text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let id = self.resolve_kind(expr, ColumnKind::Text)?;
+        if (id as usize) < self.table.len() {
+            Ok(id)
+        } else {
+            Err(PlanError::Unsupported(
+                "a text expression of a computed column",
+            ))
+        }
+    }
+
+    /// What column `id` holds, a table's or a computed one.
+    fn kind(&self, id: u32) -> Option<ColumnKind> {
+        column_kind(id, self.table).or_else(|| {
+            self.computed
+                .iter()
+                .find(|column| column.id == id)
+                .map(|column| column.expr.kind())
+        })
     }
 }
 
@@ -1084,6 +1119,46 @@ mod tests {
              GROUP BY DATE_TRUNC('hour', CounterID)",
         ] {
             assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+        }
+    }
+
+    /// `CASE` is a text column the scan computes from a table column; the scan reads its
+    /// predicates' columns too.
+    #[test]
+    fn a_case_becomes_a_text_column() {
+        let texts = plan(
+            "SELECT CASE WHEN (CounterID = 0 AND Income > 2) THEN URL ELSE '' END AS Src, \
+             AVG(length(CASE WHEN (CounterID = 0 AND Income > 2) THEN URL ELSE '' END)) \
+             FROM hits GROUP BY Src",
+        )
+        .unwrap();
+        let computed = |id, expr| Computed { id, expr };
+        let case = ColumnExpr::Case {
+            when: vec![
+                compare(0, CmpOp::Eq, Literal::Int(0)),
+                compare(1, CmpOp::Gt, Literal::Int(2)),
+            ],
+            then: 2,
+            otherwise: Some(String::new()),
+        };
+        let length = ColumnExpr::ByteLength { text: 4 };
+        assert_eq!(texts.computed, vec![computed(4, case), computed(5, length)]);
+        assert_eq!(texts.columns, vec![0, 1, 2]);
+        assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
+        assert!(
+            plan("SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s").is_ok()
+        );
+        // Only a text column of the table, one WHEN and a text ELSE.
+        for sql in [
+            "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN URL WHEN Income = 1 THEN URL END AS s \
+             FROM hits GROUP BY s",
+            "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
+             FROM hits GROUP BY s",
+        ] {
+            assert!(plan(sql).is_err(), "{sql}");
         }
     }
 

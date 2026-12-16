@@ -7,14 +7,11 @@
 //! A pair must be complete before it contributes: the same pair in two spill runs is one value,
 //! but its two records would contribute twice. So only a final pass folds.
 
-use crate::key;
 use crate::schema::{Schema, COUNT_DISTINCT};
 
-/// Turn `row`, the state of the pair keyed `pair`, into its contribution to its group, in place.
-/// Its value starts at `value_at` ([`Schema::pair_value_at`]).
-pub(crate) fn contribute(schema: &Schema, pair: &[u8], value_at: usize, row: &mut [u64]) {
-    // A one-part key's NULL mask is 1 when its part is NULL.
-    let present = key::mask(&pair[value_at..]) == 0;
+/// Turn `row`, the state of a pair whose value is `present` (not NULL), into its contribution
+/// to its group, in place.
+pub(crate) fn contribute(schema: &Schema, present: bool, row: &mut [u64]) {
     let spans = crate::agg::spans(schema.aggs());
     for (spec, (_, span)) in schema.specs().iter().zip(spans) {
         if spec.kind == COUNT_DISTINCT {
@@ -67,13 +64,13 @@ mod tests {
         ];
         let mut group = None::<Vec<u64>>;
         for (key, mut row) in pairs {
-            let at = s.pair_value_at(&key).unwrap();
+            let (at, present) = s.pair_group(&key).unwrap();
             assert_eq!(
                 &key[..at],
                 &pair(5, None)[..at],
                 "the group's key is a prefix"
             );
-            contribute(&s, &key, at, &mut row);
+            contribute(&s, present, &mut row);
             match &mut group {
                 Some(group) => {
                     let mut none = crate::sketch::Arena::new(0).unwrap();
@@ -91,11 +88,11 @@ mod tests {
 
     #[test]
     fn a_contribution_of_a_contribution_is_unchanged() {
-        let (s, key) = (schema(), pair(1, Some(7)));
+        let s = schema();
         let mut once = row(3, 3, 9);
-        contribute(&s, &key, 12, &mut once);
+        contribute(&s, true, &mut once);
         let mut twice = once.clone();
-        contribute(&s, &key, 12, &mut twice);
+        contribute(&s, true, &mut twice);
         assert_eq!((once[0], twice), (1, once.clone()));
     }
 
@@ -110,9 +107,9 @@ mod tests {
         let mut key = 0u32.to_be_bytes().to_vec();
         key.extend(2u32.to_be_bytes());
         key.extend(b"ab");
-        assert_eq!(s.pair_value_at(&key), Some(0));
+        assert_eq!(s.pair_group(&key), Some((0, true)));
         let mut row = vec![4];
-        contribute(&s, &key, 0, &mut row);
+        contribute(&s, true, &mut row);
         assert_eq!(row, [1]);
     }
 }

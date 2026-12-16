@@ -76,11 +76,14 @@ impl Field {
         }
     }
 
-    /// The byte the dropped ones repeat, given the stored ones.
-    fn fill(self, stored: &[u8]) -> u8 {
-        match stored.first() {
-            Some(&top) if self.signed && top >= 0x80 => 0xff,
-            _ => 0,
+    /// The field whose stored bytes are the low bytes of `word`: its dropped bytes put back,
+    /// zeros, or for a signed field copies of the stored bytes' sign bit.
+    fn widen(self, word: u64) -> u64 {
+        let dropped = 64 - 8 * u32::from(self.packed);
+        match (self.packed, self.signed) {
+            (0, _) => 0,
+            (_, true) => ((word << dropped) as i64 >> dropped) as u64,
+            (_, false) => word << dropped >> dropped,
         }
     }
 }
@@ -171,6 +174,11 @@ impl Fixed {
         self.mask_field(s) + 1 + i
     }
 
+    /// Where field `i` starts in a packed key: the bytes of the fields before it.
+    pub fn start(&self, i: usize) -> usize {
+        usize::from(self.starts[i])
+    }
+
     /// Every packed key's length.
     pub fn key_len(&self) -> usize {
         self.len
@@ -200,13 +208,21 @@ impl Fixed {
     }
 
     /// Field `i` of the packed key `packed`, its canonical bytes read as a big-endian integer:
-    /// a field is at most 8 bytes, so it is built whole in a word, in fixed-size moves.
+    /// a field is at most 8 bytes, so one load of the 8 bytes that end where it ends, or of a
+    /// key's first 8 shifted down to end there, holds it in its low bytes.
     pub(crate) fn field(&self, packed: &[u8], i: usize) -> u64 {
         let (f, at) = (self.fields[i], usize::from(self.starts[i]));
-        let kept = &packed[at..at + usize::from(f.packed)];
-        let mut word = [f.fill(kept); 8];
-        copy_short(&mut word[8 - kept.len()..], kept);
-        u64::from_be_bytes(word)
+        let end = at + usize::from(f.packed);
+        let word = match end.checked_sub(8) {
+            _ if f.packed == 0 => 0,
+            Some(from) => be_u64(packed, from),
+            None if packed.len() >= 8 => be_u64(packed, 0) >> (8 * (8 - end)),
+            // A key of under 8 bytes.
+            None => packed[at..end]
+                .iter()
+                .fold(0, |word, &b| word << 8 | u64::from(b)),
+        };
+        f.widen(word)
     }
 
     /// Fold the first `segments` segments of the packed key `packed`, their fields as their
@@ -255,18 +271,17 @@ impl Fixed {
         }
     }
 
-    /// Write the canonical key that `packed` holds at the start of `out`.
+    /// Write the canonical key that `packed` holds at the start of `out`, a field's word at a
+    /// time.
     fn unpack(&self, packed: &[u8], out: &mut [u8]) {
-        let (mut at, mut to) = (0, 0);
-        for &f in self.fields() {
-            let kept = &packed[at..at + usize::from(f.packed)];
-            let field = &mut out[to..to + usize::from(f.canonical)];
-            let (dropped, rest) = field.split_at_mut(usize::from(f.canonical - f.packed));
-            // A field is at most 8 bytes: library calls cost more than the moves.
-            copy_short(dropped, &[f.fill(kept); 8][..dropped.len()]);
-            copy_short(rest, kept);
-            at += kept.len();
-            to += field.len();
+        let mut to = 0;
+        for (i, f) in self.fields().iter().enumerate() {
+            let word = self.field(packed, i);
+            match f.canonical {
+                4 => out[to..to + 4].copy_from_slice(&(word as u32).to_be_bytes()),
+                _ => out[to..to + 8].copy_from_slice(&word.to_be_bytes()),
+            }
+            to += usize::from(f.canonical);
         }
     }
 }
@@ -287,7 +302,6 @@ impl Packing {
     /// them ([`Packing::store`]).
     pub fn stored_len(&self, from: &Packing, key: &[u8]) -> usize {
         match (self, from) {
-            _ if self == from => key.len(),
             (Self::Canonical, Self::Fixed(fixed)) => fixed.canonical,
             (Self::Canonical, Self::Canonical) => key.len(),
             (Self::Fixed(fixed), _) => fixed.len,
@@ -298,7 +312,8 @@ impl Packing {
     /// them: copied, or unpacked and packed again. Panics on a value past this packing's
     /// widths, which a key within the same proofs never has.
     pub fn store(&self, from: &Packing, key: &[u8], out: &mut [u8]) {
-        if self == from {
+        // Mostly the very packing: a reducer's output is stored as the schema it writes holds.
+        if core::ptr::eq(self, from) || self == from {
             out[..key.len()].copy_from_slice(key);
             return;
         }
@@ -436,6 +451,49 @@ mod tests {
             let mut column = vec![0; n];
             column[n / 2] = wide;
             assert!(!f.put_column(i, &column, &mut keys), "field {i}: {wide:#x}");
+        }
+    }
+
+    #[test]
+    fn each_field_reads_back_its_word_in_keys_shorter_and_longer_than_a_word() {
+        // Keys of 3, 7, 8 and 9 bytes: a field ending before the eighth byte, of a key shorter
+        // or longer than 8, and one ending past it.
+        for widths in [
+            &[1, 1][..],
+            &[2, 4],
+            &[1, 2, 4],
+            &[8],
+            &[4, 4],
+            &[2, 2, 2, 2],
+        ] {
+            let f = Fixed::new(&[Segment {
+                nullable: true,
+                widths,
+            }]);
+            let mut rng = Rng::new(widths.len() as u64);
+            for _ in 0..200 {
+                let mask = rng.next() & ((1 << widths.len()) - 1);
+                let words: Vec<u64> = core::iter::once(mask)
+                    .chain(
+                        widths
+                            .iter()
+                            .map(|&w| ((rng.next() as i64) >> (64 - 8 * u32::from(w))) as u64),
+                    )
+                    .collect();
+                let mut canonical = (mask as u32).to_be_bytes().to_vec();
+                words[1..]
+                    .iter()
+                    .for_each(|w| canonical.extend(w.to_be_bytes()));
+                let packed = pack(&f, &canonical).unwrap();
+                for (i, &word) in words.iter().enumerate() {
+                    assert_eq!(f.field(&packed, i), word, "{widths:?} field {i}");
+                }
+                let mut out = [0; MAX_FIXED];
+                assert_eq!(
+                    Packing::Fixed(f.clone()).unpack(&packed, &mut out),
+                    canonical
+                );
+            }
         }
     }
 

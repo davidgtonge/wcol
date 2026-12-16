@@ -70,7 +70,7 @@ use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
-use crate::schema::{canonical_key_hash, group_hash, Keys, Schema};
+use crate::schema::{folded_key_hash, group_hash, Keys, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{clear, retain_counts, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{
@@ -1260,7 +1260,8 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
 }
 
 /// Hold group `i` of those a rank's round kept, from its record; its key is this many bytes.
-/// A record keeps no hash: its key, a group folded from pairs, is hashed here, once a kept group.
+/// A record keeps no hash: its key, a group folded from pairs as the output holds it
+/// ([`Schema::output_packing`]), is hashed here, once a kept group.
 fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
     let (ws, schema) = (&mut r.ws, &r.config.schema);
     let record = ws.kept[i].record(&ws.arena);
@@ -1271,7 +1272,7 @@ fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
     rank::get_words(state, &mut ws.record);
     agg::locate_sketches(schema.aggs(), &mut ws.record, sketches, 0);
     ws.held.key[..key.len()].copy_from_slice(key);
-    let hash = canonical_key_hash(schema.output(), key);
+    let hash = folded_key_hash(schema, key);
     hold(schema.aggs(), &mut ws.held, hash, &ws.record, sketches)?;
     Ok(key.len())
 }
@@ -1287,70 +1288,66 @@ enum Held {
 /// [`put`] does, if the pair is of another. True when the held pair was taken; false, having
 /// taken nothing, when the buffer was sent instead.
 ///
-/// A pair folds by its canonical parts: a packed one is unpacked, the folded group's key being
-/// canonical.
+/// A pair folds by its key as stored: its group part is its group's key as the output holds
+/// it ([`Schema::pair_group`]), so a packed pair is never unpacked.
 fn put_held(r: &mut Reducer, m: &mut Pass) -> Result<bool, Error> {
     let held = m.held.ok_or(Error::Internal("no held group"))?;
-    let mut unpacked = [0; MAX_FIXED];
     let (schema, ws) = (&r.config.schema, &mut r.ws);
-    let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
-    let value_at = schema.pair_value_at(pair).ok_or(Error::Internal(
-        "a pass over the table holds groups, not pairs",
-    ))?;
+    let (group, present) = schema
+        .pair_group(&ws.held.key[..held])
+        .ok_or(Error::Internal(
+            "a pass over the table holds groups, not pairs",
+        ))?;
     let folded = m.sink.folded;
-    let same = folded == Some(value_at) && ws.folded.key[..value_at] == pair[..value_at];
-    match folded.filter(|_| !same) {
-        None => {
-            let group = (!same).then(|| group_hash(schema, &ws.held.key[..held]));
-            let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
-            fold_pair(schema, pair, value_at, row, sketches, &mut ws.folded, group)?;
-        }
+    let same = folded == Some(group) && ws.folded.key[..group] == ws.held.key[..group];
+    let starts = match folded.filter(|_| !same) {
+        None => !same,
         Some(_) if r.fold == Fold::Continues => {
             return Err(Error::Internal("pairs split by their hash hold two groups"));
         }
         Some(folded) => {
-            // The folded group goes first, which takes the whole reducer: the pair is unpacked
-            // again after it, once a group rather than once a pair.
+            // The folded group goes first, which takes the whole reducer.
             if !put(r, m, Held::Folded(folded))? {
                 return Ok(false);
             }
-            let (schema, ws) = (&r.config.schema, &mut r.ws);
-            let group = group_hash(schema, &ws.held.key[..held]);
-            let pair = schema.packing().unpack(&ws.held.key[..held], &mut unpacked);
-            let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
-            fold_pair(
-                schema,
-                pair,
-                value_at,
-                row,
-                sketches,
-                &mut ws.folded,
-                Some(group),
-            )?;
+            true
         }
-    }
+    };
+    let (schema, ws) = (&r.config.schema, &mut r.ws);
+    let pair = &ws.held.key[..held];
+    let hash = starts.then(|| group_hash(schema, pair));
+    let (row, sketches) = (&mut ws.held.row, ws.held.sketches.bytes());
+    fold_pair(
+        schema,
+        &pair[..group],
+        present,
+        row,
+        sketches,
+        &mut ws.folded,
+        hash,
+    )?;
     m.held = None;
-    m.sink.folded = Some(value_at);
+    m.sink.folded = Some(group);
     Ok(true)
 }
 
-/// Fold `pair`, a held pair unpacked with its row `row`, into the folded group; or, given the
-/// hash of the pair's group ([`group_hash`]), start the folded group with it: its key the
-/// pair's group part.
+/// Fold a held pair's row `row`, its value `present` or not, into the folded group; or, given
+/// the hash of the pair's group ([`group_hash`]), start the folded group with it: its key
+/// `group`, the pair's group part.
 fn fold_pair(
     schema: &Schema,
-    pair: &[u8],
-    value_at: usize,
+    group: &[u8],
+    present: bool,
     row: &mut [u64],
     sketches: &[u8],
     folded: &mut Group,
-    group: Option<u64>,
+    hash: Option<u64>,
 ) -> Result<(), Error> {
-    fold::contribute(schema, pair, value_at, row);
-    match group {
+    fold::contribute(schema, present, row);
+    match hash {
         None => merge_into(schema.aggs(), folded, row, sketches),
         Some(hash) => {
-            folded.key[..value_at].copy_from_slice(&pair[..value_at]);
+            folded.key[..group.len()].copy_from_slice(group);
             hold(schema.aggs(), folded, hash, row, sketches)
         }
     }

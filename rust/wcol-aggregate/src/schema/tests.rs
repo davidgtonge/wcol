@@ -235,6 +235,18 @@ fn a_key_hashes_alike_in_every_form() {
                 };
                 let own_packed = key_hash(out, &packed[..out_fixed.key_len()]);
                 assert_eq!(own_packed, group, "{parts:?}");
+                // The pair's packed group part is its group's key as the output packs it,
+                // which is how a folded group is held.
+                let present = !matches!(parts[3], Part::Null);
+                let at = out_fixed.key_len();
+                assert_eq!(s.pair_group(packed), Some((at, present)), "{parts:?}");
+                let mut own_key = [0; MAX_FIXED];
+                out_fixed
+                    .pack(&canonical[..group_len], &mut own_key)
+                    .unwrap();
+                assert_eq!(&packed[..at], &own_key[..at], "{parts:?}");
+                assert_eq!(s.output_packing(), out.packing());
+                assert_eq!(folded_key_hash(&s, &packed[..at]), group, "{parts:?}");
             }
         }
     }

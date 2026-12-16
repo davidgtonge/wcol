@@ -153,7 +153,7 @@ pub(crate) struct FinalValues {
 impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
     /// `computed` from its aggregates, to become rows in `order`, whose sort must be on its
-    /// columns. Each computed value adds a multiple of a count to an integer SUM, MIN or MAX.
+    /// columns. Each computed value adds a multiple of a count to an integer SUM.
     pub(crate) fn new(
         schema: Schema,
         computed: Vec<AddMultiple>,

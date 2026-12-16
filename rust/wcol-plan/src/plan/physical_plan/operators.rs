@@ -122,3 +122,16 @@ pub struct WcolPhysicalPlan {
     pub logical_reads: Vec<LogicalRead>,
     pub metrics: PlannerMetrics,
 }
+
+impl WcolPhysicalPlan {
+    /// The values its final aggregate computes from its aggregates, numbered after them.
+    pub fn final_computed(&self) -> &[AddMultiple] {
+        self.operators
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FinalAggregate { computed, .. } => Some(computed.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+}

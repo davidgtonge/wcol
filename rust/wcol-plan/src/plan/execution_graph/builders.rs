@@ -85,7 +85,7 @@ pub(crate) fn build_aggregate_graph(
         partition: 0,
         having: final_having(plan),
     };
-    let computed = final_computed(plan);
+    let computed = plan.final_computed().to_vec();
     let program = finaliser_program(
         producer_count,
         input,
@@ -149,17 +149,6 @@ fn final_aggregate(plan: &WcolPhysicalPlan) -> Result<(Vec<u32>, Vec<AggExpr>), 
             _ => None,
         })
         .ok_or_else(|| "aggregate graph has no final aggregate".into())
-}
-
-/// The values the plan's final aggregate computes from its aggregates.
-fn final_computed(plan: &WcolPhysicalPlan) -> Vec<AddMultiple> {
-    plan.operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::FinalAggregate { computed, .. } => Some(computed.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// The groups the plan's final aggregate keeps.
@@ -376,7 +365,7 @@ pub(crate) fn build_hash_graph(
     // The finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
     // Complementary producers pad to this union schema; the scanner does not know why.
     let emit_folded = wcol_exec::tasks::reduce::folded(&aggregate.1);
-    let computed = final_computed(plan);
+    let computed = plan.final_computed().to_vec();
     let v2_finaliser = |producer_count, input| {
         finaliser_program(
             producer_count,

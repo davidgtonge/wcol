@@ -9,7 +9,7 @@
 use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind};
+use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
@@ -25,17 +25,6 @@ fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
         OpKind::MetadataAggregate { aggregates, .. } => Some((&[][..], aggregates.as_slice())),
         _ => None,
     })
-}
-
-/// The values a plan's final aggregate computes from its aggregates, numbered after them.
-fn plan_computed(plan: &WcolPhysicalPlan) -> &[AddMultiple] {
-    plan.operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::FinalAggregate { computed, .. } => Some(computed.as_slice()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// Result columns for `plan`. `output` is the frontend's `SELECT` list; without one an
@@ -222,7 +211,7 @@ pub fn export_steps(
             }
         } else {
             let at = index - group_by.len();
-            let base = |at: usize| Some(plan_computed(plan).get(at)?.base as usize);
+            let base = |at: usize| Some(plan.final_computed().get(at)?.base as usize);
             let agg = aggregates
                 .get(at)
                 .or_else(|| aggregates.get(base(at - aggregates.len())?))

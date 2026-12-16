@@ -48,6 +48,11 @@ pub(super) enum TokKind {
     KwNot,
     KwLike,
     KwIn,
+    KwCase,
+    KwWhen,
+    KwThen,
+    KwElse,
+    KwEnd,
 
     // aggregate names treated as keywords for speed
     KwCount,
@@ -311,6 +316,16 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwLike
     } else if eq_kw(lex, "in") {
         TokKind::KwIn
+    } else if eq_kw(lex, "case") {
+        TokKind::KwCase
+    } else if eq_kw(lex, "when") {
+        TokKind::KwWhen
+    } else if eq_kw(lex, "then") {
+        TokKind::KwThen
+    } else if eq_kw(lex, "else") {
+        TokKind::KwElse
+    } else if eq_kw(lex, "end") {
+        TokKind::KwEnd
     } else if eq_kw(lex, "count") {
         TokKind::KwCount
     } else if eq_kw(lex, "sum") {

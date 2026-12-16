@@ -325,6 +325,11 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_predicate(&mut self) -> PResult<Expr<'a>> {
+        if self.cur.kind == TokKind::LParen {
+            if let Some(nested) = self.parse_nested_predicate()? {
+                return Ok(nested);
+            }
+        }
         // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
 
@@ -388,6 +393,27 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `( p AND ... )` as a predicate, or `None`, with the parser where it was, when the
+    /// parenthesis opens an expression instead (`(a + 1) = 2`). An expression parsed after a
+    /// failed attempt tries none of its own, so nesting costs at most its depth in passes.
+    fn parse_nested_predicate(&mut self) -> PResult<Option<Expr<'a>>> {
+        let (at, cur, depth, nodes) = (self.lx.i, self.cur, self.depth, self.nodes);
+        self.depth += 1;
+        let nested = if self.depth > MAX_EXPR_DEPTH {
+            None
+        } else {
+            self.bump()?;
+            self.parse_and_predicate()
+                .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
+                .ok()
+        };
+        self.depth = depth;
+        if nested.is_none() {
+            (self.lx.i, self.cur, self.nodes) = (at, cur, nodes);
+        }
+        Ok(nested)
+    }
+
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
         self.depth += 1;
         if self.depth > MAX_EXPR_DEPTH {
@@ -445,6 +471,10 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
+                // `DATE 'YYYY-MM-DD'` is its string, which a date column reads as a date.
+                if id.0.eq_ignore_ascii_case("date") && self.cur.kind == TokKind::Str {
+                    return self.parse_primary();
+                }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
                     let from = self.cur.kind == TokKind::Ident;
@@ -506,6 +536,8 @@ impl<'a> Parser<'a> {
                 self.expect(TokKind::RParen)?;
                 Ok(e)
             }
+
+            TokKind::KwCase => self.parse_case(),
 
             _ => Err(ParseError {
                 msg: "expected expression",
@@ -578,6 +610,34 @@ impl<'a> Parser<'a> {
             func,
             distinct,
             arg: Box::new(arg),
+        })
+    }
+
+    /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`.
+    fn parse_case(&mut self) -> PResult<Expr<'a>> {
+        self.expect(TokKind::KwCase)?;
+        let mut branches = Vec::new();
+        while self.eat(TokKind::KwWhen)? {
+            self.grow()?;
+            let when = self.parse_and_predicate()?;
+            self.expect(TokKind::KwThen)?;
+            branches.push((when, self.parse_expr_bp(0)?));
+        }
+        if branches.is_empty() {
+            return Err(ParseError {
+                msg: "CASE needs a WHEN",
+                at: self.cur.start,
+            });
+        }
+        let otherwise = if self.eat(TokKind::KwElse)? {
+            Some(Box::new(self.parse_expr_bp(0)?))
+        } else {
+            None
+        };
+        self.expect(TokKind::KwEnd)?;
+        Ok(Expr::Case {
+            branches,
+            otherwise,
         })
     }
 

@@ -104,6 +104,13 @@ pub enum Expr<'a> {
         values: Vec<Expr<'a>>,
         negated: bool,
     },
+
+    /// `CASE WHEN p THEN x [WHEN ...] [ELSE y] END`: each branch's predicate and value, in
+    /// order, and the value when none holds (NULL without `ELSE`).
+    Case {
+        branches: Vec<(Expr<'a>, Expr<'a>)>,
+        otherwise: Option<Box<Expr<'a>>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -305,13 +305,94 @@ fn readme_queries_parse_count() {
             &sql[..sql.len().min(80)]
         );
     }
-    assert_eq!(
-        ok,
-        42,
-        "readme: 42 of 43 queries parse (only #40 CASE unparsed); {} parsed, {} failed",
-        ok,
-        fail.len()
+    assert_eq!(fail.len(), 0, "readme: every query parses");
+    assert_eq!(ok, README_QUERIES.len());
+}
+
+#[test]
+fn parse_case_when() {
+    let q = parse_sql_v0(
+        "SELECT CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src FROM hits",
+    )
+    .unwrap();
+    let Expr::Case {
+        branches,
+        otherwise,
+    } = &q.select[0].expr
+    else {
+        panic!("expected CASE, got {:?}", q.select[0].expr)
+    };
+    assert_eq!(branches.len(), 1);
+    assert!(matches!(branches[0].0, Expr::And(..)));
+    assert_eq!(branches[0].1, Expr::Ident(Ident("Referer")));
+    assert_eq!(otherwise.as_deref(), Some(&Expr::Str("")));
+    assert_eq!(q.select[0].alias, Some(Ident("Src")));
+
+    let q =
+        parse_sql_v0("SELECT case when a = 1 then b when c LIKE '%x%' then d end FROM t").unwrap();
+    let Expr::Case {
+        branches,
+        otherwise,
+    } = &q.select[0].expr
+    else {
+        panic!("expected CASE")
+    };
+    assert_eq!((branches.len(), otherwise.is_none()), (2, true));
+    assert!(matches!(branches[1].0, Expr::Like { .. }));
+
+    for sql in [
+        "SELECT CASE ELSE 1 END FROM t",
+        "SELECT CASE END FROM t",
+        "SELECT CASE WHEN a = 1 THEN b FROM t",
+        "SELECT CASE WHEN a THEN b END FROM t",
+        "SELECT CASE WHEN a = 1 b END FROM t",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn parenthesised_predicates_and_expressions() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE (a = 1 AND b = 2) AND c = 3").unwrap();
+    let Some(Expr::And(left, _)) = &q.where_ else {
+        panic!("expected AND")
+    };
+    assert!(matches!(left.as_ref(), Expr::And(..)));
+
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE ((a = 1))").unwrap();
+    assert!(matches!(q.where_, Some(Expr::Compare { .. })));
+
+    // A parenthesis that opens an expression parses as one.
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE (a + 1) = 2",
+        "SELECT COUNT(*) FROM t WHERE (a) = 2",
+        "SELECT COUNT(*) FROM t WHERE ((a + 1)) = 2",
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        assert!(matches!(q.where_, Some(Expr::Compare { .. })), "{sql}");
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE (a = 1",
+        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
+        "SELECT COUNT(*) FROM t WHERE (a + 1)",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+    let deep = format!(
+        "SELECT COUNT(*) FROM t WHERE {}a = 1{}",
+        "(".repeat(10_000),
+        ")".repeat(10_000)
     );
+    assert!(parse_sql_v0(&deep).is_err());
+}
+
+#[test]
+fn date_literal_is_its_string() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
+    let Some(Expr::Compare { right, .. }) = &q.where_ else {
+        panic!("expected comparison")
+    };
+    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01"));
 }
 
 #[test]

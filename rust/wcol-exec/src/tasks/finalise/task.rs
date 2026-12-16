@@ -108,7 +108,7 @@ pub fn task_bytes(
     match program.input {
         FinaliseInput::Merge { spill_target, .. } => {
             let config = config(program, spill_target, budget_share)?;
-            let values = values::frame_bytes(config.schema.output());
+            let values = values::frame_bytes(config.schema.output(), program.computed.len());
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
                 .checked_add(values)
@@ -237,7 +237,8 @@ impl FinaliseTask {
                     return Err(FinaliseError::Unsupported(Unsupported::Unsized).into());
                 }
                 let config = config(program, spill_target, budget_share)?;
-                let values = FinalValues::new(config.schema.output().clone(), order)
+                let schema = config.schema.output().clone();
+                let values = FinalValues::new(schema, program.computed.clone(), order)
                     .map_err(FinaliseError::Tail)?;
                 let reduce = ReduceTask::new(config, partition, parts)?;
                 Input::Merge(Box::new(Merge { reduce, values }))
@@ -249,7 +250,8 @@ impl FinaliseTask {
                     return Err(FinaliseError::StreamOfPairs.into());
                 }
                 Input::Stream(Box::new(Stream {
-                    values: FinalValues::new(schema, order).map_err(FinaliseError::Tail)?,
+                    values: FinalValues::new(schema, program.computed.clone(), order)
+                        .map_err(FinaliseError::Tail)?,
                     stream: StreamState::new(Box::default()),
                 }))
             }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::types::AggKind;
+use crate::program::types::{AddMultiple, AggKind};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::ColumnKind;
 
@@ -39,7 +39,16 @@ fn program() -> FinaliseProgram {
             column("UserID", ColumnKind::Number, 2),
         ],
         group_by: vec![0],
-        aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Count, Some(1))],
+        aggregates: vec![
+            agg(AggKind::CountStar, None),
+            agg(AggKind::Count, Some(1)),
+            agg(AggKind::Sum, Some(1)),
+        ],
+        computed: vec![AddMultiple {
+            base: 2,
+            times: 1,
+            factor: -3,
+        }],
         steps: vec![
             CoordinatorStep::Sort(vec![SortKey {
                 target: SortTarget::Aggregate(1),
@@ -98,6 +107,7 @@ fn a_row_finaliser_round_trips_and_has_no_groups() {
         catalog: Vec::new(),
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        computed: Vec::new(),
         ..program()
     };
     let decoded = decode_finalise_program(&encode_finalise_program(&rows)).unwrap();
@@ -137,6 +147,16 @@ fn a_damaged_finaliser_program_is_refused() {
         ..program()
     });
     assert!(decode_finalise_program(&none).is_err());
+    let past = encode_finalise_program(&FinaliseProgram {
+        computed: vec![AddMultiple {
+            base: 3,
+            times: 1,
+            factor: 1,
+        }],
+        ..program()
+    });
+    let err = decode_finalise_program(&past).unwrap_err();
+    assert!(err.to_string().contains("reads no aggregate"), "{err}");
 }
 
 #[test]

@@ -4,7 +4,8 @@
 //! rows take, and no frame is kept. The rules (the goldens, recorded from the old engine's
 //! finaliser, hold them):
 //!
-//! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`;
+//! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`, then each computed
+//!   value ([`AddMultiple`]) after them, of its base's type;
 //! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
 //!   by value), so the result does not depend on how groups were split across frames. An order
 //!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
@@ -43,6 +44,7 @@ use crate::kernels::sort::{
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
+use crate::program::types::AddMultiple;
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
@@ -62,6 +64,8 @@ pub enum ValuesError {
     Frame(DecodeError),
     /// Rows the batch cannot hold, such as text past 4 GiB.
     Batch(String),
+    /// A computed value that does not fit an `i128`, as an integer sum's state must.
+    Aggregate(wcol_aggregate::agg::AggError),
 }
 
 /// The rows a merge's groups become: in the plan's sort, its ties in group-key order, as the
@@ -122,10 +126,11 @@ struct Seen {
 }
 
 /// The groups of the frames pushed so far that the order keeps, as final values: a plain
-/// column per key part, then one per aggregate, in the sort kernel's form, which orders and
-/// writes them.
+/// column per key part, then one per aggregate and one per computed value, in the sort
+/// kernel's form, which orders and writes them.
 pub(crate) struct FinalValues {
     schema: Schema,
+    computed: Vec<AddMultiple>,
     /// Each column's type, and whether it is an integer one when its every row is NULL: typed
     /// by its first non-NULL value (a key part), or as the recorded answers have it (a float
     /// SUM, MIN or MAX).
@@ -146,10 +151,25 @@ pub(crate) struct FinalValues {
 }
 
 impl FinalValues {
-    /// No groups yet, of frames of `schema`, the reducer's output schema, to become rows in
-    /// `order`, whose sort must be on its columns.
-    pub(crate) fn new(schema: Schema, order: GroupOrder) -> Result<Self, String> {
-        let kinds = kinds(&schema);
+    /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
+    /// `computed` from its aggregates, to become rows in `order`, whose sort must be on its
+    /// columns. Each computed value adds a multiple of a count to an integer SUM, MIN or MAX.
+    pub(crate) fn new(
+        schema: Schema,
+        computed: Vec<AddMultiple>,
+        order: GroupOrder,
+    ) -> Result<Self, String> {
+        let mut kinds = kinds(&schema);
+        let aggregate = |index: u32| kinds[schema.key_parts()..].get(index as usize);
+        if let Some(bad) = computed.iter().find(|c| {
+            aggregate(c.base).map(|kind| kind.0) != Some(Resolved::Wide)
+                || aggregate(c.times).map(|kind| kind.0) != Some(Resolved::I64)
+        }) {
+            return Err(format!(
+                "{bad:?} adds to no integer aggregate a multiple of a count"
+            ));
+        }
+        kinds.extend(computed.iter().map(|_| (Resolved::Wide, false)));
         if let Some(key) = order
             .sort
             .iter()
@@ -178,6 +198,7 @@ impl FinalValues {
             landed: 0,
             worst: None,
             schema,
+            computed,
         })
     }
 
@@ -208,9 +229,13 @@ impl FinalValues {
                 push_part(column, part)?;
             }
             let (words, sketches) = groups.row(row, rw);
+            let (states, computed) = aggregates.split_at_mut(schema.aggs().len());
             let cells = agg::spans(schema.aggs()).zip(schema.specs());
-            for (((g, span), spec), column) in cells.zip(aggregates.iter_mut()) {
+            for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
                 push_state(column, g, spec.kind, &words[span], sketches)?;
+            }
+            for (&value, column) in self.computed.iter().zip(computed) {
+                push_computed(column, value, states)?;
             }
             self.rows += 1;
             let last = self.rows - 1;
@@ -434,20 +459,20 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
 /// The longest decimal text of an `i128`, its sign included.
 const DECIMAL_TEXT: usize = 40;
 
-/// The most final values of `schema` hold at once for one frame of a reducer's output, at most
-/// [`MAX_FRAME`](wcol_aggregate::stream::MAX_FRAME): what an order with no sort holds, and what
-/// any order holds while a frame lands. A frame's rows go onto the columns, whose vectors grow
-/// by doubling, so to at most twice what they hold; then, as a take writes them out, their order
-/// and the output batch, sized to the rows, while the columns are still held. A row costs `row`
-/// bytes in all, and each byte of its text 3: twice on the columns, once in the batch. A wide
-/// SUM's output is an `i128` a row as it is read, then at most [`DECIMAL_TEXT`] bytes a row,
-/// written through a vector that grows by doubling.
+/// The most final values of `schema` and `computed` values hold at once for one frame of a
+/// reducer's output, at most [`MAX_FRAME`](wcol_aggregate::stream::MAX_FRAME): what an order
+/// with no sort holds, and what any order holds while a frame lands. A frame's rows go onto
+/// the columns, whose vectors grow by doubling, so to at most twice what they hold; then, as a
+/// take writes them out, their order and the output batch, sized to the rows, while the columns
+/// are still held. A row costs `row` bytes in all, and each byte of its text 3: twice on the
+/// columns, once in the batch. A wide SUM's output is an `i128` a row as it is read, then at
+/// most [`DECIMAL_TEXT`] bytes a row, written through a vector that grows by doubling.
 ///
 /// The frame's payload bounds both: each group takes `per_group` bytes of it with the
 /// shortest key ([`frame::bytes`]), and one more for each byte of text past that. A cost linear
 /// in rows and text bytes is then largest when every group's key is the shortest, or when one
 /// group's text fills the frame.
-pub(crate) fn frame_bytes(schema: &Schema) -> usize {
+pub(crate) fn frame_bytes(schema: &Schema, computed: usize) -> usize {
     let width = |out: bool| -> usize {
         let cell = |kind: &(Resolved, bool)| match (kind.0, out) {
             (Resolved::I64 | Resolved::F64, _) => 8,
@@ -455,7 +480,9 @@ pub(crate) fn frame_bytes(schema: &Schema) -> usize {
             (Resolved::Wide, false) => size_of::<i128>(),
             (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
         };
-        kinds(schema).iter().map(|kind| 1 + cell(kind)).sum()
+        let computed = std::iter::repeat_n((Resolved::Wide, false), computed);
+        let all = kinds(schema).into_iter().chain(computed);
+        all.map(|kind| 1 + cell(&kind)).sum()
     };
     let row = 2 * width(false) + size_of::<usize>() + width(true);
     let empty = frame::bytes(schema, 0, 0, 0);
@@ -464,6 +491,40 @@ pub(crate) fn frame_bytes(schema: &Schema) -> usize {
     let shortest_keys = (row * room).div_ceil(per_group);
     let longest_text = row + 3 * (room - per_group);
     shortest_keys.max(longest_text)
+}
+
+/// The value `computed` of the row just pushed onto `states`, the aggregates' columns, onto
+/// `column`: NULL where its base is.
+fn push_computed(
+    column: &mut PlainCol,
+    computed: AddMultiple,
+    states: &[PlainCol],
+) -> Result<(), ValuesError> {
+    use wcol_aggregate::agg::AggError;
+    let (base, times) = (
+        &states[computed.base as usize],
+        &states[computed.times as usize],
+    );
+    let (ColData::Wide(values), ColData::Wide(sums), ColData::I64(counts)) =
+        (&mut column.data, &base.data, &times.data)
+    else {
+        return Err(ValuesError::Batch("a computed value's types".into()));
+    };
+    let (Some(&sum), Some(&count), Some(&present)) =
+        (sums.last(), counts.last(), base.nulls.last())
+    else {
+        return Err(ValuesError::Batch("a computed value of no row".into()));
+    };
+    let value = match present {
+        0 => 0,
+        _ => i128::from(computed.factor)
+            .checked_mul(i128::from(count))
+            .and_then(|multiple| sum.checked_add(multiple))
+            .ok_or(ValuesError::Aggregate(AggError::Overflow))?,
+    };
+    values.push(value);
+    column.nulls.push(present);
+    Ok(())
 }
 
 fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {

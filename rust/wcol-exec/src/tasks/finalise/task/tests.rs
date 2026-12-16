@@ -45,6 +45,7 @@ fn program(query: Query) -> FinaliseProgram {
         catalog: catalog(),
         group_by: query.group_by.to_vec(),
         aggregates: (query.aggregates)(),
+        computed: Vec::new(),
         steps: Vec::new(),
     }
 }
@@ -536,7 +537,7 @@ fn a_group_dropped_as_it_lands_still_types_the_columns() {
     ];
     let schema = schema(q.group_by, &(q.aggregates)(), &catalog()).unwrap();
     let (order, _) = GroupOrder::split(&steps).unwrap();
-    let mut values = FinalValues::new(schema, order).unwrap();
+    let mut values = FinalValues::new(schema, Vec::new(), order).unwrap();
     for stream in &streams {
         for (kind, payload) in wcs_frames(stream) {
             if kind == FrameKind::Partial {
@@ -568,7 +569,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
         .collect();
     let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
     assert!(frames.len() > 2, "several frames");
-    let mut values = FinalValues::new(schema.clone(), GroupOrder::KEYS).unwrap();
+    let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut tail = Tail::open(&[], false, 4096).unwrap();
     let mut out = Vec::new();
     let drain = |tail: &mut Tail, out: &mut Vec<u8>| {
@@ -913,7 +914,7 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
         let reducer = Reducer::floor_bytes(&c).unwrap();
         let floor = task_bytes(&p, 1, slots, R2).unwrap();
         let pool = INPUTS * slots.input + slots.output;
-        let frame = values::frame_bytes(c.schema.output());
+        let frame = values::frame_bytes(c.schema.output(), 0);
         assert_eq!(floor, reducer + RUN_PART_BYTES + frame + pool);
         let floor = task_bytes(&p, 1, slots, RunParts::Any).unwrap();
         assert_eq!(floor, reducer + frame + pool);
@@ -947,6 +948,7 @@ fn rows_program(producers: usize, steps: Vec<CoordinatorStep>) -> FinaliseProgra
         catalog: Vec::new(),
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        computed: Vec::new(),
         steps,
     }
 }

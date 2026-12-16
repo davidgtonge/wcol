@@ -22,7 +22,7 @@ use crate::program::codec::{
     decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
 };
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
-use crate::program::types::AggExpr;
+use crate::program::types::{AddMultiple, AggExpr};
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_aggregate::CountBound;
@@ -38,8 +38,10 @@ pub struct FinaliseProgram {
     pub catalog: Vec<CatalogColumn>,
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
-    /// The row tail over one row per group, keys at columns `0..k` and aggregate values at
-    /// `k + i`.
+    /// Values computed from the aggregates' final values, numbered after them.
+    pub computed: Vec<AddMultiple>,
+    /// The row tail over one row per group, keys at columns `0..k`, aggregate values at
+    /// `k + i`, and computed values after them.
     pub steps: Vec<CoordinatorStep>,
 }
 
@@ -78,6 +80,12 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
         &program.group_by,
         &program.aggregates,
     );
+    out.extend_from_slice(&(program.computed.len() as u32).to_le_bytes());
+    for computed in &program.computed {
+        out.extend_from_slice(&computed.base.to_le_bytes());
+        out.extend_from_slice(&computed.times.to_le_bytes());
+        out.extend_from_slice(&computed.factor.to_le_bytes());
+    }
     let steps = encode_coordinator_steps(&program.steps);
     out.extend_from_slice(&(steps.len() as u32).to_le_bytes());
     out.extend_from_slice(&steps);
@@ -106,6 +114,19 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         return Err(WcolError::from("finaliser has no producers"));
     }
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
+    let computed = (0..cur.u32()?)
+        .map(|_| {
+            Ok(AddMultiple {
+                base: cur.u32()?,
+                times: cur.u32()?,
+                factor: cur.i64()?,
+            })
+        })
+        .collect::<WcolResult<Vec<_>>>()?;
+    let reads = |index: u32| (index as usize) < aggregates.len();
+    if !computed.iter().all(|c| reads(c.base) && reads(c.times)) {
+        return Err(WcolError::from("a computed value reads no aggregate"));
+    }
     let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
     if input == FinaliseInput::Rows && grouped {
         return Err(WcolError::from("a row finaliser has no groups"));
@@ -122,6 +143,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         catalog,
         group_by,
         aggregates,
+        computed,
         steps,
     })
 }

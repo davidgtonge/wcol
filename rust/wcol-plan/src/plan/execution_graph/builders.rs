@@ -159,6 +159,7 @@ pub fn row_root_program(producer_count: u32, steps: Vec<CoordinatorStep>) -> Fin
         catalog: Vec::new(),
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        computed: Vec::new(),
         steps,
     }
 }
@@ -181,6 +182,7 @@ pub(super) fn finaliser_program(
         catalog,
         group_by,
         aggregates,
+        computed: Vec::new(),
         steps,
     })
 }

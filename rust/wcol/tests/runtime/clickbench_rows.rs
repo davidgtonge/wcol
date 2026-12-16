@@ -405,6 +405,7 @@ fn conflicting_dictionary_scopes_stay_with_their_producer() {
         catalog: Vec::new(),
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        computed: Vec::new(),
         steps: Vec::new(),
     });
     let left = dict_stream(b"left");

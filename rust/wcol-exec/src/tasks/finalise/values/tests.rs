@@ -1,3 +1,4 @@
+use wcol_aggregate::agg::AggError;
 use wcol_aggregate::frame;
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::Schema;
@@ -5,15 +6,17 @@ use wcol_aggregate::stream::{FrameKind, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_data::{utf8_span, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
 
-use super::{frame_bytes, ColData, FinalValues, GroupOrder, PlainCol};
-use crate::program::types::AggKind;
+use super::{frame_bytes, push_computed, ColData, FinalValues, GroupOrder, PlainCol, ValuesError};
+use crate::program::types::{AddMultiple, AggKind};
 use crate::tasks::reduce::schema;
-use crate::testutil::{agg, catalog, scan, wcs_frames, Query, GROUPS, REGION, URL};
+use crate::testutil::{
+    agg, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
+};
 
 /// The final values of `payloads`, partial frames of GROUPS, pushed in that order.
 fn values_of<'a>(payloads: impl Iterator<Item = &'a [u8]>) -> OwnedWcolBatch {
     let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
-    let mut values = FinalValues::new(schema, super::GroupOrder::KEYS).unwrap();
+    let mut values = FinalValues::new(schema, Vec::new(), super::GroupOrder::KEYS).unwrap();
     for payload in payloads {
         values.push(payload).unwrap();
     }
@@ -88,7 +91,8 @@ fn a_frames_final_values_stay_within_their_bound() {
         for (rows, text) in [(most, 0)].into_iter().chain(texts.then_some((1, longest))) {
             let (offsets, keys, words) = groups(&schema, rows, text);
             assert!(frame::fits(&schema, MAX_PAYLOAD, rows, keys.len(), 0));
-            let mut values = FinalValues::new(schema.clone(), GroupOrder::KEYS).unwrap();
+            let mut values =
+                FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
             assert!(values.streams());
             let hashes = vec![0; rows];
             let groups = Batch {
@@ -103,7 +107,7 @@ fn a_frames_final_values_stay_within_their_bound() {
             let batch = values.take().unwrap();
             assert_eq!(batch.row_count(), rows);
             let taken = rows * size_of::<usize>() + batch_bytes(&batch);
-            let bound = frame_bytes(&schema);
+            let bound = frame_bytes(&schema, 0);
             assert!(
                 held + taken <= bound,
                 "{rows} rows of {text} text bytes: {held} held and {taken} taken, past {bound}"
@@ -165,4 +169,98 @@ fn batch_bytes(batch: &OwnedWcolBatch) -> usize {
         _ => panic!("final values write no dictionaries"),
     };
     view.columns.iter().map(bytes).sum()
+}
+
+/// A computed value adds a multiple of a count to an integer SUM, as `SUM(x + k)` is
+/// `SUM(x) + k * COUNT(x)`: exactly past `i64`, and NULL where every input is NULL.
+#[test]
+fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
+    let sum_and_count = || {
+        vec![
+            agg(AggKind::Sum, Some(USER)),
+            agg(AggKind::Count, Some(USER)),
+        ]
+    };
+    let query = Query {
+        group_by: &[REGION],
+        aggregates: sum_and_count,
+    };
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(REGION, vec![0, 0, 0, 1, 1, 2, 2], vec![1; 7]);
+    let users = vec![5, 0, 7, 0, 0, i64::MAX, i64::MAX];
+    batch.push_i64_column(USER, users, vec![1, 0, 1, 0, 0, 1, 1]);
+    batch.set_row_count(7).unwrap();
+    let stream = stream_of(query, [batch].into_iter());
+    let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
+    let computed = [3, -1000].map(|factor| AddMultiple {
+        base: 0,
+        times: 1,
+        factor,
+    });
+    let mut values = FinalValues::new(schema, computed.to_vec(), GroupOrder::KEYS).unwrap();
+    for (_, payload) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
+        values.push(payload).unwrap();
+    }
+    let batch = values.take().unwrap();
+    let mut storage = Vec::new();
+    let view = batch.view_with(&mut storage);
+    let cell = |column: &WcolColumn, row: usize| match column {
+        WcolColumn::I64 { nulls, .. } | WcolColumn::Utf8 { nulls, .. } if nulls[row] == 0 => {
+            "NULL".to_string()
+        }
+        WcolColumn::I64 { values, .. } => values.get(row).to_string(),
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            ..
+        } => String::from_utf8(utf8_span(offsets, *lengths, bytes, row).to_vec()).unwrap(),
+        _ => panic!("final values are numbers or text"),
+    };
+    let rows: Vec<Vec<String>> = (0..view.row_count)
+        .map(|row| view.columns.iter().map(|c| cell(c, row)).collect())
+        .collect();
+    // 2 * i64::MAX, plus 3 and less 1000 times 2.
+    let (sum, plus, less) = (
+        "18446744073709551614",
+        "18446744073709551620",
+        "18446744073709549614",
+    );
+    assert_eq!(
+        rows,
+        [
+            ["0", "12", "2", "18", "-1988"],
+            ["1", "NULL", "0", "NULL", "NULL"],
+            ["2", sum, "2", plus, less],
+        ]
+    );
+}
+
+/// A computed value past `i128` is the overflow error a sum's state past it is.
+#[test]
+fn a_computed_value_past_i128_overflows() {
+    let column = |data| PlainCol {
+        id: 0,
+        data,
+        nulls: vec![1],
+    };
+    let states = [
+        column(ColData::Wide(vec![i128::MAX - 1])),
+        column(ColData::I64(vec![1])),
+    ];
+    let add = |factor| {
+        let computed = AddMultiple {
+            base: 0,
+            times: 1,
+            factor,
+        };
+        let mut out = PlainCol {
+            nulls: Vec::new(),
+            ..column(ColData::Wide(Vec::new()))
+        };
+        push_computed(&mut out, computed, &states).map(|()| out.data)
+    };
+    assert!(matches!(add(-1), Ok(ColData::Wide(v)) if v == [i128::MAX - 2]));
+    let overflow = ValuesError::Aggregate(AggError::Overflow);
+    assert_eq!(add(2).err(), Some(overflow));
 }

@@ -25,6 +25,16 @@ pub struct AggExpr {
     pub offset: i8,
 }
 
+/// A value computed from two aggregates' final values, each an index into the aggregates:
+/// `base`'s plus `factor` times `times`'s, exactly, and NULL where `base`'s is. The planner
+/// computes `SUM(x + k)` so, as `SUM(x) + k * COUNT(x)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddMultiple {
+    pub base: u32,
+    pub times: u32,
+    pub factor: i64,
+}
+
 /// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
 pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
     match aggregates

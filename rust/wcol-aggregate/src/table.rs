@@ -71,36 +71,104 @@ struct Keys {
 }
 
 enum Store {
-    /// Packed keys, back to back.
-    Fixed { packing: Fixed, bytes: Vec<u8> },
-    /// Canonical keys in an arena of `capacity` bytes: `len + 1` end offsets from 0, capacity
-    /// `groups + 1`.
-    Var {
-        capacity: usize,
-        offsets: Vec<u32>,
-        bytes: Vec<u8>,
-    },
+    Fixed(Packed),
+    Var(Canonical),
+}
+
+/// Packed keys, back to back.
+struct Packed {
+    packing: Fixed,
+    bytes: Vec<u8>,
+}
+
+/// Canonical keys in an arena of `capacity` bytes: `len + 1` end offsets from 0, capacity
+/// `groups + 1`.
+struct Canonical {
+    capacity: usize,
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+/// A store of keys as a batch finds and inserts them ([`group`]): each kind compiles into the
+/// batch's loops of its own, so no key matches on its kind.
+trait KeyStore {
+    /// Key `id`.
+    fn key(&self, id: usize) -> &[u8];
+
+    /// Bytes of keys it has room for besides those it holds: for packed keys, which have room
+    /// for every group's, no bound.
+    fn room(&self) -> usize;
+
+    /// Append `key`, which fits.
+    fn push(&mut self, key: &[u8]);
+
+    /// Append the batch's first `n` keys, which fit, at once.
+    fn extend(&mut self, keys: KeyBatch, n: usize);
+}
+
+impl KeyStore for Packed {
+    fn key(&self, id: usize) -> &[u8] {
+        let len = self.packing.key_len();
+        &self.bytes[id * len..][..len]
+    }
+
+    fn room(&self) -> usize {
+        usize::MAX
+    }
+
+    fn push(&mut self, key: &[u8]) {
+        self.bytes.extend_from_slice(key);
+    }
+
+    fn extend(&mut self, keys: KeyBatch, n: usize) {
+        self.bytes.extend_from_slice(keys.span(n));
+    }
+}
+
+impl KeyStore for Canonical {
+    fn key(&self, id: usize) -> &[u8] {
+        &self.bytes[self.offsets[id] as usize..self.offsets[id + 1] as usize]
+    }
+
+    fn room(&self) -> usize {
+        self.capacity - self.bytes.len()
+    }
+
+    fn push(&mut self, key: &[u8]) {
+        self.bytes.extend_from_slice(key);
+        // Within the arena, whose length fits a `u32`.
+        self.offsets.push(self.bytes.len() as u32);
+    }
+
+    fn extend(&mut self, keys: KeyBatch, n: usize) {
+        // Within the arena, whose length fits a `u32`, as do the batch's offsets.
+        let shift = self.bytes.len() as u32;
+        let first = keys.offsets[0];
+        self.bytes.extend_from_slice(keys.span(n));
+        let ends = keys.offsets[1..=n].iter().map(|&end| end - first + shift);
+        self.offsets.extend(ends);
+    }
 }
 
 impl Keys {
     fn new(groups: usize, key_bytes: usize, packing: &Packing) -> Result<Self, ConfigError> {
         let store = match packing {
-            Packing::Fixed(fixed) => Store::Fixed {
+            Packing::Fixed(fixed) => Store::Fixed(Packed {
                 packing: fixed.clone(),
                 bytes: vec_with(
                     groups
                         .checked_mul(fixed.key_len())
                         .ok_or(ConfigError::TooLarge)?,
                 )?,
-            },
+            }),
             Packing::Canonical => {
                 let mut offsets = vec_with(groups + 1)?;
                 offsets.push(0);
-                Store::Var {
+                Store::Var(Canonical {
                     capacity: key_bytes,
                     offsets,
                     bytes: vec_with(key_bytes)?,
-                }
+                })
             }
         };
         Ok(Keys {
@@ -111,12 +179,8 @@ impl Keys {
 
     fn key(&self, id: usize) -> &[u8] {
         match &self.store {
-            Store::Fixed { packing, bytes } => {
-                &bytes[id * packing.key_len()..][..packing.key_len()]
-            }
-            Store::Var { offsets, bytes, .. } => {
-                &bytes[offsets[id] as usize..offsets[id + 1] as usize]
-            }
+            Store::Fixed(s) => s.key(id),
+            Store::Var(s) => s.key(id),
         }
     }
 
@@ -124,37 +188,14 @@ impl Keys {
         self.hashes[id]
     }
 
-    /// Append `stored`, a key as the store keeps it, whose hash is `hash`, unless the arena has
-    /// no room for it.
-    fn push(&mut self, stored: &[u8], hash: u64) -> Result<(), Part> {
-        match &mut self.store {
-            Store::Fixed { bytes, .. } => bytes.extend_from_slice(stored),
-            Store::Var {
-                capacity,
-                offsets,
-                bytes,
-            } => {
-                let end = bytes.len() + stored.len();
-                if end > *capacity {
-                    return Err(Part::Keys);
-                }
-                bytes.extend_from_slice(stored);
-                // Within the arena, whose length fits a `u32`.
-                offsets.push(end as u32);
-            }
-        }
-        self.hashes.push(hash);
-        Ok(())
-    }
-
     /// Keep the first `groups` keys.
     fn truncate(&mut self, groups: usize) {
         self.hashes.truncate(groups);
         match &mut self.store {
-            Store::Fixed { packing, bytes } => bytes.truncate(groups * packing.key_len()),
-            Store::Var { offsets, bytes, .. } => {
-                offsets.truncate(groups + 1);
-                bytes.truncate(offsets[groups] as usize);
+            Store::Fixed(s) => s.bytes.truncate(groups * s.packing.key_len()),
+            Store::Var(s) => {
+                s.offsets.truncate(groups + 1);
+                s.bytes.truncate(s.offsets[groups] as usize);
             }
         }
     }
@@ -163,16 +204,16 @@ impl Keys {
     fn move_key(&mut self, from: usize, to: usize) {
         self.hashes[to] = self.hashes[from];
         match &mut self.store {
-            Store::Fixed { packing, bytes } => {
-                let len = packing.key_len();
-                bytes.copy_within(from * len..(from + 1) * len, to * len);
+            Store::Fixed(s) => {
+                let len = s.packing.key_len();
+                s.bytes.copy_within(from * len..(from + 1) * len, to * len);
             }
-            Store::Var { offsets, bytes, .. } => {
-                let (start, end) = (offsets[from] as usize, offsets[from + 1] as usize);
-                let at = offsets[to] as usize;
-                bytes.copy_within(start..end, at);
+            Store::Var(s) => {
+                let (start, end) = (s.offsets[from] as usize, s.offsets[from + 1] as usize);
+                let at = s.offsets[to] as usize;
+                s.bytes.copy_within(start..end, at);
                 // Within the arena, whose length fits a `u32`.
-                offsets[to + 1] = (at + end - start) as u32;
+                s.offsets[to + 1] = (at + end - start) as u32;
             }
         }
     }
@@ -183,8 +224,8 @@ impl Keys {
     fn shrink_groups(&mut self, groups: usize) -> Result<(), ConfigError> {
         self.hashes = Vec::new();
         match &mut self.store {
-            Store::Fixed { bytes, .. } => *bytes = Vec::new(),
-            Store::Var { offsets, .. } => *offsets = Vec::new(),
+            Store::Fixed(s) => s.bytes = Vec::new(),
+            Store::Var(s) => s.offsets = Vec::new(),
         }
         self.grow_groups(groups)
     }
@@ -192,7 +233,7 @@ impl Keys {
     /// Bytes the keys of `groups` groups use.
     fn used(&self) -> usize {
         match &self.store {
-            Store::Fixed { bytes, .. } | Store::Var { bytes, .. } => bytes.len(),
+            Store::Fixed(Packed { bytes, .. }) | Store::Var(Canonical { bytes, .. }) => bytes.len(),
         }
     }
 
@@ -201,17 +242,17 @@ impl Keys {
     fn grow_groups(&mut self, groups: usize) -> Result<(), ConfigError> {
         regrow(&mut self.hashes, groups)?;
         match &mut self.store {
-            Store::Fixed { packing, bytes } => regrow(
-                bytes,
+            Store::Fixed(s) => regrow(
+                &mut s.bytes,
                 groups
-                    .checked_mul(packing.key_len())
+                    .checked_mul(s.packing.key_len())
                     .ok_or(ConfigError::TooLarge)?,
             ),
-            Store::Var { offsets, .. } => {
-                regrow(offsets, groups + 1)?;
+            Store::Var(s) => {
+                regrow(&mut s.offsets, groups + 1)?;
                 // Released, the offsets lost their leading 0 with their buffer.
-                if offsets.is_empty() {
-                    offsets.push(0);
+                if s.offsets.is_empty() {
+                    s.offsets.push(0);
                 }
                 Ok(())
             }
@@ -221,15 +262,15 @@ impl Keys {
     /// An empty store of this kind with room for nothing.
     fn released(&self) -> Self {
         let store = match &self.store {
-            Store::Fixed { packing, .. } => Store::Fixed {
-                packing: packing.clone(),
+            Store::Fixed(s) => Store::Fixed(Packed {
+                packing: s.packing.clone(),
                 bytes: Vec::new(),
-            },
-            Store::Var { .. } => Store::Var {
+            }),
+            Store::Var(_) => Store::Var(Canonical {
                 capacity: 0,
                 offsets: Vec::new(),
                 bytes: Vec::new(),
-            },
+            }),
         };
         Keys {
             hashes: Vec::new(),
@@ -507,6 +548,34 @@ impl<'a> Batch<'a> {
     pub fn key(&self, i: usize) -> &'a [u8] {
         &self.keys[self.key_offsets[i] as usize..self.key_offsets[i + 1] as usize]
     }
+
+    pub(crate) fn keys(&self) -> KeyBatch<'a> {
+        KeyBatch {
+            offsets: self.key_offsets,
+            bytes: self.keys,
+            hashes: self.hashes,
+        }
+    }
+}
+
+/// A batch's keys as the table stores them, each with its hash: key `i` is
+/// `bytes[offsets[i]..offsets[i + 1]]`, as in a [`Batch`], whose offsets do not decrease.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyBatch<'a> {
+    pub offsets: &'a [u32],
+    pub bytes: &'a [u8],
+    pub hashes: &'a [u64],
+}
+
+impl<'a> KeyBatch<'a> {
+    fn key(&self, i: usize) -> &'a [u8] {
+        &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    /// The bytes of the first `n` keys, end to end.
+    fn span(&self, n: usize) -> &'a [u8] {
+        &self.bytes[self.offsets[0] as usize..self.offsets[n] as usize]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,8 +643,8 @@ impl GroupTable {
     pub(crate) fn capacity(&self, part: Part) -> usize {
         match (part, &self.keys.store) {
             (Part::Groups, _) => self.groups,
-            (Part::Keys, Store::Fixed { packing, .. }) => self.groups * packing.key_len(),
-            (Part::Keys, Store::Var { capacity, .. }) => *capacity,
+            (Part::Keys, Store::Fixed(s)) => self.groups * s.packing.key_len(),
+            (Part::Keys, Store::Var(s)) => s.capacity,
             (Part::Sketches, _) => self.sketches.capacity(),
         }
     }
@@ -722,63 +791,109 @@ pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
 /// Keys [`group`] takes the hashes of before it looks any up.
 const PROBE_AHEAD: usize = 16;
 
-/// The group of each key `key(i)`, as the table stores keys, whose hash is `hash(i)`, into
-/// `ids[i]`, the table's or one inserted for it, whose states are not there until its caller
-/// fills them ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and
-/// the scan's combiner. Returns how many leading keys have groups and, when that is not all,
-/// the [`Part`] with no room for the next, which is new. That key and every later one leave the
-/// table unchanged.
-pub(crate) fn group<'k>(
-    t: &mut GroupTable,
-    key: impl Fn(usize) -> &'k [u8],
-    hash: impl Fn(usize) -> u64,
-    ids: &mut [u32],
-) -> (usize, Option<Part>) {
-    let mut hashes = [0; PROBE_AHEAD];
-    for start in (0..ids.len()).step_by(PROBE_AHEAD) {
-        let hashes = &mut hashes[..PROBE_AHEAD.min(ids.len() - start)];
-        for (j, h) in hashes.iter_mut().enumerate() {
-            *h = hash(start + j);
-        }
-        if t.find == Find::ByKey {
-            t.index.touch(hashes);
-        }
-        for (j, &hash) in hashes.iter().enumerate() {
-            let placed = match t.find {
-                Find::ByKey => place(t, key(start + j), hash),
-                Find::Append => push(t, key(start + j), hash),
-            };
-            match placed {
-                Ok(id) => ids[start + j] = id as u32,
-                Err(part) => return (start + j, Some(part)),
-            }
-        }
-    }
-    (ids.len(), None)
-}
-
-/// The group of `stored`, a key as the table stores it, whose hash is `hash`: the table's, or
-/// one inserted for it if the [`Part`] it needs has room.
-fn place(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
-    let keys = &t.keys;
-    let slot = match t.index.find(hash, |id| keys.key(id) == stored) {
-        Ok(slot) => return Ok(t.index.ids[slot] as usize),
-        Err(slot) => slot,
+/// The group of each of the first `ids.len()` of `keys`, as the table stores keys, into `ids[i]`, the table's or one
+/// inserted for it, whose states are not there until its caller fills them
+/// ([`GroupTable::fill_states`]): the one find-or-insert of the reducer's table and the scan's
+/// combiner. Returns how many leading keys have groups and, when that is not all, the [`Part`]
+/// with no room for the next, which is new. That key and every later one leave the table
+/// unchanged.
+///
+/// The batch's keys go in together: the store's kind and how the table finds groups are matched
+/// once, and appended keys are copied at once, as their hashes are.
+pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usize, Option<Part>) {
+    let groups = Groups {
+        hashes: &mut t.keys.hashes,
+        index: &mut t.index,
+        held: t.len,
+        room: t.groups - t.len,
     };
-    let id = push(t, stored, hash)?;
-    t.index.put(slot, hash, id);
-    Ok(id)
+    if ids.is_empty() {
+        return (0, None);
+    }
+    let (grouped, new, part) = match (&mut t.keys.store, t.find) {
+        (Store::Fixed(s), Find::ByKey) => resolve(s, groups, keys, ids),
+        (Store::Var(s), Find::ByKey) => resolve(s, groups, keys, ids),
+        (Store::Fixed(s), Find::Append) => append(s, groups, keys, ids),
+        (Store::Var(s), Find::Append) => append(s, groups, keys, ids),
+    };
+    t.len += new;
+    (grouped, part)
 }
 
-/// A group inserted for `stored`, unindexed, if the [`Part`] it needs has room.
-fn push(t: &mut GroupTable, stored: &[u8], hash: u64) -> Result<usize, Part> {
-    let id = t.len;
-    if id == t.groups {
-        return Err(Part::Groups);
+/// What a batch inserts into besides the key store: the groups' hashes and their index, and
+/// the groups held and the room for more.
+struct Groups<'t> {
+    hashes: &'t mut Vec<u64>,
+    index: &'t mut Index,
+    held: usize,
+    room: usize,
+}
+
+/// [`group`] by key: each key's group, found by its hash, or inserted for it while the groups
+/// and the store have room. Returns the keys grouped, the groups inserted, and the [`Part`]
+/// that had no room for the next key.
+fn resolve<S: KeyStore>(
+    s: &mut S,
+    g: Groups,
+    keys: KeyBatch,
+    ids: &mut [u32],
+) -> (usize, usize, Option<Part>) {
+    let mut new = 0;
+    for (c, hashes) in keys.hashes[..ids.len()].chunks(PROBE_AHEAD).enumerate() {
+        g.index.touch(hashes);
+        for (j, &hash) in hashes.iter().enumerate() {
+            let i = c * PROBE_AHEAD + j;
+            let key = keys.key(i);
+            let slot = match g.index.find(hash, |id| s.key(id) == key) {
+                Ok(slot) => {
+                    ids[i] = g.index.ids[slot];
+                    continue;
+                }
+                Err(slot) => slot,
+            };
+            if new == g.room {
+                return (i, new, Some(Part::Groups));
+            }
+            if key.len() > s.room() {
+                return (i, new, Some(Part::Keys));
+            }
+            let id = g.held + new;
+            s.push(key);
+            g.hashes.push(hash);
+            g.index.put(slot, hash, id);
+            // Ids are below `u32::MAX` ([`bytes_for`]).
+            ids[i] = id as u32;
+            new += 1;
+        }
     }
-    t.keys.push(stored, hash)?;
-    t.len += 1;
-    Ok(id)
+    (ids.len(), new, None)
+}
+
+/// [`group`] appending: each key a group of its own, unindexed, as many leading keys as the
+/// groups and the store have room for, copied at once. Returns the keys grouped, which are the
+/// groups inserted, and the [`Part`] that had no room for the next key.
+fn append<S: KeyStore>(
+    s: &mut S,
+    g: Groups,
+    keys: KeyBatch,
+    ids: &mut [u32],
+) -> (usize, usize, Option<Part>) {
+    let rows = ids.len().min(g.room);
+    // The keys that fit the store: offsets do not decrease.
+    let (first, room) = (keys.offsets[0], s.room());
+    let n = keys.offsets[1..=rows].partition_point(|&end| ((end - first) as usize) <= room);
+    s.extend(keys, n);
+    g.hashes.extend_from_slice(&keys.hashes[..n]);
+    for (id, at) in (g.held..).zip(&mut ids[..n]) {
+        // Ids are below `u32::MAX` ([`bytes_for`]).
+        *at = id as u32;
+    }
+    let part = match n {
+        _ if n == ids.len() => None,
+        _ if n == g.room => Some(Part::Groups),
+        _ => Some(Part::Keys),
+    };
+    (n, n, part)
 }
 
 /// Take back the groups from `from` on, the last first: no key inserted since one of them
@@ -812,8 +927,7 @@ pub(crate) fn upsert(
     ids: &mut [u32],
 ) -> Result<Consumed, AggError> {
     let (n, before, rw) = (batch.len(), t.len, t.states.row_words());
-    let (key, hash) = (|i| batch.key(i), |i| batch.hashes[i]);
-    let (m, full) = group(t, key, hash, &mut ids[..n]);
+    let (m, full) = group(t, batch.keys(), &mut ids[..n]);
     t.states.extend(t.len);
     let (ids, rows) = (&ids[..m], &batch.rows[..m * rw]);
     match t.states.merge(ids, rows, &mut t.sketches, batch.sketches)? {
@@ -869,12 +983,12 @@ pub(crate) fn memory(t: &GroupTable, key_fixed: usize) -> TableMemory {
         live: words(used.groups),
     };
     let (keys, key_fixed, offsets) = match &t.keys.store {
-        Store::Fixed { packing, bytes } => (bytes.capacity(), packing.key_len(), Bytes::default()),
-        Store::Var { offsets, bytes, .. } => (
-            bytes.capacity(),
+        Store::Fixed(s) => (s.bytes.capacity(), s.packing.key_len(), Bytes::default()),
+        Store::Var(s) => (
+            s.bytes.capacity(),
             key_fixed,
             Bytes {
-                allocated: 4 * offsets.capacity() as u64,
+                allocated: 4 * s.offsets.capacity() as u64,
                 live: 4 * (n + 1),
             },
         ),
@@ -1039,12 +1153,9 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, 
         }
         Part::Keys => {
             let t0 = grow_tick();
-            if let Store::Var {
-                capacity, bytes, ..
-            } = &mut t.keys.store
-            {
-                regrow(bytes, to)?;
-                *capacity = to;
+            if let Store::Var(s) = &mut t.keys.store {
+                regrow(&mut s.bytes, to)?;
+                s.capacity = to;
             }
             ns.reserve = grow_elapsed(t0);
             Ok(ns)
@@ -1123,8 +1234,8 @@ fn reindex(t: &mut GroupTable) {
 /// How `keys` are stored.
 fn packing_of(keys: &Keys) -> Packing {
     match &keys.store {
-        Store::Fixed { packing, .. } => Packing::Fixed(packing.clone()),
-        Store::Var { .. } => Packing::Canonical,
+        Store::Fixed(s) => Packing::Fixed(s.packing.clone()),
+        Store::Var(_) => Packing::Canonical,
     }
 }
 
@@ -1263,11 +1374,11 @@ mod tests {
             grow(&mut t, part, to).unwrap();
             assert_eq!(groups(&t), before, "grown {part:?}");
             // Exactly what `bytes_for` counts, however full the part was.
-            let Store::Var {
+            let Store::Var(Canonical {
                 capacity,
                 offsets,
                 bytes,
-            } = &t.keys.store
+            }) = &t.keys.store
             else {
                 panic!("canonical keys");
             };
@@ -1717,10 +1828,8 @@ mod tests {
                     // is freed first.
                     let hashes = t.keys.hashes.capacity() * size_of::<u64>();
                     let keys = match &t.keys.store {
-                        Store::Fixed { bytes, .. } => [bytes.capacity(), hashes],
-                        Store::Var { offsets, .. } => {
-                            [offsets.capacity() * size_of::<u32>(), hashes]
-                        }
+                        Store::Fixed(s) => [s.bytes.capacity(), hashes],
+                        Store::Var(s) => [s.offsets.capacity() * size_of::<u32>(), hashes],
                     };
                     let columns = (0..t.states.columns()).map(|c| t.states.column_bytes(c));
                     let kept = keys.into_iter().chain(columns);

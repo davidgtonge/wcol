@@ -36,7 +36,7 @@ use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -541,8 +541,12 @@ impl Combiner {
             return Err(CombineError::Internal("group ids are for local combining"));
         };
         let before = table.len();
-        let key = |i: usize| &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-        let (grouped, _) = group(table, key, |i| hashes[i], &mut ids[..n]);
+        let batch = KeyBatch {
+            offsets: key_offsets,
+            bytes: keys,
+            hashes,
+        };
+        let (grouped, _) = group(table, batch, &mut ids[..n]);
         let inserted = table.len() - before;
         self.stats.inserted += inserted as u64;
         self.stats.updated += (grouped - inserted) as u64;

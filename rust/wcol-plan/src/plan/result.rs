@@ -1,14 +1,15 @@
 //! What the client sees: result column names and the finaliser's steps.
 //!
 //! Nodes ship partial state. The graph's finaliser task merges it, turns the groups into rows
-//! (keys at columns `0..k`, aggregates at `k + i`), and runs the plan's sort and limit. Its
-//! row frames come back to the coordinator, which prints them under these names
-//! ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows or merges anything.
+//! (keys at columns `0..k`, aggregates at `k + i`, then the values computed from them), and
+//! runs the plan's sort and limit. Its row frames come back to the coordinator, which prints
+//! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
+//! or merges anything.
 
 use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AggExpr, AggKind};
+use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
@@ -24,6 +25,17 @@ fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
         OpKind::MetadataAggregate { aggregates, .. } => Some((&[][..], aggregates.as_slice())),
         _ => None,
     })
+}
+
+/// The values a plan's final aggregate computes from its aggregates, numbered after them.
+fn plan_computed(plan: &WcolPhysicalPlan) -> &[AddMultiple] {
+    plan.operators
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::FinalAggregate { computed, .. } => Some(computed.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Result columns for `plan`. `output` is the frontend's `SELECT` list; without one an
@@ -180,7 +192,8 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
 /// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
 /// `SELECT` order, then one Parquet file. Columns are typed from the source: group keys keep
 /// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts and integer
-/// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE.
+/// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE. A computed value is
+/// typed as its base.
 pub fn export_steps(
     plan: &WcolPhysicalPlan,
     columns: &[ResultColumn],
@@ -208,8 +221,11 @@ pub fn export_steps(
                 (source.physical, source.type_length, true)
             }
         } else {
+            let at = index - group_by.len();
+            let base = |at: usize| Some(plan_computed(plan).get(at)?.base as usize);
             let agg = aggregates
-                .get(index - group_by.len())
+                .get(at)
+                .or_else(|| aggregates.get(base(at - aggregates.len())?))
                 .ok_or_else(|| format!("result column {} is not in the plan", result.name))?;
             match agg.kind {
                 AggKind::CountStar

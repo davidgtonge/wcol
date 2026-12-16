@@ -185,6 +185,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> Result<(WcolLogicalPlan, Vec<Output
             } else {
                 ColumnKind::Number
             },
+            integer: wcol_parquet::physical_type::is_integer(leaf.physical),
         })
         .collect();
     plan_query(&query, &columns).map_err(|err| unsupported(err.to_string()))

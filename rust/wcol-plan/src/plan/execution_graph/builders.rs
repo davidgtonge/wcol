@@ -3,7 +3,7 @@
 use super::*;
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::CountBound;
-use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -85,8 +85,17 @@ pub(crate) fn build_aggregate_graph(
         partition: 0,
         having: final_having(plan),
     };
-    let program = finaliser_program(producer_count, input, catalog, group_by, aggregates, steps)
-        .map_err(|refusal| refusal.to_string())?;
+    let computed = final_computed(plan);
+    let program = finaliser_program(
+        producer_count,
+        input,
+        catalog,
+        group_by,
+        aggregates,
+        computed,
+        steps,
+    )
+    .map_err(|refusal| refusal.to_string())?;
     let reduce_id = tasks.len() as u32;
     let edges = edges_to_root(&tasks, reduce_id, reduce_slot, config);
     tasks.push(ExecutionTask {
@@ -142,6 +151,17 @@ fn final_aggregate(plan: &WcolPhysicalPlan) -> Result<(Vec<u32>, Vec<AggExpr>), 
         .ok_or_else(|| "aggregate graph has no final aggregate".into())
 }
 
+/// The values the plan's final aggregate computes from its aggregates.
+fn final_computed(plan: &WcolPhysicalPlan) -> Vec<AddMultiple> {
+    plan.operators
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::FinalAggregate { computed, .. } => Some(computed.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// The groups the plan's final aggregate keeps.
 fn final_having(plan: &WcolPhysicalPlan) -> Option<CountBound> {
     plan.operators.iter().find_map(|op| match op.kind {
@@ -165,13 +185,15 @@ pub fn row_root_program(producer_count: u32, steps: Vec<CoordinatorStep>) -> Fin
 }
 
 /// The finaliser reading `producer_count` streams of partials of `group_by` and
-/// `aggregates`, then running `steps`; refused when the reducer cannot derive their schema.
+/// `aggregates`, with the values computed from their final values, then running `steps`;
+/// refused when the reducer cannot derive their schema.
 pub(super) fn finaliser_program(
     producer_count: u32,
     input: FinaliseInput,
     catalog: Vec<wcol_data::catalog::CatalogColumn>,
     group_by: Vec<u32>,
     aggregates: Vec<AggExpr>,
+    computed: Vec<AddMultiple>,
     steps: Vec<CoordinatorStep>,
 ) -> Result<FinaliseProgram, Refusal> {
     wcol_exec::tasks::reduce::schema(&group_by, &aggregates, &catalog)
@@ -182,7 +204,7 @@ pub(super) fn finaliser_program(
         catalog,
         group_by,
         aggregates,
-        computed: Vec::new(),
+        computed,
         steps,
     })
 }
@@ -354,6 +376,7 @@ pub(crate) fn build_hash_graph(
     // The finalisers read the reducers' output, whose COUNT(DISTINCT)s are folded.
     // Complementary producers pad to this union schema; the scanner does not know why.
     let emit_folded = wcol_exec::tasks::reduce::folded(&aggregate.1);
+    let computed = final_computed(plan);
     let v2_finaliser = |producer_count, input| {
         finaliser_program(
             producer_count,
@@ -361,6 +384,7 @@ pub(crate) fn build_hash_graph(
             reducer_catalog.clone(),
             reducer_group_by.clone(),
             emit_folded.clone(),
+            computed.clone(),
             steps.clone(),
         )
         .map(TaskProgram::Finaliser)

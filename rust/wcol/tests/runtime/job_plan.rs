@@ -1535,8 +1535,9 @@ fn combines_in(exec: &ExecutionPlan) -> usize {
 
 /// Aggregate jobs, their scans combining, give DuckDB's rows on every executor of `run_native`:
 /// on one node and three, through hash reducers or straight to the finaliser, with NULL keys
-/// and inputs, offsets, COUNT(DISTINCT) pairs and filters. An approximate distinct count is
-/// the same sketch however its rows are split.
+/// and inputs, offsets, sums plus constants (NULL over no rows or only NULLs, and ordered by),
+/// COUNT(DISTINCT) pairs and filters. An approximate distinct count is the same sketch however
+/// its rows are split.
 #[test]
 fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
     let file = fixture();
@@ -1548,6 +1549,9 @@ fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
         "SELECT d, COUNT(DISTINCT p) AS c, COUNT(*) AS n FROM t GROUP BY d ORDER BY d",
         "SELECT COUNT(DISTINCT p) AS c FROM t WHERE d > 3",
         "SELECT p, COUNT(*) AS c FROM t GROUP BY p ORDER BY c DESC, p LIMIT 5",
+        "SELECT COUNT(*) AS c, SUM(p + 100) AS s, SUM(d - 1) AS m, SUM(p) AS t FROM t WHERE p = 1000000",
+        "SELECT p, SUM(d + 100) AS s, SUM(d - 3) AS m, COUNT(d) AS n FROM t WHERE p < 50000000 GROUP BY p",
+        "SELECT d, SUM(p + 100) AS s, SUM(p - 128) AS m FROM t GROUP BY d ORDER BY s DESC LIMIT 5",
     ];
     let answers = duckdb_answers(&fixture_path(NULLS), "job_plan_aggregates", &exact);
     let approx = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a FROM t GROUP BY d";

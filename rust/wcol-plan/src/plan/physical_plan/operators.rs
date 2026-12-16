@@ -3,6 +3,7 @@
 use super::*;
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
+use wcol_exec::program::types::AddMultiple;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpKind {
@@ -22,10 +23,12 @@ pub enum OpKind {
         group_by: Vec<u32>,
         aggregates: Vec<AggExpr>,
     },
-    /// Merges [`OpKind::PartialAggregate`] states, keeping the groups `having` does.
+    /// Merges [`OpKind::PartialAggregate`] states, keeping the groups `having` does, and
+    /// computes `computed` from their final values.
     FinalAggregate {
         group_by: Vec<u32>,
         aggregates: Vec<AggExpr>,
+        computed: Vec<AddMultiple>,
         having: Option<CountBound>,
     },
     Exchange,

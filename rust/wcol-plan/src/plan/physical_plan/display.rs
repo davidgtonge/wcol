@@ -115,8 +115,13 @@ pub(super) fn fmt_kind(kind: &OpKind) -> String {
         OpKind::FinalAggregate {
             group_by,
             aggregates,
+            computed,
             having,
         } => {
+            let computed: String = computed
+                .iter()
+                .map(|c| format!(" agg{}+{}*agg{}", c.base, c.factor, c.times))
+                .collect();
             let having = having.map_or(String::new(), |bound| {
                 format!(
                     " having agg{} in {}..={}",
@@ -124,7 +129,7 @@ pub(super) fn fmt_kind(kind: &OpKind) -> String {
                 )
             });
             format!(
-                "final_aggregate group={group_by:?} {}{having}",
+                "final_aggregate group={group_by:?} {}{computed}{having}",
                 fmt_aggs(aggregates)
             )
         }

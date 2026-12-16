@@ -14,6 +14,8 @@ use wcol_data::catalog::ColumnKind;
 pub struct Column<'a> {
     pub name: &'a str,
     pub kind: ColumnKind,
+    /// Whether it holds integers, whose sums are exact.
+    pub integer: bool,
 }
 
 /// One result column, in `SELECT` order.
@@ -28,13 +30,14 @@ pub struct OutputItem {
 pub enum OutputSource {
     /// Position in the aggregate's `group_by`.
     Key(u32),
-    /// Index into the aggregate's `aggregates`.
+    /// Index into the aggregate's `aggregates`, then its `computed` values.
     Aggregate(u32),
     /// Source column of a row query.
     Column(u32),
 }
 
 use wcol_data::catalog::MAX_GROUP_KEYS;
+use wcol_exec::program::types::AddMultiple;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -69,6 +72,7 @@ pub fn plan_query<'a>(
     let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
+        computed: Vec::new(),
         having: None,
     };
     for expr in &query.group_by {
@@ -102,9 +106,22 @@ pub fn plan_query<'a>(
             distinct,
         } = &item.expr
         {
-            let aggregate = aggregate_of(*func, arg, *distinct, &mut cols)?;
-            if !agg.aggregates.contains(&aggregate) {
-                agg.aggregates.push(aggregate);
+            if let Some((column, offset)) = sum_plus(*func, arg, columns) {
+                let [base, times] =
+                    sum_and_count(column).map(|a| add_aggregate(&mut agg.aggregates, a));
+                let computed = AddMultiple {
+                    base,
+                    times,
+                    factor: offset.into(),
+                };
+                if !agg.computed.contains(&computed) {
+                    agg.computed.push(computed);
+                }
+            } else {
+                add_aggregate(
+                    &mut agg.aggregates,
+                    aggregate_of(*func, arg, *distinct, &mut cols)?,
+                );
             }
         } else if !grouped {
             let ids = match item.expr {
@@ -258,7 +275,8 @@ fn order_by_target<'q, 'a>(
     })
 }
 
-fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, aggregates: &[AggExpr]) -> Option<u32> {
+/// The index of aggregate call `expr` among `agg`'s aggregates, then its computed values.
+fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> Option<u32> {
     let Expr::Agg {
         func,
         arg,
@@ -267,7 +285,18 @@ fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, aggregates: &[AggExp
     else {
         return None;
     };
-    aggregates
+    if let Some((column, offset)) = sum_plus(*func, arg, cols.table) {
+        let position = |wanted| agg.aggregates.iter().position(|have| *have == wanted);
+        let [base, times] = sum_and_count(column).map(position);
+        let wanted = AddMultiple {
+            base: base? as u32,
+            times: times? as u32,
+            factor: offset.into(),
+        };
+        let at = agg.computed.iter().position(|have| *have == wanted)?;
+        return Some((agg.aggregates.len() + at) as u32);
+    }
+    agg.aggregates
         .iter()
         .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, cols))
         .map(|index| index as u32)
@@ -284,7 +313,7 @@ fn output_items<'a>(
     let mut out = Vec::with_capacity(select.len());
     for item in select {
         let source = if let Some(agg) = aggregate {
-            if let Some(index) = aggregate_index(&item.expr, cols, &agg.aggregates) {
+            if let Some(index) = aggregate_index(&item.expr, cols, agg) {
                 OutputSource::Aggregate(index)
             } else {
                 let not_grouped =
@@ -582,13 +611,7 @@ fn count_bound(
             "HAVING over an aggregate other than COUNT",
         ));
     }
-    let index = match aggregates.iter().position(|have| *have == aggregate) {
-        Some(index) => index,
-        None => {
-            aggregates.push(aggregate);
-            aggregates.len() - 1
-        }
-    };
+    let index = add_aggregate(aggregates, aggregate) as usize;
     let (min, max) = counts_where(op, value)?;
     *bound = Some(match *bound {
         None => CountBound {
@@ -623,9 +646,39 @@ fn counts_where(op: CmpOp, value: i64) -> Result<(u64, u64), PlanError> {
     })
 }
 
-/// The column an aggregate reads, and the small integer it adds to each value (`SUM(x + 1)`,
-/// ClickBench's Q29, adds it to the sum, where a computed column per offset would not):
-/// a computed column, added if new, when it is any other expression.
+/// Adds `aggregate` to `aggregates` if it is new; its index there.
+fn add_aggregate(aggregates: &mut Vec<AggExpr>, aggregate: AggExpr) -> u32 {
+    let index = aggregates.iter().position(|have| *have == aggregate);
+    let index = index.unwrap_or_else(|| {
+        aggregates.push(aggregate);
+        aggregates.len() - 1
+    });
+    index as u32
+}
+
+/// `SUM(x + k)`, `SUM(k + x)` or `SUM(x - k)` of an integer column `x` and an integer `k`
+/// that is not 0 and that an offset holds ([`offset_arg`]), as `x` and `k`. Its offset adds
+/// `k` once per value to the sum, which is `SUM(x) + k * COUNT(x)` in `i128`, NULL where
+/// `SUM(x)` is: every such sum of one `x` shares its SUM and COUNT ([`AddMultiple`]). A larger
+/// `k` stays a computed column, whose sums fail where `x + k` passes `x`'s width.
+fn sum_plus(func: AggFn, arg: &Expr<'_>, columns: &[Column<'_>]) -> Option<(u32, i8)> {
+    let (column, offset) = offset_arg(arg, columns)?;
+    let integer = columns.get(column as usize)?.integer;
+    (func == AggFn::Sum && integer && offset != 0).then_some((column, offset))
+}
+
+/// `SUM(x)` and `COUNT(x)` of column `x`.
+fn sum_and_count(column: u32) -> [AggExpr; 2] {
+    [AggKind::Sum, AggKind::Count].map(|kind| AggExpr {
+        kind,
+        column: Some(column),
+        offset: 0,
+    })
+}
+
+/// The column an aggregate reads, and the small integer it adds to each value (`MIN(x + 1)`,
+/// or `SUM(x + 1)` of a float `x`, adds it to the result, where a computed column per offset
+/// would not): a computed column, added if new, when it is any other expression.
 fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
     if let Some(found) = offset_arg(expr, cols.table) {
         return Ok(Some(found));
@@ -664,7 +717,7 @@ fn group_order<'a>(
     agg: &Aggregate,
 ) -> Result<SortTarget, PlanError> {
     let expr = order_by_target(order_expr, select)?;
-    if let Some(index) = aggregate_index(expr, cols, &agg.aggregates) {
+    if let Some(index) = aggregate_index(expr, cols, agg) {
         return Ok(SortTarget::Aggregate(index));
     }
     let not_grouped = PlanError::Unsupported("ORDER BY is neither a key nor an aggregate");
@@ -862,14 +915,17 @@ mod tests {
             Column {
                 name: "CounterID",
                 kind: ColumnKind::Number,
+                integer: true,
             },
             Column {
                 name: "Income",
                 kind: ColumnKind::Number,
+                integer: true,
             },
             Column {
                 name: "URL",
                 kind: ColumnKind::Text,
+                integer: false,
             },
         ]
     }
@@ -1229,17 +1285,107 @@ mod tests {
                     kind: AggKind::Sum,
                     offset: 0,
                 }],
+                computed: Vec::new(),
                 having: None,
             })
         );
     }
 
+    fn agg(kind: AggKind, column: u32, offset: i8) -> AggExpr {
+        AggExpr {
+            kind,
+            column: Some(column),
+            offset,
+        }
+    }
+
+    /// Every SUM of one integer column plus a nonzero integer an offset holds, however
+    /// written, is its SUM plus a multiple of its COUNT: the scan sums the column once, and
+    /// computes no column.
     #[test]
-    fn aggregate_offsets_are_kept() {
-        let plan = plan("SELECT SUM(Income), SUM(Income + 1), SUM(Income - 2) FROM hits").unwrap();
-        let aggregates = &plan.aggregate().unwrap().aggregates;
-        let offsets: Vec<i8> = aggregates.iter().map(|agg| agg.offset).collect();
-        assert_eq!(offsets, vec![0, 1, -2]);
+    fn integer_sums_plus_a_constant_share_one_sum_and_count() {
+        let sql = "SELECT SUM(Income + 1), SUM(Income), SUM(Income - 2), SUM(3 + Income), \
+                   SUM(Income + 127), SUM(Income + 1) AS again, SUM(Income + 0), \
+                   SUM(Income - 128) FROM hits";
+        let query = parse_sql_v0(sql).unwrap();
+        let (plan, output) = plan_query(&query, &columns()).unwrap();
+        let aggregate = plan.aggregate().unwrap();
+        let (sum, count) = (agg(AggKind::Sum, 1, 0), agg(AggKind::Count, 1, 0));
+        assert_eq!(aggregate.aggregates, vec![sum, count]);
+        let computed = [1, -2, 3, 127, -128].map(|factor| AddMultiple {
+            base: 0,
+            times: 1,
+            factor,
+        });
+        assert_eq!(aggregate.computed, computed);
+        let sources: Vec<OutputSource> = output.iter().map(|item| item.source).collect();
+        let at = OutputSource::Aggregate;
+        let want = [at(2), at(0), at(3), at(4), at(5), at(2), at(0), at(6)];
+        assert_eq!(sources, want);
+        assert_eq!(output[0].name, "sum((Income + 1))");
+        assert!(plan.computed.is_empty());
+        assert_eq!(plan.columns, vec![1]);
+    }
+
+    /// Past an offset, or of an expression, a sum plus a constant stays the sum of a computed
+    /// column, which the scan checks at its input's width as today: a sum and a count cannot
+    /// fail where `x + k` passes it.
+    #[test]
+    fn a_sum_plus_a_constant_past_an_offset_stays_a_computed_column() {
+        let sql = "SELECT SUM(Income + 128), SUM(Income - 129), SUM(length(URL) + 1) FROM hits";
+        let plan = plan(sql).unwrap();
+        let aggregate = plan.aggregate().unwrap();
+        assert!(aggregate.computed.is_empty());
+        let sums: Vec<AggExpr> = [4, 5, 7].map(|c| agg(AggKind::Sum, c, 0)).to_vec();
+        assert_eq!(aggregate.aggregates, sums);
+        let adds: Vec<ColumnExpr> = plan.computed.iter().map(|c| c.expr.clone()).collect();
+        let add = |column, delta| ColumnExpr::AddInt { column, delta };
+        let length = ColumnExpr::ByteLength { text: 2 };
+        assert_eq!(adds, [add(1, 128), add(1, -129), length, add(6, 1)]);
+    }
+
+    /// A float's sum plus a constant is not its sum plus a multiple of its count, which rounds
+    /// otherwise, nor are other aggregates: their offsets are kept.
+    #[test]
+    fn other_aggregates_keep_their_offsets() {
+        let table = [
+            Column {
+                name: "Price",
+                kind: ColumnKind::Number,
+                integer: false,
+            },
+            columns()[1],
+        ];
+        let sql = "SELECT SUM(Price + 1), MIN(Income + 1), AVG(Income - 2), MAX(Price - 3) FROM t";
+        let (plan, _) = plan_query(&parse_sql_v0(sql).unwrap(), &table).unwrap();
+        let aggregate = plan.aggregate().unwrap();
+        assert_eq!(
+            aggregate.aggregates,
+            vec![
+                agg(AggKind::Sum, 0, 1),
+                agg(AggKind::Min, 1, 1),
+                agg(AggKind::Avg, 1, -2),
+                agg(AggKind::Max, 0, -3),
+            ]
+        );
+        assert!(aggregate.computed.is_empty());
+    }
+
+    /// A grouped ORDER BY names a computed sum by alias, ordinal or expression.
+    #[test]
+    fn a_grouped_order_by_names_a_computed_sum() {
+        for order in ["s", "2", "SUM(Income + 5)", "SUM(5 + Income)"] {
+            let sql = format!(
+                "SELECT CounterID, SUM(Income + 5) AS s FROM hits GROUP BY CounterID \
+                 ORDER BY {order} DESC LIMIT 3"
+            );
+            let plan = plan(&sql).unwrap();
+            let targets: Vec<SortTarget> = plan.sort.iter().map(|key| key.target).collect();
+            assert_eq!(targets, [SortTarget::Aggregate(2)], "{order}");
+        }
+        assert!(
+            plan("SELECT CounterID FROM hits GROUP BY CounterID ORDER BY SUM(Income + 5)").is_err()
+        );
     }
 
     #[test]

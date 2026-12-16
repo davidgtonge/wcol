@@ -635,6 +635,7 @@ fn a_finaliser_v2_cannot_read_is_refused() {
         vec![9],
         Vec::new(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap_err();
     assert_eq!(

@@ -5,8 +5,9 @@ use super::*;
 use wcol_exec::program::types::check_aggregates;
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
-/// column suits it, the scan's columns are ascending, every column an operator reads is
-/// scanned, and each sort key names a column or aggregate of the body's rows.
+/// column suits it, each computed value reads aggregates, the scan's columns are ascending,
+/// every column an operator reads is scanned, and each sort key names a column, aggregate or
+/// computed value of the body's rows.
 pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(PlanError::Unsupported("scan columns are not ascending"));
@@ -40,6 +41,12 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
                 return Err(PlanError::Unsupported("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
+            let reads = |index: u32| (index as usize) < agg.aggregates.len();
+            if !agg.computed.iter().all(|c| reads(c.base) && reads(c.times)) {
+                return Err(PlanError::Unsupported(
+                    "a computed value reads no aggregate",
+                ));
+            }
             agg.group_by
                 .iter()
                 .copied()
@@ -57,7 +64,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
         (Body::Rows { .. }, SortTarget::Aggregate(_)) => false,
         (Body::Aggregate(agg), SortTarget::Column(column)) => agg.group_by.contains(&column),
         (Body::Aggregate(agg), SortTarget::Aggregate(index)) => {
-            (index as usize) < agg.aggregates.len()
+            (index as usize) < agg.aggregates.len() + agg.computed.len()
         }
     };
     if !plan.sort.iter().all(sortable) {

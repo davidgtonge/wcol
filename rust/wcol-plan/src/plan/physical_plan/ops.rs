@@ -135,6 +135,7 @@ pub(super) fn build_ops(
             OpKind::FinalAggregate {
                 group_by: agg.group_by.clone(),
                 aggregates: agg.aggregates.clone(),
+                computed: agg.computed.clone(),
                 having: agg.having,
             },
             vec![gathered],

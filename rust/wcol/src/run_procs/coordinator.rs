@@ -211,6 +211,16 @@ enum Heard {
     Broken(String),
 }
 
+/// What a control connection whose read failed with `err` says. A reset is how Linux ends
+/// the connection of a process that died with words to it unread, so it is a hangup, and the
+/// process's exit status tells its cause; any other error is a fault of the connection.
+fn lost(err: io::Error) -> Heard {
+    match err.kind() {
+        io::ErrorKind::ConnectionReset => Heard::Hangup,
+        _ => Heard::Broken(err.to_string()),
+    }
+}
+
 /// What a process's control connection carried: an answer to a probe, or its last word.
 enum Said {
     Standing(Standing),
@@ -315,7 +325,7 @@ impl Running {
                         Ok(Told::Report(report)) => Heard::Report(report),
                         Err(error) => Heard::Broken(error),
                     },
-                    Err(err) => Heard::Broken(err.to_string()),
+                    Err(err) => lost(err),
                 };
                 let _ = tx.send((process, Said::Last(last)));
                 return;
@@ -649,6 +659,20 @@ mod tests {
         // Of two alike, the lower process.
         let heard = (0..2).map(|process| ended(Blame::Link, process)).collect();
         assert_eq!(process_of(&blamed(heard)), 0);
+    }
+
+    #[test]
+    fn a_reset_control_connection_is_its_process_dying_not_its_failure() {
+        // Process 1 was killed with a probe unread: Linux resets its connection rather than
+        // closing it, and process 0 then finds its link to 1 gone.
+        let reset = lost(io::Error::from(io::ErrorKind::ConnectionReset));
+        let heard = vec![ended(Blame::Link, 0), (reset, false)];
+        match blamed(heard) {
+            ProcsError::Died { process, .. } => assert_eq!(process, 1),
+            other => panic!("expected process 1's death, got {other}"),
+        }
+        let broken = lost(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert!(matches!(broken, Heard::Broken(_)));
     }
 
     #[test]

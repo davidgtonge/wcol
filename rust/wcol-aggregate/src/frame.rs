@@ -361,6 +361,13 @@ pub(crate) fn put_words(words: &[u64], out: &mut [u8]) {
 /// frame's payload bytes: the layout a frame is then written to, decided before any byte is.
 pub fn fitting(schema: &Schema, payload: usize, rows: &mut impl Rows) -> (usize, usize) {
     let (sketched, rw) = (has_sketches(schema), schema.row_words());
+    // Packed keys without sketches make every row the same size.
+    if let (Packing::Fixed(fixed), false) = (schema.packing(), sketched) {
+        let (key, empty) = (fixed.key_len(), bytes(schema, 0, 0, 0));
+        let row = bytes(schema, 1, key, 0) - empty;
+        let n = (payload.saturating_sub(empty) / row).min(rows.count());
+        return (n, bytes(schema, n, n * key, 0));
+    }
     let (mut keys, mut sketches) = (0, 0);
     for n in 0..rows.count() {
         let key = rows.key(n).len();

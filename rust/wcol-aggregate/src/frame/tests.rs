@@ -219,6 +219,46 @@ fn frames_hold_max_rows_shortest_rows_and_a_longest_key_alone() {
     ));
 }
 
+/// A frame takes rows while one more still fits, and its bytes are what those rows encode to:
+/// packed keys without sketches, each row the same size, and canonical keys with sketches.
+#[test]
+fn fitting_takes_rows_while_one_more_fits() {
+    let packed = packed_schema();
+    let cases = [
+        (
+            packed.clone(),
+            packed_groups(&packed, 40).stored(packed.packing()),
+        ),
+        (schema(), groups(40)),
+    ];
+    for (s, g) in &cases {
+        let mut all = g.all();
+        // Each row's key and sketch bytes.
+        let sizes: Vec<(usize, usize)> = (0..g.len())
+            .map(|i| {
+                let key = all.key(i).len();
+                let (row, arena) = all.row(i, s.row_words());
+                (key, row_sketch_bytes(s, row, arena))
+            })
+            .collect();
+        for payload in [0, 100, 701, 1500, 4096, MAX_PAYLOAD] {
+            let (n, len) = fitting(s, payload, &mut g.all());
+            let [keys, sketches] = sizes[..n]
+                .iter()
+                .fold([0, 0], |[k, x], &(key, sketch)| [k + key, x + sketch]);
+            assert_eq!(len, bytes(s, n, keys, sketches), "{payload}");
+            assert!(n == 0 || fits(s, payload, n, keys, sketches), "{payload}");
+            if let Some(&(key, sketch)) = sizes.get(n) {
+                assert!(
+                    !fits(s, payload, n + 1, keys + key, sketches + sketch),
+                    "{payload}"
+                );
+            }
+            assert_eq!(encoded(s, g.batch(0..n)).len(), len, "{payload}");
+        }
+    }
+}
+
 #[test]
 fn every_truncation_and_extension_is_a_length_error() {
     let s = schema();

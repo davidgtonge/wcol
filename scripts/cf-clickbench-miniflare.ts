@@ -18,7 +18,7 @@ import { Miniflare } from "miniflare";
 import { buildWorkers, coordinatorOut, distDir, nodeOut } from "./build-workers.ts";
 import { tsvQueries, UNSUPPORTED } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
-import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, scheduleOf, waitForJob } from "./harness.ts";
+import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, timedRecord, waitForJob } from "./harness.ts";
 
 const parquet = process.argv[2] ?? path.join(ROOT, "data/hits_subset_500k.parquet");
 const only = (process.env.CLICKBENCH_ONLY ?? "")
@@ -259,7 +259,7 @@ try {
     const truncated = (record.truncated ?? record.result?.truncated) === true;
     const ok = !truncated && rowsMatch(ours, await duckRows(expectedSql(oracle, ours)), oracle);
     if (!ok) failures.push(`${label} rows ${ours.length}${truncated ? " (truncated)" : ""} do not match DuckDB`);
-    const openedEdges = hashPartitions(sql) ? (await scheduleOf(getJob, posted.body.jobId ?? jobId))?.openedEdges : undefined;
+    const openedEdges = hashPartitions(sql) ? (await timedRecord(getJob, posted.body.jobId ?? jobId, 250)).schedule?.openedEdges : undefined;
     // A GROUP BY or COUNT(DISTINCT) must take the hash exchange, even when its rows match.
     // When row-group statistics prune every scan there are no rows to exchange.
     const gathered = hashPartitions(sql) && !openedEdges && ours.length > 0;

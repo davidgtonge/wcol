@@ -16,6 +16,11 @@
  * (stage c). ORACLE=cached checks only queries whose DuckDB answer is already cached and
  * runs no new full-hits DuckDB query; other results are reported as unverified. Failures
  * are recorded per query and the run continues.
+ *
+ * HOT=1 runs each query three times back to back and reports run 1, and hot as the best of
+ * runs 2 and 3 (`wallMs`), as ClickBench reports hot runs. Each run also records its server
+ * time from the job record (`updatedAt - createdAt`, which starts after planning) and plan
+ * time, beside the client's wall time.
  */
 
 import { execFile } from "node:child_process";
@@ -26,7 +31,7 @@ import os from "node:os";
 import path from "node:path";
 import { createLimiter } from "../src/runtime/concurrency.ts";
 import { oracleFor, rowsMatch, type Oracle } from "./clickbench-oracle.ts";
-import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, scheduleOf, waitForJob } from "./harness.ts";
+import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, type StageSummary, timedRecord, waitForJob } from "./harness.ts";
 
 /** A ClickBench query's SQL from the TSV, by name. */
 function tsvSql(name: string): string {
@@ -248,16 +253,48 @@ assert(
 )
 
 const queries = queriesFor(stage, skipQ15, only);
+/** Runs per query with `HOT=1`: run 1, then the hot runs. */
+const HOT_RUNS = 3;
+const hot = process.env.HOT === "1";
+/** How often a running job and its timing are polled: often for hot runs, so polling adds little to their wall time. */
+const pollMs = hot ? 50 : 400;
 const getJob = async (jobId: string) => (await (await fetch(`${base}/jobs/${jobId}`, { headers: auth })).json()) as JobRecord;
 // Unique per process: two runs started together must not share an idempotency key.
 const runId = `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
-const results: Record<string, unknown>[] = [];
+const results: { name: string; ok: boolean }[] = [];
 
+/** Where a job's reducers ran, from its record: `none` when it had no hash exchange. */
+function reducersOf(record: JobRecord): string {
+  return record.stages?.some((stage) => stage.stage === "prepareReducer") ? (record.reducerRuntime ?? "node") : "none";
+}
+
+/** One run's result line. `serverMs` is the job record's `updatedAt - createdAt`, which starts after planning. */
+type QueryRun = {
+  stage: Stage;
+  name: string;
+  ok: true;
+  verified: boolean;
+  wallMs: number;
+  serverMs?: number;
+  planMs?: number;
+  reducers: string;
+  stages?: StageSummary[];
+  nodeCount?: number;
+  hashReducers?: number;
+  groupSpill?: true;
+  openedEdges?: number;
+  outputObjects?: number;
+  outputBytes?: number;
+  jobId: string;
+};
+
+/** One run of `query`. `run` names a hot run, so each gets its own idempotency key. */
 async function runQuery(
   query: QuerySpec,
   oracle: Oracle,
   expectedPromise: Promise<string[][] | undefined>,
-): Promise<Record<string, unknown>> {
+  run?: number,
+): Promise<QueryRun> {
   const wallStart = performance.now();
   const posted = await postJob(base, {
     sources: { hits: hitsSource },
@@ -274,7 +311,7 @@ async function runQuery(
     ...(reducerRuntime ? { reducers: reducerRuntime } : {}),
     ...(reducerInstance ? { reducerInstance } : {}),
     ...(failTask ? { failFirstAttemptTaskId: `n${failTask}` } : {}),
-    idempotencyKey: `prod-${stage}-${query.name}-${runId}`,
+    idempotencyKey: `prod-${stage}-${query.name}-${runId}${run === undefined ? "" : `-r${run}`}`,
   });
   assert(
     posted.status === 200 || posted.status === 202,
@@ -284,7 +321,7 @@ async function runQuery(
   const jobId = String(body.jobId ?? "");
   assert(jobId.length > 0, `${query.name} missing jobId`);
   if (posted.status === 202 || body.state === "running" || body.state === "accepted") {
-    body = await waitForJob(getJob, jobId, preset.timeoutMs);
+    body = await waitForJob(getJob, jobId, preset.timeoutMs, pollMs);
     if (body.state === "failed") throw new Error(`job ${jobId} failed: ${body.error}`);
   }
   const wallMs = Math.round(performance.now() - wallStart);
@@ -298,7 +335,8 @@ async function runQuery(
     const ours = asText(jobRows(body));
     assert(rowsMatch(ours, expected, oracle), `${query.name} DuckDB mismatch ${JSON.stringify(ours)} vs ${JSON.stringify(expected)}`);
   }
-  const schedule = body.schedule ?? (await scheduleOf(getJob, jobId));
+  const record = await timedRecord(getJob, jobId, pollMs);
+  const schedule = record.schedule;
   // Only a grouped or distinct query hash-partitions; a bare COUNT(*) is answered from the
   // footer with no nodes, whatever `HASH_REDUCERS` says.
   if (query.hashReducers != null && query.hashReducers > 1 && hashPartitions(query.sql)) {
@@ -312,9 +350,13 @@ async function runQuery(
     ok: true,
     verified: expected !== undefined,
     wallMs,
+    ...(record.createdAt !== undefined && record.updatedAt !== undefined ? { serverMs: record.updatedAt - record.createdAt } : {}),
+    planMs: record.stages?.find((row) => row.stage === "plan")?.totalMs,
+    reducers: reducersOf(record),
+    stages: record.stages,
     nodeCount: body.nodeCount,
     hashReducers: query.hashReducers,
-    groupSpill: groupSpill || undefined,
+    groupSpill: groupSpill ? true : undefined,
     openedEdges: schedule?.openedEdges,
     ...(query.output === "parquet" ? { outputObjects: body.outputObjects, outputBytes: body.outputBytes } : {}),
     jobId,
@@ -333,6 +375,40 @@ if (process.env.ORACLE === "print") {
   process.exit(0);
 }
 
+type FailedRun = { ok: false; error: string };
+
+const failedRun = (error: unknown): FailedRun => ({ ok: false, error: String(error).slice(0, 600) });
+
+/** The least of `values`, or undefined when there are none. */
+function fastest(values: readonly (number | undefined)[]): number | undefined {
+  const present = values.filter((value) => value !== undefined);
+  return present.length > 0 ? Math.min(...present) : undefined;
+}
+
+/**
+ * `HOT=1`: `HOT_RUNS` runs back to back, each verified. `wallMs` and `hotServerMs` are the
+ * best of runs 2 on (hot); `run1Ms` is the first. A failed run is recorded and the rest still run.
+ */
+async function hotQuery(query: QuerySpec, oracle: Oracle, expectedPromise: Promise<string[][] | undefined>) {
+  const runs: (QueryRun | FailedRun)[] = [];
+  for (let run = 1; run <= HOT_RUNS; run++) runs.push(await runQuery(query, oracle, expectedPromise, run).catch(failedRun));
+  const hotRuns = runs.slice(1).filter((line): line is QueryRun => line.ok);
+  const best = hotRuns.reduce<QueryRun | undefined>((min, line) => (min && min.wallMs <= line.wallMs ? min : line), undefined);
+  const failed = runs.find((line): line is FailedRun => !line.ok);
+  const first = runs[0];
+  return {
+    stage,
+    name: query.name,
+    ok: failed === undefined,
+    ...(failed ? { error: failed.error } : {}),
+    verified: runs.every((line) => line.ok && line.verified),
+    ...(best ? { wallMs: best.wallMs, reducers: best.reducers, stages: best.stages } : {}),
+    run1Ms: first?.ok ? first.wallMs : undefined,
+    hotServerMs: fastest(hotRuns.map((line) => line.serverMs)),
+    runs: runs.map((line) => (line.ok ? { wallMs: line.wallMs, serverMs: line.serverMs, planMs: line.planMs, jobId: line.jobId } : line)),
+  };
+}
+
 // CONCURRENCY=n runs n queries at once (default 1, the timing run). Concurrent jobs run on
 // their own objects but share isolates and colos, so their wall times include each other's load.
 const limit = createLimiter(Math.max(1, Number(process.env.CONCURRENCY ?? 1)));
@@ -347,7 +423,7 @@ await Promise.all(
         query.output === "parquet" || oracle.kind !== "answer"
           ? Promise.resolve(undefined)
           : duckRows(oracle.sql, hitsLocal, preset.timeoutMs);
-      const line = await runQuery(query, oracle, expectedPromise).catch(async (error: unknown) => {
+      const line = await (hot ? hotQuery : runQuery)(query, oracle, expectedPromise).catch(async (error: unknown) => {
         await expectedPromise.catch(() => undefined);
         return { stage, name: query.name, ok: false, error: String(error).slice(0, 600) };
       });

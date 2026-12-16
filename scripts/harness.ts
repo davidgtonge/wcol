@@ -13,6 +13,9 @@ export function assert(condition: unknown, message: string): asserts condition {
 
 export type HashSchedule = { coordinatorShuffleBytes?: number; openedEdges?: number };
 
+/** One stage of a job's timeline (`timing.json`), in ms from the job's first span. */
+export type StageSummary = { stage: string; count: number; failed: number; fromMs: number; toMs: number; totalMs: number; maxMs: number };
+
 /** What `POST /jobs` and `GET /jobs/:id` answer, as far as the runners read it. */
 export type JobRecord = {
   jobId?: string;
@@ -24,7 +27,12 @@ export type JobRecord = {
   result?: { rows?: unknown[][]; truncated?: boolean };
   outputObjects?: number;
   outputBytes?: number;
+  /** When the job was recorded (after planning) and last updated (its end, once it has ended). */
+  createdAt?: number;
+  updatedAt?: number;
+  reducerRuntime?: string;
   schedule?: HashSchedule;
+  stages?: StageSummary[];
 };
 
 export type GetJob = (jobId: string) => Promise<JobRecord>;
@@ -42,13 +50,16 @@ export async function waitForJob(get: GetJob, jobId: string, timeoutMs: number, 
   }
 }
 
-/** `timing.json` is written in the background after a job ends: poll briefly for its schedule. */
-export async function scheduleOf(get: GetJob, jobId: string, waitMs = 5_000): Promise<HashSchedule | undefined> {
+/**
+ * `timing.json` is written in the background after a job ends: poll briefly for the record
+ * with its stages (and a hash job's schedule). At the deadline, the record as it is.
+ */
+export async function timedRecord(get: GetJob, jobId: string, pollMs: number, waitMs = 5_000): Promise<JobRecord> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const schedule = (await get(jobId)).schedule;
-    if (schedule || Date.now() > deadline) return schedule;
-    await sleep(250);
+    const record = await get(jobId);
+    if (record.stages || Date.now() > deadline) return record;
+    await sleep(pollMs);
   }
 }
 

@@ -20,7 +20,7 @@ use crate::program::row_id::{row_id, RowPosition};
 
 mod text;
 pub use text::{Growth, Replace};
-use text::{Text, TextView};
+use text::{Text, TextView, REGEX_BYTES};
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
@@ -150,7 +150,8 @@ impl Computing {
     /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
     /// integer entry takes 8, a replaced text entry the most its replacement writes and 4,
     /// and a `CASE` copies its input's and adds its `ELSE`. A `CASE`'s predicates hold a byte
-    /// for each entry of their columns' dictionaries.
+    /// for each entry of their columns' dictionaries, and a replacement's pattern at most
+    /// [`REGEX_BYTES`].
     pub fn bytes_for(
         computed: &[Computed],
         batch_rows: usize,
@@ -177,7 +178,9 @@ impl Computing {
                     let growth = Growth::of(replacement);
                     let rows = most(growth, text_bytes, batch_rows);
                     let derived = most(growth, dictionary_bytes, entries);
-                    texts.saturating_add(rows.max(derived.saturating_add(dictionary)))
+                    texts
+                        .saturating_add(rows.max(derived.saturating_add(dictionary)))
+                        .saturating_add(REGEX_BYTES)
                 }
                 ColumnExpr::Case {
                     when, otherwise, ..

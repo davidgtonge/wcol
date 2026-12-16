@@ -972,11 +972,15 @@ exchanges as for any column. Scan wire version 3.
   RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value
   itself), with the `regex-lite` crate compiled once when the scan opens. A pattern
   `regex-lite` cannot compile, the case-insensitive flag (it folds ASCII case alone), and a
-  rewrite naming a group the pattern lacks are refused when planned. Over a dictionary the
-  entries are replaced once a dictionary and the rows keep their ids, so entries that become
-  equal stay apart and grouping goes by value. Over plain rows only the rows the filter
-  keeps are replaced; a batch's buffer is sized for the most the rewrite can write (each
-  group at most the value, the rewrite's own bytes once a row).
+  rewrite naming a group the pattern lacks are refused when planned, as is a pattern past
+  8 KiB compiled or with more groups than a rewrite can name, so a pattern and its match
+  cache, made when the scan opens, hold at most 160 KiB, which the floor counts. Over a
+  dictionary the entries are replaced once a dictionary and the rows keep their ids, so
+  entries that become equal stay apart and grouping goes by value. Over plain rows only the
+  rows the filter keeps are replaced; a batch's buffer is sized for the most the rewrite can
+  write (the value's bytes outside the match and each group named, each at most the match,
+  and the rewrite's own bytes once a row), and a larger batch frees the old buffer before it
+  takes a new one.
   `CASE WHEN p THEN text ELSE 'literal' END` (Q39) takes one `WHEN`, its predicates a
   conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
   (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter

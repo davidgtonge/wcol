@@ -64,6 +64,7 @@ fn a_replacement_writes_within_its_growth() {
         ("(.)", r"\1\1\1"),
         ("a", "longer than a"),
         ("^", r"\0x"),
+        ("(.*)", r"\0\1"),
     ] {
         let mut replace = Replace::new(pattern, replacement).unwrap();
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
@@ -440,4 +441,12 @@ fn a_batch_of_replaced_text_takes_its_bound() {
     assert_eq!(text.bytes.capacity(), most);
     let bound = Computing::bytes_for(&exprs, 2, 0, BYTES.len());
     assert!(bound >= most + 3 * 4 + 2, "{bound}");
+}
+
+#[test]
+fn a_pattern_past_its_bounds_is_refused() {
+    let groups = "(a)".repeat(MAX_GROUPS);
+    assert!(Replace::new(&groups, "\\1").is_err());
+    assert!(Replace::new(&"(a)".repeat(MAX_GROUPS - 1), "\\9").is_ok());
+    assert!(Replace::new("a{1000}b{1000}", "").is_err());
 }

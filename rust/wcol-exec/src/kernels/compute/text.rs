@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use regex_lite::{CaptureLocations, Regex};
+use regex_lite::{CaptureLocations, Regex, RegexBuilder};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::{clear_tail, is_set, words_for};
 use wcol_data::{
@@ -15,6 +15,16 @@ use wcol_data::{
 use wcol_predicate::Predicate;
 
 use crate::kernels::filter::BatchFilter;
+
+/// The most a pattern compiles to, as `regex-lite` counts it: its states, each at least 24
+/// bytes, and their ranges and splits.
+const PATTERN_BYTES: usize = 8 * 1024;
+/// The most groups a pattern has, the match included: those a rewrite can name, `\0` to `\9`.
+const MAX_GROUPS: usize = 10;
+/// The most a compiled pattern holds: [`PATTERN_BYTES`], and its match cache, two sets of its
+/// states holding two slots a group each and a stack of states, at most `(1 + groups) * 4 / 3`
+/// times that.
+pub const REGEX_BYTES: usize = 2 * MAX_GROUPS * PATTERN_BYTES;
 
 /// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
 pub struct Replace {
@@ -32,8 +42,9 @@ enum Part {
 }
 
 /// The most a replacement writes for a value of `len` bytes: `len` times `times`, plus
-/// `text`. Every group the rewrite names is at most the value, and the value's bytes outside
-/// the match are at most the value; the rewrite's own bytes are at most `text`.
+/// `text`. It writes the value's bytes outside the match, each group the rewrite names, at
+/// most the match, and the rewrite's own bytes, at most `text`: so with `n` groups named, at
+/// most `max(1, n)` times the value besides `text`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Growth {
     times: usize,
@@ -46,7 +57,7 @@ impl Growth {
     pub fn of(replacement: &str) -> Self {
         let groups = replacement.bytes().filter(|&b| b == b'\\').count();
         Self {
-            times: 1 + groups,
+            times: groups.max(1),
             text: replacement.len(),
         }
     }
@@ -61,17 +72,30 @@ impl Growth {
 impl Replace {
     /// Compile `pattern` and parse `replacement`. A pattern `regex-lite` cannot compile, or
     /// whose matches could differ from RE2's (`regex-lite` folds ASCII case alone), is an
-    /// error. So is a rewrite naming a group the pattern does not have, or a backslash before
-    /// anything but a digit or a backslash: DuckDB then leaves every value as it is, and a
-    /// replacement that does nothing is refused rather than run.
+    /// error, as is one past [`PATTERN_BYTES`] or [`MAX_GROUPS`], so it holds at most
+    /// [`REGEX_BYTES`]. So is a rewrite naming a group the pattern does not have, or a
+    /// backslash before anything but a digit or a backslash: DuckDB then leaves every value as
+    /// it is, and a replacement that does nothing is refused rather than run. The match cache
+    /// is made here, by a first search, so matching rows allocates nothing.
     pub fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
         if folds_case(pattern) {
             return Err("REGEXP_REPLACE ignoring case: only ASCII case would fold".into());
         }
-        let regex = Regex::new(pattern).map_err(|err| format!("REGEXP_REPLACE pattern: {err}"))?;
+        let regex = RegexBuilder::new(pattern)
+            .size_limit(PATTERN_BYTES)
+            .build()
+            .map_err(|err| format!("REGEXP_REPLACE pattern: {err}"))?;
+        if regex.captures_len() > MAX_GROUPS {
+            return Err(format!(
+                "REGEXP_REPLACE pattern with more than {} groups",
+                MAX_GROUPS - 1
+            ));
+        }
+        let mut locations = regex.capture_locations();
+        regex.captures_read(&mut locations, "");
         Ok(Self {
             rewrite: rewrite(replacement, regex.captures_len())?,
-            locations: regex.capture_locations(),
+            locations,
             regex,
             growth: Growth::of(replacement),
         })
@@ -415,7 +439,7 @@ fn utf8(bytes: &[u8]) -> Result<&str, String> {
 
 /// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`.
 /// Room for `most` is made first: a batch larger than any before takes a new buffer, so its
-/// bytes are never copied.
+/// bytes are never copied, and the old one is freed first, so the two are never held at once.
 fn write_rows(
     offsets: &mut [u32],
     bytes: &mut Vec<u8>,
@@ -426,6 +450,7 @@ fn write_rows(
     u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
     bytes.clear();
     if bytes.capacity() < most {
+        *bytes = Vec::new();
         *bytes = Vec::with_capacity(most);
     }
     offsets[0] = 0;

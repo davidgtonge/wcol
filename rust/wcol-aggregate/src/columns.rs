@@ -22,7 +22,6 @@ use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
 use crate::arena::{self, Arena, Kind, HEAD};
-
 use crate::bytes::le_u64;
 use crate::sketch;
 use crate::table::States;

@@ -131,7 +131,7 @@ async function runSuite(options: {
  * `CounterID = 62` matches one row group of this subset, and row-group pruning reads only that
  * one: one unit is one scan, however many nodes are allowed.
  */
-const ONE_ROW_GROUP = new Set(["Q36", "Q37", "Q38", "Q40", "Q41", "Q42"]);
+const ONE_ROW_GROUP = new Set(["Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42"]);
 
 /** Unbounded GROUP BYs whose exchanged groups pass the JSON answer cap (exports in the ladder). */
 const JSON_TOO_LARGE = new Set(["S7", "S10"]);

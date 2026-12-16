@@ -608,14 +608,16 @@ pub(crate) fn spill(
     }
     let (ids, block) = (&ids[..groups], &mut ws.spill[at..at + room]);
     let mut fill = run::Fill::new(groups, key_bytes);
-    for &id in ids {
-        let (id, row) = (id as usize, &mut ws.record);
-        if shape.sketches > 0 {
-            table.row(id, row);
+    let keys = run::keys_mut(block, shape, fill);
+    let each = ids.iter().map(|&id| id as usize);
+    let key_len = table.put_keys(each, keys.ends, keys.bytes, keys.hashes);
+    debug_assert_eq!(key_len, keys.bytes.len());
+    if shape.sketches > 0 {
+        for &id in ids {
+            table.row(id as usize, &mut ws.record);
+            let sketches = agg::row_sketches(s.aggs(), &ws.record, table.sketches());
+            run::put_sketches(block, shape, &mut fill, sketches);
         }
-        let sketches = agg::row_sketches(s.aggs(), row, table.sketches());
-        let (key, hash) = (table.key(id), table.hash(id));
-        run::put_key(block, shape, &mut fill, key, hash, sketches);
     }
     for c in 0..widths.len() {
         let region = run::column_mut(block, shape, widths, groups, c);

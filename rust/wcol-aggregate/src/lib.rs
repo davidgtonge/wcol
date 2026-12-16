@@ -279,6 +279,10 @@ impl frame::Rows for TableRows<'_> {
             frame::put_words(self.row(i, words).0, &mut out[8 * words * i..]);
         }
     }
+
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        self.table.put_keys(self.ids.clone(), ends, bytes, hashes)
+    }
 }
 
 impl frame::Rows for OutputGroups<'_> {
@@ -314,6 +318,13 @@ impl frame::Rows for OutputGroups<'_> {
         match self {
             OutputGroups::Staged(batch) => batch.put_rows(words, out),
             OutputGroups::Table(rows) => rows.put_rows(words, out),
+        }
+    }
+
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        match self {
+            OutputGroups::Staged(batch) => batch.put_keys(ends, bytes, hashes),
+            OutputGroups::Table(rows) => rows.put_keys(ends, bytes, hashes),
         }
     }
 }

@@ -78,15 +78,26 @@ fn varying_of(shape: Shape, g: &Group) -> usize {
     shape.key_bytes(g.0.len()) + g.2.len()
 }
 
-/// `groups` as a block, keys, hashes and sketches a group at a time and states a column at a
-/// time, as a spill writes one.
+/// `groups` as a block, keys and hashes at once, sketches a group at a time and states a column
+/// at a time, as a spill writes one.
 fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> {
     let n = groups.len();
     let key_bytes = groups.iter().map(|g| shape.key_bytes(g.0.len())).sum();
     let (mut block, mut fill) = (vec![0x5a; room], Fill::new(n, key_bytes));
-    for g in groups {
-        let sketches = core::iter::once(&g.2[..]);
-        put_key(&mut block, shape, &mut fill, &g.0, hash_of(g), sketches);
+    let keys = keys_mut(&mut block, shape, fill);
+    let (mut end, mut ends) = (0, keys.ends.chunks_exact_mut(4));
+    for (g, hash) in groups.iter().zip(keys.hashes.chunks_exact_mut(8)) {
+        keys.bytes[end..][..g.0.len()].copy_from_slice(&g.0);
+        end += g.0.len();
+        if let Some(to) = ends.next() {
+            to.copy_from_slice(&(end as u32).to_le_bytes());
+        }
+        hash.copy_from_slice(&hash_of(g).to_le_bytes());
+    }
+    if shape.sketches > 0 {
+        for g in groups {
+            put_sketches(&mut block, shape, &mut fill, core::iter::once(&g.2[..]));
+        }
     }
     let mut from = 0;
     for (c, &w) in WIDTHS.iter().enumerate() {

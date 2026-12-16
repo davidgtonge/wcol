@@ -30,8 +30,8 @@
 //! header read with another layout's widths; they guard against accidental corruption, not
 //! deliberate tampering.
 //!
-//! A writer lays a block out for the groups it holds ([`Fill`]), puts each one's key, hash and
-//! sketches and each column's values, and [`finish`]es it.
+//! A writer lays a block out for the groups it holds ([`Fill`]), puts their keys and hashes at
+//! once ([`keys_mut`]), each one's sketches and each column's values, and [`finish`]es it.
 //!
 //! A segment is read through one buffer, which holds the header and a longest block. [`next`]
 //! says what the buffer's unread bytes start with: a whole block, the start of one whose rest
@@ -313,14 +313,13 @@ fn sketches_framed(bytes: &[u8], count: usize) -> bool {
     at == bytes.len()
 }
 
-/// A block being written: laid out for `n` groups whose varying keys take `key_bytes`, `put` of
-/// them put so far, their keys `key` bytes and sketches `sketch` bytes long.
+/// A block being written: laid out for `n` groups whose varying keys take `key_bytes`, the
+/// sketches of `put` of them put so far, `sketch` bytes long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fill {
     n: usize,
     key_bytes: usize,
     put: usize,
-    key: usize,
     sketch: usize,
 }
 
@@ -331,40 +330,53 @@ impl Fill {
             n,
             key_bytes,
             put: 0,
-            key: 0,
             sketch: 0,
         }
     }
 }
 
-/// Put the next group of `fill`'s key, its hash and its sketches in `block`; its states are put
-/// a column at a time ([`column_mut`]).
-pub fn put_key<'a>(
+/// The regions of a block that its groups' keys go in, all at once: their bytes end to end in
+/// `bytes`, the keys region for [`Key::Fixed`] keys and the key bytes for varying ones, each
+/// varying key's end in `ends`, the keys region, and their hashes in `hashes`.
+pub struct KeysMut<'b> {
+    pub ends: &'b mut [u8],
+    pub bytes: &'b mut [u8],
+    pub hashes: &'b mut [u8],
+}
+
+/// The regions of `block`, laid out for `fill`'s groups, that their keys go in.
+pub fn keys_mut(block: &mut [u8], shape: Shape, fill: Fill) -> KeysMut<'_> {
+    let a = at(shape, fill.n);
+    let (slots, rest) = block[a.keys..].split_at_mut(a.hashes - a.keys);
+    let (hashes, rest) = rest.split_at_mut(a.columns - a.hashes);
+    match shape.key {
+        Key::Fixed(_) => KeysMut {
+            ends: &mut [],
+            bytes: slots,
+            hashes,
+        },
+        Key::Varies { .. } => KeysMut {
+            ends: slots,
+            bytes: &mut rest[a.var - a.columns..][..fill.key_bytes],
+            hashes,
+        },
+    }
+}
+
+/// Put the next group of `fill`'s sketches in `block`, after its key bytes.
+pub fn put_sketches<'a>(
     block: &mut [u8],
     shape: Shape,
     fill: &mut Fill,
-    key: &[u8],
-    hash: u64,
     sketches: impl Iterator<Item = &'a [u8]>,
 ) {
     let (a, i) = (at(shape, fill.n), fill.put);
-    match shape.key {
-        Key::Fixed(len) => block[a.keys + i * len..][..len].copy_from_slice(key),
-        Key::Varies { .. } => {
-            block[a.var + fill.key..][..key.len()].copy_from_slice(key);
-            fill.key += key.len();
-            block[a.keys + 4 * i..][..4].copy_from_slice(&(fill.key as u32).to_le_bytes());
-        }
+    let from = a.var + fill.key_bytes;
+    for sketch in sketches {
+        block[from + fill.sketch..][..sketch.len()].copy_from_slice(sketch);
+        fill.sketch += sketch.len();
     }
-    block[a.hashes + HASH * i..][..HASH].copy_from_slice(&hash.to_le_bytes());
-    if shape.sketches > 0 {
-        let from = a.var + fill.key_bytes;
-        for sketch in sketches {
-            block[from + fill.sketch..][..sketch.len()].copy_from_slice(sketch);
-            fill.sketch += sketch.len();
-        }
-        block[a.ends + 4 * i..][..4].copy_from_slice(&(fill.sketch as u32).to_le_bytes());
-    }
+    block[a.ends + 4 * i..][..4].copy_from_slice(&(fill.sketch as u32).to_le_bytes());
     fill.put = i + 1;
 }
 

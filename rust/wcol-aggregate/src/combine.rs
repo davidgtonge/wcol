@@ -277,6 +277,11 @@ impl Rows for Run<'_> {
     fn put_rows(&mut self, words: usize, out: &mut [u8]) {
         self.table.put_rows(self.ids, words, out);
     }
+
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        let ids = self.ids.iter().map(|&id| id as usize);
+        self.table.put_keys(ids, ends, bytes, hashes)
+    }
 }
 
 /// How many of `rows`, rows of `forwarded` whose inputs are laid out as `shape`, one Raw frame

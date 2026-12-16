@@ -43,6 +43,7 @@
 use crate::agg::AggError;
 use crate::bytes::{copy_short, le_u64};
 use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
+use crate::frame::put_keyed;
 use crate::pack::{Fixed, Packing};
 use crate::sketch::Arena;
 use crate::{regrow, vec_with, ConfigError, Invalid};
@@ -682,6 +683,23 @@ impl GroupTable {
             "a group of {len}"
         );
         self.states.put_rows(ids, rw, out);
+    }
+
+    /// Groups `ids`' keys as stored and their hashes, as [`crate::frame::put_keyed`] lays them
+    /// out: read a store at a time, so that a packed key's read is inlined. Returns the key
+    /// bytes.
+    pub(crate) fn put_keys(
+        &self,
+        ids: impl Iterator<Item = usize>,
+        ends: &mut [u8],
+        bytes: &mut [u8],
+        hashes: &mut [u8],
+    ) -> usize {
+        let of = &self.keys.hashes;
+        match &self.keys.store {
+            Store::Fixed(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, hashes),
+            Store::Var(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, hashes),
+        }
     }
 
     /// Each group's count in the state whose words start at `word` in a row, with its id, in

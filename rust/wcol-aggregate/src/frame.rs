@@ -304,6 +304,12 @@ pub trait Rows {
     /// Every group's states, `words` of them each as [`Rows::row`] gives them, little-endian
     /// and end to end in `out`: written as they lie, a table's a column at a time.
     fn put_rows(&mut self, words: usize, out: &mut [u8]);
+    /// Every group's key and hash, as [`put_keyed`] writes them, a table's read where they lie
+    /// a store at a time. Returns the key bytes.
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        let keyed = (0..self.count()).map(|i| (self.key(i), self.hash(i)));
+        put_keyed(keyed, ends, bytes, hashes)
+    }
 }
 
 impl<R: Rows + ?Sized> Rows for &mut R {
@@ -325,6 +331,10 @@ impl<R: Rows + ?Sized> Rows for &mut R {
 
     fn put_rows(&mut self, words: usize, out: &mut [u8]) {
         R::put_rows(self, words, out)
+    }
+
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        R::put_keys(self, ends, bytes, hashes)
     }
 }
 
@@ -414,7 +424,9 @@ pub fn encode(
     let flags = if label.ranked { RANKED } else { 0 };
     put_header(p, schema, flags, label, passed, [n, key_len, sketch_bytes]);
     let (row_bytes, rest) = p[HEADER..].split_at_mut(8 * rw * n);
-    let keyed = put_keys(rest, schema, [n, key_len], |i| (rows.key(i), rows.hash(i)));
+    let keyed = put_keys(rest, schema, [n, key_len], |ends, bytes, hashes| {
+        rows.put_keys(ends, bytes, hashes)
+    });
     rows.put_rows(rw, row_bytes);
     if has_sketches(schema) {
         put_sketches(schema, &mut rows, row_bytes, &mut rest[keyed..]);
@@ -471,35 +483,49 @@ fn put_header(
     p[44..48].fill(0);
 }
 
-/// Write `n` keys' hashes, their offsets when a key part is a string, and the keys, `key_bytes`
-/// of them, at the start of `out`, `keyed(i)` being key `i`, as `schema` stores it, and its
-/// hash, each read once. Returns the bytes.
-fn put_keys<'k>(
+/// Lay out `n` keys' hashes, their offsets when a key part is a string, and the keys, `key_bytes`
+/// of them, at the start of `out`, and have `write` put them there ([`put_keyed`]): offsets
+/// past the first, which is 0, keys and hashes, returning the key bytes. Returns the bytes.
+fn put_keys(
     out: &mut [u8],
     schema: &Schema,
     [n, key_bytes]: [usize; 2],
-    keyed: impl Fn(usize) -> (&'k [u8], u64),
+    write: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> usize,
 ) -> usize {
-    let (hash_bytes, rest) = out.split_at_mut(8 * n);
-    let (offset_bytes, rest) = rest.split_at_mut(offsets_bytes(schema, n));
-    let keys = &mut rest[..key_bytes];
-    let mut offsets = offset_bytes.chunks_exact_mut(4);
-    if let Some(first) = offsets.next() {
-        first.fill(0);
-    }
-    let mut end = 0;
-    for (i, hash) in hash_bytes.chunks_exact_mut(8).enumerate() {
-        let (key, h) = keyed(i);
-        hash.copy_from_slice(&h.to_le_bytes());
-        copy_short(&mut keys[end..end + key.len()], key);
+    let (hashes, rest) = out.split_at_mut(8 * n);
+    let (offsets, rest) = rest.split_at_mut(offsets_bytes(schema, n));
+    let ends = match offsets.split_at_mut_checked(4) {
+        Some((first, ends)) => {
+            first.fill(0);
+            ends
+        }
+        None => offsets,
+    };
+    let written = write(ends, &mut rest[..key_bytes], hashes);
+    debug_assert_eq!(written, key_bytes);
+    8 * n + offsets_bytes(schema, n) + key_bytes
+}
+
+/// Put `keyed`'s keys end to end in `bytes`, each one's end after it, a little-endian `u32`, in
+/// `ends` while it has room, and each one's hash, little-endian, in `hashes`: how a frame and a
+/// spill block lay keys out. Returns the key bytes.
+pub(crate) fn put_keyed<'k>(
+    keyed: impl Iterator<Item = (&'k [u8], u64)>,
+    ends: &mut [u8],
+    bytes: &mut [u8],
+    hashes: &mut [u8],
+) -> usize {
+    let (mut end, mut ends) = (0, ends.chunks_exact_mut(4));
+    for ((key, hash), to) in keyed.zip(hashes.chunks_exact_mut(8)) {
+        to.copy_from_slice(&hash.to_le_bytes());
+        copy_short(&mut bytes[end..end + key.len()], key);
         end += key.len();
-        if let Some(offset) = offsets.next() {
-            // Within a payload.
-            offset.copy_from_slice(&(end as u32).to_le_bytes());
+        if let Some(to) = ends.next() {
+            // Within a frame or a block, whose length fits a `u32`.
+            to.copy_from_slice(&(end as u32).to_le_bytes());
         }
     }
-    debug_assert_eq!(end, key_bytes);
-    8 * n + offset_bytes.len() + key_bytes
+    end
 }
 
 /// Write the forwarded rows a Raw frame of `schema` holds at the start of `out`: `counts` are
@@ -519,7 +545,10 @@ pub(crate) fn encode_raw<'k>(
     debug_assert!(len <= MAX_PAYLOAD);
     let p = &mut out[HEADER_BYTES..][..len];
     put_header(p, schema, RAW, Label::NONE, passed, counts);
-    let at = HEADER + put_keys(&mut p[HEADER..], schema, [n, key_bytes], keyed);
+    let keys = |ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]| {
+        put_keyed((0..n).map(keyed), ends, bytes, hashes)
+    };
+    let at = HEADER + put_keys(&mut p[HEADER..], schema, [n, key_bytes], keys);
     let written = inputs(&mut p[at..]);
     debug_assert_eq!(written, input_bytes);
     write_header(out, FrameKind::Partial, len);

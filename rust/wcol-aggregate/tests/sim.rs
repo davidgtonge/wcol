@@ -1493,7 +1493,8 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
         ..Limit::default()
     };
     for pairs in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings] {
-        let snaps = (0..3).map(|_| distinct_snapshot(&mut rng, pairs, 150, 40, 30));
+        let snaps =
+            (0..3).map(|_| distinct_snapshot(&mut rng, pairs, DISTINCT_KINDS.len(), 150, 40, 30));
         let (stream, _) = stream_of(&pairs.schema(), snaps.collect());
         for (groups, limit) in [
             (100_000, Limit::default()),
@@ -2360,9 +2361,8 @@ const DISTINCT_KINDS: [(u8, u32, Agg); 4] = [
     (4, 2, Agg::MinFloat),
 ];
 
-fn distinct_aggs() -> [Agg; 4] {
-    DISTINCT_KINDS.map(|(_, _, agg)| agg)
-}
+/// The COUNT(DISTINCT) alone, as Q4 and Q8: the first of [`DISTINCT_KINDS`].
+const ALONE: usize = 1;
 
 /// What a COUNT(DISTINCT)'s pairs are keyed by: their group's parts, then the counted value.
 #[derive(Clone, Copy, Debug)]
@@ -2387,9 +2387,16 @@ impl Pairs {
     }
 
     fn schema(self) -> Schema {
-        let specs = DISTINCT_KINDS.map(|(kind, column, agg)| AggSpec { kind, column, agg });
+        self.schema_of(DISTINCT_KINDS.len())
+    }
+
+    /// The schema of the first `aggs` of [`DISTINCT_KINDS`].
+    fn schema_of(self, aggs: usize) -> Schema {
+        let specs = DISTINCT_KINDS[..aggs]
+            .iter()
+            .map(|&(kind, column, agg)| AggSpec { kind, column, agg });
         let (parts, floats, strings) = self.wire();
-        Schema::new(parts, floats, strings, specs.to_vec()).unwrap()
+        Schema::new(parts, floats, strings, specs.collect()).unwrap()
     }
 
     /// The keys of the groups the pairs fold into, which a rank's ties are cut by.
@@ -2415,11 +2422,12 @@ impl Pairs {
     }
 }
 
-/// A node's partial of `rows` rows, of `groups` groups and `values` values: one row per pair, as
-/// a scan sends them.
+/// A node's partial of `rows` rows, of `groups` groups and `values` values, of the first `aggs`
+/// of [`DISTINCT_KINDS`]: one row per pair, as a scan sends them.
 fn distinct_snapshot(
     rng: &mut Rng,
     pairs: Pairs,
+    aggs: usize,
     rows: usize,
     groups: usize,
     values: usize,
@@ -2432,14 +2440,20 @@ fn distinct_snapshot(
         let count = 1 + rng.below(4) as u64;
         let v = rng.below(2000) as i64 - 1000;
         let min = [f64::NAN, -0.0, 0.5, v as f64][rng.below(4)];
-        // A COUNT(DISTINCT) counts the rows whose value is not NULL.
-        let distinct = if value.is_some() { count } else { 0 };
-        let stats = vec![
+        // A COUNT(DISTINCT) counts the rows whose value is not NULL. Of grouped pairs, every
+        // eleventh value counted none, as a stat merged from partials that saw none of its
+        // rows; the oracle counts an ungrouped one's values whatever their counts.
+        let distinct = match value {
+            Some(v) if pairs.groups().is_none() || v % 11 != 10 => count,
+            _ => 0,
+        };
+        let mut stats = vec![
             int_stat(distinct, 1),
             int_stat(count, 1),
             int_stat(count, v),
             float_stat(count, min),
         ];
+        stats.truncate(aggs);
         // A node's partial has each key once.
         seen.entry(key.clone())
             .or_insert(PartialGroup { key, stats });
@@ -2451,7 +2465,7 @@ fn distinct_snapshot(
         limit: u32::MAX,
         offset: 0,
         passed_rows: rng.below(1000) as u64,
-        aggs: DISTINCT_KINDS
+        aggs: DISTINCT_KINDS[..aggs]
             .iter()
             .map(|&(kind, column, _)| PartialAggSpec { kind, column })
             .collect(),
@@ -2469,8 +2483,12 @@ fn distinct_oracle(payloads: &[PartialSnapshot]) -> (Summary, u64, usize) {
     let first = snaps.next().unwrap();
     let merged = snaps.fold(first, |acc, s| merge_partial_snapshots(&acc, &s).unwrap());
     let folded = distinct_counts_snapshot(&merged).unwrap();
+    let aggs: Vec<Agg> = DISTINCT_KINDS[..merged.aggs.len()]
+        .iter()
+        .map(|&(_, _, agg)| agg)
+        .collect();
     let mut summary = Summary::new();
-    summarize(&distinct_aggs(), &folded.groups, &mut summary);
+    summarize(&aggs, &folded.groups, &mut summary);
     (summary, folded.passed_rows, merged.groups.len())
 }
 
@@ -2486,16 +2504,18 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
         ties: vec![1, 0],
         having: None,
     };
-    for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings]
+    let shapes = [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings]
         .into_iter()
         .enumerate()
-    {
+        .flat_map(|shape| [(shape, DISTINCT_KINDS.len()), (shape, ALONE)]);
+    for ((seed, pairs), aggs) in shapes {
         let mut rng = Rng(70 + seed as u64);
+        let schema = pairs.schema_of(aggs);
         // Few values and frames from every stream, so each pair is in many inputs and runs,
         // and many groups tie on their distinct count.
         let snaps = |rng: &mut Rng| {
-            let snaps = (0..3).map(|_| distinct_snapshot(rng, pairs, 150, 40, 30));
-            stream_of(&pairs.schema(), snaps.collect())
+            let snaps = (0..3).map(|_| distinct_snapshot(rng, pairs, aggs, 150, 40, 30));
+            stream_of(&schema, snaps.collect())
         };
         let streams: Vec<_> = (0..3).map(|_| snaps(&mut rng)).collect();
         let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
@@ -2508,11 +2528,11 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
         // (groups, io): resident; spilled; spilled into partitions that split.
         for (groups, io) in [(100_000, 64), (300, 7), (40, 1)] {
             for (i, limit) in limits.iter().enumerate() {
-                let mut c = config(pairs.schema(), 3, groups, io);
+                let mut c = config(schema.clone(), 3, groups, io);
                 c.limit = limit.clone();
                 let (out, stats) = run(c, bytes.clone(), i as u64 + 1, 2_000, NEVER).unwrap();
-                let (got, passed, _) = read_output(&pairs.schema(), &out);
-                let case = format!("{pairs:?}, {limit:?}, {groups} groups");
+                let (got, passed, _) = read_output(&schema, &out);
+                let case = format!("{pairs:?}, {aggs} aggregates, {limit:?}, {groups} groups");
                 match pairs.groups() {
                     Some(keys) => assert_top(keys, &got, &all, limit, &case),
                     None => assert_same(&got, &all, &case),
@@ -2522,9 +2542,7 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
                 // Folded counts are stamped with no limit and no offset.
                 let label = (u32::MAX, 0, limit.rank.is_some());
                 assert!(
-                    output_labels(&pairs.schema(), &out)
-                        .iter()
-                        .all(|&l| l == label),
+                    output_labels(&schema, &out).iter().all(|&l| l == label),
                     "{case}"
                 );
             }
@@ -3414,10 +3432,12 @@ fn keys_of_one_hash_split_on_their_second_hash_and_match_the_oracle() {
     }
 }
 
-/// A distinct count: exact, or exact beside an approx_count_distinct.
+/// A distinct count: exact, alone or beside Q9's others, or exact beside an
+/// approx_count_distinct.
 #[derive(Clone, Copy, Debug)]
 enum Distinct {
     Exact(Pairs),
+    Alone(Pairs),
     WithSketch,
 }
 
@@ -3425,6 +3445,7 @@ impl Distinct {
     fn schema(self) -> Schema {
         match self {
             Distinct::Exact(pairs) => pairs.schema(),
+            Distinct::Alone(pairs) => pairs.schema_of(ALONE),
             Distinct::WithSketch => Approx::Pairs.schema(),
         }
     }
@@ -3446,6 +3467,10 @@ impl Distinct {
                         float_stat(1, value.map_or(0.5, |v| v as f64)),
                     ],
                 ),
+                Distinct::Alone(pairs) => (
+                    pairs.key(&mut Rng(a as u64 + 1), a, value),
+                    vec![int_stat(counted, 1)],
+                ),
                 Distinct::WithSketch => (
                     vec![
                         PartialKeyPart::Int(a as i128),
@@ -3459,6 +3484,7 @@ impl Distinct {
         }
         let (aggs, (key_len, key_float_mask, key_string_mask)) = match self {
             Distinct::Exact(pairs) => (DISTINCT_KINDS.to_vec(), pairs.wire()),
+            Distinct::Alone(pairs) => (DISTINCT_KINDS[..ALONE].to_vec(), pairs.wire()),
             Distinct::WithSketch => (Approx::Pairs.kinds(), (2, 0, 0)),
         };
         PartialSnapshot {
@@ -3481,7 +3507,7 @@ impl Distinct {
     /// What the reducer outputs for these partials, folded, and their passed rows.
     fn expect(self, payloads: &[PartialSnapshot]) -> (Summary, u64) {
         match self {
-            Distinct::Exact(_) => {
+            Distinct::Exact(_) | Distinct::Alone(_) => {
                 let (summary, passed, _) = distinct_oracle(payloads);
                 (summary, passed)
             }
@@ -3495,14 +3521,14 @@ impl Distinct {
     /// The keys of the groups pairs fold into, which a rank's ties are cut by.
     fn groups(self) -> Option<Keys> {
         match self {
-            Distinct::Exact(pairs) => pairs.groups(),
+            Distinct::Exact(pairs) | Distinct::Alone(pairs) => pairs.groups(),
             Distinct::WithSketch => None,
         }
     }
 
     fn output(self, out: &[u8]) -> (Summary, u64) {
         match self {
-            Distinct::Exact(_) => {
+            Distinct::Exact(_) | Distinct::Alone(_) => {
                 let (summary, passed, _) = read_output(&self.schema(), out);
                 (summary, passed)
             }
@@ -3556,6 +3582,7 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
     let shapes = [
         Distinct::Exact(Pairs::Numeric),
         Distinct::Exact(Pairs::Strings),
+        Distinct::Alone(Pairs::Numeric),
         Distinct::WithSketch,
     ];
     // The heavy groups rank first; ranked, a reducer outputs the top of each partition.
@@ -3713,8 +3740,14 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
 /// few values in a table of three leave most of the sixteen empty.
 #[test]
 fn an_ungrouped_distinct_count_is_output_once_from_partitions_mostly_empty() {
-    let shape = Distinct::Exact(Pairs::Ungrouped);
-    for values in [4, 5, 7, 11, 20, 400] {
+    let shapes = [
+        Distinct::Exact(Pairs::Ungrouped),
+        Distinct::Alone(Pairs::Ungrouped),
+    ];
+    for (shape, values) in shapes
+        .into_iter()
+        .flat_map(|s| [4, 5, 7, 11, 20, 400].map(|v| (s, v)))
+    {
         for (hashing, hash) in HASHES {
             let snaps = vec![shape.partial(&pairs_of(0, 0..values))];
             let (bytes, payloads) = stream_hashed(&shape.schema(), snaps, hash);
@@ -3722,7 +3755,7 @@ fn an_ungrouped_distinct_count_is_output_once_from_partitions_mostly_empty() {
             let c = config(shape.schema(), 1, 3, 1);
             let (out, stats) = run(c, vec![bytes], values as u64, 2_000, NEVER).unwrap();
             let (got, passed) = shape.output(&out);
-            let case = format!("{values} values, {hashing}: {stats:?}");
+            let case = format!("{shape:?}, {values} values, {hashing}: {stats:?}");
             assert_same(&got, &expect, &case);
             assert_eq!(passed, expect_passed, "{case}");
             assert!(stats.spills > 0, "{case}");

@@ -1222,7 +1222,8 @@ fn output_done(r: &mut Reducer) {
 /// return how many: the run of the folded group's pairs, or, when the pair at `next` is of
 /// another group, none, having put the folded group in the sink's buffer, or sent the buffer
 /// when it does not fit ([`put`]). With no group folded, the pair at `next` starts one, empty.
-/// A pair's contribution merges into it ([`fold::contribute`]).
+/// A pair's contribution merges into it ([`fold::contribute`]); when every aggregate is a
+/// COUNT(DISTINCT), that is adding up its counts' contributions, read from the table's columns.
 ///
 /// A pair folds by its key as stored: its group part is its group's key as the output holds it
 /// ([`Schema::pair_group`]), so a packed pair is never unpacked.
@@ -1251,7 +1252,7 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         g.sketches.clear();
         m.sink.folded = Some(group);
     }
-    let (ws, aggs) = (&mut r.ws, schema.aggs());
+    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), fold::counts_only(schema));
     let mut folded = 0;
     for &id in &ws.order[next..table.len()] {
         let (id, pair) = (id as usize, table.key(id as usize));
@@ -1259,9 +1260,16 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
             Some((g, present)) if g == group && pair[..g] == ws.folded.key[..g] => present,
             _ => break,
         };
-        table.row(id, &mut ws.record);
-        fold::contribute(schema, present, &mut ws.record);
-        merge_into(aggs, &mut ws.folded, &ws.record, table.sketches())?;
+        if counts_only {
+            // Word `a` is aggregate `a`'s count, read where it lies rather than as a row.
+            for (a, count) in ws.folded.row.iter_mut().enumerate() {
+                *count += fold::counted(present, table.count(a, id));
+            }
+        } else {
+            table.row(id, &mut ws.record);
+            fold::contribute(schema, present, &mut ws.record);
+            merge_into(aggs, &mut ws.folded, &ws.record, table.sketches())?;
+        }
         folded += 1;
     }
     Ok(folded)

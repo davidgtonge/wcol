@@ -84,7 +84,8 @@ the final sinks.
      set to 1 when the value is present and the count is above 0, else 0.
    - Adjacent contributions with the same group key merge with `merge_row`, which already sums
      counts and merges the rest. This holds one group (its key and row) in buffers `new`
-     allocates, so `step` still does not allocate.
+     allocates, so `step` still does not allocate. When every aggregate is a distinct count
+     (`counts_only`), the fold adds up each pair's `counted` from the table's columns instead.
 4. **One output path for pairs.** Complete pairs come in key order from the table, resident or
    a partition rebuilt from its spill, walked in `ws.order` as `sort_groups` sorts it. Each step
    `fold_run` folds the run of one group's pairs and feeds the existing `Sink::Counts` and

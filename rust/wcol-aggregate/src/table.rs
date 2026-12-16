@@ -710,6 +710,12 @@ impl GroupTable {
         self.states.each_count(word, self.len, f);
     }
 
+    /// Group `id`'s count in the state whose words start at `word`.
+    pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
+        assert!(id < self.len, "group {id} of {}", self.len);
+        self.states.count(word, id)
+    }
+
     pub(crate) fn states(&self) -> &Columns {
         &self.states
     }

@@ -442,8 +442,9 @@ below are the stage as first built.
     empty, and `update(ids, inputs)` folds each aggregate's raw column values into them
     (`agg::update`: a run of one group's rows folds in registers, and aggregates of one column
     fold it once). Each returns how many leading rows it took. Fewer than all means the table,
-    or its sketch arena, is full: the caller flushes, then gives the rest. `pass(rows)` counts
-    rows that passed the filter; the first frame of each flush carries them.
+    or its held-state arena (sketches, text MIN and MAX), is full: the caller flushes, then
+    gives the rest. `pass(rows)` counts rows that passed the filter; the first frame of each
+    flush carries them.
   - `flush()` puts each group's partition in a counting sort, then `next_frame()` writes one
     frame at a time: `(partition, bytes)`, partitions in order. After the last frame the table
     is empty again.

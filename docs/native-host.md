@@ -674,7 +674,7 @@ row on the subsets, the worst spiller) is the case to measure first.
   | --- | --- |
   | Groups | key offsets and rows, and the hash index, whose size follows the group count |
   | Key bytes | the key arena only; offsets into it stay valid |
-  | Sketch bytes | the sketch arena only; slot offsets into it stay valid |
+  | Sketch bytes | the held-state arena only (sketches, text MIN and MAX); slot offsets into it stay valid |
 
   - Only a group-count growth rebuilds the index, as `retain` already does (`table.rs:238`).
   - The arrays are contiguous (`Box<[T]>`), so a growing array is copied into a larger one.

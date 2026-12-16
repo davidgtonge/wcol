@@ -32,9 +32,9 @@ decisions, the invariants the tests hold, and what is left.
     narrow, the parts would spill each time they meet, and their partition would split to
     the last level. Q13 and Q33 on full hits did exactly that before this was built. Each such
     split widens a column for good, and a column has a few widths, so such splits end.
-  - A table of one group whose sketch arena is full repacks that group in place instead of
+  - A table of one group whose held-state arena is full repacks that group in place instead of
     spilling. A one-group table cannot split, so `sketch_bytes` is at least twice the longest
-  row's sketches.
+  row's held states (sketches and text MIN or MAX values).
 - Tests: every key carrying one hash, numeric and 3,000-byte string keys, splits on the second
   hash and matches the oracle (`keys_of_one_hash_split_on_their_second_hash_and_match_the_oracle`);
   a group's parts summing past their width

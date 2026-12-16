@@ -48,7 +48,7 @@ It compares each query's values with `scripts/speed-gate-baseline.json`.
 | `key_bytes_built`, `keys_hashed` | timed run | 0 |
 | `frame_bytes`: what combiners send to reducers | timed run | 0 |
 | `host_copy_bytes`: the host's copies of reads and inputs | timed run | 0 |
-| `instructions`: the whole process under `valgrind --tool=cachegrind` | one process a query | 1% |
+| `instructions`: the whole process under `valgrind --tool=cachegrind --vex-guest-chase=no` | one process a query | 1% |
 
 - **What fails.** A value fails when it grows past its slack, or when the baseline lacks it. A
   smaller value passes, and the gate lists it.
@@ -80,6 +80,11 @@ it adds runner minutes, not waiting.
   Both are inside their slack, so the counters can be checked, and rewritten, on a Mac.
 - **Instructions.** Cachegrind's counts repeat to about a millionth. For example, Q9 varied by
   about 1,000 instructions in 1.09 billion.
+  - They count only what runs. When valgrind chases conditional branches, its default, it joins
+    `a && b`'s two branches into one block if `b` cannot fault. Cachegrind then counts `b` even
+    when `a` skips it. At 4844a11, a group held in a register instead of on the stack turned one
+    such pair into a joined block, and Q7's count grew 1.9%. Its callgrind count, and its count
+    without chasing, grew 0.01%.
 - **Instructions are CI's.** They come from x86-64 with AVX2, where glibc and `memchr` choose their
   AVX2 code.
   - On arm64, or under qemu's x86 emulation, which has no AVX, the counts differ.

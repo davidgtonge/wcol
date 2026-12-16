@@ -151,9 +151,14 @@ function runBench(bench: string, cases: Case[], wrap: string[] = []) {
   return { reports: ran.stdout.trim().split("\n").map((line) => JSON.parse(line) as Report), stderr: ran.stderr };
 }
 
+/** Cachegrind, counting only what runs. Chasing conditional branches makes it count instructions
+ * that never run: it joins `a && b`'s two branches into one block when `b` cannot fault, and
+ * counts `b` on every row that `a` turns away. Register allocation alone moved Q7 1.9% that way. */
+const CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--vex-guest-chase=no", "--cachegrind-out-file=/dev/null"];
+
 /** The instructions `native_bench` executes for `c`, footer read, counted and timed run all. */
 function instructions(bench: string, c: Case): number {
-  const { reports, stderr } = runBench(bench, [c], ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null"]);
+  const { reports, stderr } = runBench(bench, [c], CACHEGRIND);
   reports.forEach(counters);
   const refs = /I\s+refs:\s+([\d,]+)/.exec(stderr)?.[1];
   assert(refs !== undefined, `${c.name}: no instruction count from cachegrind: ${stderr.slice(-500)}`);

@@ -968,9 +968,8 @@ impl Columns {
     /// is it first compared with the value it would replace: a row's text values are compared
     /// once, unless the arena is nearly full.
     ///
-    /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past
-    /// [`MAX_TEXT`], and `Mismatch` for inputs that are not the
-    /// aggregates'.
+    /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past [`MAX_TEXT`], and
+    /// `Mismatch` for inputs that are not the aggregates'.
     pub(crate) fn update_held(
         &mut self,
         arena: &mut Arena,

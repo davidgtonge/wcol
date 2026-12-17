@@ -1,6 +1,7 @@
 //! The HyperLogLog sketch of `approx_count_distinct`: its encoding, merged in place in its
-//! holder's [`Arena`], and its estimate ([sparse sketches](../docs/sparse-sketches.md)). Precision is fixed at 14 bits (16,384
-//! registers, about 0.8% standard error) so that sketches from any worker merge.
+//! holder's [`Arena`], and its estimate ([sparse sketches](../docs/sparse-sketches.md)).
+//! Precision is fixed at 14 bits (16,384 registers, about 0.8% standard error) so that
+//! sketches from any worker merge.
 //!
 //! A sketch is sparse (tag [`SPARSE`], a `u32` count, then 3-byte `(register u16, rank u8)`
 //! entries sorted by register, at most [`SPARSE_MAX`]) or dense (tag [`DENSE`], then
@@ -12,12 +13,11 @@
 //! and [`merge`] keeps them so.
 //!
 //! A sketch that outgrows its slot moves to a new one, sparse capacities doubling, and the old
-//! slot is abandoned until [`Arena::clear`]. A sparse
-//! slot holds fewer than twice its sketch's entries, and the entries of the slots a sketch
-//! abandoned sum to less than its current slot's. So an arena holds less than four times its
-//! live sketches' bytes, plus each abandoned slot's 5-byte head: [`SLACK`] a sketch. (Doubling
-//! is the best factor for this: `f` gives `f² / (f - 1)`.) Nothing allocates after
-//! [`Arena::new`].
+//! slot is abandoned until [`Arena::clear`]. A sparse slot holds fewer than twice its sketch's
+//! entries, and the entries of the slots a sketch abandoned sum to less than its current
+//! slot's. So an arena holds less than four times its live sketches' bytes, plus each
+//! abandoned slot's 5-byte head: [`SLACK`] a sketch. (Doubling is the best factor for this:
+//! `f` gives `f² / (f - 1)`.) Nothing allocates after [`Arena::new`].
 
 use crate::agg::{MAX_RANK, REGISTERS};
 use crate::arena::{bump, get, room, Arena, Full, Slot};

@@ -185,12 +185,12 @@ pub(crate) fn bump(arena: &mut Arena, len: usize) -> Slot {
     slot
 }
 
-#[cfg(test)]
+// Only a 64-bit target can ask for more than a `u32` reaches.
+#[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn an_arena_past_u32_is_too_large() {
         assert_eq!(
             Arena::new(u32::MAX as usize + 1).map(drop),

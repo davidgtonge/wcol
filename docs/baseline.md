@@ -68,6 +68,10 @@ test code as production:
 | Node with gzip pages | 921,495 | 372,156 | 1,425,000 / 531,000 |
 | Coordinator | 1,491,954 | 593,424 | none |
 
+The node budgets have since been raised, with the user's approval on 2026-12-17, for regex's
+engines in `REGEXP_REPLACE`: to 1,784,000 / 647,000, and 1,829,000 / 676,000 with gzip pages
+(`scripts/build-split-wasm.mjs`).
+
 ## Native bench
 
 Summed over all 33 queries:

@@ -131,10 +131,16 @@ if (which === "node") {
   // gzip (miniz_oxide): 1,377,343 / 512,339.
   // The old engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
   // gzip pages decode with the scanner's decoder only, and zstd pages not at all.
+  //
+  // Then raised with the user's approval on 2026-12-17 for `REGEXP_REPLACE` on regex's engines
+  // in place of regex-lite (regex-automata's NFA, bounded backtracker and PikeVM, with
+  // Unicode's simple case folding, 48,044 / 22,625 of it): measured 1,428,181 / 547,344, gzip
+  // 1,465,178 / 572,600. Each keeps the margin the ceilings before it had over main's build
+  // then (1,104,769 / 424,273, gzip 1,141,705 / 450,067): 24.9% / 18.1%, gzip 24.8% / 18.0%.
   const codecKey = [...features].sort().join(",");
   const ceilings = {
-    "": [1_380_000, 501_000],
-    gzip: [1_425_000, 531_000],
+    "": [1_784_000, 647_000],
+    gzip: [1_829_000, 676_000],
   };
   const [budget, gzipBudget] = ceilings[codecKey];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));

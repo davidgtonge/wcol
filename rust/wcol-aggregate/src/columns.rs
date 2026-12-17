@@ -1129,9 +1129,7 @@ impl Columns {
                         let need = sharing().fold(agg::Need::default(), |need, b| {
                             need.and(agg::Need::of(aggs[b]))
                         });
-                        for (fold, (g, run)) in folds.iter_mut().zip(runs) {
-                            *fold = (*g, agg::fold(input, need, groups, run.clone()));
-                        }
+                        agg::fold(input, need, groups, runs, &mut folds[..n]);
                         for b in sharing() {
                             apply_folds(layout, stores, b, &folds[..n], inputs[b].1)?;
                         }

@@ -670,31 +670,55 @@ impl Need {
     }
 }
 
-/// The [`Ints`] of `input` over a run's `rows`: a column with no integer values counts alone.
-pub(crate) fn fold(input: Input, need: Need, groups: &[u32], rows: Range<usize>) -> Ints {
+/// The [`Ints`] of `input` over each of `runs`, with its group, into `folds`: a column with no
+/// integer values counts alone. The input is matched once for all the runs, as [`by_width!`]
+/// matches a width once for all the rows.
+// Not inlined: inlined into `Columns::update`, the folds ran about 10% slower on Apple silicon
+// (Q2's scan update on full hits), though they executed fewer instructions.
+#[inline(never)]
+pub(crate) fn fold(
+    input: Input,
+    need: Need,
+    groups: &[u32],
+    runs: &[Run],
+    folds: &mut [(usize, Ints)],
+) {
     use Input::*;
-    let groups = &groups[rows.clone()];
     match input {
-        Rows => count_kept(groups, None),
+        Rows => fold_runs(runs, folds, |rows| count_kept(&groups[rows], None)),
         Present(present)
         | Float { present, .. }
         | FloatDict { present, .. }
         | Text { present, .. }
-        | TextDict { present, .. } => count_kept(groups, Some(&present[rows])),
+        | TextDict { present, .. } => fold_runs(runs, folds, |rows| {
+            count_kept(&groups[rows.clone()], Some(&present[rows]))
+        }),
         Int { values, present } => by_width!(IntRows, values, |v| {
-            let v = &v[rows.clone()];
-            fold_needed(need, groups, &present[rows], |i| i64::from(v[i]))
+            fold_runs(runs, folds, |rows| {
+                let v = &v[rows.clone()];
+                let groups = &groups[rows.clone()];
+                fold_needed(need, groups, &present[rows], |i| i64::from(v[i]))
+            })
         }),
         IntDict {
             ids,
             entries,
             present,
-        } => {
-            let ids = &ids[rows.clone()];
-            by_width!(IntEntries, entries, |entry| {
+        } => by_width!(IntEntries, entries, |entry| {
+            fold_runs(runs, folds, |rows| {
+                let ids = &ids[rows.clone()];
+                let groups = &groups[rows.clone()];
                 fold_needed(need, groups, &present[rows], |i| entry(ids[i] as usize))
             })
-        }
+        }),
+    }
+}
+
+/// Each of `runs`' group and `fold` of its rows, into `folds`.
+#[inline(always)]
+fn fold_runs(runs: &[Run], folds: &mut [(usize, Ints)], fold: impl Fn(Range<usize>) -> Ints) {
+    for (out, (g, rows)) in folds.iter_mut().zip(runs) {
+        *out = (*g, fold(rows.clone()));
     }
 }
 

@@ -402,13 +402,13 @@ impl Schema {
 
     /// Aggregates with a held state (a sketch, a text MIN or MAX): each has a trailer entry.
     pub fn sketches(&self) -> usize {
-        agg::held_spans(&self.aggs).count()
+        self.aggs.iter().filter(|agg| agg.held().is_some()).count()
     }
 
     /// Which held states are text ([`run::Shape::texts`]): bit `j` for the `j`th.
     pub(crate) fn texts(&self) -> u32 {
-        let held = agg::held_spans(&self.aggs).enumerate();
-        held.filter(|(_, (kind, _))| *kind == Kind::Text)
+        let held = self.aggs.iter().filter_map(|agg| agg.held()).enumerate();
+        held.filter(|&(_, kind)| kind == Kind::Text)
             .fold(0, |mask, (j, _)| mask | 1 << j)
     }
 

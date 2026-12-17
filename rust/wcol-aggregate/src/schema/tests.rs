@@ -56,6 +56,32 @@ fn invalid_schemas_are_rejected() {
     );
 }
 
+/// A run's shape marks which held states are text, by their order among the held states
+/// ([`run::Shape::texts`]), and a row holds at most three, so the mask never needs more bits:
+/// a fourth does not fit a frame.
+#[test]
+fn held_states_mark_their_texts_and_a_row_holds_at_most_three() {
+    let held = |aggs: &[Agg]| {
+        let kind = |agg| match agg {
+            Agg::MinText => 4,
+            Agg::MaxText => 5,
+            Agg::Sketch => APPROX_DISTINCT,
+            _ => 0,
+        };
+        Schema::new(
+            1,
+            0,
+            0,
+            aggs.iter().map(|&agg| spec(kind(agg), agg)).collect(),
+        )
+    };
+    let s = held(&[Agg::MinText, Agg::Count, Agg::Sketch, Agg::MaxText]).unwrap();
+    assert_eq!((s.sketches(), s.texts()), (3, 0b101));
+    let four = held(&[Agg::Sketch, Agg::MinText, Agg::MaxText, Agg::MaxText]);
+    let too_large = Err(ConfigError::Invalid(Invalid::RowTooLarge));
+    assert_eq!(four.map(drop), too_large);
+}
+
 #[test]
 fn read_key_gives_back_what_put_key_wrote() {
     // GROUP BY (string, int, float), and pairs whose value is a float.

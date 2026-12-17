@@ -970,11 +970,20 @@ exchanges as for any column. Scan wire version 3.
 - A text column is computed from a text column of the table (`kernels/compute/text.rs`).
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's
   RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value
-  itself), with the `regex-lite` crate compiled once when the scan opens. A pattern
-  `regex-lite` cannot compile, the case-insensitive flag (it folds ASCII case alone), and a
+  itself), compiled once when the scan opens into `regex-automata`'s NFA (the engine crate
+  of `regex`), searched by its bounded backtracker, or by its PikeVM for a value longer than
+  the backtracker's 4 KiB visited set holds (a bit a state and byte: 818 bytes for Q28's 40
+  states). `.` and a negated class match a codepoint and `(?i)` folds Unicode's simple case,
+  as in RE2. Built without Unicode's classes, it refuses `\w`, `\d`, `\s` and `\b` (and their
+  negations), which RE2 reads as ASCII and Unicode's classes would read as Unicode: so a
+  pattern runs as RE2 does or is refused, never answered otherwise; `[[:word:]]`,
+  `[[:digit:]]`, `[0-9]` and the like are ASCII in both. A pattern it cannot compile and a
   rewrite naming a group the pattern lacks are refused when planned, as is a pattern past
-  8 KiB compiled or with more groups than a rewrite can name, so a pattern and its match
-  cache, made when the scan opens, hold at most 160 KiB, which the floor counts. Over a
+  16 KiB compiled (at most 1,024 states) or with more groups than a rewrite can name. So a
+  pattern, its PikeVM's cache, the visited set and the backtracker's stack (a frame a bit of
+  the set at most, counted three times as it grows) hold at most about 2 MiB, which the floor
+  counts; `regex` itself sets a 256 KiB visited set, with which one 40 KB value took a 25 MB
+  stack, and keeps a cache a thread, so the scan owns its two caches instead. Over a
   dictionary the entries are replaced once a dictionary and the rows keep their ids, so
   entries that become equal stay apart and grouping goes by value. Over plain rows only the
   rows the filter keeps are replaced, each value once a batch: a row repeating a value copies

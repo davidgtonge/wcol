@@ -458,7 +458,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
                     Replace::new(pattern, replacement).map_err(|_| {
                         PlanError::Unsupported(
-                            "a REGEXP_REPLACE pattern or rewrite regex-lite cannot run as RE2 does",
+                            "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
                         )
                     })?;
                     ColumnExpr::RegexpReplace {
@@ -1176,7 +1176,7 @@ mod tests {
     }
 
     /// `REGEXP_REPLACE` of a table's text column is a text column the scan computes; a
-    /// pattern or rewrite `regex-lite` cannot run as RE2 does is refused.
+    /// pattern or rewrite the scan cannot run as RE2 does is refused.
     #[test]
     fn a_replacement_becomes_a_text_column() {
         let texts = plan(
@@ -1197,7 +1197,7 @@ mod tests {
             "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
-            "SELECT REGEXP_REPLACE(URL, '(?i)a', 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, '\\w', 'b') AS k FROM hits GROUP BY k",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
         }

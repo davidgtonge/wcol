@@ -7,7 +7,11 @@
 
 use std::sync::Arc;
 
-use regex_lite::{CaptureLocations, Regex, RegexBuilder};
+use regex_automata::nfa::thompson::backtrack::{self, BoundedBacktracker};
+use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
+use regex_automata::nfa::thompson::{self, NFA};
+use regex_automata::util::primitives::NonMaxUsize;
+use regex_automata::{Input, PatternID};
 use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::{clear_tail, is_set, words_for};
@@ -18,20 +22,35 @@ use wcol_predicate::Predicate;
 
 use crate::kernels::filter::BatchFilter;
 
-/// The most a pattern compiles to, as `regex-lite` counts it: its states, each at least 24
-/// bytes, and their ranges and splits.
-const PATTERN_BYTES: usize = 8 * 1024;
+/// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
+/// states, each at least 16 bytes on any target, and their transitions. So a pattern has at
+/// most `PATTERN_BYTES / 16` states.
+const PATTERN_BYTES: usize = 16 * 1024;
 /// The most groups a pattern has, the match included: those a rewrite can name, `\0` to `\9`.
 const MAX_GROUPS: usize = 10;
-/// The most a compiled pattern holds: [`PATTERN_BYTES`], and its match cache, two sets of its
-/// states holding two slots a group each and a stack of states, at most `(1 + groups) * 4 / 3`
-/// times that.
-pub const REGEX_BYTES: usize = 2 * MAX_GROUPS * PATTERN_BYTES;
+/// The backtracker's visited set: a bit for each state and position of the value it searches,
+/// so it searches values of up to `8 * VISITED_BYTES / states` bytes (818 for ClickBench Q28's
+/// 40 states) and the PikeVM, whose memory does not grow with the value, the longer ones.
+/// `regex` sets 256 KiB, with which one 40 KB value took a 25 MB stack.
+const VISITED_BYTES: usize = 4 * 1024;
+/// The most a compiled pattern holds. Its NFA, at most [`PATTERN_BYTES`]. The PikeVM's cache:
+/// two sets of states, each 8 bytes and a slot table of 8 bytes a slot (two a group) for each
+/// state, and a stack of at most two 16-byte frames a state, so under 512 bytes a state. The
+/// backtracker's visited set, and its stack of at most a 16-byte frame for each of the set's
+/// bits: a frame holds a union's other branch, itself a state, or a group's old slot, each
+/// pushed at most once a position. A buffer that grows doubles and holds its old one while it
+/// copies, so the backtracker's are counted three times.
+pub const REGEX_BYTES: usize =
+    PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
 
 /// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
 pub struct Replace {
-    regex: Regex,
-    locations: CaptureLocations,
+    backtracker: BoundedBacktracker,
+    backtracker_cache: backtrack::Cache,
+    pikevm: PikeVM,
+    pikevm_cache: pikevm::Cache,
+    /// The match's and its groups' starts and ends, two slots a group.
+    slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
     growth: Growth,
 }
@@ -72,68 +91,88 @@ impl Growth {
 }
 
 impl Replace {
-    /// Compile `pattern` and parse `replacement`. A pattern `regex-lite` cannot compile, or
-    /// whose matches could differ from RE2's (`regex-lite` folds ASCII case alone), is an
-    /// error, as is one past [`PATTERN_BYTES`] or [`MAX_GROUPS`], so it holds at most
+    /// Compile `pattern` and parse `replacement`. A pattern `regex-automata` cannot compile is
+    /// an error, as is one past [`PATTERN_BYTES`] or [`MAX_GROUPS`], so it holds at most
     /// [`REGEX_BYTES`]. So is a rewrite naming a group the pattern does not have, or a
     /// backslash before anything but a digit or a backslash: DuckDB then leaves every value as
-    /// it is, and a replacement that does nothing is refused rather than run. The match cache
-    /// is made here, by a first search, so matching rows allocates nothing.
+    /// it is, and a replacement that does nothing is refused rather than run. Built without
+    /// Unicode's classes, the compiler refuses `\w`, `\d`, `\s` and `\b`, which RE2 reads as
+    /// ASCII and those classes would read as Unicode; `.` matches a codepoint and `(?i)` folds
+    /// Unicode's simple case, as in RE2. The caches are made here; their stacks and the
+    /// backtracker's visited set grow, doubling, to what the longest value searched needs,
+    /// within [`REGEX_BYTES`].
     pub fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
-        if folds_case(pattern) {
-            return Err("REGEXP_REPLACE ignoring case: only ASCII case would fold".into());
-        }
-        let regex = RegexBuilder::new(pattern)
-            .size_limit(PATTERN_BYTES)
-            .build()
-            .map_err(|err| format!("REGEXP_REPLACE pattern: {err}"))?;
-        if regex.captures_len() > MAX_GROUPS {
+        let error = |err: thompson::BuildError| format!("REGEXP_REPLACE pattern: {err}");
+        let nfa = NFA::compiler()
+            .configure(thompson::Config::new().nfa_size_limit(Some(PATTERN_BYTES)))
+            .build(pattern)
+            .map_err(error)?;
+        let groups = nfa.group_info().group_len(PatternID::ZERO);
+        if groups > MAX_GROUPS {
             return Err(format!(
                 "REGEXP_REPLACE pattern with more than {} groups",
                 MAX_GROUPS - 1
             ));
         }
-        let mut locations = regex.capture_locations();
-        regex.captures_read(&mut locations, "");
+        let backtracker = BoundedBacktracker::builder()
+            .configure(backtrack::Config::new().visited_capacity(VISITED_BYTES))
+            .build_from_nfa(nfa.clone())
+            .map_err(error)?;
+        let pikevm = PikeVM::new_from_nfa(nfa.clone()).map_err(error)?;
         Ok(Self {
-            rewrite: rewrite(replacement, regex.captures_len())?,
-            locations,
-            regex,
+            backtracker_cache: backtracker.create_cache(),
+            backtracker,
+            pikevm_cache: pikevm.create_cache(),
+            pikevm,
+            slots: vec![None; nfa.group_info().slot_len()].into(),
+            rewrite: rewrite(replacement, groups)?,
             growth: Growth::of(replacement),
         })
+    }
+
+    /// Where the first match in `value` lies, if any; `slots` then hold its groups.
+    fn find(&mut self, value: &str) -> Option<(usize, usize)> {
+        let input = Input::new(value);
+        let found = if value.len() <= self.backtracker.max_haystack_len() {
+            self.backtracker
+                .try_search_slots(&mut self.backtracker_cache, &input, &mut self.slots)
+                .expect("the backtracker searches a value up to its max_haystack_len")
+        } else {
+            self.pikevm
+                .search_slots(&mut self.pikevm_cache, &input, &mut self.slots)
+        };
+        found.and_then(|_| self.group(0))
+    }
+
+    /// Where group `group` of the last match lies in its value: none if the match leaves it
+    /// out.
+    fn group(&self, group: usize) -> Option<(usize, usize)> {
+        let start = self.slots[2 * group]?;
+        let end = self.slots[2 * group + 1]?;
+        Some((start.get(), end.get()))
     }
 
     /// `value` with its first match replaced, onto `out`; `value` itself when none matches.
     fn replace_into(&mut self, value: &str, out: &mut Vec<u8>) {
         let bytes = value.as_bytes();
-        let Some(found) = self.regex.captures_read(&mut self.locations, value) else {
+        let Some((start, end)) = self.find(value) else {
             out.extend_from_slice(bytes);
             return;
         };
-        out.extend_from_slice(&bytes[..found.start()]);
+        out.extend_from_slice(&bytes[..start]);
         for part in &self.rewrite {
             match *part {
                 Part::Text(ref text) => out.extend_from_slice(text),
                 // A group the match leaves out is empty.
                 Part::Group(group) => {
-                    if let Some((start, end)) = self.locations.get(group) {
+                    if let Some((start, end)) = self.group(group) {
                         out.extend_from_slice(&bytes[start..end]);
                     }
                 }
             }
         }
-        out.extend_from_slice(&bytes[found.end()..]);
+        out.extend_from_slice(&bytes[end..]);
     }
-}
-
-/// Whether `pattern` sets the case-insensitive flag: `(?i)`, or `i` among other flags.
-fn folds_case(pattern: &str) -> bool {
-    pattern.match_indices("(?").any(|(at, _)| {
-        pattern[at + 2..]
-            .bytes()
-            .take_while(|b| b.is_ascii_alphabetic())
-            .any(|b| b == b'i')
-    })
 }
 
 /// `replacement` as RE2 reads a rewrite: `\0` to `\9` name the match and its groups, of which
@@ -214,7 +253,8 @@ impl Case {
 }
 
 enum Rule {
-    Replace(Replace),
+    /// Boxed: its two engines and their caches are several times a `Case`.
+    Replace(Box<Replace>),
     Case(Case),
 }
 
@@ -268,7 +308,12 @@ impl Text {
     pub fn replace(pattern: &str, replacement: &str, batch_rows: usize) -> Result<Self, String> {
         let replace = Replace::new(pattern, replacement)?;
         let seen = seen_slots(batch_rows);
-        Ok(Self::with(Rule::Replace(replace), batch_rows, 0, seen))
+        Ok(Self::with(
+            Rule::Replace(Box::new(replace)),
+            batch_rows,
+            0,
+            seen,
+        ))
     }
 
     /// `CASE`, its predicates on `catalog`'s columns.

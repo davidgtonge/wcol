@@ -50,10 +50,74 @@ fn a_rewrite_names_groups_the_pattern_has() {
     }
     assert!(Replace::new("(", "").is_err());
     assert!(Replace::new(r"\pL", "").is_err());
-    // `regex-lite` folds ASCII case alone, where RE2 folds Unicode's.
-    assert!(Replace::new("(?i)é", "").is_err());
-    assert!(Replace::new("(?si:a)", "").is_err());
     assert!(Replace::new("(?s)a", "").is_ok());
+}
+
+/// RE2 reads `\w`, `\d`, `\s` and `\b` as ASCII, where `regex-automata` with Unicode's
+/// classes would read them as Unicode (`\w` on `é`): built without them, it refuses each.
+#[test]
+fn perl_classes_are_refused_rather_than_read_as_unicode() {
+    for pattern in [r"\w", r"\d", r"\s", r"\b", r"\W", r"a\B"] {
+        assert!(Replace::new(pattern, "").is_err(), "accepted {pattern}");
+    }
+    // Their ASCII spellings run, as RE2's do.
+    assert_eq!(replaced_text("[[:word:]]", "X", "éa"), "éX");
+    assert_eq!(replaced_text("[0-9]", "X", "٣3"), "٣X");
+}
+
+/// `.` and a negated class match a codepoint, as in RE2, never part of one.
+#[test]
+fn a_dot_matches_a_codepoint() {
+    assert_eq!(replaced_text("^.", "X", "é!"), "X!");
+    assert_eq!(replaced_text("^..$", "X", "éa"), "X");
+    assert_eq!(replaced_text("^[^/]", "X", "яa/"), "Xa/");
+}
+
+/// `(?i)` folds Unicode's simple case, as RE2 does: the Kelvin sign is a `k`, a final sigma
+/// a `Σ`.
+#[test]
+fn ignoring_case_folds_unicode_simple_case() {
+    assert_eq!(replaced_text("(?i)b", "X", "ABC"), "AXC");
+    assert_eq!(replaced_text("(?i)k", "X", "\u{212A}"), "X");
+    assert_eq!(replaced_text("(?i)Σ", "X", "ς"), "X");
+    assert_eq!(replaced_text("(?i)é", "X", "É"), "X");
+    assert_eq!(replaced_text("(?si:a.)", "X", "A\n"), "X");
+}
+
+/// A value longer than the backtracker's visited set holds goes to the PikeVM, with the same
+/// match.
+#[test]
+fn a_long_value_matches_as_a_short_one_does() {
+    let mut replace = Replace::new(HOST, r"\1").unwrap();
+    let longest = replace.backtracker.max_haystack_len();
+    for len in [longest - 1, longest, longest + 1, 8 * longest] {
+        let value = format!("https://www.example.com/{}", "a".repeat(len - 24));
+        assert_eq!(value.len(), len);
+        let mut out = Vec::new();
+        replace.replace_into(&value, &mut out);
+        assert_eq!(out, b"example.com", "{len}");
+    }
+}
+
+/// What [`REGEX_BYTES`] counts on: at most `PATTERN_BYTES / 16` states, a visited set within
+/// [`VISITED_BYTES`] that takes values up to `8 * VISITED_BYTES / states` bytes, and a PikeVM
+/// cache within 512 bytes a state, for patterns heavy in groups and branches.
+#[test]
+fn a_pattern_holds_within_its_bound() {
+    assert!(Replace::new(".{100}", "").is_err());
+    for pattern in [HOST, "((a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*z", "(?:a?){40}z"] {
+        let mut replace = Replace::new(pattern, "").unwrap();
+        let states = replace.backtracker.get_nfa().states().len();
+        assert!(states <= PATTERN_BYTES / 16, "{pattern}");
+        let longest = replace.backtracker.max_haystack_len();
+        assert_eq!(longest, 8 * VISITED_BYTES / states - 1, "{pattern}");
+        for len in [longest, 4 * longest] {
+            assert_eq!(replace.find(&"a".repeat(len)), None);
+            // With no match the stack is empty: the visited set alone.
+            assert!(replace.backtracker_cache.memory_usage() <= VISITED_BYTES);
+            assert!(replace.pikevm_cache.memory_usage() <= 512 * states);
+        }
+    }
 }
 
 /// A replacement writes no more than its bound for any value, which a batch's room counts on.

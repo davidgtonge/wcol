@@ -115,6 +115,9 @@ pub(crate) struct Layout {
     /// The aggregates whose count is the shared column, the first feeding it: empty unless two
     /// or more integer aggregates count exactly COUNT(*)'s rows.
     shared: Vec<usize>,
+    /// The aggregates with a held state, in order: each one's index, column and kind, which
+    /// [`Columns::update_held`] visits on every row.
+    held: Vec<(usize, usize, Kind)>,
 }
 
 impl Layout {
@@ -161,10 +164,16 @@ impl Layout {
                 },
             });
         }
+        let held = aggs.iter().zip(&places).enumerate();
+        let held = held.filter_map(|(a, (agg, &place))| match (place, agg.held()) {
+            (Place::Words(c), Some(kind)) => Some((a, c, kind)),
+            _ => None,
+        });
         Self {
             aggs: aggs.to_vec(),
             ops,
             feeds,
+            held: held.collect(),
             places,
             at,
             shared,
@@ -203,7 +212,10 @@ impl Layout {
     pub(crate) fn heap_bytes(&self) -> usize {
         let column = size_of::<Op>() + size_of::<usize>() + size_of::<Store>();
         let agg = size_of::<Agg>() + size_of::<Place>() + size_of::<usize>();
-        self.ops.len() * column + self.aggs.len() * agg + self.shared.len() * size_of::<usize>()
+        self.ops.len() * column
+            + self.aggs.len() * agg
+            + self.shared.len() * size_of::<usize>()
+            + self.held.len() * size_of::<(usize, usize, Kind)>()
     }
 
     /// Whether aggregate `a` adds to its count column: it has one of its own, or feeds the
@@ -968,11 +980,8 @@ impl Columns {
         let (layout, stores) = (&self.layout, &mut self.stores);
         agg::check_inputs(&layout.aggs, inputs)?;
         let held = || {
-            let each = layout.places.iter().zip(&layout.aggs).zip(inputs);
-            each.filter_map(|((&place, &agg), &(input, _))| match (place, agg.held()) {
-                (Place::Words(c), Some(kind)) => Some((c, agg, kind, input)),
-                _ => None,
-            })
+            let each = layout.held.iter();
+            each.map(|&(a, c, kind)| (c, layout.aggs[a], kind, inputs[a].0))
         };
         for (i, &g) in groups.iter().enumerate() {
             if g == NO_GROUP {

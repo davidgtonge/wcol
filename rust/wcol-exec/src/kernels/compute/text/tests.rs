@@ -368,6 +368,65 @@ fn a_replacement_writes_plain_rows() {
     assert_eq!(got(&mut computing), [s(""), s(""), None, s(""), s("c.net")]);
 }
 
+/// Plain rows that repeat a value copy what its first row wrote: in a batch of few values,
+/// each row is what replacing it alone writes, whichever rows the filter keeps or are NULL,
+/// and a row the filter drops is no value's first.
+#[test]
+fn a_replacement_copies_what_a_repeated_value_wrote() {
+    let values = [
+        "http://www.a.com/x",
+        "https://b.org/y",
+        "no-host",
+        "http://c.net/",
+        "",
+    ];
+    let rows = 64;
+    let at = |row: usize| (row * 7 + row / 5) % values.len();
+    let mut offsets = vec![0u32];
+    let mut bytes = Vec::new();
+    for row in 0..rows {
+        bytes.extend_from_slice(values[at(row)].as_bytes());
+        offsets.push(bytes.len() as u32);
+    }
+    let nulls: Vec<u8> = (0..rows).map(|row| u8::from(row % 9 != 4)).collect();
+    let columns = [WcolColumn::Utf8 {
+        column: 0,
+        offsets: &offsets,
+        lengths: None,
+        bytes: &bytes,
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: rows,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut computing = Computing::open(&[replace_host()], &catalog(), |id| id == 0, rows).unwrap();
+    // The filter drops each value's first row, and then keeps every other row.
+    let kept = |row: usize| (0..row).any(|before| at(before) == at(row)) && row % 2 == 1;
+    let mut words = vec![0u32; rows.div_ceil(32)];
+    for row in (0..rows).filter(|&row| kept(row)) {
+        words[row / 32] |= 1 << (row % 32);
+    }
+    for selected in [None, Some(&words[..])] {
+        computing.fill(&batch, selected).unwrap();
+        let got = computing
+            .with(&batch, |lent| Ok(strings(&lent.columns[1])))
+            .unwrap();
+        let want: Vec<Option<String>> = (0..rows)
+            .map(|row| {
+                let value = values[at(row)];
+                let replaced = match selected {
+                    Some(_) if !kept(row) => String::new(),
+                    _ => replaced_text(HOST, r"\1", value),
+                };
+                (nulls[row] != 0).then_some(replaced)
+            })
+            .collect();
+        assert_eq!(got, want, "{selected:?}");
+    }
+}
+
 /// A dictionary's entries are replaced once a dictionary, the rows keeping their ids and
 /// nulls, so entries that become equal stay apart.
 #[test]

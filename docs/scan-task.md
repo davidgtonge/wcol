@@ -977,10 +977,13 @@ exchanges as for any column. Scan wire version 3.
   cache, made when the scan opens, hold at most 160 KiB, which the floor counts. Over a
   dictionary the entries are replaced once a dictionary and the rows keep their ids, so
   entries that become equal stay apart and grouping goes by value. Over plain rows only the
-  rows the filter keeps are replaced; a batch's buffer is sized for the most the rewrite can
-  write (the value's bytes outside the match and each group named, each at most the match,
-  and the rewrite's own bytes once a row), and a larger batch frees the old buffer before it
-  takes a new one.
+  rows the filter keeps are replaced, each value once a batch: a row repeating a value copies
+  what the value's first row wrote, found by hash in a table of twice the batch's rows that
+  the floor counts (on full hits about a third of Q28's kept rows are a value's first in
+  their batch, and matching was four fifths of its time). A batch's buffer is sized for the
+  most the rewrite can write (the value's bytes outside the match and each group named, each
+  at most the match, and the rewrite's own bytes once a row), and a larger batch frees the
+  old buffer before it takes a new one.
   `CASE WHEN p THEN text ELSE 'literal' END` (Q39) takes one `WHEN`, its predicates a
   conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
   (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter

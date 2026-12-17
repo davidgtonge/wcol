@@ -2,11 +2,13 @@
 //! opens. A dictionary column's rows keep a dictionary: a replacement is applied once an
 //! entry, the rows keeping their ids, and a `CASE` adds its `ELSE` as one more entry and picks
 //! each row's id. Plain rows are written, a batch at a time, into buffers that are sized once
-//! a batch for the most it can write, so no row grows them.
+//! a batch for the most it can write, so no row grows them; a replacement runs once on each
+//! value a batch's plain rows repeat, and the later rows copy what it wrote.
 
 use std::sync::Arc;
 
 use regex_lite::{CaptureLocations, Regex, RegexBuilder};
+use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::{clear_tail, is_set, words_for};
 use wcol_data::{
@@ -224,6 +226,8 @@ pub struct Text {
     bytes: Vec<u8>,
     /// A `CASE` over a dictionary: each row's id in the dictionary it derives.
     ids: Vec<u32>,
+    /// A replacement's plain rows: the first row of each value in the batch ([`first_seen`]).
+    seen: Vec<u32>,
     held: Held,
 }
 
@@ -263,7 +267,8 @@ impl Text {
     /// `REGEXP_REPLACE(.., pattern, replacement)` over batches of up to `batch_rows` rows.
     pub fn replace(pattern: &str, replacement: &str, batch_rows: usize) -> Result<Self, String> {
         let replace = Replace::new(pattern, replacement)?;
-        Ok(Self::with(Rule::Replace(replace), batch_rows, 0))
+        let seen = seen_slots(batch_rows);
+        Ok(Self::with(Rule::Replace(replace), batch_rows, 0, seen))
     }
 
     /// `CASE`, its predicates on `catalog`'s columns.
@@ -280,15 +285,16 @@ impl Text {
             mask: vec![0; words_for(batch_rows)],
             otherwise: otherwise.map(|text| text.as_bytes().into()),
         };
-        Ok(Self::with(Rule::Case(case), batch_rows, batch_rows))
+        Ok(Self::with(Rule::Case(case), batch_rows, batch_rows, 0))
     }
 
-    fn with(rule: Rule, batch_rows: usize, ids: usize) -> Self {
+    fn with(rule: Rule, batch_rows: usize, ids: usize, seen: usize) -> Self {
         Self {
             rule,
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::new(),
             ids: vec![0; ids],
+            seen: vec![0; seen],
             held: Held::Plain,
         }
     }
@@ -385,14 +391,23 @@ impl Text {
                         let most = len
                             .and_then(|len| replace.growth.most(len, rows))
                             .ok_or("a batch's replaced text past memory")?;
+                        let seen = &mut self.seen;
+                        seen.fill(0);
                         write_rows(
                             &mut self.offsets,
                             &mut self.bytes,
                             rows,
                             most,
-                            |row, out| {
-                                if keep(row) {
-                                    replace.replace_into(utf8(span(row))?, out);
+                            |row, out, ends| {
+                                if !keep(row) {
+                                    return Ok(());
+                                }
+                                let value = span(row);
+                                match first_seen(seen, value, row, span) {
+                                    Some(first) => out.extend_from_within(
+                                        ends[first] as usize..ends[first + 1] as usize,
+                                    ),
+                                    None => replace.replace_into(utf8(value)?, out),
                                 }
                                 Ok(())
                             },
@@ -412,7 +427,7 @@ impl Text {
                             &mut self.bytes,
                             rows,
                             most,
-                            |row, out| {
+                            |row, out, _| {
                                 out.extend_from_slice(value(row));
                                 Ok(())
                             },
@@ -437,15 +452,16 @@ fn utf8(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|_| "REGEXP_REPLACE of text that is not UTF-8".into())
 }
 
-/// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`.
-/// Room for `most` is made first: a batch larger than any before takes a new buffer, so its
-/// bytes are never copied, and the old one is freed first, so the two are never held at once.
+/// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`:
+/// `write` has the offsets of the rows before it. Room for `most` is made first: a batch
+/// larger than any before takes a new buffer, so its bytes are never copied, and the old one
+/// is freed first, so the two are never held at once.
 fn write_rows(
     offsets: &mut [u32],
     bytes: &mut Vec<u8>,
     rows: usize,
     most: usize,
-    mut write: impl FnMut(usize, &mut Vec<u8>) -> Result<(), String>,
+    mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> Result<(), String>,
 ) -> Result<(), String> {
     u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
     bytes.clear();
@@ -455,11 +471,47 @@ fn write_rows(
     }
     offsets[0] = 0;
     for row in 0..rows {
-        write(row, bytes)?;
+        let (ends, next) = offsets.split_at_mut(row + 1);
+        write(row, bytes, ends)?;
         // At most `most`, which fits a u32.
-        offsets[row + 1] = bytes.len() as u32;
+        next[0] = bytes.len() as u32;
     }
     Ok(())
+}
+
+/// The slots of a table of the first rows of each value in batches of `batch_rows` rows: at
+/// least twice the rows, so a probe ends soon, and a power of two.
+fn seen_slots(batch_rows: usize) -> usize {
+    (2 * batch_rows).next_power_of_two()
+}
+
+/// Bytes [`first_seen`]'s table takes for batches of `batch_rows` rows.
+pub fn seen_bytes(batch_rows: usize) -> usize {
+    seen_slots(batch_rows) * size_of::<u32>()
+}
+
+/// The first row before `row` of the batch whose value, as `span` gives it, is `value`; else
+/// `None`, and `row` is `value`'s first. `seen` is [`seen_slots`] for the batch's rows, empty
+/// (0) or a first row plus one, by the value's hash and then the next slots in turn.
+fn first_seen<'a>(
+    seen: &mut [u32],
+    value: &[u8],
+    row: usize,
+    span: impl Fn(usize) -> &'a [u8],
+) -> Option<usize> {
+    let mask = seen.len() - 1;
+    let mut at = Fold::START.string(value).finish() as usize & mask;
+    loop {
+        match seen[at] as usize {
+            0 => {
+                // A batch's rows fit the offsets' u32.
+                seen[at] = row as u32 + 1;
+                return None;
+            }
+            first if span(first - 1) == value => return Some(first - 1),
+            _ => at = (at + 1) & mask,
+        }
+    }
 }
 
 /// `entries`, each replaced, as dictionary entries.

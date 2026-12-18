@@ -252,7 +252,7 @@
     "reserved_peak_bytes": 31475732,
     "grants": 28,
     "refusals": 0,
-    "spilled_bytes": 7423058,
+    "spilled_bytes": 7423370,
     "spill_runs": 36,
     "partitions_rebuilt": 64,
     "spill_read_bytes": 13036288,

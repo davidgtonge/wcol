@@ -181,7 +181,7 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
 
 /// Row groups 0..3 of planned columns 0 and 1, column 1's footer bounds 10..=19, none, and
 /// 30..=39: a bound on it passes over a row group only where its bounds leave no row. Until
-/// the first bound, the scan queues one row group at a time.
+/// the first bound, the scan fills the scanner's room to one row group.
 #[test]
 fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
     let chunk = |column, int_range| IngestGroupChunk {
@@ -214,10 +214,14 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         |skipping: &Skipping| -> Vec<usize> { (0..3).filter(|&g| skipping.excludes(g)).collect() };
     let none: Vec<usize> = Vec::new();
     assert_eq!(excluded(&skipping), none, "no bound yet");
-    assert!(skipping.holds(7, 1), "one row group queued, and read");
-    assert!(!skipping.holds(8, 1) && !skipping.holds(7, 0));
+    assert_eq!(
+        (skipping.room(8), skipping.room(7)),
+        (1, 0),
+        "one row group queued until the first bound"
+    );
     skipping.bound = Some(at_most(35));
-    assert!(!skipping.holds(7, 1));
+    skipping.awaiting = false;
+    assert_eq!(skipping.room(7), 7);
     assert_eq!(excluded(&skipping), none);
     skipping.bound = Some(at_most(25));
     assert_eq!(excluded(&skipping), vec![2]);
@@ -245,6 +249,6 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         })
         .collect();
     let unbounded = Skipping::new(&unbounded_groups, &[4], 8);
-    assert!(unbounded.ranges.is_empty() && !unbounded.holds(7, 1));
+    assert!(unbounded.ranges.is_empty() && unbounded.room(7) == 7);
     assert_eq!(skipping_bytes(&unbounded_groups, 1), 0);
 }

@@ -82,6 +82,9 @@ struct Skipping {
     columns: usize,
     /// The scanner's room with no row group queued.
     window: usize,
+    /// Whether the scan awaits its first bound ([`Skipping::room`]): until one is given, or
+    /// the scanner ends its row group queued without one. Never where no chunk has bounds.
+    awaiting: bool,
 }
 
 impl Skipping {
@@ -99,19 +102,23 @@ impl Skipping {
         };
         Self {
             bound: None,
+            awaiting: !ranges.is_empty(),
             ranges,
             columns: columns.len(),
             window,
         }
     }
 
-    /// Whether to leave the scanner's ask for `room` row groups open, with `reading` reads in
-    /// flight: a scan that may pass over row groups queues one until its first bound, which then
-    /// passes over the rest at hand, where the scanner's window of them would be read whatever
-    /// the bound. Only while a read is in flight: the room asked for goes stale once the
-    /// scanner ends its row group, and a scanner with nothing to read waits for the answer.
-    fn holds(&self, room: usize, reading: usize) -> bool {
-        self.bound.is_none() && !self.ranges.is_empty() && room < self.window && reading > 0
+    /// How much of the scanner's `room` the scan fills: while it awaits its first bound, all
+    /// but `window - 1`, so that one row group is queued at a time, and the bound it gives
+    /// passes over the rest unread rather than after a window of them. None leaves the ask
+    /// open. A room asked for only grows as the scanner ends row groups, so it never
+    /// overfills.
+    fn room(&self, room: usize) -> usize {
+        match self.awaiting {
+            true => room.saturating_sub(self.window.saturating_sub(1)),
+            false => room,
+        }
     }
 
     /// Whether the bound passes no row of footer row group `g`, by its column's footer bounds.
@@ -205,8 +212,8 @@ enum Answer {
     Give(usize),
     NoMore,
     Claim,
-    /// Leave the ask open until the claim in flight is answered, or a bound is given
-    /// ([`Skipping::holds`]).
+    /// Leave the ask open until the claim in flight is answered, or while a row group is
+    /// queued for the first bound ([`Skipping::room`]).
     Hold,
 }
 
@@ -321,6 +328,7 @@ impl ParquetScan {
     /// scanner whose column's footer bounds it leaves no row of.
     pub fn bound(&mut self, bound: Predicate) {
         self.skipping.bound = Some(bound.clone());
+        self.skipping.awaiting = false;
         self.scanner.bound(bound);
     }
 
@@ -410,9 +418,16 @@ impl ParquetScan {
             }
             Action::Wait => {
                 let more = more(self.claims.as_ref());
-                let answerable = self.asked.is_some_and(|room| {
-                    !self.skipping.holds(room, self.reads.len())
-                        && answer(room, self.ready.len(), more) != Answer::Hold
+                let room = self.asked.map(|room| self.skipping.room(room));
+                let idle = self.finished.is_empty() && self.reads.is_empty();
+                if room == Some(0) && idle && more != More::Claiming {
+                    // The scanner ended the row group it had queued with no bound from it, so
+                    // the scan reads on as one without bounds.
+                    self.skipping.awaiting = false;
+                    return Ok(Next::Stepped);
+                }
+                let answerable = room.is_some_and(|room| {
+                    room > 0 && answer(room, self.ready.len(), more) != Answer::Hold
                 });
                 if !self.finished.is_empty() || answerable {
                     Ok(Next::Stepped)
@@ -441,11 +456,10 @@ impl ParquetScan {
     }
 
     fn answer(&self) -> Option<Answer> {
-        let room = self.asked?;
-        if self.skipping.holds(room, self.reads.len()) {
-            return Some(Answer::Hold);
+        match self.skipping.room(self.asked?) {
+            0 => Some(Answer::Hold),
+            room => Some(answer(room, self.ready.len(), more(self.claims.as_ref()))),
         }
-        Some(answer(room, self.ready.len(), more(self.claims.as_ref())))
     }
 
     /// The answer to the scanner's ask, once the row groups at hand that the bound excludes

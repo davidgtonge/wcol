@@ -152,8 +152,9 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
     the root has the slot after them.
-- **Prior art:** the container reducer (`wcol-reducer-server/src/main.rs`) feeds its inputs
-  through `std::sync::mpsc::sync_channel`.
+- **The container reducer** (`wcol-reducer-server`) is this host with one task: its reducer
+  runs alone on the threaded executor (`run_native::alone`), every edge crossing to a scan or
+  to its Durable Object, and its HTTP routes are the transport that moves them.
 - **Features:** `wcol-exec`, `wcol-plan` and `wcol` each have a `native` feature, which the
   Wasm builds leave off.
 
@@ -469,7 +470,7 @@ fail first at an end gone (`Slot::take_task`,
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
   the reducer's writes is a part, and there is no 5 MiB part buffer, which R2's equal parts
-  need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers and the reducer server pass). Tested
+  need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
   by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`
   and `a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part`.
   - A run has one temporary directory, `wcol-native-spill-<pid>-<n>` under `TMPDIR`

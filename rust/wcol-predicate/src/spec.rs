@@ -116,4 +116,79 @@ impl Predicate {
             | Self::Like { column: c, .. } => *c = column,
         }
     }
+
+    /// Whether a value in `[min, max]` may pass: `false` only where none can, so that rows
+    /// whose column a footer bounds by them are skipped unread. A NULL passes no predicate this
+    /// says `false` of. Only integer comparisons and `IN` lists of integers say `false`.
+    pub fn may_pass_int_range(&self, min: i64, max: i64) -> bool {
+        match self {
+            Self::Compare {
+                op,
+                value: Literal::Int(value),
+                ..
+            } => {
+                let value = *value;
+                match op {
+                    CmpOp::Eq => min <= value && value <= max,
+                    CmpOp::NotEq => !(min == value && max == value),
+                    CmpOp::Lt => min < value,
+                    CmpOp::LtEq => min <= value,
+                    CmpOp::Gt => max > value,
+                    CmpOp::GtEq => max >= value,
+                }
+            }
+            Self::In {
+                values,
+                negated: false,
+                ..
+            } => values
+                .iter()
+                .any(|value| !matches!(value, Literal::Int(value) if !(min..=max).contains(value))),
+            Self::Compare { .. } | Self::In { .. } | Self::Like { .. } => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare(op: CmpOp, value: i64) -> Predicate {
+        Predicate::Compare {
+            column: 0,
+            op,
+            value: Literal::Int(value),
+        }
+    }
+
+    #[test]
+    fn an_int_range_fails_only_predicates_no_value_in_it_passes() {
+        let may = |predicate: Predicate| predicate.may_pass_int_range(4, 6);
+        assert!(may(compare(CmpOp::Eq, 4)) && !may(compare(CmpOp::Eq, 7)));
+        assert!(may(compare(CmpOp::NotEq, 5)));
+        assert!(!compare(CmpOp::NotEq, 4).may_pass_int_range(4, 4));
+        assert!(may(compare(CmpOp::Lt, 5)) && !may(compare(CmpOp::Lt, 4)));
+        assert!(may(compare(CmpOp::LtEq, 4)) && !may(compare(CmpOp::LtEq, 3)));
+        assert!(may(compare(CmpOp::Gt, 5)) && !may(compare(CmpOp::Gt, 6)));
+        assert!(may(compare(CmpOp::GtEq, 6)) && !may(compare(CmpOp::GtEq, 7)));
+        let listed = |values: &[i64], negated| Predicate::In {
+            column: 0,
+            values: values.iter().map(|&v| Literal::Int(v)).collect(),
+            negated,
+        };
+        assert!(may(listed(&[1, 5], false)) && !may(listed(&[1, 9], false)));
+        assert!(may(listed(&[4, 5, 6], true)), "NOT IN says nothing");
+        // Other literals and kinds say nothing.
+        let text = Predicate::Compare {
+            column: 0,
+            op: CmpOp::Eq,
+            value: Literal::Text("x".into()),
+        };
+        let like = Predicate::Like {
+            column: 0,
+            pattern: "%x%".into(),
+            negated: false,
+        };
+        assert!(may(text) && may(like));
+    }
 }

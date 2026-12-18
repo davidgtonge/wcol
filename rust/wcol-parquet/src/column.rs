@@ -1401,9 +1401,9 @@ fn and_ints(
     negated: bool,
 ) {
     match *pred {
-        wcol_predicate::IntPred::Range { lo, hi } => {
-            and_each(accept, values, |v| ((lo <= v) & (v <= hi)) != negated)
-        }
+        wcol_predicate::IntPred::Range { lo, hi } => and_each(accept, values, |v| {
+            wcol_predicate::integer::in_range(lo, hi, v) != negated
+        }),
         _ => and_each(accept, values, |v| pred.test(v) != negated),
     }
 }

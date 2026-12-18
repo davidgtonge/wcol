@@ -27,80 +27,29 @@ fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
     })
 }
 
-/// Result columns for `plan`. `output` is the frontend's `SELECT` list; without one an
-/// aggregate is its keys then its aggregates, and a row query is the columns it emits.
+/// Result columns for `plan` under the frontend's `SELECT` list `output`.
 pub fn result_columns(
     plan: &WcolPhysicalPlan,
-    output: Option<&[OutputItem]>,
-    column_names: &[String],
+    output: &[OutputItem],
 ) -> Result<Vec<ResultColumn>, String> {
-    let name = |column: u32| {
-        column_names
-            .get(column as usize)
-            .cloned()
-            .unwrap_or_else(|| format!("#{column}"))
+    let Some((group_by, _)) = plan_aggregate(plan) else {
+        return row_result_columns(output);
     };
-    let keys = plan_aggregate(plan).map(|(group_by, _)| group_by.len() as u32);
-    match (output, keys) {
-        (Some(output), None) => return row_result_columns(output),
-        (Some(output), Some(keys)) => {
-            return output
-                .iter()
-                .map(|item| {
-                    let column = match item.source {
-                        OutputSource::Key(index) => index,
-                        OutputSource::Aggregate(index) => keys + index,
-                        OutputSource::Column(_) => return Err(misfit(item)),
-                    };
-                    Ok(ResultColumn {
-                        name: item.name.clone(),
-                        column,
-                    })
-                })
-                .collect();
-        }
-        (None, _) => {}
-    }
-    if let Some((group_by, aggregates)) = plan_aggregate(plan) {
-        let keys = group_by
-            .iter()
-            .enumerate()
-            .map(|(index, &column)| ResultColumn {
-                name: name(column),
-                column: index as u32,
-            });
-        let aggs = aggregates
-            .iter()
-            .enumerate()
-            .map(|(index, agg)| ResultColumn {
-                name: aggregate_name(agg, &name),
-                column: (group_by.len() + index) as u32,
-            });
-        return Ok(keys.chain(aggs).collect());
-    }
-    // A row query emits its coordinator projection, or else the decoded columns.
-    let emitted = plan
-        .operators
+    let keys = group_by.len() as u32;
+    output
         .iter()
-        .rev()
-        .find_map(|op| match &op.kind {
-            OpKind::Project { columns } if op.node.is_none() => Some(columns.clone()),
-            _ => None,
-        })
-        .or_else(|| {
-            plan.operators.iter().find_map(|op| match &op.kind {
-                OpKind::Decode { groups } => groups.first().map(|group| group.columns.clone()),
-                _ => None,
+        .map(|item| {
+            let column = match item.source {
+                OutputSource::Key(index) => index,
+                OutputSource::Aggregate(index) => keys + index,
+                OutputSource::Column(_) => return Err(misfit(item)),
+            };
+            Ok(ResultColumn {
+                name: item.name.clone(),
+                column,
             })
         })
-        .unwrap_or_default();
-    Ok(emitted
-        .into_iter()
-        .map(|column| ResultColumn {
-            name: name(column),
-            column,
-        })
-        .collect())
+        .collect()
 }
 
 /// A row query's result columns: each `SELECT` item prints the scan column it names.
@@ -119,26 +68,6 @@ pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, St
 
 fn misfit(item: &OutputItem) -> String {
     format!("result column {} does not fit the plan", item.name)
-}
-
-/// DuckDB's name for an unaliased aggregate: `count_star()`, `sum(a)`, `sum((a + 1))`.
-fn aggregate_name(agg: &AggExpr, name: &impl Fn(u32) -> String) -> String {
-    let arg = agg.column.map(name).unwrap_or_default();
-    let arg = match agg.offset {
-        0 => arg,
-        offset if offset > 0 => format!("({arg} + {offset})"),
-        offset => format!("({arg} - {})", -i16::from(offset)),
-    };
-    match agg.kind {
-        AggKind::CountStar => "count_star()".to_string(),
-        AggKind::Count => format!("count({arg})"),
-        AggKind::CountDistinct => format!("count(DISTINCT {arg})"),
-        AggKind::Sum => format!("sum({arg})"),
-        AggKind::Avg => format!("avg({arg})"),
-        AggKind::Min => format!("min({arg})"),
-        AggKind::Max => format!("max({arg})"),
-        AggKind::ApproxDistinct => format!("approx_count_distinct({arg})"),
-    }
 }
 
 /// The finalizer's steps for an aggregate plan: the plan's coordinator sort and limit, with

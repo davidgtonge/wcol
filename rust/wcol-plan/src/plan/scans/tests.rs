@@ -606,6 +606,13 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     let mut units = vec![3, 1, 0];
     best_units_first(&mut units, &descending);
     assert_eq!(units, [0, 3, 1]);
+    // NULLs first leave no bound to test them by.
+    let mut nulls_first = top_k_scan(vec![SortKey {
+        nulls_first: true,
+        ..key(1)
+    }]);
+    top_k_ranges(&mut nulls_first, &bounded_chunks());
+    assert_eq!(ranges_of(&nulls_first, 1), [None; 4]);
     // A scan with no top-k keeps its units in order, and carries no bounds.
     let mut rows = top_k_scan(vec![key(1)]);
     if let ScanOutput::Rows(rows) = &mut rows.output {

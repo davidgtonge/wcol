@@ -80,10 +80,12 @@ struct Skipping {
     /// Row group major, a range a planned column; empty where no chunk has bounds.
     ranges: Vec<Option<(i64, i64)>>,
     columns: usize,
+    /// The scanner's room with no row group queued.
+    window: usize,
 }
 
 impl Skipping {
-    fn new(groups: &[IngestGroup], columns: &[u32]) -> Self {
+    fn new(groups: &[IngestGroup], columns: &[u32], window: usize) -> Self {
         let range = |group: &IngestGroup, column: u32| {
             let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
             chunk.and_then(|chunk| chunk.int_range)
@@ -99,7 +101,17 @@ impl Skipping {
             bound: None,
             ranges,
             columns: columns.len(),
+            window,
         }
+    }
+
+    /// Whether to leave the scanner's ask for `room` row groups open, with `reading` reads in
+    /// flight: a scan that may pass over row groups queues one until its first bound, which then
+    /// passes over the rest at hand, where the scanner's window of them would be read whatever
+    /// the bound. Only while a read is in flight: the room asked for goes stale once the
+    /// scanner ends its row group, and a scanner with nothing to read waits for the answer.
+    fn holds(&self, room: usize, reading: usize) -> bool {
+        self.bound.is_none() && !self.ranges.is_empty() && room < self.window && reading > 0
     }
 
     /// Whether the bound passes no row of footer row group `g`, by its column's footer bounds.
@@ -193,7 +205,8 @@ enum Answer {
     Give(usize),
     NoMore,
     Claim,
-    /// Leave the ask open until the claim in flight is answered.
+    /// Leave the ask open until the claim in flight is answered, or a bound is given
+    /// ([`Skipping::holds`]).
     Hold,
 }
 
@@ -256,9 +269,9 @@ impl ParquetScan {
             }),
             ..ScanMemory::default()
         };
+        let skipping = Skipping::new(&source.groups, &footer.columns, config.queued_row_groups);
         let scanner = Scanner::new(footer.footer, config)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
-        let skipping = Skipping::new(&source.groups, &footer.columns);
         Ok(Self {
             scanner,
             names,
@@ -397,9 +410,10 @@ impl ParquetScan {
             }
             Action::Wait => {
                 let more = more(self.claims.as_ref());
-                let answerable = self
-                    .asked
-                    .is_some_and(|room| answer(room, self.ready.len(), more) != Answer::Hold);
+                let answerable = self.asked.is_some_and(|room| {
+                    !self.skipping.holds(room, self.reads.len())
+                        && answer(room, self.ready.len(), more) != Answer::Hold
+                });
                 if !self.finished.is_empty() || answerable {
                     Ok(Next::Stepped)
                 } else if !self.reads.is_empty() || more == More::Claiming {
@@ -427,8 +441,11 @@ impl ParquetScan {
     }
 
     fn answer(&self) -> Option<Answer> {
-        let more = more(self.claims.as_ref());
-        self.asked.map(|room| answer(room, self.ready.len(), more))
+        let room = self.asked?;
+        if self.skipping.holds(room, self.reads.len()) {
+            return Some(Answer::Hold);
+        }
+        Some(answer(room, self.ready.len(), more(self.claims.as_ref())))
     }
 
     /// The answer to the scanner's ask, once the row groups at hand that the bound excludes

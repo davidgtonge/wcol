@@ -431,8 +431,9 @@ fn a_topk_scan_decodes_only_rows_its_bound_keeps() {
 /// TO 'duckdb_ranges.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048, COMPRESSION snappy)
 /// ```
 ///
-/// With one row group queued at a time, the bound the first row group leaves passes over the
-/// third ascending and the second descending: the scan decodes two of the three.
+/// The scan queues one row group until its first bound, which then passes over the third
+/// ascending and the second descending, though the scanner's window holds all three: the scan
+/// decodes two of the three.
 #[test]
 fn a_topk_scan_passes_over_the_row_groups_its_bound_excludes() {
     let path = fixture_path("ranges/duckdb_ranges.parquet");
@@ -458,8 +459,11 @@ fn a_topk_scan_passes_over_the_row_groups_its_bound_excludes() {
     let answers = duckdb_answers(&path, "scan_task_ranges", &duck);
     let (_, footer) = open_plan(&path).unwrap();
     for ((sql, names, _), expected) in queries.iter().zip(&answers) {
-        let mut scan = scans(&path, sql, 1).remove(0);
-        scan.program.source.scan.window = 1;
+        let scan = scans(&path, sql, 1).remove(0);
+        assert!(
+            scan.program.source.scan.window >= 3,
+            "a window of every row group"
+        );
         let sent = run_task(&file, &scan, PLAIN).unwrap();
         let columns = sent_columns(&scan.program);
         let printed: Vec<ResultColumn> = names

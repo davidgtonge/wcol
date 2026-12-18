@@ -391,7 +391,8 @@ pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
     });
 }
 
-/// The column of a top-k scan's first key, and whether it descends.
+/// The column of a top-k scan's first key, and whether it descends; `None` where the key
+/// sorts NULLs first, since no bound comes then (`TopKOp::bound`).
 fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
     let ScanOutput::Rows(Rows {
         top_k: Some(top), ..
@@ -401,7 +402,7 @@ fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
     };
     let key = top.keys.first()?;
     match key.target {
-        SortTarget::Column(column) => Some((column, key.descending)),
+        SortTarget::Column(column) if !key.nulls_first => Some((column, key.descending)),
         _ => None,
     }
 }

@@ -994,13 +994,20 @@ impl StreamPoolSession {
                 break;
             } else {
                 match &mut f.input {
+                    // Room for the groups its values hold comes first: the reducer's frame
+                    // waits until it is granted.
+                    Input::Merge(m) if m.growth().is_some() => {
+                        spill = true;
+                        break;
+                    }
                     Input::Merge(m) if !m.reduce.finished => {
                         // The finaliser reads each frame's groups where the reducer staged them,
-                        // and refuses a frame while the tail's rows wait for room in port 0.
-                        let (values, tail) = (&mut m.values, &mut f.tail);
+                        // and refuses a frame while the tail's rows wait for room in port 0, or
+                        // while its values wait for room for the groups they hold.
+                        let (values, room, tail) = (&mut m.values, &mut m.room, &mut f.tail);
                         let keep = |frame: &mut OutputFrame| match frame.groups() {
                             Some(groups) => {
-                                crate::tasks::finalise::Merge::offer(values, tail, groups)
+                                crate::tasks::finalise::Merge::offer(values, room, tail, groups)
                                     .map_err(WcolError::from)
                             }
                             None => Ok(true),
@@ -1008,8 +1015,9 @@ impl StreamPoolSession {
                         let (n, waits) =
                             Self::step_reduce(inputs, error, &mut m.reduce, max_work - work, keep);
                         work += n as usize;
-                        spill = waits;
-                        if waits || n == 0 {
+                        // A frame refused for room waits on the host as a spill op does.
+                        spill = waits || m.growth().is_some();
+                        if spill || n == 0 {
                             break;
                         }
                         continue;
@@ -1373,13 +1381,15 @@ impl StreamPoolSession {
         }
     }
 
-    /// The growth a task that keeps rows waits on, encoded: a top-k's, or a row finaliser's.
+    /// The growth a task that keeps rows waits on, encoded: a top-k's, a row finaliser's, or a
+    /// merge's that sorts.
     fn growth(&self) -> Option<&[u8]> {
         match &self.driver {
             Driver::Scan(scan) => scan.task.growth(),
             Driver::Finalise(f) => match &f.input {
                 Input::Rows(rows) => rows.growth(),
-                Input::Merge(_) | Input::Stream(_) => None,
+                Input::Merge(m) => m.growth(),
+                Input::Stream(_) => None,
             },
             Driver::Echo { .. } | Driver::Reduce(_) | Driver::PageCopy(_) => None,
         }
@@ -1434,6 +1444,7 @@ impl StreamPoolSession {
                 .grown(ok)
                 .map_err(|err| WcolError::msg(err.to_string())),
             Driver::Finalise(f) => match &mut f.input {
+                Input::Merge(m) if m.growth().is_some() => m.grown(ok).map_err(WcolError::from),
                 Input::Merge(m) => m.reduce.complete_spill(ok),
                 Input::Rows(rows) => rows.grown(ok).map_err(WcolError::from),
                 Input::Stream(_) => Err(no_spill()),

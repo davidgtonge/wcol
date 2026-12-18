@@ -13,8 +13,8 @@ use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, run_pool, scan, scans, stream_of, Query, SpillHost, BATCH_ROWS,
-    GROUPS, INPUTS, PRICE, REGION, SLOT_BYTES, URL, USER,
+    agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
+    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, PRICE, REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
@@ -23,7 +23,7 @@ use wcol_aggregate::stream::FrameKind;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
-use crate::transport::spill::{RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
@@ -570,6 +570,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
     assert!(frames.len() > 2, "several frames");
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
+    let mut room = Room::new(0);
     let mut tail = Tail::open(&[], false, 4096).unwrap();
     let mut out = Vec::new();
     let drain = |tail: &mut Tail, out: &mut Vec<u8>| {
@@ -580,9 +581,11 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
         }
     };
     for frame in &frames {
-        assert!(Merge::offer(&mut values, &mut tail, frame.groups()).unwrap());
+        assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
         assert!(tail.sink.pending_port().is_some(), "the frame's rows wait");
-        assert!(!Merge::offer(&mut values, &mut tail, frame.groups()).unwrap());
+        let again = Merge::offer(&mut values, &mut room, &mut tail, frame.groups());
+        assert!(!again.unwrap());
+        assert!(room.asking().is_none(), "rows that stream hold no room");
         drain(&mut tail, &mut out);
     }
     assert_eq!(
@@ -593,6 +596,32 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     tail.end().unwrap();
     drain(&mut tail, &mut out);
     assert_eq!(cells(&out).len(), groups, "each group once");
+}
+
+/// A merge that sorts every group holds them across its reducer's frames, past the one frame
+/// its floor counts: before it takes the next frame, it asks its host for room for those it
+/// holds, and it fails if the host refuses, where its table's own growths, refused, spill
+/// instead. Granted, its rows are a sort of every group's.
+#[test]
+fn a_merge_that_sorts_asks_room_for_the_groups_it_holds_and_fails_if_refused() {
+    // About 17,000 groups of GROUP BY URL, REGION, over several of its reducer's frames.
+    let inputs = scans(GROUPS, 3, 20_000);
+    let steps = vec![CoordinatorStep::Sort(vec![sort(2, true), sort(0, false)])];
+    let every = v2_rows_of(&in_key_order(GROUPS), &inputs, no_spill).unwrap();
+    let expected = cells(&row_tail(steps.clone(), &[every]));
+    let p = FinaliseProgram {
+        steps,
+        ..program(GROUPS)
+    };
+    let p = encode_finalise_program(&p);
+    let run = |granted: bool| {
+        let mut host = SpillHost::default();
+        let session = open_pool(R2, &p, inputs.len()).unwrap();
+        drive_pool_growing(session, &inputs, |s| host.serve(s), |_| granted)
+    };
+    assert_eq!(cells(&run(true).unwrap().0), expected);
+    let error = run(false).map(|_| "rows").unwrap_err();
+    assert!(error.contains("refused"), "{error}");
 }
 
 #[test]
@@ -1119,7 +1148,7 @@ fn a_row_finalisers_floor_is_its_slots_and_the_rows_it_decodes() {
 #[test]
 fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() {
     use super::{FinaliseError, RowPort, Rows};
-    use crate::transport::spill::{decode_grow, Room};
+    use crate::transport::spill::decode_grow;
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
@@ -1181,7 +1210,6 @@ fn a_sort_holds_a_dictionary_its_batches_share_once() {
 #[test]
 fn rows_wait_for_room_between_two_sorts() {
     use super::{RowPort, Rows};
-    use crate::transport::spill::Room;
     let input = row_batches(|b, r| (b * 300 + r) as i64);
     let steps = [
         CoordinatorStep::Sort(vec![sort(USER, false)]),

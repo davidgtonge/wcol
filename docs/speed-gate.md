@@ -133,6 +133,10 @@ Wall-clock time stays a manual A/B on a quiet machine:
 - `scripts/native-ab.ts` on full hits, under the bench lock;
 - one round per budget.
 
+Other CI jobs cover some of this, gating answers but never speed ([CI](ci.md)): `answers`
+checks the native host's answers threaded, spilling and on arm64, and the `full hits` bench
+times WCOL against DuckDB on 100M rows on both architectures.
+
 ## When a value moves
 
 - **A meant change.** If a value grows and the growth is meant, rewrite the baseline in a commit

@@ -152,7 +152,8 @@ pub fn plan_query_graph(
 /// `objects` are one table's Parquet objects in job-source order (an object's index is its
 /// ReadAt source). They share one schema; the first footer gives it to the SQL frontend.
 /// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]). A late read
-/// (`late_rows`) still picks its rows by the query's own keys.
+/// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
+/// position there, as the pick reads no printed column.
 pub fn plan_query_job(
     sql: &str,
     objects: &[(&str, &Plan)],

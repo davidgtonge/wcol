@@ -1523,6 +1523,32 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     (exec, out)
 }
 
+/// A late read breaks ties at its cut by file position: its pick sorts by the query's own keys,
+/// then by row id. So on one node or several, whichever scan arrives first, it keeps the first
+/// tied rows of the file. Every row of the sample has the same EventDate.
+#[test]
+fn a_late_read_keeps_the_files_first_tied_rows() {
+    let file = hits_subset();
+    let body = json_body("SELECT * FROM t ORDER BY EventDate LIMIT 10", "");
+    let expected = duckdb_answers(
+        &hits_subset_path(),
+        "job_plan_late_ties",
+        &["SELECT * EXCLUDE (file_row_number) FROM t_numbered \
+           ORDER BY EventDate, file_row_number LIMIT 10"],
+    );
+    for nodes in [1, 4] {
+        for executor in executors() {
+            let run = |exec: &ExecutionPlan| native(&file, exec, executor).remove(0);
+            let answer = late_answer(&file, &body, nodes, &run);
+            assert_eq!(
+                json_rows(&answer, false),
+                json_rows(&expected[0], false),
+                "on {nodes}, {executor:?}"
+            );
+        }
+    }
+}
+
 /// Q23 exported to Parquet reads its rows late, as its JSON answer does: one pass would decode
 /// whole-chunk Title and URL pages. The file holds the JSON answer's rows, in its order, in
 /// tier order and a seeded one.

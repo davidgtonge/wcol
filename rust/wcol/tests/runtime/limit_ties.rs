@@ -3,7 +3,7 @@
 //! ascending, NULLs last, as DuckDB orders `ORDER BY …, 1, 2, …, n`
 //! (`wcol_plan::plan::sql_parser::break_ties_at_limit`). The DuckDB queries below spell that
 //! order out, as the ClickBench oracle does. A late read is the exception: it picks its rows by
-//! the query's own keys alone.
+//! the query's own keys, then by row id (file position).
 //!
 //! `tests/fixtures/ties/duckdb_ties.parquet`, written by DuckDB: 6 144 rows in three row
 //! groups of 2 048, columns `e` BIGINT (the order key, NULL on two rows), `s` VARCHAR, `n`
@@ -270,12 +270,12 @@ fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
     }
 }
 
-/// A late read picks its rows by the query's own ORDER BY keys and reads back the rest. Its pick
-/// does not break ties by the result columns, which would read every printed column in the
-/// pick, the pass a late read exists to narrow: rows tied on those keys at the cut can differ
-/// from DuckDB's.
+/// A late read picks its rows by the query's own ORDER BY keys, then by row id, and reads back
+/// the rest. Its pick does not break ties by the result columns, which would read every printed
+/// column in the pick, the pass a late read exists to narrow: rows tied on those keys at the cut
+/// go by file position, which can differ from DuckDB's `ORDER BY …, 1, 2, …, n`.
 #[test]
-fn a_late_read_picks_by_the_querys_own_keys() {
+fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
     let (_, footer) = wcol_parquet::open_plan(&hits_subset_path()).unwrap();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
@@ -290,16 +290,20 @@ fn a_late_read_picks_by_the_querys_own_keys() {
             .position(|leaf| leaf.name == name)
             .unwrap()
     };
-    let event_time = SortKey {
-        target: SortTarget::Column(column("EventTime") as u32),
+    let ascending = |column| SortKey {
+        target: SortTarget::Column(column),
         descending: false,
         nulls_first: false,
     };
+    let picked_by = [
+        ascending(column("EventTime") as u32),
+        ascending(columns[0].column),
+    ];
     let mut sorts = 0;
     for op in &plan.operators {
         match &op.kind {
             OpKind::Sort { keys } | OpKind::TopK { keys, .. } => {
-                assert_eq!(keys, std::slice::from_ref(&event_time), "{:?}", op.kind);
+                assert_eq!(keys, &picked_by, "{:?}", op.kind);
                 sorts += 1;
             }
             OpKind::Decode { groups } => {

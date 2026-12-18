@@ -202,7 +202,8 @@ fn scan_plan(
 }
 
 impl LateQuery {
-    /// The winners' row ids, in result order.
+    /// The winners' row ids, in result order. Rows tied on the query's keys go by row id, their
+    /// position in the table, so the same rows win at the cut whichever scan arrives first.
     fn pick(&self) -> WcolLogicalPlan {
         let scan = scan_plan(
             &self.table,
@@ -210,8 +211,13 @@ impl LateQuery {
             self.predicates.clone(),
             vec![self.row_id],
         );
+        let by_position = SortKey {
+            target: SortTarget::Column(self.row_id),
+            descending: false,
+            nulls_first: false,
+        };
         WcolLogicalPlan {
-            sort: self.keys.clone(),
+            sort: self.keys.iter().cloned().chain([by_position]).collect(),
             limit: Some(Limit {
                 skip: self.skip,
                 fetch: Some(self.fetch),

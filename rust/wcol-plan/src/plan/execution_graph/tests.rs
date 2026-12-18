@@ -181,7 +181,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         &config,
     )
     .unwrap();
-    let (_, partitions) = plan_range_exchange(&plan).expect("range exchange");
+    let partitions = plan_range_exchange(&plan).expect("range exchange");
     let ExecutionPlan::Graph {
         tasks, mut edges, ..
     } = exec

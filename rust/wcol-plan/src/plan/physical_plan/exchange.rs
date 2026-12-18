@@ -12,10 +12,13 @@ pub(super) fn is_exchange(kind: &OpKind) -> bool {
 /// `(sort keys, partitions, split points)` of a range exchange.
 pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Literal>>);
 
+/// The range exchange of a sorted Parquet export written at the coordinator on two or more
+/// nodes: each range worker sorts and writes one slice of the answer. Not for an aggregate, nor
+/// for a LIMIT or OFFSET, which counts rows from the start of the whole answer, which no range
+/// worker sees: such an export sorts at one root, as a row top-k does.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    row_topk: &Option<(Vec<SortKey>, u64)>,
     coordinator_parquet: bool,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
@@ -23,7 +26,7 @@ pub(super) fn range_exchange_for(
     if node_count < 2 {
         return Ok(None);
     }
-    if plan.aggregate().is_some() || row_topk.is_some() || !coordinator_parquet {
+    if plan.aggregate().is_some() || plan.limit.is_some() || !coordinator_parquet {
         return Ok(None);
     }
     if plan.sort.is_empty() {

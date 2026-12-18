@@ -1191,6 +1191,46 @@ fn exports_write_duckdbs_rows() {
     }
 }
 
+/// An ordered export writes DuckDB's rows when it sorts by a column it does not print, or skips
+/// rows: on one node and on several, on every executor. A range worker sorts before it
+/// projects, as one root does. An OFFSET counts from the start of the whole answer, which no
+/// range worker sees, so an export with one sorts at one root.
+#[test]
+fn ordered_exports_sort_before_they_project_or_skip() {
+    use wcol_exec::tasks::scan::program::RowSend;
+    let file = fixture();
+    let cases = [
+        ("SELECT d FROM t ORDER BY p, d", true),
+        ("SELECT d, p FROM t ORDER BY p, d OFFSET 5", false),
+    ];
+    let answers = duckdb_answers(
+        &fixture_path(NULLS),
+        "job_plan_ordered_exports",
+        &cases.map(|(sql, _)| sql),
+    );
+    for nodes in [1, 2, 3] {
+        for ((sql, ranges), expected) in cases.into_iter().zip(&answers) {
+            let name = format!("{sql} on {nodes}");
+            let exec = export_plan(&file, Some(sql), nodes, 1, "", "", Some(1));
+            for order in executors() {
+                // Range workers write their files in range order.
+                let rows: Vec<String> = native(&file, &exec, order)
+                    .iter()
+                    .flat_map(|part| every_row(part))
+                    .collect();
+                assert_eq!(rows, json_rows(expected, false), "{name}, {order:?}");
+            }
+            let by_range = ranges && nodes > 1;
+            let sent = scan_sends(&exec);
+            assert!(
+                sent.iter()
+                    .all(|send| matches!(send, RowSend::Ranges { .. }) == by_range),
+                "{name}: {sent:?}"
+            );
+        }
+    }
+}
+
 /// Scans that split their rows by range send each row to one range: together the ranges hold
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]

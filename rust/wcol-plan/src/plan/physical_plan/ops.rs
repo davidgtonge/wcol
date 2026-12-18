@@ -28,7 +28,6 @@ pub(super) fn build_ops(
     let range_parts = range_exchange_for(
         plan,
         nodes.len(),
-        &row_topk,
         coordinator_export.is_some(),
         estimated_row_bytes,
         metadata,
@@ -143,8 +142,9 @@ pub(super) fn build_ops(
     } else {
         gathered
     };
-    // A range exchange's partitions arrive sorted.
-    if !plan.sort.is_empty() && range_parts.is_none() {
+    // Sort, then Limit and Project: on one root or on each range worker, whose sort keys need
+    // not be printed.
+    if !plan.sort.is_empty() {
         let keys = plan.sort.clone();
         current = push(&mut operators, None, OpKind::Sort { keys }, vec![current]);
     }

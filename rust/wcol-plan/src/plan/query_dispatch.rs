@@ -345,15 +345,10 @@ fn graph(
     let catalog = programs
         .first()
         .map_or(&[][..], |scan| scan.program.catalog.as_slice());
-    if let Some((keys, partitions)) = plan_range_exchange(plan) {
-        // Each range worker sorts the rows its range holds, then writes them.
+    if let Some(partitions) = plan_range_exchange(plan) {
+        // Each range worker runs the plan's coordinator steps over the rows its range holds:
+        // it sorts them, projects them, then writes them.
         let mut steps = crate::plan::coordinator_fragment::coordinator_steps(plan);
-        if !steps
-            .iter()
-            .any(|step| matches!(step, CoordinatorStep::Sort { .. }))
-        {
-            steps.push(CoordinatorStep::Sort(keys));
-        }
         let parquet = parquet_step(plan, catalog)?;
         steps.push(parquet.ok_or("range-sort parquet export needs export steps")?);
         return build_range_sort_graph(programs, config, steps, partitions);

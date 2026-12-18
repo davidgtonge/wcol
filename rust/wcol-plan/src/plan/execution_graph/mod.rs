@@ -5,7 +5,6 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::NodeProgram;
-use wcol_exec::program::types::SortKey;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -271,14 +270,10 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     }
 }
 
-/// Range shuffle on a row scan (global sort parquet export).
-pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<(Vec<SortKey>, u32)> {
+/// The partitions of a range shuffle on a row scan (global sort parquet export).
+pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<u32> {
     plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::RangeExchange {
-            keys,
-            partitions,
-            splits: _,
-        } => Some((keys.clone(), *partitions)),
+        OpKind::RangeExchange { partitions, .. } => Some(*partitions),
         _ => None,
     })
 }

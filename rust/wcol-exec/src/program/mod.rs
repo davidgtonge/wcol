@@ -10,4 +10,4 @@ pub mod stream_program;
 pub mod types;
 
 pub use stream_program::PlanCursor;
-pub use types::{ClaimUnit, FetchRequest, LogicalRead, NodeId};
+pub use types::{ClaimUnit, NodeId};

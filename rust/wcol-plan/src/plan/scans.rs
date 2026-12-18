@@ -10,14 +10,12 @@ use wcol_exec::tasks::scan::program::{
 };
 
 use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{ChunkMeta, Shape, WcolPhysicalPlan};
+use crate::plan::physical_plan::{ChunkMeta, Scan, Shape};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{
-    AggExpr, ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
-};
-use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
+use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,15 +35,7 @@ pub struct NodeScan {
 /// What decoding one column chunk costs, for ordering scan work: `(object, row group, leaf)`.
 pub type ChunkCost<'a> = dyn Fn(&str, u32, u32) -> u64 + 'a;
 
-/// One node's part of a plan's scan, as the plan places it.
-struct Part<'p> {
-    node: NodeId,
-    decode: Vec<&'p DecodeGroup>,
-    reads: Vec<&'p LogicalRead>,
-    fetches: Vec<&'p FetchRequest>,
-}
-
-/// Each node's scan of `plan`, which reads `objects`, in node order.
+/// Each node's scan, as `planned`, which reads `objects`, in node order.
 ///
 /// The scans of one object balance at run time, whatever they feed (hash or range reducers,
 /// the coordinator, Parquet output). Each can run any unit of that object (its groups hold them
@@ -57,67 +47,25 @@ struct Part<'p> {
 /// and the last units handed out are the cheapest. No scan starts a long unit once the others
 /// are idle, and a slow scan does not keep the heavy units its plan held.
 pub fn node_scans(
-    plan: &WcolPhysicalPlan,
+    planned: &BTreeMap<NodeId, Scan>,
     objects: &[&str],
     chunk_cost: &ChunkCost,
 ) -> Result<Vec<NodeScan>, String> {
-    scans_of(&parts(plan)?, objects, chunk_cost)
-}
-
-/// Each node's own row groups' chunks, in node order, whatever objects it reads.
-pub fn node_groups(plan: &WcolPhysicalPlan) -> Result<Vec<Vec<IngestGroup>>, String> {
-    parts(plan)?
-        .iter()
-        .map(|part| ingest_groups(&part.decode, &part.reads))
-        .collect()
-}
-
-/// Each node's decode groups, reads and fetches, in node order.
-fn parts(plan: &WcolPhysicalPlan) -> Result<Vec<Part<'_>>, String> {
-    if plan.scans.is_empty() {
+    if planned.is_empty() {
         return Err("plan has no node work".to_string());
     }
-    Ok(plan
-        .scans
+    let planned: Vec<(NodeId, &Scan)> = planned.iter().map(|(&node, scan)| (node, scan)).collect();
+    let sources = planned
         .iter()
-        .map(|(&node, groups)| Part {
-            node,
-            decode: groups.iter().collect(),
-            reads: plan
-                .logical_reads
-                .iter()
-                .filter(|read| read.node == node)
-                .collect(),
-            fetches: plan
-                .fetches
-                .iter()
-                .filter(|fetch| fetch.node == node)
-                .collect(),
-        })
-        .collect())
-}
-
-fn scans_of(
-    parts: &[Part<'_>],
-    objects: &[&str],
-    chunk_cost: &ChunkCost,
-) -> Result<Vec<NodeScan>, String> {
-    let own = parts
-        .iter()
-        .map(|part| ingest_groups(&part.decode, &part.reads))
+        .map(|(node, scan)| source_of(*node, scan, objects))
         .collect::<Result<Vec<_>, _>>()?;
-    let sources = parts
+    let mut scans: Vec<NodeScan> = planned
         .iter()
-        .map(|part| source_of(part, objects))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut scans: Vec<NodeScan> = parts
-        .iter()
-        .zip(&own)
         .zip(&sources)
-        .map(|((part, groups), source)| NodeScan {
-            node: part.node,
+        .map(|((node, scan), source)| NodeScan {
+            node: *node,
             source: source.unwrap_or(0),
-            groups: groups.clone(),
+            groups: scan.groups.clone(),
             claim_units: Vec::new(),
             own_units: Vec::new(),
         })
@@ -131,14 +79,14 @@ fn scans_of(
     for members in by_object.into_values().filter(|members| members.len() > 1) {
         let units: Vec<Vec<ClaimUnit>> = members
             .iter()
-            .map(|&index| claim_units_of(&parts[index]))
+            .map(|&index| claim_units_of(planned[index].1))
             .collect();
-        let queues = deal_by_cost(&members, parts, &units, chunk_cost);
+        let queues = deal_by_cost(&members, &planned, &units, chunk_cost);
         let catalog = units.concat();
         for (&index, queue) in members.iter().zip(queues) {
             let scan = &mut scans[index];
             for &other in members.iter().filter(|&&other| other != index) {
-                scan.groups.extend(own[other].iter().cloned());
+                scan.groups.extend(planned[other].1.groups.iter().cloned());
             }
             scan.claim_units = catalog.clone();
             scan.own_units = queue;
@@ -147,79 +95,39 @@ fn scans_of(
     Ok(scans)
 }
 
-/// The index in `objects` of the object every group of `part` reads; a node reads one object.
-/// `None` when it reads no row group.
-fn source_of(part: &Part<'_>, objects: &[&str]) -> Result<Option<u16>, String> {
-    let mut ids = part.decode.iter().map(|group| group.object_id.as_str());
-    let Some(first) = ids.next() else {
+/// The index in `objects` of the object `node`'s `scan` reads. `None` when it reads no row
+/// group.
+fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<Option<u16>, String> {
+    let Some(id) = &scan.object_id else {
         return Ok(None);
     };
-    let node = part.node.0;
-    if ids.any(|id| id != first) {
-        return Err(format!("node {node} reads more than one object"));
-    }
     let index = objects
         .iter()
-        .position(|id| *id == first)
-        .ok_or_else(|| format!("node {node} reads unknown object {first}"))?;
+        .position(|object| object == id)
+        .ok_or_else(|| format!("node {} reads unknown object {id}", node.0))?;
     u16::try_from(index)
         .map(Some)
         .map_err(|_| "more than 65536 source objects".to_string())
-}
-
-/// The scan's [`IngestGroup`]s, one chunk per column per row group.
-fn ingest_groups(
-    decode: &[&DecodeGroup],
-    reads: &[&LogicalRead],
-) -> Result<Vec<IngestGroup>, String> {
-    // A `SELECT *` late read lowers every column of every row group: some 24K reads.
-    let mut by_id = reads.to_vec();
-    by_id.sort_by_key(|read| read.id);
-    let mut out = Vec::with_capacity(decode.len());
-    for group in decode {
-        let mut chunks: Vec<IngestGroupChunk> = Vec::with_capacity(group.reads.len());
-        for read_id in &group.reads {
-            let at = by_id.partition_point(|read| read.id < *read_id);
-            let read = by_id
-                .get(at)
-                .filter(|read| read.id == *read_id)
-                .ok_or_else(|| format!("the scan does not carry logical read {read_id}"))?;
-            let length = u32::try_from(read.length).unwrap_or(u32::MAX);
-            chunks.push(IngestGroupChunk {
-                column: read.column,
-                offset: read.offset,
-                codec: read.codec,
-                length,
-                dict_encoded: read.dictionary,
-                uncompressed: read.uncompressed,
-                encodings: read.encodings,
-                dictionary_bytes: read.dictionary_bytes,
-                int_range: None,
-            });
-        }
-        out.push(IngestGroup {
-            row_group: group.row_group,
-            rows: group.rows,
-            chunks,
-        });
-    }
-    Ok(out)
 }
 
 /// Every unit of `members` by descending decode cost of its reads (ties by id), dealt to one
 /// queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
 fn deal_by_cost(
     members: &[usize],
-    parts: &[Part<'_>],
+    planned: &[(NodeId, &Scan)],
     units: &[Vec<ClaimUnit>],
     chunk_cost: &ChunkCost,
 ) -> Vec<Vec<u32>> {
     let mut costed: Vec<(u64, u32)> = Vec::new();
     for (&index, units) in members.iter().zip(units) {
+        let scan = planned[index].1;
+        let object = scan.object_id.as_deref().unwrap_or_default();
         let mut group_cost: BTreeMap<u32, u64> = BTreeMap::new();
-        for read in &parts[index].reads {
-            *group_cost.entry(read.row_group).or_default() +=
-                chunk_cost(&read.object_id, read.row_group, read.column);
+        for group in &scan.groups {
+            for chunk in &group.chunks {
+                *group_cost.entry(group.row_group).or_default() +=
+                    chunk_cost(object, group.row_group, chunk.column);
+            }
         }
         costed.extend(units.iter().map(|unit| {
             let cost = unit
@@ -240,28 +148,17 @@ fn deal_by_cost(
     queues
 }
 
-/// One part's row groups, joined where a fetch serves several, in row-group order.
-fn claim_units_of(part: &Part<'_>) -> Vec<ClaimUnit> {
-    let mut units: Vec<Vec<u32>> = part
-        .decode
+/// A scan's row groups, joined where a fetch serves several, in row-group order.
+fn claim_units_of(scan: &Scan) -> Vec<ClaimUnit> {
+    let mut units: Vec<Vec<u32>> = scan
+        .groups
         .iter()
         .map(|group| vec![group.row_group])
         .collect();
-    let group_of = |read: u32| {
-        part.reads
-            .iter()
-            .find(|r| r.id == read)
-            .map(|r| r.row_group)
-    };
-    for fetch in &part.fetches {
-        let groups: Vec<u32> = fetch
-            .logical_reads
-            .iter()
-            .filter_map(|read| group_of(*read))
-            .collect();
+    for fetch in &scan.fetches {
         let mut joined: Vec<u32> = Vec::new();
         units.retain(|unit| {
-            if unit.iter().any(|group| groups.contains(group)) {
+            if unit.iter().any(|group| fetch.row_groups.contains(group)) {
                 joined.extend(unit);
                 false
             } else {

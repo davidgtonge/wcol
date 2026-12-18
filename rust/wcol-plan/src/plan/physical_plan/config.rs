@@ -9,7 +9,7 @@ pub struct PhysicalPlannerConfig {
     pub max_gap_bytes: u64,
     /// Do not grow a coalesced request past this many bytes.
     pub max_request_bytes: u64,
-    /// Max whole-fetch ReadAt requests in flight per node (matches runtime [`FetchStage`]).
+    /// A scan's reads in flight at once, and row groups queued: its scanner's read window.
     pub fetch_depth: usize,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
@@ -77,7 +77,7 @@ impl Default for PhysicalPlannerConfig {
             max_request_bytes: 2 * 1024 * 1024,
             // Scans are bound by R2 request latency, not bytes: eight 2 MiB fetches in
             // flight, and in flight plus resident at most sixteen, cap a node's read
-            // buffering at 32 MiB (FetchStage::poll_host_fetch).
+            // buffering at 32 MiB.
             fetch_depth: 8,
             cross_slot: CrossSlot::DoRpcWcs,
             parquet_row_group_rows: None,

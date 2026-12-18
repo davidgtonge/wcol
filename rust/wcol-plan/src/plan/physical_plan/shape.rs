@@ -297,30 +297,3 @@ pub(super) fn plan_shape(
         },
     })
 }
-
-/// The row groups each of `nodes` scans: those of `units` placed on it. A node with none runs
-/// no scan, but a table of no row groups is scanned once, on the first node, to answer from no
-/// rows.
-pub(super) fn scans_by_node(
-    plan: &WcolLogicalPlan,
-    units: &[Unit],
-    nodes: &[NodeId],
-) -> Result<BTreeMap<NodeId, Vec<DecodeGroup>>, PlanError> {
-    let mut scans: BTreeMap<NodeId, Vec<DecodeGroup>> = BTreeMap::new();
-    for unit in units {
-        scans.entry(unit.node).or_default().push(DecodeGroup {
-            object_id: unit.object_id.clone(),
-            row_group: unit.row_group,
-            rows: unit.rows,
-            columns: unit.columns.clone(),
-            reads: unit.read_ids.clone(),
-        });
-    }
-    if scans.is_empty() {
-        if !plan.columns.is_empty() {
-            return Err(PlanError::Inconsistent);
-        }
-        scans.insert(nodes[0], Vec::new());
-    }
-    Ok(scans)
-}

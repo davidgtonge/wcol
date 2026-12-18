@@ -14,7 +14,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames, row_steps};
-use crate::plan::scans::{best_units_first, node_groups, node_scans, scan_output, top_k_ranges};
+use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
@@ -263,7 +263,8 @@ pub(crate) fn scans_whole(
     let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
-    Ok(node_groups(&plan)?.iter().all(|groups| {
+    Ok(plan.scans.values().all(|scan| {
+        let groups = &scan.groups;
         let sized =
             |limit| size_groups(groups, None, &table.catalog, reads, batch_rows, held, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
@@ -433,7 +434,7 @@ pub(crate) fn node_programs(
                 .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.pages.uncompressed))
         })
         .collect();
-    let scans = node_scans(plan, &object_ids, &|object, row_group, leaf| {
+    let scans = node_scans(&plan.scans, &object_ids, &|object, row_group, leaf| {
         uncompressed
             .get(&(object, row_group, leaf))
             .copied()
@@ -468,12 +469,12 @@ pub(crate) fn node_programs(
                 group: u32::from(scan.source),
                 own_units,
             });
-            let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
+            let fetches = plan.scans.get(&node).map_or(&[][..], |scan| &scan.fetches);
             Ok(NodeProgram {
                 node,
                 program,
-                request_count: metrics.map_or(0, |m| m.request_count),
-                fetched_bytes: metrics.map_or(0, |m| m.fetched_bytes),
+                request_count: fetches.len() as u32,
+                fetched_bytes: fetches.iter().map(|fetch| fetch.length).sum(),
                 work,
             })
         })

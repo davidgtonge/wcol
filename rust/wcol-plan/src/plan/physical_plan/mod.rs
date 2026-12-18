@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_exec::program::types::{
-    AggExpr, AggKind, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
-};
+use wcol_exec::program::types::{AggExpr, AggKind, NodeId, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
@@ -63,7 +62,6 @@ pub enum PlanError {
     Inconsistent,
 }
 
-mod audit;
 mod catalog;
 mod config;
 mod exchange;
@@ -74,7 +72,6 @@ mod tests;
 mod units;
 
 use crate::plan::logical::*;
-use audit::*;
 pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
@@ -84,38 +81,41 @@ pub use shape::{Merge, Shape, Sink};
 use units::*;
 use wcol_exec::program::compute::Computed;
 
-/// A placed plan: what each scan node decodes and keeps, and the [`Shape`] that runs after
+/// A placed plan: what each scan node reads and keeps, and the [`Shape`] that runs after
 /// the scans.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WcolPhysicalPlan {
     pub shape: Shape,
-    /// Each scan node's row groups. A footer answer has no scans.
-    pub scans: BTreeMap<NodeId, Vec<DecodeGroup>>,
+    /// Each scan node's reads. A footer answer has no scans.
+    pub scans: BTreeMap<NodeId, Scan>,
     /// The columns every scan reads, ascending.
     pub columns: Vec<u32>,
     /// The rows every scan keeps: those that pass each predicate.
     pub filter: Vec<Predicate>,
     /// The columns its scans compute from those they decode ([`Computed`]).
     pub computed: Vec<Computed>,
-    pub fetches: Vec<FetchRequest>,
-    pub logical_reads: Vec<LogicalRead>,
-    pub metrics: PlannerMetrics,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeMetrics {
-    pub node: NodeId,
-    pub fetched_bytes: u64,
-    pub request_count: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlannerMetrics {
-    pub nodes: Vec<NodeMetrics>,
-    /// Distinct-group upper bound used to size a hash exchange's reducers.
-    pub estimated_distinct_groups: u64,
-    /// That bound times the bytes a group's state is charged: the aggregate's memory need.
+    /// The aggregate's memory need: its distinct-group bound, which sizes a hash exchange's
+    /// reducers, times the bytes a group's state is charged.
     pub estimated_group_bytes: u64,
+}
+
+/// What one node's scan reads: row groups of one object, and the requests that fetch them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    /// The object its row groups are in; `None` for the one scan of a table of no row groups.
+    pub object_id: Option<String>,
+    /// Its row groups in placement order, each with a read of every column chunk it decodes.
+    pub groups: Vec<IngestGroup>,
+    /// Its reads coalesced into ranged GETs, in offset order: what the host fetches.
+    pub fetches: Vec<Fetch>,
+}
+
+/// One ranged GET of a scan's object, and the row groups whose chunks it serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub offset: u64,
+    pub length: u64,
+    pub row_groups: Vec<u32>,
 }
 
 pub fn lower_to_physical(
@@ -153,17 +153,11 @@ pub fn lower_to_physical(
             columns: Vec::new(),
             filter: Vec::new(),
             computed: Vec::new(),
-            fetches: Vec::new(),
-            logical_reads: Vec::new(),
-            metrics: PlannerMetrics {
-                nodes: Vec::new(),
-                estimated_distinct_groups: 0,
-                estimated_group_bytes: 0,
-            },
+            estimated_group_bytes: 0,
         });
     }
 
-    let mut units = resolve(0, logical, metadata)?;
+    let mut units = resolve(logical, metadata)?;
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.drafts, config);
     }
@@ -186,9 +180,6 @@ pub fn lower_to_physical(
     let nodes = placed.as_slice();
     place(&mut units, nodes);
 
-    let logical_reads = number_reads(&mut units, nodes)?;
-    let fetches = coalesce(&logical_reads, nodes, config)?;
-    let node_metrics = metrics_of(&fetches, nodes)?;
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
@@ -206,23 +197,14 @@ pub fn lower_to_physical(
         config,
         metadata,
     )?;
-    let scans = scans_by_node(logical, &units, nodes)?;
-    let plan = WcolPhysicalPlan {
+    Ok(WcolPhysicalPlan {
         shape,
-        scans,
+        scans: scans_by_node(logical, &units, nodes, config)?,
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),
-        fetches,
-        logical_reads,
-        metrics: PlannerMetrics {
-            nodes: node_metrics,
-            estimated_distinct_groups: estimated_groups,
-            estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
-                estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
-            }),
-        },
-    };
-    audit(&plan, config)?;
-    Ok(plan)
+        estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
+            estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
+        }),
+    })
 }

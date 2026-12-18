@@ -84,7 +84,7 @@ pub(super) fn pruned_scan(predicates: Vec<Predicate>, chunks: Vec<ChunkMeta>) ->
         filter: predicates,
         ..scan(vec![0, 1])
     };
-    resolve(0, &plan, &catalog(chunks))
+    resolve(&plan, &catalog(chunks))
         .unwrap()
         .iter()
         .map(|unit| unit.row_group)
@@ -175,16 +175,36 @@ pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
     meta
 }
 
-pub(super) fn objects_per_node(
-    plan: &WcolPhysicalPlan,
-) -> std::collections::BTreeMap<NodeId, std::collections::BTreeSet<String>> {
-    let mut out = std::collections::BTreeMap::<NodeId, std::collections::BTreeSet<String>>::new();
-    for fetch in &plan.fetches {
-        out.entry(fetch.node)
-            .or_default()
-            .insert(fetch.object_id.clone());
-    }
-    out
+/// The object each scan node reads.
+pub(super) fn objects_per_node(plan: &WcolPhysicalPlan) -> BTreeMap<NodeId, &str> {
+    plan.scans
+        .iter()
+        .filter_map(|(node, scan)| Some((*node, scan.object_id.as_deref()?)))
+        .collect()
+}
+
+/// Every fetch of `plan`'s scans, in node order.
+pub(super) fn fetches(plan: &WcolPhysicalPlan) -> Vec<&Fetch> {
+    plan.scans.values().flat_map(|scan| &scan.fetches).collect()
+}
+
+/// The bytes of the chunks `scan` reads.
+pub(super) fn scan_bytes(scan: &Scan) -> u64 {
+    scan.groups
+        .iter()
+        .flat_map(|group| &group.chunks)
+        .map(|chunk| u64::from(chunk.length))
+        .sum()
+}
+
+/// The bytes of the chunks `plan`'s scans read.
+pub(super) fn read_bytes(plan: &WcolPhysicalPlan) -> u64 {
+    plan.scans.values().map(scan_bytes).sum()
+}
+
+/// The columns of `group`'s chunks.
+pub(super) fn columns(group: &IngestGroup) -> Vec<u32> {
+    group.chunks.iter().map(|chunk| chunk.column).collect()
 }
 
 pub(super) fn brute_min_max_load(weights: &[u64], node_count: usize) -> u64 {
@@ -219,7 +239,7 @@ pub(super) fn example_two_columns() -> WcolLogicalPlan {
 pub(super) fn decode_row_groups(plan: &WcolPhysicalPlan) -> Vec<Vec<u32>> {
     plan.scans
         .values()
-        .map(|groups| groups.iter().map(|group| group.row_group).collect())
+        .map(|scan| scan.groups.iter().map(|group| group.row_group).collect())
         .collect()
 }
 

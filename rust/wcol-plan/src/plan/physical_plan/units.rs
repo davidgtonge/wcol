@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// The read of one column chunk of a row group.
 pub(super) struct DraftRead {
     pub(super) column: u32,
     pub(super) offset: u64,
@@ -13,22 +14,35 @@ pub(super) struct DraftRead {
     pub(super) dictionary_bytes: Option<u64>,
 }
 
+impl DraftRead {
+    /// The chunk as its scan reads it.
+    pub(super) fn chunk(&self) -> IngestGroupChunk {
+        IngestGroupChunk {
+            column: self.column,
+            offset: self.offset,
+            codec: self.codec,
+            length: u32::try_from(self.length).unwrap_or(u32::MAX),
+            dict_encoded: self.dictionary,
+            uncompressed: self.uncompressed,
+            encodings: self.encodings,
+            dictionary_bytes: self.dictionary_bytes,
+            int_range: None,
+        }
+    }
+}
+
+/// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
-    pub(super) scan: u32,
-    pub(super) slot: usize,
     pub(super) node: NodeId,
     pub(super) object_id: String,
     pub(super) row_group: u32,
     pub(super) rows: u64,
-    pub(super) columns: Vec<u32>,
     pub(super) drafts: Vec<DraftRead>,
-    pub(super) read_ids: Vec<u32>,
     pub(super) origin: u64,
     pub(super) weight: u64,
 }
 
 pub(super) fn resolve(
-    scan: u32,
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
@@ -65,7 +79,7 @@ pub(super) fn resolve(
     let units = kept
         .into_iter()
         .map(|(object, row_group, chunks)| {
-            row_group_unit(scan, plan, metadata, object, *row_group, chunks)
+            row_group_unit(plan, metadata, object, *row_group, chunks)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if units.is_empty() && !plan.columns.is_empty() {
@@ -88,7 +102,6 @@ pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -
 }
 
 pub(super) fn row_group_unit(
-    scan: u32,
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
     object: &ParquetObject,
@@ -155,15 +168,11 @@ pub(super) fn row_group_unit(
         bytes = bytes.checked_add(draft.length).ok_or(PlanError::Overflow)?;
     }
     Ok(Unit {
-        scan,
-        slot: 0,
         node: NodeId(0),
         object_id: object.object_id.clone(),
         row_group,
         rows,
-        columns: plan.columns.clone(),
         drafts,
-        read_ids: Vec::new(),
         origin,
         weight: bytes.max(1),
     })
@@ -195,7 +204,7 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {
 /// with many tiny chunks from piling onto one node.
 pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
-/// Fetches one unit will need: its reads merged the way [`coalesce`] merges them
+/// Fetches one unit will need: its reads merged the way `coalesce` merges them
 /// (gap at most `max_gap_bytes`, size at most `max_request_bytes`), then split at that cap.
 pub(super) fn estimated_requests(drafts: &[DraftRead], config: &PhysicalPlannerConfig) -> u64 {
     let mut spans: Vec<(u64, u64)> = drafts
@@ -271,7 +280,6 @@ pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
     for (run, share) in runs.into_iter().zip(shares) {
         let weights: Vec<u64> = units[run.clone()].iter().map(|unit| unit.weight).collect();
         for (unit, slot) in units[run].iter_mut().zip(assign(&weights, share)) {
-            unit.slot = base + slot;
             unit.node = nodes[base + slot];
         }
         base += share;
@@ -362,48 +370,4 @@ pub(super) fn greedy_slots(weights: &[u64], cap: u64, node_count: usize) -> Vec<
         used = used.saturating_add(weight);
     }
     out
-}
-
-pub(super) fn number_reads(
-    units: &mut [Unit],
-    nodes: &[NodeId],
-) -> Result<Vec<LogicalRead>, PlanError> {
-    let mut order: Vec<usize> = (0..units.len()).collect();
-    order.sort_by(|&left, &right| {
-        units[left]
-            .scan
-            .cmp(&units[right].scan)
-            .then(units[left].slot.cmp(&units[right].slot))
-            .then(units[left].object_id.cmp(&units[right].object_id))
-            .then(units[left].row_group.cmp(&units[right].row_group))
-    });
-    let mut reads = Vec::new();
-    for index in order {
-        let unit = &mut units[index];
-        if nodes.iter().all(|node| *node != unit.node) && !unit.drafts.is_empty() {
-            return Err(PlanError::Inconsistent);
-        }
-        let mut ids = Vec::with_capacity(unit.drafts.len());
-        for draft in &unit.drafts {
-            let id = reads.len() as u32;
-            ids.push(id);
-            reads.push(LogicalRead {
-                id,
-                scan: unit.scan,
-                node: unit.node,
-                object_id: unit.object_id.clone(),
-                row_group: unit.row_group,
-                column: draft.column,
-                offset: draft.offset,
-                length: draft.length,
-                dictionary: draft.dictionary,
-                codec: draft.codec,
-                uncompressed: draft.uncompressed,
-                encodings: draft.encodings,
-                dictionary_bytes: draft.dictionary_bytes,
-            });
-        }
-        unit.read_ids = ids;
-    }
-    Ok(reads)
 }

@@ -1,11 +1,12 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    lower_to_physical, ChunkMeta, Merge, ParquetMetadataCatalog, ParquetObject,
-    PhysicalPlannerConfig, Sink, TableMeta,
+    lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
+    PhysicalPlannerConfig, Sink, TableMeta, WcolPhysicalPlan,
 };
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -97,7 +98,7 @@ fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
 #[test]
 fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
     let plan = grouped_plan(&[NodeId(0), NodeId(1)]);
-    let own = node_groups(&plan).unwrap();
+    let own: Vec<&[IngestGroup]> = plan.scans.values().map(|scan| &scan.groups[..]).collect();
     assert_eq!(own.len(), 2, "one scan per node");
     for groups in &own {
         assert_eq!(groups.len(), 1);
@@ -106,7 +107,7 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
             assert_eq!(chunk.dict_encoded, chunk.column == 1);
         }
     }
-    let scans = node_scans(&plan, &["other", "hits.parquet"], &|_, _, _| 0).unwrap();
+    let scans = node_scans(&plan.scans, &["other", "hits.parquet"], &|_, _, _| 0).unwrap();
     assert_eq!(scans.len(), 2);
     let units = vec![
         ClaimUnit {
@@ -127,143 +128,64 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
         (row_groups(&scans[0].groups), row_groups(&scans[1].groups)),
         (vec![0, 1], vec![1, 0])
     );
-    assert!(node_scans(&plan, &["other"], &|_, _, _| 0).is_err());
+    assert!(node_scans(&plan.scans, &["other"], &|_, _, _| 0).is_err());
 }
 
-fn read(id: u32, row_group: u32, column: u32, offset: u64, length: u64) -> LogicalRead {
-    LogicalRead {
-        id,
-        scan: 0,
-        node: NodeId(0),
-        object_id: "t".into(),
-        row_group,
-        column,
-        offset,
-        length,
-        dictionary: false,
+/// A scan of `object`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
+fn scan_of(object: Option<&str>, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
+    let chunk = IngestGroupChunk {
+        column: 0,
+        offset: 0,
         codec: 1,
-        uncompressed: 5000,
-        encodings: Some(1),
-        dictionary_bytes: Some(100),
-    }
-}
-
-fn decode(object: &str, row_group: u32, reads: Vec<u32>) -> DecodeGroup {
-    DecodeGroup {
-        object_id: object.into(),
-        row_group,
-        rows: 50,
-        columns: vec![2],
-        reads,
-    }
-}
-
-#[test]
-fn a_group_finds_its_reads_by_id_and_refuses_a_missing_one() {
-    let group = decode("t", 5, vec![0, 1]);
-    let dictionary = LogicalRead {
-        dictionary: true,
-        ..read(0, 5, 2, 4900, 100)
-    };
-    let plain = read(1, 5, 3, 5000, 1000);
-    let groups = ingest_groups(&[&group], &[&dictionary, &plain]).unwrap();
-    assert_eq!(
-        ingest_groups(&[&group], &[&plain, &dictionary]).unwrap(),
-        groups,
-        "reads are found by id, in whatever order the scan carries them"
-    );
-    let chunk = |column, offset, length, dict_encoded| IngestGroupChunk {
-        column,
-        offset,
-        codec: 1,
-        length,
-        dict_encoded,
-        uncompressed: 5000,
-        encodings: Some(1),
-        dictionary_bytes: Some(100),
+        length: 10,
+        dict_encoded: false,
+        uncompressed: 10,
+        encodings: None,
+        dictionary_bytes: None,
         int_range: None,
     };
-    assert_eq!(
-        groups,
-        vec![IngestGroup {
-            row_group: 5,
-            rows: 50,
-            chunks: vec![chunk(2, 4900, 100, true), chunk(3, 5000, 1000, false)],
-        }]
-    );
-    assert!(
-        ingest_groups(&[&group], &[&dictionary]).is_err(),
-        "a read missing"
-    );
-}
-
-fn part<'p>(node: u32, decode: Vec<&'p DecodeGroup>) -> Part<'p> {
-    Part {
-        node: NodeId(node),
-        decode,
-        reads: Vec::new(),
-        fetches: Vec::new(),
+    Scan {
+        object_id: object.map(String::from),
+        groups: groups
+            .map(|row_group| IngestGroup {
+                row_group,
+                rows: 50,
+                chunks: vec![chunk.clone()],
+            })
+            .collect(),
+        fetches: fetches
+            .iter()
+            .map(|row_groups| Fetch {
+                offset: 0,
+                length: 10,
+                row_groups: row_groups.to_vec(),
+            })
+            .collect(),
     }
 }
 
 #[test]
 fn a_scan_reads_one_object_at_its_index_in_the_jobs_objects() {
     let objects = ["t#0", "t#1", "t#2"];
-    let (zero, one, two) = (
-        decode("t#0", 0, vec![]),
-        decode("t#1", 0, vec![]),
-        decode("t#2", 0, vec![]),
-    );
-    assert_eq!(source_of(&part(0, vec![&two]), &objects), Ok(Some(2)));
-    assert_eq!(
-        source_of(&part(1, vec![&zero, &zero]), &objects),
-        Ok(Some(0))
-    );
-    assert_eq!(source_of(&part(2, Vec::new()), &objects), Ok(None));
-    assert!(source_of(&part(3, vec![&zero, &one]), &objects).is_err());
-    assert!(source_of(&part(4, vec![&one]), &objects[..1]).is_err());
+    let source =
+        |object, objects: &[&str]| source_of(NodeId(0), &scan_of(object, 0..1, &[]), objects);
+    assert_eq!(source(Some("t#2"), &objects), Ok(Some(2)));
+    assert_eq!(source(None, &objects), Ok(None));
+    assert!(source(Some("t#1"), &objects[..1]).is_err());
 }
 
 #[test]
 fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
-    let fetch = |id: u32, logical_reads: Vec<u32>| FetchRequest {
-        id,
-        node: NodeId(0),
-        object_id: "t".into(),
-        offset: 0,
-        length: 10,
-        logical_reads,
-    };
-    let reads: Vec<LogicalRead> = (0..6)
-        .map(|group| read(group, group, 0, u64::from(group) * 100, 10))
-        .collect();
-    let decode: Vec<DecodeGroup> = (0..6)
-        .map(|group| decode("t", group, vec![group]))
-        .collect();
     // Scan 0 holds row groups 0..4; one fetch serves 1 and 2, so they form one unit.
     // Scan 1 holds 4..6.
-    let fetches = [
-        fetch(10, vec![0]),
-        fetch(11, vec![1, 2]),
-        fetch(12, vec![3]),
-        fetch(13, vec![4]),
-        fetch(14, vec![5]),
-    ];
-    let scan = |node: u32, groups: std::ops::Range<usize>, fetches| Part {
-        node: NodeId(node),
-        decode: decode[groups.clone()].iter().collect(),
-        reads: reads[groups].iter().collect(),
-        fetches,
-    };
-    let (first, second) = fetches.split_at(3);
-    let parts = [
-        scan(0, 0..4, first.iter().collect()),
-        scan(1, 4..6, second.iter().collect()),
-    ];
+    let planned = BTreeMap::from([
+        (NodeId(0), scan_of(Some("t"), 0..4, &[&[0], &[1, 2], &[3]])),
+        (NodeId(1), scan_of(Some("t"), 4..6, &[&[4], &[5]])),
+    ]);
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.
     let cost = |_: &str, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
-    let scans = scans_of(&parts, &["t"], &cost).unwrap();
+    let scans = node_scans(&planned, &["t"], &cost).unwrap();
     let units = |scan: &NodeScan| -> Vec<Vec<u32>> {
         scan.claim_units
             .iter()
@@ -296,7 +218,7 @@ fn source() -> ScanSource {
     let plan = grouped_plan(&[NodeId(0)]);
     ScanSource {
         source: 0,
-        groups: node_groups(&plan).unwrap().remove(0)[..1].to_vec(),
+        groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
         scan: SIZED,
         claim_units: Vec::new(),
     }

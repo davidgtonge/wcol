@@ -183,7 +183,7 @@ pub fn plan_job(
                     exec,
                     columns,
                     row_cap: *row_cap,
-                    group_bytes: plan.metrics.estimated_group_bytes,
+                    group_bytes: plan.estimated_group_bytes,
                 });
             }
             let (mut exec, plan, columns) =
@@ -196,7 +196,7 @@ pub fn plan_job(
                 exec,
                 columns,
                 row_cap: *row_cap,
-                group_bytes: plan.metrics.estimated_group_bytes,
+                group_bytes: plan.estimated_group_bytes,
             })
         }
         JobRequest::Parquet {
@@ -226,7 +226,7 @@ pub fn plan_job(
                         columns,
                         bucket: bucket.clone(),
                         prefix: prefix.clone(),
-                        group_bytes: plan.metrics.estimated_group_bytes,
+                        group_bytes: plan.estimated_group_bytes,
                     });
                 }
             }
@@ -270,7 +270,7 @@ pub fn plan_job(
                 columns,
                 bucket: bucket.clone(),
                 prefix: prefix.clone(),
-                group_bytes: plan.metrics.estimated_group_bytes,
+                group_bytes: plan.estimated_group_bytes,
             })
         }
     }
@@ -481,7 +481,8 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// - `5` late parquet: as `1`, its graph the pick.
 ///
 /// Kinds `0`, `1`, `4` and `5` end with `u64` estimated group-state bytes (see
-/// [`PlannerMetrics::estimated_group_bytes`]), which the host uses to pick where reducers run.
+/// [`crate::plan::WcolPhysicalPlan::estimated_group_bytes`]), which the host uses to pick where
+/// reducers run.
 pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
     let mut out = Vec::new();
     match plan {

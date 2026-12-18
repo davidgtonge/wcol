@@ -14,7 +14,6 @@ fn unknown_cardinality_uses_source_rows() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.metrics.estimated_distinct_groups, 1_000_000);
     // 1M groups at ESTIMATED_GROUP_BYTES (384) over the 16 MiB default target need 23
     // reducers, rounded up to a power of two.
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(32));
@@ -32,7 +31,6 @@ fn small_domain_product_stays_on_gather() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.metrics.estimated_distinct_groups, 1_000);
     assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
 }
 

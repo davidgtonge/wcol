@@ -1,0 +1,16 @@
+{
+  // The browser code alone, with the DOM and no Node types: a Node API here fails the check
+  // as it would fail in the page.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "strict": true
+  },
+  "include": ["./*.ts"]
+}

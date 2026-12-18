@@ -59,15 +59,18 @@ rust/
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: http.rs, engine.rs (its session loop), spill.rs
 src/runtime/
-  host/          Wasm loading and imports, stream pools, ports, R2 spill driver
-  coordinator/   plan dispatch, local graph runners, run-time work claims, attempt replay
+  host/          Wasm loading and imports, stream pools, ports, R2 spill driver, the
+                 in-process adapter
+  coordinator/   plan dispatch, the graph runner and the job flow, run-time work claims,
+                 attempt replay
+src/browser/     the browser host: its profile, the query worker, the demo page
 cloudflare/src/
-  coordinator/   submit, plan, run, gather and hash execution, finish and publish, live view
+  coordinator/   submit, plan, run (attempts, and the node adapter), finish and publish, live view
   node/          node DO, scans, reducers, container reducers
 cloudflare/console/   the console page
 ```
 
-The local runners in `src/runtime/coordinator` run the same graphs in one process for tests, with the same Wasm. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
+One runner (`src/runtime/coordinator/run-graph.ts`) runs every query graph, through one adapter per host. On Cloudflare the coordinator's own slot runs in process and every other slot on a node Durable Object; tests and the browser run every slot in process (`src/runtime/host/in-process.ts`), each on its own Wasm instance. The job flow around it (`job-flow.ts`: a late read's two graphs, then the answer) is shared too; attempts, recovery and publication are Cloudflare's alone. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
 
 ## Older design notes
 

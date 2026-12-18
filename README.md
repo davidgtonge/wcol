@@ -32,6 +32,7 @@ POST /jobs ─► coordinator DO ─► plans the SQL into a graph of tasks
 | `src/runtime` | TypeScript host: feeds bytes and streams to the Wasm and runs the task graph. No SQL or column logic |
 | `cloudflare/src` | The Workers: the coordinator and node Durable Objects, the container reducer class, the HTTP API |
 | `cloudflare/console` | A browser console: submit queries, watch the graph run, see bytes and cost |
+| `src/browser` | WCOL in a web page: SQL over one Parquet file, planned and run in a Web Worker |
 | `tests` | TypeScript tests, run against the release Wasm |
 | `scripts` | Build, deploy and benchmark scripts |
 | `docs` | [Architecture](docs/architecture.md), [job API](docs/job-api.md), [deploy](docs/deploy.md), and [illustrated explainers](https://davidgtonge.github.io/wcol/) |
@@ -55,6 +56,8 @@ npm run lint:rust      # rustfmt and clippy
 ```
 
 `npm run clickbench:local` runs ClickBench queries on Miniflare against a local Parquet file: `data/hits_subset_500k.parquet` by default, or a path passed after `--`. The repository includes that 500k-row sample of the ClickBench hits table.
+
+`npm run build:browser` builds a demo page into `dist/browser` (after `npm run build:wasm`): drop a Parquet file on it or give its URL, and it plans and runs SQL in a Web Worker with the same planner, runner and Wasm, within a memory budget it does not spill past. `npm run serve:browser` serves it at http://localhost:8790/, with `data/` at `/data/`. `npm run clickbench:browser` runs the ClickBench queries the same way in Node and checks them against DuckDB.
 
 `npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The decoder is the `gzip` feature of `wcol-parquet`, on by default there: `cargo test -p wcol-parquet` tests it, and `--no-default-features` tests without it. Zstd pages (codec 6, Common Crawl from CC-MAIN-2026-30) do not decode yet.
 

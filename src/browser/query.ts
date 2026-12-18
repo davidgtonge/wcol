@@ -1,0 +1,119 @@
+/**
+ * One query as a browser runs it, wherever its Wasm comes from: planned with the browser
+ * profile, admitted, then run by the shared job flow on the in-process adapter. No recovery:
+ * a failure ends the query with its error.
+ */
+
+import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
+import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
+import { runInProcess } from "../runtime/host/in-process.ts";
+import type { PoolWasm, WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
+import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+
+/**
+ * Fresh instances of the two modules, compiled once by the caller. A query never reuses an
+ * instance: linear memory never shrinks, and an instance keeps a job's state after it.
+ */
+export type QueryWasm = {
+  /** The planner, the coordinator slot's tasks and the JSON answer: one instance a query. */
+  coordinator: () => Promise<WcolStreamWasm>;
+  /** Every other slot's tasks: one instance a slot, for each graph. */
+  node: () => Promise<PoolWasm>;
+};
+
+export type QueryRequest = { sql: string; table: string; location: TableLocation };
+
+export type QueryStats = {
+  planMs: number;
+  /** Running the graphs and printing the answer. */
+  runMs: number;
+  /** Range reads of the source, footers included, and their bytes. */
+  reads: number;
+  bytesRead: number;
+  /** The most Wasm memory the query's instances held together. */
+  peakMemoryBytes: number;
+};
+
+/** `source`, counting its reads. */
+function counted(source: QuerySource): QuerySource & { reads(): number; bytes(): number } {
+  let reads = 0;
+  let bytes = 0;
+  return {
+    size: source.size,
+    read: async (offset, length) => {
+      const out = await source.read(offset, length);
+      reads += 1;
+      bytes += out.byteLength;
+      return out;
+    },
+    reads: () => reads,
+    bytes: () => bytes,
+  };
+}
+
+/** Run `request` over `source`; resolves with the answer's JSON text. */
+export async function runBrowserQuery(
+  wasm: QueryWasm,
+  profile: BrowserProfile,
+  request: QueryRequest,
+  source: QuerySource,
+  yieldNow: () => Promise<void>,
+): Promise<{ text: string; stats: QueryStats }> {
+  const reader = counted(source);
+  const coordinator = await wasm.coordinator();
+  let running: PoolWasm[] = [coordinator];
+  let peakMemoryBytes = 0;
+  const measure = () => {
+    const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, 0);
+    peakMemoryBytes = Math.max(peakMemoryBytes, used);
+    return used;
+  };
+  // Wasm memory only grows, and nothing caps it here: a sort or a top-k grows past its plan.
+  // Checked as the tasks yield, which they do every few steps.
+  const guardedYield = async () => {
+    const used = measure();
+    if (used > profile.memoryBytes) {
+      throw new Error(`the query's Wasm memory grew to ${mib(used)}, past its ${mib(profile.memoryBytes)} budget`);
+    }
+    await yieldNow();
+  };
+  const host: QueryHost = {
+    admit: (plan) => admit(profile, plan),
+    run: (graph) => {
+      running = [coordinator];
+      // Placed as Cloudflare places them: the coordinator slot's tasks on the query's own
+      // coordinator instance (only that module has the root's steps), a node instance a slot.
+      return runInProcess(graph, {
+        instance: async (slot) => {
+          if (slot === COORDINATOR_SLOT) return coordinator;
+          const instance = await wasm.node();
+          running.push(instance);
+          return instance;
+        },
+        readAt: (_source, offset, length) => reader.read(offset, length),
+        yieldToEventLoop: guardedYield,
+        // The answering task takes its inputs in this thread, not over the network: they are
+        // bounded by the query's memory budget, as everything here is, not by the budget a
+        // coordinator puts on what its tasks send it.
+        finalizerInputBytes: profile.memoryBytes,
+      });
+    },
+  };
+  const ran = await runQuery(
+    coordinator,
+    planRequestFor(profile, request.sql, request.table, request.location),
+    [reader],
+    host,
+    resultBytesFor(profile),
+  );
+  if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
+  measure();
+  return {
+    text: ran.answer.text,
+    stats: { planMs: ran.planMs, runMs: ran.runMs, reads: reader.reads(), bytesRead: reader.bytes(), peakMemoryBytes },
+  };
+}
+
+function mib(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}

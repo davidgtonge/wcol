@@ -169,7 +169,9 @@ impl Ids {
         if self.hybrid.decode(input, out)? < out.len() {
             return Err(Malformed::Truncated);
         }
-        self.check(largest(out))?;
+        // Compared as values: `max` over references keeps a pointer to the largest, one id at
+        // a time, where values reduce in vector lanes.
+        self.check(out.iter().copied().max())?;
         Ok(())
     }
 
@@ -194,7 +196,7 @@ impl Ids {
             }
             let max = match op {
                 crate::levels::RunEmit::Repeat { value, .. } => Some(value),
-                crate::levels::RunEmit::Packed(ids) => largest(ids),
+                crate::levels::RunEmit::Packed(ids) => ids.iter().copied().max(),
             };
             if let Some(id) = max {
                 if id >= entries {
@@ -217,12 +219,6 @@ impl Ids {
             _ => Ok(()),
         }
     }
-}
-
-/// The largest of `ids`. Compared as values: `max` over references keeps a pointer to the
-/// largest, one id at a time, where values reduce in vector lanes.
-fn largest(ids: &[u32]) -> Option<u32> {
-    ids.iter().copied().reduce(u32::max)
 }
 
 /// A data page's RLE booleans: a 4-byte little-endian length, then the hybrid at width 1.

@@ -30,7 +30,7 @@ import {
   writeImmutable,
 } from "./plan.ts";
 import { failJob } from "./publish.ts";
-import { finishPrepared } from "./finish.ts";
+import { type Committed, finishPrepared, SUPERSEDED } from "./finish.ts";
 import { startRenewal } from "./renewal.ts";
 import { runPrepared } from "./run.ts";
 import {
@@ -94,18 +94,18 @@ type AttemptOptions = {
   deliverInline: () => boolean;
 };
 
-/** Run a claimed attempt and commit it. Null when a newer attempt took the job meanwhile. */
+/** Run a claimed attempt and commit it, unless a newer attempt takes the job meanwhile. */
 async function runClaimedAttempt(
   ctx: GraphJobContext,
   jobId: string,
   prepared: Prepared,
   attempt: number,
   options: AttemptOptions,
-): Promise<string | null> {
+): Promise<Committed> {
   const renewal = startRenewal(ctx, jobId, attempt);
   try {
     const latest = requireJobRecord(await ctx.store.get(jobKey(jobId)));
-    if (latest.executionAttempt !== attempt) return null;
+    if (latest.executionAttempt !== attempt) return SUPERSEDED;
     latest.state = "running";
     latest.leaseUntil = Date.now() + LEASE_MS;
     latest.updatedAt = Date.now();
@@ -113,7 +113,7 @@ async function runClaimedAttempt(
     const ran = await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, renewal.stalled, options.planSpan);
     await options.beforeCommit?.();
     const after = requireJobRecord(await ctx.store.get(jobKey(jobId)));
-    if (after.executionAttempt !== attempt) return null;
+    if (after.executionAttempt !== attempt) return SUPERSEDED;
     return await finishPrepared(ctx, after, prepared, ran, attempt, options.deliverInline());
   } finally {
     renewal.stop();
@@ -400,12 +400,12 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   // A json job that will not answer on this request must leave its body in R2.
   let deliverInline = prepared.plan.kind === "json" && deadline > 0;
 
-  const finished = (async () => {
+  const finished = (async (): Promise<Committed> => {
     let last: unknown;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
         // The alarm may have claimed a later attempt, or ended the job, meanwhile.
-        if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt, "failed"))) return null;
+        if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt, "failed"))) return SUPERSEDED;
         return await runClaimedAttempt(ctx, jobId, prepared, attempt, {
           failTaskId: request.failTaskId,
           planSpan: attempt === 1 ? planSpan : undefined,
@@ -443,16 +443,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   });
   try {
     const outcome = await Promise.race([timeout, finished]);
-    if (outcome !== "timeout") {
-      const recordNow = requireJobRecord(await ctx.store.get(jobKey(jobId)));
-      // No R2 read here: the timeline is written in the background; GET /jobs/:id has it.
-      const meta = JSON.stringify({
-        jobId,
-        nodeCount: recordNow.nodeCount,
-        failedTaskAttempts: recordNow.failedAttempts,
-      });
-      return jsonText(`${meta.slice(0, -1)},${(outcome ?? "{}").slice(1)}`);
-    }
+    if (outcome !== "timeout") return jsonAnswer(requireJobRecord(await ctx.store.get(jobKey(jobId))), outcome);
   } catch (error) {
     return json({ jobId, error: errorMessage(error) }, 500);
   } finally {
@@ -461,12 +452,31 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   // The deadline can pass after the attempt chose to answer inline, so it may finish with the
   // rows only in memory: keep them for `GET /jobs/:id`.
   const settled = finished.then(
-    (text) => (text == null ? undefined : keepInlineResult(ctx, jobId, text)),
+    (outcome) => (outcome.kind === "json" ? keepInlineResult(ctx, jobId, outcome.text) : undefined),
     (error) => settleBackground(ctx, jobId, error),
   );
   ctx.waitUntil(settled);
   if (record.syncOnly) return json({ jobId, error: "unpinned source cannot be recovered" }, 500);
   return json({ jobId, kind: "json", state: "running" }, 202);
+}
+
+/**
+ * A JSON job's answer once the request's attempts end in time: its rows after the job's
+ * facts, or, when another attempt holds the job, where it stands, as a request past its
+ * deadline is answered. No R2 read: the timeline is written in the background, and
+ * `GET /jobs/:id` has it.
+ */
+function jsonAnswer(record: GraphJobRecord, outcome: Committed): Response {
+  switch (outcome.kind) {
+    case "json": {
+      const meta = JSON.stringify({ jobId: record.jobId, nodeCount: record.nodeCount, failedTaskAttempts: record.failedAttempts });
+      return jsonText(`${meta.slice(0, -1)},${outcome.text.slice(1)}`);
+    }
+    case "superseded":
+      return json({ jobId: record.jobId, kind: "json", state: record.state }, 202);
+    case "published":
+      throw new Error("a json job published an export");
+  }
 }
 
 /** Store a completed JSON result that was meant for the request, unless it is stored already. */

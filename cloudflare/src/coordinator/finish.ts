@@ -44,6 +44,15 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
   }
 }
 
+/**
+ * How an attempt's commit ended. `superseded`: a newer attempt, or the job's end, came first,
+ * and this attempt committed nothing. `json`: the attempt completed a JSON job with `text`.
+ * `published`: it published a Parquet export or a model.
+ */
+export type Committed = { kind: "superseded" } | { kind: "json"; text: string } | { kind: "published" };
+
+export const SUPERSEDED: Committed = { kind: "superseded" };
+
 export async function finishPrepared(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -51,18 +60,20 @@ export async function finishPrepared(
   ran: GraphRun,
   attempt: number,
   sync: boolean,
-): Promise<string | null> {
+): Promise<Committed> {
   const latest = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
-  if (latest.executionAttempt !== attempt) return null;
+  if (latest.executionAttempt !== attempt) return SUPERSEDED;
   if (prepared.graph) await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt);
   if (prepared.plan.kind === "model") {
     if (!ran.model) throw new Error("iterative model execution returned no model artifact");
     await publishModel(ctx, job, attempt, prepared.plan.name, ran.model.artifact, ran.model.summary);
-    return null;
+    return { kind: "published" };
   }
   if (prepared.plan.kind === "json") {
+    const text = ran.jsonText;
+    if (text === undefined) throw new Error("json job execution returned no result");
     const key = `_jobs/${job.jobId}/result.json`;
-    if (!sync) await outputBucket(ctx.env).put(key, ran.jsonText ?? "");
+    if (!sync) await outputBucket(ctx.env).put(key, text);
     let committed = false;
     await ctx.transaction(async (txn) => {
       const record = requireJobRecord(await txn.get(jobKey(job.jobId)));
@@ -75,8 +86,9 @@ export async function finishPrepared(
       await txn.put(jobKey(job.jobId), record);
       committed = true;
     });
-    if (committed) await jobEnded(ctx, job.jobId, []);
-    return ran.jsonText ?? null;
+    if (!committed) return SUPERSEDED;
+    await jobEnded(ctx, job.jobId, []);
+    return { kind: "json", text };
   }
   if (prepared.plan.kind === "parquet") {
     let outputs = ran.outputs;
@@ -105,7 +117,7 @@ export async function finishPrepared(
       attempt,
       graph?.output?.layout,
     );
-    return null;
+    return { kind: "published" };
   }
   throw new Error("unsupported job kind at finish");
 }

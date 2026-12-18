@@ -5,6 +5,7 @@ import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
 import { type StageTimeline } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
+import { finalizerInputBudget, finalizerInputGuard } from "../../../src/runtime/coordinator/task-errors.ts";
 import { attemptKey, claimingReadAt, nextUnit } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
@@ -34,8 +35,9 @@ function readyTasks(plan: GraphPlan, pending: ReadonlySet<number>, outputs: Read
 
 /**
  * The gather scheduler: run `plan` wave by wave. Each wave is the tasks whose producers have
- * finished, at most `maxActive` at once; each output stays in memory until its consumer runs.
- * What a task does with its inputs (and where its output goes) is `run`'s.
+ * finished, at most `maxActive` at once; each output stays in memory until its consumers have
+ * run, and the root's is returned. What a task does with its inputs (and where its output
+ * goes) is `run`'s.
  */
 async function runWaves(
   plan: GraphPlan,
@@ -58,6 +60,10 @@ async function runWaves(
     for (const [taskId, bytes] of wave) {
       outputs.set(taskId, bytes);
       pending.delete(taskId);
+    }
+    const consumed = (taskId: number) => plan.edges.every((edge) => edge.from !== taskId || !pending.has(edge.to));
+    for (const taskId of outputs.keys()) {
+      if (taskId !== plan.rootTaskId && consumed(taskId)) outputs.delete(taskId);
     }
   }
   return outputs;
@@ -234,9 +240,14 @@ export async function runGatherPrepared(
     throw new Error("runGatherPrepared requires a graph without hash-partition edges");
   }
   const gather = gatherTask(ctx, job, prepared, wasm, attempt, failTaskId, facts);
-  const outputs = await runWaves(plan, maxActiveTasks, (task, incoming) =>
-    timeline.span("gatherTask", { taskId: task.id }, () => gather(task, incoming)),
-  );
+  // Every output but the root's is an input its finalizer holds whole, bounded as runHashJob
+  // bounds its reducers': a share for each input.
+  const guard = finalizerInputGuard(finalizerInputBudget(plan.tasks.length - 1));
+  const outputs = await runWaves(plan, maxActiveTasks, async (task, incoming) => {
+    const bytes = await timeline.span("gatherTask", { taskId: task.id }, () => gather(task, incoming));
+    if (task.id !== plan.rootTaskId) guard.count(bytes.byteLength);
+    return bytes;
+  });
   const root = outputs.get(plan.rootTaskId);
   if (!root) throw new Error("graph root produced no bytes");
   return root;

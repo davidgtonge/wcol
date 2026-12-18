@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runGatherPrepared } from "../cloudflare/src/coordinator/gather.ts";
+import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
+import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import {
   FINALIZER_INPUT_BYTES_PER_REDUCER,
   finalizerInputBudget,
@@ -67,4 +70,43 @@ test("the budget grows with the reducers, from the 8 MiB it was for any number",
   assert.equal(finalizerInputBudget(2), 8 * mib);
   assert.equal(finalizerInputBudget(8), 8 * mib);
   assert.equal(finalizerInputBudget(128), 128 * mib);
+});
+
+test("a gather root's inputs share the budget, checked before the root runs", async () => {
+  const MiB = 1 << 20;
+  const ran: number[] = [];
+  const node = {
+    async runGatherTask(params: { taskId: number }) {
+      ran.push(params.taskId);
+      const bytes = new Uint8Array(params.taskId === 2 ? 1 : 5 * MiB);
+      return { bytes, colo: "test", sourceReads: 0, sourceReadBytes: 0 };
+    },
+  };
+  const ctx = {
+    env: { WCOL_NODE: { idFromName: (name: string) => name, get: () => node } },
+    work: new Map(),
+  } as unknown as Parameters<typeof runGatherPrepared>[0];
+  const prepared = { sources: [], descriptor: { sources: [] } } as unknown as Parameters<typeof runGatherPrepared>[2];
+  const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
+  const plan: GraphPlan = {
+    kind: "graph",
+    tasks: [task(0), task(1), task(2)],
+    edges: [
+      { from: 0, to: 2, transport: "do_rpc_wcs" },
+      { from: 1, to: 2, transport: "do_rpc_wcs" },
+    ],
+    rootTaskId: 2,
+    rootOutput: "rows",
+    finalizer: { kind: "none" },
+    resultColumns: new Uint8Array(),
+  };
+  const job = { jobId: "job" } as Parameters<typeof runGatherPrepared>[1];
+  const wasm = {} as Parameters<typeof runGatherPrepared>[4];
+  const gathered = runGatherPrepared(ctx, job, prepared, plan, wasm, 1, undefined, createStageTimeline(), 2, new Map());
+  await assert.rejects(gathered, (error: unknown) => {
+    assert.ok(isFatalTaskError(error), "a too-large result must not be retried");
+    assert.match(String(error), /too large for a JSON response/);
+    return true;
+  });
+  assert.deepEqual(ran.sort(), [0, 1], "the root never runs");
 });

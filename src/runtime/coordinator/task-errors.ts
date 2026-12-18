@@ -34,17 +34,29 @@ export function finalizerInputBudget(reducers: number): number {
 }
 
 /**
- * Counts bytes across every stream it wraps. Once the total passes `maxBytes`, each stream
- * errors with a fatal error (not retried: another attempt sends the same groups). A failure
- * of the wrapped body itself is prefixed with `source`: the runtime's "ReadableStream
- * received over RPC disconnected prematurely" does not say which reducer went away.
+ * Counts bytes across every stream it wraps, and every input it is told of. Once the total
+ * passes `maxBytes`, each stream errors, and `count` throws, with a fatal error (not retried:
+ * another attempt sends the same groups). A failure of the wrapped body itself is prefixed
+ * with `source`: the runtime's "ReadableStream received over RPC disconnected prematurely"
+ * does not say which reducer went away.
  */
 export function finalizerInputGuard(maxBytes: number): {
   wrap: (body: ReadableStream<Uint8Array>, source: string) => ReadableStream<Uint8Array>;
+  /** Count an input the finalizer holds whole, such as a gathered task's output. */
+  count: (bytes: number) => void;
   /** Bytes received so far, from every stream. */
   bytes: () => number;
 } {
   let total = 0;
+  const count = (bytes: number) => {
+    total += bytes;
+    if (total > maxBytes) {
+      throw new Error(
+        `${FATAL_TASK_MARK} the result is too large for a JSON response ` +
+          `(its tasks sent more than ${maxBytes} bytes to the finalizer): add a LIMIT, or ask for Parquet output`,
+      );
+    }
+  };
   const wrap = (body: ReadableStream<Uint8Array>, source: string) => {
     const reader = body.getReader();
     return new ReadableStream<Uint8Array>({
@@ -60,12 +72,9 @@ export function finalizerInputGuard(maxBytes: number): {
           controller.close();
           return;
         }
-        total += next.value.byteLength;
-        if (total > maxBytes) {
-          const tooLarge = new Error(
-            `${FATAL_TASK_MARK} the result is too large for a JSON response ` +
-              `(reducers sent more than ${maxBytes} bytes of groups): add a LIMIT, or ask for Parquet output`,
-          );
+        try {
+          count(next.value.byteLength);
+        } catch (tooLarge) {
           await reader.cancel(tooLarge).catch(() => undefined);
           throw tooLarge;
         }
@@ -74,5 +83,5 @@ export function finalizerInputGuard(maxBytes: number): {
       cancel: (reason) => reader.cancel(reason),
     });
   };
-  return { wrap, bytes: () => total };
+  return { wrap, count, bytes: () => total };
 }

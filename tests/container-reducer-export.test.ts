@@ -44,7 +44,7 @@ function nativeContainer(spillDir: string) {
     start() {
       const port = nextPort++;
       base = `http://127.0.0.1:${port}`;
-      const started = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), SPILL_DIR: spillDir }, stdio: "inherit" });
+      const started = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), TMPDIR: spillDir }, stdio: "inherit" });
       exited = new Promise((resolve) => started.once("exit", () => resolve()));
       child = started;
     },

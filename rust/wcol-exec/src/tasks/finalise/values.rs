@@ -5,7 +5,7 @@
 //! finaliser, hold them):
 //!
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`, then each computed
-//!   value ([`AddMultiple`]) after them, of its base's type;
+//!   value ([`GroupValue`]) after them: a sum's of its base's type, a key's an integer key's;
 //! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
 //!   by value), so the result does not depend on how groups were split across frames. An order
 //!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
@@ -45,7 +45,7 @@ use crate::kernels::sort::{
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
-use crate::program::types::AddMultiple;
+use crate::program::types::{AddMultiple, GroupValue};
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
@@ -133,7 +133,7 @@ struct Seen {
 /// kernel's form, which orders and writes them.
 pub(crate) struct FinalValues {
     schema: Schema,
-    computed: Vec<AddMultiple>,
+    computed: Vec<GroupValue>,
     /// Each column's type, and whether it is an integer one when its every row is NULL: typed
     /// by its first non-NULL value (a key part), or as the recorded answers have it (a float
     /// SUM, MIN or MAX).
@@ -155,24 +155,32 @@ pub(crate) struct FinalValues {
 
 impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
-    /// `computed` from its aggregates, to become rows in `order`, whose sort must be on its
-    /// columns. Each computed value adds a multiple of a count to an integer SUM.
+    /// `computed` for each group, to become rows in `order`, whose sort must be on its
+    /// columns. Each computed value adds a multiple of a count to an integer SUM, or an
+    /// integer to an integer key.
     pub(crate) fn new(
         schema: Schema,
-        computed: Vec<AddMultiple>,
+        computed: Vec<GroupValue>,
         order: GroupOrder,
     ) -> Result<Self, String> {
         let mut kinds = kinds(&schema);
-        let aggregate = |index: u32| kinds[schema.key_parts()..].get(index as usize);
-        if let Some(bad) = computed.iter().find(|c| {
-            aggregate(c.base).map(|kind| kind.0) != Some(Resolved::Wide)
-                || aggregate(c.times).map(|kind| kind.0) != Some(Resolved::I64)
+        let parts = schema.key_parts();
+        let aggregate = |index: u32| kinds[parts..].get(index as usize).map(|kind| kind.0);
+        let key = |index: u32| kinds[..parts].get(index as usize).map(|kind| kind.0);
+        if let Some(bad) = computed.iter().find(|c| match **c {
+            GroupValue::AddMultiple(m) => {
+                aggregate(m.base) != Some(Resolved::Wide)
+                    || aggregate(m.times) != Some(Resolved::I64)
+            }
+            GroupValue::KeyPlus { key: at, .. } => key(at) != Some(Resolved::I64),
+            GroupValue::Constant(_) => false,
         }) {
-            return Err(format!(
-                "{bad:?} adds to no integer aggregate a multiple of a count"
-            ));
+            return Err(format!("{bad:?} adds to no integer aggregate or key"));
         }
-        kinds.extend(computed.iter().map(|_| (Resolved::Wide, false)));
+        kinds.extend(computed.iter().map(|c| match c {
+            GroupValue::AddMultiple(_) => (Resolved::Wide, false),
+            GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => (Resolved::I64, true),
+        }));
         if let Some(key) = order
             .sort
             .iter()
@@ -238,7 +246,13 @@ impl FinalValues {
                 push_state(column, g, spec.kind, &words[span], sketches)?;
             }
             for (&value, column) in self.computed.iter().zip(computed) {
-                push_computed(column, value, states)?;
+                match value {
+                    GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
+                    GroupValue::KeyPlus { key, delta } => {
+                        push_key_plus(column, &keys[key as usize], delta)?
+                    }
+                    GroupValue::Constant(value) => push_constant(column, value)?,
+                }
             }
             self.rows += 1;
             let last = self.rows - 1;
@@ -595,6 +609,35 @@ fn push_computed(
     };
     values.push(value);
     column.nulls.push(present);
+    Ok(())
+}
+
+/// The key `key`'s value of the row just pushed plus `delta` onto `column`: NULL where the
+/// key is.
+fn push_key_plus(column: &mut PlainCol, key: &PlainCol, delta: i64) -> Result<(), ValuesError> {
+    let (ColData::I64(values), ColData::I64(keys)) = (&mut column.data, &key.data) else {
+        return Err(ValuesError::Batch("a computed key's types".into()));
+    };
+    let (Some(&value), Some(&present)) = (keys.last(), key.nulls.last()) else {
+        return Err(ValuesError::Batch("a computed key of no row".into()));
+    };
+    let sum = match present {
+        0 => 0,
+        _ => value.checked_add(delta).ok_or(ValuesError::Aggregate(
+            wcol_aggregate::agg::AggError::Overflow,
+        ))?,
+    };
+    values.push(sum);
+    column.nulls.push(present);
+    Ok(())
+}
+
+fn push_constant(column: &mut PlainCol, value: i64) -> Result<(), ValuesError> {
+    let ColData::I64(values) = &mut column.data else {
+        return Err(ValuesError::Batch("a constant key's type".into()));
+    };
+    values.push(value);
+    column.nulls.push(1);
     Ok(())
 }
 

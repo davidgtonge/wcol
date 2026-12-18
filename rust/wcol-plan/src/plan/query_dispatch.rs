@@ -2,6 +2,7 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
 
+use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
     build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
@@ -151,7 +152,8 @@ pub fn plan_query_graph(
 /// of the graph's root that holds it.
 /// `objects` are one table's Parquet objects in job-source order (an object's index is its
 /// ReadAt source). They share one schema; the first footer gives it to the SQL frontend.
-/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]). A late read
+/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
+/// other keys decide are computed after aggregation ([`derive_keys`]). A late read
 /// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
 /// position there, as the pick reads no printed column.
 pub fn plan_query_job(
@@ -168,6 +170,7 @@ pub fn plan_query_job(
     let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
     let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
     let table = Table::new(&logical.table, objects)?;
+    let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
     let columns = result_columns(&plan, &output)?;
     let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;

@@ -22,7 +22,7 @@ use crate::program::codec::{
     decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
 };
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
-use crate::program::types::{AddMultiple, AggExpr};
+use crate::program::types::{AddMultiple, AggExpr, GroupValue};
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_aggregate::CountBound;
@@ -38,8 +38,8 @@ pub struct FinaliseProgram {
     pub catalog: Vec<CatalogColumn>,
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
-    /// Values computed from the aggregates' final values, numbered after them.
-    pub computed: Vec<AddMultiple>,
+    /// Values computed for each group from its final values, numbered after the aggregates.
+    pub computed: Vec<GroupValue>,
     /// The row tail over one row per group, keys at columns `0..k`, aggregate values at
     /// `k + i`, and computed values after them.
     pub steps: Vec<CoordinatorStep>,
@@ -66,6 +66,10 @@ pub enum FinaliseInput {
     Rows,
 }
 
+const ADD_MULTIPLE: u8 = 0;
+const KEY_PLUS: u8 = 1;
+const CONSTANT: u8 = 2;
+
 const MERGE: u8 = 0;
 const STREAM: u8 = 1;
 const ROWS: u8 = 2;
@@ -82,9 +86,19 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     );
     out.extend_from_slice(&(program.computed.len() as u32).to_le_bytes());
     for computed in &program.computed {
-        out.extend_from_slice(&computed.base.to_le_bytes());
-        out.extend_from_slice(&computed.times.to_le_bytes());
-        out.extend_from_slice(&computed.factor.to_le_bytes());
+        let (tag, a, b, c) = match *computed {
+            GroupValue::AddMultiple(AddMultiple {
+                base,
+                times,
+                factor,
+            }) => (ADD_MULTIPLE, base, times, factor),
+            GroupValue::KeyPlus { key, delta } => (KEY_PLUS, key, 0, delta),
+            GroupValue::Constant(value) => (CONSTANT, 0, 0, value),
+        };
+        out.push(tag);
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        out.extend_from_slice(&c.to_le_bytes());
     }
     let steps = encode_coordinator_steps(&program.steps);
     out.extend_from_slice(&(steps.len() as u32).to_le_bytes());
@@ -116,16 +130,28 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
     let computed = (0..cur.u32()?)
         .map(|_| {
-            Ok(AddMultiple {
-                base: cur.u32()?,
-                times: cur.u32()?,
-                factor: cur.i64()?,
-            })
+            let (tag, a, b, c) = (cur.u8()?, cur.u32()?, cur.u32()?, cur.i64()?);
+            match tag {
+                ADD_MULTIPLE => Ok(GroupValue::AddMultiple(AddMultiple {
+                    base: a,
+                    times: b,
+                    factor: c,
+                })),
+                KEY_PLUS => Ok(GroupValue::KeyPlus { key: a, delta: c }),
+                CONSTANT => Ok(GroupValue::Constant(c)),
+                tag => Err(WcolError::msg(format!("computed value {tag}"))),
+            }
         })
         .collect::<WcolResult<Vec<_>>>()?;
     let reads = |index: u32| (index as usize) < aggregates.len();
-    if !computed.iter().all(|c| reads(c.base) && reads(c.times)) {
-        return Err(WcolError::from("a computed value reads no aggregate"));
+    if !computed.iter().all(|c| match *c {
+        GroupValue::AddMultiple(m) => reads(m.base) && reads(m.times),
+        GroupValue::KeyPlus { key, .. } => (key as usize) < group_by.len(),
+        GroupValue::Constant(_) => true,
+    }) {
+        return Err(WcolError::from(
+            "a computed value reads no aggregate or key",
+        ));
     }
     let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
     if input == FinaliseInput::Rows && grouped {

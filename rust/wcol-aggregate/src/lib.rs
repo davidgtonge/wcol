@@ -649,7 +649,7 @@ struct Pass {
 /// Where a pass's groups come from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// The table's pairs, in `ws.order` from `next`: in key order, so that each group's pairs
+    /// The table's pairs, in `ws.order` from `next`: each group's adjacent, so that they
     /// fold.
     Table { next: usize },
     /// The groups a rank's round over the table kept, in `round`, from `next`: their records

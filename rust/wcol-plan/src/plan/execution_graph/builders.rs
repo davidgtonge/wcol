@@ -3,7 +3,7 @@
 use super::*;
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::{CountBound, Cut};
-use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -182,7 +182,7 @@ pub(super) fn finaliser_program(
     catalog: Vec<wcol_data::catalog::CatalogColumn>,
     group_by: Vec<u32>,
     aggregates: Vec<AggExpr>,
-    computed: Vec<AddMultiple>,
+    computed: Vec<GroupValue>,
     steps: Vec<CoordinatorStep>,
 ) -> Result<FinaliseProgram, Refusal> {
     wcol_exec::tasks::reduce::schema(&group_by, &aggregates, &catalog)

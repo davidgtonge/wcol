@@ -86,8 +86,9 @@ the final sinks.
      counts and merges the rest. This holds one group (its key and row) in buffers `new`
      allocates, so `step` still does not allocate. When every aggregate is a distinct count
      (`counts_only`), the fold adds up each pair's `counted` from the table's columns instead.
-4. **One output path for pairs.** Complete pairs come in key order from the table, resident or
-   a partition rebuilt from its spill, walked in `ws.order` as `sort_groups` sorts it. Each step
+4. **One output path for pairs.** Complete pairs come from the table, resident or a partition
+   rebuilt from its spill, each group's adjacent, walked in `ws.order` as `sort_pairs` sorts it
+   by the groups' hashes. Each step
    `fold_run` folds the run of one group's pairs and feeds the existing `Sink::Counts` and
    `Sink::Frames`.
    A group is finished when a pair of another group arrives, or the pairs end, so a group never

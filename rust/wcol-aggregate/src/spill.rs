@@ -67,7 +67,7 @@ use crate::columns::Widen;
 use crate::fold;
 use crate::frame;
 use crate::key;
-use crate::pack::MAX_FIXED;
+use crate::pack::{Packing, MAX_FIXED};
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
 use crate::schema::{folded_key_hash, group_hash, Keys, Schema};
@@ -1057,8 +1057,9 @@ fn fitting(
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
 /// partition's. Groups go in table order, straight from the table, those a HAVING drops gone
 /// and a rank having cut them first without sorting them all, or a cut to any to the first it
-/// still owes. Pairs go in key order, so that each group's pairs are adjacent and fold, unless
-/// the pairs have no group parts: then they are all of the one group, and fold in table order.
+/// still owes. Pairs go in their groups' hash order, so that each group's pairs are adjacent
+/// and fold, unless the pairs have no group parts: then they are all of the one group, and fold
+/// in table order.
 pub(crate) fn output_table(r: &mut Reducer) {
     r.charge(Charge::Finalize);
     let ws = &mut r.ws;
@@ -1094,7 +1095,7 @@ pub(crate) fn output_table(r: &mut Reducer) {
     if r.config.schema.group_layout().fixed() == 0 {
         table_order(&mut ws.order[..r.table.len()]);
     } else {
-        sort_groups(&r.table, &mut ws.order);
+        sort_pairs(&r.table, &r.config.schema, &mut ws.order);
     }
     let stage = match r.dims.rank {
         Some(_) => Stage::Counts {
@@ -1445,27 +1446,35 @@ fn new_run(r: &mut Reducer) -> Run {
 /// its id and its partition; after, its id.
 pub(crate) const ORDER_WORDS: usize = 2;
 
-/// Put the table's group ids in key order at the start of `order`, which holds [`ORDER_WORDS`]
-/// a group. Each group sorts as one word: its key's first 8 bytes, big-endian and zero-padded,
-/// with its id in the low bits the ids need. Keys order as bytes ([`key::cmp`]), so words that
-/// differ above the ids order their keys, and comparing them reads no key: on a table larger
-/// than the cache, reading two keys a comparison is two misses. Only groups whose words tie
-/// above the ids compare their keys.
-fn sort_groups(t: &GroupTable, order: &mut [u32]) {
+/// Put the table's pair ids at the start of `order`, which holds [`ORDER_WORDS`] a pair, so
+/// that each group's pairs are adjacent, as folding them needs ([`fold_run`]). Each pair sorts
+/// as one word with its id in the low bits the ids need, so comparing two reads no key: on a
+/// table larger than the cache, reading two keys is two misses. The word is the key's first 8
+/// bytes where a group part packs into the bytes above the ids, which so name the group; else
+/// its group's hash ([`group_hash`]), whose ties are one group's pairs but where hashes
+/// collide there ([`part_collisions`]).
+fn sort_pairs(t: &GroupTable, s: &Schema, order: &mut [u32]) {
     let n = t.len();
     let ids = u64::MAX >> (u64::BITS - (usize::BITS - (n.max(2) - 1).leading_zeros()));
+    let named = match s.packing() {
+        Packing::Fixed(fixed) => {
+            fixed.start(fixed.mask_field(1)) <= (ids.leading_zeros() / 8) as usize
+        }
+        Packing::Canonical => false,
+    };
     let (words, _) = order[..ORDER_WORDS * n].as_chunks_mut::<ORDER_WORDS>();
     for (id, word) in words.iter_mut().enumerate() {
-        let w = (prefix(t.key(id)) & !ids) | id as u64;
+        let key = t.key(id);
+        let w = match named {
+            true => prefix(key),
+            false => group_hash(s, key),
+        };
+        let w = (w & !ids) | id as u64;
         *word = [(w >> 32) as u32, w as u32];
     }
-    let word = |w: &[u32; ORDER_WORDS]| (u64::from(w[0]) << 32) | u64::from(w[1]);
-    words.sort_unstable_by_key(word);
-    let id = |w: &[u32; ORDER_WORDS]| (word(w) & ids) as usize;
-    for tied in words.chunk_by_mut(|a, b| (word(a) ^ word(b)) & !ids == 0) {
-        if tied.len() > 1 {
-            tied.sort_unstable_by(|a, b| key::cmp(t.key(id(a)), t.key(id(b))));
-        }
+    words.sort_unstable_by_key(sort_word);
+    if !named {
+        part_collisions(t, s, words, ids);
     }
     // Id `i` lands in word `i / 2`, which step `i / 2` has already read.
     for i in 0..n {
@@ -1473,12 +1482,32 @@ fn sort_groups(t: &GroupTable, order: &mut [u32]) {
     }
 }
 
-/// A key's first 8 bytes as a big-endian word, zero-padded: a shorter key orders first among
-/// those it begins, as [`key::cmp`] has it, and ties there are broken by the whole keys.
+/// A key's first 8 bytes as a big-endian word, zero-padded.
 fn prefix(key: &[u8]) -> u64 {
     let (mut word, n) = ([0; 8], key.len().min(8));
     copy_short(&mut word[..n], &key[..n]);
     u64::from_be_bytes(word)
+}
+
+fn sort_word(w: &[u32; ORDER_WORDS]) -> u64 {
+    (u64::from(w[0]) << 32) | u64::from(w[1])
+}
+
+/// Of `words`, sorted, those that tie above the `ids` bits and hold pairs of more than one
+/// group, sorted by key: a group part is no other's prefix, so key order has each group's
+/// pairs adjacent too. The rest stay as they lie.
+fn part_collisions(t: &GroupTable, s: &Schema, words: &mut [[u32; ORDER_WORDS]], ids: u64) {
+    let id = |w: &[u32; ORDER_WORDS]| (sort_word(w) & ids) as usize;
+    let group = |id: usize| {
+        let pair = t.key(id);
+        &pair[..s.pair_group(pair).map_or(pair.len(), |(at, _)| at)]
+    };
+    for tied in words.chunk_by_mut(|a, b| (sort_word(a) ^ sort_word(b)) & !ids == 0) {
+        let first = group(id(&tied[0]));
+        if tied[1..].iter().any(|w| group(id(w)) != first) {
+            tied.sort_unstable_by(|a, b| key::cmp(t.key(id(a)), t.key(id(b))));
+        }
+    }
 }
 
 fn table_order(order: &mut [u32]) {
@@ -1493,38 +1522,96 @@ mod tests {
 
     use super::*;
     use crate::arena::Slot;
-    use crate::pack::CANONICAL;
     use crate::testutil::{open, upsert, Groups, Rng};
 
+    /// The pairs of `keys`, canonical keys of `s`'s pairs, each group's adjacent once sorted,
+    /// whatever their words; and once sorted by key, where every word ties as if all hashes
+    /// collided.
+    fn assert_groups_adjacent(s: &Schema, keys: &[Vec<u8>]) {
+        let n = keys.len();
+        let mut rows = Groups::new(1);
+        for key in keys {
+            rows.push(key, &[1]);
+        }
+        let mut t = open(n, n * 64 + 64, 0, &[Agg::Count], s.packing()).unwrap();
+        upsert(&mut t, rows.stored(s.packing()).all()).unwrap();
+        let adjacent = |ids: &mut dyn Iterator<Item = u32>| {
+            let mut seen: Vec<&[u8]> = Vec::new();
+            let mut all: Vec<u32> = Vec::new();
+            for id in ids {
+                let key = t.key(id as usize);
+                let group = &key[..s.pair_group(key).unwrap().0];
+                if seen.last() != Some(&group) {
+                    assert!(!seen.contains(&group), "{n} pairs: a group's pairs apart");
+                    seen.push(group);
+                }
+                all.push(id);
+            }
+            all.sort_unstable();
+            assert_eq!(all, (0..n as u32).collect::<Vec<_>>(), "every pair once");
+        };
+        let mut order = vec![0; ORDER_WORDS * n];
+        sort_pairs(&t, s, &mut order);
+        adjacent(&mut order[..n].iter().copied());
+        let (words, _) = order.as_chunks_mut::<ORDER_WORDS>();
+        for (id, word) in words.iter_mut().enumerate() {
+            *word = [0, id as u32];
+        }
+        part_collisions(&t, s, words, u64::MAX);
+        adjacent(&mut words.iter().map(|w| w[1]));
+    }
+
+    /// Pairs of string groups, sorted by their groups' hashes, and of integer groups packed
+    /// so narrow that a key's first bytes name its group. Sizes about powers of two change the
+    /// bits the ids take.
     #[test]
-    fn groups_sort_as_their_keys_do() {
-        // Few byte values and a shared 8-byte start: words tie above the ids, and short keys
-        // begin longer ones. Sizes about powers of two change the bits the ids take.
+    fn a_groups_pairs_are_adjacent() {
+        let specs = vec![crate::schema::AggSpec {
+            kind: crate::schema::COUNT_DISTINCT,
+            column: 1,
+            agg: Agg::Count,
+        }];
+        let strings = Schema::new(2, 0, 0b01, specs.clone()).unwrap();
+        let proofs = crate::schema::Proofs {
+            key_widths: vec![2, 8],
+            nullable_keys: 0,
+            ..crate::schema::Proofs::none(2, &specs)
+        };
+        let packed = Schema::new(2, 0, 0, specs.clone()).unwrap();
+        let packed = packed.with_proofs(proofs).unwrap();
+        let text = |group: &[u8], value: u64| {
+            let len = (group.len() as u32).to_be_bytes();
+            [&[0; 4], &len, group, &[0; 4], &value.to_be_bytes()].concat()
+        };
+        let integer = |group: u64, value: u64| {
+            [
+                [0; 4].as_slice(),
+                &group.to_be_bytes(),
+                &[0; 4],
+                &value.to_be_bytes(),
+            ]
+            .concat()
+        };
         let mut rng = Rng::new(5);
-        for n in [1, 2, 3, 4, 5, 255, 256, 257, 1000] {
-            let mut keys: Vec<Vec<u8>> = Vec::new();
-            while keys.len() < n {
-                let len = rng.below(14) as usize;
-                let mut key: Vec<u8> = (0..len).map(|_| rng.below(3) as u8).collect();
-                if rng.below(2) == 0 {
-                    key = [b"shared-8".as_slice(), &key].concat();
-                }
-                if !keys.contains(&key) {
-                    keys.push(key);
+        for n in [1, 2, 3, 255, 256, 257, 1000] {
+            let (mut texts, mut integers): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+            while texts.len() < n {
+                let group: Vec<u8> = (0..rng.below(4))
+                    .map(|_| b'a' + rng.below(3) as u8)
+                    .collect();
+                let key = text(&group, rng.below(40));
+                if !texts.contains(&key) {
+                    texts.push(key);
                 }
             }
-            let mut rows = Groups::new(1);
-            for key in &keys {
-                rows.push(key, &[1]);
+            while integers.len() < n {
+                let key = integer(rng.below(40), rng.below(40));
+                if !integers.contains(&key) {
+                    integers.push(key);
+                }
             }
-            let mut t = open(n, n * 64 + 64, 0, &[Agg::Count], &CANONICAL).unwrap();
-            upsert(&mut t, rows.all()).unwrap();
-            let mut order = vec![0; ORDER_WORDS * n];
-            sort_groups(&t, &mut order);
-            let got: Vec<&[u8]> = order[..n].iter().map(|&id| t.key(id as usize)).collect();
-            let mut expect: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-            expect.sort_by(|a, b| key::cmp(a, b));
-            assert_eq!(got, expect, "{n} groups");
+            assert_groups_adjacent(&strings, &texts);
+            assert_groups_adjacent(&packed, &integers);
         }
     }
 

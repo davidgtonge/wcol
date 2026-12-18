@@ -2,10 +2,10 @@
 //! and a row top-k.
 
 use super::*;
-use wcol_exec::program::types::check_aggregates;
+use wcol_exec::program::types::{check_aggregates, GroupValue};
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
-/// column suits it, each computed value reads aggregates, the scan's columns are ascending,
+/// column suits it, each computed value reads aggregates or a key, the scan's columns are ascending,
 /// every column an operator reads is scanned, and each sort key names a column, aggregate or
 /// computed value of the body's rows.
 pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
@@ -42,9 +42,13 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
             let reads = |index: u32| (index as usize) < agg.aggregates.len();
-            if !agg.computed.iter().all(|c| reads(c.base) && reads(c.times)) {
+            if !agg.computed.iter().all(|c| match *c {
+                GroupValue::AddMultiple(m) => reads(m.base) && reads(m.times),
+                GroupValue::KeyPlus { key, .. } => (key as usize) < agg.group_by.len(),
+                GroupValue::Constant(_) => true,
+            }) {
                 return Err(PlanError::Unsupported(
-                    "a computed value reads no aggregate",
+                    "a computed value reads no aggregate or key",
                 ));
             }
             agg.group_by

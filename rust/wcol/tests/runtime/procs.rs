@@ -5,6 +5,8 @@
 
 #[path = "../common/jobs.rs"]
 mod jobs;
+#[path = "../common/temp.rs"]
+mod temp;
 
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use jobs::{any_rows_at_limit, hits_subset_path, same_answer, BATCH_ROWS};
 use serde_json::Map;
+use temp::TempPath;
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on};
 use wcol::run_native::{check_budget, Executor, Source, Threads};
 use wcol::run_procs::{placement, run_procs, start, Procs, ProcsError, ProcsRun};
@@ -191,11 +194,12 @@ fn an_order_is_checked_only_when_every_key_is_an_output() {
     assert!(!order_checked("SELECT a, COUNT(*) FROM t GROUP BY a"));
 }
 
-/// A new FIFO in the temporary directory, named for `name` and this process.
-fn fifo(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("wcol-{name}-{}", std::process::id()));
+/// A new FIFO in the temporary directory, named for `name` and this process, removed when the
+/// test drops it.
+fn fifo(name: &str) -> TempPath {
+    let path = TempPath::new(name);
     let _ = std::fs::remove_file(&path);
-    let made = Command::new("mkfifo").arg(&path).status().unwrap();
+    let made = Command::new("mkfifo").arg(&*path).status().unwrap();
     assert!(made.success());
     path
 }
@@ -210,7 +214,7 @@ fn a_process_that_dies_fails_the_run_with_its_cause() {
     let body = json_body("hits", HASH, ROW_CAP, &Map::new());
     let job = plan(&request(&body, &footer, 4)).unwrap();
     let held = fifo("held");
-    let sources = [path, held.clone()];
+    let sources = [path, held.to_path_buf()];
     let running = start(graph(&job), &sources, &procs(2), u64::MAX).unwrap();
     let pid = running.pids()[1];
     let killed = Command::new("kill")
@@ -224,7 +228,6 @@ fn a_process_that_dies_fails_the_run_with_its_cause() {
     let release = File::options().read(true).write(true).open(&held).unwrap();
     let ran = running.wait();
     drop(release);
-    std::fs::remove_file(&held).unwrap();
     match ran {
         Err(ProcsError::Died { process, status }) => {
             assert_eq!(process, 1);

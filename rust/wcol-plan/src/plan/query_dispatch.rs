@@ -169,8 +169,7 @@ pub fn plan_query_job(
     let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
     let table = Table::new(&logical.table, objects)?;
     let plan = lower(&logical, &table, node_count, config)?;
-    let names: Vec<String> = footer.leaves.iter().map(|leaf| leaf.name.clone()).collect();
-    let columns = result_columns(&plan, Some(output.as_slice()), &names)?;
+    let columns = result_columns(&plan, &output)?;
     let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
 }

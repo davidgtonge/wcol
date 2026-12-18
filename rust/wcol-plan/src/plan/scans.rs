@@ -175,8 +175,7 @@ fn source_of(part: &Part<'_>, objects: &[&str]) -> Result<Option<u16>, String> {
         .map_err(|_| "more than 65536 source objects".to_string())
 }
 
-/// The scan's [`IngestGroup`]s, one chunk per column per row group. A dictionary page planned
-/// as its own read is folded into its column's chunk.
+/// The scan's [`IngestGroup`]s, one chunk per column per row group.
 fn ingest_groups(
     decode: &[&DecodeGroup],
     reads: &[&LogicalRead],
@@ -194,32 +193,6 @@ fn ingest_groups(
                 .filter(|read| read.id == *read_id)
                 .ok_or_else(|| format!("the scan does not carry logical read {read_id}"))?;
             let length = u32::try_from(read.length).unwrap_or(u32::MAX);
-            if let Some(chunk) = chunks.iter_mut().find(|chunk| chunk.column == read.column) {
-                // Dictionary page and data pages of one column chunk: one contiguous span.
-                let same_chunk = (
-                    chunk.codec,
-                    chunk.uncompressed,
-                    chunk.encodings,
-                    chunk.dictionary_bytes,
-                ) == (
-                    read.codec,
-                    read.uncompressed,
-                    read.encodings,
-                    read.dictionary_bytes,
-                );
-                if !same_chunk {
-                    return Err(format!(
-                        "logical read {} disagrees with its chunk's other read",
-                        read.id
-                    ));
-                }
-                let start = chunk.offset.min(read.offset);
-                let end = (chunk.offset + u64::from(chunk.length)).max(read.offset + read.length);
-                chunk.offset = start;
-                chunk.length = u32::try_from(end - start).unwrap_or(u32::MAX);
-                chunk.dict_encoded |= read.dictionary;
-                continue;
-            }
             chunks.push(IngestGroupChunk {
                 column: read.column,
                 offset: read.offset,

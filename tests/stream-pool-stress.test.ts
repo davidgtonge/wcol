@@ -63,8 +63,9 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
     );
   });
 
-  it("hash group-by with R2 spill uses streaming upload without huge JS buffers", { timeout: 300_000 }, async () => {
+  it("hash group-by with R2 spill uses streaming upload without huge JS buffers", { timeout: 300_000 }, async (t) => {
     const parquet = path.join(os.tmpdir(), `wcol-stream-stress-spill-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const groups = 200_000;
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
@@ -131,7 +132,5 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
       heapAfter - heapBefore < 128,
       `heap grew ${(heapAfter - heapBefore).toFixed(1)} MiB during spill stress (streaming upload should stay bounded)`,
     );
-
-    await fs.promises.unlink(parquet).catch(() => undefined);
   });
 });

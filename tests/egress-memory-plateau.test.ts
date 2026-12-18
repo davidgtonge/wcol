@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { strict as assert } from "node:assert";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
@@ -19,9 +19,10 @@ const PEAK_SLACK = 8 * 1024 * 1024;
 
 type ScanRun = { outputBytes: number; peakWasmBytes: number; rows: string[][]; expected: string[][] };
 
-async function scanOnce(rowGroups: number): Promise<ScanRun> {
+async function scanOnce(t: TestContext, rowGroups: number): Promise<ScanRun> {
   const rows = rowGroups * ROWS_PER_GROUP;
   const parquet = path.join(os.tmpdir(), `wcol-egress-plateau-${process.pid}-${rowGroups}.parquet`);
+  t.after(() => fs.rmSync(parquet, { force: true }));
   let fd = -1;
   const readFileAt = async (offset: number, length: number): Promise<Uint8Array> => {
     const out = new Uint8Array(length);
@@ -72,16 +73,15 @@ async function scanOnce(rowGroups: number): Promise<ScanRun> {
     return { ...scan, rows: got, expected: [[String(rows)]] };
   } finally {
     fs.closeSync(fd);
-    await fs.promises.unlink(parquet).catch(() => undefined);
   }
 }
 
 describe("hash egress frame release", { concurrency: 1 }, () => {
-  it("a scan's peak memory does not grow with the bytes it sends", { timeout: 240_000 }, async () => {
+  it("a scan's peak memory does not grow with the bytes it sends", { timeout: 240_000 }, async (t) => {
     // Both files are larger than the fetch stage's 16 MiB read buffer, so both runs fill it:
     // what is left to differ is what the scan keeps of the bytes it has sent.
-    const small = await scanOnce(24);
-    const large = await scanOnce(96);
+    const small = await scanOnce(t, 24);
+    const large = await scanOnce(t, 96);
     assert.deepEqual(small.rows, small.expected);
     assert.deepEqual(large.rows, large.expected);
     assert.ok(

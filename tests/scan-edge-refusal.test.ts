@@ -9,11 +9,12 @@ import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 
 describe("hash scan edges", () => {
-  it("a refused edge fails the scan instead of blocking it", { timeout: 30_000 }, async () => {
+  it("a refused edge fails the scan instead of blocking it", { timeout: 30_000 }, async (t) => {
     // Cloudflare shape: the reducer refuses an edge and never reads it. The scan
     // then blocks on that full port; before the abort signal it never finished, so the
     // refusal in its pending pushes was never observed and the job hit the stall timeout.
     const parquet = path.join(os.tmpdir(), `wcol-edge-refusal-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT (i % 5000)::BIGINT AS k, i::BIGINT AS v FROM range(400000) t(i))

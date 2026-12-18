@@ -220,7 +220,6 @@ pub enum Error {
     Footer(crate::footer::FooterError),
     Io(std::io::Error),
     Thrift(compact_parquet_thrift::Error),
-    Page(compact_parquet_thrift::pages::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -231,7 +230,6 @@ impl std::fmt::Display for Error {
             Error::Footer(err) => write!(f, "parquet footer {err:?}"),
             Error::Io(err) => write!(f, "{err}"),
             Error::Thrift(err) => write!(f, "thrift {err:?}"),
-            Error::Page(err) => write!(f, "page {err:?}"),
         }
     }
 }
@@ -253,12 +251,6 @@ impl From<compact_parquet_thrift::Error> for Error {
 impl From<crate::footer::FooterError> for Error {
     fn from(err: crate::footer::FooterError) -> Self {
         Error::Footer(err)
-    }
-}
-
-impl From<compact_parquet_thrift::pages::Error> for Error {
-    fn from(err: compact_parquet_thrift::pages::Error) -> Self {
-        Error::Page(err)
     }
 }
 

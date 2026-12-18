@@ -12,6 +12,7 @@ import { DurableObject } from "cloudflare:workers";
 import { DEFAULT_CONTAINER_INSTANCE, type ContainerInstance } from "./containers.ts";
 import { coloOnce } from "../colo.ts";
 import { createNodeWasm } from "../wasm.ts";
+import { coordinatorHeartbeat } from "./heartbeat.ts";
 import { exportReducerOutput, reducerExport, type ReducerExport } from "./reducer-export.ts";
 import type { ReducerPlacementFacts } from "./types.ts";
 import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
@@ -46,6 +47,8 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   private instance: ContainerInstance = DEFAULT_CONTAINER_INSTANCE;
   /** How long the container took to answer, from `start`. */
   private readyMs = 0;
+  /** Stops this attempt's heartbeat (`beatWhileRunning`). */
+  private stopBeating: () => void = () => undefined;
 
   async prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle> {
     this.slot = params.slot;
@@ -64,6 +67,8 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     }
     this.expectedScans = params.expectedScans;
     this.opened.clear();
+    this.stopBeating();
+    this.stopBeating = this.beatWhileRunning(params);
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output();
     const target = reducerExport(params);
@@ -180,6 +185,32 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     console.log(JSON.stringify({ event: "container_reducer_ready", slot: this.slot, instance, ms: this.readyMs }));
   }
 
+  /**
+   * Beat for the reducer whenever its engine has moved since the last look (`GET /progress`):
+   * the container cannot reach the coordinator, and a reducer merging spilled runs sends
+   * nothing else for minutes. Looks twice per interval, one look at a time.
+   */
+  private beatWhileRunning(params: PrepareReducerParams): () => void {
+    const beat = coordinatorHeartbeat(this.env, params, params.heartbeatMs);
+    let seen = 0;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = async (): Promise<void> => {
+      // A container that does not answer has not moved.
+      const steps = Number(await this.reducerCall("/progress").catch(() => "0"));
+      if (steps > seen) {
+        seen = steps;
+        beat();
+      }
+      if (!stopped) timer = setTimeout(look, params.heartbeatMs / 2);
+    };
+    timer = setTimeout(look, params.heartbeatMs / 2);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }
+
   private async markAbsent(scanIndex: number): Promise<void> {
     if (this.opened.has(scanIndex)) return;
     this.opened.add(scanIndex);
@@ -230,6 +261,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   private async shutDown(): Promise<void> {
     const container = this.container();
     this.stopping = true;
+    this.stopBeating();
     if (container.running) await container.destroy().catch(() => undefined);
     await this.ctx.storage.deleteAlarm().catch(() => undefined);
   }

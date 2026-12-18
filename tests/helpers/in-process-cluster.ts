@@ -1,0 +1,224 @@
+/**
+ * A job's Durable Objects in this process, as one isolate would hold them: coordinators,
+ * nodes and container reducers behind fake namespaces, over an in-memory R2 bucket, with
+ * native-reducer containers run as local processes.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { DuckDBInstance } from "@duckdb/node-api";
+import { WcolCoordinator } from "../../cloudflare/src/coordinator/coordinator.ts";
+import { WcolNode } from "../../cloudflare/src/node/node.ts";
+import { WcolReducer } from "../../cloudflare/src/node/reducer-container.ts";
+import { installCoordinatorWasm, installNodeWasm, instantiateWorkerWasm } from "../../cloudflare/src/wasm.ts";
+import type { R2GetOptions, R2PutOptions } from "../../src/runtime/host/ports/r2-bucket.ts";
+import { createMemoryR2SpillBucket } from "./memory-r2-spill-bucket.ts";
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const wasmDir = path.join(root, "rust/target/wasm32-unknown-unknown/release");
+export const reducerBin = path.join(root, "rust/target/debug/wcol-reducer-server");
+
+/** Each Worker's module, compiled once as its entry's bundled import is. */
+export const workerModules = {
+  node: new WebAssembly.Module(fs.readFileSync(path.join(wasmDir, "wcol_node.wasm"))),
+  coordinator: new WebAssembly.Module(fs.readFileSync(path.join(wasmDir, "wcol_coordinator.wasm"))),
+};
+
+/** Install both Worker loaders as the entries do: a fresh instance for each object. */
+export function installWorkerWasm(): void {
+  installNodeWasm(() => instantiateWorkerWasm(workerModules.node, "node"));
+  installCoordinatorWasm(() => instantiateWorkerWasm(workerModules.coordinator, "coordinator"));
+}
+
+/** The source table's key in the job bucket. */
+export const SOURCE = "t.parquet";
+
+/** A Parquet file of `select`'s rows, in many small row groups so each scan makes many reads. */
+export async function parquetOf(select: string, dir: string): Promise<Uint8Array> {
+  const file = path.join(dir, SOURCE);
+  const duck = await (await DuckDBInstance.create(":memory:")).connect();
+  await duck.run(`COPY (${select}) TO '${file}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`);
+  return new Uint8Array(fs.readFileSync(file));
+}
+
+export type Slow = { readMs: number; stopAfter?: number; spillReadMs?: number };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The job's R2 bucket: in memory, one etag for every object. Each ranged read of the source
+ * takes `readMs`, or never answers once `stopAfter` reads have been served; each read of a
+ * spilled run takes `spillReadMs`. `lastSourceRead` is when the scans last read.
+ */
+export function jobBucket(source: Uint8Array, slow: Slow = { readMs: 0 }) {
+  const memory = createMemoryR2SpillBucket();
+  memory.objects.set(SOURCE, source);
+  let reads = 0;
+  const etag = "v1";
+  return {
+    ...memory,
+    objects: memory.objects,
+    lastSourceRead: 0,
+    async head(key: string) {
+      const bytes = memory.objects.get(key);
+      return bytes ? { size: bytes.byteLength, etag, arrayBuffer: async () => new ArrayBuffer(0), text: async () => "" } : null;
+    },
+    async get(key: string, options?: R2GetOptions) {
+      if (key === SOURCE && options?.range) {
+        reads += 1;
+        if (slow.stopAfter !== undefined && reads > slow.stopAfter) return new Promise<never>(() => undefined);
+        await sleep(slow.readMs);
+        this.lastSourceRead = Date.now();
+      }
+      if (key.includes("/wcol-spill/")) await sleep(slow.spillReadMs ?? 0);
+      const object = await memory.get(key, options);
+      return object && { ...object, size: memory.objects.get(key)?.byteLength, etag };
+    },
+    async put(key: string, value: string | Uint8Array | ReadableStream, options?: R2PutOptions) {
+      if (options?.onlyIf?.etagDoesNotMatch === "*" && memory.objects.has(key)) return null;
+      const put = await memory.put(key, value);
+      return put && { ...put, etag };
+    },
+    async list(options: { prefix?: string }) {
+      const prefix = options.prefix ?? "";
+      return { objects: [...memory.objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
+    },
+    async delete(keys: string | string[]) {
+      for (const key of [keys].flat()) memory.objects.delete(key);
+    },
+  };
+}
+
+/** Objects by name, made on first use, as a Durable Object namespace hands them out. */
+function namespace<T>(make: (name: string) => T) {
+  const objects = new Map<string, T>();
+  return {
+    idFromName: (name: string) => name,
+    get(id: string): T {
+      let object = objects.get(id);
+      if (!object) objects.set(id, (object = make(id)));
+      return object;
+    },
+  };
+}
+
+let nextPort = 20_000 + Math.floor(Math.random() * 20_000);
+
+/** Containers that run the native reducer as a local process; `stop` ends every one. */
+export function nativeContainers(spillRoot: string) {
+  const children = new Set<ChildProcess>();
+  const container = () => {
+    let child: ChildProcess | undefined;
+    let exited = Promise.resolve();
+    let base = "";
+    return {
+      images: { reducer: "reducer" },
+      get running() {
+        return child !== undefined && child.exitCode === null && child.signalCode === null;
+      },
+      start() {
+        const port = nextPort++;
+        base = `http://127.0.0.1:${port}`;
+        const spillDir = fs.mkdtempSync(path.join(spillRoot, "reducer-"));
+        const started = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), TMPDIR: spillDir }, stdio: "inherit" });
+        exited = new Promise((resolve) => started.once("exit", () => resolve()));
+        children.add(started);
+        child = started;
+      },
+      monitor: () => exited,
+      async destroy() {
+        child?.kill();
+        await exited;
+      },
+      async setInactivityTimeout() {},
+      getTcpPort: () => ({
+        fetch(url: string, init?: RequestInit) {
+          const { pathname, search } = new URL(url);
+          const streaming = init?.body instanceof ReadableStream ? { duplex: "half" } : {};
+          return fetch(`${base}${pathname}${search}`, { ...init, ...streaming } as RequestInit);
+        },
+      }),
+    };
+  };
+  return {
+    container,
+    stop() {
+      for (const child of children) child.kill();
+    },
+  };
+}
+
+/** A coordinator object's storage: rows and an alarm that never fires (no recovery here). */
+function coordinatorState(): DurableObjectState {
+  const rows = new Map<string, unknown>();
+  const store = {
+    async get(key: string) {
+      return rows.get(key);
+    },
+    async put(key: string, value: unknown) {
+      rows.set(key, structuredClone(value));
+    },
+    async delete(key: string) {
+      return rows.delete(key);
+    },
+    async setAlarm() {},
+  };
+  const storage = {
+    ...store,
+    transaction: <T>(run: (txn: typeof store) => Promise<T>) => run(store),
+    list: async () => new Map(rows),
+    getAlarm: async () => null,
+    deleteAlarm: async () => {},
+    deleteAll: async () => rows.clear(),
+  };
+  return { storage, waitUntil() {} } as unknown as DurableObjectState;
+}
+
+/** A node or container-reducer object's state. */
+function taskState(name: string, container?: unknown): DurableObjectState {
+  return {
+    id: { toString: () => name },
+    storage: { setAlarm: async () => {}, deleteAlarm: async () => {} },
+    container,
+    waitUntil() {},
+    abort() {},
+  } as unknown as DurableObjectState;
+}
+
+type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(request: Request): Promise<Response> };
+
+/** One coordinator per job id, wired to nodes and reducers by their bindings. */
+export function inProcessCluster(
+  output: ReturnType<typeof jobBucket>,
+  options: { env?: Record<string, string>; containers?: ReturnType<typeof nativeContainers>; Coordinator?: CoordinatorClass } = {},
+) {
+  const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
+  const Coordinator = options.Coordinator ?? WcolCoordinator;
+  const coordinators = namespace(() => new Coordinator(coordinatorState(), env as never));
+  /** Heartbeat calls on a coordinator from node objects and from container-reducer objects. */
+  const beats = { node: 0, reducer: 0 };
+  const beatingAs = (kind: keyof typeof beats) => ({
+    idFromName: coordinators.idFromName,
+    get: (id: string) =>
+      new Proxy(coordinators.get(id), {
+        get(target, name) {
+          if (name === "heartbeat") beats[kind] += 1;
+          return Reflect.get(target, name);
+        },
+      }),
+  });
+  env.WCOL_COORDINATOR = coordinators;
+  env.WCOL_NODE = namespace((name) => new WcolNode(taskState(name), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never));
+  env.WCOL_REDUCER_CONTAINER = namespace(
+    (name) => new WcolReducer(taskState(name, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
+  );
+  return {
+    beats,
+    /** `POST /jobs` on the job's coordinator: its status and JSON answer. */
+    async submit(body: Record<string, unknown> & { jobId: string }) {
+      const request = new Request("http://coordinator/jobs", { method: "POST", body: JSON.stringify(body) });
+      const response = await coordinators.get(body.jobId).fetch(request);
+      return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
+    },
+  };
+}

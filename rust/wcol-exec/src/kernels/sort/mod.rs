@@ -9,10 +9,9 @@ use crate::program::types::{SortKey, SortTarget};
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
-/// A full sort that exceeds this fails with [`SORT_TOO_LARGE`]. Spilling is out of scope.
+/// The bytes the planner gives one range-sort partition to sort in memory
+/// (`wcol-plan`'s `range_sort`). Spilling is out of scope.
 pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
-
-pub const SORT_TOO_LARGE: &str = "SORT_TOO_LARGE";
 
 /// A sort key on a row column: a plan [`SortKey`] whose target is a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

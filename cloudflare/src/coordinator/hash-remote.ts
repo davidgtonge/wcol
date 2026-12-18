@@ -11,6 +11,7 @@ import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { Prepared } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import { heartbeatMs } from "./renewal.ts";
 
 type HashRemoteContext = {
   ctx: GraphJobContext;
@@ -168,6 +169,7 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
   const etags = () => prepared.descriptor.sources.map((source) => source.etag);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
   const reducerRuntime = job.reducerRuntime ?? "node";
+  const beatMs = heartbeatMs(ctx.settings.stallMs);
   const callRpc: CallRpc = async (method, caller, target, started, work) => {
     try {
       return await work();
@@ -194,6 +196,7 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
           jobId: job.jobId,
           executionAttempt: attempt,
           deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+          heartbeatMs: beatMs,
           taskId: task.taskId,
           slot: task.slot,
           program: task.program,
@@ -252,6 +255,7 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
           executionAttempt: attempt,
           reducerRuntime,
           deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+          heartbeatMs: beatMs,
           taskId: task.taskId,
           slot: task.slot,
           program: task.program,

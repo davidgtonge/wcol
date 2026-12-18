@@ -15,7 +15,7 @@ export type JobSettings = {
   readonly maxActiveScans: number;
   /** How long a JSON request waits for its answer, in ms (`WCOL_JOB_SYNC_MS`); 0: never. */
   readonly jobSyncMs: number;
-  /** An attempt with no newer task progress is stalled, in ms (`WCOL_STALL_MS`). */
+  /** An attempt no task has beaten for this long is stalled, in ms (`WCOL_STALL_MS`). */
   readonly stallMs: number;
   /** The largest JSON answer, in bytes (`WCOL_JSON_MAX_BYTES`). */
   readonly jsonMaxBytes: number;

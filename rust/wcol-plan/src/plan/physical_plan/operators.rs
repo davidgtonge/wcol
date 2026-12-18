@@ -7,9 +7,6 @@ use wcol_exec::program::types::AddMultiple;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpKind {
-    R2Fetch {
-        fetch_ids: Vec<u32>,
-    },
     Decode {
         groups: Vec<DecodeGroup>,
     },
@@ -90,7 +87,6 @@ pub struct Operator {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeMetrics {
     pub node: NodeId,
-    pub logical_bytes: u64,
     pub fetched_bytes: u64,
     pub request_count: u32,
 }
@@ -98,12 +94,6 @@ pub struct NodeMetrics {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannerMetrics {
     pub nodes: Vec<NodeMetrics>,
-    pub request_count: u32,
-    pub logical_bytes: u64,
-    pub fetched_bytes: u64,
-    pub over_read_bytes: u64,
-    /// `over_read_bytes * 1_000_000 / fetched_bytes`, or 0 when nothing is fetched.
-    pub over_read_ppm: u64,
     /// `1` when the plan gathers partials. A power of two when it hash-partitions.
     pub hash_reducers: u32,
     /// Distinct-group upper bound used to size `hash_reducers`.

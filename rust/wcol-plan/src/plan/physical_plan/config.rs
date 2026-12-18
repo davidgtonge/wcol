@@ -13,8 +13,6 @@ pub struct PhysicalPlannerConfig {
     pub fetch_depth: usize,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
-    /// Estimated merged partial bytes above which a reduction tree may be inserted (phase 6+).
-    pub reduction_tree_threshold_bytes: u64,
     /// When set, the plan ends in a Parquet sink with this many rows per row group.
     /// Placement follows the query: scan, filter, and projection sinks sit on the
     /// nodes; an aggregate, `ORDER BY`, or `LIMIT` sinks on the coordinator after
@@ -82,7 +80,6 @@ impl Default for PhysicalPlannerConfig {
             // buffering at 32 MiB (FetchStage::poll_host_fetch).
             fetch_depth: 8,
             cross_slot: CrossSlot::DoRpcWcs,
-            reduction_tree_threshold_bytes: u64::MAX,
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,

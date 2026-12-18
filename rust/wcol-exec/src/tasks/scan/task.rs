@@ -14,6 +14,7 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -537,10 +538,10 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
 /// slots: its source ([`source_bytes`]) and its room for a batch's column views
 /// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
-/// strings, and a rows output's dictionary copy and row ids); each combine's table
-/// ([`Combiner::bytes_for`]) and keying ([`combine::keying_bytes`]); or a rows output's rows
-/// ([`row_output_bytes`]); and the decoded program itself, held while the task opens
-/// ([`ScanProgram::heap_bytes`]).
+/// strings, and a rows output's dictionary copy and row ids); its residual filter's
+/// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]) and keying
+/// ([`combine::keying_bytes`]); or a rows output's rows ([`row_output_bytes`]); and the decoded
+/// program itself, held while the task opens ([`ScanProgram::heap_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -550,6 +551,7 @@ pub fn task_bytes(
     let unscannable = |err: Unscannable| ScanTaskError::Open(err.to_string());
     let footer = program.footer().map_err(unscannable)?;
     let computed = computed_bytes(program, &footer)?;
+    let residual = residual_bytes(program, &footer)?;
     let scanner = scan_bytes(
         &footer,
         &program.source.scan,
@@ -566,6 +568,7 @@ pub fn task_bytes(
         bytes.checked_add(views_bytes(lent))
     })
     .and_then(|bytes| bytes.checked_add(computed))
+    .and_then(|bytes| bytes.checked_add(residual))
     .ok_or_else(too_large)?;
     let rows = match &program.output {
         ScanOutput::Rows(rows) => {
@@ -630,6 +633,26 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     let text_bytes = config.page_bytes.max(config.string_bytes);
     let held = Computing::bytes_for(&after, batch_rows, config.dictionary_bytes, text_bytes);
     Ok(held.saturating_add(views_bytes(lent)))
+}
+
+/// What a scan's residual filter holds, the predicates its scanner does not fuse
+/// ([`split_fusion`]): the mask of the batch it filters, kept while its output holds the batch,
+/// and, as a `CASE`'s predicates do ([`Computing::bytes_for`]), a byte for each entry of the
+/// dictionary each predicate last tested. The scanner charges a dictionary of `n` entries at
+/// least `4n` bytes of its room.
+fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
+    let split =
+        split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::Open)?;
+    if split.remaining.is_empty() {
+        return Ok(0);
+    }
+    let batch_rows = program.batch_rows as usize;
+    let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
+    let entries = split
+        .remaining
+        .len()
+        .saturating_mul(config.dictionary_bytes / 4);
+    Ok(entries.saturating_add(words_for(batch_rows) * size_of::<u32>()))
 }
 
 /// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s

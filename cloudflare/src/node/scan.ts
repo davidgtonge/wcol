@@ -161,6 +161,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
         ),
         yieldToEventLoop: () => {
           isolatePeak.observe();
+          hooks?.onActivity?.();
           return eventLoopYield();
         },
         onPartitionStream: (partition, body) => {

@@ -1,41 +1,6 @@
 //! Predicate operations on a selection mask ([`wcol_data::mask`] has its layout): clearing
 //! the rows a predicate fails, a word, a run or a range at a time.
 
-use wcol_data::mask::words_for;
-
-/// Clear bits for rows whose validity byte is `0` (batch nulls are one byte per row).
-pub fn and_valid_bytes(mask: &mut [u32], nulls: &[u8], rows: usize) {
-    let full = rows >> 5;
-    for (word_idx, word) in mask.iter_mut().enumerate().take(full) {
-        if *word == 0 {
-            continue;
-        }
-        *word &= valid_word(&nulls[word_idx << 5..(word_idx << 5) + 32]);
-    }
-    if rows & 31 != 0 {
-        let base = full << 5;
-        mask[full] &= valid_word(&nulls[base..rows]);
-    }
-}
-
-/// Packed bits for a validity block of at most 32 bytes (`0` = null).
-#[inline]
-pub fn valid_word(nulls: &[u8]) -> u32 {
-    crate::simd::valid_u8_block(nulls)
-}
-
-/// True when every validity byte in `nulls[..rows]` is set.
-pub fn all_valid(nulls: &[u8], rows: usize) -> bool {
-    let (full, tail) = nulls[..rows].split_at(rows & !31);
-    for chunk in full.chunks_exact(32) {
-        let word: &[u8; 32] = chunk.try_into().expect("chunks_exact(32)");
-        if !crate::simd::all_valid_u8x32(word) {
-            return false;
-        }
-    }
-    tail.iter().all(|&v| v != 0)
-}
-
 /// Build one mask word from at most 32 values. Writes the word once.
 #[inline]
 pub fn filter_word<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 {
@@ -204,70 +169,20 @@ fn clear_range(mask: &mut [u32], start: usize, end: usize) {
     }
 }
 
-/// Fill `mask` 32 rows at a time from a per-row predicate. Does not allocate.
-#[inline]
-pub fn build_into<T: Copy, F: Fn(T) -> bool>(mask: &mut [u32], values: &[T], rows: usize, pred: F) {
-    let n = words_for(rows);
-    debug_assert!(mask.len() >= n);
-    debug_assert!(values.len() >= rows);
-    let full = rows >> 5;
-    for (word_idx, word) in mask.iter_mut().enumerate().take(full) {
-        *word = filter_word(&values[word_idx << 5..(word_idx << 5) + 32], &pred);
-    }
-    if rows & 31 != 0 {
-        let base = full << 5;
-        mask[full] = filter_word(&values[base..rows], &pred);
-    }
-    for word in mask.iter_mut().skip(n) {
-        *word = 0;
-    }
-}
-
-/// Build a mask 32 rows at a time from a per-row predicate (branch-free inner loop).
-#[inline]
-pub fn build<T: Copy, F: Fn(T) -> bool>(values: &[T], rows: usize, pred: F) -> Vec<u32> {
-    let mut mask = vec![0u32; words_for(rows)];
-    build_into(&mut mask, values, rows, pred);
-    mask
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use wcol_data::mask::{count, for_each_set, full_mask, is_zero, retain_row};
 
     #[test]
-    fn build_and_iterate_round_trip() {
-        let values: Vec<i64> = (0..70).collect();
-        let mask = build(&values, 70, |v| v % 3 == 0);
+    fn retain_and_iterate_round_trip() {
+        let mut mask = full_mask(70);
+        retain(&mut mask, |row| row % 3 == 0);
         let mut seen = Vec::new();
         for_each_set(&mask, |row| seen.push(row));
         let expected: Vec<usize> = (0..70).filter(|v| v % 3 == 0).collect();
         assert_eq!(seen, expected);
         assert_eq!(count(&mask), expected.len() as u64);
-    }
-
-    #[test]
-    fn build_into_matches_build() {
-        let values: Vec<i64> = (0..70).collect();
-        let allocated = build(&values, 70, |v| v % 3 == 0);
-        let mut reuse = vec![u32::MAX; 8];
-        build_into(&mut reuse, &values, 70, |v| v % 3 == 0);
-        assert_eq!(&reuse[..words_for(70)], allocated.as_slice());
-        assert!(reuse[words_for(70)..].iter().all(|w| *w == 0));
-    }
-
-    #[test]
-    fn valid_bytes_clear_null_rows() {
-        let mut mask = full_mask(40);
-        let mut nulls = vec![1u8; 40];
-        nulls[3] = 0;
-        nulls[35] = 0;
-        and_valid_bytes(&mut mask, &nulls, 40);
-        assert_eq!(count(&mask), 38);
-        let mut seen = Vec::new();
-        for_each_set(&mask, |row| seen.push(row));
-        assert!(!seen.contains(&3) && !seen.contains(&35));
     }
 
     #[test]
@@ -392,23 +307,6 @@ mod tests {
         let mut seen = Vec::new();
         for_each_set(&mask, |row| seen.push(row));
         assert_eq!(seen, (0..35).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn valid_word_and_all_valid() {
-        let mut nulls = vec![1u8; 40];
-        nulls[3] = 0;
-        nulls[35] = 0;
-        assert_eq!(valid_word(&nulls[..32]).count_ones(), 31);
-        assert!(!all_valid(&nulls, 40));
-        assert!(all_valid(&[1u8; 40], 40));
-        assert!(all_valid(&[], 0));
-        for n in 0..=32 {
-            assert_eq!(
-                valid_word(&nulls[..n]),
-                filter_word(&nulls[..n], |v| v != 0)
-            );
-        }
     }
 
     #[test]

@@ -121,6 +121,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
         const handle = await reducer.prepareReducer({
           ...attempt,
           deployId: "",
+          heartbeatMs: 60_000,
           taskId: task.taskId,
           slot: task.slot,
           program: task.program,

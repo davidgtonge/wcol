@@ -1,0 +1,186 @@
+use super::*;
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::{encode_frame, FRAME_END};
+use wcol_exec::program::types::{AggExpr, AggKind};
+use wcol_exec::tasks::reduce::encode_program;
+use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
+
+/// A reducer of COUNT(*) by an INT32 column, reading `inputs` scans.
+fn program(inputs: u32) -> Vec<u8> {
+    let region = CatalogColumn {
+        name: "RegionID".into(),
+        kind: ColumnKind::Number,
+        physical: 1,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    };
+    encode_program(&HashReducerProgram {
+        producer_count: inputs,
+        catalog: vec![region],
+        group_by: vec![0],
+        aggregates: vec![AggExpr {
+            kind: AggKind::CountStar,
+            column: None,
+            offset: 0,
+        }],
+        skip: 0,
+        fetch: None,
+        cut: wcol_aggregate::Cut::None,
+        ties: Vec::new(),
+        having: None,
+        spill: Some((SpillTarget::Bytes(64 << 20), 0)),
+        emit_aggregates: None,
+    })
+}
+
+/// A scan edge that carried no groups: its end frame alone.
+fn ended() -> Vec<u8> {
+    let mut wire = vec![0; 64];
+    let len = encode_frame(FRAME_END, 0, &[], &mut wire).unwrap();
+    wire.truncate(len);
+    wire
+}
+
+/// `method target` with `body`, answered.
+fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -> Reply {
+    let target = target.to_string();
+    handle(
+        state,
+        Request {
+            method,
+            target,
+            body,
+        },
+    )
+}
+
+fn code(reply: Reply) -> u16 {
+    match reply {
+        Reply::Text(code, _) => code,
+        Reply::Stream(_) => 200,
+    }
+}
+
+/// A reducer started with `inputs` ports.
+fn started(inputs: u32) -> Arc<State> {
+    let state = Arc::new(State::new());
+    let target = format!("/start?inputs={inputs}");
+    let reply = call(&state, Method::Post, &target, &mut &program(inputs)[..]);
+    assert_eq!(code(reply), 200);
+    state
+}
+
+fn put(state: &Arc<State>, port: usize, body: &mut dyn Read) -> u16 {
+    code(call(state, Method::Put, &format!("/input/{port}"), body))
+}
+
+fn absent(state: &Arc<State>, port: usize) -> u16 {
+    let target = format!("/absent/{port}");
+    code(call(state, Method::Post, &target, &mut io::empty()))
+}
+
+/// The reducer's output, read to its end.
+fn read_output(state: &Arc<State>) -> io::Result<Vec<u8>> {
+    let Reply::Stream(send) = call(state, Method::Get, "/output", &mut io::empty()) else {
+        panic!("no output stream");
+    };
+    let mut out = Vec::new();
+    send(&mut out).map(|()| out)
+}
+
+fn progress(state: &Arc<State>) -> u64 {
+    match call(state, Method::Get, "/progress", &mut io::empty()) {
+        Reply::Text(200, passes) => passes.parse().unwrap(),
+        _ => panic!("/progress did not answer 200"),
+    }
+}
+
+#[test]
+fn progress_rises_as_the_reducer_works() {
+    assert_eq!(progress(&Arc::new(State::new())), 0);
+    let state = started(1);
+    assert_eq!(put(&state, 0, &mut &ended()[..]), 200);
+    read_output(&state).unwrap();
+    assert!(progress(&state) > 0);
+}
+
+#[test]
+fn each_port_takes_one_edge_or_absence() {
+    let state = started(2);
+    assert_eq!(put(&state, 0, &mut &ended()[..]), 200);
+    assert_eq!(put(&state, 0, &mut &b"again"[..]), 409);
+    assert_eq!(absent(&state, 0), 409);
+    assert_eq!(absent(&state, 1), 200);
+    assert_eq!(put(&state, 1, &mut &b"late"[..]), 409);
+    assert_eq!(put(&state, 2, &mut &b"none"[..]), 400);
+    read_output(&state).unwrap();
+    // The output ends only once the status is final.
+    let status = status_text(&state);
+    assert!(status.starts_with("ok "), "{status}");
+}
+
+/// An edge's stream that breaks after its bytes.
+struct Broken(Option<&'static [u8]>);
+
+impl Read for Broken {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(bytes) = self.0.take() else {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        };
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+}
+
+#[test]
+fn a_broken_edge_fails_the_reducer() {
+    let state = started(1);
+    assert_eq!(put(&state, 0, &mut Broken(Some(b"half"))), 400);
+    assert!(read_output(&state).is_err());
+    state.settled();
+    let status = status_text(&state);
+    assert!(
+        status.starts_with("error: ") && status.contains("scan edge 0 closed before it ended"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_second_start_is_refused() {
+    let state = started(1);
+    let reply = call(
+        &state,
+        Method::Post,
+        "/start?inputs=1",
+        &mut &program(1)[..],
+    );
+    assert_eq!(code(reply), 409);
+    assert_eq!(absent(&state, 0), 200);
+    read_output(&state).unwrap();
+    let too_many = format!("/start?inputs={}", MAX_STREAM_INPUT_PORTS + 1);
+    let reply = call(
+        &Arc::new(State::new()),
+        Method::Post,
+        &too_many,
+        &mut io::empty(),
+    );
+    assert_eq!(code(reply), 400);
+}
+
+#[test]
+fn port_states_round_trip_through_the_atomic() {
+    let stat = PortStat::default();
+    assert_eq!(stat.get(), PortState::Waiting);
+    for state in [
+        PortState::Opened,
+        PortState::Receiving,
+        PortState::Blocked,
+        PortState::Ended,
+        PortState::Absent,
+    ] {
+        stat.set(state);
+        assert_eq!(stat.get(), state);
+    }
+}

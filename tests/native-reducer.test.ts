@@ -28,7 +28,7 @@ type Graph = Extract<ExecutionPlan, { kind: "graph" }>;
 
 /** One native reducer process on its own port, with its own spill directory. */
 async function startReducer(port: number, spillDir: string): Promise<{ base: string; child: ChildProcess }> {
-  const child = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), SPILL_DIR: spillDir }, stdio: "inherit" });
+  const child = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), TMPDIR: spillDir }, stdio: "inherit" });
   const base = `http://127.0.0.1:${port}`;
   for (let tries = 0; tries < 100; tries++) {
     if (await fetch(`${base}/health`).then((r) => r.ok, () => false)) return { base, child };
@@ -43,7 +43,7 @@ async function startReducer(port: number, spillDir: string): Promise<{ base: str
  * request is not awaited here: its headers only arrive with the first output bytes, which
  * come after every scan has sent, so waiting for them would hold the scans back.
  */
-function checkedOutput(base: string): ReadableStream<Uint8Array> {
+function checkedOutput(base: string, statuses: string[]): ReadableStream<Uint8Array> {
   const response = fetch(`${base}/output`);
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -60,6 +60,7 @@ function checkedOutput(base: string): ReadableStream<Uint8Array> {
     new TransformStream<Uint8Array, Uint8Array>({
       async flush(controller) {
         const status = await (await fetch(`${base}/status`)).text();
+        statuses.push(status);
         if (!status.startsWith("ok")) controller.error(new Error(`native reducer: ${status}`));
       },
     }),
@@ -85,7 +86,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
         hashReducers: 2,
         groupSpill: true,
         // Small enough that each reducer spills several runs to its local disk.
-        targetGroupBytes: 1024 * 1024,
+        targetGroupBytes: 128 * 1024,
       }),
       footers: [{ fileSize: size, footer: await readParquetFooter(readAt, size) }],
       maxNodes: 4,
@@ -98,6 +99,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     const nextUnit = localWork(graph.tasks);
     const spillRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-native-spill-"));
     const children: ChildProcess[] = [];
+    const statuses: string[] = [];
     // Scans start while reducers are still being prepared: each waits for its reducer.
     const ready = new Map<number, { promise: Promise<PreparedTask>; resolve: (r: PreparedTask) => void }>();
     const reducerFor = (taskId: number) => {
@@ -119,7 +121,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
         const started = await fetch(`${base}/start?inputs=${expectedScans}`, { method: "POST", body: task.program as Uint8Array<ArrayBuffer> });
         assert.equal(started.status, 200, await started.text());
         if (output.kind !== "stream") throw new Error("a native reducer streams to the finalizer");
-        output.attach(checkedOutput(base));
+        output.attach(checkedOutput(base, statuses));
         const opened = new Set<number>();
         const absent = async (scanIndex: number) => {
           if (opened.has(scanIndex)) return;
@@ -184,6 +186,8 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
       const expected = (await duck.runAndReadAll(SQL.replace("FROM hits", `FROM '${parquet}'`))).getRows()
         .map((row) => row.map(String));
       assert.deepEqual(ours, expected);
+      // Both reducers spilled to their local disk.
+      assert.equal(statuses.filter((status) => /spilledBytes=[1-9]/.test(status)).length, 2, statuses.join("\n"));
     } finally {
       for (const child of children) child.kill();
       fs.closeSync(fd);

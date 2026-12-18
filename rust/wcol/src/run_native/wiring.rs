@@ -117,7 +117,7 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
 /// The longest frame `task` cannot cut: a reducer's frame of one widest group, as its
 /// config computes it, and a combining scan's, as its combiners do. Rows and finalisers'
 /// frames are cut to any slot.
-fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
+pub(super) fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
     match &task.program {
         // A frame of one group does not depend on how long the others may be.
         TaskProgram::Reducer(program) => {

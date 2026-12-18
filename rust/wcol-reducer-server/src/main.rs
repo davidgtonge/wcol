@@ -1,41 +1,52 @@
-//! A hash reducer served over HTTP: one reducer per process (one per container).
+//! A hash reducer served over HTTP: one reducer per process (one per container). The reducer
+//! runs as the native host runs any task, on its threaded executor, alone
+//! ([`wcol::run_native::alone`]): its scans and its finaliser run elsewhere, so each of its
+//! edges crosses to another process, and this server is their transport.
 //!
 //! - `POST /start?inputs=N`: body is the reducer program; opens the reducer.
-//! - `PUT /input/{i}`: a scan edge's stream, streamed in; its end ends port `i`, and a read
-//!   error fails the reducer.
+//! - `PUT /input/{i}`: a scan edge's stream, read straight into the buffers port `i` gives
+//!   back, each published once full; its end ends the port, and a read error fails the reducer.
 //! - `POST /absent/{i}`: scan `i` finished without opening this partition.
 //! - Each port takes one `PUT /input/{i}` or one `POST /absent/{i}`; a second gets 409.
-//! - `GET /output`: the reducer's output stream; ends when the reducer does.
-//! - `GET /status`: `running` (with each open port), `ok` or `error: ...`; the host checks it
-//!   once output ends.
-//! - `GET /progress`: the engine's steps so far (`engine::run`); the host beats for the
-//!   reducer while it rises.
+//! - `GET /output`: the reducer's output stream, written from the buffers it publishes; ends
+//!   once the reducer's status is final.
+//! - `GET /status`: `running` (with each open port), `ok ...` or `error: ...`; the host checks
+//!   it once output ends.
+//! - `GET /progress`: the reducer's passes so far that made progress, moving data or serving
+//!   spill ([`Events::passes`]); the host beats for the reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
-mod engine;
 mod http;
-mod spill;
 
 use std::fmt::Write as _;
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use engine::Edge;
 use http::{Method, Reply, Request};
-use spill::LocalSpill;
+use wcol::run_native::{
+    alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
+    Ring, Sending, Threads,
+};
+use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
-/// Chunks in flight per edge before its HTTP reader waits: backpressure back to the scan.
-const EDGE_CHUNKS: usize = 8;
-const OUTPUT_CHUNKS: usize = 8;
-const READ_CHUNK: usize = 64 * 1024;
+/// One worker runs the reducer and one I/O thread its spill ops: a container has a fraction of
+/// a core, and a reducer has one spill op out at a time.
+const THREADS: Threads = Threads {
+    workers: 1,
+    io: 1,
+    io_places: 1,
+    io_jitter: None,
+};
+
+/// The reducer's task, alone in the process: the index the executor knows it by.
+const TASK: usize = 0;
 
 #[derive(Clone, Debug)]
 enum Status {
@@ -45,16 +56,32 @@ enum Status {
     Failed(String),
 }
 
+/// The transport's half of one of the reducer's edges, the doorbell the reducer's end rings,
+/// and where to tell the executor what moved.
+struct Far<H> {
+    half: H,
+    bell: Receiver<()>,
+    events: Events,
+}
+
+impl<H> Far<H> {
+    fn new(half: H, bell: Receiver<()>, events: &Events) -> Self {
+        Self {
+            half,
+            bell,
+            events: events.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Job {
-    /// Each port's sender until a request claims it: the claim owns it, and drops it when its
-    /// edge ends or breaks, so the engine sees a broken edge as one that closed unended.
-    edges: Vec<Option<SyncSender<Edge>>>,
-    wake: Option<SyncSender<()>>,
-    output: Option<Receiver<Vec<u8>>>,
+    /// Each input port's half until a request claims it: the claim owns it.
+    inputs: Vec<Option<Far<Receiving>>>,
+    output: Option<Far<Sending>>,
     ports: Arc<Vec<PortStat>>,
-    /// The engine's steps so far, for `/progress`.
-    steps: Arc<AtomicU64>,
+    /// The run's events, for `/progress`.
+    events: Option<Events>,
 }
 
 /// What one input port has received, for `/status` while the reducer runs.
@@ -72,7 +99,7 @@ enum PortState {
     /// The edge's request has arrived; no bytes yet.
     Opened = 1,
     Receiving = 2,
-    /// The edge's channel is full: the engine has not taken this port's last chunks.
+    /// The port's buffer is published: the reducer has not read it yet.
     Blocked = 3,
     Ended = 4,
     Absent = 5,
@@ -108,24 +135,50 @@ impl PortState {
     }
 }
 
-/// Scan edges one reducer accepts; a reducer's fan-in is one edge per scan.
-const MAX_INPUTS: usize = 4096;
-
 struct State {
     job: Mutex<Job>,
     status: Mutex<Status>,
-    spill_dir: PathBuf,
+    /// Notified once the status is final.
+    settled: Condvar,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            job: Mutex::new(Job::default()),
+            status: Mutex::new(Status::Idle),
+            settled: Condvar::new(),
+        }
+    }
+
+    fn status(&self) -> MutexGuard<'_, Status> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn job(&self) -> MutexGuard<'_, Job> {
+        self.job.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn settle(&self, status: Status) {
+        *self.status() = status;
+        self.settled.notify_all();
+    }
+
+    /// Wait until the status is final.
+    fn settled(&self) {
+        let status = self.status();
+        let _final = self
+            .settled
+            .wait_while(status, |status| {
+                matches!(status, Status::Idle | Status::Running)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    let spill_dir =
-        PathBuf::from(std::env::var("SPILL_DIR").unwrap_or_else(|_| "/tmp/wcol-spill".into()));
-    let state = Arc::new(State {
-        job: Mutex::new(Job::default()),
-        status: Mutex::new(Status::Idle),
-        spill_dir,
-    });
+    let state = Arc::new(State::new());
     http::serve(&format!("0.0.0.0:{port}"), move |request| {
         handle(&state, request)
     })
@@ -139,16 +192,17 @@ fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
         (Method::Get, "/health") => text(200, "ok"),
         (Method::Get, "/status") => text(200, &status_text(state)),
         (Method::Get, "/progress") => {
-            let steps = state.job.lock().expect("job").steps.load(Ordering::Relaxed);
-            text(200, &steps.to_string())
+            let passes = state.job().events.as_ref().map_or(0, Events::passes);
+            text(200, &passes.to_string())
         }
         (Method::Post, "/stop") => std::process::exit(0),
         (Method::Post, "/start") => start(state, &url, request.body),
         (Method::Get, "/output") => output(state),
         (Method::Put, route) if route.starts_with("/input/") => claim(state, port_of(route))
-            .map_or_else(|refused| refused, |port| input(&port, request.body)),
-        (Method::Post, route) if route.starts_with("/absent/") => claim(state, port_of(route))
-            .map_or_else(|refused| refused, |port| sent(port.send(Edge::Absent))),
+            .map_or_else(|refused| refused, |port| port.input(request.body)),
+        (Method::Post, route) if route.starts_with("/absent/") => {
+            claim(state, port_of(route)).map_or_else(|refused| refused, |port| port.absent())
+        }
         _ => text(404, "not found"),
     }
 }
@@ -157,18 +211,18 @@ fn start(state: &Arc<State>, url: &str, body: &mut dyn Read) -> Reply {
     let Some(inputs) = url
         .split_once("inputs=")
         .and_then(|(_, rest)| rest.split('&').next())
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|&n| n <= MAX_INPUTS)
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|&n| n as usize <= MAX_STREAM_INPUT_PORTS)
     else {
         return text(
             400,
-            &format!("start needs ?inputs=N with N <= {MAX_INPUTS}"),
+            &format!("start needs ?inputs=N with N <= {MAX_STREAM_INPUT_PORTS}"),
         );
     };
     // Claim the process before reading the program: a second `/start` must not replace
     // the job (and its edges) of a reducer that is already running.
     {
-        let mut status = state.status.lock().expect("status");
+        let mut status = state.status();
         if !matches!(*status, Status::Idle) {
             return text(409, "reducer already started");
         }
@@ -177,54 +231,87 @@ fn start(state: &Arc<State>, url: &str, body: &mut dyn Read) -> Reply {
     match open_job(state, inputs, body) {
         Ok(()) => text(200, "started"),
         Err((code, message)) => {
-            *state.status.lock().expect("status") = Status::Failed(message.clone());
+            state.settle(Status::Failed(message.clone()));
             text(code, &message)
         }
     }
 }
 
-fn open_job(state: &Arc<State>, inputs: usize, body: &mut dyn Read) -> Result<(), (u16, String)> {
+/// Prepare the reducer alone, with `inputs` input ports and one output, and run it on its own
+/// thread. The budget is unbounded: the planner sized the reducer's table for the container,
+/// and every growth is granted.
+fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), (u16, String)> {
     let mut program = Vec::new();
     body.read_to_end(&mut program)
         .map_err(|e| (400, format!("program body: {e}")))?;
-    let spill = LocalSpill::new(state.spill_dir.join(format!("{}", std::process::id())))
-        .map_err(|e| (500, e))?;
-    let (edge_tx, edge_rx): (Vec<_>, Vec<_>) =
-        (0..inputs).map(|_| sync_channel(EDGE_CHUNKS)).unzip();
-    let (wake_tx, wake_rx) = sync_channel(1);
-    let (out_tx, out_rx) = sync_channel(OUTPUT_CHUNKS);
-    let steps = Arc::new(AtomicU64::new(0));
-    *state.job.lock().expect("job") = Job {
-        edges: edge_tx.into_iter().map(Some).collect(),
-        wake: Some(wake_tx),
-        output: Some(out_rx),
-        ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
-        steps: Arc::clone(&steps),
-    };
-    let state = Arc::clone(state);
-    thread::spawn(move || {
-        let result = engine::run(&program, edge_rx, &wake_rx, &out_tx, spill, &steps);
-        // Dropping the sender ends `GET /output` only after the status is final.
-        *state.status.lock().expect("status") = match result {
-            Ok(report) => Status::Done(format!(
-                "spillWritten={} spillRead={} spillRuns={} peakRssKiB={}",
-                report.spill_written,
-                report.spill_read,
-                report.spill_runs,
-                peak_rss_kib().map_or_else(|| "unknown".into(), |kib| kib.to_string()),
-            )),
-            Err(e) => Status::Failed(e),
+    // One doorbell for each input port, by port, then the output's.
+    let (rings, mut bells): (Vec<_>, Vec<_>) = (0..=inputs).map(|_| sync_channel(1)).unzip();
+    let ring = |here: Here, port: u32| -> Ring {
+        let at = match here {
+            Here::Consumer => port,
+            Here::Producer => inputs,
         };
-        drop(out_tx);
-    });
+        let bell = rings[at as usize].clone();
+        Box::new(move || {
+            // A full bell has rung already.
+            let _ = bell.try_send(());
+        })
+    };
+    let reducer = alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring)
+        .map_err(|e| (400, e.to_string()))?;
+    drop(rings);
+    // Each crossing end may wake the reducer until it is released: its end sent or taken.
+    let ends = inputs as usize + 1;
+    let (events, outside) = outside(ends, 2 * ends);
+    let output_bell = bells.pop();
+    let output = reducer.outputs.into_iter().zip(output_bell).next();
+    *state.job() = Job {
+        inputs: reducer
+            .inputs
+            .into_iter()
+            .zip(bells)
+            .map(|(half, bell)| Some(Far::new(half, bell, &events)))
+            .collect(),
+        output: output.map(|(half, bell)| Far::new(half, bell, &events)),
+        ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
+        events: Some(events),
+    };
+    let prepared = reducer.prepared;
+    let state = Arc::clone(state);
+    thread::Builder::new()
+        .name("reducer".into())
+        .spawn(move || {
+            let ran = run_threads(prepared, &[], THREADS, Some(outside));
+            state.settle(match ran {
+                Ok(run) => Status::Done(report(&run)),
+                Err(e) => Status::Failed(e.to_string()),
+            });
+        })
+        .map_err(|e| (500, format!("starting the reducer: {e}")))?;
     Ok(())
 }
 
-/// An input port a request has claimed: its sender, the engine's wake, and its stat.
+/// What `/status` says of a run that succeeded.
+fn report(run: &NativeRun<io::Sink>) -> String {
+    let usage = wcol::usage::usage();
+    format!(
+        "spilledBytes={} inputBytes={} inputCopied={} stepMs={} cpuMs={} peakRssKiB={}",
+        run.spilled_bytes,
+        run.task_input_bytes.iter().sum::<u64>(),
+        run.pipeline.input_copy_bytes,
+        run.step_time
+            .iter()
+            .sum::<std::time::Duration>()
+            .as_millis(),
+        usage.cpu.as_millis(),
+        usage.resident_peak / 1024,
+    )
+}
+
+/// An input port a request has claimed: its half of the edge, and its stat.
 struct Claimed {
     port: usize,
-    sender: SyncSender<Edge>,
-    wake: Option<SyncSender<()>>,
+    edge: Far<Receiving>,
     ports: Arc<Vec<PortStat>>,
 }
 
@@ -233,116 +320,155 @@ struct Claimed {
 /// being appended to the first or dropped after it.
 fn claim(state: &State, port: Option<usize>) -> Result<Claimed, Reply> {
     let port = port.ok_or_else(|| text(400, "bad input port"))?;
-    let mut job = state.job.lock().expect("job");
-    let sender = job
-        .edges
+    let mut job = state.job();
+    let edge = job
+        .inputs
         .get_mut(port)
         .ok_or_else(|| text(400, &format!("no input port {port}")))?
         .take()
         .ok_or_else(|| text(409, &format!("input port {port} was already claimed")))?;
     Ok(Claimed {
         port,
-        sender,
-        wake: job.wake.clone(),
+        edge,
         ports: Arc::clone(&job.ports),
     })
 }
 
-/// Stream an edge into its claimed port. A read error drops the port's sender before its end,
-/// which fails the reducer: "scan edge i closed before it ended".
-fn input(edge: &Claimed, reader: &mut dyn Read) -> Reply {
-    edge.ports[edge.port].set(PortState::Opened);
-    let mut buf = vec![0u8; READ_CHUNK];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Err(e) = edge.send(Edge::Bytes(buf[..n].to_vec())) {
-                    return text(409, &e);
-                }
-            }
-            Err(e) => return text(400, &format!("edge {} read: {e}", edge.port)),
-        }
-    }
-    sent(edge.send(Edge::End))
-}
-
-fn sent(result: Result<(), String>) -> Reply {
-    result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
+/// Why an edge's request stopped short of its end.
+enum Broken {
+    /// Its body failed to read: the edge ends unended, which fails the reducer.
+    Body(io::Error),
+    /// The reducer stopped, or refused what the edge sent.
+    Reducer(String),
 }
 
 impl Claimed {
-    /// Deliver to the port's edge and wake the engine. Blocks while the edge is full.
-    fn send(&self, edge: Edge) -> Result<(), String> {
-        let stat = &self.ports[self.port];
-        let after = match &edge {
-            Edge::Bytes(bytes) => {
-                stat.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                PortState::Receiving
+    fn stat(&self) -> &PortStat {
+        &self.ports[self.port]
+    }
+
+    /// Stream the edge into the port. A read error fails the reducer: its edge ended unended.
+    fn input(self, body: &mut dyn Read) -> Reply {
+        self.stat().set(PortState::Opened);
+        match self.receive(body) {
+            Ok(()) => text(200, "ok"),
+            Err(Broken::Body(e)) => {
+                let error = format!("scan edge {} closed before it ended: {e}", self.port);
+                self.edge.events.send(Event::Fail(NativeError::Closed {
+                    process: self.port as u32,
+                    error: error.clone(),
+                }));
+                text(400, &error)
             }
-            Edge::End => PortState::Ended,
-            Edge::Absent => PortState::Absent,
-        };
-        stat.set(PortState::Blocked);
-        self.sender
-            .send(edge)
-            .map_err(|_| "reducer is not running".to_string())?;
-        stat.set(after);
-        if let Some(wake) = &self.wake {
-            let _ = wake.try_send(());
+            Err(Broken::Reducer(e)) => text(409, &e),
         }
+    }
+
+    /// Read the body into each buffer the port gives back until the buffer is full or the
+    /// body ends, and publish it; then publish the end.
+    fn receive(&self, body: &mut dyn Read) -> Result<(), Broken> {
+        loop {
+            let mut buf = self.free().map_err(Broken::Reducer)?;
+            self.stat().set(PortState::Receiving);
+            let len = fill(body, &mut buf).map_err(Broken::Body)?;
+            let ended = len < buf.len();
+            if len > 0 {
+                self.stat().bytes.fetch_add(len as u64, Ordering::Relaxed);
+                self.publish(Item::Published(buf, len))
+                    .map_err(Broken::Reducer)?;
+            }
+            if ended {
+                return self.end(Item::End).map_err(Broken::Reducer);
+            }
+        }
+    }
+
+    fn absent(self) -> Reply {
+        sent(self.end(Item::Absent))
+    }
+
+    /// The buffer the port gave back, once it has.
+    fn free(&self) -> Result<Box<[u8]>, String> {
+        loop {
+            if let Some(buf) = self.edge.half.free()? {
+                return Ok(buf);
+            }
+            self.stat().set(PortState::Blocked);
+            self.edge.bell.recv().map_err(|_| stopped())?;
+        }
+    }
+
+    fn publish(&self, item: Item) -> Result<(), String> {
+        self.edge.half.publish(item)?;
+        self.edge.events.send(Event::Wake(TASK));
+        Ok(())
+    }
+
+    /// Publish the edge's end: the port can wake the reducer no more.
+    fn end(&self, end: Item) -> Result<(), String> {
+        let state = match end {
+            Item::Absent => PortState::Absent,
+            _ => PortState::Ended,
+        };
+        self.publish(end)?;
+        self.edge.events.send(Event::Release);
+        self.stat().set(state);
         Ok(())
     }
 }
 
-fn output(state: &State) -> Reply {
-    let Some(output) = state.job.lock().expect("job").output.take() else {
+/// Read `body` into `buf` until it is full or the body ends: the bytes read.
+fn fill(body: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    while len < buf.len() {
+        match body.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(len)
+}
+
+fn output(state: &Arc<State>) -> Reply {
+    let Some(edge) = state.job().output.take() else {
         return text(409, "no reducer output to read");
     };
-    let body = ChannelReader {
-        output,
-        chunk: Vec::new(),
-        at: 0,
-    };
-    Reply::Stream(Box::new(body))
+    let state = Arc::clone(state);
+    Reply::Stream(Box::new(move |out: &mut dyn Write| {
+        send(&edge, out)?;
+        // The host reads the status once the output ends: it must be final by then.
+        state.settled();
+        Ok(())
+    }))
 }
 
-/// The reducer's output chunks as one byte stream; ends when the engine drops its sender.
-struct ChannelReader {
-    output: Receiver<Vec<u8>>,
-    chunk: Vec<u8>,
-    at: usize,
-}
-
-impl Read for ChannelReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.at == self.chunk.len() {
-            match self.output.recv() {
-                Ok(chunk) => {
-                    self.chunk = chunk;
-                    self.at = 0;
-                }
-                Err(_) => return Ok(0),
+/// Write each buffer the reducer publishes as it comes, and give it back, until its end.
+fn send(edge: &Far<Sending>, out: &mut dyn Write) -> io::Result<()> {
+    let broken = |e: String| io::Error::new(io::ErrorKind::BrokenPipe, e);
+    loop {
+        match edge.half.next().map_err(broken)? {
+            Some(Item::Published(buf, len)) => {
+                out.write_all(&buf[..len])?;
+                edge.half.give_back(buf).map_err(broken)?;
+                edge.events.send(Event::Wake(TASK));
             }
+            Some(Item::End | Item::Absent) => {
+                edge.events.send(Event::Release);
+                return Ok(());
+            }
+            None => edge.bell.recv().map_err(|_| broken(stopped()))?,
         }
-        let n = buf.len().min(self.chunk.len() - self.at);
-        buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
     }
 }
 
-/// The process's peak resident memory (`VmHWM`), where Linux reports it.
-fn peak_rss_kib() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()
+fn stopped() -> String {
+    "the reducer stopped".into()
+}
+
+fn sent(result: Result<(), String>) -> Reply {
+    result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
 }
 
 fn port_of(route: &str) -> Option<usize> {
@@ -350,10 +476,11 @@ fn port_of(route: &str) -> Option<usize> {
 }
 
 fn status_text(state: &State) -> String {
-    match &*state.status.lock().expect("status") {
+    let status = state.status().clone();
+    match status {
         Status::Idle => "idle".into(),
         Status::Running => {
-            let ports = Arc::clone(&state.job.lock().expect("job").ports);
+            let ports = Arc::clone(&state.job().ports);
             // Only the ports still open: `i:state:bytes`.
             ports
                 .iter()
@@ -375,146 +502,4 @@ fn text(code: u16, body: &str) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc::TryRecvError;
-
-    /// A started reducer's state with `inputs` ports, as `open_job` leaves it, and the
-    /// engine's end of each port's edge.
-    fn started(inputs: usize) -> (Arc<State>, Vec<Receiver<Edge>>) {
-        let (edges, receivers): (Vec<_>, Vec<_>) =
-            (0..inputs).map(|_| sync_channel(EDGE_CHUNKS)).unzip();
-        let job = Job {
-            edges: edges.into_iter().map(Some).collect(),
-            wake: None,
-            output: None,
-            ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
-            steps: Arc::default(),
-        };
-        let state = State {
-            job: Mutex::new(job),
-            status: Mutex::new(Status::Running),
-            spill_dir: PathBuf::new(),
-        };
-        (Arc::new(state), receivers)
-    }
-
-    /// `method target` with `body`, answered: its status code.
-    fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -> u16 {
-        let target = target.to_string();
-        match handle(
-            state,
-            Request {
-                method,
-                target,
-                body,
-            },
-        ) {
-            Reply::Text(code, _) => code,
-            Reply::Stream(_) => 200,
-        }
-    }
-
-    /// The engine's view of an edge: each item it holds, then whether its sender is gone.
-    fn received(edge: &Receiver<Edge>) -> (Vec<String>, bool) {
-        let mut items = Vec::new();
-        loop {
-            match edge.try_recv() {
-                Ok(Edge::Bytes(bytes)) => items.push(String::from_utf8(bytes).unwrap()),
-                Ok(Edge::End) => items.push("end".into()),
-                Ok(Edge::Absent) => items.push("absent".into()),
-                Err(TryRecvError::Empty) => return (items, false),
-                Err(TryRecvError::Disconnected) => return (items, true),
-            }
-        }
-    }
-
-    #[test]
-    fn progress_reports_the_engine_steps() {
-        let (state, _edges) = started(1);
-        let progress = || match handle(
-            &state,
-            Request {
-                method: Method::Get,
-                target: "/progress".into(),
-                body: &mut std::io::empty(),
-            },
-        ) {
-            Reply::Text(200, steps) => steps,
-            _ => panic!("/progress did not answer 200"),
-        };
-        assert_eq!(progress(), "0");
-        let steps = Arc::clone(&state.job.lock().unwrap().steps);
-        steps.fetch_add(3, Ordering::Relaxed);
-        assert_eq!(progress(), "3");
-    }
-
-    #[test]
-    fn each_port_takes_one_edge_or_absence() {
-        let (state, edges) = started(2);
-        let put = |port: usize, body: &str| {
-            call(
-                &state,
-                Method::Put,
-                &format!("/input/{port}"),
-                &mut body.as_bytes(),
-            )
-        };
-        let absent = |port: usize| {
-            call(
-                &state,
-                Method::Post,
-                &format!("/absent/{port}"),
-                &mut std::io::empty(),
-            )
-        };
-        assert_eq!(put(0, "frames"), 200);
-        assert_eq!(put(0, "again"), 409);
-        assert_eq!(absent(0), 409);
-        assert_eq!(absent(1), 200);
-        assert_eq!(put(1, "late"), 409);
-        assert_eq!(put(2, "none"), 400);
-        assert_eq!(
-            received(&edges[0]),
-            (vec!["frames".into(), "end".into()], true)
-        );
-        assert_eq!(received(&edges[1]), (vec!["absent".into()], true));
-    }
-
-    /// An edge's stream that breaks after its bytes.
-    struct Broken(Option<&'static [u8]>);
-
-    impl Read for Broken {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let Some(bytes) = self.0.take() else {
-                return Err(std::io::ErrorKind::ConnectionReset.into());
-            };
-            buf[..bytes.len()].copy_from_slice(bytes);
-            Ok(bytes.len())
-        }
-    }
-
-    #[test]
-    fn a_broken_edge_closes_its_port_unended() {
-        let (state, edges) = started(1);
-        let code = call(&state, Method::Put, "/input/0", &mut Broken(Some(b"half")));
-        assert_eq!(code, 400);
-        assert_eq!(received(&edges[0]), (vec!["half".into()], true));
-    }
-
-    #[test]
-    fn port_states_round_trip_through_the_atomic() {
-        let stat = PortStat::default();
-        assert_eq!(stat.get(), PortState::Waiting);
-        for state in [
-            PortState::Opened,
-            PortState::Receiving,
-            PortState::Blocked,
-            PortState::Ended,
-            PortState::Absent,
-        ] {
-            stat.set(state);
-            assert_eq!(stat.get(), state);
-        }
-    }
-}
+mod tests;

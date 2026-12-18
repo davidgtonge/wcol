@@ -57,7 +57,7 @@ rust/
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol/            run_native, the bench and CLI binaries, the end-to-end tests
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
-  wcol-reducer-server/  the container reducer: http.rs, engine.rs (its session loop), spill.rs
+  wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
 src/runtime/
   host/          Wasm loading and imports, stream pools, ports, R2 spill driver, the
                  in-process adapter

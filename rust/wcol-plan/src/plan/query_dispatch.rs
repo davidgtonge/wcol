@@ -367,6 +367,7 @@ pub(crate) fn scan_graph(
             let sink = Sink::Parquet {
                 row_group_rows: *row_group_rows,
             };
+            let project = project.as_deref();
             let steps = row_steps(sort, None, project, sink, &plan.columns, catalog(&programs))?;
             build_range_sort_graph(programs, config, steps, splits.len() as u32 + 1)
         }
@@ -378,6 +379,7 @@ pub(crate) fn scan_graph(
         } => {
             let programs = scans()?;
             let catalog = catalog(&programs);
+            let project = project.as_deref();
             let steps = row_steps(sort, *limit, project, *sink, &plan.columns, catalog)?;
             let root = row_root_program(programs.len() as u32, steps);
             build_row_graph(programs, root, config)

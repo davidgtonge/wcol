@@ -139,7 +139,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     };
     if !read.iter().all(scanned) {
         return Err(PlanError::Unsupported(
-            "operator column is not available from the scan",
+            "a key, aggregate or projected column is not scanned",
         ));
     }
     let sortable = |key: &SortKey| match (&plan.body, key.target) {

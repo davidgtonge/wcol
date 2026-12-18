@@ -80,17 +80,17 @@ fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep>
 pub fn row_steps(
     sort: &[SortKey],
     limit: Option<Limit>,
-    project: &Option<Vec<u32>>,
+    project: Option<&[u32]>,
     sink: Sink,
     columns: &[u32],
     catalog: &[CatalogColumn],
 ) -> Result<Vec<CoordinatorStep>, String> {
     let mut steps = order_steps(sort.to_vec(), limit);
-    steps.extend(project.clone().map(CoordinatorStep::Project));
+    steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
     if let Sink::Parquet { row_group_rows } = sink {
         steps.push(CoordinatorStep::Parquet {
             target_row_group_rows: row_group_rows,
-            columns: export_columns_of(project.as_deref().unwrap_or(columns), catalog)?,
+            columns: export_columns_of(project.unwrap_or(columns), catalog)?,
         });
     }
     Ok(steps)

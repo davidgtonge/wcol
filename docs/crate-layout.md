@@ -40,7 +40,7 @@ production lines, counted correctly.
 | `wcol-plan` | as now, minus the native runner, the frame decoder and the JSON writer | SQL → logical → physical → task graph; the output it wants, not how to encode it |
 | `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests |
 | `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
-| `wcol-reducer-server` | `wcol-reducer` | The container reducer's HTTP server and local-disk spill, driving `wcol-exec`'s stream pool. No reduction logic of its own (checked: `engine.rs` only drives the pool) |
+| `wcol-reducer-server` | `wcol-reducer` | The container reducer: an HTTP server over `wcol`'s native host, which runs the reducer alone (`run_native::alone`) with its spill on local disk; the routes are its edges' transport. No reduction, scheduling or spill logic of its own |
 
 Dependencies, all one way:
 
@@ -52,6 +52,7 @@ wcol-parquet     → wcol-data, wcol-predicate
 wcol-exec        → wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data
 entry points     → wcol-exec, and wcol-plan where they plan
+wcol-reducer-server → wcol (the native host it runs its reducer on)
 ```
 
 `wcol-data` has to be its own crate because the Parquet writer reads batches and `wcol-exec`

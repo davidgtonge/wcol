@@ -1,18 +1,6 @@
 //! Predicate operations on a selection mask ([`wcol_data::mask`] has its layout): clearing
 //! the rows a predicate fails, a word, a run or a range at a time.
 
-/// True when every validity byte in `nulls[..rows]` is set.
-pub fn all_valid(nulls: &[u8], rows: usize) -> bool {
-    let (full, tail) = nulls[..rows].split_at(rows & !31);
-    for chunk in full.chunks_exact(32) {
-        let word: &[u8; 32] = chunk.try_into().expect("chunks_exact(32)");
-        if !crate::simd::all_valid_u8x32(word) {
-            return false;
-        }
-    }
-    tail.iter().all(|&v| v != 0)
-}
-
 /// Build one mask word from at most 32 values. Writes the word once.
 #[inline]
 pub fn filter_word<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 {
@@ -319,16 +307,6 @@ mod tests {
         let mut seen = Vec::new();
         for_each_set(&mask, |row| seen.push(row));
         assert_eq!(seen, (0..35).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn all_valid_finds_a_null() {
-        let mut nulls = vec![1u8; 40];
-        nulls[3] = 0;
-        nulls[35] = 0;
-        assert!(!all_valid(&nulls, 40));
-        assert!(all_valid(&[1u8; 40], 40));
-        assert!(all_valid(&[], 0));
     }
 
     #[test]

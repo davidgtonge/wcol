@@ -40,16 +40,6 @@ pub fn i32_gt_scalar(values: &[i32], target: i32) -> u32 {
     pack(values, |v| v > target)
 }
 
-#[inline]
-pub fn i32_range_scalar(values: &[i32], lo: i32, hi: i32) -> u32 {
-    pack(values, |v| v >= lo && v <= hi)
-}
-
-#[inline]
-pub fn valid_u8_scalar(nulls: &[u8]) -> u32 {
-    pack(nulls, |v| v != 0)
-}
-
 #[cfg(feature = "simd")]
 #[inline]
 pub fn i32_eq(values: &[i32; 32], target: i32) -> u32 {
@@ -62,28 +52,6 @@ pub fn i32_gt(values: &[i32; 32], target: i32) -> u32 {
     filter_i32_word(values, |v| v.simd_gt(Simd::splat(target)))
 }
 
-#[cfg(feature = "simd")]
-#[inline]
-pub fn i32_range(values: &[i32; 32], lo: i32, hi: i32) -> u32 {
-    filter_i32_word(values, |v| {
-        v.simd_ge(Simd::splat(lo)) & v.simd_le(Simd::splat(hi))
-    })
-}
-
-#[cfg(feature = "simd")]
-#[inline]
-pub fn valid_u8x32(nulls: &[u8; 32]) -> u32 {
-    Simd::from_array(*nulls)
-        .simd_ne(Simd::splat(0))
-        .to_bitmask() as u32
-}
-
-#[cfg(feature = "simd")]
-#[inline]
-pub fn all_valid_u8x32(nulls: &[u8; 32]) -> bool {
-    Simd::from_array(*nulls).simd_ne(Simd::splat(0)).all()
-}
-
 #[cfg(not(feature = "simd"))]
 #[inline]
 pub fn i32_eq(values: &[i32; 32], target: i32) -> u32 {
@@ -94,24 +62,6 @@ pub fn i32_eq(values: &[i32; 32], target: i32) -> u32 {
 #[inline]
 pub fn i32_gt(values: &[i32; 32], target: i32) -> u32 {
     i32_gt_scalar(values, target)
-}
-
-#[cfg(not(feature = "simd"))]
-#[inline]
-pub fn i32_range(values: &[i32; 32], lo: i32, hi: i32) -> u32 {
-    i32_range_scalar(values, lo, hi)
-}
-
-#[cfg(not(feature = "simd"))]
-#[inline]
-pub fn valid_u8x32(nulls: &[u8; 32]) -> u32 {
-    valid_u8_scalar(nulls)
-}
-
-#[cfg(not(feature = "simd"))]
-#[inline]
-pub fn all_valid_u8x32(nulls: &[u8; 32]) -> bool {
-    nulls.iter().all(|&v| v != 0)
 }
 
 /// PLAIN INT32 little-endian bytes → packed bits. At most 32 values (128 bytes).
@@ -232,12 +182,7 @@ mod tests {
         values[3] = 1;
         for target in [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX] {
             assert_word(&values, target);
-            assert_eq!(
-                i32_range(&values, target, target),
-                i32_range_scalar(&values, target, target)
-            );
         }
-        assert_eq!(i32_range(&values, 1, -1), 0);
         assert_eq!(i32_eq(&values, i32::MIN), 1);
         assert_eq!(i32_eq(&values, i32::MAX), 2);
     }
@@ -249,47 +194,13 @@ mod tests {
             let values = fill_i32(&mut state);
             let target = mix(&mut state) as i32;
             assert_word(&values, target);
-            let lo = target;
-            let hi = (mix(&mut state) as i32).max(lo);
-            assert_eq!(
-                i32_range(&values, lo, hi),
-                i32_range_scalar(&values, lo, hi)
-            );
-        }
-    }
-
-    #[test]
-    fn validity_matches_scalar() {
-        let mut nulls = [1u8; 32];
-        nulls[0] = 0;
-        nulls[17] = 0;
-        nulls[31] = 0;
-        assert_eq!(valid_u8x32(&nulls), valid_u8_scalar(&nulls));
-        assert!(!all_valid_u8x32(&nulls));
-        assert!(all_valid_u8x32(&[1u8; 32]));
-        assert!(!all_valid_u8x32(&[0u8; 32]));
-        let mut state = 9u32;
-        for _ in 0..50 {
-            let mut word = [0u8; 32];
-            for slot in &mut word {
-                *slot = u8::from(mix(&mut state) & 1 == 0);
-            }
-            assert_eq!(valid_u8x32(&word), valid_u8_scalar(&word));
-            assert_eq!(all_valid_u8x32(&word), word.iter().all(|&v| v != 0));
         }
     }
 
     #[test]
     fn kernels_are_stack_only() {
         let values = [1i32; 32];
-        let nulls = [1u8; 32];
-        let _ = (
-            i32_eq(&values, 1),
-            i32_gt(&values, 0),
-            i32_range(&values, 0, 2),
-            valid_u8x32(&nulls),
-            all_valid_u8x32(&nulls),
-        );
+        let _ = (i32_eq(&values, 1), i32_gt(&values, 0));
     }
 
     fn plain_bytes(values: &[i32; 32]) -> [u8; 128] {

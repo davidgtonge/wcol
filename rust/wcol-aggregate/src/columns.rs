@@ -800,15 +800,6 @@ impl Columns {
         }
     }
 
-    /// Group `id`'s count in the state whose words start at `word`, as [`Columns::each_count`]
-    /// reads it.
-    pub(crate) fn count(&self, word: usize, id: usize) -> u64 {
-        match self.counts(word) {
-            Store::Values(v) => each!(v, v => v[id].get() as u64),
-            Store::Words(w) => w[2 * id],
-        }
-    }
-
     /// The column holding the counts of the state whose words start at `word`.
     fn counts(&self, word: usize) -> &Store {
         let a = self.layout.at.iter().position(|&w| w == word);

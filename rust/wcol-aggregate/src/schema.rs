@@ -14,8 +14,9 @@ use crate::run;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
 
-/// The wire kind of `COUNT(DISTINCT col)`: in a partial, a count of the non-NULL rows of each
-/// (group, value) pair, the value being the last key part.
+/// The wire kind of `COUNT(DISTINCT col)`: in a partial, the state of each (group, value) pair,
+/// the value being the last key part. It is a count nothing reads: a pair counts once when its
+/// value is present, so a combiner whose every aggregate is one leaves it 0 ([`crate::fold`]).
 pub const COUNT_DISTINCT: u8 = 7;
 
 const KIND_COUNT_STAR: u8 = 0;

@@ -1241,7 +1241,7 @@ fn output_done(r: &mut Reducer) {
 /// another group, none, having put the folded group in the sink's buffer, or sent the buffer
 /// when it does not fit ([`put`]). With no group folded, the pair at `next` starts one, empty.
 /// A pair's contribution merges into it ([`fold::contribute`]); when every aggregate is a
-/// COUNT(DISTINCT), that is adding up its counts' contributions, read from the table's columns.
+/// COUNT(DISTINCT), that is counting the run's present values, reading no state.
 ///
 /// A pair folds by its key as stored: its group part is its group's key as the output holds it
 /// ([`Schema::pair_group`]), so a packed pair is never unpacked.
@@ -1275,7 +1275,7 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
     // pair's group part is empty, as is `ws.folded.key`, whose pointer dangles: glibc's
     // AVX-512 memcmp loads from it even for no bytes, which faults, suppressed but slowly.
     let first = &pair[..group];
-    let mut folded = 0;
+    let (mut folded, mut values) = (0, 0);
     for &id in &ws.order[next..table.len()] {
         let (id, pair) = (id as usize, table.key(id as usize));
         let present = match schema.pair_group(pair) {
@@ -1283,16 +1283,17 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
             _ => break,
         };
         if counts_only {
-            // Word `a` is aggregate `a`'s count, read where it lies rather than as a row.
-            for (a, count) in ws.folded.row.iter_mut().enumerate() {
-                *count += fold::counted(present, table.count(a, id));
-            }
+            values += u64::from(present);
         } else {
             table.row(id, &mut ws.record);
             fold::contribute(schema, present, &mut ws.record);
             merge_into(aggs, &mut ws.folded, &ws.record, table.sketches())?;
         }
         folded += 1;
+    }
+    // Each word, a COUNT(DISTINCT), counts the run's present values.
+    if counts_only {
+        ws.folded.row.iter_mut().for_each(|count| *count += values);
     }
     Ok(folded)
 }

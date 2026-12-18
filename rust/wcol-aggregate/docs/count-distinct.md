@@ -8,6 +8,12 @@ into its table, and they take the resident path: sorted by `sort_groups`, folded
 ranked offered to a round (`rank::offer`). Where what follows says "the final merge pass",
 "the final runs" or `Sink::Run`, it is the record of the design before.
 
+Superseded in part 2026-12-18: a pair counts once in each COUNT(DISTINCT) of its group when its
+value is present, whatever its count. The count is never read, so a scan's combiner whose every
+aggregate is a COUNT(DISTINCT) updates no state, and sends its pairs' counts empty; the fold of
+those pairs counts the run's present values. Where what follows says a pair counts when "the
+count is above 0", it is the record of the design before.
+
 ## Why
 
 11 ClickBench queries still run on the engine's reducer, because v2 cannot reduce
@@ -81,11 +87,11 @@ the final sinks.
    mask more than one more part would. Schemas without a distinct are unchanged.
 3. **One fold, in two steps**: `contribute` in `fold.rs` (pure), and the hold in `spill.rs`:
    - `contribution(specs, pair row, value is NULL)`: the pair's row, with each distinct count
-     set to 1 when the value is present and the count is above 0, else 0.
+     set to 1 when the value is present, else 0.
    - Adjacent contributions with the same group key merge with `merge_row`, which already sums
      counts and merges the rest. This holds one group (its key and row) in buffers `new`
      allocates, so `step` still does not allocate. When every aggregate is a distinct count
-     (`counts_only`), the fold adds up each pair's `counted` from the table's columns instead.
+     (`counts_only`), the fold counts the run's present values instead, reading no state.
 4. **One output path for pairs.** Complete pairs come from the table, resident or a partition
    rebuilt from its spill, each group's adjacent, walked in `ws.order` as `sort_pairs` sorts it
    by the groups' hashes. Each step

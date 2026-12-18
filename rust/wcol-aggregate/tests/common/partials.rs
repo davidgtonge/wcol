@@ -244,7 +244,7 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
             for (i, (agg, stat)) in snap.aggs.iter().zip(&group.stats).enumerate() {
                 if agg.kind != COUNT_DISTINCT {
                     merge_stat(&mut stats[i], stat)?;
-                } else if *last != PartialKeyPart::Null && stat.count > 0 {
+                } else if *last != PartialKeyPart::Null {
                     counts[i] += 1;
                 }
             }

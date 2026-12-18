@@ -43,7 +43,7 @@ const TASK_PIPE_BYTES = 1024 * 1024;
 export type TaskSink = Sink<SinkOutput>;
 
 /** A sink that keeps what its task wrote, in memory. */
-export function bytesSink(): TaskSink {
+function bytesSink(): TaskSink {
   const chunks: Uint8Array[] = [];
   return {
     writePort: async (_port, chunk) => {

@@ -13,11 +13,11 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
 /** A query's memory unless the page sets it. */
-export const DEFAULT_MEMORY_BYTES = 1 * GIB;
+const DEFAULT_MEMORY_BYTES = 1 * GIB;
 /** Below this the planner's tables and a scan's reads leave no room for groups. */
-export const MIN_MEMORY_BYTES = 64 * MIB;
+const MIN_MEMORY_BYTES = 64 * MIB;
 /** A Wasm32 instance's address space. */
-export const MAX_MEMORY_BYTES = 4 * GIB;
+const MAX_MEMORY_BYTES = 4 * GIB;
 
 export type BrowserProfile = {
   /** The Wasm memory a query's execution may use. */
@@ -40,7 +40,7 @@ export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserPr
  * The group state the root may hold: half the budget. The scan beside it keeps a table of its
  * own, and its reads and the frames between them need the rest.
  */
-export function groupBytesFor(profile: BrowserProfile): number {
+function groupBytesFor(profile: BrowserProfile): number {
   return Math.floor(profile.memoryBytes / 2);
 }
 

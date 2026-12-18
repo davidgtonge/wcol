@@ -46,7 +46,9 @@
  * Time it only under the brief's `flock`, at a load under 3; each query's load is recorded.
  *
  * It ends with a Markdown table of each query's times, their ratio and WCOL's verdict, and the
- * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. It fails if any of
+ * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. Each ratio adds
+ * 10 ms to both times first, as ClickBench's do: WCOL answers Q0 and Q6 from the footer in
+ * microseconds, and their raw ratios alone would move the mean by a third. It fails if any of
  * WCOL's answers differs, or WCOL refuses a query, fails or is stopped; never on speed.
  * CI's `bench` workflow runs it on full hits on x86-64 and arm64 (`docs/ci.md`).
  */
@@ -267,8 +269,13 @@ type Line = {
   duckdb?: { status: string; why: string | null; ms: number | null };
 };
 
-/** WCOL's time over DuckDB's, where both ran. */
-const ratioOf = (line: Line) => (line.wcol.ms !== undefined && line.duckdb?.ms ? line.wcol.ms / line.duckdb.ms : undefined);
+/** ClickBench's shift, added to both times before their ratio, so that a time near zero, as
+ * of an answer from the footer, does not dominate it. */
+const SHIFT_MS = 10;
+
+/** WCOL's time over DuckDB's, each shifted, where both ran. */
+const ratioOf = (line: Line) =>
+  line.wcol.ms !== undefined && typeof line.duckdb?.ms === "number" ? (line.wcol.ms + SHIFT_MS) / (line.duckdb.ms + SHIFT_MS) : undefined;
 
 /** A line that fails the run: WCOL refused, failed, was stopped, or answered wrongly. DuckDB's
  * failures are listed but fail nothing: they are not WCOL's to fix. */
@@ -281,7 +288,7 @@ const signed = (fraction: number) => `${fraction >= 0 ? "+" : ""}${(fraction * 1
 /** The run as Markdown: each query's times, their ratio, its change from `previous`'s ratio and
  * WCOL's verdict, then the ratios' geometric mean beside `previous`'s over the same queries. */
 function summary(title: string, lines: Line[], previous: Map<string, number>): string {
-  const ms = (value: number | null | undefined) => (value === null || value === undefined ? "-" : value.toFixed(0));
+  const ms = (value: number | null | undefined) => (value === null || value === undefined ? "-" : value.toFixed(value < 10 ? 2 : 0));
   const verdict = (line: Line) => {
     const wcol = line.wcol.status === "ok" ? (line.wcol.verdict ?? "") : `${line.wcol.status}: ${line.wcol.why ?? ""}`;
     const duck = line.duckdb && line.duckdb.status !== "ok" ? `; DuckDB ${line.duckdb.status}: ${line.duckdb.why ?? ""}` : "";
@@ -309,7 +316,7 @@ function summary(title: string, lines: Line[], previous: Map<string, number>): s
   return [
     title,
     "",
-    "| query | WCOL ms | DuckDB ms | WCOL/DuckDB | vs previous | answer |",
+    `| query | WCOL ms | DuckDB ms | WCOL/DuckDB, each +${SHIFT_MS} ms | vs previous | answer |`,
     "| --- | --: | --: | --: | --: | --- |",
     ...rows,
     "",

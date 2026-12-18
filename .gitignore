@@ -16,6 +16,10 @@
 /data/*
 # ClickBench sample the tests and `clickbench:local` read (500k rows of hits).
 !/data/hits_subset_500k.parquet
+# DuckDB's answers on full hits, which CI's bench checks WCOL's against (`cf-production-jobs.ts`
+# keys them); DuckDB's spill while it fills them stays out.
+!/data/oracle-cache/
+/data/oracle-cache/spill/
 
 # Dependencies & build
 node_modules/

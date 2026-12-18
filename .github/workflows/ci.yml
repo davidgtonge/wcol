@@ -77,3 +77,50 @@ jobs:
         with:
           name: speed-gate
           path: data/speed-gate.json
+
+  # Every ClickBench answer natively on the 500k sample, against DuckDB under the ladder's
+  # oracle rules, on x86-64 and arm64: one thread, four, and four spilling (docs/ci.md).
+  answers:
+    name: answers (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86-64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain
+      # The bench workflow builds the same native_bench.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: One thread
+        run: npm run bench:native -- --answers
+      - name: Four threads
+        if: ${{ !cancelled() }}
+        env:
+          THREADS: 4
+          NODES: 4
+        run: npm run bench:native -- --answers
+      # No budget alone makes 500k rows spill while every query runs (docs/ci.md), so the
+      # reducers get the speed gate's 64 KiB tables: 20 queries spill.
+      - name: Four threads, spilling
+        if: ${{ !cancelled() }}
+        env:
+          THREADS: 4
+          NODES: 4
+          BUDGET_MIB: 384
+          HINTS: '{"hashReducers":4,"targetGroupBytes":65536}'
+        run: npm run bench:native -- --answers

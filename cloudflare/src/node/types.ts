@@ -18,6 +18,8 @@ export type RunTaskParams = {
   reducerRuntime?: ReducerRuntime;
   /** The coordinator's deploy; a node instance from another deploy resets itself. */
   deployId: string;
+  /** How often, at most, the task's progress beats on its coordinator (`coordinator/renewal.ts`). */
+  heartbeatMs: number;
   taskId: number;
   slot: number;
   program: Uint8Array;
@@ -84,6 +86,8 @@ export type PrepareReducerParams = {
   executionAttempt: number;
   /** The coordinator's deploy; a node instance from another deploy resets itself. */
   deployId: string;
+  /** How often, at most, the reducer's progress beats on its coordinator (`coordinator/renewal.ts`). */
+  heartbeatMs: number;
   taskId: number;
   slot: number;
   program: Uint8Array;

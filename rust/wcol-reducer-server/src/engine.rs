@@ -2,6 +2,7 @@
 //! (`src/runtime/host/stream-pool.ts`), with scan edges arriving on channels and spill runs
 //! on local disk.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
@@ -50,13 +51,15 @@ pub struct Report {
 }
 
 /// Run `program` until its output has all been sent. `wake` is signalled whenever an edge
-/// delivers, so an idle loop sleeps instead of spinning.
+/// delivers, so an idle loop sleeps instead of spinning. `steps` counts the turns that moved
+/// data or served a spill op: the reducer's heartbeat, which stops rising while it waits.
 pub fn run(
     program: &[u8],
     edges: Vec<Receiver<Edge>>,
     wake: &Receiver<()>,
     output: &SyncSender<Vec<u8>>,
     mut spill: LocalSpill,
+    steps: &AtomicU64,
 ) -> Result<Report, String> {
     let inputs = u32::try_from(edges.len()).map_err(|_| "too many inputs")?;
     // The server takes runs as Workers' R2 does, in equal parts.
@@ -92,6 +95,7 @@ pub fn run(
         }
         if status & STEP_SPILL_EXEC != 0 {
             spill.serve(&mut session)?;
+            steps.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let sent = drain(&mut session, output)?;
@@ -102,11 +106,13 @@ pub fn run(
                 spill_runs: spill.runs_committed,
             });
         }
-        if !fed && !sent && status & STEP_PROGRESS == 0 {
-            match wake.recv_timeout(IDLE_WAIT) {
-                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err("reducer job dropped".into()),
-            }
+        if fed || sent || status & STEP_PROGRESS != 0 {
+            steps.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        match wake.recv_timeout(IDLE_WAIT) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("reducer job dropped".into()),
         }
     }
 }

@@ -17,6 +17,7 @@ import {
 } from "./reducer.ts";
 import { runGatherTaskOnNode, runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
+import { coordinatorHeartbeat } from "./heartbeat.ts";
 import {
   beginNodeExecution,
   emptyNodeSessionLease,
@@ -216,9 +217,17 @@ export class WcolNode extends DurableObject {
     throw new Error(`hash attempt ${params.executionAttempt} of ${params.jobId} was aborted or superseded on this node`);
   }
 
-  private noteProgress(executionId: number): void {
-    if (this.execution?.id !== executionId) return;
-    touchNodeLease(this.execution);
+  /**
+   * What `execution`'s task calls as it makes progress: it renews this node's lease and, through
+   * a throttled heartbeat, its attempt's liveness on the coordinator (`coordinator/renewal.ts`).
+   */
+  private progress(execution: NodeExecution, heartbeatMs: number): () => void {
+    const beat = coordinatorHeartbeat(this.nodeEnv, execution, heartbeatMs);
+    return () => {
+      if (this.execution?.id !== execution.id) return;
+      touchNodeLease(this.execution);
+      beat();
+    };
   }
 
   private owns(executionId: number): boolean {
@@ -283,7 +292,7 @@ export class WcolNode extends DurableObject {
         durableObjectId: this.nodeState.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
         hooks: {
-          onActivity: () => this.noteProgress(execution.id),
+          onActivity: this.progress(execution, params.heartbeatMs),
           ownsSession: () => this.owns(execution.id),
           signal: this.executionAbort?.signal,
         },
@@ -305,7 +314,7 @@ export class WcolNode extends DurableObject {
         wasm: this.wasm,
         params,
         rpcAt,
-        onActivity: () => this.noteProgress(execution.id),
+        onActivity: this.progress(execution, params.heartbeatMs),
       });
     } finally {
       this.releaseOwned(execution.id, "gather finished");
@@ -324,7 +333,7 @@ export class WcolNode extends DurableObject {
         wasm: this.wasm,
         params,
         rpcAt: Date.now(),
-        onActivity: () => this.noteProgress(execution.id),
+        onActivity: this.progress(execution, params.heartbeatMs),
       });
       let loadMemory: ResidentMemorySample;
       try {
@@ -425,7 +434,7 @@ export class WcolNode extends DurableObject {
         env: this.nodeEnv,
         wasm: this.wasm,
         params,
-        onActivity: () => this.noteProgress(execution.id),
+        onActivity: this.progress(execution, params.heartbeatMs),
       });
     } finally {
       this.releaseOwned(execution.id, "parquet shard finished");
@@ -458,7 +467,7 @@ export class WcolNode extends DurableObject {
         holder: this.hashIngress,
         durableObjectId: this.nodeState.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
-        hooks: { onActivity: () => this.noteProgress(execution.id), ownsSession: () => this.owns(execution.id) },
+        hooks: { onActivity: this.progress(execution, params.heartbeatMs), ownsSession: () => this.owns(execution.id) },
       });
       // Edges that arrived before this reducer was ready are waiting on its session.
       this.stateChanged();

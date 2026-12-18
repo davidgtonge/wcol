@@ -19,6 +19,7 @@ import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-
 import { exportSink, type ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord } from "./record.ts";
+import { heartbeatMs } from "./renewal.ts";
 import type { TaskFacts } from "./live.ts";
 
 type GraphTask = GraphPlan["tasks"][number];
@@ -104,6 +105,7 @@ async function runRemoteGather(
     jobId: job.jobId,
     executionAttempt: attempt,
     deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+    heartbeatMs: heartbeatMs(ctx.settings.stallMs),
     taskId: task.id,
     slot: task.slot,
     program: task.program,
@@ -151,6 +153,7 @@ export async function runParquetGatherPrepared(
         jobId: job.jobId,
         executionAttempt: attempt,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+        heartbeatMs: heartbeatMs(ctx.settings.stallMs),
         taskId,
         slot,
         program,

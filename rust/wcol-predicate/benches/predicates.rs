@@ -1,4 +1,4 @@
-//! Scalar vs portable SIMD predicate kernels (INT32 + validity, this slice).
+//! Scalar vs portable SIMD predicate kernels (INT32).
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use wcol_predicate::mask;
@@ -23,18 +23,6 @@ fn xor_eq_word(values: &[i32], target: i32) -> u32 {
 fn xor_gt_word(values: &[i32], target: i32) -> u32 {
     values.chunks_exact(32).fold(0u32, |bits, chunk| {
         bits ^ simd::i32_gt(chunk.try_into().unwrap(), target)
-    })
-}
-
-fn xor_range_word(values: &[i32], lo: i32, hi: i32) -> u32 {
-    values.chunks_exact(32).fold(0u32, |bits, chunk| {
-        bits ^ simd::i32_range(chunk.try_into().unwrap(), lo, hi)
-    })
-}
-
-fn xor_valid(nulls: &[u8]) -> u32 {
-    nulls.chunks_exact(32).fold(0u32, |bits, chunk| {
-        bits ^ simd::valid_u8x32(chunk.try_into().unwrap())
     })
 }
 
@@ -67,12 +55,6 @@ fn bench_i32(c: &mut Criterion) {
                 let values = black_box(values);
                 let target = black_box((n as i32) / 2);
                 black_box(xor_gt_word(values, target))
-            })
-        });
-        g.bench_with_input(BenchmarkId::new("range", n), &sequential, |b, values| {
-            b.iter(|| {
-                let values = black_box(values);
-                black_box(xor_range_word(values, black_box(10), black_box(20)))
             })
         });
         g.bench_with_input(BenchmarkId::new("eq_random", n), &random, |b, values| {
@@ -122,24 +104,6 @@ fn bench_widths(c: &mut Criterion) {
     }
 }
 
-fn bench_validity(c: &mut Criterion) {
-    let mut g = c.benchmark_group("validity");
-    for &n in &[32usize, 256, 4_096, 65_536] {
-        g.throughput(Throughput::Elements(n as u64));
-        let mut nulls = vec![1u8; n];
-        for i in (0..n).step_by(17) {
-            nulls[i] = 0;
-        }
-        g.bench_with_input(BenchmarkId::new("valid_word", n), &nulls, |b, nulls| {
-            b.iter(|| black_box(xor_valid(nulls)))
-        });
-        g.bench_with_input(BenchmarkId::new("all_valid", n), &nulls, |b, nulls| {
-            b.iter(|| black_box(mask::all_valid(nulls, n)))
-        });
-    }
-    g.finish();
-}
-
 fn bench_mask(c: &mut Criterion) {
     let mut g = c.benchmark_group("mask");
     for &n in &[32usize, 256, 4_096, 65_536] {
@@ -164,5 +128,5 @@ fn bench_mask(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_i32, bench_widths, bench_validity, bench_mask);
+criterion_group!(benches, bench_i32, bench_widths, bench_mask);
 criterion_main!(benches);
